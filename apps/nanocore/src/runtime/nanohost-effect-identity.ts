@@ -5,16 +5,24 @@ import type { ControlBackendSessionResult } from '../storage/worker-backend-sess
 
 export const NANOHOST_SANDBOX_DELETE_OPERATION = 'sandbox.delete' as const;
 
+/** Exact-site waitable capacity refusal class (never inferred by cause-chain matching). */
+export type WaitableHostCapacityBoundKind = 'host_slot' | 'object_count' | 'snapshot_bytes';
+
 /** Definite local refusal of this exact effect before it enters the object exchange. */
 export class NanoHostEffectNotEnqueuedError extends Error {
+  public readonly waitableBoundKind?: WaitableHostCapacityBoundKind | undefined;
+
   /** Creates a correlated refusal; timeouts and transport failures never use this proof. */
   public constructor(
     public readonly operation: string,
     public readonly requestId: string,
     message = `NanoHost effect ${operation} was not admitted.`,
-    options?: ErrorOptions
+    options?: ErrorOptions & {
+      readonly waitableBoundKind?: WaitableHostCapacityBoundKind | undefined;
+    }
   ) {
     super(message, options);
+    this.waitableBoundKind = options?.waitableBoundKind;
   }
 }
 

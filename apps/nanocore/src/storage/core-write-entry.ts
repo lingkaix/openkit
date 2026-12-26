@@ -125,7 +125,9 @@ const mapOperationRefusal: OperationRefusalMapper = (wire) => {
   if (wire.code === 'idempotency_key_conflict') {
     return new IdempotencyKeyConflictError();
   }
-  return new OperationError(wire.code, wire.message, wire.status);
+  return new OperationError(wire.code, wire.message, wire.status, {
+    ...(wire.diagnostic?.check ? { storageCheck: wire.diagnostic.check } : {}),
+  });
 };
 
 function assertValidTarget(target: StorageDbTarget): void {

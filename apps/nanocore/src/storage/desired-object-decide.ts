@@ -158,6 +158,8 @@ export interface DesiredObjectDecisionState {
   readonly authoritativeReady: DesiredAuthoritativeReadyContext | null;
   /** Dockerfile digests that active desired rows of other targets reference (whole-database blob references). */
   readonly blobDigestsReferencedElsewhere: readonly string[];
+  /** Non-stopping reserved Sandbox incarnations (`allocating`/`open`, unpinned) on this target. */
+  readonly reservedSandboxIds?: readonly string[] | undefined;
 }
 
 /** Per-object fact-table evidence loaded before `apply-sync` decide (zero pre-adjudicated decisions). */
@@ -345,8 +347,12 @@ type DesiredDecideRefusalCode =
   | 'already_forgotten'
   | 'handoff_mismatch';
 
+/** Exact refusal classification for desired-object set bounds. */
+export type DesiredObjectBoundKind = 'object_count' | 'snapshot_bytes' | 'single_object_too_large';
+
 type DesiredWireRefusalCode =
   | 'nanohost_object_set_bound_exceeded'
+  | 'nanohost_object_payload_too_large'
   | 'nanohost_object_spec_conflict'
   | 'nanohost_object_sync_rejected'
   | 'nanohost_object_protocol_fault';
@@ -376,8 +382,9 @@ export interface DesiredObjectDecideOutput {
   readonly refusalError: {
     readonly code: DesiredDecideRefusalCode;
     readonly wireCode: DesiredWireRefusalCode;
-    readonly httpStatus: 400 | 409;
+    readonly httpStatus: 400 | 409 | 413;
     readonly reason: string;
+    readonly boundKind?: DesiredObjectBoundKind | undefined;
   } | null;
 }
 
@@ -432,49 +439,106 @@ function toDesiredWireObject(rec: DesiredObjectRecordState): HostDesiredObject {
   });
 }
 
-/**
- * Checks whether a Host desired-object set has room to admit one more Sandbox while reserving
- * `NANOHOST_OBJECTS_PER_SANDBOX_BUDGET` desired objects for every running or allocating Sandbox
- * (accounting for removing objects that still count against the single-snapshot object bound).
- */
-export function sandboxDesiredObjectHeadroomError(
-  activeObjects: readonly Pick<DesiredObjectRecordState, 'kind' | 'want'>[],
-  unAdmittedAllocatingSandboxes = 0
-): string | null {
-  let runningSandboxes = 0;
-  let removingObjects = 0;
-  let nonSandboxNonTransferRunning = 0;
-  for (const record of activeObjects) {
-    if (record.want !== 'run') {
-      removingObjects += 1;
-    } else if (record.kind === 'sandbox') {
-      runningSandboxes += 1;
-    } else if (record.kind !== 'transfer') {
-      nonSandboxNonTransferRunning += 1;
-    }
-  }
-  const allocating = Math.max(0, unAdmittedAllocatingSandboxes);
-  const totalSandboxesAfterAdmit = runningSandboxes + allocating + 1;
-  const reservedObjects =
-    totalSandboxesAfterAdmit * NANOHOST_OBJECTS_PER_SANDBOX_BUDGET +
-    removingObjects +
-    nonSandboxNonTransferRunning;
-  const projectedActiveObjects =
-    activeObjects.length +
-    allocating * NANOHOST_OBJECTS_PER_SANDBOX_BUDGET +
-    NANOHOST_OBJECTS_PER_SANDBOX_BUDGET;
-  const requiredObjects = Math.max(reservedObjects, projectedActiveObjects);
-  if (requiredObjects > NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS) {
-    return `Host desired-object capacity requires ${requiredObjects} slots for ${totalSandboxesAfterAdmit} Sandbox(es) alongside ${removingObjects} removing object(s), exceeding the single-snapshot bound (${NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS}).`;
+/** Compact representation of one active (`forgotten_at IS NULL`) desired object for budget checks. */
+export interface DesiredObjectBudgetEntry {
+  readonly objectId: string;
+  readonly kind: DesiredObjectRecordState['kind'];
+  readonly want: DesiredObjectRecordState['want'];
+  readonly spec: Readonly<Record<string, unknown>>;
+}
+
+/** Deterministic desired-object budget summary for one Host target. */
+export interface DesiredObjectBudgetSnapshot {
+  readonly activeCount: number;
+  readonly reservedSandboxCount: number;
+  readonly committedUsage: number;
+  readonly remainingFree: number;
+}
+
+function transferIncarnationId(entry: DesiredObjectBudgetEntry): string | null {
+  if (entry.kind !== 'transfer') return null;
+  const { incarnationId, sandboxId } = entry.spec;
+  if (
+    typeof incarnationId === 'string' &&
+    incarnationId.length > 0 &&
+    (sandboxId === undefined || sandboxId === incarnationId)
+  ) {
+    return incarnationId;
   }
   return null;
 }
 
-function checkSnapshotBounds(objects: readonly HostDesiredObject[]): string | null {
-  if (objects.length > NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS) {
-    return `Host desired object count (${objects.length}) exceeds the single-snapshot bound (${NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS}).`;
+/**
+ * Pure single-source desired-object budget computation shared by `execution.volume.mutate` (V1)
+ * and `hosts.desired-objects.mutate` (`upsert` / `admit-sandbox-allocation`):
+ *
+ *   U(D, R) = |D| + Σ_{r ∈ R} [ (1 - s_r) + max(0, (b - 1) - t_r) ]
+ *
+ * where `D` is all non-forgotten desired objects on the target, `R` is the deduplicated union of
+ * reserved non-stopping Sandbox incarnations and active `kind='sandbox', want='run'` objects in `D`,
+ * `s_r` is 1 when sandbox object `r` is already in `D`, `t_r` is the count of transfer objects in
+ * `D` attributed to exact incarnation `r`, and `b = NANOHOST_OBJECTS_PER_SANDBOX_BUDGET` (4).
+ */
+export function computeDesiredObjectBudget(
+  activeObjects: readonly DesiredObjectBudgetEntry[],
+  reservedSandboxIds: readonly string[]
+): DesiredObjectBudgetSnapshot {
+  const reserved = new Set<string>(reservedSandboxIds);
+  const sandboxInDesired = new Set<string>();
+  const transferCountByIncarnation = new Map<string, number>();
+
+  for (const entry of activeObjects) {
+    if (entry.kind === 'sandbox') {
+      sandboxInDesired.add(entry.objectId);
+      if (entry.want === 'run') {
+        reserved.add(entry.objectId);
+      }
+    } else if (entry.kind === 'transfer') {
+      const inc = transferIncarnationId(entry);
+      if (inc !== null) {
+        transferCountByIncarnation.set(inc, (transferCountByIncarnation.get(inc) ?? 0) + 1);
+      }
+    }
   }
-  const probeBytes = Buffer.byteLength(
+
+  const transferBudget = Math.max(0, NANOHOST_OBJECTS_PER_SANDBOX_BUDGET - 1);
+  let unredeemed = 0;
+  for (const sandboxId of reserved) {
+    const sr = sandboxInDesired.has(sandboxId) ? 1 : 0;
+    const tr = transferCountByIncarnation.get(sandboxId) ?? 0;
+    unredeemed += 1 - sr + Math.max(0, transferBudget - tr);
+  }
+  const committedUsage = activeObjects.length + unredeemed;
+  return {
+    activeCount: activeObjects.length,
+    reservedSandboxCount: reserved.size,
+    committedUsage,
+    remainingFree: Math.max(0, NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS - committedUsage),
+  };
+}
+
+/**
+ * Checks whether reserving one more Sandbox incarnation fits within the 256-object bound alongside
+ * all non-forgotten desired objects and already-reserved Sandbox budgets.
+ */
+export function desiredObjectBudgetError(
+  activeObjects: readonly DesiredObjectBudgetEntry[],
+  reservedSandboxIds: readonly string[],
+  options?: { readonly addingSandboxId?: string | undefined }
+): string | null {
+  const nextReserved =
+    options?.addingSandboxId !== undefined
+      ? [...reservedSandboxIds, options.addingSandboxId]
+      : reservedSandboxIds;
+  const budget = computeDesiredObjectBudget(activeObjects, nextReserved);
+  if (budget.committedUsage > NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS) {
+    return `Host desired-object budget requires ${budget.committedUsage} slots (${budget.activeCount} active objects, ${budget.reservedSandboxCount} reserved Sandbox(es)), exceeding the single-snapshot bound (${NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS}).`;
+  }
+  return null;
+}
+
+function measureSnapshotBytes(objects: readonly HostDesiredObject[]): number {
+  return Buffer.byteLength(
     canonicalJsonText({
       schemaVersion: 1,
       session: {
@@ -486,6 +550,13 @@ function checkSnapshotBounds(objects: readonly HostDesiredObject[]): string | nu
     }),
     'utf8'
   );
+}
+
+function checkSnapshotBounds(objects: readonly HostDesiredObject[]): string | null {
+  if (objects.length > NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS) {
+    return `Host desired object count (${objects.length}) exceeds the single-snapshot bound (${NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS}).`;
+  }
+  const probeBytes = measureSnapshotBytes(objects);
   if (probeBytes > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
     return `Host desired snapshot size (${probeBytes} bytes) exceeds the single-snapshot bound (${NANOHOST_OBJECT_EXCHANGE_MAX_BYTES} bytes).`;
   }
@@ -497,7 +568,8 @@ function refusedOutput(
   code: DesiredDecideRefusalCode,
   wireCode: DesiredWireRefusalCode,
   reason: string,
-  httpStatus: 400 | 409 = 409
+  httpStatus: 400 | 409 | 413 = 409,
+  boundKind?: DesiredObjectBoundKind
 ): DesiredObjectDecideOutput {
   return {
     disposition: 'refused',
@@ -512,7 +584,13 @@ function refusedOutput(
     journalStepOps: [],
     journalAllocationOps: [],
     reply: null,
-    refusalError: { code, wireCode, httpStatus, reason },
+    refusalError: {
+      code,
+      wireCode,
+      httpStatus,
+      reason,
+      ...(boundKind !== undefined ? { boundKind } : {}),
+    },
   };
 }
 
@@ -1642,19 +1720,47 @@ function decideAdmit(
     settledAt: null,
     forgottenAt: null,
   };
-  const nextActiveWire = [...state.activeObjects, newRecord]
-    .sort((left, right) => compareCodeUnits(left.objectId, right.objectId))
-    .map(toDesiredWireObject);
-  const boundError =
-    (event.replyKind === 'admit-sandbox-allocation'
-      ? sandboxDesiredObjectHeadroomError(state.activeObjects)
-      : null) ?? checkSnapshotBounds(nextActiveWire);
-  if (boundError !== null) {
+  const singleWireBytes = measureSnapshotBytes([toDesiredWireObject(newRecord)]);
+  if (singleWireBytes > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
+    return refusedOutput(
+      state,
+      'set_bound_exceeded',
+      'nanohost_object_payload_too_large',
+      `Host desired object ${newRecord.objectId} alone (${singleWireBytes} bytes) exceeds the single-snapshot bound (${NANOHOST_OBJECT_EXCHANGE_MAX_BYTES} bytes).`,
+      413,
+      'single_object_too_large'
+    );
+  }
+  const reservedSandboxIds = state.reservedSandboxIds ?? [];
+  const nextActiveRecords = [...state.activeObjects, newRecord];
+  const beforeBudget = computeDesiredObjectBudget(state.activeObjects, reservedSandboxIds);
+  const afterBudget = computeDesiredObjectBudget(nextActiveRecords, reservedSandboxIds);
+  if (
+    nextActiveRecords.length > NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS ||
+    (afterBudget.committedUsage > NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS &&
+      afterBudget.committedUsage > beforeBudget.committedUsage)
+  ) {
     return refusedOutput(
       state,
       'set_bound_exceeded',
       'nanohost_object_set_bound_exceeded',
-      boundError
+      `Host desired-object budget requires ${afterBudget.committedUsage} slots (${nextActiveRecords.length} active objects, ${afterBudget.reservedSandboxCount} reserved Sandbox(es)), exceeding the single-snapshot bound (${NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS}).`,
+      409,
+      'object_count'
+    );
+  }
+  const nextActiveWire = nextActiveRecords
+    .sort((left, right) => compareCodeUnits(left.objectId, right.objectId))
+    .map(toDesiredWireObject);
+  const aggregateBytes = measureSnapshotBytes(nextActiveWire);
+  if (aggregateBytes > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
+    return refusedOutput(
+      state,
+      'set_bound_exceeded',
+      'nanohost_object_set_bound_exceeded',
+      `Host desired snapshot size (${aggregateBytes} bytes) exceeds the single-snapshot bound (${NANOHOST_OBJECT_EXCHANGE_MAX_BYTES} bytes).`,
+      409,
+      'snapshot_bytes'
     );
   }
   const stored = toStoredRecord(newRecord);

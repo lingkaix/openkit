@@ -14,16 +14,18 @@ import type {
 import { z } from 'zod';
 import type { StorageReadTx, StorageWriteTx } from './core-write-operation-table.js';
 import {
+  computeDesiredObjectBudget,
   type DesiredAuthoritativeReadyContext,
   type DesiredBoundObligation,
   type DesiredHandoffState,
+  type DesiredObjectBudgetEntry,
   type DesiredObjectDecideEvent,
   type DesiredObjectDecideOutput,
   type DesiredObjectDecisionState,
   type DesiredObjectRecordState,
   type DesiredStepOutcome,
   decideDesiredObjectTransition,
-  sandboxDesiredObjectHeadroomError,
+  desiredObjectBudgetError,
 } from './desired-object-decide.js';
 import {
   type CallerSettlementMeta,
@@ -199,6 +201,7 @@ export interface HostDesiredSyncObserver {
 /** Synchronous in-transaction Core fact resolver, report preparation and write-only journal port. */
 export interface HostDesiredSyncObligationHooks {
   readAuthoritativeReadyFacts(targetId: string): DesiredAuthoritativeReadyContext | null;
+  readReservedSandboxIds?: ((targetId: string) => readonly string[]) | undefined;
   verifyPhysicalEpochReplacementFence(
     input: {
       readonly deploymentId: string;
@@ -684,6 +687,7 @@ function loadTargetDecisionState(input: {
         )
         .map((row) => row.digest)
         .filter((digest): digest is string => typeof digest === 'string'),
+      reservedSandboxIds: obligationHooks.readReservedSandboxIds?.(targetId) ?? [],
     },
     prep: { facts, reports: new Map(), receipts: new Map() },
   };
@@ -1103,7 +1107,8 @@ function runDesiredTransaction(
     throw new NanoHostDesiredObjectsRefusal(
       err !== null ? err.wireCode : 'nanohost_object_protocol_fault',
       err !== null ? err.reason : 'Desired object transition refused.',
-      err !== null ? err.httpStatus : 409
+      err !== null ? err.httpStatus : 409,
+      err?.boundKind !== undefined ? { boundKind: err.boundKind } : undefined
     );
   }
   const journalWrites = planJournalWrites(decision, prep);
@@ -1398,30 +1403,38 @@ export function readNanoHostLastSync(
   };
 }
 
+/** Compact off-Main Host capacity projection derived from Core desired objects and NanoHost Sandboxes. */
+export interface NanoHostCapacityProjection {
+  readonly slotCount: number;
+  readonly occupiedSlots: number;
+  readonly activeObjects: number;
+  readonly committedUsage: number;
+  readonly remainingFree: number;
+  readonly openSandboxIds: readonly string[];
+  readonly hasHeadroom: boolean;
+  readonly reason: string | null;
+}
+
 /**
- * Evaluates Sandbox desired-object headroom inside the storage worker without copying full
- * desired-object specs onto the Main thread. Refuses invalid stored rows fail-closed.
+ * Reads active (`forgotten_at IS NULL`) desired objects for one Host target in compact budget form,
+ * failing closed on any malformed kind, want, or spec JSON.
  */
-export function checkNanoHostSandboxHeadroom(
+export function readActiveDesiredObjectsForBudget(
   readTx: StorageReadTx,
-  targetId: string,
-  allocatingSandboxIds: readonly string[]
-): { readonly hasHeadroom: boolean; readonly reason: string | null } {
+  targetId: string
+): DesiredObjectBudgetEntry[] {
   const rows = readTx.all<{
     readonly objectId: string;
     readonly kind: string;
     readonly want: string;
+    readonly specJson: string;
   }>(
-    `SELECT object_id AS objectId, kind, want
+    `SELECT object_id AS objectId, kind, want, spec_json AS specJson
      FROM host_desired_objects
      WHERE target_id = ? AND forgotten_at IS NULL`,
     targetId
   );
-  const desiredIds = new Set<string>();
-  const activeSummary: {
-    readonly kind: 'image' | 'sandbox' | 'storage' | 'transfer';
-    readonly want: 'run' | 'absent' | 'forget';
-  }[] = [];
+  const active: DesiredObjectBudgetEntry[] = [];
   for (const row of rows) {
     if (
       row.kind !== 'image' &&
@@ -1440,15 +1453,60 @@ export function checkNanoHostSandboxHeadroom(
         `Desired object ${row.objectId} has invalid want ${String(row.want)}.`
       );
     }
-    desiredIds.add(row.objectId);
-    activeSummary.push({ kind: row.kind, want: row.want });
+    let spec: Record<string, unknown> = {};
+    if (row.kind === 'transfer') {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row.specJson);
+      } catch (cause) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Desired object ${row.objectId} spec_json is not valid JSON.`,
+          409,
+          { cause }
+        );
+      }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw new NanoHostDesiredObjectsRefusal(
+          'nanohost_object_protocol_fault',
+          `Desired object ${row.objectId} spec_json is not an object.`
+        );
+      }
+      spec = parsed as Record<string, unknown>;
+    }
+    active.push({ objectId: row.objectId, kind: row.kind, want: row.want, spec });
   }
-  let unAdmittedAllocating = 0;
-  for (const sandboxId of allocatingSandboxIds) {
-    if (!desiredIds.has(sandboxId)) unAdmittedAllocating += 1;
+  return active;
+}
+
+/**
+ * Evaluates a compact Host capacity projection inside the storage worker without copying full
+ * desired-object specs or Sandbox rows onto the Main thread. Refuses invalid stored rows fail-closed.
+ */
+export function computeNanoHostCapacityProjection(
+  coreTx: StorageReadTx,
+  targetId: string,
+  nanohostFacts: {
+    readonly slotCount: number;
+    readonly openSandboxIds: readonly string[];
+    readonly reservedSandboxIds: readonly string[];
   }
-  const reason = sandboxDesiredObjectHeadroomError(activeSummary, unAdmittedAllocating);
-  return { hasHeadroom: reason === null, reason };
+): NanoHostCapacityProjection {
+  const active = readActiveDesiredObjectsForBudget(coreTx, targetId);
+  const budget = computeDesiredObjectBudget(active, nanohostFacts.reservedSandboxIds);
+  const reason = desiredObjectBudgetError(active, nanohostFacts.reservedSandboxIds, {
+    addingSandboxId: '__probe_next_sandbox__',
+  });
+  return {
+    slotCount: nanohostFacts.slotCount,
+    occupiedSlots: nanohostFacts.openSandboxIds.length,
+    activeObjects: budget.activeCount,
+    committedUsage: budget.committedUsage,
+    remainingFree: budget.remainingFree,
+    openSandboxIds: nanohostFacts.openSandboxIds,
+    hasHeadroom: reason === null,
+    reason,
+  };
 }
 
 /** Reads the durable active desired set for one target from `core.sqlite`. */

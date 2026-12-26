@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   type HostObjectStatus,
@@ -14,21 +14,29 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { AutomationStore } from '../lib/automation-store.js';
 import { OperationError } from '../operation-error.js';
 import { ControlStoreBusyError } from '../storage/control-store-config.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { listOpenExecutionSandboxesOffMain } from '../storage/execution-turn-storage-ops.js';
+import type { CoreDb } from '../storage/db.js';
+import {
+  listOpenExecutionSandboxesOffMain,
+  listOpenWorkerAttemptsOffMain,
+} from '../storage/execution-turn-storage-ops.js';
 import {
   mutateNanoHostDesiredObjectsOffMain,
+  readNanoHostCapacityProjectionOffMain,
   readNanoHostDesiredSetOffMain,
   readWorkerImageEnvironmentOffMain,
 } from '../storage/nanohost-desired-objects-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { listWorkerStorageBindingsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import { copyRoot, disposeCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { seedWorkers, WORKER_AGENT, type WorkerSeed } from '../test-support/outside-host.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
+import { runAutomationScanOnce } from './automation-admission.js';
 import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
 import {
   mutateNanoHostRuntimeTargetOffMain,
@@ -37,12 +45,17 @@ import {
 import {
   createNanoHostObjectExchange,
   type NanoHostObjectExchange,
-  NanoHostObjectExchangeError,
+  type NanoHostObjectExchangeError,
+  waitableCapacityRefusalKind,
 } from './nanohost-object-exchange.js';
 import { workerInputId } from './turn-command-operations.js';
+import type { TurnStart } from './turn-execution.js';
 import { getTurnMetadata, workspaceHistory } from './work-history.js';
 import { createThread, createTurn, recordTurn } from './work-history-writes.js';
-import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
+import {
+  createWorkerEnvironmentRuntimeEffects,
+  type WorkerEnvironmentRuntimeEffects,
+} from './worker-environment-runtime-effects.js';
 import {
   type BrokerWorkerFinalStatus,
   createWorkerHarnessBroker,
@@ -55,10 +68,10 @@ import {
 import { createWorkerTurnRunner } from './worker-turn-runner.js';
 import { EMPTY_DIRECTORY } from './workspace-collect-wire.js';
 
-const headroomHook = vi.hoisted(() => ({
-  headroomCalls: 0,
+const projectionHook = vi.hoisted(() => ({
+  projectionCalls: 0,
   fullSetCalls: 0,
-  beforeHeadroomRead: null as null | (() => void),
+  beforeProjectionRead: null as null | (() => void),
 }));
 
 vi.mock('../storage/nanohost-desired-objects-storage-ops.js', async (importOriginal) => {
@@ -69,15 +82,15 @@ vi.mock('../storage/nanohost-desired-objects-storage-ops.js', async (importOrigi
     readNanoHostDesiredSetOffMain: async (
       ...args: Parameters<typeof actual.readNanoHostDesiredSetOffMain>
     ) => {
-      headroomHook.fullSetCalls += 1;
+      projectionHook.fullSetCalls += 1;
       return actual.readNanoHostDesiredSetOffMain(...args);
     },
-    checkNanoHostSandboxHeadroomOffMain: async (
-      ...args: Parameters<typeof actual.checkNanoHostSandboxHeadroomOffMain>
+    readNanoHostCapacityProjectionOffMain: async (
+      ...args: Parameters<typeof actual.readNanoHostCapacityProjectionOffMain>
     ) => {
-      headroomHook.headroomCalls += 1;
-      headroomHook.beforeHeadroomRead?.();
-      return actual.checkNanoHostSandboxHeadroomOffMain(...args);
+      projectionHook.projectionCalls += 1;
+      projectionHook.beforeProjectionRead?.();
+      return actual.readNanoHostCapacityProjectionOffMain(...args);
     },
   };
 });
@@ -116,6 +129,7 @@ interface StartedTurn {
   readonly launchId: string;
   readonly snapshotId: string;
   readonly sandboxBindingRef: string;
+  readonly incarnationId: string;
   readonly finish: (status?: 'completed' | 'interrupted') => void;
 }
 
@@ -126,9 +140,13 @@ async function setupCapacityAndPressureRunner(options: {
     readonly operation: string;
     readonly seedRemovingObjects: (count: number) => Promise<string[]>;
   }) => Promise<void>;
+  readonly onAfterInspectImage?: (input: { readonly callIndex: number }) => Promise<void>;
+  readonly inspectStorage?: WorkerEnvironmentRuntimeEffects['inspectStorage'];
+  readonly mutateStartSandboxSpec?: (spec: HostSandboxObjectSpec) => HostSandboxObjectSpec;
   readonly onBeforeStartSandbox?: (input: {
     readonly spec: HostSandboxObjectSpec;
     readonly seedRemovingObjects: (count: number) => Promise<string[]>;
+    readonly seedLargeRemovingObjects: (count: number, padBytes: number) => Promise<string[]>;
   }) => Promise<void>;
   readonly onStartSandboxError?: (error: unknown) => void;
   readonly onSandboxAdmitted?: (input: {
@@ -231,10 +249,12 @@ async function setupCapacityAndPressureRunner(options: {
   let hostSyncSeq = 0;
   let hostAppliedRevision = 0;
   const hostStatuses = new Map<string, HostObjectStatus>();
+  const forgetReceivedIds = new Set<string>();
   let syncChain = Promise.resolve();
 
-  const syncAll = async () => {
+  const runSyncStep = (mutate?: () => void) => {
     const step = syncChain.then(async () => {
+      mutate?.();
       hostSyncSeq += 1;
       const desired = await exchange.exchange(
         physicalConnection,
@@ -255,7 +275,11 @@ async function setupCapacityAndPressureRunner(options: {
       );
       hostAppliedRevision = desired.revision;
       for (const object of desired.objects) {
-        if (object.want === 'forget' || hostStatuses.has(object.id)) continue;
+        if (object.want === 'forget') {
+          forgetReceivedIds.add(object.id);
+          continue;
+        }
+        if (hostStatuses.has(object.id)) continue;
         hostStatuses.set(object.id, {
           id: object.id,
           kind: object.kind,
@@ -268,10 +292,12 @@ async function setupCapacityAndPressureRunner(options: {
     return step;
   };
 
-  const syncObject = async (status: HostObjectStatus) => {
-    hostStatuses.set(status.id, status);
-    await syncAll();
-  };
+  const syncAll = () => runSyncStep();
+
+  const syncObject = (status: HostObjectStatus) =>
+    runSyncStep(() => {
+      hostStatuses.set(status.id, status);
+    });
 
   // Complete initial empty sync so `waitForSessionReady` resolves cleanly.
   await syncAll();
@@ -289,6 +315,9 @@ async function setupCapacityAndPressureRunner(options: {
   } as unknown as GatewayModule;
 
   const stopCalls: string[] = [];
+  const createCalls: string[] = [];
+  let inspectImageCalls = 0;
+  let inspectStorageCalls = 0;
   const startedByTurn = new Map<string, StartedTurn>();
   const startWaiters = new Map<string, (started: StartedTurn) => void>();
   const finalStatusResolvers = new Map<string, (status: BrokerWorkerFinalStatus) => void>();
@@ -370,6 +399,7 @@ async function setupCapacityAndPressureRunner(options: {
           launchId,
           snapshotId,
           sandboxBindingRef,
+          incarnationId: sandboxBindingRef.replace(/^sbind_/, ''),
           finish: (status = 'completed') => {
             const finalStatus: BrokerWorkerFinalStatus = {
               sequence: 1,
@@ -476,10 +506,18 @@ async function setupCapacityAndPressureRunner(options: {
       return promise;
     },
     startSandboxObject: async (req) => {
+      createCalls.push(req.spec.incarnationId);
       if (options.onBeforeStartSandbox) {
-        await options.onBeforeStartSandbox({ spec: req.spec, seedRemovingObjects });
+        await options.onBeforeStartSandbox({
+          spec: req.spec,
+          seedRemovingObjects,
+          seedLargeRemovingObjects,
+        });
       }
-      const promise = exchange.startSandboxObject(req).catch((error) => {
+      const effectiveReq = options.mutateStartSandboxSpec
+        ? { ...req, spec: options.mutateStartSandboxSpec(req.spec) }
+        : req;
+      const promise = exchange.startSandboxObject(effectiveReq).catch((error) => {
         options.onStartSandboxError?.(error);
         throw error;
       });
@@ -575,8 +613,12 @@ async function setupCapacityAndPressureRunner(options: {
             writerObservation: {},
           },
         });
-        hostStatuses.delete(req.incarnationId);
-        await syncAll();
+        await runSyncStep(() => {
+          if (forgetReceivedIds.has(req.incarnationId)) {
+            hostStatuses.delete(req.incarnationId);
+            forgetReceivedIds.delete(req.incarnationId);
+          }
+        });
       })().catch(() => {});
       return stopPromise;
     },
@@ -585,6 +627,41 @@ async function setupCapacityAndPressureRunner(options: {
   const realRuntimeEffects = createWorkerEnvironmentRuntimeEffects({
     objectExchange: wrappedExchange,
   });
+
+  const automationStore = new AutomationStore({ dataRoot } as unknown as CoreDb);
+
+  const baseInspectImage: WorkerEnvironmentRuntimeEffects['inspectImage'] =
+    options.useRealInspectImage
+      ? realRuntimeEffects.inspectImage
+      : async () => ({
+          imageDigest: imageEnv.defaults!.imageDigest,
+          layout: LAYOUT,
+          layoutDigest: workerStorageLayoutDigest(LAYOUT),
+          environmentDefaults: {
+            defaultsDigest: imageEnv.defaults!.defaultsDigest,
+            values: imageEnv.defaults!.values,
+          },
+        });
+
+  const defaultInspectStorage: WorkerEnvironmentRuntimeEffects['inspectStorage'] = async (
+    input
+  ) => {
+    const bindings = await listWorkerStorageBindingsOffMain(dataRoot, workspaceId);
+    const stored = bindings.find((b) => b.storageRef === input.binding.storageRef);
+    return {
+      state: 'available',
+      attachment: null,
+      layoutDigest: input.binding.layoutDigest,
+      scopeDigest: input.binding.scopeDigest,
+      storageRef: input.binding.storageRef,
+      capacity: { availableBytes: 1_000_000_000, totalBytes: 2_000_000_000 },
+      targets: (stored?.targets ?? []).map((t) => ({
+        target: t.target,
+        volumeRef: t.volumeRef,
+        initialized: true,
+      })),
+    };
+  };
 
   const runner = createWorkerTurnRunner({
     dataRoot,
@@ -596,22 +673,24 @@ async function setupCapacityAndPressureRunner(options: {
     } as unknown as HostsCoreModule,
     gateway,
     runtimeConfig,
-    runtimeEffects: options.useRealInspectImage
-      ? realRuntimeEffects
-      : {
-          inspectImage: async () => ({
-            imageDigest: imageEnv.defaults!.imageDigest,
-            layout: LAYOUT,
-            layoutDigest: workerStorageLayoutDigest(LAYOUT),
-            environmentDefaults: {
-              defaultsDigest: imageEnv.defaults!.defaultsDigest,
-              values: imageEnv.defaults!.values,
-            },
-          }),
-          inspectStorage: vi.fn(),
-        },
+    runtimeEffects: {
+      inspectImage: async (input) => {
+        const callIndex = inspectImageCalls;
+        inspectImageCalls += 1;
+        const result = await baseInspectImage(input);
+        if (options.onAfterInspectImage) {
+          await options.onAfterInspectImage({ callIndex });
+        }
+        return result;
+      },
+      inspectStorage: async (input) => {
+        inspectStorageCalls += 1;
+        return (options.inspectStorage ?? defaultInspectStorage)(input);
+      },
+    },
     broker,
     vault: {} as never,
+    automationStore,
     shutdown: shutdown.signal,
   });
 
@@ -621,7 +700,10 @@ async function setupCapacityAndPressureRunner(options: {
   const scope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
   const threadOwner = { kind: 'workspace' as const, workspaceId };
 
-  async function enqueueTurn(label: string) {
+  async function enqueueTurn(
+    label: string,
+    turnOptions?: { readonly storageChoice?: TurnStart['storageChoice'] }
+  ) {
     const ts = new Date().toISOString();
     const thread = await createThread(scope, {
       id: allocateEntityId('th'),
@@ -673,12 +755,70 @@ async function setupCapacityAndPressureRunner(options: {
       {
         requestId: randomUUID(),
         modelId: null,
-        storageChoice: null,
+        storageChoice: turnOptions?.storageChoice ?? null,
         credential: null,
         serverAdminTokenId: null,
       }
     );
     return { threadId: thread.id, turnId };
+  }
+
+  async function enqueueAutomationTurn(label: string) {
+    const ts = new Date().toISOString();
+    const thread = await createThread(scope, {
+      id: allocateEntityId('th'),
+      owner: threadOwner,
+      name: label,
+      preview: label,
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: ts,
+      updatedAt: ts,
+    } as never);
+    const ownerAuth = {
+      caller: { kind: 'user' as const, userId: owner.userId, isDeploymentAdministrator: false },
+    };
+    const created = await automationStore.createAutomation(ownerAuth, {
+      workspaceId,
+      name: label,
+      threadId: thread.id,
+      intervalSeconds: 300,
+      prompt: label,
+    });
+    const dueAt = new Date(Date.now() - 1_000).toISOString();
+    await automationStore.updateAutomation(ownerAuth, workspaceId, created.id, {
+      expectedRevision: created.revision,
+      status: 'active',
+      scheduledAt: dueAt,
+    });
+    const results = await runAutomationScanOnce({
+      schedules: automationStore,
+      whileAdmitting: runner.turnExecution.whileAdmitting,
+      resolveSelection: () => ({
+        kind: 'ready',
+        agentId: WORKER_AGENT,
+        profileRef: null,
+        modelId: null,
+        captureCoverage: { scope: 'server', value: 'on' },
+      }),
+    });
+    const accepted = results.find((r) => r.status === 'accepted');
+    if (!accepted || accepted.status !== 'accepted') {
+      throw new Error(`Expected scheduled Automation admission for "${label}".`);
+    }
+    const { occurrence, turn } = accepted;
+    await runner.beginAutomationTurn({
+      workspaceId,
+      threadId: occurrence.snapshot.threadId,
+      turnId: turn.id,
+      queueEntryId: occurrence.queueEntryId,
+    });
+    return {
+      threadId: occurrence.snapshot.threadId,
+      turnId: turn.id,
+      queueEntryId: occurrence.queueEntryId,
+    };
   }
 
   function waitForStart(turnId: string): Promise<StartedTurn> {
@@ -696,7 +836,7 @@ async function setupCapacityAndPressureRunner(options: {
     });
   }
 
-  function makeDummySandboxSpec(incarnationId: string): HostSandboxObjectSpec {
+  function makeDummySandboxSpec(incarnationId: string, padBytes = 0): HostSandboxObjectSpec {
     return {
       incarnationId,
       sandboxId: incarnationId,
@@ -712,7 +852,7 @@ async function setupCapacityAndPressureRunner(options: {
       imageDigest: `sha256:${'a'.repeat(64)}`,
       sandboxBindingRef: `sbind_${incarnationId}`,
       sandboxIntegrationBindingRef: `sibind_${incarnationId}`,
-      policyIntent: {},
+      policyIntent: padBytes > 0 ? { pad: 'p'.repeat(padBytes) } : {},
       storage: {
         attachmentGeneration: 1,
         layoutDigest: `sha256:${'b'.repeat(64)}`,
@@ -726,6 +866,11 @@ async function setupCapacityAndPressureRunner(options: {
 
   /** Seeds `count` removing (`want = 'absent'`, exposed) Sandbox objects in `host_desired_objects`. */
   async function seedRemovingObjects(count: number): Promise<string[]> {
+    return seedLargeRemovingObjects(count, 0);
+  }
+
+  /** Seeds `count` removing Sandbox objects with optional `padBytes` payload for aggregate-byte tests. */
+  async function seedLargeRemovingObjects(count: number, padBytes: number): Promise<string[]> {
     const ids: string[] = [];
     for (let i = 0; i < count; i += 1) {
       const objectId = allocateEntityId('sbxi');
@@ -738,7 +883,7 @@ async function setupCapacityAndPressureRunner(options: {
             id: objectId,
             kind: 'sandbox',
             want: 'absent',
-            spec: makeDummySandboxSpec(objectId),
+            spec: makeDummySandboxSpec(objectId, padBytes),
           },
           originEpochId: physicalEpoch,
         },
@@ -763,47 +908,71 @@ async function setupCapacityAndPressureRunner(options: {
   async function forgetObjects(objectIds: readonly string[]): Promise<void> {
     const beforeCount = (await readNanoHostDesiredSetOffMain(dataRoot, pinnedReady.targetId))
       .records.length;
-    for (const objectId of objectIds) {
-      hostStatuses.set(objectId, {
-        id: objectId,
-        kind: 'sandbox',
-        phase: 'absent',
-        proof: {
-          kind: 'exact_stop',
-          incarnationId: objectId,
-          sandboxId: objectId,
-          originPhysicalEpoch: physicalEpoch,
-          observingPhysicalEpoch: physicalEpoch,
-          writerObservation: {},
-        },
-      });
-    }
-    // Two syncs: first reports `absent/exact_stop` -> Core moves `want` to `forget` and stamps
-    // `forgetSentRevision`; second omits forgotten objects at updated `appliedRevision` so Core deletes them.
-    await syncAll();
-    const afterFirst = await readNanoHostDesiredSetOffMain(dataRoot, pinnedReady.targetId);
-    for (const objectId of objectIds) {
-      const rec = afterFirst.records.find((row) => row.objectId === objectId);
-      if (rec?.want === 'forget') {
-        hostStatuses.delete(objectId);
+    await runSyncStep(() => {
+      for (const objectId of objectIds) {
+        hostStatuses.set(objectId, {
+          id: objectId,
+          kind: 'sandbox',
+          phase: 'absent',
+          proof: {
+            kind: 'exact_stop',
+            incarnationId: objectId,
+            sandboxId: objectId,
+            originPhysicalEpoch: physicalEpoch,
+            observingPhysicalEpoch: physicalEpoch,
+            writerObservation: {},
+          },
+        });
       }
-    }
-    await syncAll();
+    });
+    // Second sync omits only objects whose `want = 'forget'` was received in the first sync.
+    await runSyncStep(() => {
+      for (const objectId of objectIds) {
+        if (forgetReceivedIds.has(objectId)) {
+          hostStatuses.delete(objectId);
+          forgetReceivedIds.delete(objectId);
+        }
+      }
+    });
     const afterSecond = await readNanoHostDesiredSetOffMain(dataRoot, pinnedReady.targetId);
     expect(afterSecond.records.length).toBeLessThanOrEqual(beforeCount - objectIds.length);
   }
 
+  /** Omits any settled (`want = 'forget'`) desired objects from the Host inventory so Core deletes them. */
+  async function forgetSettledObjects(): Promise<number> {
+    await syncAll();
+    const current = await readNanoHostDesiredSetOffMain(dataRoot, pinnedReady.targetId);
+    const settledIds = current.records
+      .filter((row) => row.want === 'forget' && forgetReceivedIds.has(row.objectId))
+      .map((row) => row.objectId);
+    if (settledIds.length > 0) {
+      await runSyncStep(() => {
+        for (const id of settledIds) {
+          hostStatuses.delete(id);
+          forgetReceivedIds.delete(id);
+        }
+      });
+    }
+    return settledIds.length;
+  }
+
   /** Omits any settled (`want = 'forget'`) image objects from the Host inventory so Core deletes them. */
   async function forgetSettledImages(): Promise<number> {
+    await syncAll();
     const current = await readNanoHostDesiredSetOffMain(dataRoot, pinnedReady.targetId);
     const settledImageIds = current.records
-      .filter((row) => row.kind === 'image' && row.want === 'forget')
+      .filter(
+        (row) =>
+          row.kind === 'image' && row.want === 'forget' && forgetReceivedIds.has(row.objectId)
+      )
       .map((row) => row.objectId);
-    for (const id of settledImageIds) {
-      hostStatuses.delete(id);
-    }
     if (settledImageIds.length > 0) {
-      await syncAll();
+      await runSyncStep(() => {
+        for (const id of settledImageIds) {
+          hostStatuses.delete(id);
+          forgetReceivedIds.delete(id);
+        }
+      });
     }
     return settledImageIds.length;
   }
@@ -817,10 +986,16 @@ async function setupCapacityAndPressureRunner(options: {
     runner,
     exchange,
     stopCalls,
+    createCalls,
+    getInspectImageCalls: () => inspectImageCalls,
+    getInspectStorageCalls: () => inspectStorageCalls,
     enqueueTurn,
+    enqueueAutomationTurn,
     waitForStart,
     seedRemovingObjects,
+    seedLargeRemovingObjects,
     forgetObjects,
+    forgetSettledObjects,
     forgetSettledImages,
     syncAll,
     syncObject,
@@ -931,8 +1106,9 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
     }
 
     // (b) & (d) Two Turns race for the last room (252 removing objects -> room for 1 Sandbox):
-    // Turn 1 starts, Turn 2 waits (neither fails), Turn 1 can still create its own transfer objects
-    // while Turn 2 waits, and Turn 2 starts once removing objects are forgotten.
+    // one Turn wins V1 and starts, the other waits (neither fails), the running Turn can still
+    // create its own 3 transfer objects at delta U = 0 while an unrelated writer is refused, and
+    // the waiting Turn starts once removing objects are forgotten.
     {
       const ctx = await setupCapacityAndPressureRunner({ slotCount: 4 });
       try {
@@ -942,16 +1118,48 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
         const turn1 = await ctx.enqueueTurn('Race for last room 1');
         const turn2 = await ctx.enqueueTurn('Race for last room 2');
 
-        const started1 = await ctx.waitForStart(turn1.turnId);
+        const startedFirst = await Promise.race([
+          ctx.waitForStart(turn1.turnId),
+          ctx.waitForStart(turn2.turnId),
+        ]);
+        const waitingTurn = startedFirst.turnId === turn1.turnId ? turn2 : turn1;
         await expect
-          .poll(() => ctx.runner.turnExecution.startWait(turn2.turnId)?.reason ?? null, {
+          .poll(() => ctx.runner.turnExecution.startWait(waitingTurn.turnId)?.reason ?? null, {
             timeout: 5_000,
             interval: 50,
           })
           .toBe('host_places_in_use');
-        expect((await getTurnMetadata(ctx.scope, turn2.turnId))?.status).not.toBe('failed');
+        expect((await getTurnMetadata(ctx.scope, waitingTurn.turnId))?.status).not.toBe('failed');
 
-        // (d) While Turn 2 waits, running Turn 1 creates 3 of its own transfer objects cleanly (254, 255, 256).
+        // (d) While the second Turn waits at U = 256:
+        // - an UNRELATED transfer writer is refused (cannot steal the running Turn's 3 transfer slots);
+        // - the running Turn's OWN 3 transfers redeem its reserved slots cleanly at delta U = 0 (254, 255, 256).
+        const unrelatedSandboxId = allocateEntityId('sbxi');
+        await expect(
+          mutateNanoHostDesiredObjectsOffMain(ctx.dataRoot, {
+            mutation: {
+              kind: 'upsert',
+              targetId: ctx.targetId,
+              object: {
+                id: sha256Hex(`unrelated-transfer-${randomUUID()}`),
+                kind: 'transfer',
+                want: 'run',
+                spec: {
+                  operation: 'import',
+                  incarnationId: unrelatedSandboxId,
+                  sandboxId: unrelatedSandboxId,
+                  attachmentGeneration: 1,
+                  slot: 'context',
+                  relativePath: 'unrelated.txt',
+                  entryKind: 'directory',
+                },
+              },
+              originEpochId: ctx.physicalEpoch,
+            },
+            pinnedReady: ctx.pinnedReady,
+          })
+        ).rejects.toMatchObject({ code: 'nanohost_object_set_bound_exceeded' });
+
         for (let k = 0; k < NANOHOST_OBJECTS_PER_SANDBOX_BUDGET - 1; k += 1) {
           const transferId = sha256Hex(`running-turn-transfer-${k}-${randomUUID()}`);
           const res = await mutateNanoHostDesiredObjectsOffMain(ctx.dataRoot, {
@@ -964,8 +1172,8 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
                 want: 'run',
                 spec: {
                   operation: 'import',
-                  incarnationId: 'sbxi_01960000-0000-7000-8000-000000000001',
-                  sandboxId: 'sbxi_01960000-0000-7000-8000-000000000001',
+                  incarnationId: startedFirst.incarnationId,
+                  sandboxId: startedFirst.incarnationId,
                   attachmentGeneration: 1,
                   slot: 'context',
                   relativePath: `running-${k}.txt`,
@@ -979,11 +1187,11 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
           expect(res.kind).toBe('upsert');
         }
 
-        // Forget removing objects -> Turn 2 wakes up and both complete!
+        // Forget removing objects -> waiting Turn wakes up and both complete!
         await ctx.forgetObjects(removing.slice(0, 12));
-        const started2 = await ctx.waitForStart(turn2.turnId);
-        started1.finish('completed');
-        started2.finish('completed');
+        const startedSecond = await ctx.waitForStart(waitingTurn.turnId);
+        startedFirst.finish('completed');
+        startedSecond.finish('completed');
         await expect
           .poll(async () => (await getTurnMetadata(ctx.scope, turn1.turnId))?.status, {
             timeout: 15_000,
@@ -1007,53 +1215,85 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
       }
     }
 
-    // (c) Late refusal due to nanohost_object_set_bound_exceeded reports not-enqueued so cleanup
-    // releases the Sandbox place immediately with zero Host stop calls, returns the Turn to wait
-    // under host_places_in_use (NOT failed), and starts automatically after objects are forgotten.
+    // (c) Paused unrelated transfer writer between V1 commit and sandbox.create at 252 removing objects:
+    // Atomic V1 reservation locks all 4 objects, so the unrelated transfer writer is refused (cannot
+    // steal r's reserved slots) while r's own sandbox.create and 3 own transfers succeed at delta U = 0.
     {
-      let injected = false;
-      let removing: string[] = [];
+      let unrelatedRefusal: unknown;
       let startError: unknown;
       const ctx = await setupCapacityAndPressureRunner({
         slotCount: 2,
-        onBeforeStartSandbox: async ({ seedRemovingObjects }) => {
-          if (injected) return;
-          injected = true;
-          // Fill the desired-object set right after slot wait so admitSandboxObject hits the bound.
-          removing = await seedRemovingObjects(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS);
+        onBeforeStartSandbox: async ({ spec }) => {
+          const otherId = allocateEntityId('sbxi');
+          expect(otherId).not.toBe(spec.incarnationId);
+          try {
+            await mutateNanoHostDesiredObjectsOffMain(ctx.dataRoot, {
+              mutation: {
+                kind: 'upsert',
+                targetId: ctx.targetId,
+                object: {
+                  id: sha256Hex(`paused-interloper-${randomUUID()}`),
+                  kind: 'transfer',
+                  want: 'run',
+                  spec: {
+                    operation: 'import',
+                    incarnationId: otherId,
+                    sandboxId: otherId,
+                    attachmentGeneration: 1,
+                    slot: 'context',
+                    relativePath: 'interloper.txt',
+                    entryKind: 'directory',
+                  },
+                },
+                originEpochId: ctx.physicalEpoch,
+              },
+              pinnedReady: ctx.pinnedReady,
+            });
+          } catch (error) {
+            unrelatedRefusal = error;
+          }
         },
         onStartSandboxError: (error) => {
           startError = error;
         },
       });
       try {
-        const turn = await ctx.enqueueTurn('Refused admission releases place and waits (c)');
-        await expect
-          .poll(() => startError !== undefined, { timeout: 15_000, interval: 50 })
-          .toBe(true);
-        expect(startError).toBeInstanceOf(NanoHostEffectNotEnqueuedError);
-        expect((startError as Error).cause).toBeInstanceOf(NanoHostObjectExchangeError);
-        expect(((startError as Error).cause as NanoHostObjectExchangeError).code).toBe(
-          'nanohost_object_set_bound_exceeded'
+        await ctx.seedRemovingObjects(
+          NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS - NANOHOST_OBJECTS_PER_SANDBOX_BUDGET
         );
-        expect(ctx.stopCalls).toHaveLength(0);
-        await expect
-          .poll(async () => (await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).length, {
-            timeout: 5_000,
-            interval: 50,
-          })
-          .toBe(0);
-        await expect
-          .poll(() => ctx.runner.turnExecution.startWait(turn.turnId)?.reason ?? null, {
-            timeout: 5_000,
-            interval: 50,
-          })
-          .toBe('host_places_in_use');
-        expect((await getTurnMetadata(ctx.scope, turn.turnId))?.status).not.toBe('failed');
-
-        // Forget enough removing objects -> Turn wakes up automatically, starts, and completes!
-        await ctx.forgetObjects(removing.slice(0, 8));
+        const turn = await ctx.enqueueTurn('V1 reserves 4 objects against paused transfer writer');
         const started = await ctx.waitForStart(turn.turnId);
+        expect(unrelatedRefusal).toBeDefined();
+        expect(waitableCapacityRefusalKind(unrelatedRefusal)).toBe('object_count');
+        expect(startError).toBeUndefined();
+        expect(ctx.createCalls).toHaveLength(1);
+        expect(ctx.stopCalls).toHaveLength(0);
+
+        for (let k = 0; k < NANOHOST_OBJECTS_PER_SANDBOX_BUDGET - 1; k += 1) {
+          const res = await mutateNanoHostDesiredObjectsOffMain(ctx.dataRoot, {
+            mutation: {
+              kind: 'upsert',
+              targetId: ctx.targetId,
+              object: {
+                id: sha256Hex(`reserved-own-transfer-${k}-${randomUUID()}`),
+                kind: 'transfer',
+                want: 'run',
+                spec: {
+                  operation: 'import',
+                  incarnationId: started.incarnationId,
+                  sandboxId: started.incarnationId,
+                  attachmentGeneration: 1,
+                  slot: 'context',
+                  relativePath: `own-${k}.txt`,
+                  entryKind: 'directory',
+                },
+              },
+              originEpochId: ctx.physicalEpoch,
+            },
+            pinnedReady: ctx.pinnedReady,
+          });
+          expect(res.kind).toBe('upsert');
+        }
         started.finish('completed');
         await expect
           .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
@@ -1068,8 +1308,8 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
     }
   }, 120_000);
 
-  it('waits and completes when real image.acquire and image.inspect objects momentarily exceed 256 alongside 252 removing objects, starts immediately at 250, and waits when inspectImage itself hits the bound', async () => {
-    // Control (250 removing objects + real inspectImage): starts immediately without hitting the bound.
+  it('handles real image.acquire and image.inspect at 250, 252, and 253 removing objects with zero duplicate attempts, zero spurious Sandboxes, and in-place waiting', async () => {
+    // Control (250 removing objects + real inspectImage): starts immediately with 0 refusals, 1 attempt.
     {
       let startError: unknown;
       const ctx = await setupCapacityAndPressureRunner({
@@ -1083,9 +1323,14 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
         await ctx.seedRemovingObjects(
           NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS - NANOHOST_OBJECTS_PER_SANDBOX_BUDGET - 2
         );
-        const turn = await ctx.enqueueTurn('Real inspectImage with 250 removing objects');
+        const turn = await ctx.enqueueTurn('Real inspectImage at 250 removing');
         const started = await ctx.waitForStart(turn.turnId);
+        const proj = await readNanoHostCapacityProjectionOffMain(ctx.dataRoot, ctx.targetId);
         expect(startError).toBeUndefined();
+        expect(ctx.createCalls).toHaveLength(1);
+        expect(ctx.stopCalls).toHaveLength(0);
+        expect(proj.activeObjects).toBe(253);
+        expect(proj.committedUsage).toBe(256);
         started.finish('completed');
         await expect
           .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
@@ -1098,11 +1343,10 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
       }
     }
 
-    // Part 1: 252 removing objects + real worker-environment-runtime-effects inspectImage.
-    // image.acquire and image.inspect settle to want='forget' (254 total), causing the first
-    // admitSandboxObject to hit 254 + 4 > 256. The Turn releases its place with 0 stop calls,
-    // waits under host_places_in_use, and completes once the Host omits the settled image objects
-    // (even while all 252 removing objects remain!).
+    // 252 removing objects + real inspectImage: image.acquire + image.inspect settle to want='forget'
+    // (|D|=254). Atomic V1 refuses BEFORE creating any Volume or Sandbox row, keeps the SINGLE attempt
+    // open (zero backend-busy closes, zero re-claim, zero Host create/stop calls), waits under
+    // host_places_in_use, and starts using cached inspection once ONLY the settled images are forgotten.
     {
       let startError: unknown;
       const ctx = await setupCapacityAndPressureRunner({
@@ -1116,32 +1360,71 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
         await ctx.seedRemovingObjects(
           NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS - NANOHOST_OBJECTS_PER_SANDBOX_BUDGET
         );
-        const turn = await ctx.enqueueTurn('Real inspectImage with 252 removing objects');
-        await expect
-          .poll(() => startError !== undefined, { timeout: 15_000, interval: 50 })
-          .toBe(true);
-        expect(startError).toBeInstanceOf(NanoHostEffectNotEnqueuedError);
-        expect(((startError as Error).cause as NanoHostObjectExchangeError).code).toBe(
-          'nanohost_object_set_bound_exceeded'
-        );
-        expect(ctx.stopCalls).toHaveLength(0);
-        await expect
-          .poll(async () => (await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).length, {
-            timeout: 5_000,
-            interval: 50,
-          })
-          .toBe(0);
+        const turn = await ctx.enqueueTurn('Real inspectImage at 252 removing');
         await expect
           .poll(() => ctx.runner.turnExecution.startWait(turn.turnId)?.reason ?? null, {
-            timeout: 5_000,
+            timeout: 15_000,
             interval: 50,
           })
           .toBe('host_places_in_use');
+        const openDuringWait = await listOpenWorkerAttemptsOffMain(ctx.dataRoot);
+        const attemptDuringWait = openDuringWait.find((a) => a.turnId === turn.turnId);
+        expect(attemptDuringWait).toBeDefined();
+        expect(openDuringWait.filter((a) => a.turnId === turn.turnId)).toHaveLength(1);
+        expect(startError).toBeUndefined();
+        expect(ctx.createCalls).toHaveLength(0);
+        expect(ctx.stopCalls).toHaveLength(0);
+        expect(await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).toHaveLength(0);
+        const projDuringWait = await readNanoHostCapacityProjectionOffMain(
+          ctx.dataRoot,
+          ctx.targetId
+        );
+        expect(projDuringWait.activeObjects).toBe(254);
+        expect(projDuringWait.committedUsage).toBe(254);
         expect((await getTurnMetadata(ctx.scope, turn.turnId))?.status).not.toBe('failed');
 
-        // Omit only the settled image.acquire / image.inspect objects -> count drops back to 252
-        // and the Turn starts and completes without touching the 252 removing objects!
+        // Omit only the settled image objects -> |D| drops back to 252, Turn commits V1 with SAME
+        // attemptId/launchId and zero second inspectImage call!
         expect(await ctx.forgetSettledImages()).toBeGreaterThanOrEqual(1);
+        const started = await ctx.waitForStart(turn.turnId);
+        expect(started.launchId).toBe(attemptDuringWait?.launchId);
+        expect(ctx.getInspectImageCalls()).toBe(1);
+        expect(ctx.createCalls).toHaveLength(1);
+        started.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+      } finally {
+        await ctx.close();
+      }
+    }
+
+    // 253 removing objects + real inspectImage: pump holds Turn before inspectImage (0 image objects,
+    // 0 Sandboxes, 1 open attempt); once 1+ removing objects are forgotten, Turn completes cleanly.
+    {
+      const ctx = await setupCapacityAndPressureRunner({
+        slotCount: 4,
+        useRealInspectImage: true,
+      });
+      try {
+        const removing = await ctx.seedRemovingObjects(
+          NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS - NANOHOST_OBJECTS_PER_SANDBOX_BUDGET + 1
+        );
+        const turn = await ctx.enqueueTurn('Real inspectImage at 253 removing');
+        await expect
+          .poll(() => ctx.runner.turnExecution.startWait(turn.turnId)?.reason ?? null, {
+            timeout: 10_000,
+            interval: 50,
+          })
+          .toBe('host_places_in_use');
+        expect(ctx.getInspectImageCalls()).toBe(0);
+        expect(ctx.createCalls).toHaveLength(0);
+        expect(await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).toHaveLength(0);
+
+        await ctx.forgetObjects(removing.slice(0, 4));
         const started = await ctx.waitForStart(turn.turnId);
         started.finish('completed');
         await expect
@@ -1155,8 +1438,8 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
       }
     }
 
-    // Part 2: inspectImage itself hits nanohost_object_set_bound_exceeded (set filled between slot
-    // check and image admission) -> waits with host_places_in_use, then starts once forgotten.
+    // inspectImage itself hits object_count (set filled right before image admission) -> waits in place
+    // with the same attempt under host_places_in_use, then recovers once removing objects are forgotten.
     {
       let injected = false;
       let removing: string[] = [];
@@ -1170,7 +1453,7 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
         },
       });
       try {
-        const turn = await ctx.enqueueTurn('inspectImage hits 256 bound then recovers');
+        const turn = await ctx.enqueueTurn('inspectImage hits 256 bound then recovers in place');
         await expect
           .poll(() => ctx.runner.turnExecution.startWait(turn.turnId)?.reason ?? null, {
             timeout: 10_000,
@@ -1194,41 +1477,398 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
     }
   }, 120_000);
 
-  it('ends promptly on stop during the second wait without tight-loop polling, waits on transient storage refusal, and fails cleanly when the desired-object set is unreadable', async () => {
-    // Subcase 1: Stop/cancel during the second wait ends the Turn immediately; retry pauses cleanly.
+  it('supports non-blocking 248+2-slot placement, preserves selected storage revisions and Automation attempts across V1 waits, and classifies waitable vs terminal refusals at the exact site', async () => {
+    // 1. Non-blocking placement discriminator: 248 removing objects + 2 slots. Job A pauses right after
+    // real inspectImage writes its 2 image objects (|D| = 250). Job B arrives and MUST start BEFORE
+    // Job A is released; when Job A resumes while B holds U = 256, A waits in place and completes after.
     {
-      let injected = false;
+      let jobAPaused!: () => void;
+      const jobAPausedPromise = new Promise<void>((resolve) => {
+        jobAPaused = resolve;
+      });
+      let releaseJobA!: () => void;
+      const jobAReleasePromise = new Promise<void>((resolve) => {
+        releaseJobA = resolve;
+      });
+      const ctx = await setupCapacityAndPressureRunner({
+        slotCount: 2,
+        useRealInspectImage: true,
+        onAfterInspectImage: async ({ callIndex }) => {
+          if (callIndex === 0) {
+            jobAPaused();
+            await jobAReleasePromise;
+          }
+        },
+      });
+      try {
+        await ctx.seedRemovingObjects(
+          NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS - NANOHOST_OBJECTS_PER_SANDBOX_BUDGET * 2
+        );
+        const turnA = await ctx.enqueueTurn('Non-blocking discriminator A');
+        await jobAPausedPromise;
+        const projAfterA = await readNanoHostCapacityProjectionOffMain(ctx.dataRoot, ctx.targetId);
+        expect(projAfterA.activeObjects).toBe(250);
+
+        // Enqueue B while A is held after inspectImage -> B MUST reach turn.start BEFORE A resumes!
+        const turnB = await ctx.enqueueTurn('Non-blocking discriminator B');
+        const startedB = await ctx.waitForStart(turnB.turnId);
+
+        // Now release A: B occupies U = 256 (248 + 4 image + 1 sandbox + 3 reserved transfers) so A
+        // waits cleanly at V1 without failing or re-running inspectImage, then starts after B + images clear.
+        releaseJobA();
+        await expect
+          .poll(() => ctx.runner.turnExecution.startWait(turnA.turnId)?.reason ?? null, {
+            timeout: 10_000,
+            interval: 50,
+          })
+          .toBe('host_places_in_use');
+        expect((await getTurnMetadata(ctx.scope, turnA.turnId))?.status).not.toBe('failed');
+
+        startedB.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turnB.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+        await ctx.forgetSettledImages();
+        const startedA = await ctx.waitForStart(turnA.turnId);
+        expect(ctx.getInspectImageCalls()).toBe(2);
+        startedA.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turnA.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+      } finally {
+        releaseJobA();
+        await ctx.close();
+      }
+    }
+
+    // 2. Explicit selected storage revision preserved across V1 capacity wait (zero revision bump!),
+    // while genuine stale expectedRevision fails immediately without waiting.
+    {
+      const ctx = await setupCapacityAndPressureRunner({
+        slotCount: 4,
+        useRealInspectImage: true,
+      });
+      try {
+        // Seed one completed Turn so a Ready Volume exists at an exact stored revision.
+        const seedTurn = await ctx.enqueueTurn('Seed reusable Volume');
+        const startedSeed = await ctx.waitForStart(seedTurn.turnId);
+        startedSeed.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, seedTurn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+        await ctx.forgetSettledObjects();
+        const existingBeforeSeed = (await readNanoHostDesiredSetOffMain(ctx.dataRoot, ctx.targetId))
+          .records.length;
+        const [volume] = await listWorkerStorageBindingsOffMain(
+          ctx.dataRoot,
+          seed.team.workspaceId
+        );
+        expect(volume).toBeDefined();
+        const expectedRevision = volume!.revision;
+        const storageRef = volume!.storageRef;
+
+        // Fill to exactly 252 active objects so Turn 2 hits V1 capacity refusal after inspectImage (|D|=254).
+        const removing = await ctx.seedRemovingObjects(
+          NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS -
+            NANOHOST_OBJECTS_PER_SANDBOX_BUDGET -
+            existingBeforeSeed
+        );
+        const selectedTurn = await ctx.enqueueTurn('Selected storage revision across V1 wait', {
+          storageChoice: {
+            kind: 'selected',
+            storageRef,
+            expectedRevision,
+            purpose: 'work',
+          },
+        });
+        await expect
+          .poll(() => ctx.runner.turnExecution.startWait(selectedTurn.turnId)?.reason ?? null, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('host_places_in_use');
+        // V1 rollback left the Volume untouched at the exact selected revision!
+        const [duringWait] = await listWorkerStorageBindingsOffMain(
+          ctx.dataRoot,
+          seed.team.workspaceId
+        );
+        expect(duringWait?.revision).toBe(expectedRevision);
+        expect(duringWait?.state).toBe('idle');
+
+        // Omit settled images -> Turn 2 commits V1 with the SAME expectedRevision and completes!
+        await ctx.forgetSettledImages();
+        const startedSelected = await ctx.waitForStart(selectedTurn.turnId);
+        startedSelected.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, selectedTurn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+
+        // Negative control: free object room, submit stale expectedRevision -> fails immediately!
+        await ctx.forgetObjects(removing.slice(0, 16));
+        await ctx.forgetSettledImages();
+        const staleTurn = await ctx.enqueueTurn(
+          'Stale selected storage revision fails immediately',
+          {
+            storageChoice: {
+              kind: 'selected',
+              storageRef,
+              expectedRevision: Math.max(1, expectedRevision - 1),
+              purpose: 'work',
+            },
+          }
+        );
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, staleTurn.turnId))?.status, {
+            timeout: 10_000,
+            interval: 50,
+          })
+          .toBe('failed');
+        expect((await getTurnMetadata(ctx.scope, staleTurn.turnId))?.error?.code).toBe(
+          'worker_storage_unavailable'
+        );
+        expect(ctx.runner.turnExecution.startWait(staleTurn.turnId)).toBeNull();
+      } finally {
+        await ctx.close();
+      }
+    }
+
+    // 3. Scheduled Automation Turn across V1 capacity wait preserves its single queueEntryId/attemptId/launchId.
+    {
+      const ctx = await setupCapacityAndPressureRunner({
+        slotCount: 4,
+        useRealInspectImage: true,
+      });
+      try {
+        await ctx.seedRemovingObjects(
+          NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS - NANOHOST_OBJECTS_PER_SANDBOX_BUDGET
+        );
+        const autoTurn = await ctx.enqueueAutomationTurn('Scheduled Automation across V1 wait');
+        await expect
+          .poll(() => ctx.runner.turnExecution.startWait(autoTurn.turnId)?.reason ?? null, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('host_places_in_use');
+        const attemptsDuringWait = (await listOpenWorkerAttemptsOffMain(ctx.dataRoot)).filter(
+          (a) => a.turnId === autoTurn.turnId
+        );
+        expect(attemptsDuringWait).toHaveLength(1);
+        expect(attemptsDuringWait[0]?.queueEntryId).toBe(autoTurn.queueEntryId);
+        expect(ctx.createCalls).toHaveLength(0);
+
+        await ctx.forgetSettledImages();
+        const startedAuto = await ctx.waitForStart(autoTurn.turnId);
+        expect(startedAuto.launchId).toBe(attemptsDuringWait[0]?.launchId);
+        startedAuto.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, autoTurn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+      } finally {
+        await ctx.close();
+      }
+    }
+
+    // 4. Exact-site waitable vs terminal capacity refusal classification:
+    // (a) 409 aggregate snapshot_bytes waits in place on the SAME V1 reservation and succeeds after forget.
+    {
       let startError: unknown;
       const ctx = await setupCapacityAndPressureRunner({
         slotCount: 2,
-        onBeforeStartSandbox: async ({ seedRemovingObjects }) => {
-          if (injected) return;
-          injected = true;
-          await seedRemovingObjects(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS);
-        },
         onStartSandboxError: (error) => {
           startError = error;
         },
       });
       try {
-        const turn = await ctx.enqueueTurn('Stop during second wait');
+        // Seed 6 large removing objects plus a 7th padded to sit ~400 bytes below 1 MiB so V1
+        // succeeds (7 << 252 objects) while admitSandboxObject trips aggregate snapshot_bytes (409).
+        const largeRemoving = await ctx.seedLargeRemovingObjects(6, 165_000);
+        const currentSet = await readNanoHostDesiredSetOffMain(ctx.dataRoot, ctx.targetId);
+        const probeId = allocateEntityId('sbxi');
+        const probeObjects = [
+          ...currentSet.objects,
+          {
+            id: probeId,
+            kind: 'sandbox' as const,
+            want: 'absent' as const,
+            spec: {
+              ...((currentSet.objects[0] as { spec: Record<string, unknown> }).spec ?? {}),
+              incarnationId: probeId,
+              sandboxId: probeId,
+              policyIntent: { pad: 'p' },
+            },
+          },
+        ];
+        const baseBytes = Buffer.byteLength(
+          canonicalJsonText({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: 'hepoch_00000000-0000-7000-8000-000000000000',
+              connectionGeneration: 9007199254740991,
+            },
+            revision: 9007199254740991,
+            objects: probeObjects,
+          }),
+          'utf8'
+        );
+        const pad7 = Math.max(1, 1_048_576 - baseBytes - 400);
+        const seventh = await ctx.seedLargeRemovingObjects(1, pad7);
+        const allLarge = [...largeRemoving, ...seventh];
+        const turn = await ctx.enqueueTurn('Aggregate snapshot_bytes waits in place');
         await expect
           .poll(() => startError !== undefined, { timeout: 15_000, interval: 50 })
           .toBe(true);
+        expect(waitableCapacityRefusalKind(startError)).toBe('snapshot_bytes');
         await expect
           .poll(() => ctx.runner.turnExecution.startWait(turn.turnId)?.reason ?? null, {
             timeout: 5_000,
             interval: 50,
           })
           .toBe('host_places_in_use');
+        // Keeps the SAME V1 reservation in place with zero Host stop calls!
+        expect(await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).toHaveLength(1);
+        expect(ctx.stopCalls).toHaveLength(0);
 
-        const callsBefore = headroomHook.headroomCalls;
-        const fullSetBefore = headroomHook.fullSetCalls;
+        await ctx.forgetObjects(allLarge.slice(0, 1));
+        const started = await ctx.waitForStart(turn.turnId);
+        started.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+      } finally {
+        await ctx.close();
+      }
+    }
+
+    // (b) 413 single_object_too_large fails IMMEDIATELY (never waits, never retries, 0 Host stop calls).
+    {
+      let startError: unknown;
+      const ctx = await setupCapacityAndPressureRunner({
+        slotCount: 2,
+        mutateStartSandboxSpec: (spec) => ({
+          ...spec,
+          policyIntent: {
+            a: 'z'.repeat(360_000),
+            b: 'z'.repeat(360_000),
+            c: 'z'.repeat(360_000),
+          },
+        }),
+        onStartSandboxError: (error) => {
+          startError = error;
+        },
+      });
+      try {
+        const turn = await ctx.enqueueTurn('Single object too large fails immediately');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('failed');
+        expect(startError).toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+        expect(waitableCapacityRefusalKind(startError)).toBeNull();
+        expect(((startError as Error).cause as NanoHostObjectExchangeError).code).toBe(
+          'nanohost_object_payload_too_large'
+        );
+        expect(ctx.createCalls).toHaveLength(1);
+        expect(ctx.stopCalls).toHaveLength(0);
+        expect(await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).toHaveLength(0);
+        expect(ctx.runner.turnExecution.startWait(turn.turnId)).toBeNull();
+      } finally {
+        await ctx.close();
+      }
+    }
+
+    // (c) Genuine non-capacity inspectStorage failure -> storage_fenced -> fails immediately (never waits).
+    {
+      const ctx = await setupCapacityAndPressureRunner({
+        slotCount: 2,
+        inspectStorage: async () => {
+          throw new Error('Host storage volume record corrupted.');
+        },
+      });
+      try {
+        const seedTurn = await ctx.enqueueTurn('Seed storage for genuine storage_fenced check');
+        const startedSeed = await ctx.waitForStart(seedTurn.turnId);
+        startedSeed.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, seedTurn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+        const [volume] = await listWorkerStorageBindingsOffMain(
+          ctx.dataRoot,
+          seed.team.workspaceId
+        );
+        const reuseTurn = await ctx.enqueueTurn('Genuine storage_fenced fails immediately', {
+          storageChoice: {
+            kind: 'selected',
+            storageRef: volume!.storageRef,
+            expectedRevision: volume!.revision,
+            purpose: 'work',
+          },
+        });
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, reuseTurn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('failed');
+        expect((await getTurnMetadata(ctx.scope, reuseTurn.turnId))?.error?.code).toBe(
+          'worker_storage_unavailable'
+        );
+        expect(ctx.getInspectStorageCalls()).toBe(1);
+        expect(ctx.runner.turnExecution.startWait(reuseTurn.turnId)).toBeNull();
+      } finally {
+        await ctx.close();
+      }
+    }
+  }, 180_000);
+
+  it('ends promptly on stop during a capacity wait without tight-loop polling, waits on transient storage refusal, and fails cleanly when the desired-object set is unreadable', async () => {
+    // Subcase 1: Stop/cancel during capacity wait ends the Turn immediately; retry pauses cleanly.
+    {
+      const ctx = await setupCapacityAndPressureRunner({
+        slotCount: 2,
+        useRealInspectImage: true,
+      });
+      try {
+        await ctx.seedRemovingObjects(
+          NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS - NANOHOST_OBJECTS_PER_SANDBOX_BUDGET
+        );
+        const turn = await ctx.enqueueTurn('Stop during V1 capacity wait');
+        await expect
+          .poll(() => ctx.runner.turnExecution.startWait(turn.turnId)?.reason ?? null, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('host_places_in_use');
+
+        const callsBefore = projectionHook.projectionCalls;
+        const fullSetBefore = projectionHook.fullSetCalls;
         await new Promise((r) => setTimeout(r, 450));
-        const callsDuringWait = headroomHook.headroomCalls - callsBefore;
+        const callsDuringWait = projectionHook.projectionCalls - callsBefore;
         // Must count in the storage worker (zero full-set copies during wait) and pause between checks
         // (100 ms interval -> bounded checks in 450 ms, never a tight loop).
-        expect(headroomHook.fullSetCalls - fullSetBefore).toBe(0);
+        expect(projectionHook.fullSetCalls - fullSetBefore).toBe(0);
         expect(callsDuringWait).toBeGreaterThanOrEqual(1);
         expect(callsDuringWait).toBeLessThan(20);
 
@@ -1257,13 +1897,13 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
       const ctx = await setupCapacityAndPressureRunner({ slotCount: 2 });
       try {
         let busyInjected = 0;
-        headroomHook.beforeHeadroomRead = () => {
+        projectionHook.beforeProjectionRead = () => {
           if (busyInjected < 2) {
             busyInjected += 1;
             throw new ControlStoreBusyError();
           }
         };
-        const turnBusy = await ctx.enqueueTurn('Transient headroom busy recovers');
+        const turnBusy = await ctx.enqueueTurn('Transient projection busy recovers');
         const startedBusy = await ctx.waitForStart(turnBusy.turnId);
         expect(busyInjected).toBe(2);
         startedBusy.finish('completed');
@@ -1274,7 +1914,7 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
           })
           .toBe('completed');
 
-        headroomHook.beforeHeadroomRead = () => {
+        projectionHook.beforeProjectionRead = () => {
           throw new OperationError(
             'nanohost_object_protocol_fault',
             'Desired-object set is damaged and unreadable.',
@@ -1292,7 +1932,7 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
         expect(meta?.error?.code).toBe('nanohost_object_protocol_fault');
         expect(ctx.runner.turnExecution.startWait(turnBroken.turnId)).toBeNull();
       } finally {
-        headroomHook.beforeHeadroomRead = null;
+        projectionHook.beforeProjectionRead = null;
         await ctx.close();
       }
     }

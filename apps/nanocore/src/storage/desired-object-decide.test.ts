@@ -3,9 +3,11 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { HostObjectStatus } from '@openkit/worker-protocol';
 import { describe, expect, it } from 'vitest';
 import {
+  computeDesiredObjectBudget,
   type DesiredBoundObligation,
   type DesiredStepTransition,
   decideDesiredObjectTransition,
+  desiredObjectBudgetError,
   type DesiredObjectDecideEvent as Event,
   type DesiredObjectDecideOutput as Output,
   type DesiredObjectRecordState as Row,
@@ -2754,4 +2756,158 @@ it('executes kind × want × contact × residue × phase and keeps a locked fail
     }
   }
   expect(mismatches).toEqual([]);
+});
+
+describe('unified desired-object budget U(D, R) and boundKind classification', () => {
+  it('computes U(D, R) = |D| + sum_{r in R}[(1 - s_r) + max(0, 3 - t_r)] and gives reserved Sandboxes zero-delta admission', () => {
+    const removing = Array.from({ length: 252 }, (_, i) => ({
+      objectId: `sbxi_01950000-0000-7000-8001-${String(i).padStart(12, '0')}`,
+      kind: 'sandbox' as const,
+      want: 'absent' as const,
+      spec: {},
+    }));
+    const r1 = sandboxId;
+    const r2 = 'sbxi_01950000-0000-7000-8000-000000000042';
+
+    // Before r1 reserves: |D| = 252, R = {}, U = 252 -> adding r1 gives U = 256 (allowed).
+    expect(computeDesiredObjectBudget(removing, [])).toMatchObject({
+      activeCount: 252,
+      reservedSandboxCount: 0,
+      committedUsage: 252,
+      remainingFree: 4,
+    });
+    expect(desiredObjectBudgetError(removing, [], { addingSandboxId: r1 })).toBeNull();
+
+    // After r1 reserves (s_r1 = 0, t_r1 = 0): U = 252 + 4 = 256 -> adding r2 or an unrelated transfer is refused.
+    expect(computeDesiredObjectBudget(removing, [r1])).toMatchObject({
+      activeCount: 252,
+      reservedSandboxCount: 1,
+      committedUsage: 256,
+      remainingFree: 0,
+    });
+    expect(desiredObjectBudgetError(removing, [r1], { addingSandboxId: r2 })).not.toBeNull();
+
+    // Redeeming r1's Sandbox object (s_r1: 0 -> 1) and 3 own transfers (t_r1: 0 -> 3) keeps U = 256 (delta U = 0).
+    const withSandbox = [
+      ...removing,
+      { objectId: r1, kind: 'sandbox' as const, want: 'run' as const, spec: sandboxSpec },
+    ];
+    expect(computeDesiredObjectBudget(withSandbox, [r1]).committedUsage).toBe(256);
+
+    const withThreeOwnTransfers = [
+      ...withSandbox,
+      ...[0, 1, 2].map((k) => ({
+        objectId: `${String(k).repeat(64)}`,
+        kind: 'transfer' as const,
+        want: 'run' as const,
+        spec: { ...transferExportSpec, incarnationId: r1, sandboxId: r1 },
+      })),
+    ];
+    expect(computeDesiredObjectBudget(withThreeOwnTransfers, [r1])).toMatchObject({
+      activeCount: 256,
+      committedUsage: 256,
+      remainingFree: 0,
+    });
+
+    // A 4th transfer for r1 or an unrelated transfer exceeds 256.
+    const withUnrelatedTransfer = [
+      ...withSandbox,
+      {
+        objectId: '9'.repeat(64),
+        kind: 'transfer' as const,
+        want: 'run' as const,
+        spec: { ...transferExportSpec, incarnationId: r2, sandboxId: r2 },
+      },
+    ];
+    expect(computeDesiredObjectBudget(withUnrelatedTransfer, [r1]).committedUsage).toBe(257);
+  });
+
+  it('classifies single-object-too-large as 413, object-budget overflow as 409 object_count, and aggregate snapshot overflow as 409 snapshot_bytes', () => {
+    const baseState: State = {
+      targetId: ready.targetId,
+      targetRevision: { exists: true, revision: 10, lastSync: null },
+      activeObjects: [],
+      subject: null,
+      historicalObjectIds: [],
+      pendingOutbox: [],
+      authoritativeReady: ready,
+      blobDigestsReferencedElsewhere: [],
+      reservedSandboxIds: [],
+    };
+
+    // 1. Single object exceeding 1 MiB alone -> 413 nanohost_object_payload_too_large (single_object_too_large).
+    const giantSpec = { ...sandboxSpec, policyIntent: { oversized: 'x'.repeat(1_050_000) } };
+    const baseSandboxAdmit = admitKind('sandbox', ready) as Extract<Event, { kind: 'admit' }>;
+    const singleTooLarge = decideDesiredObjectTransition(baseState, {
+      ...baseSandboxAdmit,
+      object: { id: sandboxId, kind: 'sandbox', want: 'run', spec: giantSpec },
+    });
+    expect(singleTooLarge.disposition).toBe('refused');
+    if (singleTooLarge.disposition === 'refused') {
+      expect(singleTooLarge.refusalError?.httpStatus).toBe(413);
+      expect(singleTooLarge.refusalError?.wireCode).toBe('nanohost_object_payload_too_large');
+      expect(singleTooLarge.refusalError?.boundKind).toBe('single_object_too_large');
+    }
+
+    // 2. Unrelated transfer while reserved Sandbox holds the last 4 slots -> 409 object_count.
+    const removing252: Row[] = Array.from({ length: 252 }, (_, i) =>
+      row({
+        objectId: `sbxi_01950000-0000-7000-8001-${String(i).padStart(12, '0')}`,
+        kind: 'sandbox',
+        want: 'absent',
+        contactLevel: 1,
+        meta: sandboxMeta(),
+        spec: sandboxSpec,
+      })
+    );
+    const otherSandboxId = 'sbxi_01950000-0000-7000-8000-000000000099';
+    const baseTransferAdmit = admitKind('transfer', ready) as Extract<Event, { kind: 'admit' }>;
+    const budgetBlocked = decideDesiredObjectTransition(
+      { ...baseState, activeObjects: removing252, reservedSandboxIds: [sandboxId] },
+      {
+        ...baseTransferAdmit,
+        object: {
+          id: transferId,
+          kind: 'transfer',
+          want: 'run',
+          spec: { ...transferExportSpec, incarnationId: otherSandboxId, sandboxId: otherSandboxId },
+        },
+      }
+    );
+    expect(budgetBlocked.disposition).toBe('refused');
+    if (budgetBlocked.disposition === 'refused') {
+      expect(budgetBlocked.refusalError?.httpStatus).toBe(409);
+      expect(budgetBlocked.refusalError?.wireCode).toBe('nanohost_object_set_bound_exceeded');
+      expect(budgetBlocked.refusalError?.boundKind).toBe('object_count');
+    }
+
+    // Reserved Sandbox's own admission succeeds at delta U = 0.
+    const reservedOwn = decideDesiredObjectTransition(
+      { ...baseState, activeObjects: removing252, reservedSandboxIds: [sandboxId] },
+      admitKind('sandbox', ready)
+    );
+    expect(reservedOwn.disposition).toBe('mutated');
+
+    // 3. Aggregate snapshot bytes > 1 MiB with fewer than 256 objects and small subject -> 409 snapshot_bytes.
+    const largeRemoving: Row[] = Array.from({ length: 6 }, (_, i) =>
+      row({
+        objectId: `sbxi_01950000-0000-7000-8001-${String(900 + i).padStart(12, '0')}`,
+        kind: 'sandbox',
+        want: 'absent',
+        contactLevel: 1,
+        meta: sandboxMeta(),
+        spec: { ...sandboxSpec, policyIntent: { pad: 'y'.repeat(174_500) } },
+      })
+    );
+    const snapshotTooLarge = decideDesiredObjectTransition(
+      { ...baseState, activeObjects: largeRemoving, reservedSandboxIds: [sandboxId] },
+      admitKind('sandbox', ready)
+    );
+    expect(snapshotTooLarge.disposition).toBe('refused');
+    if (snapshotTooLarge.disposition === 'refused') {
+      expect(snapshotTooLarge.refusalError?.httpStatus).toBe(409);
+      expect(snapshotTooLarge.refusalError?.wireCode).toBe('nanohost_object_set_bound_exceeded');
+      expect(snapshotTooLarge.refusalError?.boundKind).toBe('snapshot_bytes');
+    }
+  });
 });

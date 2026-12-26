@@ -66,7 +66,10 @@ import {
   WorkerImageSettlementDeferred,
   WorkerImageSettlementIdentitySchema,
 } from './execution-step-journal.js';
-import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
+import {
+  NanoHostEffectNotEnqueuedError,
+  type WaitableHostCapacityBoundKind,
+} from './nanohost-effect-identity.js';
 import { readNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
 
 export {
@@ -181,14 +184,19 @@ export function validateDesiredObjectAdmission(input: {
 
 /** Typed HTTP/transport error emitted by the NanoHost object exchange boundary. */
 export class NanoHostObjectExchangeError extends Error {
+  public readonly waitableBoundKind?: WaitableHostCapacityBoundKind | undefined;
+
   public constructor(
     public readonly status: number,
     public readonly code: string,
     message: string,
-    options?: ErrorOptions
+    options?: ErrorOptions & {
+      readonly waitableBoundKind?: WaitableHostCapacityBoundKind | undefined;
+    }
   ) {
     super(message, options);
     this.name = 'NanoHostObjectExchangeError';
+    this.waitableBoundKind = options?.waitableBoundKind;
   }
 }
 
@@ -608,23 +616,47 @@ export interface CreateNanoHostObjectExchangeInput {
   readonly now?: () => string;
 }
 
-/** Returns true when an error or its cause chain is a desired-object 256-bound refusal. */
-export function isDesiredObjectSetBoundExceededError(error: unknown): boolean {
-  let current: unknown = error;
-  for (let depth = 0; depth < 8 && current !== null && current !== undefined; depth += 1) {
-    if (
-      (current instanceof NanoHostObjectExchangeError || current instanceof OperationError) &&
-      current.code === 'nanohost_object_set_bound_exceeded'
-    ) {
-      return true;
-    }
-    if (current instanceof Error && 'cause' in current) {
-      current = current.cause;
-    } else {
-      break;
-    }
+/**
+ * Exact-site classification of waitable Host capacity refusals.
+ *
+ * Returns a non-null waitable bound kind ONLY for explicitly classified pre-commit slot,
+ * desired-object budget, or transient aggregate snapshot-byte refusals; never guesses across
+ * arbitrary cause chains and never treats single-object-too-large, revision conflicts, storage
+ * fencing, or authorization refusals as waitable.
+ */
+export function waitableCapacityRefusalKind(error: unknown): WaitableHostCapacityBoundKind | null {
+  if (error instanceof NanoHostEffectNotEnqueuedError) {
+    return error.waitableBoundKind ?? null;
   }
-  return false;
+  if (error instanceof NanoHostObjectExchangeError) {
+    return error.waitableBoundKind ?? null;
+  }
+  if (error instanceof OperationError && error.code === 'nanohost_object_set_bound_exceeded') {
+    const check = error.storageCheck;
+    if (check === 'host-slot-full') return 'host_slot';
+    if (check === 'object-budget-full') return 'object_count';
+    if (check === 'snapshot-bytes-full') return 'snapshot_bytes';
+    return null;
+  }
+  if (
+    error instanceof StorageOperationRefusalError &&
+    error.code === 'nanohost_object_set_bound_exceeded'
+  ) {
+    const check = error.diagnostic?.check;
+    if (check === 'host-slot-full') return 'host_slot';
+    if (check === 'object-budget-full') return 'object_count';
+    if (check === 'snapshot-bytes-full') return 'snapshot_bytes';
+    return null;
+  }
+  if (
+    error instanceof NanoHostDesiredObjectsRefusal &&
+    error.code === 'nanohost_object_set_bound_exceeded'
+  ) {
+    if (error.boundKind === 'object_count') return 'object_count';
+    if (error.boundKind === 'snapshot_bytes') return 'snapshot_bytes';
+    return null;
+  }
+  return null;
 }
 
 /** Authoritative Core-side NanoHost object exchange engine (R2, R3, R4, R11). */
@@ -673,6 +705,8 @@ export interface NanoHostObjectExchange {
   ): Promise<void>;
   /** Registers a domain consumer invoked idempotently when statuses for `kind` arrive. */
   registerStatusConsumer(kind: HostDesiredObject['kind'], consumer: HostObjectStatusConsumer): void;
+  /** Subscribes to desired-object commit notifications (e.g., object forget / sync completion). */
+  subscribeDesiredCommits(listener: () => void): () => void;
   /** Durably inserts or monotonically advances one desired object in `core.sqlite` (public `run` / `absent` only). */
   upsertDesiredObject(
     targetId: string,
@@ -1105,7 +1139,9 @@ export function createNanoHostObjectExchange(
           }
         }
         if (error instanceof OperationError || error instanceof StorageOperationRefusalError) {
+          const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
           throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+            waitableBoundKind,
             cause: error,
           });
         }
@@ -1141,12 +1177,27 @@ export function createNanoHostObjectExchange(
 
   function translateRefusal(error: unknown): never {
     if (error instanceof NanoHostDesiredObjectsRefusal) {
+      const waitableBoundKind =
+        error.code === 'nanohost_object_set_bound_exceeded' &&
+        (error.boundKind === 'object_count' || error.boundKind === 'snapshot_bytes')
+          ? error.boundKind
+          : undefined;
       throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+        waitableBoundKind,
         cause: error,
       });
     }
-    if (error instanceof OperationError || error instanceof StorageOperationRefusalError) {
+    if (error instanceof StorageOperationRefusalError) {
+      const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
       throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+        waitableBoundKind,
+        cause: error,
+      });
+    }
+    if (error instanceof OperationError) {
+      const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
+      throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+        waitableBoundKind,
         cause: error,
       });
     }
@@ -2667,16 +2718,13 @@ export function createNanoHostObjectExchange(
         }
       );
     } catch (error) {
-      if (
-        isProvedNotCommittedStorageError(error) ||
-        (error instanceof NanoHostObjectExchangeError &&
-          error.code === 'nanohost_object_set_bound_exceeded')
-      ) {
+      const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
+      if (isProvedNotCommittedStorageError(error) || waitableBoundKind !== undefined) {
         throw new NanoHostEffectNotEnqueuedError(
           request.operation,
           request.objectId,
           (error as NanoHostObjectExchangeError).message,
-          { cause: error }
+          { waitableBoundKind, cause: error }
         );
       }
       throw error;
@@ -2915,18 +2963,20 @@ export function createNanoHostObjectExchange(
         status: committedStatusOf(reply.record),
       };
     } catch (error) {
+      const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
       if (
         isProvedNotCommittedStorageError(error) ||
+        waitableBoundKind !== undefined ||
         (error instanceof NanoHostObjectExchangeError &&
           (error.code === 'sandbox_allocation_authority_closed' ||
-            error.code === 'nanohost_object_set_bound_exceeded' ||
+            error.code === 'nanohost_object_payload_too_large' ||
             error.message.includes('Sandbox allocation authority')))
       ) {
         throw new NanoHostEffectNotEnqueuedError(
           'sandbox.create',
           spec.createRequestId,
           (error as NanoHostObjectExchangeError).message,
-          { cause: error }
+          { waitableBoundKind, cause: error }
         );
       }
       throw error;
@@ -3716,16 +3766,13 @@ export function createNanoHostObjectExchange(
         }
       );
     } catch (error) {
-      if (
-        isProvedNotCommittedStorageError(error) ||
-        (error instanceof NanoHostObjectExchangeError &&
-          error.code === 'nanohost_object_set_bound_exceeded')
-      ) {
+      const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
+      if (isProvedNotCommittedStorageError(error) || waitableBoundKind !== undefined) {
         throw new NanoHostEffectNotEnqueuedError(
           frozen.operation,
           frozen.objectId,
           (error as NanoHostObjectExchangeError).message,
-          { cause: error }
+          { waitableBoundKind, cause: error }
         );
       }
       throw error;
@@ -4007,6 +4054,15 @@ export function createNanoHostObjectExchange(
       };
     } catch (error) {
       releaseEphemeralTransferStream(frozen.objectId);
+      const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
+      if (isProvedNotCommittedStorageError(error) || waitableBoundKind !== undefined) {
+        throw new NanoHostEffectNotEnqueuedError(
+          frozen.operation,
+          frozen.objectId,
+          (error as NanoHostObjectExchangeError).message,
+          { waitableBoundKind, cause: error }
+        );
+      }
       throw error;
     }
   }
@@ -4219,6 +4275,7 @@ export function createNanoHostObjectExchange(
     readTransferObjectStatus,
     withdrawTransferObject,
     runTransferObject,
+    subscribeDesiredCommits,
     createNodeDriver,
   };
 }

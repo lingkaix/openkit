@@ -2,12 +2,15 @@
 export interface OperationErrorOptions extends ErrorOptions {
   readonly details?: unknown;
   readonly path?: string[];
+  /** Internal closed storage diagnostic check name (never projected to public callers). */
+  readonly storageCheck?: string | undefined;
 }
 
 /** The single transport-neutral classified operation failure; status conveys no retry or rollback promise. */
 export class OperationError extends Error {
   readonly details: unknown;
   readonly path: string[] | undefined;
+  readonly storageCheck: string | undefined;
 
   constructor(
     readonly code: string,
@@ -21,6 +24,7 @@ export class OperationError extends Error {
     this.name = 'OperationError';
     this.details = options.details;
     this.path = options.path;
+    this.storageCheck = options.storageCheck;
   }
 }
 

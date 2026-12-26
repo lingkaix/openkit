@@ -231,18 +231,32 @@ export type ControlNanoHostDesiredObjectsResult = z.infer<
 
 /** Typed domain refusal from the durable desired-object owner (R2, DA-4). */
 export class NanoHostDesiredObjectsRefusal extends Error {
+  public readonly boundKind?:
+    | 'object_count'
+    | 'snapshot_bytes'
+    | 'single_object_too_large'
+    | undefined;
+
   public constructor(
     public readonly code:
       | 'nanohost_object_set_bound_exceeded'
+      | 'nanohost_object_payload_too_large'
       | 'nanohost_object_spec_conflict'
       | 'nanohost_object_sync_rejected'
       | 'nanohost_object_protocol_fault',
     message: string,
-    public readonly status: 409 | 400 = 409,
-    options?: ErrorOptions
+    public readonly status: 409 | 400 | 413 = 409,
+    options?: ErrorOptions & {
+      readonly boundKind?:
+        | 'object_count'
+        | 'snapshot_bytes'
+        | 'single_object_too_large'
+        | undefined;
+    }
   ) {
     super(message, options);
     this.name = 'NanoHostDesiredObjectsRefusal';
+    this.boundKind = options?.boundKind;
   }
 }
 

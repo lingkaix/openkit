@@ -1,3 +1,4 @@
+import { waitableCapacityRefusalKind } from './nanohost-object-exchange.js';
 import type { WorkerStorageInspector } from './worker-environment-runtime-effects.js';
 import {
   type WorkerStorageBinding,
@@ -51,6 +52,7 @@ export async function inspectWorkerStorageForReuse(
       authorize: request.authorize,
       signal: request.signal,
     }).catch((cause: unknown) => {
+      if (waitableCapacityRefusalKind(cause) !== null) throw cause;
       throw refused('The Host did not say what it has of the storage of this Thread.', cause);
     });
     if (found.state === 'conflicted' && attachment !== attachments.at(-1)) continue;
