@@ -24,6 +24,7 @@ import {
   createKnowledgeReviewAttentionSource,
   reviewRequiredPagesIn,
 } from '../knowledge/workspace-knowledge-service.js';
+import { callableOperations } from '../operation-admission.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
@@ -50,14 +51,22 @@ export function createKnowledgeModule(
   const attention: AttentionSource = async (request) => {
     const { workspaceId, context, threadIds } = request;
     const workspaceRows = await workspaceAttention(request);
-    if (threadIds !== undefined || context.caller.kind !== 'user') return workspaceRows;
+    if (threadIds !== undefined || context.kind !== 'public' || context.caller.kind !== 'user') {
+      return workspaceRows;
+    }
     const personalWorkspaceId = resolveWorkspaceAuthoritySnapshot(services.dataRoot)?.users[
       context.caller.userId
     ]?.personalWorkspaceId;
     if (personalWorkspaceId !== workspaceId) return workspaceRows;
+    const readable = await callableOperations(services.admission, context, [
+      'memory.proposal.read',
+      'knowledge.server.proposal.read',
+    ]);
     const [memoryRows, serverRows] = await Promise.all([
-      listUserMemoryAttentionRowsAsync(services.dataRoot, workspaceId, context),
-      context.caller.isDeploymentAdministrator
+      readable.has('memory.proposal.read')
+        ? listUserMemoryAttentionRowsAsync(services.dataRoot, workspaceId, context)
+        : Promise.resolve([]),
+      readable.has('knowledge.server.proposal.read')
         ? listServerKnowledgeAttentionRowsAsync(services.dataRoot, workspaceId, context)
         : Promise.resolve([]),
     ]);

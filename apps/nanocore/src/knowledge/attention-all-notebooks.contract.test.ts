@@ -49,9 +49,10 @@ const use = (name: string, input: object) => ({ toolCalls: [{ name, arguments: i
 
 async function findPersonalWorkspaceId(person: Person): Promise<string> {
   const list = ok(await core.call('workspace.list', {}, person.session)).items as Array<{
+    isOwner: boolean;
     workspace: { id: string; kind: string };
   }>;
-  return list.find((entry) => entry.workspace.kind === 'personal')!.workspace.id;
+  return list.find((entry) => entry.workspace.kind === 'personal' && entry.isOwner)!.workspace.id;
 }
 
 function draftOnePageWithModel(
@@ -328,6 +329,251 @@ it('surfaces Workspace, User Memory, and Server Knowledge Proposals in the right
     ).items as Array<{ source: { type: string } }>
   ).filter((row) => row.source.type === 'knowledge');
   expect(adminPersonalAfter).toEqual([]);
+});
+
+it('hides Memory and Server Knowledge Proposals in attention.list from bearer Tokens that cannot read those proposals', async () => {
+  const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+
+  // 1. Create an open User Memory Proposal for the owner (non-admin) and an outside-agent bearer Token
+  // scoped to the owner's personal Workspace.
+  draftOnePageWithModel(
+    'token-hidden-owner-pref.md',
+    'Secret owner preference',
+    'Owner keeps private notes here.',
+    { kind: 'user', userId: team.owner.userId },
+    'Propose private owner memory preference.'
+  );
+  const ownerMemTold = ok(
+    await core.call(
+      'memory.tell',
+      {
+        workspaceId: ownerPersonalWorkspaceId,
+        content: 'Owner keeps private notes here.',
+        sources: [],
+      },
+      team.owner.session
+    )
+  );
+  expect(ownerMemTold.outcome).toBe('review-required');
+
+  const ownerAgentToken = ok(
+    await core.call(
+      'token.create',
+      {
+        scope: 'workspace',
+        workspaceIds: [ownerPersonalWorkspaceId],
+        ownerUserId: team.owner.userId,
+        forMcpClient: true,
+        expiresAt,
+      },
+      team.administrator.session
+    )
+  ).token as string;
+  const ownerAgentAuth = { authorization: `Bearer ${ownerAgentToken}` };
+
+  // Same person, same open Memory Proposal: session sees it; outside-agent Token cannot call
+  // memory.proposal.read and sees no Memory Proposal row (nor any omission sign).
+  const ownerSessionRows = (
+    ok(
+      await core.call(
+        'attention.list',
+        { workspaceId: ownerPersonalWorkspaceId },
+        team.owner.session
+      )
+    ).items as Array<{ source: { type: string; knowledgeProposalId?: string } }>
+  ).filter((row) => row.source.type === 'knowledge');
+  expect(ownerSessionRows.map((row) => row.source.knowledgeProposalId)).toContain(
+    ownerMemTold.proposalId
+  );
+
+  const ownerTokenResponse = ok(
+    await core.call('attention.list', { workspaceId: ownerPersonalWorkspaceId }, ownerAgentAuth)
+  );
+  const ownerTokenRows = (
+    ownerTokenResponse.items as Array<{
+      title?: string;
+      summary?: string;
+      source: { type: string; knowledgeProposalId?: string };
+    }>
+  ).filter((row) => row.source.type === 'knowledge');
+  expect(ownerTokenRows).toEqual([]);
+  expect(JSON.stringify(ownerTokenResponse)).not.toContain('Secret owner preference');
+  expect(JSON.stringify(ownerTokenResponse)).not.toContain(
+    'Propose private owner memory preference.'
+  );
+
+  // 2. Create an open Server Knowledge Proposal and an open Memory Proposal for the administrator,
+  // plus a Workspace Proposal on the administrator's personal Workspace, and an outside-agent
+  // bearer Token scoped to the administrator's personal Workspace.
+  draftOnePageWithModel(
+    'token-hidden-admin-pref.md',
+    'Secret admin preference',
+    'Admin keeps private preference here.',
+    { kind: 'user', userId: team.administrator.userId },
+    'Propose private admin memory preference.'
+  );
+  const adminMemTold = ok(
+    await core.call(
+      'memory.tell',
+      {
+        workspaceId: adminPersonalWorkspaceId,
+        content: 'Admin keeps private preference here.',
+        sources: [],
+      },
+      team.administrator.session
+    )
+  );
+  expect(adminMemTold.outcome).toBe('review-required');
+
+  draftOnePageWithModel(
+    'token-hidden-server-rule.md',
+    'Secret server rule',
+    'Server maintains internal schedule.',
+    { kind: 'server' },
+    'Propose internal server deployment rule.'
+  );
+  const serverTold = ok(
+    await core.call(
+      'knowledge.server.tell',
+      { content: 'Server maintains internal schedule.', sources: [] },
+      team.administrator.session
+    )
+  );
+  expect(serverTold.outcome).toBe('review-required');
+
+  draftOnePageWithModel(
+    'personal-ws-note.md',
+    'Personal workspace guide',
+    'Workspace note visible to workspace token.',
+    { kind: 'workspace', workspaceId: adminPersonalWorkspaceId },
+    'Propose personal workspace guide.'
+  );
+  const adminPersonalWsTold = ok(
+    await core.call(
+      'knowledge.tell',
+      {
+        workspaceId: adminPersonalWorkspaceId,
+        content: 'Workspace note visible to workspace token.',
+        sources: [],
+      },
+      team.administrator.session
+    )
+  );
+  expect(adminPersonalWsTold.outcome).toBe('review-required');
+
+  const adminAgentToken = ok(
+    await core.call(
+      'token.create',
+      {
+        scope: 'workspace',
+        workspaceIds: [adminPersonalWorkspaceId],
+        ownerUserId: team.administrator.userId,
+        forMcpClient: true,
+        expiresAt,
+      },
+      team.administrator.session
+    )
+  ).token as string;
+  const adminAgentAuth = { authorization: `Bearer ${adminAgentToken}` };
+
+  // Session sees Workspace, Memory, and Server Proposals.
+  const adminSessionRows = (
+    ok(
+      await core.call(
+        'attention.list',
+        { workspaceId: adminPersonalWorkspaceId },
+        team.administrator.session
+      )
+    ).items as Array<{ source: { type: string; knowledgeProposalId?: string } }>
+  ).filter((row) => row.source.type === 'knowledge');
+  expect(adminSessionRows.map((row) => row.source.knowledgeProposalId).sort()).toEqual(
+    [adminPersonalWsTold.proposalId, adminMemTold.proposalId, serverTold.proposalId].sort()
+  );
+
+  // Outside-agent Workspace bearer Token sees ONLY the Workspace Proposal — zero Memory or Server rows!
+  const adminTokenResponse = ok(
+    await core.call('attention.list', { workspaceId: adminPersonalWorkspaceId }, adminAgentAuth)
+  );
+  const adminTokenRows = (
+    adminTokenResponse.items as Array<{ source: { type: string; knowledgeProposalId?: string } }>
+  ).filter((row) => row.source.type === 'knowledge');
+  expect(adminTokenRows.map((row) => row.source.knowledgeProposalId)).toEqual([
+    adminPersonalWsTold.proposalId,
+  ]);
+  expect(JSON.stringify(adminTokenResponse)).not.toContain('Secret admin preference');
+  expect(JSON.stringify(adminTokenResponse)).not.toContain('Secret server rule');
+  expect(JSON.stringify(adminTokenResponse)).not.toContain(
+    'Propose internal server deployment rule.'
+  );
+
+  // Positive control: a server-admin bearer Token CAN call memory.proposal.read and
+  // knowledge.server.proposal.read, so it sees all three proposals on the admin's personal Workspace.
+  const serverAdminToken = ok(
+    await core.call(
+      'token.create',
+      {
+        scope: 'server-admin',
+        ownerUserId: team.administrator.userId,
+        expiresAt,
+      },
+      team.administrator.session
+    )
+  ).token as string;
+  const serverAdminRows = (
+    ok(
+      await core.call(
+        'attention.list',
+        { workspaceId: adminPersonalWorkspaceId },
+        { authorization: `Bearer ${serverAdminToken}` }
+      )
+    ).items as Array<{ source: { type: string; knowledgeProposalId?: string } }>
+  ).filter((row) => row.source.type === 'knowledge');
+  expect(serverAdminRows.map((row) => row.source.knowledgeProposalId).sort()).toEqual(
+    [adminPersonalWsTold.proposalId, adminMemTold.proposalId, serverTold.proposalId].sort()
+  );
+
+  // Clean up proposals so the damaged-store test below starts with a clean slate.
+  for (const [op, proposalId, candidateRevision, auth] of [
+    [
+      'memory.proposal.decide',
+      ownerMemTold.proposalId,
+      ownerMemTold.candidateRevision,
+      team.owner.session,
+    ],
+    [
+      'memory.proposal.decide',
+      adminMemTold.proposalId,
+      adminMemTold.candidateRevision,
+      team.administrator.session,
+    ],
+    [
+      'knowledge.server.proposal.decide',
+      serverTold.proposalId,
+      serverTold.candidateRevision,
+      team.administrator.session,
+    ],
+    [
+      'knowledge.proposal.decide',
+      adminPersonalWsTold.proposalId,
+      adminPersonalWsTold.candidateRevision,
+      team.administrator.session,
+    ],
+  ] as const) {
+    ok(
+      await core.call(
+        op,
+        op === 'knowledge.proposal.decide'
+          ? {
+              workspaceId: adminPersonalWorkspaceId,
+              proposalId,
+              candidateRevision,
+              decision: 'rejected',
+            }
+          : { proposalId, candidateRevision, decision: 'rejected' },
+        auth
+      )
+    );
+  }
 });
 
 it('keeps an administrator personal Workspace attention.list working when Server Knowledge storage is damaged', async () => {
