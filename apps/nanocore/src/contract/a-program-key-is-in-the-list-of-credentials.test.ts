@@ -12,6 +12,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { issueToken } from '../test-support/outside-agent.js';
 import { startProgram } from '../test-support/outside-program.js';
 
 type Listed = OperationOutput<'credential.list'>;
@@ -91,6 +92,29 @@ it('is shown to nobody who cannot manage its connection, and they cannot end it'
   expect((await end(core, member, shared.id)).status).toBe(403);
   await startProgram(core, own.key);
   await startProgram(core, shared.key);
+});
+
+it('is ended only by a signed-in person, while the Token of an administrator can remove the connection', async () => {
+  const core = await start();
+  const { administrator } = team;
+  const { id, key } = await add(core, administrator, { kind: 'server' });
+  const callerOf = async (scope: 'user' | 'server-admin') => {
+    const { token } = await issueToken(core, administrator, administrator, { scope });
+    return { ...administrator, session: { authorization: `Bearer ${token}` } };
+  };
+  const remove = ({ session }: Person) => core.call('channel.connection-remove', { id }, session);
+
+  const agent = await callerOf('user');
+  expect((await core.call('credential.list', {}, agent.session)).status).toBe(403);
+  expect((await end(core, agent, id)).status).toBe(403);
+  expect((await remove(agent)).status).toBe(403);
+
+  const caller = await callerOf('server-admin');
+  expect((await keysOf(core, caller)).map((item) => item.id)).toEqual([id]);
+  expect((await end(core, caller, id)).status).toBe(403);
+  const program = await startProgram(core, key);
+  ok(await remove(caller));
+  expect((await program.ask('next', { after: 0, outcome: null })).status).toBe(401);
 });
 
 it('leaves every other credential listed and revocable while the extension is down (A-IDN-12)', async () => {
