@@ -1,3 +1,4 @@
+import type { ActorRef } from '@openkit/protocol';
 import { z } from 'zod';
 import { bindStorageTxOwner } from '../storage/control-store.js';
 import {
@@ -17,7 +18,7 @@ import {
   type StoredGateRow,
   type StoredItemRow,
 } from '../storage/lifecycle-bindings-history.js';
-import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
+import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
 import { TurnStateSchema } from '../storage/retained-work-metadata-v1.js';
 import { readWorkerCheckpointInTx } from '../storage/worker-checkpoint-storage-ops.js';
 import { stopAgent, stopAgentEffects } from './agent-stop.js';
@@ -145,6 +146,7 @@ export function countUnfinishedWorkInTx(tx: StorageReadTx, workspaceId: string) 
 interface Drain {
   workspaceId: string;
   actorUserId: string;
+  actor?: ActorRef | undefined;
   reason: 'workspace-archived' | 'workspace-restored';
   checkedAt: number;
 }
@@ -231,13 +233,48 @@ export function archiveWorkEffects(reader: HistoryReader, input: Drain): Lifecyc
 export function settleWorkspaceWork(writer: HistoryWriter, input: Drain) {
   const { workspaceId, actorUserId, reason } = input;
   const restored = reason === 'workspace-restored';
+  const actor: ActorRef = input.actor ?? { kind: 'user' as const, id: actorUserId };
+  const endingActor =
+    actor.kind === 'user'
+      ? { kind: 'user' as const, id: actor.id }
+      : { kind: 'system' as const, id: actor.id };
+  if (restored) {
+    // On a restored snapshot no approved command or captured call is still executing; seal any
+    // claimed-without-disposition Gate as outcome-unknown so closeout finishes cleanly (A-STO-32).
+    const claimedGates = writer.tx.all<StoredGateRow>(
+      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+       WHERE claim = 'claimed' AND disposition IS NULL
+       ORDER BY created_at, request_id`
+    );
+    for (const gate of claimedGates) {
+      runObjectFactWrite(writer.tx, {
+        kind: 'fact',
+        object: 'Gate',
+        ownerModule: 'History',
+        subjectKey: { requestId: gate.request_id },
+        expectedVersion: gate.updated_at,
+        originalKey: `gate-restore-unknown:${gate.request_id}`,
+        recordOriginalCommit: false,
+        committedAt: writer.now,
+        decide: () => ({
+          authorized: true,
+          patch: {
+            claim: 'finished',
+            disposition: 'outcome-unknown',
+            dispositionReason: 'workspace-restored',
+            heldResultJson: null,
+            updatedAt: writer.now,
+          },
+        }),
+      });
+    }
+  }
   const turns = listUnfinishedTurnRows(writer.tx, writer.owner);
   const openAgents = agents(writer.tx, workspaceId);
   const closing = requests(writer, input);
-  const actor = { kind: 'user' as const, id: actorUserId };
   for (const { closed } of closing)
     for (const { gate, ends } of closed)
-      if (ends) endPendingGate(writer.tx, gate, { endingActor: actor, reason, now: writer.now });
+      if (ends) endPendingGate(writer.tx, gate, { endingActor, reason, now: writer.now });
   const deadline = new Date(Date.parse(writer.now) + 30000).toISOString();
   if (restored) {
     for (const { turn, state } of turns) {
@@ -287,16 +324,19 @@ export function settleWorkspaceWork(writer: HistoryWriter, input: Drain) {
 export function settleRestoredWork(
   writer: HistoryWriter,
   workspaceId: string,
-  actorUserId: string
+  actor: string | ActorRef
 ) {
   bindStorageTxOwner(writer.tx, {
     ownerModule: 'History',
     scope: 'workspace',
     allowedObjects: ['Turn', 'Item', 'Gate', 'Agent', 'Goal', 'Task'],
   });
+  const actorUserId = typeof actor === 'string' ? actor : actor.id;
+  const actorRef = typeof actor === 'string' ? undefined : actor;
   const ids = settleWorkspaceWork(writer, {
     workspaceId,
     actorUserId,
+    actor: actorRef,
     reason: 'workspace-restored',
     checkedAt: Date.parse(writer.now),
   });

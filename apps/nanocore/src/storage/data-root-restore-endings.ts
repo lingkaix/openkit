@@ -38,8 +38,11 @@ import {
   reconcileServerPolicyAdmissionsOnRestoreInTx,
 } from '../policy/policy-storage.js';
 import { validatePolicyDocument } from '../policy/statements.js';
+import { settleRestoredWork } from '../runtime/workspace-drain.js';
 import { writeFileAtomic } from './atomic-file-write.js';
+import { pauseRestoredAutomations } from './automation-storage-ops.js';
 import { DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
+import { settleRestoredSchedulerClaimsInTx } from './execution-turn-storage-ops.js';
 import {
   coreDbPath,
   readDataRootLayoutMarker,
@@ -103,6 +106,10 @@ export interface RestoreReconciliationCounts {
   readonly serverPolicyApplied: boolean;
   readonly updatedWorkspacePolicies: number;
   readonly restrictedDeletedWorkspacePolicies: number;
+  readonly settledRestoredTurns: number;
+  readonly settledSchedulerAttempts: number;
+  readonly cancelledSchedulerAdmissions: number;
+  readonly pausedAutomations: number;
 }
 
 /** Operator-visible reconciliation report returned alongside the restore result. */
@@ -966,6 +973,8 @@ export async function reconcileStagedRestoreEndings(input: {
         reconcileServerPolicyAdmissionsOnRestoreInTx(tx, presentServerPolicy.admissions);
       }
 
+      const schedulerResult = settleRestoredSchedulerClaimsInTx(tx, now);
+
       const activeUsers = tx.all<{ readonly id: string }>(
         "SELECT id FROM users WHERE status = 'active'"
       );
@@ -973,6 +982,7 @@ export async function reconcileStagedRestoreEndings(input: {
         betterAuthResult,
         tokenResult,
         channelResult,
+        schedulerResult,
         activeUserIds: new Set(activeUsers.map((row) => row.id)),
       };
     });
@@ -995,11 +1005,18 @@ export async function reconcileStagedRestoreEndings(input: {
         )
       : { endedHostEnrolments: 0, endedHostTokens: 0 };
 
-    // 4. Reconcile each non-deleted staged Workspace (memberships, invitations, Policy).
+    // 4. Reconcile each non-deleted staged Workspace (memberships, invitations, waiting work, schedules, Policy).
     let removedWorkspaceMembers = 0;
     let revokedWorkspaceInvitations = 0;
     let updatedWorkspacePolicies = 0;
     let restrictedDeletedWorkspacePolicies = 0;
+    let settledRestoredTurns = 0;
+    let pausedAutomations = 0;
+    const restoreSystemActor = {
+      kind: 'system' as const,
+      id: 'openkit-restore',
+      responsibleUserId: null,
+    };
 
     for (const stagedWs of stagedWorkspaces) {
       const wsId = stagedWs.workspace_id;
@@ -1008,45 +1025,74 @@ export async function reconcileStagedRestoreEndings(input: {
       const presentOwnerUserId = replacedWsRow?.owner_user_id ?? stagedWs.owner_user_id;
       const wsName = await readStagedWorkspaceName(input.stagingRoot, wsId);
       const wsLabel = wsName ? `Workspace "${wsName}" (${wsId})` : `Workspace ${wsId}`;
+      const stagedWsRoot = workspaceLiveDir(input.stagingRoot, wsId);
 
       if (stagedWs.active_db_generation !== null) {
         const stagedWsDbPath = workspaceGenerationPath(
-          workspaceLiveDir(input.stagingRoot, wsId),
+          stagedWsRoot,
           wsId,
           stagedWs.active_db_generation
         );
         if (existsSync(stagedWsDbPath)) {
           const wsResult = withStagedDatabaseWrite(stagedWsDbPath, 'workspace', (tx) => {
+            const paused = pauseRestoredAutomations(tx, nowIso);
             if (isDeleted) {
-              return reconcileWorkspaceMembershipOnRestoreInTx(tx, {
-                mode: 'deleted',
-                workspaceId: wsId,
-                presentOwnerUserId,
-                activeUserIds: coreOutcome.activeUserIds,
-                now,
-              });
+              return {
+                paused,
+                ...reconcileWorkspaceMembershipOnRestoreInTx(tx, {
+                  mode: 'deleted',
+                  workspaceId: wsId,
+                  presentOwnerUserId,
+                  activeUserIds: coreOutcome.activeUserIds,
+                  now,
+                }),
+              };
             }
             const membership = workspaceMemberships.get(wsId);
             if (membership && replacedCore) {
-              return reconcileWorkspaceMembershipOnRestoreInTx(tx, {
-                mode: 'compare',
-                workspaceId: wsId,
-                replaced: membership,
-                presentOwnerUserId,
-                activeUserIds: coreOutcome.activeUserIds,
-                now,
-              });
+              return {
+                paused,
+                ...reconcileWorkspaceMembershipOnRestoreInTx(tx, {
+                  mode: 'compare',
+                  workspaceId: wsId,
+                  replaced: membership,
+                  presentOwnerUserId,
+                  activeUserIds: coreOutcome.activeUserIds,
+                  now,
+                }),
+              };
             }
-            return reconcileWorkspaceMembershipOnRestoreInTx(tx, {
-              mode: 'unreadable-backup-accepted',
-              workspaceId: wsId,
-              presentOwnerUserId: replacedCore ? presentOwnerUserId : null,
-              activeUserIds: replacedCore ? coreOutcome.activeUserIds : null,
-              now,
-            });
+            return {
+              paused,
+              ...reconcileWorkspaceMembershipOnRestoreInTx(tx, {
+                mode: 'unreadable-backup-accepted',
+                workspaceId: wsId,
+                presentOwnerUserId: replacedCore ? presentOwnerUserId : null,
+                activeUserIds: replacedCore ? coreOutcome.activeUserIds : null,
+                now,
+              }),
+            };
           });
           removedWorkspaceMembers += wsResult.removedWorkspaceMembers;
           revokedWorkspaceInvitations += wsResult.revokedWorkspaceInvitations;
+          pausedAutomations += wsResult.paused;
+
+          // Settle captured open/queued Turns, Items, Gates, Agents, Goals, and Tasks in their own
+          // History-owned transaction so restored snapshots never re-launch old work (A-STO-32).
+          const settledIds = withStagedDatabaseWrite(stagedWsDbPath, 'workspace', (tx) =>
+            settleRestoredWork(
+              {
+                tx,
+                owner: { kind: 'workspace', workspaceId: wsId },
+                contentRoot: join(stagedWsRoot, 'evidence', 'backend'),
+                now: nowIso,
+                requestId: null,
+              },
+              wsId,
+              restoreSystemActor
+            )
+          );
+          settledRestoredTurns += settledIds.length;
         }
       }
 
@@ -1096,6 +1142,10 @@ export async function reconcileStagedRestoreEndings(input: {
       serverPolicyApplied,
       updatedWorkspacePolicies,
       restrictedDeletedWorkspacePolicies,
+      settledRestoredTurns,
+      settledSchedulerAttempts: coreOutcome.schedulerResult.settledSchedulerAttempts,
+      cancelledSchedulerAdmissions: coreOutcome.schedulerResult.cancelledSchedulerAdmissions,
+      pausedAutomations,
     };
 
     // 5. Record one Audit event in the restored Core database with backup ID, counts, and operator statement.

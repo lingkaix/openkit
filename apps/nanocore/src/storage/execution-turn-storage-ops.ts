@@ -2464,6 +2464,100 @@ export function closeAttemptRow(
   );
 }
 
+/**
+ * Settles all open scheduler execution attempts and queued admissions in a staged Core database
+ * before publishing a whole-deployment restore (`A-STO-32`). Accepted attempts record an unknown
+ * outcome; unaccepted attempts and queued admissions are cancelled so restored snapshots neither
+ * relaunch old work nor block fresh requests on those Threads.
+ */
+export function settleRestoredSchedulerClaimsInTx(
+  tx: StorageWriteTx,
+  now: Date
+): {
+  readonly settledSchedulerAttempts: number;
+  readonly cancelledSchedulerAdmissions: number;
+} {
+  const openAttempts = tx.all<{
+    readonly attemptId: string;
+    readonly queueEntryId: string;
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly launchId: string | null;
+    readonly disposition: string;
+  }>(
+    `SELECT attempt_id AS attemptId,
+            queue_entry_id AS queueEntryId,
+            workspace_id AS workspaceId,
+            thread_id AS threadId,
+            turn_id AS turnId,
+            launch_id AS launchId,
+            disposition
+     FROM scheduler_execution_attempts
+     WHERE phase <> 'closed'
+     ORDER BY created_at ASC, attempt_id ASC`
+  );
+
+  let cancelledSchedulerAdmissions = 0;
+  for (const row of openAttempts) {
+    if (row.disposition === 'accepted') {
+      tx.run(
+        `UPDATE scheduler_execution_attempts
+         SET disposition = 'unknown'
+         WHERE attempt_id = ? AND phase <> 'closed' AND disposition = 'accepted'`,
+        row.attemptId
+      );
+    }
+    closeAttemptRow(tx, row.attemptId, 'restored_from_snapshot');
+    const closeAuditId = deriveEntityId(
+      'aud',
+      canonicalJsonText({ kind: 'execution-attempt-closed', attemptId: row.attemptId })
+    );
+    if (
+      tx.get(`SELECT 1 FROM audit_events WHERE audit_event_id = ? LIMIT 1`, closeAuditId) ===
+      undefined
+    ) {
+      appendAuditEvent(
+        tx,
+        prepareAuditEvent({
+          auditEventId: closeAuditId,
+          workspaceId: row.workspaceId,
+          threadId: row.threadId,
+          turnId: row.turnId,
+          launchId: row.launchId,
+          category: 'system',
+          action: 'execution.attempt.closed',
+          resource: row.attemptId,
+          outcome: 'succeeded',
+          summary: `Closed execution attempt ${row.attemptId} (restored_from_snapshot).`,
+          now,
+        })
+      );
+    }
+    if (row.disposition === 'not_accepted') {
+      const updated = tx.run(
+        `UPDATE scheduler_admission_entries
+         SET status = 'cancelled', denial_reason = NULL
+         WHERE queue_entry_id = ? AND status IN ('queued', 'admitted')`,
+        row.queueEntryId
+      );
+      cancelledSchedulerAdmissions += updated.changes;
+    }
+  }
+
+  const remainingQueued = tx.run(
+    `UPDATE scheduler_admission_entries
+     SET status = 'cancelled', denial_reason = NULL
+     WHERE status = 'queued'`
+  );
+  cancelledSchedulerAdmissions += remainingQueued.changes;
+
+  return {
+    settledSchedulerAttempts: openAttempts.length,
+    cancelledSchedulerAdmissions,
+  };
+}
+
 function participantSubjectKey(row: ParticipantRow): SandboxParticipantSubjectKey {
   return {
     workspaceId: row.workspaceId,

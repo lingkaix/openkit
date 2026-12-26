@@ -624,12 +624,12 @@ describe('whole-deployment restore preserves access endings', () => {
           'A-KNW-28 allows whole-deployment restore to report mask loss without carrying masks.',
       },
       conversations: {
-        status: 'documented-exception',
-        reason: 'Settled by the next commit (AUDIT-SEAMS A1).',
+        status: 'invoked',
+        ownerSymbol: 'settleRestoredWork',
       },
       Automations: {
-        status: 'documented-exception',
-        reason: 'Paused by the next commit (AUDIT-SEAMS A3).',
+        status: 'invoked',
+        ownerSymbol: 'pauseRestoredAutomations',
       },
       catalog: {
         status: 'documented-exception',
