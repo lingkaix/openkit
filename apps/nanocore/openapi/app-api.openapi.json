@@ -22788,6 +22788,18 @@
                 "enabled": {
                   "type": "boolean"
                 },
+                "canManage": {
+                  "type": "boolean"
+                },
+                "ready": {
+                  "type": "boolean"
+                },
+                "input": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
                 "account": {
                   "anyOf": [
                     {
@@ -22824,11 +22836,70 @@
                 "program",
                 "owner",
                 "enabled",
+                "canManage",
+                "ready",
+                "input",
                 "account",
                 "problem",
                 "lastRequestAt"
               ],
               "additionalProperties": false
+            }
+          },
+          "connectionOwners": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "server"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "workspace"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "user"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
             }
           },
           "programs": {
@@ -22843,9 +22914,6 @@
                 "name": {
                   "type": "string",
                   "minLength": 1
-                },
-                "input": {
-                  "type": "boolean"
                 },
                 "fields": {
                   "type": "array",
@@ -22880,7 +22948,6 @@
               "required": [
                 "id",
                 "name",
-                "input",
                 "fields"
               ],
               "additionalProperties": false
@@ -22890,6 +22957,7 @@
         "required": [
           "channels",
           "connections",
+          "connectionOwners",
           "programs"
         ],
         "additionalProperties": false
@@ -23820,6 +23888,18 @@
               "enabled": {
                 "type": "boolean"
               },
+              "canManage": {
+                "type": "boolean"
+              },
+              "ready": {
+                "type": "boolean"
+              },
+              "input": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "account": {
                 "anyOf": [
                   {
@@ -23856,6 +23936,9 @@
               "program",
               "owner",
               "enabled",
+              "canManage",
+              "ready",
+              "input",
               "account",
               "problem",
               "lastRequestAt"
@@ -24028,6 +24111,18 @@
               "enabled": {
                 "type": "boolean"
               },
+              "canManage": {
+                "type": "boolean"
+              },
+              "ready": {
+                "type": "boolean"
+              },
+              "input": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
               "account": {
                 "anyOf": [
                   {
@@ -24064,6 +24159,9 @@
               "program",
               "owner",
               "enabled",
+              "canManage",
+              "ready",
+              "input",
               "account",
               "problem",
               "lastRequestAt"
@@ -24174,6 +24272,18 @@
           "enabled": {
             "type": "boolean"
           },
+          "canManage": {
+            "type": "boolean"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "input": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "account": {
             "anyOf": [
               {
@@ -24210,6 +24320,9 @@
           "program",
           "owner",
           "enabled",
+          "canManage",
+          "ready",
+          "input",
           "account",
           "problem",
           "lastRequestAt"
@@ -199002,5 +199115,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:863f850e2eb02c0fc9c4565ef8870c9778e94c7f7a96bef857f0fafd85875e4d"
+  "x-openkit-source-digest": "sha256:29531a048d075ef1177c13a08bce9b1e12aa2c265ba7d9f6290f229cae5240c9"
 }

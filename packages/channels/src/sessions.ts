@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   CHANNEL_PROTOCOL_VERSION,
   CHANNEL_TEXT_LIMIT,
@@ -7,6 +8,7 @@ import {
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { ChannelFiles } from './files.js';
 import type { Session } from './history.js';
+import type { Connection } from './records.js';
 
 type Params<M extends ChannelRequest['method']> = Extract<ChannelRequest, { method: M }>['params'];
 const timestamp = (now: number) => new Date(now).toISOString();
@@ -74,6 +76,28 @@ export class Sessions {
     this.seen.delete(session);
   }
 
+  private active(session: Session, now: number) {
+    const id = session.start.session;
+    return (
+      !session.end &&
+      session.report?.state !== 'stopped' &&
+      (this.waiting.has(id) || now - (this.seen.get(id) ?? now) < 90_000)
+    );
+  }
+
+  /** A last agreement describes the form even when no current session can accept a code. */
+  availability(connection: Connection, now: number) {
+    const last = this.files.history.last.get(connection.id);
+    const ready =
+      connection.enabled &&
+      connection.held === null &&
+      !!last &&
+      this.active(last, now) &&
+      (last.report?.state === 'ready' ||
+        (connection.program === 'own' && connection.account === null && last.report === undefined));
+    return { ready, input: last?.start.agreed.input ?? null };
+  }
+
   initialize(connection: string, params: Params<'initialize'>, now: number, assigned?: string) {
     const { session, replaces, capabilities } = params;
     if (assigned !== undefined && assigned !== session)
@@ -96,10 +120,7 @@ export class Sessions {
           data: { session: null, active: false },
         } as const;
       const last = previous.start.session;
-      const active =
-        !previous.end &&
-        previous.report?.state !== 'stopped' &&
-        (this.waiting.has(last) || now - (this.seen.get(last) ?? now) < 90_000);
+      const active = this.active(previous, now);
       return { code: -32002, message: 'session_exists', data: { session: last, active } } as const;
     }
     const agreed = {
@@ -132,6 +153,11 @@ export class Sessions {
     if (current.report?.report === report && current.report.digest === proof) return undefined;
     if (current.report?.state === 'stopped' || report <= (current.report?.report ?? 0))
       return conflict('report');
+    if (params.state === 'ready') {
+      if (!params.account.id)
+        return { code: -32602, message: 'Invalid params', data: { field: 'account.id' } };
+      this.bindAccount(current, params.account.id, now);
+    }
     if (state === 'stopped') {
       const error = recordResult(this.files, current, params, now);
       if (error) return error;
@@ -139,6 +165,34 @@ export class Sessions {
     this.files.append({ session, report, state, digest: proof, at: timestamp(now) });
     if (state === 'stopped') this.closeUnreported(current, now);
     return undefined;
+  }
+
+  /** Invalidate the old ends before recording ready. A repeat after an interrupted write is safe. */
+  private bindAccount(session: Session, account: string, now: number) {
+    const config = this.files.configuration;
+    const id = session.start.connection;
+    const connection = config.connections.find((c) => c.id === id);
+    if (!connection) throw new Error('Channel session has no connection');
+    if (connection.account === account) return;
+    this.closeUnreported(session, now);
+    this.files.configure(
+      {
+        ...config,
+        connections: config.connections.map((c) => (c.id === id ? { ...c, account } : c)),
+        channels: config.channels.map((c) =>
+          c.connection === id
+            ? {
+                ...c,
+                binding: randomUUID(),
+                outside: null,
+                state: 'waiting',
+                since: timestamp(now),
+              }
+            : c
+        ),
+      },
+      now
+    );
   }
 
   poll(connection: string, params: Params<'next'>, now: number): Session | ChannelError {

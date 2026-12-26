@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import type { Channel } from './records.js';
+import { type Channel, ChannelSchema } from './records.js';
 
 type Outside = NonNullable<Channel['outside']>;
 
@@ -22,9 +22,10 @@ export class Confirmations {
   private readonly pending = new Map<string, Proof>();
   private readonly sent = new Map<string, number[]>();
 
-  issue(channel: Channel, now: number, destination?: Outside) {
+  issue(channel: Channel, now: number, destination?: string) {
     if (channel.state !== 'waiting') throw new Error('Channel is not waiting for confirmation');
-    if (destination) {
+    if (destination !== undefined) {
+      if (!destination) throw new Error('A send-only confirmation needs a destination.');
       const recent = (this.sent.get(channel.owner) ?? []).filter((at) => at > now - 3_600_000);
       if (recent.length >= 5) throw new Error('Too many confirmation messages this hour');
       this.sent.set(channel.owner, [...recent, now]);
@@ -36,11 +37,12 @@ export class Confirmations {
       connection: channel.connection,
       code: `okc_${randomBytes(16).toString('base64url')}`,
       expires: now + 600_000,
-      direction: destination ? 'outgoing' : 'incoming',
-      outside: destination ?? null,
+      direction: destination === undefined ? 'incoming' : 'outgoing',
+      // A send-only program has one recipient identity, not a separate inbound sender.
+      outside: destination === undefined ? null : { place: destination, sender: destination },
     };
     this.pending.set(channel.id, proof);
-    return destination ? null : proof.code;
+    return proof.direction === 'incoming' ? proof.code : null;
   }
 
   /** An incoming code records a candidate, never authority. Its first sender cannot be replaced. */
@@ -54,7 +56,10 @@ export class Confirmations {
         proof.code !== text
       )
         continue;
-      proof.outside = outside;
+      // Only a pair that can become the stored end may occupy the first sender's place.
+      const candidate = ChannelSchema.shape.outside.unwrap().safeParse(outside);
+      if (!candidate.success) return false;
+      proof.outside = candidate.data;
       return true;
     }
     return false;
@@ -74,9 +79,10 @@ export class Confirmations {
     return undefined;
   }
 
+  /** The live sender or delivery destination. Neither is a confirmed end yet. */
   candidate(channel: Channel, now: number) {
-    const proof = this.current(channel, now);
-    return proof?.direction === 'incoming' ? proof.outside : null;
+    const outside = this.current(channel, now)?.outside;
+    return outside ? { ...outside } : null;
   }
 
   /** Read again on release so an expired, cancelled or replaced code cannot leave a waiting poll. */

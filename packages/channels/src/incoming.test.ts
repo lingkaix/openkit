@@ -5,10 +5,12 @@ import { mkdtempSync, readFileSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { channelList } from './channel-list.js';
 import { Confirmations } from './confirmation.js';
 import { ChannelFiles } from './files.js';
 import { Incoming } from './incoming.js';
 import type { Channel } from './records.js';
+import { Sessions } from './sessions.js';
 
 const now = Date.parse('2026-12-26T08:00:00Z');
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -155,6 +157,35 @@ it('keeps the recovery cutoff after two restarts for an input four minutes ahead
   expect([...reopened.replies.values()][0]?.text).toContain(iso(now + 300001));
 });
 
+it('answers a picture without words once per message, without starting work or losing a caption', async () => {
+  const { incoming, generation, submit, files } = setup();
+  for (const [id, text] of [
+    ['picture', ''],
+    ['blank', ' \n\t'],
+  ] as const) {
+    const image = { ...message, id, text };
+    expect(await incoming.receive('bot', image, now)).toEqual({});
+    expect(await incoming.receive('bot', { ...image, session: randomUUID() }, now)).toEqual({});
+  }
+  expect(submit).not.toHaveBeenCalled();
+  expect(generation).not.toHaveBeenCalled();
+  expect([...files.history.inputs.values()].map((input) => input.receipt.do)).toEqual([
+    'fixed',
+    'fixed',
+  ]);
+  expect([...incoming.replies.values()].map((reply) => reply.text)).toEqual([
+    'OpenKit reads only text. Send a message with words.',
+    'OpenKit reads only text. Send a message with words.',
+  ]);
+  expect(
+    await incoming.receive('bot', { ...message, id: 'picture', text: 'changed' }, now)
+  ).toMatchObject({ code: -32005 });
+  expect(
+    await incoming.receive('bot', { ...message, id: 'with-caption', text: 'Under a picture' }, now)
+  ).toEqual({});
+  expect(submit).toHaveBeenCalledOnce();
+});
+
 it('answers every oversized message from a confirmed sender, but limits strangers by place', async () => {
   const { incoming, submit } = setup();
   for (const sender of ['sender', 'stranger'])
@@ -205,6 +236,38 @@ it('keeps a fixed decision fixed, recovering it before a send but never after on
   copy.expire(now + 300001);
   expect(copy.replies.size).toBe(0);
 });
+
+it.each(['place', 'sender'])(
+  'keeps a challenge usable after an empty %s and lists only the valid reply',
+  async (field) => {
+    const { files, incoming, confirmations, submit } = setup();
+    const waiting: Channel = { ...channel, state: 'waiting', outside: null };
+    files.configure({ ...files.configuration, channels: [waiting] });
+    const list = () =>
+      channelList(
+        files.configuration,
+        confirmations,
+        {
+          userId: waiting.owner,
+          connectionOwners: [],
+          sessions: new Sessions(files, now),
+          channelStatus: () => ({ expiresAt: null, problem: null }),
+          connectionAccess: () => ({ kind: 'use' }),
+        },
+        now
+      );
+    const code = confirmations.issue(waiting, now);
+    if (!code) throw new Error('Expected incoming confirmation');
+    await incoming.receive('bot', { ...message, text: code, [field]: '' }, now);
+    expect(list().channels.map((row) => row.outside)).toEqual([null]);
+    await incoming.receive('bot', { ...message, id: 'valid-reply', text: code }, now);
+    const outside = list().channels[0]?.outside;
+    expect(outside).toEqual(channel.outside);
+    if (!outside) throw new Error('Missing valid candidate');
+    expect(confirmations.confirm(waiting, waiting.owner, outside, now)).toEqual(channel.outside);
+    expect(submit).not.toHaveBeenCalled();
+  }
+);
 
 it('does not submit a link code to an agent, even if a repeat comes after confirmation', async () => {
   const { incoming, confirmations, submit } = setup();

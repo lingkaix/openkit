@@ -22,7 +22,7 @@ type Submission = {
 };
 const later: ChannelError = { code: -32004, message: 'later', data: { retryAfterSeconds: 1 } };
 const conflict: ChannelError = { code: -32005, message: 'id_conflict', data: { field: 'id' } };
-const completed: Record<string, never> = {};
+const completed: { code?: never } = {};
 
 /** Only the short-lived reply is in memory. All sends, including these replies, need a claim. */
 export type FixedReply = {
@@ -121,26 +121,30 @@ export class Incoming {
       this.confirmations.receive(connection, { place, sender }, text, now);
       return completed;
     }
-    const tooLong = Array.from(text).length > CHANNEL_TEXT_LIMIT;
+    const textProblem =
+      Array.from(text).length > CHANNEL_TEXT_LIMIT
+        ? 'Your message is too long. Send at most 4,000 characters.'
+        : text.trim() === ''
+          ? 'OpenKit reads only text. Send a message with words.'
+          : null;
     const written = Date.parse(time);
     const recovery = this.files.workAfter;
     const beforeRecovery = recovery !== null && written < Date.parse(recovery);
     if (
       (original && original.do !== 'work') ||
       !target ||
-      tooLong ||
+      textProblem !== null ||
       beforeRecovery ||
       written < Date.parse(target.since)
     ) {
       if (original?.do === 'work') return unknown();
       if (!original) this.files.append({ in: key, digest, do: 'fixed', state: 'arrived', at });
       const route = `${connection}/${place}`;
-      const knownLongText = tooLong && channels.length > 0;
-      if (knownLongText || (this.recent.get(route) ?? 0) <= now) {
-        if (!knownLongText) this.recent.set(route, now + 3_600_000);
-        if (knownLongText) reply('Your message is too long. Send at most 4,000 characters.');
-        else if (!target)
-          reply('This place is not connected to an agent. Open My channels in the App.');
+      if (textProblem && channels.length > 0) {
+        reply(textProblem);
+      } else if ((this.recent.get(route) ?? 0) <= now) {
+        this.recent.set(route, now + 3_600_000);
+        if (!target) reply('This place is not connected to an agent. Open My channels in the App.');
         else if (beforeRecovery) reply(`Please send this again after ${recovery}.`);
         else reply('This message predates the current Channel. Send it again to start work.');
       }
