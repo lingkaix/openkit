@@ -6,6 +6,7 @@ import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { isMainThread } from 'node:worker_threads';
 
 const INTERVAL_MS = 1;
+const MAX_NESTING = 32;
 const socketPath = process.env.OPENKIT_MAIN_LOOP_PROBE;
 if (isMainThread && socketPath) {
   const histogram = monitorEventLoopDelay({ resolution: INTERVAL_MS });
@@ -13,28 +14,25 @@ if (isMainThread && socketPath) {
   const causes = [];
   let longestHoldMs = 0;
   let over1Ms = 0;
-  const starts = new Map();
+  // Tracking every promise until destroy adds garbage collection delays to the measurement.
+  const starts = new Float64Array(MAX_NESTING);
+  let depth = 0;
   const hook = createHook({
-    init(id, type) {
-      starts.set(id, { start: 0, type });
+    before() {
+      const index = depth++;
+      if (index < MAX_NESTING) starts[index] = performance.now();
     },
-    before(id) {
-      const record = starts.get(id);
-      if (record) record.start = performance.now();
-    },
-    after(id) {
-      const record = starts.get(id);
-      if (!record?.start) return;
-      const durationMs = performance.now() - record.start;
+    after() {
+      if (depth === 0) return;
+      const index = --depth;
+      if (index >= MAX_NESTING) return;
+      const durationMs = performance.now() - starts[index];
       if (durationMs > longestHoldMs) longestHoldMs = durationMs;
       if (durationMs <= INTERVAL_MS) return;
       over1Ms += 1;
-      causes.push({ durationMs, kind: record.type });
+      causes.push({ durationMs, kind: 'callback' });
       causes.sort((a, b) => b.durationMs - a.durationMs);
       if (causes.length > 8) causes.length = 8;
-    },
-    destroy(id) {
-      starts.delete(id);
     },
   });
   hook.enable();

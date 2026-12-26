@@ -78,8 +78,17 @@ test('a member reads which App gets which entry, approves it, and sees that it w
     await expect(
       page.getByText('Run the Action add_feedback of the App "Team feedback"').first()
     ).toBeVisible({ timeout: 20_000 });
+    const review = page.getByRole('button', {
+      name: 'Review: Run the Action add_feedback of the App "Team feedback"',
+    });
+    if (await review.isVisible()) await review.click();
     await expect(page.getByText(/Keep the feedback of one member\./).first()).toBeVisible();
-    await expect(page.getByText(`Field "text": text "${text}"`)).toBeVisible();
+    await expect(page.getByRole('term').filter({ hasText: /^text$/ })).toBeVisible();
+    await expect(
+      page
+        .getByRole('definition')
+        .filter({ hasText: new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) })
+    ).toBeVisible();
     await expectNoHorizontalOverflow(page);
     await page.getByRole('button', { name: 'Approve', exact: true }).click();
     await page.getByRole('button', { name: 'Confirm approval' }).click();

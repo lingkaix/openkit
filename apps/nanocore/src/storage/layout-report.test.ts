@@ -53,13 +53,18 @@ describe('storage layout report', () => {
         'workspace_0000_baseline',
         'workspace_0001_scope_owner_guards_and_drop_unused',
         'workspace_0002_vault_use_stop_requested_at',
+        'workspace_0003_permission_decision_evaluated_rules',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
         'core_0001_scope_owner_guards',
         'core_0002_vault_use_stop_requested_at',
+        'core_0003_permission_decision_evaluated_rules',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
+      expect(report.serverDb.appliedMigrations).not.toContain(
+        'workspace_0003_permission_decision_evaluated_rules'
+      );
       expect(workspace.sqlite.serialize().equals(before)).toBe(true);
     } finally {
       workspace.sqlite.close();
@@ -88,6 +93,7 @@ describe('storage layout report', () => {
         'core_0000_baseline',
         'core_0001_scope_owner_guards',
         'core_0002_vault_use_stop_requested_at',
+        'core_0003_permission_decision_evaluated_rules',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([
@@ -95,7 +101,11 @@ describe('storage layout report', () => {
             userId: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
             userDb: expect.objectContaining({
               exists: true,
-              appliedMigrations: ['user_0000_baseline', 'user_0001_scope_owner_guards'],
+              appliedMigrations: [
+                'user_0000_baseline',
+                'user_0001_scope_owner_guards',
+                'user_0002_permission_decision_evaluated_rules',
+              ],
             }),
           },
         ])
@@ -110,6 +120,7 @@ describe('storage layout report', () => {
               'workspace_0000_baseline',
               'workspace_0001_scope_owner_guards_and_drop_unused',
               'workspace_0002_vault_use_stop_requested_at',
+              'workspace_0003_permission_decision_evaluated_rules',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),

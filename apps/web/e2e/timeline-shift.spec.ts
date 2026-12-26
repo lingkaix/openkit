@@ -1,5 +1,11 @@
+import { createCoreClient } from '@openkit/core-client';
 import { expect, type Page, test } from '@playwright/test';
-import { startIsolatedWebStack } from './_lib/servers.js';
+import {
+  ownerCookie,
+  signInStandInOwner,
+  startIsolatedWebStack,
+  startWorkerWebStack,
+} from './_lib/servers.js';
 
 /** Records layout shift for the next document, ignoring shifts caused by input. */
 async function armLayoutShift(page: Page) {
@@ -45,5 +51,111 @@ test('keeps first load and a short stream within the shift budget', async ({ pag
     expect(await layoutShift(page)).toBeLessThanOrEqual(0.05);
   } finally {
     await stack.stop();
+  }
+});
+
+async function phonePositions(page: Page) {
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      )
+  );
+  const position = (selector: string) =>
+    page.locator(selector).evaluate((node) => {
+      const { x, y } = node.getBoundingClientRect();
+      return { x, y };
+    });
+  return {
+    latest: await position('button[aria-keyshortcuts="Control+Shift+2"]'),
+    help: await position('button[aria-keyshortcuts="Control+Shift+5"]'),
+    timeline: await position('.ok-timeline'),
+    run: await position('article[data-timeline-entry]'),
+  };
+}
+
+// U8: delay the initial receipt until the answer paints. Then deliver the navigation count and the refreshed Item receipts in both orders.
+test.describe('Phone read receipts', () => {
+  test.use({ hasTouch: true, isMobile: true });
+  for (const last of ['conversation.navigation', 'thread.read-state']) {
+    test(`phone keeps the Timeline still when ${last} settles last`, async ({ page }) => {
+      test.setTimeout(180_000);
+      const stack = await startWorkerWebStack();
+      const read = Promise.withResolvers<void>();
+      const mark = Promise.withResolvers<void>();
+      const refresh = Promise.withResolvers<void>();
+      try {
+        const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
+        const workspaceId = stack.demo?.workspaceId;
+        if (!workspaceId) throw new Error('The Worker fixture requires its Demo Workspace.');
+        const thread = await client.operations['thread.create']({
+          workspaceId,
+          name: 'Phone receipt layout',
+          visibility: 'workspace',
+        });
+        await page.setViewportSize({ width: 360, height: 800 });
+        await signInStandInOwner(stack, page);
+        await armLayoutShift(page);
+        await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
+        await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible();
+        await page.route('**/api/app/operations/thread.read-state', async (route) => {
+          await read.promise;
+          await route.continue();
+        });
+        await page.route('**/api/app/operations/thread.mark-read', async (route) => {
+          await mark.promise;
+          await route.continue();
+        });
+        await client.operations['turn.start']({
+          workspaceId,
+          threadId: thread.id,
+          agentId: 'agent_codex_host',
+          modelId: 'smart',
+          input: 'Prepare a deterministic plan.',
+        });
+        const answer = page.getByRole('article').getByText('The work is done.', { exact: true });
+        const jump = page.getByRole('button', { name: 'New since you were here', exact: true });
+        const action = page.getByRole('button', { name: 'Mark read', exact: true });
+        const allRead = page.getByText('All replies read', { exact: true });
+        await expect(answer).toBeVisible({ timeout: 60_000 });
+        await expect(jump).toBeHidden();
+        const initial = await phonePositions(page);
+        read.resolve();
+        await expect(jump).toBeVisible();
+        await expect(action).toBeVisible();
+        await expect(page.getByText('1 unread reply', { exact: true })).toBeVisible();
+        const unread = await phonePositions(page);
+        await page.route(`**/api/app/operations/${last}`, async (route) => {
+          await refresh.promise;
+          await route.continue();
+        });
+        mark.resolve();
+        if (last === 'conversation.navigation') {
+          await expect(jump).toBeHidden();
+          await expect(allRead).toBeHidden();
+        } else {
+          await expect(allRead).toBeVisible();
+          await expect(jump).toBeVisible();
+        }
+        const partial = await phonePositions(page);
+        refresh.resolve();
+        await expect(allRead).toBeVisible();
+        await expect(jump).toBeHidden();
+        await expect(action).toBeHidden();
+        await expect(answer).toBeVisible();
+        const settled = await phonePositions(page);
+        const cls = await layoutShift(page);
+        console.log(JSON.stringify({ last, initial, unread, partial, settled, cls }));
+        expect(cls).toBeLessThanOrEqual(0.05);
+        expect(unread).toEqual(initial);
+        expect(partial).toEqual(initial);
+        expect(settled).toEqual(initial);
+      } finally {
+        read.resolve();
+        mark.resolve();
+        refresh.resolve();
+        await stack.stop();
+      }
+    });
   }
 });

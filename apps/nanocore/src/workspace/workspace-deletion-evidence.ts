@@ -204,6 +204,7 @@ function readClosureWorkspaceRecords(workspaceSqlite: WorkspaceDb['sqlite'], wor
           reason_code,
           enforcement_point,
           mediation_json,
+          evaluated_rules_json,
           required_approval_kind,
           approval_id,
           audit_event_id,

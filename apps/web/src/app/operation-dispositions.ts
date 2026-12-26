@@ -242,7 +242,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'thread.update', disposition: { kind: 'live', surface: 'thread' } },
   { key: 'token.my-admin-default', disposition: { kind: 'live', surface: 'my-admin-access' } },
   { key: 'token.my-admin-list', disposition: { kind: 'live', surface: 'my-admin-access' } },
-  { key: 'turn.feedback', disposition: { kind: 'live', surface: 'thread' } },
+  { key: 'turn.feedback', disposition: { kind: 'roadmap', issue: 1133 } },
   { key: 'turn.interrupt', disposition: { kind: 'live', surface: 'thread' } },
   { key: 'turn.read', disposition: { kind: 'live', surface: 'thread' } },
   { key: 'turn.start', disposition: { kind: 'roadmap', issue: 954 } },

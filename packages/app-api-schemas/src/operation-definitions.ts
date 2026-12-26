@@ -1,5 +1,6 @@
 import {
   PolicyPermissionV1Schema,
+  PolicyScopeV1Schema,
   PolicyWriteOutcomeV1Schema,
   PolicyWriteProposalV1Schema,
   ThreadIdSchema,
@@ -284,7 +285,7 @@ export const GoalTaskPolicyWriteInputSchema = z
       .object({
         id: PolicyPermissionV1Schema.shape.id,
         effect: PolicyPermissionV1Schema.shape.effect.exclude(['require_approval']),
-        scope: PolicyPermissionV1Schema.shape.scope,
+        scope: PolicyScopeV1Schema,
         lifetime: PolicyPermissionV1Schema.shape.lifetime,
         rationale: PolicyWriteProposalV1Schema.shape.rationale,
       })

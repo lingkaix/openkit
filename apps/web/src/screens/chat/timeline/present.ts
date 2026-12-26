@@ -128,22 +128,23 @@ export function runFilesLabel({ fileCount, collectedFileCount = 0 }: StepStats):
 export function summaryLine(input: {
   actor: string;
   running: boolean;
+  status?: string;
   durationMs: number | null;
   stats: StepStats;
 }): string {
-  const pace =
-    input.durationMs == null
-      ? input.running
-        ? timelineCopy.statusRunning
-        : timelineCopy.statusCompleted
-      : `${input.running ? 'running' : 'worked'} ${formatRunDuration(input.durationMs)}`;
+  const pace = input.running
+    ? timelineCopy.statusRunning
+    : input.status === 'completed'
+      ? timelineCopy.statusCompleted
+      : input.status === 'pending'
+        ? timelineCopy.statusPending
+        : null;
   const commands = recordedCount(input.stats.failedCommandCount);
   return [
     input.actor,
     pace,
-    fillCopy(timelineCopy.stepsFold, { count: input.stats.stepCount }),
-    runFilesLabel(input.stats),
-    commands == null ? null : fillCopy(timelineCopy.commandsFailed, { count: commands }),
+    input.durationMs == null ? null : formatRunDuration(input.durationMs),
+    commands ? fillCopy(timelineCopy.commandsFailed, { count: commands }) : null,
   ]
     .filter((part) => part != null)
     .join(' · ');

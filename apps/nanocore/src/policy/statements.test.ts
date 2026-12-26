@@ -1,12 +1,14 @@
 import type { PolicyBindingV1, PolicyDocumentV1 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
+import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import { describe, expect, it } from 'vitest';
 import {
   preparePolicyDocument,
+  selectHumanActionConditions,
   selectHumanToolConditions,
   selectPolicyBindings,
   validatePolicyDocument,
 } from './statements.js';
+import { policyScopeContains } from './workspace-access.js';
 
 const userId = 'usr_00000000-0000-7000-8000-000000000001';
 const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
@@ -679,4 +681,207 @@ it('keeps stored vault.admin bindings valid and selectable for grant issuance an
       ],
     })
   ).toThrow(/registered action/);
+});
+
+describe('Policy groups in restrictions (sprint-access 4.2)', () => {
+  const userB = 'usr_00000000-0000-7000-8000-000000000002';
+  const userC = 'usr_00000000-0000-7000-8000-000000000003';
+  const serverAnchor = { owner: { kind: 'server' as const }, kind: 'server', id: 'server' };
+  const workspaceAnchor = {
+    owner: { kind: 'workspace' as const, workspaceId },
+    kind: 'workspace',
+    id: workspaceId,
+  };
+
+  it('refuses group subjects on user containers with a clear message and accepts Server, Workspace, Tool, and Action restrictions', () => {
+    const serverProhibit = {
+      id: 'srv-group-prohibit',
+      kind: 'permission' as const,
+      state: 'active' as const,
+      effect: 'prohibit' as const,
+      grant: { kind: 'ordinary' as const },
+      author: principal,
+      authority: { kind: 'human' as const, userId },
+      authoredAt: '2026-12-26T00:00:00.000Z',
+      lifetime: { anchor: serverAnchor },
+      scope: {
+        subjects: [{ kind: 'group' as const, id: 'contractors' }],
+        actions: ['workspace.write'],
+        resources: [{ kind: 'container' as const, container: workspaceAnchor }],
+      },
+    };
+    const toolRestrict = {
+      ...serverProhibit,
+      id: 'tool-group-approve',
+      effect: 'require_approval' as const,
+      lifetime: { anchor: workspaceAnchor },
+      scope: {
+        subjects: [{ kind: 'group' as const, id: 'contractors' }],
+        actions: ['tool.use'],
+        resources: [
+          { kind: 'mcp-tool' as const, workspaceId, serverId: 'issues', toolName: 'read' },
+        ],
+      },
+    };
+    const actionRestrict = {
+      ...serverProhibit,
+      id: 'action-group-approve',
+      effect: 'require_approval' as const,
+      lifetime: { anchor: workspaceAnchor },
+      scope: {
+        subjects: [{ kind: 'group' as const, id: 'contractors' }],
+        actions: ['action.execute'],
+        resources: [{ kind: 'container' as const, container: workspaceAnchor }],
+      },
+    };
+    const validDoc = validatePolicyDocument({
+      schemaVersion: 1,
+      groups: [{ id: 'contractors', members: [userB] }],
+      statements: [serverProhibit, toolRestrict, actionRestrict],
+    });
+    expect(validDoc.groups).toEqual([{ id: 'contractors', members: [userB] }]);
+
+    // User container with group subject is explicitly refused, naming accepted forms.
+    expect(() =>
+      validatePolicyDocument({
+        schemaVersion: 1,
+        groups: [{ id: 'contractors', members: [userB] }],
+        statements: [
+          {
+            ...serverProhibit,
+            scope: {
+              ...serverProhibit.scope,
+              resources: [
+                {
+                  kind: 'container',
+                  container: { owner: { kind: 'user', userId: userB }, kind: 'user', id: userB },
+                },
+              ],
+            },
+          },
+        ],
+      })
+    ).toThrow(/user-container restrictions.*Server and Workspace container prohibitions/);
+  });
+
+  it('treats member-only group edits as statement changes, updates effective digests, and evaluates Tool/Action conditions and scope containment via one owner', () => {
+    const statement = {
+      id: 'action-group-approve',
+      kind: 'permission' as const,
+      state: 'active' as const,
+      effect: 'require_approval' as const,
+      grant: { kind: 'ordinary' as const },
+      author: principal,
+      authority: { kind: 'human' as const, userId },
+      authoredAt: '2026-12-26T00:00:00.000Z',
+      lifetime: { anchor: workspaceAnchor },
+      scope: {
+        subjects: [{ kind: 'group' as const, id: 'contractors' }],
+        actions: ['action.execute'],
+        resources: [{ kind: 'container' as const, container: workspaceAnchor }],
+      },
+    };
+    const current: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      groups: [{ id: 'contractors', members: [userB] }],
+      statements: [statement],
+    };
+    // Member-only edit: exact same statement bytes, different group members.
+    const nextProposed: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      groups: [{ id: 'contractors', members: [userB, userC] }],
+      statements: [statement],
+    };
+    const prepared = preparePolicyDocument({
+      current,
+      proposed: nextProposed,
+      userId,
+      now: '2026-12-26T01:00:00.000Z',
+    });
+    expect(prepared.classification).toBe('widening');
+    expect(prepared.diff.changed).toEqual(['action-group-approve']);
+    expect(prepared.document.statements[0]?.authoredAt).toBe('2026-12-26T01:00:00.000Z');
+    expect(policyDigest(prepared.document)).not.toBe(policyDigest(current));
+    expect(effectivePolicyStatementDigest(statement, nextProposed)).not.toBe(
+      effectivePolicyStatementDigest(statement, current)
+    );
+
+    // Editing only an unreferenced group also never classifies as unchanged.
+    const unreferencedEdit = preparePolicyDocument({
+      current: { schemaVersion: 1, groups: [{ id: 'unused', members: [] }], statements: [] },
+      proposed: { schemaVersion: 1, groups: [{ id: 'unused', members: [userB] }], statements: [] },
+      userId,
+      now: '2026-12-26T01:00:00.000Z',
+    });
+    expect(unreferencedEdit.classification).toBe('widening');
+
+    // Action and Tool conditions match group members directly and via restrictingPrincipals.
+    expect(
+      selectHumanActionConditions({
+        document: prepared.document,
+        workspaceId,
+        userIds: [userC],
+        action: 'action.execute',
+      })
+    ).toHaveLength(1);
+    expect(
+      selectHumanActionConditions({
+        document: current,
+        workspaceId,
+        userIds: [userC],
+        action: 'action.execute',
+      })
+    ).toHaveLength(0);
+
+    const toolDoc: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      groups: [{ id: 'contractors', members: [userB] }],
+      statements: [
+        {
+          ...statement,
+          id: 'tool-group-prohibit',
+          effect: 'prohibit',
+          scope: {
+            subjects: [{ kind: 'group', id: 'contractors' }],
+            actions: ['tool.use'],
+            resources: [{ kind: 'mcp-tool', workspaceId, serverId: 'issues', toolName: 'read' }],
+          },
+        },
+      ],
+    };
+    expect(
+      selectHumanToolConditions({
+        document: toolDoc,
+        proposal: {
+          workspaceId,
+          serverId: 'issues',
+          toolName: 'read',
+          subject: {
+            ...proposal.subject,
+            principal: { kind: 'agent', id: 'worker-1' },
+            responsibleHumanId: userB,
+          },
+          restrictingPrincipals: [{ kind: 'human', id: userB }],
+        },
+      })
+    ).toHaveLength(1);
+
+    // Group-aware scope containment detects removing a member as weakening a restriction.
+    expect(
+      policyScopeContains(
+        statement.scope,
+        statement.scope,
+        [{ id: 'contractors', members: [userB, userC] }],
+        [{ id: 'contractors', members: [userB] }]
+      )
+    ).toBe(true);
+    expect(
+      policyScopeContains(
+        statement.scope,
+        statement.scope,
+        [{ id: 'contractors', members: [userB] }],
+        [{ id: 'contractors', members: [userB, userC] }]
+      )
+    ).toBe(false);
+  });
 });

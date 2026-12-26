@@ -445,6 +445,69 @@ async function thumb(locator: Locator) {
   expect(box!.width).toBeGreaterThanOrEqual(44);
 }
 
+test('reads the request, collapsed work and answer in order with one composer row', async ({
+  page,
+}) => {
+  const f = await open(page);
+  const request = page.getByText(f.humanText, { exact: true });
+  const steps = page.getByRole('button', { name: /^1 steps/ }).first();
+  const answer = page.getByText(CLAIM, { exact: true });
+  for (const width of [1280, 390, 360]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(steps).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.getByText('printf release-ready')).toBeHidden();
+    await expect
+      .poll(
+        async () =>
+          (await request.boundingBox())!.y < (await steps.boundingBox())!.y &&
+          (await steps.boundingBox())!.y < (await answer.boundingBox())!.y
+      )
+      .toBe(true);
+    const controls = [
+      page.getByRole('button', { name: 'Add artifact or upload attachment' }),
+      page.getByRole('button', { name: /Model/ }).last(),
+      page.getByRole('button', { name: 'Send message' }),
+    ];
+    await expect
+      .poll(async () => {
+        const centers = await Promise.all(
+          controls.map(async (control) => {
+            const box = await control.boundingBox();
+            return box && box.x >= 0 && box.x + box.width <= width
+              ? box.y + box.height / 2
+              : Number.NaN;
+          })
+        );
+        return Math.max(...centers) - Math.min(...centers);
+      })
+      .toBeLessThanOrEqual(1);
+  }
+  await steps.focus();
+  await page.keyboard.press('Enter');
+  const sheet = page.getByRole('dialog', { name: 'Steps', exact: true });
+  await expect(sheet.getByText('printf release-ready')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(steps).toBeFocused();
+});
+
+test('the phone shortcut reopens All activity after Escape returns to Summary', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const f = await open(page);
+  const summary = page.getByRole('button', { name: 'Timeline view: Summary' });
+  await summary.click();
+  await page.getByRole('menuitem', { name: 'All activity' }).click();
+  const sheet = page.getByRole('dialog', { name: 'Steps', exact: true });
+  await expect(sheet).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(sheet).toBeHidden();
+  await expect(summary).toBeVisible();
+  await page.keyboard.press('Control+Shift+4');
+  await expect(sheet.getByText('printf release-ready')).toBeVisible();
+  expect(f.faults).toEqual([]);
+});
+
 test('P6 two-deep Steps to Inspector Back and focus restoration', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 740 });
   const f = await open(page);

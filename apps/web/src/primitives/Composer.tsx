@@ -203,20 +203,14 @@ export interface ComposerProps {
     consequence: string;
     actionLabel: string;
   };
-  /**
-   * Phone run controls. The stop column keeps its box for the whole visit.
-   * `engaged: false` leaves that box in place without offering the control.
-   * Absent `engaged` means the control is offered. Task steer uses liveInput.
-   */
+  /** Phone-only controls for the current run. Task steering uses liveInput. */
   phoneRun?: {
-    steerReason?: string;
     stop?: {
       label: string;
       pending: boolean;
       consequence: string;
       waitReason: string;
       onStop: () => void;
-      engaged?: boolean;
     };
   };
 }
@@ -714,7 +708,7 @@ export function Composer({
     <form
       onSubmit={(event) => void submit(event)}
       aria-disabled={disabled}
-      className="relative flex flex-col rounded-ok-xl border border-border bg-card p-3 shadow-ok-card has-[textarea:focus-visible]:border-accent has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-solid has-[textarea:focus-visible]:outline-offset-2 has-[textarea:focus-visible]:outline-focus"
+      className="@container/composer relative flex min-w-0 flex-col rounded-ok-xl border border-border bg-card p-2 sm:p-3 has-[textarea:focus-visible]:border-accent has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-solid has-[textarea:focus-visible]:outline-offset-2 has-[textarea:focus-visible]:outline-focus"
     >
       <textarea
         ref={textareaRef}
@@ -730,9 +724,8 @@ export function Composer({
         onKeyDown={handleKeyDown}
         placeholder={disabledReason ?? placeholder}
         aria-label="Message"
-        rows={3}
-        style={{ minHeight: 60, maxHeight: 'min(240px, 40vh)' }}
-        className="w-full resize-none overflow-y-auto bg-transparent text-sm text-fg outline-none placeholder:text-fg-muted disabled:cursor-not-allowed"
+        rows={2}
+        className="min-h-11 max-h-[min(15rem,40vh)] w-full resize-none overflow-y-auto bg-transparent px-1 text-base text-fg outline-none placeholder:text-fg-muted disabled:cursor-not-allowed"
       />
       {!isSubmitting &&
       !pending &&
@@ -805,7 +798,7 @@ export function Composer({
           ))}
         </fieldset>
       ) : null}
-      <div className="mt-2 flex flex-wrap items-center gap-2" data-composer-chips>
+      <div className="mt-2 flex items-center gap-0.5 @xs/composer:gap-2" data-composer-chips>
         <DialogTrigger isOpen={attachmentsOpen} onOpenChange={setAttachmentsOpen}>
           <AriaButton
             type="button"
@@ -883,62 +876,53 @@ export function Composer({
             </Dialog>
           </Popover>
         </DialogTrigger>
-        {variant === 'assistant' ? null : (
+        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto @xs/composer:gap-2">
+          {variant === 'assistant' ? null : (
+            <InlineSelect
+              icon="agents"
+              isDisabled={disabled}
+              ariaLabel="Conversation agent"
+              selectedKey={targetRef}
+              placeholder="Agent"
+              items={targetCatalog?.targets ?? []}
+              onChange={selectTarget}
+            />
+          )}
           <InlineSelect
+            icon="settings"
             isDisabled={disabled}
-            ariaLabel="Conversation agent"
-            selectedKey={targetRef}
-            placeholder="Agent"
-            items={targetCatalog?.targets ?? []}
-            onChange={selectTarget}
+            ariaLabel="Model"
+            selectedKey={logicalModelId}
+            placeholder="Model"
+            items={(selectedTarget?.logicalModels ?? []).map((model) => ({
+              targetRef: model.id,
+              label: model.label,
+              availability: 'available' as const,
+              unavailableReason: null,
+            }))}
+            onChange={selectModel}
           />
-        )}
-        <InlineSelect
-          isDisabled={disabled}
-          ariaLabel="Model"
-          selectedKey={logicalModelId}
-          placeholder="Model"
-          items={(selectedTarget?.logicalModels ?? []).map((model) => ({
-            targetRef: model.id,
-            label: model.label,
-            availability: 'available' as const,
-            unavailableReason: null,
-          }))}
-          onChange={selectModel}
-        />
-        <div
-          className={`inline-flex shrink-0${effortLevels.length ? '' : ' invisible'}`}
-          {...(effortLevels.length ? {} : { 'aria-hidden': true as const, inert: true as const })}
-        >
-          <InlineSelect
-            isDisabled={disabled || effortLevels.length === 0}
-            ariaLabel="Thinking"
-            selectedKey={reasoningEffort ?? ''}
-            placeholder="Thinking"
-            items={
-              effortLevels.length
-                ? effortLevels.map((level) => ({
-                    targetRef: level,
-                    label: effortLabel(level),
-                    availability: 'available' as const,
-                    unavailableReason: null,
-                  }))
-                : [
-                    {
-                      targetRef: 'reserved',
-                      label: 'Thinking',
-                      availability: 'available' as const,
-                      unavailableReason: null,
-                    },
-                  ]
-            }
-            onChange={(level) => {
-              if (!effortLevels.length || frozenRequest) return;
-              noteReplacementDraft();
-              setEffortChoice({ logicalModelId, value: level as ReasoningEffort });
-              setEffortSubmitted(false);
-            }}
-          />
+          {effortLevels.length ? (
+            <InlineSelect
+              icon="generative"
+              isDisabled={disabled}
+              ariaLabel="Thinking"
+              selectedKey={reasoningEffort ?? ''}
+              placeholder="Thinking"
+              items={effortLevels.map((level) => ({
+                targetRef: level,
+                label: effortLabel(level),
+                availability: 'available' as const,
+                unavailableReason: null,
+              }))}
+              onChange={(level) => {
+                if (!effortLevels.length || frozenRequest) return;
+                noteReplacementDraft();
+                setEffortChoice({ logicalModelId, value: level as ReasoningEffort });
+                setEffortSubmitted(false);
+              }}
+            />
+          ) : null}
         </div>
         {voice && !frozenRequest && !isSubmitting && !pending && !steerPending ? (
           <VoiceInputControl
@@ -950,13 +934,7 @@ export function Composer({
               setValue((current) => appendTranscript(current, text));
             }}
           />
-        ) : (
-          <span
-            aria-hidden="true"
-            inert
-            className="invisible inline-flex size-11 min-h-11 min-w-11 shrink-0"
-          />
-        )}
+        ) : null}
         {live ? null : (
           <AriaButton
             type="submit"
@@ -973,20 +951,13 @@ export function Composer({
           </AriaButton>
         )}
       </div>
-      {/* Task threads keep this row's box so a later steer offer does not shift the timeline. */}
-      {live || variant !== 'assistant' ? (
+      {live ? (
         <div
-          className={`mt-2 flex max-w-full flex-col gap-2${live ? '' : ' invisible'}`}
-          {...(live
-            ? { 'data-composer-action': live.mode }
-            : { 'aria-hidden': true as const, inert: true as const })}
+          className="mt-2 flex max-w-full flex-wrap items-center justify-between gap-2 [&>p:first-child]:min-w-32 [&>p:first-child]:flex-1"
+          data-composer-action={live.mode}
         >
-          <p
-            id={live ? 'steer-consequence' : undefined}
-            className="break-words text-base leading-normal"
-            style={{ overflowWrap: 'anywhere' }}
-          >
-            {live?.consequence ?? '\u00a0'}
+          <p id="steer-consequence" className="text-sm text-fg-muted wrap-anywhere">
+            {live.consequence}
           </p>
           {live?.mode === 'steer' && steerExtras ? (
             <div className="flex flex-col items-start gap-2">
@@ -1015,29 +986,8 @@ export function Composer({
               }}
             />
           ) : null}
-          {live && phoneRun?.stop ? (
-            <p id="composer-stop-why">{phoneRun.stop.consequence}</p>
-          ) : null}
-          {live && phoneRun?.stop?.pending ? (
-            <p id="composer-stop-wait" role="status">
-              {phoneRun.stop.waitReason}
-            </p>
-          ) : null}
-          <div className="flex flex-wrap gap-2">
-            {live && phoneRun?.stop ? (
-              <button
-                type="button"
-                className="min-h-11 rounded-full border border-negative-fg px-3 text-sm font-bold text-negative-fg"
-                disabled={phoneRun.stop.pending}
-                aria-describedby={
-                  phoneRun.stop.pending ? 'composer-stop-wait' : 'composer-stop-why'
-                }
-                onClick={phoneRun.stop.onStop}
-              >
-                {phoneRun.stop.label}
-              </button>
-            ) : null}
-            {live?.mode === 'steer' ? (
+          <div className="flex justify-end">
+            {live.mode === 'steer' ? (
               <button
                 type="submit"
                 className="min-h-11 rounded-full bg-accent px-3 text-sm font-bold text-on-accent disabled:bg-disabled-bg disabled:text-disabled-fg"
@@ -1055,47 +1005,30 @@ export function Composer({
               <button
                 type="button"
                 className="min-h-11 rounded-full border border-border px-3 text-sm font-bold text-fg"
-                aria-describedby={live ? 'steer-consequence' : undefined}
-                tabIndex={live ? undefined : -1}
+                aria-describedby="steer-consequence"
                 onClick={() => textareaRef.current?.focus()}
               >
-                {live?.actionLabel ?? '\u00a0'}
+                {live.actionLabel}
               </button>
             )}
           </div>
         </div>
       ) : null}
-      {phoneRun?.stop && !live ? (
-        <div
-          className={`mt-2 flex flex-col gap-2${phoneRun.stop.engaged === false ? ' invisible' : ''}`}
-          {...(phoneRun.stop.engaged === false
-            ? { 'aria-hidden': true as const, inert: true as const }
-            : {})}
-        >
-          <p id="composer-stop-why">{phoneRun.stop.consequence}</p>
-          {phoneRun.stop.pending && phoneRun.stop.engaged !== false ? (
-            <p id="composer-stop-wait" role="status">
-              {phoneRun.stop.waitReason}
-            </p>
-          ) : null}
-          <div className="flex gap-2">
-            <button
-              type="button"
-              className="min-h-11 flex-1 rounded-full border border-negative-fg px-3 text-sm font-bold text-negative-fg"
-              disabled={phoneRun.stop.pending || phoneRun.stop.engaged === false}
-              aria-describedby={
-                phoneRun.stop.pending && phoneRun.stop.engaged !== false
-                  ? 'composer-stop-wait'
-                  : 'composer-stop-why'
-              }
-              onClick={() => {
-                if (phoneRun.stop?.engaged === false) return;
-                phoneRun.stop?.onStop();
-              }}
-            >
-              {phoneRun.stop.label}
-            </button>
-          </div>
+      {phoneRun?.stop ? (
+        <div className="mt-2 flex items-center justify-between gap-2">
+          <p id="composer-stop-why" role="status" className="text-xs text-fg-muted">
+            {phoneRun.stop.pending ? phoneRun.stop.waitReason : phoneRun.stop.consequence}
+          </p>
+          <Button
+            variant="negative"
+            fillStyle="outline"
+            className="min-h-11 shrink-0"
+            isDisabled={phoneRun.stop.pending}
+            aria-describedby="composer-stop-why"
+            onPress={phoneRun.stop.onStop}
+          >
+            {phoneRun.stop.label}
+          </Button>
         </div>
       ) : null}
       <Modal
@@ -1295,6 +1228,7 @@ function formatRecordedTime(value: string): string {
 }
 
 function InlineSelect({
+  icon,
   isDisabled,
   ariaLabel,
   items,
@@ -1302,6 +1236,7 @@ function InlineSelect({
   placeholder,
   selectedKey,
 }: {
+  icon: 'agents' | 'settings' | 'generative';
   isDisabled?: boolean;
   ariaLabel: string;
   items: Array<
@@ -1319,14 +1254,20 @@ function InlineSelect({
       selectedKey={selectedKey || null}
       onSelectionChange={(key) => key != null && onChange(String(key))}
       placeholder={placeholder}
-      className="max-w-full shrink-0"
+      className="min-w-11 max-w-full"
       data-composer-chip={ariaLabel}
     >
-      <AriaButton className="flex h-11 min-h-11 w-max max-w-full items-center gap-1 rounded-full border border-border px-3 text-sm text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus">
-        <SelectValue className="whitespace-nowrap data-[placeholder]:text-fg-muted">
+      <AriaButton className="flex h-11 min-w-11 max-w-full items-center justify-center gap-1 rounded-ok text-sm text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-focus @md/composer:px-2">
+        <span
+          className="flex size-11 shrink-0 items-center justify-center @md/composer:hidden"
+          title={`${ariaLabel}: ${items.find((item) => item.targetRef === selectedKey)?.label ?? placeholder}`}
+        >
+          <Icon name={icon} />
+        </span>
+        <SelectValue className="sr-only @md/composer:not-sr-only @md/composer:truncate data-[placeholder]:text-fg-muted">
           {({ selectedText }) => selectedText || placeholder}
         </SelectValue>
-        <Icon name="chevron-down" size="sm" />
+        <Icon name="chevron-down" size="sm" className="hidden shrink-0 @md/composer:block" />
       </AriaButton>
       <Popover className="ok-popover max-h-72 min-w-(--trigger-width) overflow-auto">
         <ListBox items={items} className="outline-none">

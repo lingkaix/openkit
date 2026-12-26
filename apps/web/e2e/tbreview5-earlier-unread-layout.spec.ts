@@ -157,7 +157,7 @@ test('W6 a delayed null-to-count earlierUnread does not move the next run at 360
     const divider = page.getByRole('group', { name: 'New since you were here' });
     const followingRun = page.getByText('Next run after the divider', { exact: true });
     await expect(divider).toBeVisible({ timeout: 30_000 });
-    await expect(divider.getByText('Earlier unread is not in this window.')).toBeVisible();
+    await expect(divider.getByText('Earlier unread is not in this window.')).toHaveCount(0);
     await expect(followingRun).toBeVisible();
     await page.evaluate(() => document.fonts.ready);
     // Logical scroll-content coordinates expose reflow even if native scroll anchoring
@@ -189,7 +189,7 @@ test('W6 a delayed null-to-count earlierUnread does not move the next run at 360
     const before = await position();
     countAvailable = true;
     // The ordinary idle poll supplies the delayed result to the existing mounted view.
-    await expect(divider.getByRole('button', { name: '1 earlier unread ›' })).toBeVisible({
+    await expect(page.getByRole('link', { name: 'Earlier new messages · Load' })).toBeVisible({
       timeout: 25_000,
     });
     await page.evaluate(

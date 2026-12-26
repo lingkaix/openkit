@@ -1504,6 +1504,7 @@ describe('durable emergency withdrawal stop wishes', () => {
       rewindDb.exec('BEGIN');
       rewindDb.exec('DROP INDEX IF EXISTS `vault_use_records_open_stop_wish_idx`');
       rewindDb.exec('ALTER TABLE `vault_use_records` DROP COLUMN `stop_requested_at`');
+      rewindDb.exec('ALTER TABLE `permission_decisions` DROP COLUMN `evaluated_rules_json`');
       rewindDb.exec('DELETE FROM __drizzle_migrations WHERE created_at >= 1798350000000');
       rewindDb.exec('COMMIT');
       rewindDb.pragma('wal_checkpoint(TRUNCATE)');

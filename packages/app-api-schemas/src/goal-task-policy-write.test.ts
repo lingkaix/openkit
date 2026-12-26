@@ -107,6 +107,22 @@ describe('native policy.write bounded Coordinator variant', () => {
       { ...bounded, grant: { ...grant, lifetime: { ...grant.lifetime, uses: 0 } } },
       { ...bounded, grant: { ...grant, rationale: '' } },
       { ...bounded, expectedPolicyRevision: 'the current revision' },
+      {
+        ...bounded,
+        grant: {
+          ...grant,
+          effect: 'allow',
+          scope: { ...grant.scope, subjects: [{ kind: 'group', id: 'contractors' }] },
+        },
+      },
+      {
+        ...bounded,
+        grant: {
+          ...grant,
+          effect: 'prohibit',
+          scope: { ...grant.scope, subjects: [{ kind: 'group', id: 'contractors' }] },
+        },
+      },
     ];
     for (const value of invalid)
       expect(OPERATION_REGISTRY['policy.write'].inputSchema.safeParse(value).success).toBe(false);

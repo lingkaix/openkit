@@ -140,6 +140,42 @@ it('tells an administrator what became of each rule, and does not hide a spent u
   expect(await page()).toHaveTextContent("The record doesn't say which rule took part.");
 });
 
+it('shows which Policy document each rule came from and notes when the recorded rule list was truncated', async () => {
+  open(
+    answer(
+      {},
+      {
+        rules: [
+          { document: 'server', statementId: 'shared-rule', role: 'decided', state: 'same' },
+          { document: 'workspace', statementId: 'shared-rule', role: 'matched', state: 'changed' },
+        ],
+        rulesTruncated: true,
+      }
+    )
+  );
+  const shown = await page();
+  const [serverRule, workspaceRule] = shown.querySelectorAll('li');
+  expect(serverRule).toHaveTextContent('shared-rule');
+  expect(serverRule).toHaveTextContent('Server Policy');
+  expect(workspaceRule).toHaveTextContent('shared-rule');
+  expect(workspaceRule).toHaveTextContent('Workspace Policy');
+  expect(shown).toHaveTextContent(
+    'The recorded rule list was shortened; the rules that decided were kept first.'
+  );
+  expect(shown).not.toHaveTextContent(/only the first \d+ rules/i);
+
+  open(
+    answer(
+      {},
+      {
+        rules: [{ document: 'server', statementId: 'only-rule', role: 'decided', state: 'same' }],
+        rulesTruncated: false,
+      }
+    )
+  );
+  expect(await page()).not.toHaveTextContent(/list was shortened/i);
+});
+
 it('leads to the decisions of the checks that ran before', async () => {
   open(
     answer({

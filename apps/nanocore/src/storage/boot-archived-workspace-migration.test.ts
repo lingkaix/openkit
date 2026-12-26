@@ -108,6 +108,14 @@ function rewindWorkspaceDbToBaseline(dbPath: string): void {
     if (useColumns.some((column) => column.name === 'stop_requested_at')) {
       db.exec('ALTER TABLE `vault_use_records` DROP COLUMN `stop_requested_at`');
     }
+    const evaluatedRules = db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('permission_decisions') WHERE name = 'evaluated_rules_json'"
+      )
+      .get();
+    if (evaluatedRules) {
+      db.exec('ALTER TABLE `permission_decisions` DROP COLUMN `evaluated_rules_json`');
+    }
     db.prepare('DELETE FROM __drizzle_migrations WHERE created_at > ?').run(baselineWhen);
     db.exec('COMMIT');
     db.pragma('wal_checkpoint(TRUNCATE)');

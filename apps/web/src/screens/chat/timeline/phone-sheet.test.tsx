@@ -83,7 +83,7 @@ describe('decision sheet', () => {
         item={approval}
         actor="Worker"
         blocking={false}
-        effectText={null}
+        effect={null}
         more={2}
         onNext={() => {}}
         onClose={() => {}}
@@ -105,7 +105,12 @@ describe('decision sheet', () => {
         item={approval}
         actor="Worker"
         blocking
-        effectText={'slack.post_message\n{"channel":"#team"}'}
+        effect={{
+          summary: 'slack.post_message',
+          notice: null,
+          text: 'slack.post_message\n{"channel":"#team"}',
+          fields: [{ position: 0, label: 'channel', depth: 0, value: '#team' }],
+        }}
         more={0}
         onApprove={() => {}}
         onDeny={() => {}}

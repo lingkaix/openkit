@@ -7,14 +7,19 @@ import {
   compareCodeUnits,
   type PolicyAgentPrincipalV1,
   type PolicyBindingV1,
+  type PolicyDocumentScopeV1,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
+  type PolicyGroupV1,
+  type PolicyPermissionScopeSubjectV1,
   type PolicyPermissionV1Schema,
   type PolicyResourceV1Schema,
   type PolicyStageV1Schema,
   type PolicySubjectV1Schema,
+  policySubjectMatchesPerson,
+  policySubjectMatchesPrincipal,
 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
+import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import {
   NON_API_EXPOSURE_METADATA,
   OPERATION_METADATA,
@@ -23,6 +28,7 @@ import {
   type OperationPolicy,
 } from '@openkit/protocol/operations';
 import type { z } from 'zod';
+import { getValidatedPolicyDocument, registerValidatedPolicyDocument } from './compiled-policy.js';
 import { statementAuthorApplies } from './default-policy.js';
 import { evaluatePolicyKernel, policyScopeContains } from './workspace-access.js';
 
@@ -186,7 +192,10 @@ export function policyProposalDigest(proposal: PolicyProposal): string {
 }
 
 /** Empty Policy still has an exact revision and cannot supply a participant grant. */
-export const EMPTY_POLICY_DOCUMENT: PolicyDocumentV1 = { schemaVersion: 1, statements: [] };
+export const EMPTY_POLICY_DOCUMENT: PolicyDocumentV1 = registerValidatedPolicyDocument({
+  schemaVersion: 1,
+  statements: [],
+});
 
 /**
  * Entries that had a switch which never turned anything off. A stored Policy may still hold such a
@@ -283,8 +292,15 @@ function isServerSecurityReviewBinding(binding: PolicyBindingV1): boolean {
   );
 }
 
-/** Checks the native subset before an authored Policy collection can be admitted. */
+/**
+ * Checks the native subset before an authored Policy collection can be admitted.
+ *
+ * Returns a deep-frozen PolicyDocumentV1 registered in the validated-revision cache so unchanged
+ * frozen revisions hit in O(1), while any mutable caller-owned input always validates fresh.
+ */
 export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
+  const cached = getValidatedPolicyDocument(input);
+  if (cached) return cached.document;
   const document = PolicyDocumentV1Schema.parse(input);
   const positions = new Set<string>();
   const exposureGroups = new Set<string>();
@@ -564,6 +580,16 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
       statement.lifetime.anchor.owner.kind === 'server'
     ) {
       const anchor = statement.lifetime.anchor;
+      const hasGroupSubject = statement.scope.subjects.some((subject) => subject.kind === 'group');
+      if (
+        hasGroupSubject &&
+        statement.scope.resources.some(
+          (resource) => resource.kind === 'container' && resource.container.owner.kind === 'user'
+        )
+      )
+        throw new Error(
+          'Group subjects are not supported on user-container restrictions. Use named human subjects on user containers; groups are accepted in Server and Workspace container prohibitions, Workspace Tool restrictions, Workspace Action restrictions, and Workspace resource prohibitions.'
+        );
       const subjectIds = new Set(
         statement.scope.subjects.flatMap((subject) =>
           subject.kind === 'human' ? [subject.id] : []
@@ -585,14 +611,16 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
         anchor.kind !== 'server' ||
         anchor.id !== 'server' ||
         statement.lifetime.uses !== undefined ||
-        statement.scope.subjects.some((subject) => subject.kind !== 'human') ||
+        statement.scope.subjects.some(
+          (subject) => subject.kind !== 'human' && subject.kind !== 'group'
+        ) ||
         statement.scope.actions.some(
           (action) => !Object.hasOwn(PRODUCT_OPERATION_ACCESS_RIGHTS, action)
         ) ||
         statement.scope.resources.some((resource) => !validResource(resource))
       )
         throw new Error(
-          'Human Server prohibitions require named human subjects, closed product operations, canonical container resources, and no finite uses.'
+          'Human Server prohibitions require named human or group subjects, closed product operations, canonical container resources, and no finite uses.'
         );
       continue;
     }
@@ -616,13 +644,15 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
         anchor.kind !== 'workspace' ||
         anchor.id !== anchor.owner.workspaceId ||
         statement.lifetime.uses !== undefined ||
-        statement.scope.subjects.some((subject) => subject.kind !== 'human') ||
+        statement.scope.subjects.some(
+          (subject) => subject.kind !== 'human' && subject.kind !== 'group'
+        ) ||
         statement.scope.resources.some(
           (resource) => !isWorkspaceContainer(resource, workspaceId ?? '')
         )
       )
         throw new Error(
-          'Human Action conditions require human subjects and the exact Workspace, without finite uses. Only action.execute can require approval.'
+          'Human Action conditions require human or group subjects and the exact Workspace, without finite uses. Only action.execute can require approval.'
         );
       continue;
     }
@@ -791,7 +821,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
       agent = next;
     }
   }
-  return document;
+  return registerValidatedPolicyDocument(document);
 }
 
 /** Candidate preparation stamps actual native authorship and preserves unchanged versions. */
@@ -814,7 +844,12 @@ export function preparePolicyDocument(input: {
     const oldContent = previous
       ? (({ author: _a, authoredAt: _t, ...rest }) => rest)(previous)
       : null;
-    if (previous && policyDigest(content) === policyDigest(oldContent)) return previous;
+    if (
+      previous &&
+      effectivePolicyStatementDigest(content, proposed) ===
+        effectivePolicyStatementDigest(oldContent, input.current)
+    )
+      return previous;
     (previous ? diff.changed : diff.added).push(statement.id);
     return {
       ...statement,
@@ -850,11 +885,17 @@ export function preparePolicyDocument(input: {
   }
   const retained = new Set(statements.map(({ id }) => id));
   diff.removed = input.current.statements.filter(({ id }) => !retained.has(id)).map(({ id }) => id);
-  const document = validatePolicyDocument({ schemaVersion: 1, statements });
+  const document = validatePolicyDocument({
+    schemaVersion: 1,
+    ...(proposed.groups !== undefined ? { groups: proposed.groups } : {}),
+    statements,
+  });
   // Only the author's passive observer reductions prove narrower disclosure.
-
-  const changed = diff.added.length || diff.changed.length || diff.removed.length;
+  const groupsChanged =
+    policyDigest(document.groups ?? []) !== policyDigest(input.current.groups ?? []);
+  const changed = diff.added.length || diff.changed.length || diff.removed.length || groupsChanged;
   const narrowing =
+    !groupsChanged &&
     diff.added.length === 0 &&
     diff.removed.every((id) => isNarrowedObservation(current.get(id), undefined, input.userId)) &&
     diff.changed.every((id) =>
@@ -919,24 +960,28 @@ function isNarrowedObservation(
 
 /** Matches the exact subject and Tool target of the closed schema-independent pilot input. */
 export function policyScopeIncludesProposal(
-  scope: PolicyBindingV1['scope'],
+  scope: {
+    readonly subjects: readonly PolicyPermissionScopeSubjectV1[];
+    readonly actions: readonly string[];
+    readonly resources: readonly z.infer<typeof PolicyResourceV1Schema>[];
+  },
   proposal: PolicyProposal,
-  modeOrRestrictOnly: PolicyBindingV1['mode'] | boolean = false
+  modeOrRestrictOnly: PolicyBindingV1['mode'] | boolean = false,
+  groups?: readonly PolicyGroupV1[]
 ): boolean {
   const restrictOnly = modeOrRestrictOnly === true || modeOrRestrictOnly === 'gate';
   const observeResponsibleHuman =
     modeOrRestrictOnly === 'observe' && proposal.subject.principal.kind === 'agent';
   return (
     scope.subjects.some(
-      (principal) =>
-        policyDigest(principal) === policyDigest(proposal.subject.principal) ||
+      (selector) =>
+        policySubjectMatchesPrincipal(selector, proposal.subject.principal, groups) ||
         (restrictOnly &&
-          (proposal.restrictingPrincipals ?? []).some(
-            (issuer) => policyDigest(principal) === policyDigest(issuer)
+          (proposal.restrictingPrincipals ?? []).some((issuer) =>
+            policySubjectMatchesPrincipal(selector, issuer, groups)
           )) ||
         (observeResponsibleHuman &&
-          principal.kind === 'human' &&
-          principal.id === proposal.subject.responsibleHumanId)
+          policySubjectMatchesPerson(selector, proposal.subject.responsibleHumanId, groups))
     ) &&
     expandRestrictedOperations(scope.actions).includes(
       policyOperationDefinition(proposal.operation).policyOperation
@@ -992,7 +1037,12 @@ export function selectPolicyBindings(input: {
       if (lifetime.notAfter && Date.parse(lifetime.notAfter) <= input.now) return false;
       if (statement.author.kind !== 'human') return false;
       if (!statementAuthorApplies(statement, input.authorCurrent)) return false;
-      return policyScopeIncludesProposal(statement.scope, proposal, statement.mode);
+      return policyScopeIncludesProposal(
+        statement.scope,
+        proposal,
+        statement.mode,
+        input.document.groups
+      );
     })
     .sort((a, b) => a.order - b.order || compareCodeUnits(a.id, b.id));
 }
@@ -1000,6 +1050,7 @@ export function selectPolicyBindings(input: {
 /** Resolves the current accountable agent and its explicit domain through the existing Kernel. */
 export function readPolicyAgentPrincipal(input: {
   document: PolicyDocumentV1;
+  documentScope: PolicyDocumentScopeV1;
   participant: PolicyBindingV1['participant'];
   proposal: Pick<PolicyProposal, 'subject' | 'workspaceId' | 'resource'>;
   /** Semantic operation supplied by its native metadata/effect owner. */
@@ -1051,6 +1102,7 @@ export function readPolicyAgentPrincipal(input: {
       domain: { id: current.id, scope: current.scope },
       policy: {
         document: input.document,
+        documentScope: input.documentScope,
         now: input.now,
         authorCurrent: input.authorCurrent,
         anchorCurrent: input.anchorCurrent,
@@ -1120,7 +1172,6 @@ function selectHumanConditions(input: {
   readonly now?: number;
 }): HumanCondition[] {
   const now = input.now ?? Date.now();
-  const principals = new Set(input.principals.map((principal) => policyDigest(principal)));
   return input.document.statements.filter((statement): statement is HumanCondition => {
     if (
       statement.kind !== 'permission' ||
@@ -1141,7 +1192,11 @@ function selectHumanConditions(input: {
     )
       return false;
     return (
-      statement.scope.subjects.some((subject) => principals.has(policyDigest(subject))) &&
+      statement.scope.subjects.some((subject) =>
+        input.principals.some((principal) =>
+          policySubjectMatchesPrincipal(subject, principal, input.document.groups)
+        )
+      ) &&
       statement.scope.actions.includes(input.action) &&
       statement.scope.resources.some(input.matches)
     );
