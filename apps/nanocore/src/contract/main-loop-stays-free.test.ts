@@ -5,7 +5,10 @@ import { loadavg } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
+import {
+  arrangeActionRules,
+  arrangeConversationPolicy,
+} from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { askMainLoopProbe, type MainLoopProbeReport } from '../test-support/main-loop-probe.js';
 import {
@@ -37,7 +40,11 @@ beforeAll(async () => {
   provider = await startModelProvider();
   await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
-  core = await startCore({
+  core = await measuredCore();
+});
+
+function measuredCore() {
+  return startCore({
     dataRoot: team.dataRoot,
     mode: 'server',
     identified: true,
@@ -46,7 +53,7 @@ beforeAll(async () => {
       OPENKIT_MAIN_LOOP_PROBE: coreSocket,
     },
   });
-});
+}
 
 afterAll(async () => {
   await disposeCores();
@@ -54,7 +61,7 @@ afterAll(async () => {
 });
 
 const line = (name: string, seen: MainLoopProbeReport) =>
-  `${name} samples=${seen.samples} raw_p99=${seen.p99Ms.toFixed(3)}ms raw_p99.9=${seen.p999Ms.toFixed(3)}ms raw_max=${seen.maxMs.toFixed(3)}ms lateness_p99=${seen.latenessP99Ms.toFixed(3)}ms lateness_p99.9=${seen.latenessP999Ms.toFixed(3)}ms lateness_max=${seen.latenessMaxMs.toFixed(3)}ms over1ms=${seen.over1Ms} causes=${seen.causes.map((cause) => `${cause.kind}:${cause.durationMs}`).join(',') || 'none'}`;
+  `${name} samples=${seen.samples} raw_p99=${seen.p99Ms.toFixed(3)}ms raw_p99.9=${seen.p999Ms.toFixed(3)}ms raw_max=${seen.maxMs.toFixed(3)}ms lateness_p99=${seen.latenessP99Ms.toFixed(3)}ms lateness_p99.9=${seen.latenessP999Ms.toFixed(3)}ms lateness_max=${seen.latenessMaxMs.toFixed(3)}ms longest_hold_ms=${seen.longestHoldMs.toFixed(3)} over1ms=${seen.over1Ms} causes=${seen.causes.map((cause) => `${cause.kind}:${cause.durationMs}`).join(',') || 'none'}`;
 
 async function waitForProbe(socketPath: string) {
   const deadline = performance.now() + 10_000;
@@ -71,11 +78,27 @@ async function waitForProbe(socketPath: string) {
 
 it('reports the Core main loop against the 5/10 ms lateness budget, and fails only with no sample', async () => {
   // The latency job expects one test. Print every measurement before checking its samples.
-  const reports = [await measure('notebook', editAndExport), await measureConversation()];
-  for (const { loadName, seen, floor } of reports) {
+  const notebook = await measure('notebook', editAndExport);
+  const conversation = await measureConversation();
+  const { reports, turns } = await measureTools();
+  const policy = await measurePolicy();
+  for (const { loadName, seen, floor } of [notebook, conversation, ...reports, policy]) {
     expect(seen.samples, loadName).toBeGreaterThan(0);
     expect(floor.samples, loadName).toBeGreaterThan(0);
     expect(seen.intervalMs, loadName).toBe(1);
+  }
+  for (const { messages, calls, limit } of turns) {
+    // Count actual history results. The provider adapter can also insert placeholder messages.
+    const results = messages.filter(
+      (message) => message.role === 'tool' && message.content.includes('Checkpoint ')
+    );
+    expect(results.length).toBe(calls);
+    expect(new Set(results.map((result) => result.tool_call_id)).size).toBe(calls);
+    for (const result of results) {
+      const items: { text: string }[] = JSON.parse(result.content).items;
+      expect(items.length).toBe(limit);
+      expect(items.every((item) => item.text.startsWith('Checkpoint '))).toBe(true);
+    }
   }
 }, 120_000);
 
@@ -120,38 +143,120 @@ async function editAndExport() {
   );
 }
 
-async function measureConversation() {
-  const { workspaceId, owner } = team;
-  const threadId = ok(
+async function newThread(
+  name: string,
+  visibility: 'private' | 'workspace' = 'private'
+): Promise<string> {
+  return ok(
     await core.call(
       'thread.create',
-      { workspaceId, name: 'Project notes', visibility: 'private' },
-      owner.session
+      { workspaceId: team.workspaceId, name, visibility },
+      team.owner.session
     )
   ).id;
-  // A person and the Assistant exchange about 10 kB each per Turn. Keep the whole growing history in the model request.
-  const notes =
-    'The production rollout of the new dashboard is ready for review and a second verification. '.repeat(
-      110
-    );
-  provider.answer = () => ({ text: `Review ${provider.requests.length} ${notes}` });
-  const ask = async (turn: number) => {
+}
+
+async function ask(threadId: string, input: string) {
+  ok(
+    await core.call(
+      'conversation.submit',
+      {
+        workspaceId: team.workspaceId,
+        threadId,
+        targetRef: 'internal-role:assistant',
+        input,
+      },
+      team.owner.session
+    )
+  );
+}
+
+const notes =
+  'The production rollout of the new dashboard is ready for review and a second verification. ';
+
+async function measureConversation() {
+  const threadId = await newThread('Project notes');
+  // A person and the Assistant exchange about 10 kB each per Turn.
+  const text = notes.repeat(110);
+  provider.answer = () => ({ text: `Review ${provider.requests.length} ${text}` });
+  for (let i = 0; i < 6; i++) await ask(threadId, `Log ${i} ${text}`);
+  return measure('conversation', async () => {
+    for (let i = 6; i < 13; i++) await ask(threadId, `Log ${i} ${text}`);
+  });
+}
+
+async function measureTools() {
+  const threadId = await newThread('Release tasks', 'workspace');
+  for (let i = 0; i < 20; i++) {
     ok(
       await core.call(
-        'conversation.submit',
+        'thread.message-append',
         {
-          workspaceId,
+          workspaceId: team.workspaceId,
           threadId,
-          targetRef: 'internal-role:assistant',
-          input: `Log ${turn} ${notes}`,
+          text: `Checkpoint ${i} ${notes.repeat(32)}`,
         },
-        owner.session
+        team.owner.session
       )
     );
-  };
-  for (let i = 0; i < 6; i++) await ask(i);
-  return measure('conversation', async () => {
-    for (let i = 6; i < 13; i++) await ask(i);
+  }
+  const reports: Awaited<ReturnType<typeof measure>>[] = [];
+  const turns: {
+    calls: number;
+    limit: number;
+    messages: { role: string; content: string; tool_call_id: string }[];
+  }[] = [];
+  for (const [load, calls, limit] of [
+    ['tools', 24, 1],
+    ['results', 4, 20],
+  ] as const) {
+    reports.push(
+      await measure(load, async () => {
+        for (let i = 0; i < 4; i++) {
+          const thread = await newThread('Review');
+          const nextRequest = provider.requests.length + 1;
+          let first = true;
+          provider.answer = () => {
+            if (!first) return { text: 'Noted.' };
+            first = false;
+            return {
+              toolCalls: Array.from({ length: calls }, () => ({
+                name: 'thread_history_read',
+                arguments: { query: 'checkpoint', limit },
+              })),
+            };
+          };
+          await ask(thread, 'Review release tasks.');
+          turns.push({
+            calls,
+            limit,
+            messages: provider.requests[nextRequest]?.body.messages ?? [],
+          });
+        }
+      })
+    );
+  }
+  return { reports, turns };
+}
+
+async function measurePolicy() {
+  const { dataRoot, administrator, owner, member, workspaceId } = team;
+  await core.stop();
+  await arrangeActionRules(
+    dataRoot,
+    administrator.userId,
+    Array.from({ length: 200 }, (_, i) => ({
+      workspaceId,
+      userId: i % 2 ? owner.userId : member.userId,
+      right: i % 4 < 2 ? 'action.discover' : 'action.execute',
+      effect: 'prohibit',
+    }))
+  );
+  core = await measuredCore();
+  const list = async () => ok(await core.call('thread.list', { workspaceId }, owner.session));
+  await list();
+  return measure('policy', async () => {
+    for (let i = 0; i < 100; i++) await list();
   });
 }
 
