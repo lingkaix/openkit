@@ -291,7 +291,7 @@ export async function createAndReserveWorkerStorageAttachment(
   > & { readonly deploymentId: string; readonly storageRef?: string },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributors, sandboxAllocation, ...facts } = input;
+  const { authorizeContributors, sandboxAllocation, beforePublish, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributors };
   const publish = prepareAttachmentPublisher(coreDb, owner);
   const storageRef = snapshot.storageRef ?? allocateEntityId('wst');
@@ -300,18 +300,20 @@ export async function createAndReserveWorkerStorageAttachment(
   const unborn = { storageRef, workspaceId, contributors: [], attachmentGeneration: 0 };
   const allocation = allocationFor(sandboxAllocation, { ...unborn, targets: [] }, layout);
   const admitted = await admittedSelection(unborn, snapshot, now, 1);
-  return publish(
-    {
-      ...admitted.input,
-      sandboxAllocation: allocation,
-      storageRef,
-      expectedRevision: 1,
-      kind: 'create-and-reserve',
-    },
-    null,
-    admitted.contributors,
-    admitted.proof
-  );
+  const runPublish = () =>
+    publish(
+      {
+        ...admitted.input,
+        sandboxAllocation: allocation,
+        storageRef,
+        expectedRevision: 1,
+        kind: 'create-and-reserve',
+      },
+      null,
+      admitted.contributors,
+      admitted.proof
+    );
+  return beforePublish ? beforePublish(runPublish) : runPublish();
 }
 
 /** Publishes the V1 (Ready -> Attached) Volume transition together with Sandbox(Allocating) in one atomic transaction. */
@@ -326,10 +328,12 @@ export async function reserveWorkerStorageAttachment(
     readonly sandboxAllocation: SandboxVolumeAllocationInput;
     /** Asks the current Host for a storage that it had before. */
     readonly inspect: (binding: WorkerStorageBinding) => Promise<WorkerStorageOnHost>;
+    /** Optional critical-section wrapper around ONLY the final SQLite publication after inspect completes. */
+    readonly beforePublish?: <T>(commit: () => Promise<T>) => Promise<T>;
   },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributors, sandboxAllocation, inspect, ...facts } = input;
+  const { authorizeContributors, sandboxAllocation, inspect, beforePublish, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributors };
   const publish = prepareAttachmentPublisher(coreDb, owner);
   const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
@@ -342,12 +346,14 @@ export async function reserveWorkerStorageAttachment(
   );
   const onHost = binding.hostStoreId ? await inspect(binding) : undefined;
   const allocation = allocationFor(sandboxAllocation, binding, snapshot.layout, onHost);
-  return publish(
-    { ...admitted.input, sandboxAllocation: allocation, onHost, kind: 'reserve-existing' },
-    binding,
-    admitted.contributors,
-    admitted.proof
-  );
+  const runPublish = () =>
+    publish(
+      { ...admitted.input, sandboxAllocation: allocation, onHost, kind: 'reserve-existing' },
+      binding,
+      admitted.contributors,
+      admitted.proof
+    );
+  return beforePublish ? beforePublish(runPublish) : runPublish();
 }
 
 /** Admits a joining Worker as a contributor on an already-attached Volume without altering its reservation. */

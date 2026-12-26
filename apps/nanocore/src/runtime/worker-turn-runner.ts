@@ -291,6 +291,8 @@ const SECRET_FILE_ANSWER_MS = 20_000;
 const LAST_ENDINGS_MS = 6_000;
 /** The part of it in which a Host can still deliver what a Worker left that reported its end. */
 const LAST_RESULTS_MS = 4_000;
+/** How long a slow pre-placement step runs before yielding the pump to another Workspace. */
+const SLOW_PLACEMENT_YIELD_MS = 200;
 /** How often a Turn that waits for the end of a pause of agent work looks at the configuration. */
 const PAUSE_POLL_MS = 1_000;
 
@@ -732,6 +734,9 @@ const THREAD_HELD_STOP_UNCONFIRMED_MESSAGE =
 const THREAD_HELD_CLEANUP_IN_PROGRESS_MESSAGE =
   'The earlier Worker of this Thread is still finishing cleanup. Try again in a moment, or start a new Task.';
 
+/** Signals that another Workspace took the last Host slot before SQLite publication committed. */
+class RetryableSandboxSlotUnavailableError extends Error {}
+
 /** Marks a proved launch-permission refusal so a concurrent Core stop still records it. */
 class LaunchPermissionRefusedError extends OperationError {
   constructor(refusal: LaunchRefusal) {
@@ -765,6 +770,8 @@ export function createWorkerTurnRunner(deps: {
   const workerFiles = createWorkerFiles(dataRoot, COLLECT_MS);
 
   const queue: QueuedWorkerJob[] = [];
+  /** Round-robin ring of Workspaces with queued Turns; FIFO is preserved within each Workspace. */
+  const workspaceRing: string[] = [];
   /** Live wait reason while a Turn is actively waiting before placement; never persisted. */
   const startWaits = new Map<string, TurnStartWait>();
   /** When this Turn first started waiting before placement; fixed across reason changes. */
@@ -792,8 +799,8 @@ export function createWorkerTurnRunner(deps: {
 
   function queueWaitReason(): StartWaitReason | null {
     if (isAgentWorkPaused()) return 'agent_work_paused';
-    if (!hosts.readCurrentReadiness()) return 'no_host_connected';
-    return waitsForCapacity ? 'host_places_in_use' : null;
+    if (!observeHostReadiness()) return 'no_host_connected';
+    return capacityWaiters.size > 0 || pumpWaitingForCapacity ? 'host_places_in_use' : null;
   }
 
   function readStartWait(turnId: string): TurnStartWait | null {
@@ -828,19 +835,75 @@ export function createWorkerTurnRunner(deps: {
       workspaceId: job.turn.workspaceId,
     });
     queue.push({ ...job, queuedAt, queueWait });
+    if (!workspaceRing.includes(job.turn.workspaceId)) {
+      workspaceRing.push(job.turn.workspaceId);
+    }
   }
-  /** Whether the job that left the queue last still waits for capacity on the Host. */
-  let waitsForCapacity = false;
-  /** Whether the job being placed waits for an earlier Turn's Thread storage to finish releasing. */
-  let waitsForStorageRelease = false;
+  function rebuildWorkspaceRing(): void {
+    workspaceRing.length = 0;
+    for (const item of queue) {
+      if (!workspaceRing.includes(item.turn.workspaceId)) {
+        workspaceRing.push(item.turn.workspaceId);
+      }
+    }
+  }
+  function pickNextQueuedJob(
+    canStartWorkspace: (workspaceId: string) => boolean
+  ): QueuedWorkerJob | null {
+    for (let i = 0; i < workspaceRing.length; ) {
+      const ws = workspaceRing[i]!;
+      const jobIndex = queue.findIndex((item) => item.turn.workspaceId === ws);
+      if (jobIndex < 0) {
+        workspaceRing.splice(i, 1);
+        continue;
+      }
+      if (!canStartWorkspace(ws)) {
+        i += 1;
+        continue;
+      }
+      const [picked] = queue.splice(jobIndex, 1);
+      workspaceRing.splice(i, 1);
+      if (queue.some((item) => item.turn.workspaceId === ws)) {
+        workspaceRing.push(ws);
+      }
+      return picked!;
+    }
+    return null;
+  }
+  /** Turns currently waiting for free Host capacity in waitForAvailableHostSlot. */
+  const capacityWaiters = new Set<string>();
+  /** Turns currently waiting for an earlier Turn's Thread storage to finish releasing. */
+  const storageReleaseWaiters = new Set<string>();
+  /** Whether runPump has queued Turns held only because all Host places are currently in use. */
+  let pumpWaitingForCapacity = false;
   /** How many Turns wait until the one before them in their Thread gave everything back. */
   let turnsBeforeClaim = 0;
-  /** Whether a Turn left the queue and has no place yet. */
-  let isPlacing = false;
+  /** How many Turns left the queue and have not called placed() yet. */
+  let placingCount = 0;
+  /** How many unplaced Turns are actively claiming a free Host place (not yielded on slow prep). */
+  let activePlacementSlots = 0;
+  /** Count of unplaced Turns per Workspace so same-Workspace Turns still coalesce into one Sandbox. */
+  const placingWorkspaces = new Map<string, number>();
+  /** All jobs launched by runPump so shutdown awaits them cleanly. */
+  const placingJobs = new Set<Promise<void>>();
+  /** Serializes ONLY the fast Host-slot check + SQLite Sandbox reservation commit in Step 5b. */
+  let sandboxReserveLock: Promise<void> = Promise.resolve();
+  async function withSandboxReserveLock<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = sandboxReserveLock;
+    let release!: () => void;
+    sandboxReserveLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
   /** How many Turns are just being stored by somebody else, who gives them to this runner afterwards. */
   let turnsBeingAdmitted = 0;
-  const waitingTurns = () =>
-    queue.length + turnsBeforeClaim + turnsBeingAdmitted + (isPlacing ? 1 : 0);
+  const waitingTurns = () => queue.length + turnsBeforeClaim + turnsBeingAdmitted + placingCount;
   const canWait = () => waitingTurns() < WAITING_TURN_LIMIT;
   /** Shared-Sandbox launches stopped because live sharing parity broke for their Sandbox. */
   const sharedSandboxParityEnds = new Map<string, CredentialEnd>();
@@ -1279,8 +1342,9 @@ export function createWorkerTurnRunner(deps: {
   }
   /** Whether a Sandbox has to end without more attempts to collect the files of its Worker. */
   const mustEndNow = (isCredentialEnded: boolean) =>
-    waitsForCapacity ||
-    waitsForStorageRelease ||
+    capacityWaiters.size > 0 ||
+    pumpWaitingForCapacity ||
+    storageReleaseWaiters.size > 0 ||
     queue.length > 0 ||
     turnsBeforeClaim > 0 ||
     isCredentialEnded;
@@ -2904,7 +2968,7 @@ export function createWorkerTurnRunner(deps: {
         }
         noteStartWait(turnId, 'host_places_in_use');
         // Only a Turn that found no place asks a Sandbox to end without its files.
-        waitsForCapacity = true;
+        capacityWaiters.add(turnId);
         // Wake unified durable reconciler for any non-active occupied Sandbox (reconciles pre-launch,
         // already-published, or quiescent collection-failed Sandboxes without bypassing Files proof).
         const hasUnowned = onTarget.some((row) => !isSandboxOwnedByActiveRun(row.sandboxRuntimeId));
@@ -2929,7 +2993,7 @@ export function createWorkerTurnRunner(deps: {
         }
       }
     } finally {
-      waitsForCapacity = false;
+      capacityWaiters.delete(turnId);
       clearActiveWaitReason(turnId);
     }
   }
@@ -2938,20 +3002,33 @@ export function createWorkerTurnRunner(deps: {
    * Waits a moment for the storage that the earlier Turn of a Thread still gives back, and tells whether
    * the caller may look again. A Turn ends for its reader before its storage is free.
    */
-  function storageRelease(turnId: string, signal: AbortSignal): () => Promise<boolean> {
+  function storageRelease(
+    turnId: string,
+    signal: AbortSignal,
+    onWait?: <T>(fn: () => Promise<T>) => Promise<T>
+  ): () => Promise<boolean> {
     const deadline = deadlineFromTimeoutMs(THREAD_RELEASE_MS);
     return async () => {
       if (remainingTimeMs(deadline) <= 0) return false;
       noteStartWait(turnId, 'earlier_worker_ending');
-      waitsForStorageRelease = true;
-      try {
+      storageReleaseWaiters.add(turnId);
+      const waitOnce = async () => {
         void triggerReconcileUnreleasedSandboxes();
         await delay(SLOT_POLL_INTERVAL_MS, signal);
+      };
+      try {
+        if (onWait) await onWait(waitOnce);
+        else await waitOnce();
       } finally {
-        waitsForStorageRelease = false;
+        storageReleaseWaiters.delete(turnId);
       }
       return true;
     };
+  }
+
+  interface PlacementYieldControl {
+    readonly yieldNow: () => void;
+    readonly reclaim: () => void;
   }
 
   /**
@@ -2960,7 +3037,34 @@ export function createWorkerTurnRunner(deps: {
    * @param placed Called when the reservation of its Sandbox is stored. From then on the Turn needs
    * nothing that the next one waits for.
    */
-  async function executeJob(job: QueuedWorkerJob, placed: () => void): Promise<void> {
+  async function executeJob(
+    job: QueuedWorkerJob,
+    placed: () => void,
+    placementYield: PlacementYieldControl
+  ): Promise<void> {
+    async function whileYieldingPlacement<T>(
+      fn: () => Promise<T>,
+      options?: { readonly immediate?: boolean }
+    ): Promise<T> {
+      let yieldedHere = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const doYield = () => {
+        if (yieldedHere) return;
+        yieldedHere = true;
+        placementYield.yieldNow();
+      };
+      if (options?.immediate) {
+        doYield();
+      } else {
+        timer = setTimeout(doYield, SLOW_PLACEMENT_YIELD_MS);
+      }
+      try {
+        return await fn();
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+        if (yieldedHere) placementYield.reclaim();
+      }
+    }
     const { turn, start, workerInput, claim, storedTurn } = job;
     const { workspaceId, threadId, turnId } = turn;
     let { attemptId, launchId, packageSnapshotId } = claim;
@@ -3296,12 +3400,14 @@ export function createWorkerTurnRunner(deps: {
       );
     let slot: Awaited<ReturnType<typeof waitForAvailableHostSlot>>;
     try {
-      slot = await waitForAvailableHostSlot(turnId, untilStopped, {
-        workspaceId,
-        threadId,
-        imageDigest,
-        allowSharing: allowSharingCandidate,
-      });
+      slot = await whileYieldingPlacement(() =>
+        waitForAvailableHostSlot(turnId, untilStopped, {
+          workspaceId,
+          threadId,
+          imageDigest,
+          allowSharing: allowSharingCandidate,
+        })
+      );
     } catch (error) {
       if (shutdown.aborted) {
         job.queueWait.finish('unknown');
@@ -3323,17 +3429,19 @@ export function createWorkerTurnRunner(deps: {
     // 4. Inspect image on the live Host to verify digest/defaults and obtain exact storageLayout.
     let inspected: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>;
     try {
-      inspected = await runtimeEffects.inspectImage({
-        authorize: async () => !shutdown.aborted,
-        imageDigest,
-        requestId: createNanoHostEffectRequest(
-          { backendSessionId: allocateEntityId('sbxi'), packageSnapshotId },
-          attemptId,
-          'image.inspect',
-          { imageDigest }
-        ).requestId,
-        signal: untilStopped,
-      });
+      inspected = await whileYieldingPlacement(() =>
+        runtimeEffects.inspectImage({
+          authorize: async () => !shutdown.aborted,
+          imageDigest,
+          requestId: createNanoHostEffectRequest(
+            { backendSessionId: allocateEntityId('sbxi'), packageSnapshotId },
+            attemptId,
+            'image.inspect',
+            { imageDigest }
+          ).requestId,
+          signal: untilStopped,
+        })
+      );
     } catch (error) {
       if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
       logRedactedErrorCause('worker_image_inspect_failed', error, { workspaceId, turnId });
@@ -3425,7 +3533,9 @@ export function createWorkerTurnRunner(deps: {
           },
           // Nobody chose for a scheduled run, so it goes on with the conversation of its Thread.
           choice: storedTurn.triggerActor.kind === 'automation' ? null : start.storageChoice,
-          mayLookAgain: storageRelease(turnId, untilStopped),
+          mayLookAgain: storageRelease(turnId, untilStopped, (waitOnce) =>
+            whileYieldingPlacement(waitOnce, { immediate: true })
+          ),
           ...(allowAttachedShare ? { canShareAttachedStorage } : {}),
         },
         shutdown
@@ -3470,34 +3580,38 @@ export function createWorkerTurnRunner(deps: {
     let workerSupply: WorkerSupply;
     let workerContext: WorkerContext;
     try {
-      workerSupply = await readWorkerSupply(
-        { dataRoot, runtimeConfig },
-        {
-          workspaceId,
-          turn: storedTurn,
-          launchId,
-          packageSnapshotId,
-          requestId: start.requestId,
-          authority: launchAuthority,
-        },
-        setup,
-        imageEnv.defaults,
-        shutdown
-      );
-      const context = await timed('preparation', () =>
-        prepareWorkerContext(
-          { dataRoot, serverId: slot.deploymentId, runtimeConfig },
+      workerSupply = await whileYieldingPlacement(() =>
+        readWorkerSupply(
+          { dataRoot, runtimeConfig },
           {
             workspaceId,
             turn: storedTurn,
-            input: workerInput,
-            agentId: agent.id,
             launchId,
             packageSnapshotId,
             requestId: start.requestId,
             authority: launchAuthority,
           },
+          setup,
+          imageDefaults,
           shutdown
+        )
+      );
+      const context = await whileYieldingPlacement(() =>
+        timed('preparation', () =>
+          prepareWorkerContext(
+            { dataRoot, serverId: slot.deploymentId, runtimeConfig },
+            {
+              workspaceId,
+              turn: storedTurn,
+              input: workerInput,
+              agentId: agent.id,
+              launchId,
+              packageSnapshotId,
+              requestId: start.requestId,
+              authority: launchAuthority,
+            },
+            shutdown
+          )
         )
       );
       workerContext = context;
@@ -4425,25 +4539,14 @@ export function createWorkerTurnRunner(deps: {
           return;
         }
       }
-      const liveReadinessForCreator = hosts.readCurrentReadiness();
-      const needsFreshSlot =
+      const liveReadinessForCreator = observeHostReadiness();
+      let needsFreshSlot =
         !slot.hasFreeSlot ||
         waitedInStep5a ||
         !liveReadinessForCreator ||
         liveReadinessForCreator.targetId !== slot.targetId ||
         liveReadinessForCreator.physicalEpoch !== slot.physicalEpoch ||
         liveReadinessForCreator.receiptStoreId !== slot.receiptStoreId;
-      if (needsFreshSlot) {
-        try {
-          slot = await waitForAvailableHostSlot(turnId, untilStopped);
-        } catch (error) {
-          if (shutdown.aborted) return;
-          if (await closeIfTurnAlreadyEnded()) return;
-          throw error;
-        }
-        if (await closeIfTurnAlreadyEnded()) return;
-        if (await closeIfRefused()) return;
-      }
 
       creatorSharing = allowSharingForPackage
         ? await evaluateCreatorSharingEnvelope({
@@ -4453,67 +4556,118 @@ export function createWorkerTurnRunner(deps: {
         : null;
       effectiveMaxActiveTurns = creatorSharing ? maxActiveTurnsPerSandbox : 1;
 
-      const sandboxAllocation = {
-        sandboxRuntimeId: incarnationId,
-        sandboxBindingRef,
-        sandboxIntegrationBindingRef,
-        sandboxCompatibilityKey: candidateCompatibilityKey,
-        originPhysicalEpoch: slot.physicalEpoch,
-        imageDigest,
-        requestCreate: nameCreate,
-        allocDeadlineAt: new Date(Date.now() + ALLOC_DEADLINE_MS).toISOString(),
-        maxActiveTurns: effectiveMaxActiveTurns,
-      };
-
-      try {
-        const reservation = {
-          runtimeTargetId: slot.targetId,
-          workspaceId,
-          layout: storageLayout,
-          responsibleUserId: contributorUserId,
-          threadId,
-          launchId,
-          sandboxBindingRef,
-          authorizeContributors,
-          sandboxAllocation,
-        };
-        binding = place.storage
-          ? await reserveWorkerStorageAttachment(
-              { dataRoot },
+      for (;;) {
+        if (needsFreshSlot) {
+          try {
+            slot = await whileYieldingPlacement(
+              () => waitForAvailableHostSlot(turnId, untilStopped),
               {
-                ...reservation,
-                ...place.storage,
-                inspect: (stored) =>
-                  inspectWorkerStorageForReuse(stored, runtimeEffects.inspectStorage, {
-                    requestId: attemptId,
-                    authorize: () => !shutdown.aborted,
-                    signal: AbortSignal.any([untilStopped, AbortSignal.timeout(STORAGE_ANSWER_MS)]),
-                  }),
+                immediate: true,
               }
-            )
-          : await createAndReserveWorkerStorageAttachment(
-              { dataRoot },
-              { ...reservation, deploymentId: slot.deploymentId, purpose: 'work' }
             );
-      } catch (error) {
-        if (shutdown.aborted) return;
-        if (await closeIfTurnAlreadyEnded()) return;
-        logRedactedErrorCause('worker_storage_not_reserved', error, { workspaceId, turnId });
-        await updateWorkerAttemptOffMain(dataRoot, {
-          kind: 'close',
-          attemptId,
-          terminalCause: 'storage_reservation_failed',
-        }).catch(() => {});
-        await safeEndTurn(workspaceId, turnId, {
-          outcome: 'failed',
-          completedAt: new Date().toISOString(),
-          error: {
-            code: 'worker_storage_unavailable',
-            message: errorMessageOf(error, 'Worker storage could not be reserved.'),
-          },
-          requestId: start.requestId,
-        });
-        return;
+          } catch (error) {
+            if (shutdown.aborted) return;
+            if (await closeIfTurnAlreadyEnded()) return;
+            throw error;
+          }
+          if (await closeIfTurnAlreadyEnded()) return;
+          if (await closeIfRefused()) return;
+          needsFreshSlot = false;
+        }
+
+        const sandboxAllocation = {
+          sandboxRuntimeId: incarnationId,
+          sandboxBindingRef,
+          sandboxIntegrationBindingRef,
+          sandboxCompatibilityKey: candidateCompatibilityKey,
+          originPhysicalEpoch: slot.physicalEpoch,
+          imageDigest,
+          requestCreate: nameCreate,
+          allocDeadlineAt: new Date(Date.now() + ALLOC_DEADLINE_MS).toISOString(),
+          maxActiveTurns: effectiveMaxActiveTurns,
+        };
+
+        const beforePublish = <T>(commit: () => Promise<T>): Promise<T> =>
+          withSandboxReserveLock(async () => {
+            const currentReadiness = observeHostReadiness();
+            if (
+              !currentReadiness ||
+              currentReadiness.targetId !== slot.targetId ||
+              currentReadiness.physicalEpoch !== slot.physicalEpoch ||
+              currentReadiness.receiptStoreId !== slot.receiptStoreId
+            ) {
+              throw new RetryableSandboxSlotUnavailableError();
+            }
+            const openOnTarget = (
+              await listOpenExecutionSandboxesOffMain(dataRoot, untilStopped)
+            ).filter((row) => row.runtimeTargetId === slot.targetId);
+            if (openOnTarget.length >= slot.slotCount) {
+              throw new RetryableSandboxSlotUnavailableError();
+            }
+            return commit();
+          });
+
+        try {
+          const reservation = {
+            runtimeTargetId: slot.targetId,
+            workspaceId,
+            layout: storageLayout,
+            responsibleUserId: contributorUserId,
+            threadId,
+            launchId,
+            sandboxBindingRef,
+            authorizeContributors,
+            sandboxAllocation,
+            beforePublish,
+          };
+          binding = place.storage
+            ? await reserveWorkerStorageAttachment(
+                { dataRoot },
+                {
+                  ...reservation,
+                  ...place.storage,
+                  inspect: (stored) =>
+                    whileYieldingPlacement(() =>
+                      inspectWorkerStorageForReuse(stored, runtimeEffects.inspectStorage, {
+                        requestId: attemptId,
+                        authorize: () => !shutdown.aborted,
+                        signal: AbortSignal.any([
+                          untilStopped,
+                          AbortSignal.timeout(STORAGE_ANSWER_MS),
+                        ]),
+                      })
+                    ),
+                }
+              )
+            : await createAndReserveWorkerStorageAttachment(
+                { dataRoot },
+                { ...reservation, deploymentId: slot.deploymentId, purpose: 'work' }
+              );
+          break;
+        } catch (error) {
+          if (error instanceof RetryableSandboxSlotUnavailableError) {
+            needsFreshSlot = true;
+            continue;
+          }
+          if (shutdown.aborted) return;
+          if (await closeIfTurnAlreadyEnded()) return;
+          logRedactedErrorCause('worker_storage_not_reserved', error, { workspaceId, turnId });
+          await updateWorkerAttemptOffMain(dataRoot, {
+            kind: 'close',
+            attemptId,
+            terminalCause: 'storage_reservation_failed',
+          }).catch(() => {});
+          await safeEndTurn(workspaceId, turnId, {
+            outcome: 'failed',
+            completedAt: new Date().toISOString(),
+            error: {
+              code: 'worker_storage_unavailable',
+              message: errorMessageOf(error, 'Worker storage could not be reserved.'),
+            },
+            requestId: start.requestId,
+          });
+          return;
+        }
       }
 
       liveSandbox = {
@@ -6256,34 +6410,177 @@ export function createWorkerTurnRunner(deps: {
   }
 
   /**
-   * Gives the places of the Host to the Turns that wait, in their order. Only one Turn at a time looks for
-   * a place, because a free place is one that no stored reservation holds. The Turns that have a place
-   * run side by side.
+   * Gives the places of the Host to the Turns that wait, round-robin by Workspace and FIFO within
+   * each Workspace. Distinct Workspaces prepare in parallel and slow pre-placement steps yield the
+   * pump so one stalled Workspace never holds back another, while SQLite Sandbox reservation stays
+   * serialized inside `withSandboxReserveLock`.
    */
   async function runPump(): Promise<void> {
+    const waitForPumpWake = async (extraWaitMs?: number): Promise<void> => {
+      const wakePromise = new Promise<void>((resolve) => {
+        wakeWaiter = resolve;
+        if (shutdown.aborted) resolve();
+      });
+      if (extraWaitMs === undefined) {
+        await wakePromise;
+        return;
+      }
+      let wakeSlot!: () => void;
+      const slotWoken = new Promise<void>((resolve) => {
+        wakeSlot = resolve;
+      });
+      slotWaiters.add(wakeSlot);
+      const ends = [...threadHolds].map(({ end }) => end);
+      try {
+        await Promise.race([wakePromise, slotWoken, delay(extraWaitMs, shutdown), ...ends]);
+      } finally {
+        slotWaiters.delete(wakeSlot);
+        wakeWaiter = null;
+      }
+    };
+
     while (!shutdown.aborted) {
-      const next = queue.shift();
-      if (!next) {
-        await new Promise<void>((resolve) => {
+      if (queue.length === 0) {
+        pumpWaitingForCapacity = false;
+        await waitForPumpWake();
+        continue;
+      }
+      if (isAgentWorkPaused()) {
+        pumpWaitingForCapacity = false;
+        await waitForPumpWake(PAUSE_POLL_MS);
+        continue;
+      }
+      const readiness = observeHostReadiness();
+      if (!readiness) {
+        pumpWaitingForCapacity = false;
+        const wakePromise = new Promise<void>((resolve) => {
           wakeWaiter = resolve;
           if (shutdown.aborted) resolve();
         });
+        try {
+          await Promise.race([
+            wakePromise,
+            hosts.objectExchange.waitForSessionReady(shutdown).catch(() => {}),
+            delay(SLOT_POLL_INTERVAL_MS, shutdown),
+          ]);
+        } finally {
+          wakeWaiter = null;
+        }
         continue;
       }
-      isPlacing = true;
-      await new Promise<void>((placed) => {
-        void runJob(next, placed).finally(placed);
+
+      const target = await readNanoHostRuntimeTargetOffMain(dataRoot, readiness.targetId, {
+        signal: shutdown,
+      }).catch(() => null);
+      if (shutdown.aborted) break;
+      const slotCount = Math.max(1, target?.slotCount ?? 1);
+      const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown).catch(
+        () => [] as readonly OpenExecutionSandboxSummary[]
+      );
+      if (shutdown.aborted) break;
+      const onTarget = openSandboxes.filter((row) => row.runtimeTargetId === readiness.targetId);
+      const freeSlots = Math.max(0, slotCount - onTarget.length);
+      const maxConcurrentPlacements = Math.max(4, slotCount * 2);
+
+      const hasJoinableSharedSandboxForWorkspace = (ws: string): boolean => {
+        const queuedForWs = queue.filter((item) => item.turn.workspaceId === ws);
+        if (queuedForWs.length === 0) return false;
+        for (const live of liveSandboxes.values()) {
+          if (
+            !live.ready ||
+            live.runtimeTargetId !== readiness.targetId ||
+            live.workspaceId !== ws ||
+            live.draining ||
+            live.fenced ||
+            live.wholeStopping ||
+            Math.max(live.activeTurnIds.size, live.storedOpenParticipants.size) >=
+              live.maxActiveTurns
+          ) {
+            continue;
+          }
+          if (
+            queuedForWs.some(
+              (item) =>
+                ![...live.storedOpenParticipants.values()].some(
+                  (w) => w.threadId === item.turn.threadId
+                )
+            )
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const next = pickNextQueuedJob((ws) => {
+        if (placingCount >= maxConcurrentPlacements) return false;
+        if (hasJoinableSharedSandboxForWorkspace(ws)) return true;
+        return freeSlots > activePlacementSlots && (placingWorkspaces.get(ws) ?? 0) === 0;
       });
-      isPlacing = false;
+
+      if (!next) {
+        pumpWaitingForCapacity = freeSlots <= activePlacementSlots;
+        const hasUnowned = onTarget.some((row) => !isSandboxOwnedByActiveRun(row.sandboxRuntimeId));
+        if (hasUnowned) {
+          void triggerReconcileUnreleasedSandboxes();
+        }
+        await waitForPumpWake(hasUnowned ? SLOT_POLL_INTERVAL_MS : 1_000);
+        continue;
+      }
+
+      pumpWaitingForCapacity = false;
+      const ws = next.turn.workspaceId;
+      placingCount += 1;
+      activePlacementSlots += 1;
+      placingWorkspaces.set(ws, (placingWorkspaces.get(ws) ?? 0) + 1);
+
+      let placedCalled = false;
+      let yieldedSlot = false;
+      const onPlaced = () => {
+        if (placedCalled) return;
+        placedCalled = true;
+        placingCount = Math.max(0, placingCount - 1);
+        if (!yieldedSlot) {
+          activePlacementSlots = Math.max(0, activePlacementSlots - 1);
+        }
+        const remainingWs = (placingWorkspaces.get(ws) ?? 1) - 1;
+        if (remainingWs <= 0) placingWorkspaces.delete(ws);
+        else placingWorkspaces.set(ws, remainingWs);
+        notifyPump();
+      };
+      const placementYield: PlacementYieldControl = {
+        yieldNow: () => {
+          if (placedCalled || yieldedSlot) return;
+          yieldedSlot = true;
+          activePlacementSlots = Math.max(0, activePlacementSlots - 1);
+          notifyPump();
+        },
+        reclaim: () => {
+          if (placedCalled || !yieldedSlot) return;
+          yieldedSlot = false;
+          activePlacementSlots += 1;
+        },
+      };
+
+      const jobPromise = runJob(next, onPlaced, placementYield).finally(() => {
+        onPlaced();
+        placingJobs.delete(jobPromise);
+        notifyPump();
+      });
+      placingJobs.add(jobPromise);
     }
   }
 
-  async function runJob(job: QueuedWorkerJob, placed: () => void): Promise<void> {
+  async function runJob(
+    job: QueuedWorkerJob,
+    placed: () => void,
+    placementYield: PlacementYieldControl
+  ): Promise<void> {
     const { turn, queueWait } = job;
     try {
       await holdThread(
         turn,
-        queueWait.runInDispatchContext(() => executeJob(job, placed))
+        queueWait.runInDispatchContext(() => executeJob(job, placed, placementYield))
       );
     } catch (error) {
       queueWait.finish(shutdown.aborted ? 'unknown' : 'failure');
@@ -6944,6 +7241,7 @@ export function createWorkerTurnRunner(deps: {
       const orderOf = ({ claim }: QueuedWorkerJob) =>
         admitted.get(claim.attemptId) ?? admitted.size;
       queue.sort((one, other) => orderOf(one) - orderOf(other));
+      rebuildWorkspaceRing();
 
       // CR-PLACE-RELEASE-1222 (A1): Before serving the first /objects/exchange or any JOIN/bind,
       // lock EVERY busy/allocating Sandbox to whole-stop (begin-stop: S2/S6/S7 or S3/S8/S9) and
@@ -7054,7 +7352,11 @@ export function createWorkerTurnRunner(deps: {
       if (reconcileAllInFlight) {
         await Promise.race([reconcileAllInFlight, delay(2_000)]);
       }
-      const ended = Promise.all([pumpPromise, ...[...threadHolds].map(({ end }) => end)]);
+      const ended = Promise.all([
+        pumpPromise,
+        ...placingJobs,
+        ...[...threadHolds].map(({ end }) => end),
+      ]);
       await Promise.race([
         ended,
         delay(Math.max(0, remainingTimeMs(deadline) - (LAST_ENDINGS_MS - LAST_RESULTS_MS))),
