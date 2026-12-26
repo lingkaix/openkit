@@ -1374,10 +1374,8 @@ export interface OpenExecutionSandboxSummary {
 export function openSandboxLaunchesOf({
   launchId,
   members,
-  historicalLaunchIds = [],
-}: Pick<OpenExecutionSandboxSummary, 'launchId' | 'members'> & {
-  readonly historicalLaunchIds?: readonly string[] | undefined;
-}): string[] {
+  historicalLaunchIds,
+}: OpenExecutionSandboxSummary): string[] {
   const result: string[] = [];
   if (launchId) result.push(launchId);
   for (const member of members) {
