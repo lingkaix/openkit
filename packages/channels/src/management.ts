@@ -90,6 +90,8 @@ export interface ManagementCalls {
     input: Pick<Connection, 'id' | 'by' | 'membership'>;
     output: { key: string } | Refusal;
   };
+  /** The connection and its Channels stay, and wait for a new key. */
+  'connection-key-end': { input: { id: string }; output: true | Refusal };
   'connection-retry': { input: { id: string }; output: true | Refusal };
   'connection-remove': { input: { id: string }; output: true | Refusal };
 }
@@ -383,6 +385,12 @@ const commands: Commands = {
       membership,
     }));
     return changed === true ? { key } : changed;
+  },
+  'connection-key-end': (context, { id }) => {
+    const connection = connectionOf(context, id);
+    if (connection?.program !== 'own') return refuse('not-found');
+    // The answer about an earlier end can be lost, so a repeat succeeds.
+    return connection.keyHash === undefined || change(context, id, withoutKey);
   },
   'connection-retry': (context, { id }) => {
     const connection = connectionOf(context, id);

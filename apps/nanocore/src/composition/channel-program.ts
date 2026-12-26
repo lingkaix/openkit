@@ -1,5 +1,6 @@
 import { createChannelHost } from '@openkit/channels';
 import { CHANNEL_FRAME_BYTES } from '@openkit/protocol/channel';
+import type { ExtensionKeys } from '../auth/credential-operations.js';
 import { OperationError } from '../operation-error.js';
 import { isRouteOn, requireRouteOn } from '../route-exposure.js';
 import { createChannelManagementModule } from './channel-management.js';
@@ -34,7 +35,9 @@ async function readFrame(request: Request, signal: AbortSignal) {
 }
 
 /** One extension worker owns the records and sessions for both the App and the program address. */
-export function createChannelsModule(services: CoreServices): CoreModule {
+export function createChannelsModule(
+  services: CoreServices
+): CoreModule & { readonly keys: ExtensionKeys } {
   const { admission, dataRoot, shutdown } = services;
   const host = createChannelHost(dataRoot, {
     reconcile: (): Promise<void> => management.reconcile(),

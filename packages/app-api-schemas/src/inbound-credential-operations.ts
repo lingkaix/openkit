@@ -10,7 +10,8 @@ import type { OperationDefinition } from './operation-contract.js';
 export const INBOUND_CREDENTIAL_OPERATION_DEFINITIONS = {
   'credential.list': {
     stability: 'release-coupled',
-    description: 'List owned inbound credentials and administrator-visible transport credentials.',
+    description:
+      'List owned inbound credentials, keys of external programs that the caller manages, and administrator-visible transport credentials.',
     inputSchema: z.object({}).strict(),
     outputSchema: ListInboundCredentialsResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
@@ -24,7 +25,8 @@ export const INBOUND_CREDENTIAL_OPERATION_DEFINITIONS = {
   },
   'credential.revoke': {
     stability: 'release-coupled',
-    description: 'Revoke an owned inbound credential or end its original Worker run.',
+    description:
+      'Revoke an owned inbound credential, end the key of an external program, or end an original Worker run.',
     inputSchema: RevokeInboundCredentialRequestSchema,
     outputSchema: RevokeInboundCredentialResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],

@@ -49,12 +49,15 @@ function setup(shared: Partial<Connection> = {}) {
       const { settings: _, by: _by, held: problem, ...shown } = connection;
       return {
         channels: [{ id, connection: on, inside, outside, state, since, expiresAt: null }],
-        connections: [{ ...shown, ready: true, input: true, problem, lastRequestAt: TIME }],
+        connections: [
+          { ...shown, ready: true, input: true, needsKey: false, problem, lastRequestAt: TIME },
+        ],
       };
     },
     'connection-stop': () => true,
     'connection-go': () => true,
     'connection-key': () => ({ key: 'new-key' }),
+    'connection-key-end': () => true,
     'connection-account': () => true,
     'connection-settings': () => true,
     'connection-retry': () => true,
@@ -80,7 +83,16 @@ function setup(shared: Partial<Connection> = {}) {
     { ...admission, admission } as unknown as CoreServices,
     manage as unknown as Manage
   );
-  const invoke = createOperationEngine(module.operations!, admission);
+  const invoke = createOperationEngine(
+    {
+      ...module.operations!,
+      'credential.revoke': async (input, context) => {
+        await module.keys.end(input.id, context);
+        return { status: 'revoked' };
+      },
+    },
+    admission
+  );
   const inside = channel.inside;
   /** Lets something happen while the extension carries out one call, before its answer. */
   function during(moment: keyof ManagementCalls, act: () => unknown) {
@@ -170,6 +182,7 @@ const settings = { kind: 'settings', name: 'Bridge', settings: {}, enabled: fals
 it.each([
   ['connection-key', 'channel.connection-update', { id, change: { kind: 'key' } }, null],
   ['connection-account', 'channel.connection-update', { id, change: { kind: 'account' } }, null],
+  ['connection-key-end', 'credential.revoke', { kind: 'extension-key', id }, null],
   ['connection-settings', 'channel.connection-update', { id, change: settings }, null],
   ['connection-retry', 'channel.connection-retry', { id }, 'It stopped.'],
   ['connection-remove', 'channel.connection-remove', { id }, null],
@@ -215,8 +228,12 @@ it('makes no key for a member whose stay in the Workspace cannot be proved', asy
     invoke('channel.connection-add', added, as),
   ])
     await expect(refused).rejects.toMatchObject({ status: 400, message: /made no key/u });
-  const calls = manage.mock.calls.map(([op]) => op);
-  expect(calls.filter((op) => op.startsWith('connection-'))).toEqual([]);
+  const changes = () =>
+    manage.mock.calls.map(([op]) => op).filter((op) => op.startsWith('connection-'));
+  expect(changes()).toEqual([]);
+  // This member can still turn the connection off, so they can also end its key.
+  await invoke('credential.revoke', { kind: 'extension-key', id }, as);
+  expect(changes()).toEqual(['connection-stop', 'connection-key-end', 'connection-go']);
 });
 
 it('never shows the new end of a Channel with the Token of the earlier end', async () => {

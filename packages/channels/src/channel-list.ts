@@ -30,12 +30,14 @@ export function channelList(
       return { id, connection, inside, outside, state, since, expiresAt };
     });
   const connections = configuration.connections.flatMap((connection) => {
-    const { id, name, program, owner, enabled, account, held } = connection;
+    const { id, name, program, owner, enabled, account, held, keyHash } = connection;
     if (owner.kind === 'user' && owner.id !== user) return [];
     const { ready, input } = sessions.availability(connection, now);
     const { problem, lastRequestAt } = observe(id);
     const seen = { account, problem: held ?? problem, lastRequestAt };
-    return [{ id, name, program, owner, enabled, ready, input, ...seen }];
+    // OpenKit starts every other program itself, so only an own program has a key.
+    const needsKey = program === 'own' && keyHash === undefined;
+    return [{ id, name, program, owner, enabled, ready, input, needsKey, ...seen }];
   });
   return { channels, connections };
 }

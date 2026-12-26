@@ -287,6 +287,41 @@ describe('Access tokens administration', () => {
     );
   });
 
+  it('ends the key of a program only after review', async () => {
+    const user = userEvent.setup();
+    const client = makeClient({
+      'credential.list': vi.fn().mockResolvedValue({
+        canManageServerCredentials: false,
+        items: [
+          { kind: 'extension-key', id: 'first', name: 'Bridge', lastUsedAt: TIMESTAMP },
+          { kind: 'extension-key', id: 'second', name: 'Printer', lastUsedAt: null },
+        ],
+      }),
+    });
+    renderScreen(client);
+    await user.click(await screen.findByRole('button', { name: 'Records' }));
+    expect(screen.getByText('Program key · Bridge')).toBeInTheDocument();
+    await user.click(screen.getAllByRole('button', { name: 'Review ending' })[1]!);
+    expect(client.operations['credential.revoke']).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'End key' }));
+    await waitFor(() =>
+      expect(client.operations['credential.revoke']).toHaveBeenCalledExactlyOnceWith({
+        kind: 'extension-key',
+        id: 'second',
+      })
+    );
+  });
+
+  it('says that program keys are missing when they could not be read', async () => {
+    const client = makeClient({
+      'credential.list': vi.fn().mockResolvedValue({
+        ...{ canManageServerCredentials: false, items: [], extensionKeysUnavailable: true },
+      }),
+    });
+    renderScreen(client);
+    expect(await screen.findByText(/keys of external programs can't be read/u)).toBeVisible();
+  });
+
   it('keeps a NanoHost transport token when review is cancelled', async () => {
     const user = userEvent.setup();
     const client = makeClient({

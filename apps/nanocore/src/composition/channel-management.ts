@@ -12,6 +12,7 @@ import {
   readChannelTokens,
   settleChannelTokens,
 } from '../auth/channel-token-storage.js';
+import type { ExtensionKeys } from '../auth/credential-operations.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { workspaceAuthority } from '../operation-admission.js';
@@ -54,6 +55,8 @@ const REFUSED = 'This Workspace does not allow Channels.';
 const NO_ACCESS = 'You have no access to the Workspace of this Channel now.';
 const NEEDS_KEY =
   'This connection needs a new key. The member who received the last one has left the Workspace, or a restore could not confirm their membership. A present member who may change the Workspace must make the new key.';
+const KEY_ENDED =
+  'The key of this connection was ended. The person who manages it must make a new key.';
 const NO_STAY =
   'OpenKit cannot confirm your membership in this Workspace, so it made no key. Nothing has changed.';
 
@@ -143,6 +146,8 @@ export function createChannelManagementModule(
   reconcile(): Promise<void>;
   /** Whether the owner of the connection still stands behind it. Without readable facts it rejects. */
   allowed(connection: Connection): Promise<boolean>;
+  /** The keys of own programs, for the one list of all credentials. */
+  readonly keys: ExtensionKeys;
 } {
   let last: Promise<unknown> = Promise.resolve();
   /** Whether Core has compared every Token with the records, and no later ending has failed. */
@@ -342,8 +347,9 @@ export function createChannelManagementModule(
       },
 
       /** What stops a connection, in words for a person who can only use it. */
-      connectionProblem(connection: Connection): string | null {
+      connectionProblem(connection: Connection, needsKey: boolean): string | null {
         if (accessTo(connection) && !hasOwner(connection)) return NEEDS_KEY;
+        if (needsKey) return KEY_ENDED;
         if (!connection.enabled) return 'The connection of this Channel is turned off.';
         return connection.held === null
           ? null
@@ -394,14 +400,14 @@ export function createChannelManagementModule(
       const { connections: known } = rights.records;
       let isUnfinished = !isDeepStrictEqual(records, rights.records);
       const connections = listed.connections.flatMap(
-        ({ account, problem, lastRequestAt, ...shown }) => {
+        ({ account, problem, lastRequestAt, needsKey, ...shown }) => {
           const connection = known.find(({ id }) => id === shown.id);
           const access = connection && rights.accessTo(connection);
           if (!access) return [];
           const canManage = access === 'manage';
           // A program can still run with the key of a member who has left. It cannot take a code.
           const hasHolder = hasOwner(connection);
-          const seen = hasHolder ? problem : NEEDS_KEY;
+          const seen = !hasHolder ? NEEDS_KEY : needsKey ? KEY_ENDED : problem;
           const forManager = { account, problem: seen, lastRequestAt };
           return [
             {
@@ -411,6 +417,7 @@ export function createChannelManagementModule(
           ];
         }
       );
+      const keyless = new Set(listed.connections.flatMap((c) => (c.needsKey ? [c.id] : [])));
       const channels = listed.channels.flatMap((shown) => {
         const connection = known.find(({ id }) => id === shown.connection);
         if (!connection) return [];
@@ -419,7 +426,7 @@ export function createChannelManagementModule(
         const problem =
           token?.problem ??
           rights.insideProblem(shown.inside) ??
-          rights.connectionProblem(connection);
+          rights.connectionProblem(connection, keyless.has(connection.id));
         // Without a Token the Channel cannot act, whatever its record says.
         const state = shown.state === 'open' && !token?.isUsable ? 'paused' : shown.state;
         return [{ ...shown, state, expiresAt: token?.expiresAt ?? shown.expiresAt, problem }];
@@ -689,12 +696,41 @@ export function createChannelManagementModule(
     );
   };
 
+  const keys: ExtensionKeys = {
+    list: async (context) => {
+      const { userId } = publicOperationActor(context);
+      const { connections } = await ask('list', { user: userId });
+      return withRights(context, ({ records, accessTo }) =>
+        connections.flatMap(({ id, name, program, needsKey, lastRequestAt }) => {
+          const connection = records.connections.find((c) => c.id === id);
+          const isShown = connection && accessTo(connection) === 'manage';
+          return isShown && program === 'own' && !needsKey
+            ? [{ id, name, lastUsedAt: lastRequestAt }]
+            : [];
+        })
+      );
+    },
+    end: (id, context) =>
+      change(context, async () => {
+        await changeConnection(
+          context,
+          id,
+          (_rights, { program }) => {
+            if (program !== 'own') throw refusal('not-found');
+            return true;
+          },
+          async () => accepted(await ask('connection-key-end', { id }))
+        );
+      }),
+  };
+
   const reconcile = () => inTurn(() => settle(null, null));
   return {
     owner: 'Channels',
     operations,
     reconcile,
     allowed,
+    keys,
     // Sign-in and work go on without Channels. Every later call tries again and tells the reason.
     recover: () =>
       reconcile().catch((error) => logRedactedErrorCause('channels_reconcile_failed', error)),

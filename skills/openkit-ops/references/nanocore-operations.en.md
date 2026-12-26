@@ -442,6 +442,8 @@ A Channel leads from one confirmed outside place to the inbox of its owner. Each
 
 A connection of a Workspace belongs to the membership of the member who received its key. When this member leaves the Workspace, the connection stops, and it stays stopped if they come back. The same applies after a restore that could not read who the members were. To start it again, a present member who may change the Workspace makes a new key with `channel.connection-update` and gives it to the program. The Channels of the connection stay as they are. A connection of the Server has no such rule: when an administrator leaves, make new keys for the Server connections whose key this person received.
 
+The key of a person's own program is in the list of credentials (`credential.list`, kind `extension-key`), for each person who may manage its connection. `credential.revoke` with this kind and the listed `id` ends the key: the session of the program and a waiting request end at once, and the key stays refused after a restart. The connection and its Channels stay and wait for a new key. If the answer says that OpenKit could not confirm the end, the program may still use the key; repeat the call, which is safe. When the list contains `extensionKeysUnavailable`, OpenKit could not read these keys, and every other credential in the list is complete and can be ended.
+
 To end a Channel in an emergency, use `channel.close`, or `credential.revoke` for its Token. After a revocation the Channel cannot act until its owner resumes it. To stop every Channel into one Workspace, refuse Channels in this Workspace. See `workspace.channels` in the [configuration manual](nanocore-data-root-config.en.md).
 
 ## Administer Server-shared MCP supply

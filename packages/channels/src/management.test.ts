@@ -243,6 +243,30 @@ it('shows a key once, stores its hash, and a new key ends the session of the old
   });
 });
 
+it('ends a key with its session and keeps the connection for a new key', async () => {
+  const { manage, changed, connect, open, connectionOf, isRunning, files, sessions } = setup();
+  const { connection: id } = await connect();
+  const channel = await open(id, person);
+  expect(await manage('connection-key-end', { id })).toEqual({ refused: 'changed' });
+  const listed = async () => (await manage('list', { user: owner })).connections;
+  expect(await listed()).toMatchObject([{ ready: true, needsKey: false }]);
+
+  // The program waits for a text that never comes.
+  const session = files.history.last.get(id)!.start.session;
+  const waiting = sessions.waitForOffer(session, () => new Promise(() => undefined));
+  expect(await changed('connection-key-end', { id })).toBe(true);
+  expect(await waiting).toBeNull();
+  expect(connectionOf(id)).not.toHaveProperty('keyHash');
+  expect(isRunning(id)).toBe(false);
+  expect(await listed()).toMatchObject([{ ready: false, needsKey: true }]);
+  // The answer can be lost, so a repeat succeeds.
+  expect(await changed('connection-key-end', { id })).toBe(true);
+
+  await changed('connection-key', { id, by: owner });
+  expect(await listed()).toMatchObject([{ needsKey: false }]);
+  expect((await manage('configuration', null)).channels).toMatchObject([{ id: channel }]);
+});
+
 it('keeps the stay for which a member got the key of a Workspace connection', async () => {
   const { manage, changed, connectionOf } = setup();
   const input = {
