@@ -111,6 +111,7 @@ A stopped-server command takes the lock of the Data Root, so it refuses while Na
 | --- | --- | --- |
 | Restore a backup of the whole Data Root | `pnpm --filter @openkit/nanocore run data-root:restore -- --backup-root <backup> --data-root <target>` | `openkit-restore` |
 | Give a locked-out administrator access again | `pnpm --filter @openkit/nanocore run operator -- admin recovery-users --data-root <root>`, then `admin recover-access` | `openkit-operator` |
+| Convert a stopped `v0.2.0-rc.7` Data Root offline (one-off script outside the compiled product) | `pnpm --filter @openkit/nanocore exec tsx scripts/convert-rc7-data-root.ts --source <rc7-root> --target <new-root> [--dry-run]` | Not shipped in the App image |
 
 Telemetry is written to files below the server logs of the Data Root, bounded in size and age. `OTEL_EXPORTER_OTLP_ENDPOINT` adds an export, and `OTEL_SDK_DISABLED=true` turns both off. It never decides work, and a failure of it stops none.
 
