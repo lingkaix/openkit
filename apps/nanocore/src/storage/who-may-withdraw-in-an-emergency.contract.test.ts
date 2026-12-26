@@ -8,20 +8,16 @@ import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { PolicyInterception } from '../policy/interception.js';
 import * as executionStorage from '../runtime/execution-turn-storage-ops.js';
-import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import {
-  coreDbPath,
-  ensureConfigTemplateSurface,
-  workspaceGenerationPath,
-} from '../storage/fs-layout.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   createLocalWorkspaceFixture,
   type WorkspaceFixture,
 } from '../test-support/workspace-fixture.js';
-import { createVaultOperationImplementations } from './vault-operation-implementations.js';
-import { createVaultReferenceOffMain, listVaultReferencesOffMain } from './vault-storage.js';
-import { createVaultUnlockState } from './vault-unlock-state.js';
+import { createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
+import { createVaultReferenceOffMain, listVaultReferencesOffMain } from '../vault/vault-storage.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { shutdownFileWorker } from './file-worker-client.js';
+import { coreDbPath, ensureConfigTemplateSurface, workspaceGenerationPath } from './fs-layout.js';
+import { CORE_CALLER } from './storage-caller.js';
 
 vi.mock('../runtime/execution-turn-storage-ops.js', { spy: true });
 
