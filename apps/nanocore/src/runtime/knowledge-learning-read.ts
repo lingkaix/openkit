@@ -1,4 +1,4 @@
-import type { Thread } from '@openkit/protocol';
+import type { ActorRef, Thread } from '@openkit/protocol';
 import { z } from 'zod';
 import { type ContentOwner, contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -31,68 +31,58 @@ import {
   readThreadRow,
   readTurnRow,
   type StoredTurnColumns,
-  type TurnRow,
 } from './history-records.js';
 import { type HistoryScope, historyTarget, type WorkspaceHistoryScope } from './work-history.js';
 
 /** Maximum conversation Turns admitted into a single Knowledge maintenance learning run. */
 export const MAX_LEARNING_TURNS = 16;
-/** Maximum UTF-8 bytes per human message passed into a maintenance learning run. */
-export const MAX_LEARNING_MESSAGE_BYTES = 8 * 1024;
-/** Maximum total UTF-8 bytes of human messages per maintenance learning run (at least 1 Turn admitted). */
+/** Never split a Turn. The model sees every human message in it or none. */
 export const MAX_LEARNING_RUN_BYTES = 64 * 1024;
 /** Maximum recent failed maintenance Turns inspected since the last completed maintenance Turn. */
 export const MAX_LEARNING_FAILURE_LOOKBACK = 32;
-/** Consecutive message-specific failures required before skipping a Turn or told Source visibly. */
-export const POISON_PILL_FAILURE_LIMIT = 2;
-
 const SCAN_PAGE_ROWS = 128;
-const MAX_WAITING_MESSAGE_SCAN_TURNS = 10_000;
-
 const SELECT_TURN_COLUMNS =
   'SELECT id, thread_id, status, schema_version, revision, record_json, admission_order FROM control_turns';
 
-/**
- * Closed set of Turn error codes that prove a message-specific failure rather than a provider
- * outage, infrastructure failure, cancellation, server stop, or policy/conflict refusal.
- */
-const MESSAGE_SPECIFIC_FAILURE_CODES = new Set<string>([
+/** A failed batch warrants a smaller input. It cannot establish which message was at fault. */
+const RETRY_ALONE = new Set([
   'gateway_context_overflow',
   'gateway_output_limit',
   'gateway_provider_refused',
-  'gateway_provider_request_invalid',
   'internal_agent_context_exceeded',
   'provider_response_invalid',
   'internal_agent_empty_answer',
   'internal_agent_model_turns_limit',
   'internal_agent_tool_calls_limit',
-  'internal_agent_deadline_limit',
-  'invalid_request',
+  'knowledge_manager_timeout',
 ]);
 
-/** Whether a failed maintenance Turn's error code counts toward poison-pill skipping. */
-export function isMessageSpecificMaintenanceFailure(errorCode: string | null): boolean {
-  return errorCode !== null && MESSAGE_SPECIFIC_FAILURE_CODES.has(errorCode);
+/** A suspected input may be passed over only if a neighbouring input succeeds on its own. */
+export function retryInputs(
+  failures: MaintenancePriorState['recentFailures'],
+  field: 'sourceRangeTurnIds' | 'toldSourceIds'
+) {
+  const [last, previous] = failures.filter(
+    (f) => f[field].length && RETRY_ALONE.has(f.errorCode ?? '')
+  );
+  const ids = last?.[field] ?? [];
+  if (
+    !last ||
+    !previous ||
+    ids.length !== 1 ||
+    last.errorCode === 'knowledge_manager_timeout' ||
+    previous.errorCode === 'knowledge_manager_timeout'
+  )
+    return { alone: ids, suspect: undefined };
+  // If the neighbour failed too, neither failure singles out a message.
+  const id = ids[0]!;
+  if (!previous[field].includes(id)) return { alone: [], suspect: undefined };
+  return { alone: previous[field].filter((other) => other !== id), suspect: id };
 }
 
 /** Whether a Turn's stored lifecycle state is still running rather than ended. */
 function isRunningTurnState(state: TurnState): boolean {
   return state === 'Queued' || state === 'Running' || state === 'Waiting' || state === 'Cancelling';
-}
-
-/** Truncates UTF-8 text to at most `maxBytes` without splitting a multi-byte code point. */
-function truncateUtf8Bytes(
-  text: string,
-  maxBytes: number
-): { readonly text: string; readonly bytes: number; readonly truncated: boolean } {
-  const fullBytes = Buffer.byteLength(text, 'utf8');
-  if (fullBytes <= maxBytes) return { text, bytes: fullBytes, truncated: false };
-  const buf = Buffer.from(text, 'utf8');
-  let end = maxBytes;
-  // Walk back past UTF-8 continuation bytes (10xxxxxx) so slicing never produces a replacement char.
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
-  const sliced = buf.subarray(0, end).toString('utf8');
-  return { text: sliced, bytes: Buffer.byteLength(sliced, 'utf8'), truncated: true };
 }
 
 /** Prior completed maintenance state and bounded failed-run lookback for one maintenance Thread. */
@@ -116,7 +106,7 @@ export interface MaintenancePriorState {
 export interface LearningTurnMessage {
   readonly itemId: string;
   readonly text: string;
-  readonly truncated: boolean;
+  readonly actor: ActorRef;
   readonly createdAt: string;
 }
 
@@ -133,19 +123,25 @@ export interface LearningTurnBatchItem {
 /** Bounded oldest-first conversation learning batch computed off-Main inside storage-worker. */
 export interface LearningBatchResult {
   readonly turns: readonly LearningTurnBatchItem[];
-  readonly skippedTurns: readonly { readonly turnId: string; readonly threadId: string }[];
+  readonly skippedTurns: readonly {
+    readonly turnId: string;
+    readonly threadId: string;
+    readonly oversized?: boolean;
+  }[];
   readonly nextLearnedThroughAdmissionOrder: number;
   readonly nextDeferredRunningTurnIds: readonly string[];
   readonly waitingMessages: number;
+  readonly waitingThreadIds: readonly string[];
+  readonly more: boolean;
   readonly externallyInfluenced: boolean;
 }
 
-const MaintenanceStateInputSchema = z.looseObject({
+const MaintenanceStateInputSchema = z.object({
   threadId: z.string().min(1),
   currentTurnId: z.string().min(1),
 });
 
-const LearningBatchInputSchema = z.looseObject({
+const LearningBatchInputSchema = z.object({
   mode: z.enum(['workspace', 'user-memory']),
   userId: z.string().min(1).optional(),
   afterAdmissionOrder: z.number().int().nonnegative(),
@@ -198,7 +194,6 @@ function isLearningThreadEligible(
   mode: 'workspace' | 'user-memory',
   userId: string | undefined
 ): boolean {
-  if (thread.status !== 'active') return false;
   if (thread.entryPath === 'knowledge-manager') return false;
   if (!mayReadThreadRecord(thread, caller)) return false;
   if (mode === 'workspace') {
@@ -209,47 +204,57 @@ function isLearningThreadEligible(
   );
 }
 
-function readUserMessagesForTurn(
+/** Decode the original Items, including ingress. An outside agent can have a User actor. */
+function humanMessages(
   tx: StorageReadTx,
   owner: ContentOwner,
   contentRoot: string | null,
-  turnId: string
-): LearningTurnMessage[] {
+  turnIds: readonly string[],
+  userId: string | undefined,
+  countOnly = false
+) {
+  const limit = countOnly ? SCAN_PAGE_ROWS : MAX_LEARNING_RUN_BYTES + 1;
   const rows = tx.all<StoredItemColumns>(
     `SELECT e.id, e.turn_id, json_extract(e.identity_json, '$.threadId') AS thread_id, e.content_json
      FROM control_product_entries e
-     WHERE e.kind = 'item' AND e.is_current = 1 AND e.turn_id = ?
+     WHERE e.kind = 'item' AND e.is_current = 1 AND e.turn_id IN (SELECT value FROM json_each(?))
        AND json_extract(e.identity_json, '$.type') = 'user-message'
-     ORDER BY e.item_order ASC, e.sequence ASC`,
-    turnId
+       AND json_extract(e.identity_json, '$.actor.kind') = 'user'
+       AND (? IS NULL OR json_extract(e.identity_json, '$.actor.id') = ?)
+     ORDER BY e.item_order, e.sequence LIMIT ?`,
+    JSON.stringify(turnIds),
+    userId ?? null,
+    userId ?? null,
+    limit
   );
-  const reader = { tx, owner, contentRoot };
   const messages: LearningTurnMessage[] = [];
+  let bytes = 0;
+  let count = 0;
+  const threads = new Set<string>();
   for (const row of rows) {
-    const item = decodeStoredItem(reader, row);
-    if (item.type !== 'user-message') continue;
-    if (item.text.trim().length === 0) continue;
-    const bounded = truncateUtf8Bytes(item.text, MAX_LEARNING_MESSAGE_BYTES);
+    const item = decodeStoredItem({ tx, owner, contentRoot }, row);
+    if (item.type !== 'user-message' || item.ingress !== 'api' || !item.text.trim()) continue;
+    if (countOnly) {
+      count++;
+      threads.add(row.thread_id);
+      continue;
+    }
+    bytes += Buffer.byteLength(item.text);
+    if (bytes > MAX_LEARNING_RUN_BYTES) break;
     messages.push({
       itemId: item.id,
-      text: bounded.text,
-      truncated: bounded.truncated,
+      text: item.text,
+      actor: item.actor,
       createdAt: item.createdAt,
     });
   }
-  return messages;
-}
-
-function countUserMessageItemsForTurn(tx: StorageReadTx, turnId: string): number {
-  return (
-    tx.get<{ readonly count: number }>(
-      `SELECT count(*) AS count
-       FROM control_product_entries
-       WHERE kind = 'item' AND is_current = 1 AND turn_id = ?
-         AND json_extract(identity_json, '$.type') = 'user-message'`,
-      turnId
-    )?.count ?? 0
-  );
+  return {
+    messages,
+    bytes,
+    count,
+    threads,
+    cut: rows.length === limit || bytes > MAX_LEARNING_RUN_BYTES,
+  };
 }
 
 /** Off-Main History read operations backing O(1) Knowledge maintenance learning and frontier state. */
@@ -265,8 +270,7 @@ export const knowledgeLearningReadOperations = defineOwnerStorageOperations('His
       if (!parsed.success) refuseInvalid('maintenance-state');
       return {
         ...parseHistoryRequest(payload),
-        threadId: parsed.data.threadId,
-        currentTurnId: parsed.data.currentTurnId,
+        ...parsed.data,
       };
     },
     validateOutput: (value: unknown) => value as MaintenancePriorState,
@@ -279,7 +283,7 @@ export const knowledgeLearningReadOperations = defineOwnerStorageOperations('His
         });
       }
       const currentRow = readTurnRow(tx, input.owner, input.currentTurnId);
-      if (!currentRow || currentRow.turn.threadId !== input.threadId) {
+      if (currentRow?.turn.threadId !== input.threadId) {
         throw new StorageOperationRefusalError('not_found', {
           owner: 'History',
           check: 'maintenance-turn',
@@ -387,172 +391,90 @@ export const knowledgeLearningReadOperations = defineOwnerStorageOperations('His
       };
 
       const selected: LearningTurnBatchItem[] = [];
-      let selectedBytes = 0;
-      let isolateSingleTurn = false;
-      const skippedTurns: Array<{ readonly turnId: string; readonly threadId: string }> = [];
+      const skippedTurns: Array<{ turnId: string; threadId: string; oversized?: boolean }> = [];
       const nextDeferred: string[] = [];
       let frontier = afterAdmissionOrder;
+      let selectedBytes = 0;
       let stopped = false;
-      let waitingMessages = 0;
-
-      // 1. Load deferred running Turns (admission_order <= afterAdmissionOrder) in strict oldest-first order.
-      const deferredRows: TurnRow[] =
-        deferredRunningTurnIds.length > 0
-          ? tx
-              .all<StoredTurnColumns>(
-                `${SELECT_TURN_COLUMNS}
-                 WHERE id IN (SELECT value FROM json_each(?)) AND admission_order < ?
-                 ORDER BY admission_order ASC`,
-                JSON.stringify(deferredRunningTurnIds),
-                beforeAdmissionOrder
+      const waiting: string[] = [];
+      // One indexed page per storage request. An unexamined row stays beyond the frontier.
+      const page = tx.all<StoredTurnColumns>(
+        `${SELECT_TURN_COLUMNS} INDEXED BY control_turns_admission_order_idx
+         WHERE admission_order > ? AND admission_order < ? ORDER BY admission_order LIMIT ?`,
+        afterAdmissionOrder,
+        beforeAdmissionOrder,
+        SCAN_PAGE_ROWS + 1
+      );
+      const deferred = deferredRunningTurnIds.length
+        ? tx.all<StoredTurnColumns>(
+            `${SELECT_TURN_COLUMNS} WHERE id IN (SELECT value FROM json_each(?)) AND admission_order < ? ORDER BY admission_order`,
+            JSON.stringify(deferredRunningTurnIds),
+            beforeAdmissionOrder
+          )
+        : [];
+      for (const raw of [...deferred, ...page.slice(0, SCAN_PAGE_ROWS)]) {
+        const { eligible, thread } = checkThread(raw.thread_id);
+        const prior = raw.admission_order <= afterAdmissionOrder;
+        const running = isRunningTurnState(raw.status as TurnState);
+        if (!stopped && eligible && thread) {
+          if (running) {
+            if (nextDeferred.length === MAX_DEFERRED_RUNNING_TURNS) stopped = true;
+            else nextDeferred.push(raw.id);
+          } else {
+            const suspect = poisonSet.has(raw.id);
+            const input = suspect ? null : humanMessages(tx, owner, contentRoot, [raw.id], userId);
+            if (!input || input.cut) {
+              if (skippedTurns.length === MAX_SKIPPED_TURNS_PER_RUN) stopped = true;
+              else
+                skippedTurns.push({
+                  turnId: raw.id,
+                  threadId: raw.thread_id,
+                  ...(input && { oversized: true }),
+                });
+            } else if (input.messages.length) {
+              if (
+                selectedBytes + input.bytes > MAX_LEARNING_RUN_BYTES ||
+                (selected.length && singleRetrySet.has(raw.id))
               )
-              .map((raw) => decodeTurnRow(owner, raw))
-          : [];
-
-      const handleTurn = (row: TurnRow, fromDeferred: boolean): void => {
-        const { eligible, thread } = checkThread(row.turn.threadId);
-        if (!eligible || !thread) {
-          if (!fromDeferred && row.admissionOrder > frontier) frontier = row.admissionOrder;
-          return;
-        }
-        if (isRunningTurnState(row.state)) {
-          if (nextDeferred.length >= MAX_DEFERRED_RUNNING_TURNS) {
-            stopped = true;
-            if (fromDeferred) nextDeferred.push(row.turn.id);
-            return;
-          }
-          nextDeferred.push(row.turn.id);
-          if (!fromDeferred && row.admissionOrder > frontier) frontier = row.admissionOrder;
-          return;
-        }
-        if (poisonSet.has(row.turn.id)) {
-          if (skippedTurns.length >= MAX_SKIPPED_TURNS_PER_RUN) {
-            stopped = true;
-            if (fromDeferred) nextDeferred.push(row.turn.id);
-            return;
-          }
-          skippedTurns.push({ turnId: row.turn.id, threadId: row.turn.threadId });
-          if (!fromDeferred && row.admissionOrder > frontier) frontier = row.admissionOrder;
-          return;
-        }
-        const messages = readUserMessagesForTurn(tx, owner, contentRoot, row.turn.id);
-        if (messages.length === 0) {
-          if (!fromDeferred && row.admissionOrder > frontier) frontier = row.admissionOrder;
-          return;
-        }
-        const turnBytes = messages.reduce(
-          (total, msg) => total + Buffer.byteLength(msg.text, 'utf8'),
-          0
-        );
-        if (selected.length > 0) {
-          if (
-            selected.length >= MAX_LEARNING_TURNS ||
-            selectedBytes + turnBytes > MAX_LEARNING_RUN_BYTES ||
-            isolateSingleTurn ||
-            singleRetrySet.has(row.turn.id)
-          ) {
-            stopped = true;
-            if (fromDeferred) {
-              nextDeferred.push(row.turn.id);
-              waitingMessages += messages.length;
+                stopped = true;
+              else {
+                const { turn, admissionOrder } = decodeTurnRow(owner, raw);
+                selected.push({
+                  threadId: thread.id,
+                  threadName: thread.name ?? null,
+                  turnId: turn.id,
+                  admissionOrder,
+                  externallyInfluenced: turn.externallyInfluenced !== false,
+                  messages: input.messages,
+                });
+                selectedBytes += input.bytes;
+              }
             }
-            return;
           }
         }
-        selected.push({
-          threadId: row.turn.threadId,
-          threadName: thread.name ?? null,
-          turnId: row.turn.id,
-          admissionOrder: row.admissionOrder,
-          externallyInfluenced: row.turn.externallyInfluenced !== false,
-          messages,
-        });
-        selectedBytes += turnBytes;
-        if (selected.length === 1 && singleRetrySet.has(row.turn.id)) {
-          isolateSingleTurn = true;
-        }
-        if (!fromDeferred && row.admissionOrder > frontier) frontier = row.admissionOrder;
-      };
-
-      for (let i = 0; i < deferredRows.length; i += 1) {
-        const row = deferredRows[i]!;
-        if (!stopped) {
-          handleTurn(row, true);
+        if (stopped) {
+          if (prior) nextDeferred.push(raw.id);
+          if (eligible && !running) waiting.push(raw.id);
         } else {
-          // Keep remaining un-admitted deferred Turns and count their waiting messages.
-          const { eligible } = checkThread(row.turn.threadId);
-          if (eligible) {
-            nextDeferred.push(row.turn.id);
-            if (!isRunningTurnState(row.state) && !poisonSet.has(row.turn.id)) {
-              waitingMessages += countUserMessageItemsForTurn(tx, row.turn.id);
-            }
-          }
+          if (!prior) frontier = raw.admission_order;
+          if (
+            selected.length === MAX_LEARNING_TURNS ||
+            ((singleRetrySet.has(raw.id) || poisonSet.size > 0) && selected.length > 0)
+          )
+            stopped = true;
         }
       }
-
-      // 2. Scan new Turns strictly oldest-first via control_turns_admission_order_idx.
-      let scanCursor = afterAdmissionOrder;
-      while (!stopped && scanCursor < beforeAdmissionOrder) {
-        const page = tx.all<StoredTurnColumns>(
-          `${SELECT_TURN_COLUMNS} INDEXED BY control_turns_admission_order_idx
-           WHERE admission_order > ? AND admission_order < ?
-           ORDER BY admission_order ASC
-           LIMIT ?`,
-          scanCursor,
-          beforeAdmissionOrder,
-          SCAN_PAGE_ROWS
-        );
-        if (page.length === 0) break;
-        for (const raw of page) {
-          const row = decodeTurnRow(owner, raw);
-          handleTurn(row, false);
-          if (stopped) break;
-          scanCursor = row.admissionOrder;
-        }
-        if (page.length < SCAN_PAGE_ROWS) break;
-      }
-
-      // 3. Count remaining waiting human messages past `frontier` (index-only, zero file I/O).
-      if (stopped && frontier < beforeAdmissionOrder) {
-        let countCursor = frontier;
-        let scannedTurns = 0;
-        while (
-          countCursor < beforeAdmissionOrder &&
-          scannedTurns < MAX_WAITING_MESSAGE_SCAN_TURNS
-        ) {
-          const rows = tx.all<{
-            readonly id: string;
-            readonly thread_id: string;
-            readonly status: TurnState;
-            readonly admission_order: number;
-          }>(
-            `SELECT id, thread_id, status, admission_order
-             FROM control_turns INDEXED BY control_turns_admission_order_idx
-             WHERE admission_order > ? AND admission_order < ?
-             ORDER BY admission_order ASC
-             LIMIT ?`,
-            countCursor,
-            beforeAdmissionOrder,
-            SCAN_PAGE_ROWS
-          );
-          if (rows.length === 0) break;
-          for (const row of rows) {
-            countCursor = row.admission_order;
-            scannedTurns += 1;
-            if (isRunningTurnState(row.status) || poisonSet.has(row.id)) continue;
-            if (!checkThread(row.thread_id).eligible) continue;
-            waitingMessages += countUserMessageItemsForTurn(tx, row.id);
-          }
-          if (rows.length < SCAN_PAGE_ROWS) break;
-        }
-      }
-
+      const count = waiting.length
+        ? humanMessages(tx, owner, contentRoot, waiting, userId, true)
+        : null;
       return {
         turns: selected,
         skippedTurns,
         nextLearnedThroughAdmissionOrder: frontier,
         nextDeferredRunningTurnIds: nextDeferred,
-        waitingMessages,
+        waitingMessages: count?.count ?? 0,
+        waitingThreadIds: [...(count?.threads ?? [])],
+        more: page.length > SCAN_PAGE_ROWS || !!count?.cut,
         externallyInfluenced: selected.some((entry) => entry.externallyInfluenced),
       };
     },

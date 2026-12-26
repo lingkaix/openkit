@@ -47,6 +47,7 @@ import { listStaleOpenWorkspaceProposalsAsync } from './workspace-knowledge-serv
 const STALE_PROPOSAL_INSTRUCTION =
   'Revise this open Proposal against the current notebook revision so a person can review the updated version.';
 const MAX_DAILY_STALE_PROPOSALS = 5;
+const MAX_DAILY_BATCHES = 8;
 
 /** Keeps one notebook current and learns durable facts from recent eligible conversations. */
 const WORKSPACE_INSTRUCTION =
@@ -517,7 +518,12 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
    * Retains the Turn, then hands back the model work.
    * The scan does not wait for that work. A skip leaves no Turn.
    */
-  async function prepareDue(due: Due) {
+  async function prepareDue(
+    due: Due,
+    batch = 1
+  ): Promise<
+    import('./knowledge-maintenance-schedule.js').PreparedKnowledgeMaintenanceScheduleRun | null
+  > {
     const selection = selectRoleModel(services, gateway, {
       roleId: KNOWLEDGE_MANAGER_AGENT_ID,
       userId: due.actor.userId,
@@ -527,7 +533,7 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
       await audit(due, 'failed', 'the model is not available');
       return null;
     }
-    const requestId = uuidv5(JSON.stringify([due.command, due.ownerScope, dayOf()]));
+    const requestId = uuidv5(JSON.stringify([due.command, due.ownerScope, dayOf(), batch]));
     noteScheduledMaintenance(requestId);
     const release = () => {
       if (isScheduledMaintenance(requestId)) releaseScheduledMaintenance(requestId);
@@ -550,9 +556,15 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
         const start = takeScheduledModelStart(requestId);
         return {
           execute: () => {
-            const pending = (start?.() ?? Promise.resolve())
+            const pending = (start?.() ?? Promise.resolve(false))
               .finally(release)
-              .then(() => reviseStaleProposals(due));
+              .then(async (more) => {
+                if (more && !shutdown.aborted && batch < MAX_DAILY_BATCHES) {
+                  const next = await prepareDue(due, batch + 1);
+                  if (next) return next.execute();
+                }
+                await reviseStaleProposals(due);
+              });
             const settled = pending.catch((caught) => {
               if (!shutdown.aborted)
                 logRedactedErrorCause('knowledge_daily_maintenance_failed', caught);

@@ -1207,6 +1207,7 @@ function projectUserProposalDecisionResponse(
  * Audit, and 7-day receipt in one off-Main `user.sqlite` transaction, then syncs the Proposal ref.
  */
 export async function draftUserMemoryProposalAsync(input: {
+  readonly recheckAdmission?: AdmittedOperationContext['recheckAdmission'];
   readonly dataRoot: string;
   readonly userId: string;
   readonly caller: StorageCaller;
@@ -1400,6 +1401,7 @@ export async function draftUserMemoryProposalAsync(input: {
     });
     await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), signal);
 
+    await input.recheckAdmission?.();
     const committed = await getCoreStorageClient(dataRoot).write(
       target,
       userNotebookStorageOperations.ops.draftProposal,
@@ -1656,7 +1658,6 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
     });
     await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), context.signal);
     await input.beforeCommit?.();
-    delegation?.assertCurrent();
 
     const resource = `knowledge-notebook:${candidateRevision}`;
     const admission: KnowledgeNotebookAdmission = {
@@ -1691,6 +1692,8 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
       })
     );
 
+    if (delegation) await context.recheckAdmission?.();
+    delegation?.assertCurrent();
     const committed = await getCoreStorageClient(dataRoot).write(
       target,
       publish,
@@ -1785,6 +1788,7 @@ export async function proposeMaintainedMemory(
   });
   const { proposalId, versionNumber, candidateRevision } = await draftUserMemoryProposalAsync({
     ...edit,
+    recheckAdmission: context.recheckAdmission,
     dataRoot,
     caller,
     producer,

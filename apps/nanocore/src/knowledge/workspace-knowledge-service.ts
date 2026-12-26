@@ -1189,6 +1189,7 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
       })
     );
 
+    if (delegation) await context.recheckAdmission?.();
     delegation?.assertCurrent();
     assertNoReviewRequired(reviewRequiredPageIds?.() ?? [], Object.keys(changes));
     const committed = await getCoreStorageClient(dataRoot).write(
@@ -1375,6 +1376,7 @@ export async function proposeMaintainedNotebook(
     }
     const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
     await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), signal);
+    await context.recheckAdmission?.();
     const committed = await getCoreStorageClient(dataRoot).write(
       target,
       workspaceNotebookStorageOperations.ops.draftProposal,

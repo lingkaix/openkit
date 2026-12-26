@@ -468,6 +468,7 @@ async function publish(
         : 'Server Knowledge notebook revision published.',
     })
   );
+  if (commandName === 'knowledge.notebook.maintain') await context.recheckAdmission?.();
   const committed = await client.write(
     target,
     ops.publish,
@@ -812,6 +813,7 @@ export async function proposeMaintainedServerNotebook(
       );
     }
     await fileWorkerSyncTree(repositoryOf(dataRoot), context.signal);
+    await context.recheckAdmission?.();
     const committed = await client.write(
       target,
       ops.draftProposal,

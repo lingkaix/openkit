@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { cp, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
@@ -12,6 +13,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -20,6 +22,7 @@ import {
   toolNames,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
+import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
 import { page } from '../test-support/workspace-content.js';
 
 let core: Core;
@@ -590,6 +593,180 @@ it('ignores provider outages for poison-pill counts, isolates and skips a failin
   expect(skipEvent).toBeDefined();
   expect(skipEvent!.summary).not.toContain('POISON_PILL_MESSAGE');
 });
+
+const learn = async (instruction = 'Learn the latest news.') =>
+  ok(
+    await core.call(
+      'knowledge.maintain',
+      { workspaceId: team.workspaceId, instruction },
+      team.owner.session
+    )
+  );
+const finishLearning = () =>
+  use('knowledge_notebook_update', { summary: 'Reviewed the messages.' });
+
+it('a setting refused for four runs loses no messages when the model recovers', async () => {
+  const { workspaceId } = team;
+  const thread = await createSharedConversation('Temporary model problem');
+  const ids = [];
+  for (let i = 0; i < 4; i++)
+    ids.push((await postHumanMessage(workspaceId, thread, 'Booking ' + i)).turnId);
+  provider.answer = () => ({ status: 400, message: 'Setting not supported.' });
+  for (let i = 0; i < 4; i++) expect((await learn()).outcome).toBe('failed');
+  let received: string[] = [];
+  provider.answer = (request) => {
+    received = (userJson(request).recentConversations ?? []).map(
+      ({ turnId }: { turnId: string }) => turnId
+    );
+    return finishLearning();
+  };
+  expect((await learn()).outcome).toBe('no-change');
+  expect(received).toEqual(ids);
+});
+
+it('shows a lone waiting statement after repeated empty answers, then learns it (A-KNW-14)', async () => {
+  const { owner, workspaceId } = team;
+  const threadId = await createSharedConversation('Lone statement');
+  const { itemId } = ok(
+    await core.call(
+      'thread.message-append',
+      { workspaceId, threadId, text: 'My boat is called Amber.' },
+      owner.session
+    )
+  );
+  provider.answer = () => ({ text: '' });
+  for (let i = 0; i < 3; i++) {
+    const result = await learn();
+    expect(result.outcome).toBe('failed');
+    const turn = ok(
+      await core.call(
+        'turn.read',
+        { workspaceId, threadId: result.threadId, turnId: result.turnId },
+        owner.session
+      )
+    );
+    expect(turn.error.message).toContain('1 message waits');
+  }
+  let seen = false;
+  provider.answer = (request) => {
+    seen = JSON.stringify(request.body.messages).includes(itemId);
+    return finishLearning();
+  };
+  expect((await learn()).outcome).toBe('no-change');
+  expect(seen).toBe(true);
+});
+it('asks to learn the full human statement with attribution even for an archived conversation and another instruction', async () => {
+  const { workspaceId, owner, member } = team;
+  const threadId = await createSharedConversation('Archive');
+  // An outside agent can have exactly the same User actor as a person.
+  const issued = await issueToken(core, team.administrator, member, {
+    scope: 'workspace',
+    workspaceIds: [workspaceId],
+  });
+  const agent = await connectAgent(core, issued.token);
+  try {
+    expect(
+      (
+        await agent.call(
+          'thread.message-append',
+          { workspaceId, threadId, text: 'Written by an agent.' },
+          randomUUID()
+        )
+      ).refused
+    ).toBe(false);
+  } finally {
+    await closeAgents();
+  }
+  // The provider stand-in decodes each HTTP chunk separately. Keep multibyte text at the start.
+  const text = '茶 ' + 'tea '.repeat(16382) + 'end.';
+  expect(Buffer.byteLength(text)).toBe(65536);
+  const { itemId } = ok(
+    await core.call('thread.message-append', { workspaceId, threadId, text }, member.session)
+  );
+  ok(await core.call('thread.archive', { workspaceId, threadId }, owner.session));
+  let given: ReturnType<typeof userJson>;
+  provider.answer = (request) => {
+    given = userJson(request);
+    return finishLearning();
+  };
+  expect((await learn('Rename the sailing timetable.')).outcome).toBe('no-change');
+  expect(given.instructions).toContain('recentConversations');
+  const received = given.recentConversations?.flatMap(
+    (turn: { messages: object[] }) => turn.messages
+  );
+  expect(received).toMatchObject([{ itemId, actor: { kind: 'user', id: member.userId } }]);
+  expect(received[0].text === text).toBe(true);
+});
+
+it('uses the current conversation audience and keeps the other statement for the next run (A-KNW-20)', async () => {
+  const { workspaceId, owner, member } = team;
+  const threadId = await createSharedConversation('Launch');
+  const restricted = await postHumanMessage(workspaceId, threadId, 'The launch is in May.');
+  const open = await postHumanMessage(
+    workspaceId,
+    await createSharedConversation('Ship'),
+    'Orchid is a ferry.'
+  );
+  const seen: string[][] = [];
+  provider.answer = async (request) => {
+    const messages = userJson(request).recentConversations ?? [];
+    const ids = messages.map((turn: { turnId: string }) => turn.turnId);
+    if (resultOf(request) === undefined) {
+      seen.push(ids);
+      return use('knowledge_notebook_edit', {
+        changes: [
+          {
+            path: 'orchid.md',
+            content: page('Orchid', 'A ferry.', { kind: 'workspace', workspaceId }),
+          },
+        ],
+      });
+    }
+    if (seen.length === 1)
+      await restrictThread(core, workspaceId, owner, { target: threadId, readers: [owner] });
+    return use('knowledge_notebook_update', { summary: 'Record Orchid.' });
+  };
+  expect((await learn()).outcome).toBe('failed');
+  expect(
+    (await core.call('thread.read', { workspaceId, threadId }, member.session)).status
+  ).not.toBe(200);
+  expect((await learn()).outcome).toBe('review-required');
+  expect(seen).toEqual([[restricted.turnId, open.turnId], [open.turnId]]);
+});
+
+it('counts only shared statements, says at least for a cut count, and resumes beyond the page (A-KNW-20)', async () => {
+  const { workspaceId, owner } = team;
+  const threadId = await createSharedConversation('Season tickets');
+  const privateId = ok(
+    await core.call(
+      'thread.create',
+      { workspaceId, name: 'Notes', visibility: 'private' },
+      owner.session
+    )
+  ).id;
+  const append = async (id: string, text: string) =>
+    ok(await core.call('thread.message-append', { workspaceId, threadId: id, text }, owner.session))
+      .turnId as string;
+  const ids = [];
+  for (let i = 0; i < 130; i++) {
+    if (i === 24) await append(privateId, 'Private ticket.');
+    ids.push(await append(threadId, 'Ticket ' + i));
+  }
+  const learned: string[] = [];
+  provider.answer = (request) => {
+    for (const entry of userJson(request).recentConversations ?? []) learned.push(entry.turnId);
+    return finishLearning();
+  };
+  const result = await learn();
+  expect(result.summary).toMatch(/at least \d+ messages wait/i);
+  expect(result.waitingMessages).toBeLessThan(114);
+  expect(result.waitingMessages).toBeGreaterThan(0);
+  const next = await learn();
+  expect(next.waitingMessages).toBe(98);
+  expect(next.summary).toContain('98 messages wait');
+  for (let i = 2; i < 9; i++) await learn();
+  expect(learned).toEqual(ids);
+}, 180000);
 
 it('persists the learning frontier and Status Item readback cleanly across a full Core restart', async () => {
   await core.stop();
