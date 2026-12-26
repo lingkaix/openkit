@@ -710,8 +710,9 @@ export async function startCore(options: CoreStart) {
       return startCore(options);
     }
     if (ended || Date.now() > deadline) {
+      const how = ended ? `It ended with exit code ${await exited}.` : 'It was still running.';
       await core.kill();
-      throw new Error(`Core did not become healthy. ${wrote.output.slice(-4000)}`);
+      throw new Error(`Core did not become healthy. ${how} ${wrote.output.slice(-4000)}`);
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }

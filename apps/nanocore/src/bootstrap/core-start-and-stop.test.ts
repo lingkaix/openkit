@@ -217,6 +217,8 @@ describe('Core says healthy only after every module has started', () => {
         dataRoot,
         env: { NODE_OPTIONS: `--import=${failModuleStartPreload()}` },
       })
-    ).rejects.toThrow('Forced module start failure.');
+    ).rejects.toThrow(
+      /^Core did not become healthy\. It ended with exit code [1-9]\d*\. .*Forced module start failure\./s
+    );
   });
 });
