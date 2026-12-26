@@ -52,61 +52,31 @@ describe('Core serves only from readable storage', () => {
   });
 });
 
-/** Preloads a test-only barrier on `channels.start()`'s storage write without changing production code. */
-function holdModuleStartPreload(heldFile: string, releaseFile: string): string {
-  const source = `
+/**
+ * Runs before Core and adds one more module after those of the composition. So the cases need no
+ * module of a certain feature. `members` is the source of its `start` and `stop`.
+ */
+function withLastModule(members: string): string {
+  const composition = (real: string) => `
 import { existsSync, writeFileSync } from 'node:fs';
-import { isMainThread, Worker } from 'node:worker_threads';
-if (isMainThread) {
-  const send = Worker.prototype.postMessage;
-  Worker.prototype.postMessage = function (value, ...rest) {
-    if (value && typeof value === 'object' && value.kind === 'write' && value.op === 'notification.reconcile') {
-      writeFileSync(${JSON.stringify(heldFile)}, 'held');
-      const wait = () => {
-        if (existsSync(${JSON.stringify(releaseFile)})) {
-          send.call(this, value, ...rest);
-          return;
-        }
-        setTimeout(wait, 10).unref();
-      };
-      wait();
-      return;
-    }
-    return send.call(this, value, ...rest);
-  };
-}
-`;
-  return `data:text/javascript,${encodeURIComponent(source)}`;
-}
-
-/** Preloads a test-only failure reply for `channels.start()`'s storage write without changing production code. */
-function failModuleStartPreload(): string {
+import { composeCore as compose } from ${real};
+export * from ${real};
+const last = { owner: 'Last', ${members} };
+export function composeCore(...input) {
+  const core = compose(...input);
+  return { ...core, modules: [...core.modules, last] };
+}`;
   const source = `
-import { isMainThread, Worker } from 'node:worker_threads';
-if (isMainThread) {
-  const send = Worker.prototype.postMessage;
-  Worker.prototype.postMessage = function (value, ...rest) {
-    if (value && typeof value === 'object' && value.kind === 'write' && value.op === 'notification.reconcile') {
-      queueMicrotask(() => {
-        this.emit('message', {
-          id: value.id,
-          ok: false,
-          error: {
-            kind: 'OperationRefusal',
-            operation: value.op,
-            code: 'recovery_required',
-            message: 'Forced module start failure.',
-            status: 409,
-          },
-        });
-      });
-      return;
-    }
-    return send.call(this, value, ...rest);
-  };
-}
-`;
-  return `data:text/javascript,${encodeURIComponent(source)}`;
+import { registerHooks } from 'node:module';
+registerHooks({
+  load(url, context, next) {
+    if (url.includes('/node_modules/') || !url.endsWith('/compose.js')) return next(url, context);
+    const real = JSON.stringify(url + '?real');
+    const source = ${JSON.stringify(composition('REAL'))}.replaceAll('REAL', () => real);
+    return { format: 'module', shortCircuit: true, source };
+  },
+});`;
+  return `--import=data:text/javascript,${encodeURIComponent(source)}`;
 }
 
 async function waitForFile(path: string, timeoutMs = 30_000): Promise<void> {
@@ -131,7 +101,12 @@ describe('Core says healthy only after every module has started', () => {
     const core = await startCore({
       dataRoot,
       waitFor: 'listening',
-      env: { NODE_OPTIONS: `--import=${holdModuleStartPreload(heldFile, releaseFile)}` },
+      env: {
+        NODE_OPTIONS: withLastModule(`async start() {
+          writeFileSync(${JSON.stringify(heldFile)}, 'held');
+          while (!existsSync(${JSON.stringify(releaseFile)})) await new Promise((next) => setTimeout(next, 10));
+        }`),
+      },
     });
 
     try {
@@ -188,25 +163,23 @@ describe('Core says healthy only after every module has started', () => {
 
   it('stops cleanly without answering ok when SIGTERM arrives during module start', async () => {
     const dataRoot = await copyRoot(await stoppedRoot());
-    const controlDir = await fixtureRoot();
-    const heldFile = join(controlDir, 'module-start-held');
-    const releaseFile = join(controlDir, 'module-start-release');
+    const heldFile = join(await fixtureRoot(), 'module-start-held');
     const core = await startCore({
       dataRoot,
       waitFor: 'listening',
-      env: { NODE_OPTIONS: `--import=${holdModuleStartPreload(heldFile, releaseFile)}` },
+      env: {
+        // The stop of the module ends its start with an error.
+        NODE_OPTIONS: withLastModule(`start() {
+          writeFileSync(${JSON.stringify(heldFile)}, 'held');
+          return new Promise((_, reject) => { this.end = reject; });
+        },
+        async stop() { this.end(new Error('The start was ended by the stop.')); }`),
+      },
     });
 
-    try {
-      await waitForFile(heldFile);
-      expect((await core.request('/api/health', { method: 'GET' })).status).toBe(503);
-
-      const stopPromise = core.stop();
-      await writeFile(releaseFile, 'go');
-      expect(await stopPromise).toBe(0);
-    } finally {
-      await writeFile(releaseFile, 'go').catch(() => undefined);
-    }
+    await waitForFile(heldFile);
+    expect((await core.request('/api/health', { method: 'GET' })).status).toBe(503);
+    expect(await core.stop()).toBe(0);
   });
 
   it('ends nonzero without becoming healthy when a module start fails', async () => {
@@ -215,7 +188,11 @@ describe('Core says healthy only after every module has started', () => {
     await expect(
       startCore({
         dataRoot,
-        env: { NODE_OPTIONS: `--import=${failModuleStartPreload()}` },
+        env: {
+          NODE_OPTIONS: withLastModule(
+            `async start() { throw new Error('Forced module start failure.'); }`
+          ),
+        },
       })
     ).rejects.toThrow('Forced module start failure.');
   });
