@@ -292,6 +292,21 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Automation mutation conflict.',
   },
+  automation_limited_thread_forbidden: {
+    status: 403,
+    message:
+      'You cannot start this schedule or change its instruction or its Thread, because you cannot read its Thread. You can pause it, change its times, or delete it.',
+  },
+  automation_member_required_to_start: {
+    status: 403,
+    message:
+      'Only an active member of this Workspace can start a schedule, because its runs use the rights of that member.',
+  },
+  automation_running_for_other_person: {
+    status: 409,
+    message:
+      'This schedule runs for another person. Pause it first, then change it, and then start it again.',
+  },
   automation_unavailable: {
     status: 503,
     message: 'Workspace schedules are temporarily unavailable.',

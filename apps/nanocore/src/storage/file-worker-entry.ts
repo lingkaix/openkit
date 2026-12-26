@@ -1300,7 +1300,26 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     case 'validate-memory-candidate':
       return orRefusal((): FileWorkerNotebookValidation => {
         const { userId, pageScopeId, baseFiles, candidateFiles, scopeSchemaText } = request;
-        const { registeredSources } = admitMemoryPageSources(candidateFiles, request.sourceDigests);
+        const changed = Object.fromEntries(
+          Object.entries(candidateFiles).filter(([path, content]) => baseFiles[path] !== content)
+        );
+        const { registeredSources, resolvedReferences } = admitMemoryPageSources(
+          changed,
+          request.sourceDigests
+        );
+        const allowed = new Set(request.allowedItemIds);
+        for (const [pageId, references] of resolvedReferences) {
+          for (const target of references) {
+            if (!allowed.has(target.slice('item:'.length)))
+              return {
+                changedPaths: Object.keys(changed),
+                removedPaths: [],
+                sourceReferences: [],
+                errors: [{ pageId, code: 'source_not_available', target }],
+                diagnosticsTruncated: false,
+              };
+          }
+        }
         return validateNotebookCandidate({
           ownerScope: { kind: 'user', userId },
           pageScopeId,
@@ -1308,7 +1327,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           candidate: { files: candidateFiles },
           scopeSchemaText,
           registeredSources,
-          resolvedReferences: new Map(),
+          resolvedReferences,
           ...(request.suppressedPageIds?.length
             ? { suppressedPageIds: request.suppressedPageIds }
             : {}),
@@ -1829,6 +1848,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           workspaceId: request.workspaceId,
           databasePath: request.databasePath,
           threadIds: request.threadIds,
+          turnId: request.turnId,
         });
         return records.map(serializeAepSnapshotRecord);
       } catch (error) {

@@ -95,14 +95,18 @@ export default defineConfig({
   },
   server: {
     // Vite injects development scripts before the document's referrer policy.
-    headers: { 'Referrer-Policy': 'strict-origin' },
+    headers: {
+      'Referrer-Policy': 'strict-origin',
+      'Content-Security-Policy': "frame-ancestors 'none'",
+      'X-Frame-Options': 'DENY',
+    },
     // Isolated e2e must not open a Vite HMR websocket: Chromium reports
     // ERR_NETWORK_CHANGED for in-flight modules when that socket connects.
     ...(process.env.OPENKIT_WEB_E2E === '1'
       ? { hmr: false as const, warmup: { clientFiles: ['./src/main.tsx'] } }
       : {}),
     proxy: {
-      '/api': {
+      '^/(api/|mcp$|\\.well-known/oauth-)': {
         target:
           process.env.VITE_CORE_BASE_URL || process.env.VITE_CORE_URL || 'http://localhost:3000',
         changeOrigin: true,

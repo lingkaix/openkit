@@ -1,4 +1,8 @@
-import type { AutomationHistoryResponse, AutomationRecord } from '@openkit/app-api-schemas';
+import type {
+  AutomationFullRecord,
+  AutomationHistoryResponse,
+  AutomationRecord,
+} from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient, type WorkspaceRecord } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
@@ -27,7 +31,7 @@ const workspace: WorkspaceRecord = {
   updatedAt: at,
   counts: { artifactCount: 0, knowledgeEntryCount: 0, threadCount: 1 },
 };
-const original: AutomationRecord = {
+const original: AutomationFullRecord = {
   id: 'auto_one',
   workspaceId: 'ws1',
   threadId: 'th1',
@@ -35,6 +39,7 @@ const original: AutomationRecord = {
   intervalSeconds: 60,
   prompt: 'Inspect the build',
   responsibleUserId: 'user_creator',
+  runsForUserId: null,
   actor: { kind: 'automation', id: 'auto_one', responsibleUserId: 'user_creator' },
   status: 'paused',
   revision: 1,
@@ -53,6 +58,7 @@ type Occurrence = Extract<
 function occurrenceRecord(overrides: Partial<Occurrence> = {}): Occurrence {
   return {
     id: 'occ1',
+    source: 'slot',
     scheduleId: original.id,
     workspaceId: 'ws1',
     definitionRevision: 1,
@@ -74,7 +80,10 @@ function occurrenceRecord(overrides: Partial<Occurrence> = {}): Occurrence {
 }
 
 /** Real typed operation boundary; mutable fixture records model only returned server truth. */
-function fixture(overrides: Partial<CoreClient['operations']> = {}, initial = [original]) {
+function fixture(
+  overrides: Partial<CoreClient['operations']> = {},
+  initial: AutomationRecord[] = [original]
+) {
   let records = initial;
   const operations = {
     'workspace.list': vi.fn<CoreClient['operations']['workspace.list']>().mockResolvedValue({
@@ -172,6 +181,32 @@ beforeEach(() => {
   useWorkspaceStore.setState({ currentWorkspaceId: 'ws1', selectionUserKey: null });
 });
 afterEach(cleanup);
+
+it('closes event history when a refresh hides the same schedule', async () => {
+  const user = userEvent.setup();
+  const { name, threadId, actor, prompt, ...metadata } = original;
+  const hidden = { ...metadata, detailsHidden: true as const };
+  let restricted = false;
+  fixture({
+    'automation.list': async () => ({ items: [restricted ? hidden : original] }),
+    'automation.history': async () => ({
+      items: [{ kind: 'occurrence', record: occurrenceRecord({ source: 'event' }) }],
+      nextBefore: null,
+    }),
+  });
+  await user.click(await screen.findByRole('button', { name: `History ${name}` }));
+  expect(await screen.findByText('Trigger: Event')).toBeInTheDocument();
+  expect(screen.getByText('View Turn turn1')).toBeInTheDocument();
+  restricted = true;
+  await user.click(screen.getByRole('button', { name: 'Refresh automations' }));
+  await screen.findByText(`Schedule ${original.id}`);
+  expect(screen.queryByText('View Turn turn1')).not.toBeInTheDocument();
+  restricted = false;
+  await user.click(screen.getByRole('button', { name: 'Refresh automations' }));
+  expect(
+    await screen.findByRole('button', { name: `History ${name}`, expanded: false })
+  ).toBeInTheDocument();
+});
 
 it('exposes whether automation history is expanded', async () => {
   const user = userEvent.setup();
@@ -685,4 +720,59 @@ it('keeps monthly edit values and rejects a resume instant outside the recorded 
       scheduledAt: '2999-02-28T09:30:00.000Z',
     })
   );
+});
+
+it('shows runsForUserId beside responsibleUserId, warns before resume, and supports hidden-Thread schedules', async () => {
+  const user = userEvent.setup();
+  const activeWithStarter: AutomationFullRecord = {
+    ...original,
+    status: 'active',
+    runsForUserId: 'user_admin',
+    nextScheduledAt: resumeAt,
+  };
+  const hiddenSchedule: AutomationRecord = {
+    id: 'auto_hidden',
+    workspaceId: 'ws1',
+    intervalSeconds: 120,
+    responsibleUserId: 'user_author',
+    runsForUserId: null,
+    status: 'paused',
+    revision: 3,
+    nextScheduledAt: null,
+    greatestAccountedScheduledAt: null,
+    createdAt: at,
+    updatedAt: at,
+    deletedAt: null,
+    detailsHidden: true,
+  };
+  const { operations } = fixture({}, [
+    activeWithStarter,
+    hiddenSchedule,
+    { ...original, id: 'auto_paused' },
+  ]);
+  expect(await screen.findByText(/Runs for: user_admin/)).toBeInTheDocument();
+  expect(screen.getByText('Schedule auto_hidden')).toBeInTheDocument();
+  expect(
+    screen.getByText(/Schedule name, instruction, and Thread details are hidden/)
+  ).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Resume Schedule auto_hidden' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'History Schedule auto_hidden' })).toBeNull();
+
+  await user.click(screen.getByRole('button', { name: 'Edit Schedule auto_hidden' }));
+  const interval = screen.getByLabelText('Edit interval (seconds)');
+  await user.clear(interval);
+  await user.type(interval, '300');
+  await user.click(screen.getByRole('button', { name: 'Save changes' }));
+  await waitFor(() =>
+    expect(operations['automation.update']).toHaveBeenCalledWith({
+      automationId: 'auto_hidden',
+      expectedRevision: 3,
+      intervalSeconds: 300,
+    })
+  );
+
+  await user.click(screen.getByRole('button', { name: 'Resume Poll status' }));
+  expect(
+    screen.getByText(/Starting this schedule makes you the person it runs for/)
+  ).toBeInTheDocument();
 });

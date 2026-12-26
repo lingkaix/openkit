@@ -333,9 +333,14 @@ function operationPaths() {
             summary: definition.description,
             ...(operationUsesBootstrapSecret(definition)
               ? { security: [] }
-              : definition.scope.kind === 'server'
-                ? { security: DEPLOYMENT_ADMIN_SECURITY }
-                : {}),
+              : definition.credentials.some((kind) => kind === 'user-session') &&
+                  definition.credentials.every(
+                    (kind) => kind === 'user-session' || kind === 'local-user'
+                  )
+                ? { security: [{ sessionCookie: [] }] }
+                : definition.scope.kind === 'server'
+                  ? { security: DEPLOYMENT_ADMIN_SECURITY }
+                  : {}),
             requestSchema: `${id}.input`,
             ...('binaryRequestBody' in definition
               ? { binaryRequestBody: definition.binaryRequestBody }

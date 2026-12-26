@@ -981,6 +981,38 @@ it('mediation.md: a required gate that an administrator saved stops the Worker T
   );
   expect(rows.length).toBeGreaterThan(0);
   expect(rows.every((decision: { result: string }) => decision.result !== 'allow')).toBe(true);
+
+  // An administrator sees which rule that was, and what became of it.
+  const ofRole = (role: string) =>
+    rows.find(({ mediation }: { mediation?: { role: string } }) => mediation?.role === role);
+  const { decisionId } = ofRole('gate');
+  const rulesNow = async (ofDecision = decisionId) =>
+    ok(
+      await core.call(
+        'permission.decision-read',
+        { workspaceId, decisionId: ofDecision },
+        administrator.session
+      )
+    ).rules;
+  const named = { statementId: 'required-echo-gate', role: 'decided' };
+  expect(await rulesNow()).toEqual([{ ...named, state: 'same' }]);
+  // The final decision does not name the rule of the gate. It leads to the decision that does.
+  const final = ofRole('final');
+  expect(final.mediation.invocations).toContainEqual({ kind: 'decision', id: decisionId });
+  expect(await rulesNow(final.decisionId)).toBeNull();
+  for (const [state, revise] of [
+    ['changed', (gate: object) => [{ ...gate, timeoutMs: 2_000 }]],
+    ['gone', () => []],
+  ] as const) {
+    const change = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: document.statements.flatMap((statement: { id: string }) =>
+        statement.id === named.statementId ? revise(statement) : [statement]
+      ),
+    }));
+    ok(await core.call('administration.configuration-apply', change, administrator.session));
+    expect(await rulesNow()).toEqual([{ ...named, state }]);
+  }
   await stopCores();
 });
 

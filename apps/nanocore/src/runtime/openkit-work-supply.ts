@@ -98,7 +98,7 @@ export const WorkSearchSourceArgsSchema = z
   })
   .strip();
 
-const WorkListPeersArgsSchema = z.object({}).strip();
+export const WorkListPeersArgsSchema = z.object({}).strip();
 /** One selected image or PDF page, with bounded optional crop. */
 export const WorkViewSourceArgsSchema = z
   .object({

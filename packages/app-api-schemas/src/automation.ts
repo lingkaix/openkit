@@ -40,17 +40,13 @@ const editable = {
   ...selections,
 };
 
-/** Shared retained fields before complete-cadence validation. */
-const AutomationRecordFieldsSchema = z.object({
+/** Shared schedule metadata present on both full and limited-Thread hidden projections. */
+const sharedRecordFields = {
   id: AutomationIdSchema,
   workspaceId: WorkspaceIdSchema,
-  ...editable,
+  ...timing,
   responsibleUserId: UserIdSchema,
-  actor: z.object({
-    kind: z.literal('automation'),
-    id: AutomationIdSchema,
-    responsibleUserId: UserIdSchema,
-  }),
+  runsForUserId: UserIdSchema.nullable(),
   status: z.enum(['paused', 'active', 'deleted']),
   revision: z.number().int().positive(),
   nextScheduledAt: z.iso.datetime().nullable(),
@@ -58,14 +54,51 @@ const AutomationRecordFieldsSchema = z.object({
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
   deletedAt: z.iso.datetime().nullable(),
-});
+};
 
-/** Durable schedule projection; the creator binding and one complete cadence are immutable history inputs. */
-export const AutomationRecordSchema = AutomationRecordFieldsSchema.superRefine(requireOneTiming);
+/** Full schedule projection fields before complete-cadence validation. */
+const AutomationRecordFieldsSchema = z
+  .object({
+    ...sharedRecordFields,
+    ...editable,
+    actor: z.object({
+      kind: z.literal('automation'),
+      id: AutomationIdSchema,
+      responsibleUserId: UserIdSchema,
+    }),
+    detailsHidden: z.literal(false).optional(),
+  })
+  .strict();
+
+/** Minimal schedule projection fields when an administrator cannot read a limited shared Thread. */
+const AutomationHiddenRecordFieldsSchema = z
+  .object({
+    ...sharedRecordFields,
+    detailsHidden: z.literal(true),
+  })
+  .strict();
+
+/** Full schedule projection returned when the caller may read the target Thread. */
+export const AutomationFullRecordSchema =
+  AutomationRecordFieldsSchema.superRefine(requireOneTiming);
+
+/** Minimal schedule projection returned to an administrator for an unreadable limited shared Thread. */
+export const AutomationHiddenRecordSchema =
+  AutomationHiddenRecordFieldsSchema.superRefine(requireOneTiming);
+
+/** Durable schedule projection; the author binding and one complete cadence are immutable history inputs. */
+export const AutomationRecordSchema = z.union([
+  AutomationFullRecordSchema,
+  AutomationHiddenRecordSchema,
+]);
 
 /** Workspace-authorized schedule collection. */
 export const ListAutomationsResponseSchema = z.object({ items: z.array(AutomationRecordSchema) });
 
+/** Full schedule record returned when the caller may read its Thread. */
+export type AutomationFullRecord = z.infer<typeof AutomationFullRecordSchema>;
+/** Minimal schedule record returned to an administrator when its limited shared Thread is hidden. */
+export type AutomationHiddenRecord = z.infer<typeof AutomationHiddenRecordSchema>;
 /** Fixed-interval or monthly UTC schedule returned by NanoCore. */
 export type AutomationRecord = z.infer<typeof AutomationRecordSchema>;
 /** Workspace-authorized collection response. */
@@ -100,6 +133,7 @@ export const AutomationAttemptCodeSchema = z.enum([
 
 /** Individual trigger history, with public selections and a current scheduler-status join. */
 export const AutomationOccurrenceSchema = z.object({
+  source: z.enum(['slot', 'event']),
   id: RecurringOccurrenceIdSchema,
   scheduleId: AutomationIdSchema,
   workspaceId: WorkspaceIdSchema,

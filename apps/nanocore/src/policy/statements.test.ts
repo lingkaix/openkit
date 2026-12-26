@@ -565,7 +565,7 @@ it('inherits only restrictive gates and Tool conditions from verified issuer pri
   expect(select({ ...binding, mode: 'advise' })).toEqual([]);
   const conditions: PolicyDocumentV1 = {
     schemaVersion: 1,
-    statements: ['prohibit', 'require_approval', 'allow'].map((effect) => ({
+    statements: (['prohibit', 'require_approval', 'allow'] as const).map((effect) => ({
       kind: 'permission',
       id: effect,
       state: 'active',

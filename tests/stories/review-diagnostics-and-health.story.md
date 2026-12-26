@@ -15,6 +15,7 @@ requires_real_provider: false
 requires_real_codex: false
 anchors:
   - A-DOC-15
+  - A-WRK-29
   - unresolved:docs/core/evidence.md
 ---
 

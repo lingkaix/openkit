@@ -18,9 +18,12 @@ Vault operations report lock state, references and use history without a backend
 - `src/*-operations.ts`: one table for each family of operations.
 - `src/operation-definitions.ts`: combines the tables into `OPERATION_DEFINITIONS`, and names the HTTP path and the MCP tool of each operation. It fails at load time when an id is duplicated or does not match its metadata in `@openkit/protocol/operations`.
 - The other files in `src/` hold the payload schemas of each family. `src/memory.ts` holds the operations on a user's own Memory.
+- `src/mcp-oauth-operations.ts` defines the browser's preview and decision for a desktop connection. Only a local person or a signed-in session can call them.
 - `src/index.ts` is the only entry point.
 
 One family is exported but not part of the running API: the product integrity checks in `src/integrity-operations.ts`.
+
+`src/automation.ts` defines the full schedule and the timing view for a limited Thread. Consumers check `detailsHidden` before reading the instruction or target. Occurrence history exposes only the trigger kind in `source`.
 
 ## Add or change an operation
 

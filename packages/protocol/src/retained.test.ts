@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { KnowledgeRetrievalResponseSchema } from './models/knowledge-records.js';
 import {
   ADMINISTRATOR_CLEANUP_MAX_BYTES,
   ADMINISTRATOR_CLEANUP_MAX_ENTRIES,
@@ -668,6 +669,39 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
     const given = { ...trace, selected: [{ reference: overview, ...page }] };
     expect(KnowledgeRetrievalTraceSchema.parse(given)).toEqual(given);
     expect(KnowledgeRetrievalTraceReaderSchema.parse(given)).toEqual(given);
+
+    // Literal stored JSON traces with delivery: 'navigation-overview', without delivery, and with an unknown delivery value.
+    const navTrace = JSON.parse(
+      JSON.stringify({
+        ...trace,
+        selected: [{ reference: pageRef, ...page, delivery: 'navigation-overview' }],
+      })
+    );
+    const fullTrace = JSON.parse(
+      JSON.stringify({
+        ...trace,
+        selected: [{ reference: pageRef, ...page }],
+      })
+    );
+    const unknownDeliveryTrace = JSON.parse(
+      JSON.stringify({
+        ...trace,
+        selected: [{ reference: pageRef, ...page, delivery: 'summary-only' }],
+      })
+    );
+    expect(KnowledgeRetrievalTraceSchema.parse(navTrace)).toEqual(navTrace);
+    expect(KnowledgeRetrievalTraceReaderSchema.parse(navTrace)).toEqual(navTrace);
+    expect(KnowledgeRetrievalTraceSchema.parse(fullTrace)).toEqual(fullTrace);
+    expect(KnowledgeRetrievalTraceReaderSchema.parse(fullTrace)).toEqual(fullTrace);
+    expect(KnowledgeRetrievalTraceSchema.safeParse(unknownDeliveryTrace).success).toBe(false);
+    expect(KnowledgeRetrievalTraceReaderSchema.safeParse(unknownDeliveryTrace).success).toBe(false);
+    expect(
+      KnowledgeRetrievalResponseSchema.safeParse({
+        ...trace,
+        workspaceId: wsId,
+        selected: [{ reference: pageRef, ...page, score: 1, delivery: 'navigation-overview' }],
+      }).success
+    ).toBe(false);
     const log = { ...overview, objectId: 'log' };
     for (const refused of [
       { ...trace, selected: [{ reference: log, ...page }] },

@@ -40,6 +40,8 @@ export interface ResolvedLLMProviderConfig {
   readonly modelMetadata?: ProviderProfile['modelMetadata'];
   /** Configured vendor identity used for catalog lookup. */
   readonly vendor?: string;
+  /** Configured non-secret credential reference, never containing secret material. */
+  readonly secretRef?: string;
   /** Whether dispatch requires an explicit credential. */
   readonly requiresApiKey: boolean;
   /** Provider-neutral subscription family for strict OAuth account profiles. */
@@ -47,6 +49,25 @@ export interface ResolvedLLMProviderConfig {
   /** Exact provider-scoped account slot for strict OAuth account profiles. */
   readonly accountSlotId?: string;
 }
+
+/** Non-secret live binding facts for one configured provider profile and native model. */
+export interface LiveProviderProfileAuthority {
+  /** Effective provider endpoint. */
+  readonly baseUrl: string | null;
+  /** Whether dispatch requires an explicit credential. */
+  readonly requiresApiKey: boolean;
+  /** Configured non-secret credential reference when present. */
+  readonly secretRef?: string;
+  /** Provider-neutral subscription family for strict OAuth account profiles. */
+  readonly subscriptionProviderId?: SubscriptionProviderId;
+  /** Exact provider-scoped account slot for strict OAuth account profiles. */
+  readonly accountSlotId?: string;
+}
+
+/** Result of checking live provider profile authority without resolving secret material. */
+export type LiveProviderProfileAuthorityResult =
+  | ({ readonly ok: true } & LiveProviderProfileAuthority)
+  | { readonly ok: false; readonly reason: 'provider_not_dispatchable' | 'model_not_configured' };
 
 /** Resolves live credentials for one Provider from an already admitted registry. */
 export type RegistryGatewayProviderResolver = (
@@ -76,14 +97,10 @@ function resolveStockProviderOrigin(profile: ProviderProfile): string | undefine
   return undefined;
 }
 
-/** Resolves non-secret provider metadata and capabilities without claiming any Vault value. */
-export function resolveProviderProfileMetadataToLLMConfig(
+function resolveProfileBindingFacts(
   profile: ProviderProfile,
   modelId?: string
-): ResolvedLLMProviderConfig {
-  if (!isProviderProfileDispatchable(profile)) {
-    throw new Error(`LLM provider is not dispatchable: ${profile.id}`);
-  }
+): LiveProviderProfileAuthority & { readonly isSubscriptionProfile: boolean } {
   const subscriptionProviderId = resolveProviderSubscriptionFamily(profile);
   const accountSlotId = profile.extensions?.openkit?.subscriptionAccount?.accountSlotId;
   const isSubscriptionProfile =
@@ -95,22 +112,73 @@ export function resolveProviderProfileMetadataToLLMConfig(
   const localBackend = profile.extensions?.openkit?.localBackend;
   const liveBaseUrl =
     localBackend && modelId ? probeLocalSupply(localBackend.backendId, modelId).baseUrl : null;
+
   return {
-    adapterId: isSubscriptionProfile ? subscriptionProviderId : readProviderAdapterId(profile),
-    apiKey: null,
     baseUrl: liveBaseUrl ?? profile.baseUrl ?? null,
+    requiresApiKey: localBackend
+      ? false
+      : isSubscriptionProfile
+        ? false
+        : providerRequiresCredentials(profile),
+    ...(profile.secretRef ? { secretRef: profile.secretRef } : {}),
+    ...(isSubscriptionProfile ? { accountSlotId, subscriptionProviderId } : {}),
+    isSubscriptionProfile,
+  };
+}
+
+/**
+ * Checks whether a live provider profile still authorizes dispatch for one native model without decrypting credentials.
+ *
+ * @param profile Live provider profile from the current runtime registry.
+ * @param modelId Native model id requested on the profile.
+ * @returns Non-secret live binding facts when dispatchable and authorized, otherwise the closed refusal reason.
+ */
+export function resolveLiveProviderProfileAuthority(
+  profile: ProviderProfile,
+  modelId: string
+): LiveProviderProfileAuthorityResult {
+  if (!isProviderProfileDispatchable(profile)) {
+    return { ok: false, reason: 'provider_not_dispatchable' };
+  }
+  if (!profile.models.includes(modelId)) {
+    return { ok: false, reason: 'model_not_configured' };
+  }
+  const { isSubscriptionProfile: _isSubscriptionProfile, ...binding } = resolveProfileBindingFacts(
+    profile,
+    modelId
+  );
+  return { ok: true, ...binding };
+}
+
+/** Resolves non-secret provider metadata and capabilities without claiming any Vault value. */
+export function resolveProviderProfileMetadataToLLMConfig(
+  profile: ProviderProfile,
+  modelId?: string
+): ResolvedLLMProviderConfig {
+  if (!isProviderProfileDispatchable(profile)) {
+    throw new Error(`LLM provider is not dispatchable: ${profile.id}`);
+  }
+  const binding = resolveProfileBindingFacts(profile, modelId);
+  return {
+    adapterId: binding.isSubscriptionProfile
+      ? binding.subscriptionProviderId!
+      : readProviderAdapterId(profile),
+    apiKey: null,
+    baseUrl: binding.baseUrl,
     displayName: profile.displayName,
     gatewayCapabilities: gatewayCapabilitiesForProfile(profile),
     id: profile.id,
     models: [...profile.models],
     ...(profile.modelMetadata ? { modelMetadata: profile.modelMetadata } : {}),
     ...(profile.vendor ? { vendor: profile.vendor } : {}),
-    requiresApiKey: localBackend
-      ? false
-      : isSubscriptionProfile
-        ? false
-        : providerRequiresCredentials(profile),
-    ...(isSubscriptionProfile ? { accountSlotId, subscriptionProviderId } : {}),
+    ...(binding.secretRef ? { secretRef: binding.secretRef } : {}),
+    requiresApiKey: binding.requiresApiKey,
+    ...(binding.isSubscriptionProfile
+      ? {
+          accountSlotId: binding.accountSlotId!,
+          subscriptionProviderId: binding.subscriptionProviderId!,
+        }
+      : {}),
   };
 }
 

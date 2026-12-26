@@ -582,7 +582,11 @@ it('keeps the Worker running on ordinary withdrawal and stops it on quarantine',
   expect(await worker.receipts()).toEqual([]);
   const open = vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain');
   open.mockResolvedValue([
-    { workspaceId, members: [{ workspaceId, launchId, threadId, turnId }] },
+    {
+      workspaceId,
+      members: [{ workspaceId, launchId, threadId, turnId }],
+      historicalLaunchIds: [],
+    },
   ] as never);
 
   // Ordinary withdrawal stops no Worker and names the open holder.
@@ -689,7 +693,9 @@ it('stops the Workers that it knows, and reports the holder list incomplete whil
     }
   );
   const open = vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain');
-  open.mockResolvedValue([{ workspaceId: unreadable, members: [] }] as never);
+  open.mockResolvedValue([
+    { workspaceId: unreadable, members: [], historicalLaunchIds: [] },
+  ] as never);
   const stopWorkersOf = vi.fn(
     async (ids: readonly string[]) => new Map(ids.map((id) => [id, 'proved' as const]))
   );
@@ -735,7 +741,11 @@ it('reports stillMayHave incomplete on vault.login-quarantine when stop-wish mar
   expect(await worker.send(worker.requests.acquire)).toMatchObject({ status: 200 });
   const open = vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain');
   open.mockResolvedValue([
-    { workspaceId, members: [{ workspaceId, launchId, threadId, turnId }] },
+    {
+      workspaceId,
+      members: [{ workspaceId, launchId, threadId, turnId }],
+      historicalLaunchIds: [],
+    },
   ] as never);
   const stopWorkersOf = vi.fn(
     async (ids: readonly string[]) => new Map(ids.map((id) => [id, 'unproved' as const]))
@@ -815,7 +825,7 @@ it('captures a Sandbox launchId even when members does not list it during vault.
   const { workspaceId, launchId, threadId, turnId } = environment.scope;
   expect(await worker.send(worker.requests.acquire)).toMatchObject({ status: 200 });
   vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain').mockResolvedValue([
-    { workspaceId, launchId, threadId, turnId, members: [] },
+    { workspaceId, launchId, threadId, turnId, members: [], historicalLaunchIds: [] },
   ] as never);
   const stopWorkersOf = vi.fn(
     async (ids: readonly string[]) => new Map(ids.map((id) => [id, 'unproved' as const]))
@@ -854,7 +864,12 @@ it('keeps unproved holders in stillMayHave and counts zero stopped when the seco
   expect(await worker.send(worker.requests.acquire)).toMatchObject({ status: 200 });
   const open = vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain');
   const openSandbox = [
-    { workspaceId, launchId, members: [{ workspaceId, launchId, threadId, turnId }] },
+    {
+      workspaceId,
+      launchId,
+      members: [{ workspaceId, launchId, threadId, turnId }],
+      historicalLaunchIds: [],
+    },
   ];
   // Call 1: store() open sandbox lookup; Call 2: before findCredentialHolders; Call 3: after findCredentialHolders (FAILS!).
   open
@@ -922,7 +937,12 @@ it('records Audit on failed and unknown emergency secret withdrawal and marks st
   };
   const open = vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain');
   open.mockResolvedValue([
-    { workspaceId, launchId, members: [{ workspaceId, launchId, threadId, turnId }] },
+    {
+      workspaceId,
+      launchId,
+      members: [{ workspaceId, launchId, threadId, turnId }],
+      historicalLaunchIds: [],
+    },
   ] as never);
   const stopWorkersOf = vi.fn(
     async (ids: readonly string[]) => new Map(ids.map((id) => [id, 'unproved' as const]))
@@ -1119,6 +1139,7 @@ it('retries the combined emergency withdrawal write once on a transient uncommit
             workspaceId,
             launchId,
             members: [{ workspaceId, launchId, threadId, turnId }],
+            historicalLaunchIds: [],
           },
         ] as never)
       : ([] as never)

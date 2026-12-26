@@ -140,6 +140,23 @@ export const AuthSignInEmailResponseSchema = z
   })
   .strict();
 
+/** Signed-in user password change request using the same new-password limits as registration. */
+export const AuthChangePasswordRequestSchema = z
+  .object({
+    currentPassword: z.string().min(1),
+    newPassword: HumanCreationPasswordInputLimitSchema.min(8),
+    revokeOtherSessions: z.boolean().optional(),
+  })
+  .strict();
+
+/** Signed-in user password change response returned by Better Auth. */
+export const AuthChangePasswordResponseSchema = z
+  .object({
+    token: z.string().min(1).nullable(),
+    user: AuthUserSchema,
+  })
+  .strict();
+
 /** Browser auth response for sign-out. */
 export const AuthSignOutResponseSchema = z
   .object({
@@ -165,6 +182,10 @@ export const AuthGetSessionResultSchema = z.union([AuthGetSessionResponseSchema,
 export type AuthEmailRequest = z.infer<typeof AuthEmailRequestSchema>;
 /** Email/password sign-up request body. */
 export type AuthSignUpEmailRequest = z.infer<typeof AuthSignUpEmailRequestSchema>;
+/** Signed-in user password change request body. */
+export type AuthChangePasswordRequest = z.infer<typeof AuthChangePasswordRequestSchema>;
+/** Signed-in user password change response. */
+export type AuthChangePasswordResponse = z.infer<typeof AuthChangePasswordResponseSchema>;
 /** OpenKit access-token lifecycle status. */
 export type OpenKitAccessTokenStatus = z.infer<typeof OpenKitAccessTokenStatusSchema>;
 /** Redacted OpenKit access-token read model. */

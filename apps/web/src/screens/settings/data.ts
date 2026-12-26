@@ -1062,10 +1062,9 @@ export function useRuntimeEvidence(workspaceId: string | null) {
  * Loads selected-Workspace Agent Environment Package snapshot identities for Diagnostics.
  *
  * @param workspaceId Validated selected Workspace identity, or null before discovery resolves.
- * @param enabled Whether the caller's exact detail need is currently open.
  * @returns Observed query for snapshot and owning Turn identities only.
  */
-export function useAepSnapshots(workspaceId: string | null, enabled = true) {
+export function useAepSnapshots(workspaceId: string | null) {
   const client = useCoreClient();
   return useObservedQuery(
     {
@@ -1076,7 +1075,7 @@ export function useAepSnapshots(workspaceId: string | null, enabled = true) {
             workspaceId: workspaceId as string,
           })
         ),
-      enabled: enabled && Boolean(workspaceId),
+      enabled: Boolean(workspaceId),
     },
     {
       staleAfterMs: 60_000,

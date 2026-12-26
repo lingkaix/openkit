@@ -7,6 +7,7 @@ import {
 import { describe, expect, it } from 'vitest';
 import { testEntityId } from '../../../apps/nanocore/src/test-support/entity-ids.js';
 
+import { AutomationRecordSchema } from './automation.js';
 import { AUTOMATION_OPERATION_DEFINITIONS } from './automation-operations.js';
 
 const definition = {
@@ -120,4 +121,32 @@ it('rejects ambiguous, incomplete or unsupported monthly timing at the public bo
   expect(
     AutomationCadenceSchema.parse({ intervalSeconds: 5, description: 'Unowned additive note' })
   ).toEqual({ intervalSeconds: 5 });
+
+  const id = testEntityId('auto', 'auto_hidden');
+  const workspaceId = testEntityId('ws', 'ws_hidden');
+  const responsibleUserId = testEntityId('usr', 'usr_author');
+  const runsForUserId = testEntityId('usr', 'usr_admin');
+  const now = '2026-12-26T00:00:00.000Z';
+  const hiddenBase = {
+    id,
+    workspaceId,
+    intervalSeconds: 60,
+    responsibleUserId,
+    runsForUserId,
+    status: 'active' as const,
+    revision: 2,
+    nextScheduledAt: now,
+    greatestAccountedScheduledAt: null,
+    createdAt: now,
+    updatedAt: now,
+    deletedAt: null,
+    detailsHidden: true as const,
+  };
+  expect(AutomationRecordSchema.safeParse(hiddenBase).success).toBe(true);
+  expect(AutomationRecordSchema.safeParse({ ...hiddenBase, name: 'Leaked' }).success).toBe(false);
+  expect(AutomationRecordSchema.safeParse({ ...hiddenBase, prompt: 'Leaked' }).success).toBe(false);
+  expect(
+    AutomationRecordSchema.safeParse({ ...hiddenBase, threadId: testEntityId('th', 'th_leak') })
+      .success
+  ).toBe(false);
 });

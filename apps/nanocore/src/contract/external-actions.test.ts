@@ -807,7 +807,9 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       team.administrator,
       (document) => ({
         ...document,
-        statements: document.statements.filter((stmt) => stmt.effect !== 'require_approval'),
+        statements: document.statements.filter(
+          (stmt: { effect: string }) => stmt.effect !== 'require_approval'
+        ),
       })
     );
     ok(
@@ -1701,7 +1703,9 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
 
     const clearedProposal = await proposePolicy(core, provider, team.administrator, (document) => ({
       ...document,
-      statements: document.statements.filter((stmt) => stmt.effect !== 'require_approval'),
+      statements: document.statements.filter(
+        (stmt: { effect: string }) => stmt.effect !== 'require_approval'
+      ),
     }));
     ok(
       await core.call(

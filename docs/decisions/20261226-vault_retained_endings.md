@@ -3,7 +3,7 @@ status: Accepted
 id: vault_retained_endings
 date: "2026-12-26"
 level: L1
-decider: Engineer
+decider: Data primary
 ruling: "ENG-VAULT-TEXTS-YES-1226, A-VLT-7 and the stored format reading of 2026-12-26"
 discussion: "Vault upgrade, Workspace copy and withdrawal evidence, 2026-12-26"
 supersedes: "None"

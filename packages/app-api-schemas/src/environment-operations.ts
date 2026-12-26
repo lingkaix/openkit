@@ -1,4 +1,4 @@
-import { WorkspaceIdSchema } from '@openkit/protocol';
+import { TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import {
   GetAgentEnvironmentPackageSnapshotResponseSchema,
@@ -18,11 +18,14 @@ const publicCredentials = [
 export const ENVIRONMENT_OPERATION_DEFINITIONS = {
   'environment.snapshot-list': {
     stability: 'settled',
-    description: 'List durable Agent Environment Package snapshots.',
+    description:
+      'List durable Agent Environment Package snapshots of a Workspace, or only those of one Turn.',
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
-    inputSchema: z.object({ workspaceId: WorkspaceIdSchema }).strict(),
+    inputSchema: z
+      .object({ workspaceId: WorkspaceIdSchema, turnId: TurnIdSchema.optional() })
+      .strict(),
     outputSchema: ListAgentEnvironmentPackageSnapshotsResponseSchema,
     credentials: publicCredentials,
     scope: { kind: 'body-workspace', field: 'workspaceId' },

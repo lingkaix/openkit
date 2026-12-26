@@ -6,6 +6,7 @@ import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
 import { fileWorkerReadNotebookPages } from '../storage/file-worker-client.js';
 import type { FileWorkerStoredNotebook } from '../storage/file-worker-protocol.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import { unresolvedNotebookSubjects } from './conflicts.js';
 import type { NotebookHeadRecord } from './knowledge-records.js';
 import type { KnowledgeNotebook, NotebookCommitMetadata } from './notebook.js';
@@ -127,7 +128,7 @@ export interface NotebookPages {
    */
   readonly readPageAtCommit: (pageId: string, revision: string) => Promise<NotebookPage>;
   /** Reads the same for this moment. Only what changed since is read again. */
-  readonly refresh: () => Promise<NotebookPages>;
+  readonly refresh: (caller?: StorageCaller) => Promise<NotebookPages>;
 }
 
 /** A selected page cannot be given. The message is the plain reason. */
@@ -342,7 +343,12 @@ async function readCurrent(
     (!originatingThreadId || threadIds.has(originatingThreadId)) &&
     (!originatingTurnId || turnIds.has(originatingTurnId));
   const closed = await closedByEarlierText(scope, outputThreadId, stored);
-  const refresh = () => readCurrent(scope, outputThreadId, { head, suppressionKey, stored });
+  const refresh = (nextCaller?: StorageCaller) =>
+    readCurrent(nextCaller ? { ...scope, caller: nextCaller } : scope, outputThreadId, {
+      head,
+      suppressionKey,
+      stored,
+    });
   return openNotebook(stored, open, isOpenSource, refresh, closed, suppressions);
 }
 

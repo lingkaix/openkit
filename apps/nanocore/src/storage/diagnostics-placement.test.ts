@@ -344,11 +344,15 @@ describe('Diagnostics internal placement and live-count checks', () => {
       const setupDiag = await diagnostics.operations!['diagnostics.setup']!({}, ctx as never);
 
       expect(appDiag.boot.subsystems.llmGateway.state).toBe('ready');
-      expect(appDiag.gateway.models.find((m) => m.id === 'vault-smart')?.routes[0]).toMatchObject({
+      expect(
+        appDiag.gateway?.models.find((m) => m.id === 'vault-smart')?.routes?.[0]
+      ).toMatchObject({
         providerProfileId: 'vault-api',
         available: true,
       });
-      expect(appDiag.gateway.models.find((m) => m.id === 'codex-smart')?.routes[0]).toMatchObject({
+      expect(
+        appDiag.gateway?.models.find((m) => m.id === 'codex-smart')?.routes?.[0]
+      ).toMatchObject({
         providerProfileId: 'codex-sub',
         available: true,
       });
@@ -377,14 +381,14 @@ describe('Diagnostics internal placement and live-count checks', () => {
       writeFileSync(subAccountPath, '{"broken":true}\n');
       const damagedDiag = await diagnostics.operations!['diagnostics.app']!({}, ctx as never);
       expect(
-        damagedDiag.gateway.models.find((m) => m.id === 'codex-smart')?.routes[0]
+        damagedDiag.gateway?.models.find((m) => m.id === 'codex-smart')?.routes?.[0]
       ).toMatchObject({
         providerProfileId: 'codex-sub',
         available: false,
         unavailableReason: 'subscription_account_integrity_unavailable',
       });
       expect(
-        damagedDiag.gateway.models.find((m) => m.id === 'vault-smart')?.routes[0]
+        damagedDiag.gateway?.models.find((m) => m.id === 'vault-smart')?.routes?.[0]
       ).toMatchObject({
         providerProfileId: 'vault-api',
         available: true,
@@ -395,14 +399,14 @@ describe('Diagnostics internal placement and live-count checks', () => {
       const lockedDiag = await diagnostics.operations!['diagnostics.app']!({}, ctx as never);
       expect(lockedDiag.boot.subsystems.llmGateway.state).toBe('degraded');
       expect(
-        lockedDiag.gateway.models.find((m) => m.id === 'vault-smart')?.routes[0]
+        lockedDiag.gateway?.models.find((m) => m.id === 'vault-smart')?.routes?.[0]
       ).toMatchObject({
         providerProfileId: 'vault-api',
         available: false,
         unavailableReason: 'provider_api_key_missing',
       });
       expect(
-        lockedDiag.gateway.models.find((m) => m.id === 'codex-smart')?.routes[0]
+        lockedDiag.gateway?.models.find((m) => m.id === 'codex-smart')?.routes?.[0]
       ).toMatchObject({
         providerProfileId: 'codex-sub',
         available: false,
@@ -513,7 +517,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
       ]);
 
       const busyDiag = await engine('diagnostics.app', {}, adminEntry);
-      expect(busyDiag.readiness.maintenanceSafety).toMatchObject({
+      expect(busyDiag.readiness?.maintenanceSafety).toMatchObject({
         state: 'busy',
         observation: {
           state: 'busy',
@@ -532,7 +536,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
       await heldExport.catch(() => undefined);
 
       const idleDiag = await engine('diagnostics.app', {}, adminEntry);
-      expect(idleDiag.readiness.maintenanceSafety).toMatchObject({
+      expect(idleDiag.readiness?.maintenanceSafety).toMatchObject({
         state: 'idle',
         observation: {
           state: 'idle',

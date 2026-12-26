@@ -4,7 +4,7 @@ This directory contains repository-level CI workflows. Test-image jobs use Docke
 
 The current workflow policy is:
 
-- The [Direct Stable Path](legacy:docs/specs/20260829-release_management.md#direct-stable-path) starts at v0.2.0. Cut P from the green complete main head and run one gate on reviewed publishing commit C. The complete main push and the `release-gate` and `full` selections on C include L4, source and deterministic assertion preflight, packaging, the full fresh-host NanoHost matrix, native smoke, registry and security admission and publication dry-run. Retain both storage fitness proofs for v0.2.0. The stable tag, manifest and all candidate evidence bind to C. The tag admits only the single successful candidate run bound to C and its current attempt. Missing or stale candidate evidence refuses publication. It verifies authority and identity, signs, publishes the exact immutable payload, and independently reads back the digests, attachments and Latest aliases.
+- The [Direct Stable Path](../../docs/cookbooks/release.md#direct-stable-path) starts at v0.2.0. Cut P from the green complete main head and run one gate on reviewed publishing commit C. The complete main push and the `release-gate` and `full` selections on C include L4, source and deterministic assertion preflight, packaging, the full fresh-host NanoHost matrix, native smoke, registry and security admission and publication dry-run. Retain both storage fitness proofs for v0.2.0. The stable tag, manifest and all candidate evidence bind to C. The tag admits only the single successful candidate run bound to C and its current attempt. Missing or stale candidate evidence refuses publication. It verifies authority and identity, signs, publishes the exact immutable payload, and independently reads back the digests, attachments and Latest aliases.
 
 - Pull requests run the lightweight repository check and the isolated NanoHost installer host gate. `pr-check` builds and loads a job-local test image with `push: false`, verifies its baked input identity before installing dependencies, and runs the check inside it. Its token has only `contents: read`. The registry-publishing `test-image` job never runs on pull requests.
 - Every push to `main` runs the complete nonpublishing release gate; other branch pushes do not run CI. Test layer L0-L2 derives its execution jobs through `scripts/ci-l0-l2.mjs`: one single-file NanoCore floor partition and eleven balanced NanoCore file partitions capped at two workers each, whole-package Web coverage, two disjoint Worker Shim file partitions, one shared group for the smaller coverage owners, one shared static/build job, two native/catalog groups, and the root/Python shard. All four static commands and native/catalog owners remain required. The NanoHost package owns sequential Rust harness execution through its existing test command; CI preserves that command and all inherited harness settings. Explicit in-case product concurrency, fixture startup bounds and product deadlines remain unchanged. Web retains its own complete job; the other complete coverage owners share one job with distinct reports. Split owners require a successful whole-owner merge of their partitions. Before the final 0.2.0 coverage is a reference value and not a release condition. `OPENKIT_CI_COVERAGE` is `on` for the shards and for that merge. A missed coverage threshold does not fail a job: the log prints the coverage of each package beside its thresholds and names each miss, and the merge job puts the same table into its summary. A run or a merge without a coverage number fails. With `off` no coverage is collected, and the job names stay. With either value every selected file must execute exactly once with unchanged skip enforcement. Each NanoCore partition result and blob remains required by the whole-owner merge and aggregate. Coverage execution still disables retries. The root shard also collects recursive script tests exactly once. P29 native inspection requires Linux, the pinned NanoHost Rust compiler and the same-checkout producer; locked Cargo inputs are fetched before its offline fixture compilation. The aggregate requires the complete successful shard inventory. Main may reuse successful exact-SHA candidate shards, retaining the original execution links, reports and coverage blobs from the cited run and attempt. Build caches are restored without a synchronous upload; tests always execute unless exact-commit evidence is admitted. Shard execution reports and coverage blobs are retained after failure for diagnosis; failed job conclusions and missing successful shard observations still refuse reuse and aggregation.
@@ -42,13 +42,13 @@ Stable promotion additionally verifies the source prerelease's SBOMs and signatu
 
 The current test matrix and verification routing are documented in `docs/cookbooks/testing-and-verification.md`.
 
-The release contract and operator sequence are documented in `legacy:docs/specs/20260829-release_management.md` and `docs/cookbooks/release.md`.
+The release steps and workflow sequence are documented in [the release cookbook](../../docs/cookbooks/release.md), which also tracks the remaining archived release-management clauses under DM-8.
 
-The detailed L6 story acceptance design is documented in `legacy:docs/specs/20260529-l6_story_acceptance.md`.
+The L6 story acceptance rules are documented in [Stories](../../tests/stories/README.md).
 
 ## Security Checks
 
-[Development Security](legacy:docs/specs/20261109-development_security.md#where-each-check-runs) owns check placement. The local gate scans staged secrets and checks changed lock files and workflows. Pull requests and main pushes scan the pushed range for secrets, changed lock files for new K/C/H matches, and changed workflows with `zizmor`. A daily job scans the latest release images; release admission scans candidates, checks K/C dispositions, and generates and verifies SBOMs and attestations. A weekly `scorecard.yml` job retains OpenSSF Scorecard results as artifacts without SARIF or external publication.
+[Security Model](../../docs/core/security.md) (`A-SEC-7`), [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md#security-reports-and-embargoes), [Toolchain](../../docs/toolchain.md#security-tool-provisioning), and [Repository Scripts](../../scripts/README.md#security-checks) own the repository security rules; this guide records where each workflow check runs. The local gate scans staged secrets and checks changed lock files and workflows. Pull requests and main pushes scan the pushed range for secrets, changed lock files for new K/C/H matches, and changed workflows with `zizmor`. A daily job scans the latest release images; release admission scans candidates, checks K/C dispositions, and generates and verifies SBOMs and attestations. A weekly `scorecard.yml` job retains OpenSSF Scorecard results as artifacts without SARIF or external publication.
 
 `release-preflight` admits all source locks and the explicit previous-tag diff; `release-security` admits every selected candidate platform digest before either image publisher. The current run/attempt artifact's index digest is the sole publication binding, and the writers consume it without reselecting. Public advisory ids are appended to the existing Markdown release records before upload; private judgments and evidence are not exported. `image-security-diagnostic` checks a main run's built candidate without granting clearance. `security.yml` scans the newest published immutable platform digests daily with a readonly token. Stable promotion has its own readonly `finding-admission` predecessor and compares the exact admitted source manifest before effects, retaining its current public finding record separately without rewriting unchanged source attachments.
 
@@ -58,7 +58,7 @@ Every `pull_request` job MUST hold no write permission and publish nothing, for 
 
 ## Manual Gates
 
-> Applies only to prerelease and 1.0-class cycles. Direct stable uses the [Direct Stable Path](legacy:docs/specs/20260829-release_management.md#direct-stable-path).
+> Applies only to prerelease and 1.0-class cycles. Direct stable uses the [Direct Stable Path](../../docs/cookbooks/release.md#direct-stable-path).
 
 The `CI` workflow exposes these manual `gate` choices:
 
@@ -74,7 +74,7 @@ Main pushes and the manual `release-gate` and `full` gates also build and smoke 
 
 Agent-first L6 is not wired into GitHub Actions.
 
-Future agentic workflow jobs must stay manual unless the L6 spec and release policy explicitly promote a constrained story subset.
+Future agentic workflow jobs must stay manual unless [Stories](../../tests/stories/README.md) and the release policy explicitly promote a constrained story subset.
 
 ## Validation
 
@@ -84,7 +84,7 @@ Run `git diff --check` before finishing.
 
 `actionlint` is required. `node scripts/check-workflows.mjs --all` runs the pinned binary and fails when it is missing or the wrong version.
 
-The final candidate registry-admission job has read-only package access. It retains exact-source index and immutable-identity observations for local admission through repository artifacts. Direct stable uses this observation from its complete candidate run. The record expires with its evidence window; a new one needs a new complete candidate run. [Direct stable candidate admission](legacy:docs/specs/20260829-release_management.md#cut-and-candidate-admission)
+The final candidate registry-admission job has read-only package access. It retains exact-source index and immutable-identity observations for local admission through repository artifacts. Direct stable uses this observation from its complete candidate run. The record expires with its evidence window; a new one needs a new complete candidate run. [Direct stable candidate admission](../../docs/cookbooks/release.md#candidate-ci)
 
 For prerelease and 1.0-class cycles, see the [release cookbook](../../docs/cookbooks/release.md#cadence-commands) for the bounded window and required evidence.
 

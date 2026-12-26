@@ -76,7 +76,10 @@ it('preserves a sealed deployment backup when writing its Server Audit event fai
     await expect(operations['backup.create']()).rejects.toThrow('Audit write failed.');
     const backups = await readdir(`${dataRoot}.backups`);
     expect(backups).toHaveLength(1);
-    const verified = await operations['backup.verify']({ backupId: backups[0]! });
+    const verified = await operations['backup.verify'](
+      { backupId: backups[0]! },
+      { signal: new AbortController().signal }
+    );
     expect(verified.backupId).toBe(backups[0]);
   } finally {
     spy.mockRestore();

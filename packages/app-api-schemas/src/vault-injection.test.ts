@@ -2,6 +2,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import {
   GRANT_VALUE_HANDOUT_DISCLOSURE,
+  handsOutSecretValue,
   ListWorkspaceVaultGrantsResponseSchema,
   WorkspaceVaultGrantSchema,
 } from './index.js';
@@ -65,5 +66,14 @@ describe('workspace vault grant schemas', () => {
         ],
       }).items
     ).toHaveLength(1);
+  });
+  it('classifies secret hand-out visibility across injection paths', () => {
+    expect(handsOutSecretValue('gateway-only')).toBe(false);
+    expect(handsOutSecretValue('external-handle')).toBe(false);
+    expect(handsOutSecretValue('runtime-file')).toBe(true);
+    expect(handsOutSecretValue('runtime-env')).toBe(true);
+    expect(handsOutSecretValue('runtime-token')).toBe(true);
+    expect(handsOutSecretValue('future-secret-path')).toBe(true);
+    expect(handsOutSecretValue('')).toBe(true);
   });
 });

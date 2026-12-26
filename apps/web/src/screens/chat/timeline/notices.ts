@@ -18,7 +18,6 @@ export const timelineNotices = {
   opensRunNotRequest: 'Opens the run (not the request)',
   opensKnowledge: 'Opens Knowledge (not the page)',
   opensWorkspaceChanges: 'Opens Workspace changes (not the row)',
-  inspectorOnly: 'Shown in the inspector',
   connectionUnavailable: 'No connection anchor is recorded',
   noDestination: 'No destination is recorded for this row',
   untitledConversation: 'Untitled conversation',

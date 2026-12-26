@@ -130,7 +130,7 @@ const failureProbes = [
   ],
   [
     'Normal length',
-    fauxAssistantMessage([], { stopReason: 'length', rawStopReason: 'max_output_tokens' }),
+    { ...fauxAssistantMessage([], { stopReason: 'length' }), rawStopReason: 'max_output_tokens' },
     undefined,
   ],
   ['Readable refusal result', fauxAssistantMessage([], { stopReason: 'stop' }), undefined],
@@ -698,15 +698,15 @@ describe('Round 3 stock-wrapped transport cannot replay', () => {
           const pending = dispatchLogicalModel({
             logicalModel,
             signal: new AbortController().signal,
-            resolveGatewayProvider: (id) =>
-              id === 'primary'
-                ? provider
-                : {
-                    ...provider,
-                    id: 'backup',
-                    adapterId: 'anthropic',
-                    subscriptionProviderId: undefined,
-                  },
+            resolveGatewayProvider: (id) => {
+              if (id === 'primary') return provider;
+              const { subscriptionProviderId: _subscriptionProviderId, ...backupBase } = provider;
+              return {
+                ...backupBase,
+                id: 'backup',
+                adapterId: 'anthropic',
+              };
+            },
             attempt: async ({ provider: selected, execution }) => {
               const context = { models, transport: { signal: execution.signal } };
               if (stream) {
