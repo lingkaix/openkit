@@ -263,7 +263,8 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
       entry.config.knowledgeMaintenance?.schedule?.enabled === true ? [entry.userId] : []
     );
     const serverOn = snapshot.openKitConfig.knowledgeMaintenance?.schedule?.enabled === true;
-    if (scheduledWorkspaces.length === 0 && usersOn.length === 0 && !serverOn) return [];
+    const resume = lastTellPass !== dayOf() && !snapshot.openKitConfig.security?.pauseAgentWork;
+    if (scheduledWorkspaces.length === 0 && usersOn.length === 0 && !serverOn && !resume) return [];
 
     let workspaces: string[] = [];
     if (scheduledWorkspaces.length > 0) {
@@ -298,6 +299,14 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
         error
       );
       return [];
+    }
+    if (resume && !shutdown.aborted) {
+      // The same authority read serves both scans. A model working on a tell must not hold
+      // up the daily admission of an unrelated notebook.
+      lastTellPass = dayOf();
+      const pending = resumeTells(owners, users).catch(reportFollowUpError);
+      inflight.add(pending);
+      void pending.finally(() => inflight.delete(pending));
     }
     const due: Due[] = [];
     for (const workspaceId of workspaces) {
@@ -619,34 +628,31 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
     }
   }
 
-  async function pass(): Promise<void> {
-    if (
-      lastTellPass !== dayOf() &&
-      !shutdown.aborted &&
-      !runtimeConfig.current().openKitConfig.security?.pauseAgentWork
-    ) {
-      lastTellPass = dayOf();
-      const { owners, users } = await loadUsers([]);
-      for (const workspaceId of owners.keys()) {
-        if (shutdown.aborted) return;
-        await followTells(services, workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
-          kind: 'workspace',
-          workspaceId,
-        }).catch(reportFollowUpError);
-      }
-      for (const [userId, person] of Object.entries(users)) {
-        if (shutdown.aborted) return;
-        if (person.personalWorkspaceId)
-          await followTells(
-            services,
-            workspaceHistory(dataRoot, person.personalWorkspaceId, CORE_CALLER),
-            { kind: 'user', userId }
-          ).catch(reportFollowUpError);
-      }
-      if (serverWaiting)
-        await followTells(services, server, serverOwner).catch(reportFollowUpError);
-      serverWaiting = true;
+  async function resumeTells(
+    owners: ReadonlyMap<string, string>,
+    users: Readonly<Record<string, WorkspaceAuthorityUserFact>>
+  ) {
+    for (const workspaceId of owners.keys()) {
+      if (shutdown.aborted) return;
+      await followTells(services, workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
+        kind: 'workspace',
+        workspaceId,
+      }).catch(reportFollowUpError);
     }
+    for (const [userId, person] of Object.entries(users)) {
+      if (shutdown.aborted) return;
+      if (person.personalWorkspaceId)
+        await followTells(
+          services,
+          workspaceHistory(dataRoot, person.personalWorkspaceId, CORE_CALLER),
+          { kind: 'user', userId }
+        ).catch(reportFollowUpError);
+    }
+    if (serverWaiting) await followTells(services, server, serverOwner).catch(reportFollowUpError);
+    serverWaiting = true;
+  }
+
+  async function pass(): Promise<void> {
     if (shutdown.aborted) return;
     const due = await collect();
     if (due.length === 0 || shutdown.aborted) return;
