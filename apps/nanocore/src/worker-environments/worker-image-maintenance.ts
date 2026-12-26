@@ -185,12 +185,17 @@ async function selectImage(
     const beforeDefaults = await check();
     if (beforeDefaults.effect === 'deny') return imageNotice(beforeDefaults.reason);
     const previous = present;
-    let outcome: 'failed' | 'succeeded' = 'failed';
-    let decision: Permission = beforeDefaults;
+    let outcome: 'failed' | 'succeeded' | 'denied' = 'failed';
+    let decision: Parameters<typeof history.audit>[0]['decision'] = beforeDefaults;
     try {
       await prepared.admit();
       const final = await check();
-      if (final.effect === 'deny') return imageNotice(final.reason);
+      if (final.effect === 'deny') {
+        // Keep the requested permission's identity, but record the check that stopped the write.
+        decision = { ...beforeDefaults, ...final };
+        outcome = 'denied';
+        return imageNotice(final.reason);
+      }
       decision = final;
       await write();
       present = digest;

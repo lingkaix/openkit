@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
 import { workerImageSelections } from '../worker-environments/worker-environment-storage-ops.js';
+import { maintainWorkerImage } from '../worker-environments/worker-image-maintenance.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
@@ -45,6 +46,83 @@ it('keeps one versioned selection per Agent and platform image, without reading 
     await expect(history.has(agentId, digest)).rejects.toThrow();
     await expect(history.record(agentId, digest)).rejects.toThrow();
     expect(read.get(key)).toEqual({ schema_version: 2, value: 'future' });
+  } finally {
+    db.close();
+  }
+});
+
+it('stores the final refusal and the permission requested when it expires after defaults admission', async () => {
+  const { db, history } = fixture();
+  const repository = 'ghcr.io/example/openkit-worker-runtimes';
+  const responsibleUserId = 'usr_00000000-0000-7000-8000-000000000001';
+  const statementDigest = `sha256:${'c'.repeat(64)}`;
+  const platform = 'linux/amd64';
+  const active = {
+    digest: previous,
+    releaseTag: 'v0.2.0-rc.9',
+    platform,
+    defaultsDigest: previous,
+    layoutDigest: previous,
+  };
+  let expired = false;
+  const outcomes: unknown[] = [];
+  try {
+    const notice = await maintainWorkerImage({
+      agentId,
+      reference: previous,
+      release: {
+        reference: `${repository}@sha256:${'e'.repeat(64)}`,
+        releaseTag: 'v0.2.0-rc.10',
+        platforms: [
+          { platform, digest },
+          { platform: 'linux/arm64', digest: `sha256:${'f'.repeat(64)}` },
+        ],
+      },
+      history: { ...history, sources: async () => [`${repository}@${previous}`] },
+      selected: async () => previous,
+      active: async () => active,
+      authorize: async () =>
+        expired
+          ? { effect: 'deny', reason: 'permission_expired' }
+          : {
+              effect: 'allow',
+              reason: 'association-grant',
+              responsibleUserId,
+              statementId: 'upkeep',
+              statementDigest,
+              policyRevision: `sha256:${'d'.repeat(64)}`,
+            },
+      prepare: async () => ({
+        ...active,
+        digest,
+        admit: async () => {
+          expired = true;
+        },
+      }),
+      plan: async () => async () => {
+        throw new Error('Unexpected file write');
+      },
+      reload: async () => true,
+      onOutcome: (value) => outcomes.push(value),
+    });
+    expect(notice?.code).toBe('worker_image_update_permission_expired');
+    expect(outcomes).toEqual([null]);
+    const row = db
+      .prepare(`SELECT a.outcome, d.result, d.reason_code,
+      json_extract(a.actor_json, '$.responsibleUserId') AS author,
+      json_extract(d.context_summary_json, '$.statementId') AS statementId,
+      json_extract(d.context_summary_json, '$.statementDigest') AS statementDigest
+      FROM audit_events a JOIN permission_decisions d ON d.audit_event_id = a.audit_event_id
+      WHERE a.action = 'worker_environment.maintenance.applied'`)
+      .get();
+    expect(row).toEqual({
+      outcome: 'denied',
+      result: 'deny',
+      reason_code: 'permission_expired',
+      author: responsibleUserId,
+      statementId: 'upkeep',
+      statementDigest,
+    });
   } finally {
     db.close();
   }

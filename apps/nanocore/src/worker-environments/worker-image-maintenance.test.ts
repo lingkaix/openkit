@@ -168,10 +168,19 @@ describe('Worker image selection', () => {
     f.prepared.admit.mockImplementation(async () =>
       f.changePolicy({ effect: 'deny', reason: 'no_permission' })
     );
-    expect(await maintainWorkerImage(f.input)).toMatchObject({
+    const onOutcome = vi.fn();
+    expect(await maintainWorkerImage({ ...f.input, onOutcome })).toMatchObject({
       code: 'worker_image_update_no_permission',
     });
     expect(f.write).not.toHaveBeenCalled();
+    expect(f.history.audit).toHaveBeenCalledExactlyOnceWith({
+      agentId: f.input.agentId,
+      previous: old,
+      digest: next,
+      outcome: 'denied',
+      decision: { ...allow, effect: 'deny', reason: 'no_permission' },
+    });
+    expect(onOutcome).toHaveBeenCalledExactlyOnceWith(null);
   });
 
   it('reports a permission that expired while acquiring the paired image', async () => {

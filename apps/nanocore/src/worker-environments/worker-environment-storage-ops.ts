@@ -1083,19 +1083,26 @@ function acceptPrepareAuthoredId(input: AcceptPrepareInput): string {
 
 const selectionSchema = z.strictObject({ agentId: z.string().min(1), digest: sha256DigestSchema });
 type Selection = z.infer<typeof selectionSchema>;
-const selectionAttemptSchema = selectionSchema.extend({
-  auditEventId: AuditEventIdSchema,
-  previous: sha256DigestSchema,
-  outcome: z.enum(['succeeded', 'failed']),
-  decision: z.strictObject({
-    effect: z.literal('allow'),
-    reason: z.string().min(1),
-    responsibleUserId: UserIdSchema,
-    statementId: z.string().min(1),
-    statementDigest: sha256DigestSchema,
-    policyRevision: sha256DigestSchema,
-  }),
+const requestedPermission = z.strictObject({
+  responsibleUserId: UserIdSchema,
+  statementId: z.string().min(1),
+  statementDigest: sha256DigestSchema,
+  policyRevision: sha256DigestSchema,
 });
+const selectionAttemptSchema = selectionSchema
+  .extend({
+    auditEventId: AuditEventIdSchema,
+    previous: sha256DigestSchema,
+    outcome: z.enum(['succeeded', 'failed', 'denied']),
+    decision: z.discriminatedUnion('effect', [
+      requestedPermission.extend({ effect: z.literal('allow'), reason: z.string().min(1) }),
+      requestedPermission.extend({
+        effect: z.literal('deny'),
+        reason: z.enum(['no_permission', 'permission_expired', 'permission_author_inactive']),
+      }),
+    ]),
+  })
+  .refine(({ decision, outcome }) => (decision.effect === 'deny') === (outcome === 'denied'));
 type SelectionAttempt = z.infer<typeof selectionAttemptSchema>;
 
 function selectionKey({ agentId, digest }: Selection) {
