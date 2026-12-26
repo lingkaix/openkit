@@ -22591,7 +22591,8 @@
                     {
                       "type": "null"
                     }
-                  ]
+                  ],
+                  "description": "While waiting, the expiry of the live confirmation code, or null if no code is live. While open or paused, the expiry of the Channel Token, or null if unavailable."
                 },
                 "problem": {
                   "type": [
@@ -23064,7 +23065,8 @@
                   {
                     "type": "null"
                   }
-                ]
+                ],
+                "description": "While waiting, the expiry of the live confirmation code, or null if no code is live. While open or paused, the expiry of the Channel Token, or null if unavailable."
               },
               "problem": {
                 "type": [
@@ -23265,7 +23267,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "While waiting, the expiry of the live confirmation code, or null if no code is live. While open or paused, the expiry of the Channel Token, or null if unavailable."
           },
           "problem": {
             "type": [
@@ -23565,7 +23568,8 @@
                   {
                     "type": "null"
                   }
-                ]
+                ],
+                "description": "While waiting, the expiry of the live confirmation code, or null if no code is live. While open or paused, the expiry of the Channel Token, or null if unavailable."
               },
               "problem": {
                 "type": [
@@ -200874,5 +200878,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:b8fa8c3e41ebc6af58768c6b4200d7c7f34a8eca188845be7248f0bf0278e108"
+  "x-openkit-source-digest": "sha256:43d75ede77b44a3f96df1e7fb0252328948991e91a8371e8128789b52fea4ec9"
 }

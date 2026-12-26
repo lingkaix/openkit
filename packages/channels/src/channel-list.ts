@@ -28,9 +28,12 @@ export function channelList(
     .filter((channel) => channel.owner === access.userId)
     .map((channel) => {
       const { id, connection, inside, state, since } = channel;
-      const { expiresAt, problem } = access.channelStatus(channel);
+      const { expiresAt: tokenExpiry, problem } = access.channelStatus(channel);
       // A move can leave a former end on the record. Only the live proof names a waiting end.
-      const outside = state === 'waiting' ? confirmations.candidate(channel, now) : channel.outside;
+      const { outside, expiresAt } =
+        state === 'waiting'
+          ? confirmations.waitingEnd(channel, now)
+          : { outside: channel.outside, expiresAt: tokenExpiry };
       return { id, connection, inside, outside, state, since, expiresAt, problem };
     });
   const connections = configuration.connections.flatMap((connection) => {

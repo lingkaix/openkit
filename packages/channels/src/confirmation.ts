@@ -79,10 +79,17 @@ export class Confirmations {
     return undefined;
   }
 
-  /** The live sender or delivery destination. Neither is a confirmed end yet. */
+  /** A code can be live before any sender has presented it. Never expose the code in a view. */
+  waitingEnd(channel: Channel, now: number) {
+    const proof = this.current(channel, now);
+    return {
+      outside: proof?.outside ? { ...proof.outside } : null,
+      expiresAt: proof ? new Date(proof.expires).toISOString() : null,
+    };
+  }
+
   candidate(channel: Channel, now: number) {
-    const outside = this.current(channel, now)?.outside;
-    return outside ? { ...outside } : null;
+    return this.waitingEnd(channel, now).outside;
   }
 
   /** Read again on release so an expired, cancelled or replaced code cannot leave a waiting poll. */

@@ -76,15 +76,54 @@ it('shows only the current candidate to its owner, never the previous end or a s
   expect(read()).toBeNull();
 });
 
+it('reports the live code expiry while waiting, then the Token expiry after confirmation', () => {
+  const proofs = new Confirmations();
+  const tokenExpiry = '2027-12-26T08:00:00.000Z';
+  const access = { ...member, channelStatus: () => ({ expiresAt: tokenExpiry, problem: null }) };
+  const read = (time: number, source = proofs, channel = waiting) =>
+    channelList({ ...configuration, channels: [channel] }, source, access, time).channels[0];
+  const issued = now + 30_000;
+  const code = proofs.issue(waiting, issued);
+  if (!code) throw new Error('Expected an incoming challenge');
+  const expiresAt = '2026-12-26T08:10:30.000Z';
+  expect(read(issued)).toMatchObject({ outside: null, expiresAt });
+  expect(read(issued, new Confirmations())?.expiresAt).toBeNull();
+  expect(read(issued, proofs, { ...waiting, binding: 'moved-again' })?.expiresAt).toBeNull();
+  const end = { place: 'room', sender: 'person' };
+  expect(proofs.receive(bot.id, end, code, issued + 1)).toBe(true);
+  expect(read(issued + 2)).toMatchObject({ outside: end, expiresAt });
+  expect(proofs.confirm(waiting, waiting.owner, end, issued + 3)).toEqual(end);
+  expect(read(issued + 4)?.expiresAt).toBeNull();
+  for (const state of ['open', 'paused'] as const) {
+    expect(read(issued + 4, proofs, { ...waiting, state, outside: end })?.expiresAt).toBe(
+      tokenExpiry
+    );
+  }
+});
+
 it('shows the destination of a live send-only challenge and keeps the code out of the list', () => {
   const proofs = new Confirmations();
   proofs.issue(waiting, now, 'destination');
   const destination = { place: 'destination', sender: 'destination' };
   const list = channelList(configuration, proofs, member, now);
-  expect(list.channels[0]?.outside).toEqual(destination);
+  expect(list.channels[0]).toMatchObject({
+    outside: destination,
+    expiresAt: '2026-12-26T08:10:00.000Z',
+  });
   expect(JSON.stringify(list)).not.toContain('okc_');
+  expect(channelList(configuration, proofs, member, now + 599_999).channels[0]?.expiresAt).toBe(
+    list.channels[0]?.expiresAt
+  );
+  expect(channelList(configuration, proofs, member, now + 600_000).channels[0]).toMatchObject({
+    outside: null,
+    expiresAt: null,
+  });
+  proofs.issue(waiting, now + 600_000, 'destination');
   proofs.cancel(waiting.id);
-  expect(channelList(configuration, proofs, member, now).channels[0]?.outside).toBeNull();
+  expect(channelList(configuration, proofs, member, now + 600_001).channels[0]).toMatchObject({
+    outside: null,
+    expiresAt: null,
+  });
   for (const state of ['open', 'paused'] as const) {
     const confirmed = { ...configuration, channels: [{ ...waiting, state, outside: destination }] };
     expect(channelList(confirmed, proofs, member, now).channels[0]?.outside).toEqual(destination);
