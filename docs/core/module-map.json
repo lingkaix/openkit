@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "bridgeFiles": [
     "apps/nanocore/src/auth/access-token-lifecycle-codecs.ts",
     "apps/nanocore/src/auth/access-token-store.ts",
@@ -13,5 +13,80 @@
     "apps/nanocore/src/hosts/nanohost-transport-sink.ts",
     "apps/nanocore/src/hosts/nanohost-transport-token-store.ts",
     "apps/nanocore/src/hosts/nanohost-transport-token.ts"
+  ],
+  "directories": [
+    {
+      "path": "apps/nanocore/src/agents",
+      "owner": "agents",
+      "entries": [
+        {
+          "path": "apps/nanocore/src/agents/catalog-projection.ts",
+          "reason": "Workspace projects the selectable Agent catalog without private setup details."
+        },
+        {
+          "path": "apps/nanocore/src/agents/manifest.ts",
+          "reason": "Configuration and execution validate authored Agent manifests."
+        },
+        {
+          "path": "apps/nanocore/src/agents/readiness.ts",
+          "reason": "Turn admission checks whether an Agent can start."
+        },
+        {
+          "path": "apps/nanocore/src/agents/selector.ts",
+          "reason": "Execution chooses an Agent for a Workspace or Turn."
+        },
+        {
+          "path": "apps/nanocore/src/agents/setup-resolver.ts",
+          "reason": "Turn admission resolves the effective Agent setup and required rights."
+        }
+      ]
+    },
+    {
+      "path": "apps/nanocore/src/app-update",
+      "owner": "app-update",
+      "entries": [
+        {
+          "path": "apps/nanocore/src/app-update/host-transport.ts",
+          "reason": "Configuration and diagnostics use the host update transport contract."
+        }
+      ]
+    },
+    {
+      "path": "apps/nanocore/src/diagnostics",
+      "owner": "diagnostics",
+      "entries": [
+        {
+          "path": "apps/nanocore/src/diagnostics/release-identity.ts",
+          "reason": "Startup and Gateway identify the running release."
+        }
+      ]
+    },
+    {
+      "path": "apps/nanocore/src/entry",
+      "owner": "entry",
+      "entries": [
+        {
+          "path": "apps/nanocore/src/entry/app-search.ts",
+          "reason": "Search providers implement the Workspace search contract."
+        },
+        {
+          "path": "apps/nanocore/src/entry/attention.ts",
+          "reason": "Modules contribute pending work and links for a person to act on."
+        },
+        {
+          "path": "apps/nanocore/src/entry/remote-mcp-audit.ts",
+          "reason": "The server records the result of a remote MCP request."
+        },
+        {
+          "path": "apps/nanocore/src/entry/service-routes.ts",
+          "reason": "Diagnostics reads the capabilities advertised by the service."
+        }
+      ]
+    },
+    {
+      "path": "apps/nanocore/src/evaluation",
+      "owner": "evaluation",
+      "entries": []
+    }
   ]
 }

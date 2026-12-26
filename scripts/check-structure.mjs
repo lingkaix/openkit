@@ -8,6 +8,8 @@
  * New keys or grown values against scripts/structure-baseline.json fail; `--update` only drops
  * vanished keys and lowers values. Keys never contain line numbers.
  *
+ * NanoCore module entries block directly against the module map, without a baseline.
+ *
  * Signals (never gate, no baseline): D4 cognitive complexity, D5 LCOM4 cohesion, D6
  * list-then-search, D7 pass-through units, D8 dead-export candidates (non-type value exports
  * without production, script, or skill callers). `--report` prints their top items on demand.
@@ -89,8 +91,15 @@ export function analyzeStructure(repoRoot, options = {}) {
   const owners = options.owners ?? PRIMITIVE_OWNERS;
   const files = collectFiles(repoRoot, scopeRoots);
   const findings = emptyFindings();
-  const bridgeFiles = loadBridgeFiles(repoRoot);
-  const ctx = { owners, findings, valueImports: [], parseErrors: [], bridgeFiles };
+  const { bridgeFiles, directories } = loadModuleMap(repoRoot);
+  const ctx = {
+    owners,
+    findings,
+    moduleImports: [],
+    valueImports: [],
+    parseErrors: [],
+    bridgeFiles,
+  };
 
   const parsed = [];
   const sources = new Map();
@@ -105,11 +114,18 @@ export function analyzeStructure(repoRoot, options = {}) {
     inspectFile(source, rel, ctx);
   }
 
+  const uncheckedOwners = checkModuleEntries(directories, sources, ctx.moduleImports);
   const parsedSet = new Set(parsed);
   const valueEdges = resolveEdges(ctx.valueImports, parsedSet);
   addCycles(findings, valueEdges, tarjan(parsed, valueEdges));
   addDeadCodeCandidates(repoRoot, scopeRoots, sources, parsedSet, findings, ctx.parseErrors);
-  return { findings, files: parsed.length, parsedFiles: parsed, parseErrors: ctx.parseErrors };
+  return {
+    findings,
+    uncheckedOwners,
+    files: parsed.length,
+    parsedFiles: parsed,
+    parseErrors: ctx.parseErrors,
+  };
 }
 
 export function emptyBaseline() {
@@ -257,6 +273,9 @@ function main() {
   }
   for (const file of result.parseErrors) console.error(`unparseable: ${file}`);
   if (result.parseErrors.length > 0) return 1;
+  if (result.uncheckedOwners.length) {
+    console.log(`NanoCore module entries not checked yet: ${result.uncheckedOwners.join(', ')}`);
+  }
   if (args.report) {
     process.stdout.write(renderReport(result.findings));
     return 0;
@@ -364,7 +383,8 @@ function inspectFile(source, rel, ctx) {
       handleClass(node, symbol, parentKind);
       return;
     }
-    if (isFn(node)) {
+    // Signatures without a body can still contain import types.
+    if (isFn(node) && node.body) {
       handleFunction(node, symbol, parentKind);
       return;
     }
@@ -393,7 +413,6 @@ function inspectFile(source, rel, ctx) {
   }
 
   function handleFunction(node, symbol, parentKind) {
-    if (!node.body) return;
     const name = fnSymbol(node, symbol, anons);
     const line = lineOf(source, node);
     const complexity = cognitive(node);
@@ -745,8 +764,8 @@ function unwrapUpwardsObject(objNode) {
   return current;
 }
 
-/** Files that the owner map names as multi-owner bridge files; D1 blocks new units in them. */
-function loadBridgeFiles(repoRoot) {
+/** The owner map supplies both the D1 bridge files and the public module entries. */
+function loadModuleMap(repoRoot) {
   const rootDir = resolve(repoRoot);
   const mapPath = join(rootDir, MODULE_MAP_REL);
   const ownerNote = `${MODULE_MAP_REL} (owner: ${MODULE_MAP_OWNER})`;
@@ -790,7 +809,114 @@ function loadBridgeFiles(repoRoot) {
     }
     files.add(entry);
   }
-  return files;
+  return { bridgeFiles: files, directories: map.directories };
+}
+
+const CORE_SRC = 'apps/nanocore/src/';
+
+/** A running owner is a sibling module whose factory the composition calls. */
+function composedOwners(source) {
+  const factories = new Map();
+  for (const stmt of source.statements) {
+    if (!ts.isImportDeclaration(stmt) || stmt.importClause?.isTypeOnly) continue;
+    const name = /^\.\/([\w-]+)\.js$/.exec(stmt.moduleSpecifier.text)?.[1];
+    const bindings = stmt.importClause?.namedBindings;
+    if (!name || !bindings || !ts.isNamedImports(bindings)) continue;
+    for (const binding of bindings.elements) {
+      if (
+        !binding.isTypeOnly &&
+        /^create\w+Module$/.test((binding.propertyName ?? binding.name).text)
+      ) {
+        factories.set(binding.name.text, name);
+      }
+    }
+  }
+  const owners = new Set();
+  function visit(node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      const owner = factories.get(node.expression.text);
+      if (owner) owners.add(owner);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  return owners;
+}
+
+function onlyForwardsExports(source) {
+  return source.statements.every((stmt) => {
+    if (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)) return true;
+    if (!ts.isExportAssignment(stmt)) return false;
+    // With no local declarations, a bound identifier can only come from an import.
+    const value = unwrap(stmt.expression);
+    return ts.isIdentifier(value) && moduleBindings(source).has(value.text);
+  });
+}
+
+/** A declared directory is private by default. No baseline can admit a private import. */
+function checkModuleEntries(directories, sources, imports) {
+  const composition = sources.get(`${CORE_SRC}composition/modules.ts`);
+  if (!composition && directories === undefined) return [];
+  const fail = (reason) => {
+    throw new Error(`${MODULE_MAP_REL} (owner: ${MODULE_MAP_OWNER}): ${reason}`);
+  };
+  if (!composition) fail('missing composition/modules.ts');
+  if (!Array.isArray(directories)) fail('expected a directories array');
+  const owners = composedOwners(composition);
+  const byDirectory = new Map();
+  const entriesByPath = new Map();
+  const folder = (file) => {
+    const end = file.indexOf('/', CORE_SRC.length);
+    return end < 0 || !file.startsWith(CORE_SRC) ? null : file.slice(0, end);
+  };
+  const folders = new Set([...sources.keys()].map(folder).filter(Boolean));
+  for (const directory of directories) {
+    const { path, owner, entries } = directory ?? {};
+    if (!owners.has(owner)) fail(`unknown composition owner: ${owner}`);
+    if (!folders.has(path) || !Array.isArray(entries)) fail(`invalid directory: ${path}`);
+    if (byDirectory.has(path)) fail(`duplicate directory: ${path}`);
+    byDirectory.set(path, owner);
+    for (const entry of entries) {
+      const file = entry?.path;
+      const source = sources.get(file);
+      if (
+        !source ||
+        folder(file) !== path ||
+        /(?:-(?:storage|backend)|\.test-d)\.tsx?$/.test(file)
+      ) {
+        fail(`invalid entry for ${path}: ${file}`);
+      }
+      if (typeof entry.reason !== 'string' || !entry.reason.trim())
+        fail(`missing reason for ${file}`);
+      if (entriesByPath.has(file)) fail(`duplicate entry: ${file}`);
+      if (onlyForwardsExports(source)) fail(`entry only forwards exports: ${file}`);
+      entriesByPath.set(file, owner);
+    }
+  }
+  const unused = new Set(entriesByPath.keys());
+  for (const { from, spec, line } of imports) {
+    const target = resolveSpecifier(from, spec, sources);
+    if (!target?.startsWith(CORE_SRC)) continue;
+    const owner = byDirectory.get(folder(target));
+    if (!owner || byDirectory.get(folder(from)) === owner) continue;
+    if (
+      from === `${CORE_SRC}composition/${owner}.ts` ||
+      from.startsWith(`${CORE_SRC}storage-operations/`) ||
+      from === `${CORE_SRC}storage-worker-entry.ts` ||
+      (from === `${CORE_SRC}workspace-record-families.ts` && target.endsWith('-copy.ts'))
+    )
+      continue;
+    if (!entriesByPath.has(target)) {
+      const allowed = [...entriesByPath.keys()].filter((file) => entriesByPath.get(file) === owner);
+      fail(
+        `${from}:${line} imports private ${target} (${owner} entries: ${allowed.join(', ') || 'none'})`
+      );
+    }
+    unused.delete(target);
+  }
+  if (unused.size) fail(`unused entries: ${[...unused].join(', ')}`);
+  const checked = new Set(byDirectory.values());
+  return [...owners].filter((owner) => !checked.has(owner)).sort();
 }
 
 function applyDigest(item, canonicalNames, source, rel, ctx) {
@@ -961,50 +1087,37 @@ function isCreateHashCall(node) {
 }
 
 function recordImport(node, source, rel, ctx) {
-  const line = lineOf(source, node);
+  // Access includes type references. Only runtime imports can form a value cycle.
+  const dynamic = ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword;
+  let ref = node.moduleSpecifier;
+  if (ts.isImportTypeNode(node)) ref = node.argument.literal;
+  if (ts.isExternalModuleReference(node)) ref = node.expression;
+  if (dynamic || (ts.isCallExpression(node) && node.expression.text === 'require'))
+    ref = node.arguments[0];
+  const spec = literalText(ref);
+  if (!spec?.startsWith('.')) return;
+  const edge = { from: rel, spec, line: lineOf(source, node) };
+  if (!rel.endsWith('.test-d.ts')) ctx.moduleImports.push(edge);
+
   if (ts.isImportDeclaration(node)) {
-    const spec = literalText(node.moduleSpecifier);
-    if (spec === null) return;
     const clause = node.importClause;
-    if (!clause) return ctx.valueImports.push({ from: rel, spec, line });
-    if (clause.isTypeOnly) return;
-    const kinds = namedKinds(clause.name ? [false] : [], clause.namedBindings);
-    if (clause.name || kinds.value) ctx.valueImports.push({ from: rel, spec, line });
-    return;
-  }
-  if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
-    const spec = literalText(node.moduleSpecifier);
-    if (spec === null) return;
-    if (node.isTypeOnly) return;
-    const kinds =
-      node.exportClause && ts.isNamedExports(node.exportClause)
-        ? namedKinds([], node.exportClause)
-        : { value: true, type: false };
-    if (kinds.value) ctx.valueImports.push({ from: rel, spec, line });
-    return;
-  }
-  if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-    const spec = literalText(node.arguments[0]);
-    if (spec !== null) ctx.valueImports.push({ from: rel, spec, line });
-  }
+    if (!clause || (!clause.isTypeOnly && (clause.name || hasValueBinding(clause.namedBindings)))) {
+      ctx.valueImports.push(edge);
+    }
+  } else if (ts.isExportDeclaration(node) && !node.isTypeOnly) {
+    if (!node.exportClause || hasValueBinding(node.exportClause)) {
+      ctx.valueImports.push(edge);
+    }
+  } else if (dynamic) ctx.valueImports.push(edge);
 }
 
-function namedKinds(seed, bindings) {
-  let value = false;
-  let type = false;
-  const host = bindings ?? null;
-  const elements = host && host.elements && isNamedBindings(host) ? host.elements : [];
-  if (host && ts.isNamespaceImport(host)) value = true;
-  for (const element of elements) {
-    if (element.isTypeOnly) type = true;
-    else value = true;
-  }
-  if (seed.some(Boolean)) value = true;
-  return { value, type };
-}
-
-function isNamedBindings(host) {
-  return ts.isNamedImports(host) || ts.isNamedExports(host);
+function hasValueBinding(bindings) {
+  if (!bindings) return false;
+  return (
+    ts.isNamespaceImport(bindings) ||
+    ts.isNamespaceExport(bindings) ||
+    bindings.elements.some((element) => !element.isTypeOnly)
+  );
 }
 
 function scanScale(root, symbol, source, rel, findings) {
