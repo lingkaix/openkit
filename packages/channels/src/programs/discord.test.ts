@@ -1,0 +1,245 @@
+// openkit-test-platform: posix
+import { mkdtemp, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, it } from 'vitest';
+import {
+  type GatewayConnection,
+  imitateDiscord,
+} from '../../test-support/programs/imitated-discord.js';
+import { runProgram } from '../../test-support/programs/run-program.js';
+import { bundleProgram, PROGRAM_ADDRESSES } from './bundle.js';
+
+type Discord = Awaited<ReturnType<typeof imitateDiscord>>;
+
+async function start(discord: Discord) {
+  const file = join(await mkdtemp(join(tmpdir(), 'channel-program-')), 'discord.mjs');
+  await bundleProgram('discord', file, { DISCORD_API: discord.api });
+  return runProgram(file, { token: 'invented-token' });
+}
+
+/** Discord accepts a new login. */
+async function accept(discord: Discord): Promise<GatewayConnection> {
+  const gateway = await discord.connection();
+  await gateway.frame(2);
+  gateway.say({
+    op: 0,
+    s: 1,
+    t: 'READY',
+    d: {
+      session_id: 'first-session',
+      resume_gateway_url: `${discord.api.replace('http', 'ws')}/resumed`,
+      user: { id: '101', username: 'helper' },
+    },
+  });
+  return gateway;
+}
+
+const written = {
+  id: '500',
+  type: 0,
+  channel_id: '700',
+  author: { id: '300' },
+  content: 'Hello 🌍',
+  timestamp: '2026-12-26T04:00:00.123000+00:00',
+};
+
+it('hands in the direct messages of people and nothing else', async () => {
+  await using discord = await imitateDiscord();
+  await using run = await start(discord);
+  const gateway = await accept(discord);
+
+  expect(gateway.path).toBe('/first?v=10&encoding=json');
+  // The intent for direct messages, and no other.
+  expect(await gateway.frame(2)).toMatchObject({ token: 'invented-token', intents: 4096 });
+  expect(await run.request('login')).toEqual({ session: run.session, account: '100' });
+  expect(await run.request('status')).toMatchObject({
+    state: 'ready',
+    account: { id: '100', name: 'helper' },
+  });
+
+  const others = [
+    { guild_id: '800' },
+    { webhook_id: '801' },
+    { author: { id: '101', bot: true } },
+    { type: 7 },
+  ];
+  others.forEach((other, index) => {
+    gateway.say({
+      op: 0,
+      s: index + 2,
+      t: 'MESSAGE_CREATE',
+      d: { ...written, id: `40${index}`, ...other },
+    });
+  });
+  gateway.say({ op: 0, s: 6, t: 'MESSAGE_CREATE', d: written });
+  gateway.say({ op: 0, s: 7, t: 'MESSAGE_CREATE', d: { ...written, id: '501', type: 19 } });
+  await run.request('message', ({ id }) => id === '100:501');
+  expect(run.requests.filter(({ method }) => method === 'message').map((m) => m.params)).toEqual(
+    ['100:500', '100:501'].map((id) => ({
+      session: run.session,
+      id,
+      place: '700',
+      sender: '300',
+      text: 'Hello 🌍',
+      time: '2026-12-26T04:00:00.123Z',
+    }))
+  );
+  expect(run.output()).not.toContain('invented-token');
+  run.close();
+  expect(await run.exit).toBe('exited');
+});
+
+it('reports what Discord did with each message and never repeats one', async () => {
+  await using discord = await imitateDiscord();
+  await using run = await start(discord);
+  await accept(discord);
+  const message = { place: '700', text: 'Done', link: 'https://openkit.example/work/1' };
+  const outcomeOf = (answer: ReturnType<Discord['answer']>) => {
+    discord.answer = () => answer;
+    return run.send(message);
+  };
+
+  expect(await outcomeOf({ status: 200 })).toEqual({ result: 'sent', text: null });
+  expect(await outcomeOf({ status: 403 })).toEqual({
+    result: 'refused',
+    text: 'Discord refused the message with status 403',
+  });
+  expect(await outcomeOf({ status: 429, headers: { 'Retry-After': '1' } })).toEqual({
+    result: 'not-sent',
+    text: null,
+  });
+  expect(await outcomeOf({ status: 502 })).toEqual({ result: 'unknown', text: null });
+  // Discord has the request, and the connection ends before its answer.
+  expect(await outcomeOf(null)).toEqual({ result: 'unknown', text: null });
+
+  expect(discord.posts).toHaveLength(5);
+  expect(discord.posts[0]).toMatchObject({
+    path: '/api/channels/700/messages',
+    body: {
+      content: 'Done\nhttps://openkit.example/work/1',
+      enforce_nonce: true,
+      allowed_mentions: { parse: [] },
+    },
+  });
+  const nonces = discord.posts.map(({ body }) => body.nonce);
+  expect(new Set(nonces).size).toBe(5);
+  for (const nonce of nonces) expect(nonce).toMatch(/^.{1,25}$/);
+});
+
+it('reports a message as not sent when there was no connection to Discord', async () => {
+  const discord = await imitateDiscord();
+  await using run = await start(discord);
+  await accept(discord);
+  await run.request('next');
+  await discord[Symbol.asyncDispose]();
+  expect(await run.send({ place: '700', text: 'Done', link: null })).toEqual({
+    result: 'not-sent',
+    text: null,
+  });
+  expect(await run.request('status', ({ state }) => state === 'problem')).toMatchObject({
+    text: 'no working connection to Discord',
+  });
+});
+
+it('resumes its session without a new login when Discord stops to answer', async () => {
+  await using discord = await imitateDiscord({ interval: 100 });
+  await using run = await start(discord);
+  const first = await accept(discord);
+  await first.frame(1);
+  // Without an answer to its heartbeat, the program gives this connection up.
+  expect(await first.closed).toBe(4900);
+
+  const second = await discord.connection();
+  expect(second.path).toBe('/api/resumed?v=10&encoding=json');
+  expect(await second.frame(6)).toEqual({
+    token: 'invented-token',
+    session_id: 'first-session',
+    seq: 1,
+  });
+  second.say({ op: 0, s: 2, t: 'MESSAGE_CREATE', d: written });
+  second.say({ op: 0, s: 3, t: 'RESUMED', d: {} });
+  await run.request('message');
+  await run.request('status', ({ report }) => report === 2);
+  expect(run.requests.filter(({ method }) => method === 'login')).toHaveLength(1);
+});
+
+it('asks OpenKit again before a new login when Discord has ended the session', async () => {
+  await using discord = await imitateDiscord();
+  await using run = await start(discord);
+  const first = await accept(discord);
+  await run.request('status');
+  first.say({ op: 7 });
+  const second = await discord.connection();
+  await second.frame(6);
+  let refusals = 1;
+  run.answers.login = () => {
+    refusals -= 1;
+    return refusals < 0
+      ? undefined
+      : { error: { code: -32004, message: 'later', data: { retryAfterSeconds: 1 } } };
+  };
+  second.say({ op: 9, d: false });
+  const third = await accept(discord);
+  expect(third.path).toBe('/first?v=10&encoding=json');
+  expect(run.requests.filter(({ method }) => method === 'login')).toHaveLength(3);
+});
+
+it('keeps the last logins of the day', async () => {
+  await using discord = await imitateDiscord();
+  discord.remaining = 99;
+  discord.resetAfter = 500;
+  await using run = await start(discord);
+  expect(await run.request('status')).toMatchObject({
+    state: 'problem',
+    text: 'login budget used, waiting until the reset',
+  });
+  expect(run.requests.some(({ method }) => method === 'login')).toBe(false);
+  discord.remaining = 1000;
+  await accept(discord);
+  await run.request('status', ({ state }) => state === 'ready');
+});
+
+it.each(['the Gateway', 'the API'])('ends after %s refused the token', async (part) => {
+  await using discord = await imitateDiscord();
+  if (part === 'the API') discord.token = 'another-token';
+  await using run = await start(discord);
+  if (part === 'the Gateway') {
+    const gateway = await discord.connection();
+    await gateway.frame(2);
+    gateway.close(4004);
+  }
+  expect(await run.exit).toBe('exited');
+  expect(run.requests.at(-1)).toMatchObject({
+    method: 'status',
+    params: { state: 'problem', text: 'login refused' },
+  });
+  expect(run.output()).not.toContain('invented-token');
+});
+
+it('ends when the connection is turned off', async () => {
+  await using discord = await imitateDiscord();
+  await using run = await start(discord);
+  run.answers.login = () => ({ error: { code: -32006, message: 'connection_off' } });
+  expect(await run.exit).toBe('exited');
+  expect(run.requests.at(-1)?.method).toBe('login');
+});
+
+it('ends for good when Discord wants no other attempt', async () => {
+  await using discord = await imitateDiscord();
+  await using run = await start(discord);
+  (await accept(discord)).close(4014);
+  expect(await run.exit).toBe('exited');
+  expect(run.requests.at(-1)).toMatchObject({
+    params: { state: 'problem', text: 'Discord closed for good with code 4014' },
+  });
+});
+
+it('sends the token of a release only to Discord', async () => {
+  const file = join(await mkdtemp(join(tmpdir(), 'channel-program-')), 'discord.mjs');
+  await bundleProgram('discord', file);
+  const program = await readFile(file, 'utf8');
+  expect(PROGRAM_ADDRESSES.discord.DISCORD_API).toBe('https://discord.com/api/v10');
+  expect(program).toContain('"https://discord.com/api/v10"');
+  expect(program).not.toMatch(/DISCORD_API|127\.0\.0\.1|localhost/);
+});
