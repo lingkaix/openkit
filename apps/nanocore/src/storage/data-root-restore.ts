@@ -35,6 +35,7 @@ import {
 } from './data-root-restore-endings.js';
 import { invalidateWorkspaceLifecycleProjection, listDataRootEntitiesReadOnly } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
+import { measurePeakSqliteFamilyBytes } from './migrate.js';
 
 const STOPPED_HOLD_GUIDE = 'See Recover A Stopped Restore Hold in the NanoCore operations guide.';
 const UNREADABLE_REPLACED_INVENTORY_NOTE =
@@ -458,46 +459,6 @@ export async function restoreDataRootBackup(
   }
 }
 
-/** Measures the largest SQLite database family (base + WAL/journal sidecars) in a Data Root. */
-function measurePeakSqliteFamilyBytes(root: string | null): bigint {
-  if (!root) return 0n;
-  let peak = 0n;
-  const familyBytes = (sqlitePath: string): bigint => {
-    let total = 0n;
-    for (const candidate of [sqlitePath, `${sqlitePath}-wal`, `${sqlitePath}-journal`]) {
-      try {
-        const stat = fsSync.lstatSync(candidate);
-        if (stat.isFile()) total += BigInt(stat.size);
-      } catch {
-        // Missing or unreadable sidecar/database is handled during reconciliation.
-      }
-    }
-    return total;
-  };
-  const scan = (dir: string): void => {
-    let entries: fsSync.Dirent[];
-    try {
-      entries = fsSync.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const fullPath = join(dir, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        scan(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith('.sqlite')) {
-        const bytes = familyBytes(fullPath);
-        if (bytes > peak) peak = bytes;
-      }
-    }
-  };
-  for (const sub of ['server', 'workspaces']) {
-    scan(join(root, sub));
-  }
-  return peak;
-}
-
 /** Verifies destination free space before copying or moving any files, including private inspection copies. */
 async function assertRestoreFreeSpace(
   stagingParent: string,
@@ -511,11 +472,7 @@ async function assertRestoreFreeSpace(
     (sum, entry) => sum + BigInt(entry.bytes),
     manifestBytes
   );
-  const backupPeakDbBytes = verified.manifest.contentInventory.reduce(
-    (max, entry) =>
-      entry.path.endsWith('.sqlite') && BigInt(entry.bytes) > max ? BigInt(entry.bytes) : max,
-    0n
-  );
+  const backupPeakDbBytes = measurePeakSqliteFamilyBytes(backupRoot);
   const replacedPeakDbBytes = measurePeakSqliteFamilyBytes(replacedRoot);
   let peakPrivateCopyBytes = backupPeakDbBytes;
   if (replacedPeakDbBytes > peakPrivateCopyBytes) {

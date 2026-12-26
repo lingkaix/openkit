@@ -1,11 +1,14 @@
 import {
   chmodSync,
   closeSync,
+  type Dirent,
   existsSync,
   constants as fsConstants,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -29,7 +32,6 @@ import {
   type SyncValue,
 } from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
-import { StorageOperationRefusalError } from './core-write-operation-table.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import type { StorageOwner, StorageUnavailable } from './storage-owner.js';
 import { makeVaultHistoryInert } from './vault-portable.js';
@@ -1404,20 +1406,14 @@ const SOURCE_FILE_ERRNO_REASONS: Readonly<Record<string, string>> = {
   EIO: 'I/O error reading source file',
 };
 
-/** Classifies a filesystem error raised while reading a source file, or returns null for local errors. */
-export function classifySourceFileError(
-  error: unknown,
-  subject: string
-): RestoreSourceUnreadableError | null {
-  if (error instanceof RestoreSourceUnreadableError) return error;
+/** Returns a plain reason when a filesystem error came from reading a source file, or null otherwise. */
+export function sourceFileUnreadableReason(error: unknown, subject: string): string | null {
   const code =
     error && typeof error === 'object' && 'code' in error
       ? (error as NodeJS.ErrnoException).code
       : undefined;
   if (typeof code === 'string' && code in SOURCE_FILE_ERRNO_REASONS) {
-    return new RestoreSourceUnreadableError(`${subject}: ${SOURCE_FILE_ERRNO_REASONS[code]!}`, {
-      cause: error,
-    });
+    return `${subject}: ${SOURCE_FILE_ERRNO_REASONS[code]!}`;
   }
   return null;
 }
@@ -1437,21 +1433,20 @@ const SOURCE_SQLITE_CODES = new Set([
   'SQLITE_IOERR',
 ]);
 
-/** Classifies a SQLite/schema/record error raised while reading a source DB, or returns null for local errors. */
-export function classifySqliteSourceError(error: unknown): RestoreSourceUnreadableError | null {
-  if (error instanceof RestoreSourceUnreadableError) return error;
+/** Returns a plain reason when an error came from a corrupt/unreadable source SQLite DB, or null otherwise. */
+export function sqliteSourceUnreadableReason(error: unknown): string | null {
   if (error instanceof BootConfigError) {
-    return new RestoreSourceUnreadableError(`unsupported migration ledger (${error.code})`, {
-      cause: error,
-    });
+    return `unsupported migration ledger (${error.code})`;
   }
-  if (error instanceof StorageOperationRefusalError) {
-    return new RestoreSourceUnreadableError(`stored record is unreadable (${error.code})`, {
-      cause: error,
-    });
+  if (error instanceof Error && error.name === 'StorageOperationRefusalError') {
+    const code =
+      'code' in error && typeof (error as { code?: unknown }).code === 'string'
+        ? (error as { code: string }).code
+        : 'unreadable';
+    return `stored record is unreadable (${code})`;
   }
   if (error instanceof SyntaxError || (error instanceof Error && error.name === 'ZodError')) {
-    return new RestoreSourceUnreadableError('stored record could not be parsed', { cause: error });
+    return 'stored record could not be parsed';
   }
   const sqliteCode = migrationSqliteCode(error);
   if (
@@ -1460,9 +1455,52 @@ export function classifySqliteSourceError(error: unknown): RestoreSourceUnreadab
       sqliteCode.startsWith('SQLITE_CORRUPT') ||
       sqliteCode.startsWith('SQLITE_IOERR'))
   ) {
-    return new RestoreSourceUnreadableError(`SQLite error (${sqliteCode})`, { cause: error });
+    return `SQLite error (${sqliteCode})`;
   }
   return null;
+}
+
+/**
+ * Measures the largest SQLite database family (base + optional WAL/journal sidecars) in a Data Root
+ * so restore free-space checks account for peak private read-only inspection copies.
+ */
+export function measurePeakSqliteFamilyBytes(root: string | null): bigint {
+  if (!root) return 0n;
+  let peak = 0n;
+  const familyBytes = (sqlitePath: string): bigint => {
+    let total = 0n;
+    for (const candidate of [sqlitePath, `${sqlitePath}-wal`, `${sqlitePath}-journal`]) {
+      try {
+        const stat = lstatSync(candidate);
+        if (stat.isFile()) total += BigInt(stat.size);
+      } catch {
+        // Missing or unreadable sidecar/database is handled during reconciliation.
+      }
+    }
+    return total;
+  };
+  const scan = (dir: string): void => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        scan(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith('.sqlite')) {
+        const bytes = familyBytes(fullPath);
+        if (bytes > peak) peak = bytes;
+      }
+    }
+  };
+  for (const sub of ['server', 'workspaces']) {
+    scan(join(root, sub));
+  }
+  return peak;
 }
 
 /**
@@ -1483,8 +1521,8 @@ export async function withPrivateReadOnlyDatabase<T>(
   try {
     baseStat = await lstat(sourceDbPath);
   } catch (error) {
-    const classified = classifySourceFileError(error, 'database');
-    if (classified) throw classified;
+    const reason = sourceFileUnreadableReason(error, 'database');
+    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
     throw error;
   }
   if (baseStat.isSymbolicLink() || !baseStat.isFile()) {
@@ -1496,8 +1534,8 @@ export async function withPrivateReadOnlyDatabase<T>(
   try {
     await access(sourceDbPath, fsConstants.R_OK);
   } catch (error) {
-    const classified = classifySourceFileError(error, 'database');
-    if (classified) throw classified;
+    const reason = sourceFileUnreadableReason(error, 'database');
+    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
     throw error;
   }
 
@@ -1513,8 +1551,8 @@ export async function withPrivateReadOnlyDatabase<T>(
       sidecarStat = await lstat(sidecarPath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      const classified = classifySourceFileError(error, `database ${suffix} sidecar`);
-      if (classified) throw classified;
+      const reason = sourceFileUnreadableReason(error, `database ${suffix} sidecar`);
+      if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
       throw error;
     }
     if (sidecarStat.isSymbolicLink() || !sidecarStat.isFile()) {
@@ -1523,8 +1561,8 @@ export async function withPrivateReadOnlyDatabase<T>(
     try {
       await access(sidecarPath, fsConstants.R_OK);
     } catch (error) {
-      const classified = classifySourceFileError(error, `database ${suffix} sidecar`);
-      if (classified) throw classified;
+      const reason = sourceFileUnreadableReason(error, `database ${suffix} sidecar`);
+      if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
       throw error;
     }
     sidecars.push({ suffix, sourcePath: sidecarPath, size: sidecarStat.size });
@@ -1559,16 +1597,18 @@ export async function withPrivateReadOnlyDatabase<T>(
       }
       sqlite.pragma('query_only = ON');
     } catch (error) {
-      const classified = classifySqliteSourceError(error);
-      if (classified) throw classified;
+      if (error instanceof RestoreSourceUnreadableError) throw error;
+      const reason = sqliteSourceUnreadableReason(error);
+      if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
       throw error;
     }
 
     try {
       return await read(createStagingReadTx(sqlite));
     } catch (error) {
-      const classified = classifySqliteSourceError(error);
-      if (classified) throw classified;
+      if (error instanceof RestoreSourceUnreadableError) throw error;
+      const reason = sqliteSourceUnreadableReason(error);
+      if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
       throw error;
     }
   } finally {

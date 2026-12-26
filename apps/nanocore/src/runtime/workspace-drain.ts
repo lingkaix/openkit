@@ -259,8 +259,8 @@ export function settleWorkspaceWork(writer: HistoryWriter, input: Drain) {
         decide: () => ({
           authorized: true,
           patch: {
-            claim: 'finished',
-            disposition: 'outcome-unknown',
+            claim: 'finished' as const,
+            disposition: 'outcome-unknown' as const,
             dispositionReason: 'workspace-restored',
             heldResultJson: null,
             updatedAt: writer.now,

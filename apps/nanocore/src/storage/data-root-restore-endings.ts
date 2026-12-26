@@ -67,8 +67,8 @@ import {
 } from './fs-layout.js';
 import { runObjectFactWrite } from './lifecycle-commit-p03.js';
 import {
-  classifySourceFileError,
   RestoreSourceUnreadableError,
+  sourceFileUnreadableReason,
   withPrivateReadOnlyDatabase,
   withStagedDatabaseWrite,
 } from './migrate.js';
@@ -457,8 +457,9 @@ async function readReplacedTextFile(path: string, subject: string): Promise<stri
   try {
     return await readCanonicalTextFileAsync(path);
   } catch (error) {
-    const classified = classifySourceFileError(error, subject);
-    if (classified) throw classified;
+    if (error instanceof RestoreSourceUnreadableError) throw error;
+    const reason = sourceFileUnreadableReason(error, subject);
+    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
     if (error instanceof Error && /symlink|symbolic link|regular file/i.test(error.message)) {
       throw new RestoreSourceUnreadableError(`${subject}: ${error.message}`, { cause: error });
     }
@@ -466,16 +467,10 @@ async function readReplacedTextFile(path: string, subject: string): Promise<stri
   }
 }
 
-/** Classifies schema or Policy validation errors as source-unreadable without hiding code bugs. */
-function wrapSourceConfigValidationError(
-  error: unknown,
-  subject: string
-): RestoreSourceUnreadableError | null {
-  if (error instanceof RestoreSourceUnreadableError) return error;
+/** Returns a plain reason when an error came from invalid source config/policy schema, or null otherwise. */
+function sourceConfigValidationReason(error: unknown, subject: string): string | null {
   if (error instanceof SyntaxError || (error instanceof Error && error.name === 'ZodError')) {
-    return new RestoreSourceUnreadableError(`${subject}: invalid configuration or policy schema`, {
-      cause: error,
-    });
+    return `${subject}: invalid configuration or policy schema`;
   }
   return null;
 }
@@ -492,8 +487,9 @@ async function inspectReplacedServerPolicy(
     raw = parseStrictJsonc(text) as { readonly policy?: { readonly mediation?: unknown } };
     OpenKitConfigSchema.parse(raw);
   } catch (error) {
-    const wrapped = wrapSourceConfigValidationError(error, 'config/server.jsonc');
-    if (wrapped) throw wrapped;
+    if (error instanceof RestoreSourceUnreadableError) throw error;
+    const reason = sourceConfigValidationReason(error, 'config/server.jsonc');
+    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
     throw error;
   }
   const rawMediation = raw.policy?.mediation;
@@ -507,8 +503,9 @@ async function inspectReplacedServerPolicy(
   try {
     document = validatePolicyDocument(rawMediation);
   } catch (error) {
-    const wrapped = wrapSourceConfigValidationError(error, 'Server Policy');
-    if (wrapped) throw wrapped;
+    if (error instanceof RestoreSourceUnreadableError) throw error;
+    const reason = sourceConfigValidationReason(error, 'Server Policy');
+    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
     if (error instanceof Error) {
       throw new RestoreSourceUnreadableError(`Server Policy is invalid (${error.message})`, {
         cause: error,
@@ -555,8 +552,9 @@ async function inspectReplacedWorkspacePolicy(
     };
     WorkspaceConfigSchema.parse(raw);
   } catch (error) {
-    const wrapped = wrapSourceConfigValidationError(error, `Workspace ${workspaceId} config`);
-    if (wrapped) throw wrapped;
+    if (error instanceof RestoreSourceUnreadableError) throw error;
+    const reason = sourceConfigValidationReason(error, `Workspace ${workspaceId} config`);
+    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
     throw error;
   }
   const rawMediation = raw.workspace?.policy?.mediation;
@@ -567,8 +565,9 @@ async function inspectReplacedWorkspacePolicy(
   try {
     document = parseWorkspacePolicyDocument(workspaceId, rawMediation);
   } catch (error) {
-    const wrapped = wrapSourceConfigValidationError(error, `Workspace ${workspaceId} Policy`);
-    if (wrapped) throw wrapped;
+    if (error instanceof RestoreSourceUnreadableError) throw error;
+    const reason = sourceConfigValidationReason(error, `Workspace ${workspaceId} Policy`);
+    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
     if (error instanceof Error) {
       throw new RestoreSourceUnreadableError(
         `Workspace ${workspaceId} Policy is invalid (${error.message})`,
