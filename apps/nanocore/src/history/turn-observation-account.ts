@@ -39,10 +39,10 @@ export const TURN_OBSERVATION_LIMITS = {
   metadata: 8 * 1024 * 1024,
   /** Bytes of bodies and of announced content. Content counts in full from its announcement. */
   bodies: 64 * 1024 * 1024,
-  /** The list of calls without an answer, as the last observation of the Turn will show it. */
+  /** Bytes in the list of calls without an answer. */
   calls: 61_440,
 } as const;
-/** What is left in the last observation of a Turn for everything besides that list. */
+/** Bytes reserved for the envelope besides the list of open calls. */
 const LAST_OBSERVATION_ENVELOPE = OBSERVATION_ROW_BYTES - TURN_OBSERVATION_LIMITS.calls;
 
 export const sizeOf = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -85,7 +85,7 @@ export interface OpenContent {
   isAbandoned: boolean;
 }
 
-/** A call without an answer, as the last observation of its Turn will name it. */
+/** A call without an answer counts against the open call limit. */
 interface OpenCall {
   readonly corr: string;
   readonly type: string;
@@ -272,7 +272,7 @@ export class ObservationAccount {
   }
 }
 
-/** The size of the last observation of a Turn without its list of calls, with its longest words. */
+/** Core no longer writes this record. Its size still limits the observation timestamp and the list of open calls. */
 const lastObservationEnvelope = (turnId: string, lastObservedTs: string) =>
   sizeOf({
     id: `turn.reap:${turnId}`,

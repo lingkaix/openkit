@@ -19,7 +19,7 @@ The Vault administration evidence of an older Audit event can include its file b
 - `./digest`: SHA-256 over canonical JSON, exact text or bytes.
 - `./operations`: static metadata of every operation, without schemas. Policy and Vault code uses it so that it does not load the App API package.
 - The `mcp` group in `./operations` covers discovery, client registration, browser decisions, code exchange and the remote MCP entry.
-- `./retained`: the codecs of retained records that storage reads and writes.
+- `./retained`: the codecs of retained records that storage reads and writes. A Goal Task link names its card revision and the intent revision under which work was assigned.
 - `./operator-cause-log`: the redacted cause log for operators.
 
 ## Source map

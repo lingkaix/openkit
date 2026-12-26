@@ -94,7 +94,7 @@ describe('canonical entity identifiers', () => {
     expect(deriveEntityId('it', ['chat-user', turnId])).toBe(
       'it_2a5773ee-1d5e-51ee-8997-2a1b24dd6558'
     );
-    expect(deriveEntityId('it', ['chat-answer', turnId])).not.toBe(
+    expect(deriveEntityId('it', ['assistant-answer', turnId])).not.toBe(
       deriveEntityId('it', ['chat-user', turnId])
     );
     expect(deriveEntityId('it', [turnId, 'chat-user'])).not.toBe(

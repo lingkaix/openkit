@@ -128,6 +128,7 @@ function view(): GoalView {
         threadId: TASK_A,
         planVersionId: 'p1',
         cardRevision: 1,
+        intentRevision: 0,
         admittedAt: at,
         missing: false,
         turns: [
@@ -144,6 +145,7 @@ function view(): GoalView {
         threadId: TASK_B,
         planVersionId: 'p1',
         cardRevision: 1,
+        intentRevision: 0,
         admittedAt: at,
         missing: false,
         turns: [

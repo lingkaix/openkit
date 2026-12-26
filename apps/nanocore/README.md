@@ -16,7 +16,7 @@ The Gateway checks the exact model name against the configuration before checkin
 
 ## How The Process Is Built
 
-1. `src/index.ts` runs the start and the end of the process. [Bootstrap](src/bootstrap/README.md) has the order of the steps.
+1. `src/index.ts` runs the start and the end of the process. [Bootstrap](src/bootstrap/README.md) has the order of the steps. Startup and reload use the same [configuration reader](src/config/README.md) for Gateway settings.
 2. `src/composition/modules.ts` creates the owner modules. Each module says in one object what it offers: operations, readers, routes, and its steps for recovery, start and stop (`src/composition/core-module.ts`). `src/composition/compose.ts` joins them and refuses to start when two modules offer the same thing.
 3. `src/app.ts` puts the entry around them: the readiness check, authentication, the browser origin rule, the routes of the modules and the JSON operations.
 4. `src/storage-worker-entry.ts` joins the storage operations of all owners from `src/storage-operations/`. The storage worker runs every SQLite read and write, and file workers do the file work, so the main thread stays free. See [Storage](src/storage/README.md).

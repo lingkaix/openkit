@@ -330,9 +330,12 @@ describe('app shell — theme lives in Settings, not a header (DESIGN.md §4.5)'
     expect(await screen.findByRole('heading', { name: 'Needs you' })).toBeInTheDocument();
   });
 
-  it('syncs a pre-A1 theme from another tab, migrated to the Dark scheme', async () => {
+  it('syncs the Dark scheme from another tab', async () => {
     await renderAt('/settings/appearance');
-    localStorage.setItem('openkit-theme', JSON.stringify({ state: { theme: 'noir' }, version: 0 }));
+    localStorage.setItem(
+      'openkit-theme',
+      JSON.stringify({ state: { theme: 'dark', style: 'classic' }, version: 2 })
+    );
     await act(async () => {
       window.dispatchEvent(new StorageEvent('storage', { key: 'openkit-theme' }));
     });

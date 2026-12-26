@@ -12,7 +12,6 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { isDeepStrictEqual } from 'node:util';
 import {
   parseWorkspaceExportManifest,
   type RequiredFeatureId,
@@ -30,7 +29,6 @@ import {
 } from '@openkit/storage';
 import { GIVEN_TURN_FILES_FEATURE } from '../history/retained-work-metadata-v1.js';
 import {
-  countsAsObservation,
   type ObservationTruncation,
   ObservationTruncationSchema,
   WORK_OBSERVATION_TRUNCATION_FEATURE,
@@ -465,18 +463,11 @@ export function openWorkspaceExport(
   };
 }
 
-/** Observations stood beside their Turn until 0.2.0-rc.4. An export of that time stays readable. */
-const HOLDS_OBSERVATIONS =
-  /^(?:records\/turn-observations|workspace-files\/threads\/[^/]+\/turns\/[^/]+\/observations)\.jsonl$/;
-
 const refuse = (message: string, cause?: unknown): never => {
   throw new WorkerTaskError('recovery_required', message, { cause });
 };
 
-/**
- * Proves that an export holds exactly the files that it describes, and that this Core understands it.
- * It does not judge which records an export should have, because an earlier release wrote others.
- */
+/** Proves that an export holds exactly the files it describes and Core understands it. */
 function verifyExport(root: string, { workspaceId, exportId }: FileWorkerExportPlace) {
   const manifestPath = join(root, WORKSPACE_EXPORT_MANIFEST_FILE);
   if (!lstatSync(manifestPath, { throwIfNoEntry: false }))
@@ -561,21 +552,17 @@ function omitsObservations(root: string, files: readonly string[]): boolean {
     if (!summary.success || isDeclared !== (summary.data !== undefined)) contradicts();
     if (summary.data) summaries.set(turn.id, summary.data);
   }
-  const observations = files.filter((path) => HOLDS_OBSERVATIONS.test(path));
-  if (summaries.size > 0 && observations.length === 0) contradicts();
+  const observations = 'records/turn-observations.jsonl';
+  if (!files.includes(observations)) {
+    if (summaries.size > 0) contradicts();
+    return false;
+  }
   const counts = new Map<unknown, number>();
-  for (const path of observations)
-    for (const row of recordsIn(join(root, ...path.split('/')))) {
-      const { turnId, type, payload } = row;
-      if (countsAsObservation(row)) counts.set(turnId, (counts.get(turnId) ?? 0) + 1);
-      // Until 0.2.0-rc.4, the last observation of a Turn repeated the summary.
-      if (type === 'turn.reap' && !isDeepStrictEqual(payload?.truncation, summaries.get(turnId)))
-        contradicts();
-    }
-  for (const [turnId, { firstOmittedSequence, lastOmittedSequence }] of summaries) {
-    const kept = counts.get(turnId) ?? 0;
-    // A Turn that was over the limit before the limit existed also kept what its summary omits.
-    if (kept !== firstOmittedSequence - 1 && kept !== lastOmittedSequence) contradicts();
+  for (const { turnId, type } of recordsIn(join(root, observations))) {
+    if (!type.startsWith('capture.')) counts.set(turnId, (counts.get(turnId) ?? 0) + 1);
+  }
+  for (const [turnId, { firstOmittedSequence }] of summaries) {
+    if ((counts.get(turnId) ?? 0) !== firstOmittedSequence - 1) contradicts();
   }
   return summaries.size > 0;
 }

@@ -167,8 +167,7 @@ export function readGoalTaskScopeInTx(
     JSON.parse(requestText(tx, { workspaceId }, handoff))
   );
   const { activePlanVersionId, intentRevision } = row.goal;
-  // An older release did not record the intent. Such a Task is judged by its Plan alone.
-  const isOldIntent = ![undefined, intentRevision].includes(link.intentRevision);
+  const isOldIntent = link.intentRevision !== intentRevision;
   return {
     goalId: link.goalId,
     responsibleUserId: row.goal.responsibleUserId,

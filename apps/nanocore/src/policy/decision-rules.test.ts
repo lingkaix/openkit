@@ -159,19 +159,18 @@ describe('comparePermissionDecisionRules', () => {
     expect(JSON.stringify(decision)).toBe(snapshotBefore);
   });
 
-  it('distinguishes legacy NULL records from recorded empty lists and truncated 64-entry lists', () => {
+  it('distinguishes unrecorded rules from recorded empty lists and truncated 64-entry lists', () => {
     const serverDoc: PolicyDocumentV1 = { schemaVersion: 1, statements: [] };
 
-    // Legacy NULL row without kernelTrace -> rules: null, rulesTruncated omitted.
-    const legacyUnknown = comparePermissionDecisionRules(makeDecision(), {
+    // Decision without kernelTrace -> rules: null, rulesTruncated omitted.
+    const unknown = comparePermissionDecisionRules(makeDecision(), {
       server: serverDoc,
       workspace: serverDoc,
     });
-    expect(legacyUnknown).toEqual({ rules: null });
-    expect('rulesTruncated' in legacyUnknown).toBe(false);
+    expect(unknown).toEqual({ rules: null });
+    expect('rulesTruncated' in unknown).toBe(false);
 
-    // Legacy NULL row with kernelTrace -> not_comparable, rulesTruncated still omitted.
-    const legacyTrace = comparePermissionDecisionRules(
+    const trace = comparePermissionDecisionRules(
       makeDecision({
         contextSummary: {
           kernelTrace: {
@@ -182,10 +181,8 @@ describe('comparePermissionDecisionRules', () => {
       }),
       { server: serverDoc, workspace: serverDoc }
     );
-    expect(legacyTrace).toEqual({
-      rules: [{ statementId: 'old-rule', role: 'decided', state: 'not_comparable' }],
-    });
-    expect('rulesTruncated' in legacyTrace).toBe(false);
+    expect(trace).toEqual({ rules: null });
+    expect('rulesTruncated' in trace).toBe(false);
 
     // Recorded empty list -> rules: [], rulesTruncated: false.
     expect(
@@ -289,7 +286,7 @@ describe('comparePermissionDecisionRules', () => {
     ).toBe(digestAfter);
   });
 
-  it('does not claim that no statement took part when a gate also ran on a legacy record', () => {
+  it('does not infer a rule list from gate or audit invocations', () => {
     const final = (invocations: object[]) =>
       comparePermissionDecisionRules(
         {
@@ -303,13 +300,16 @@ describe('comparePermissionDecisionRules', () => {
           mediation: { invocations, consumedStatements: [] },
         } as unknown as StoredPermissionDecisionRecord,
         { server: null, workspace: null }
-      ).rules;
-    expect(final([{ kind: 'decision', id: 'pd_gate' }])).toBeNull();
-    // An observation has its Audit event and takes no part in the decision.
-    expect(final([{ kind: 'audit', id: 'aud_observation' }])).toEqual([]);
+      );
+    for (const invocation of [
+      { kind: 'decision', id: 'pd_gate' },
+      { kind: 'audit', id: 'aud_observation' },
+    ]) {
+      expect(final([invocation])).toEqual({ rules: null });
+    }
   });
 
-  it('says unknown only where a Policy that can be read later would give an answer', () => {
+  it('does not infer a rule list from consumed statements and a trace', () => {
     const recorded = { id: 'recorded', digest: policyDigest({ id: 'recorded' }) };
     const decision = {
       result: 'allow',
@@ -318,20 +318,12 @@ describe('comparePermissionDecisionRules', () => {
       },
       mediation: { invocations: [], consumedStatements: [recorded] },
     } as unknown as StoredPermissionDecisionRecord;
-    expect(
-      comparePermissionDecisionRules(decision, { server: null, workspace: null }).rules
-    ).toEqual([
-      { statementId: 'named', role: 'decided', state: 'not_comparable' },
-      { statementId: 'recorded', role: 'consumed', state: 'unknown' },
-    ]);
     const present = { statements: [{ id: 'recorded' }] } as unknown as PolicyDocumentV1;
-    expect(
-      comparePermissionDecisionRules(decision, { server: present, workspace: null }).rules
-    ).toContainEqual({
-      statementId: 'recorded',
-      role: 'consumed',
-      state: 'same',
-    });
+    for (const server of [null, present]) {
+      expect(comparePermissionDecisionRules(decision, { server, workspace: null })).toEqual({
+        rules: null,
+      });
+    }
   });
 
   it('returns not_comparable for a consumed statement whose document is unknown instead of comparing against Server Policy', () => {
@@ -369,8 +361,8 @@ describe('comparePermissionDecisionRules', () => {
     });
   });
 
-  it('does not misclassify legacy authored prohibition deny:export as a Core built-in', () => {
-    const legacy = comparePermissionDecisionRules(
+  it('does not misclassify authored prohibition deny:export as a Core built-in', () => {
+    const compared = comparePermissionDecisionRules(
       makeDecision({
         contextSummary: {
           kernelTrace: {
@@ -381,8 +373,8 @@ describe('comparePermissionDecisionRules', () => {
       }),
       { server: { schemaVersion: 1, statements: [] }, workspace: null }
     );
-    expect(legacy).toEqual({ rules: null });
-    expect('rulesTruncated' in legacy).toBe(false);
+    expect(compared).toEqual({ rules: null });
+    expect('rulesTruncated' in compared).toBe(false);
   });
 
   it('returns undefined for an unregistered PolicyDecision and [] for a real rule-free kernel decision', () => {
@@ -429,7 +421,7 @@ describe('comparePermissionDecisionRules', () => {
     expect(evaluatedRulesOfKernelDecision(diagnostic)).toBeUndefined();
   });
 
-  it('keeps an incomplete result=error decision with only a role trace unknown (rules: null) while preserving genuine historical role-only rows', () => {
+  it('keeps rules unknown for both error and allow decisions with only a role trace', () => {
     const digest = `sha256:${'1'.repeat(64)}`;
     const erroredWithRoleTrace = makeDecision({
       result: 'error',
@@ -466,17 +458,16 @@ describe('comparePermissionDecisionRules', () => {
     expect(comparedError).toEqual({ rules: null });
     expect('rulesTruncated' in comparedError).toBe(false);
 
-    // Genuine historical role-only decision (result !== 'error') still compares as [].
-    const historicalRoleOnly = makeDecision({
+    const allowed = makeDecision({
       ...erroredWithRoleTrace,
       result: 'allow',
       reasonCode: 'granted',
     });
     expect(
-      comparePermissionDecisionRules(historicalRoleOnly, {
+      comparePermissionDecisionRules(allowed, {
         server: { schemaVersion: 1, statements: [] },
         workspace: null,
       })
-    ).toEqual({ rules: [] });
+    ).toEqual({ rules: null });
   });
 });

@@ -1021,7 +1021,7 @@ function serverCommandScope(sender: SupplyCommandSender): {
 }
 
 /** Builds the canonical semantic input hashed for `catalog.skill-import` receipts. */
-export function buildSkillImportSemanticInput(
+function buildSkillImportSemanticInput(
   publicInput: z.output<typeof SupplySkillImportPublicSchema>,
   sender: SupplyCommandSender
 ) {
@@ -1181,12 +1181,7 @@ function checkSupplyPriorEffectOnMiss(
         stage: 'load',
       });
     }
-    const recordedHash = extractSupplyAuditInputHash(
-      completion,
-      owner,
-      parseSupplyAuditInputHash,
-      'prior-effect'
-    );
+    const recordedHash = extractSupplyAuditInputHash(completion, owner, 'prior-effect');
     if (
       input.expiredReceipt !== null &&
       recordedHash !== null &&
@@ -2568,7 +2563,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         const recordedHash = extractSupplyAuditInputHash(
           existingCompletion,
           owner,
-          parseSupplyAuditInputHash,
           'admit-prior-completion'
         );
         if (recordedHash && recordedHash === expectedInputHash) {
@@ -5024,7 +5018,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         const recordedHash = extractSupplyAuditInputHash(
           existingCompletion,
           owner,
-          parseSupplyAuditInputHash,
           'server-admit-prior-completion'
         );
         if (recordedHash && recordedHash === expectedInputHash) {

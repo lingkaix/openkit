@@ -53,17 +53,17 @@ test('follows the OS scheme and persists a Light or Dark choice', async ({ brows
   await context.close();
 });
 
-const PAPER_CANVAS = 'rgb(239, 232, 222)';
-const NOIR_CANVAS = 'rgb(20, 16, 11)';
+const LIGHT_CLASSIC_CANVAS = 'rgb(239, 232, 222)';
+const DARK_CLASSIC_CANVAS = 'rgb(20, 16, 11)';
 
-test('migrates a stored pre-A1 Noir theme to Classic in Dark mode', async ({ browser }) => {
+test('restores Classic in Dark mode over a light system preference', async ({ browser }) => {
   stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
   const context = await browser.newContext({ colorScheme: 'light' });
   await context.addInitScript(() => {
     if (!sessionStorage.getItem('seeded')) {
       localStorage.setItem(
         'openkit-theme',
-        JSON.stringify({ state: { theme: 'noir' }, version: 0 })
+        JSON.stringify({ state: { theme: 'dark', style: 'classic' }, version: 2 })
       );
       sessionStorage.setItem('seeded', '1');
     }
@@ -73,17 +73,17 @@ test('migrates a stored pre-A1 Noir theme to Classic in Dark mode', async ({ bro
   await expect(page.getByRole('radio', { name: /^Dark/ })).toBeChecked();
   await expect(page.getByRole('radio', { name: /^Classic/ })).toBeChecked();
   await expect(page.locator('html')).toHaveAttribute('data-style', 'classic');
-  expect(await canvas(page)).toBe(NOIR_CANVAS);
-  await expectNoSeriousAxeViolations(page, 'A3b Appearance, Noir');
+  expect(await canvas(page)).toBe(DARK_CLASSIC_CANVAS);
+  await expectNoSeriousAxeViolations(page, 'A3b Appearance, Classic dark');
   await context.close();
 });
 
 /**
  * WEB-UX A3b (engineer decision 2026-11-18): Mode × Style. Classic follows the OS
- * under System (Paper light, Noir dark), persists, and the whole gallery passes axe,
- * including real color contrast, with Paper and Noir side by side.
+ * under System, persists, and the whole gallery passes axe,
+ * including real color contrast, with light and dark modes side by side.
  */
-test('Classic follows the OS under System and passes axe in Paper and Noir', async ({
+test('Classic follows the OS under System and passes axe in light and dark modes', async ({
   browser,
 }) => {
   stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
@@ -99,15 +99,15 @@ test('Classic follows the OS under System and passes axe in Paper and Noir', asy
     .getByText('Classic', { exact: true })
     .click();
   await expect(page.getByRole('radio', { name: /^System/ })).toBeChecked();
-  expect(await canvas(page)).toBe(PAPER_CANVAS);
+  expect(await canvas(page)).toBe(LIGHT_CLASSIC_CANVAS);
   await page.emulateMedia({ colorScheme: 'dark' });
-  expect(await canvas(page)).toBe(NOIR_CANVAS);
+  expect(await canvas(page)).toBe(DARK_CLASSIC_CANVAS);
   await page.getByText('Light and dark side by side', { exact: true }).click();
-  await expectNoSeriousAxeViolations(page, 'A3b gallery, Paper and Noir side by side');
+  await expectNoSeriousAxeViolations(page, 'A3b gallery, light and dark modes side by side');
 
   await page.reload();
   await expect(page.getByRole('radio', { name: /^Classic/ })).toBeChecked();
-  expect(await canvas(page)).toBe(NOIR_CANVAS);
+  expect(await canvas(page)).toBe(DARK_CLASSIC_CANVAS);
   await page
     .getByRole('radiogroup', { name: 'Style' })
     .getByText('Spectrum', { exact: true })

@@ -3,15 +3,13 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CATALOG_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { appendAuditEvent, listWorkspaceAuditEvents, prepareAuditEvent } from '../audit-events.js';
+import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
 import * as resourceCatalog from '../catalog/resource-catalog.js';
 import {
-  buildSkillImportSemanticInput,
   createServerMcpOffMain,
   disableOrRemoveConnectorOffMain,
   findConnectorSelectReplayOffMain,
@@ -28,7 +26,6 @@ import { importArtifact } from '../files/artifacts.js';
 import { workspaceHistory } from '../history/work-history.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
@@ -1397,7 +1394,7 @@ describe('Supply storage and composition contract', () => {
       )
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
 
-    // Unprovable completed Audit (no input hash marker) refuses idempotency_key_conflict after receipt expiry.
+    // A completed Audit without publication evidence refuses idempotency_key_conflict after receipt expiry.
     const selectReqId = randomUUID();
     const selectInput = {
       workspaceId: fixture.workspaceId,
@@ -1421,7 +1418,7 @@ describe('Supply storage and composition contract', () => {
     fixture.workspace
       .prepare(
         `UPDATE audit_events
-         SET summary = 'Legacy summary without input digest.', supply_publication_json = NULL
+         SET summary = 'Selected Skill default.', supply_publication_json = NULL
          WHERE request_id = ? AND action = 'catalog.skill-select'`
       )
       .run(selectReqId);
@@ -1429,46 +1426,17 @@ describe('Supply storage and composition contract', () => {
       runAs(fixture, ownerId, (ctx) => ops['catalog.skill-select'](selectInput, ctx))
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
 
-    // Legacy completed Audit without v1 per-target evidence refuses same-input replay (no back-fill)
-    // and still classifies changed input on the same completed key as idempotency_key_conflict.
-    const remoteReqId = randomUUID();
+    // Reusing the expired import key for a remote source fails before revision checks or acquisition.
     const remoteInput = {
       workspaceId: fixture.workspaceId,
-      requestId: remoteReqId,
+      requestId: importReqId,
       expectedRevision: 0,
       displayName: 'Expiry Skill',
       activate: true,
       source: 'https://invalid.example.test/unreachable-repo.git',
     };
-    const remoteHash = sha256CanonicalJson(
-      buildSkillImportSemanticInput(remoteInput, { actor: { kind: 'user', id: ownerId } })
-    );
-    controlStoreFor(fixture.workspace).write((tx) => {
-      appendAuditEvent(
-        tx,
-        prepareAuditEvent({
-          actor: { kind: 'user', id: ownerId },
-          workspaceId: fixture.workspaceId,
-          requestId: remoteReqId,
-          category: 'command',
-          action: 'catalog.skill-import',
-          resource: `skill:${v1.entry.id}@${v1.version.digest}`,
-          resourceRevision: 1,
-          outcome: 'succeeded',
-          summary: `Imported Skill version. [input=${remoteHash}]`,
-          now: new Date('2020-01-01T00:00:00.000Z'),
-        })
-      );
-    });
-
     await expect(
       runAs(fixture, ownerId, (ctx) => ops['catalog.skill-import'](remoteInput, ctx))
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-
-    await expect(
-      runAs(fixture, ownerId, (ctx) =>
-        ops['catalog.skill-import']({ ...remoteInput, activate: false }, ctx)
-      )
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
   });
 

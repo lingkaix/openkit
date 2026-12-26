@@ -114758,6 +114758,7 @@
                 "threadId",
                 "planVersionId",
                 "cardRevision",
+                "intentRevision",
                 "admittedAt",
                 "missing",
                 "turns"
@@ -115620,6 +115621,7 @@
                 "threadId",
                 "planVersionId",
                 "cardRevision",
+                "intentRevision",
                 "admittedAt",
                 "missing",
                 "turns"
@@ -116483,6 +116485,7 @@
                 "threadId",
                 "planVersionId",
                 "cardRevision",
+                "intentRevision",
                 "admittedAt",
                 "missing",
                 "turns"
@@ -117357,6 +117360,7 @@
                 "threadId",
                 "planVersionId",
                 "cardRevision",
+                "intentRevision",
                 "admittedAt",
                 "missing",
                 "turns"
@@ -118229,6 +118233,7 @@
                 "threadId",
                 "planVersionId",
                 "cardRevision",
+                "intentRevision",
                 "admittedAt",
                 "missing",
                 "turns"
@@ -119892,6 +119897,7 @@
                 "threadId",
                 "planVersionId",
                 "cardRevision",
+                "intentRevision",
                 "admittedAt",
                 "missing",
                 "turns"
@@ -120756,6 +120762,7 @@
                 "threadId",
                 "planVersionId",
                 "cardRevision",
+                "intentRevision",
                 "admittedAt",
                 "missing",
                 "turns"
@@ -121622,6 +121629,7 @@
                 "threadId",
                 "planVersionId",
                 "cardRevision",
+                "intentRevision",
                 "admittedAt",
                 "missing",
                 "turns"
@@ -122840,6 +122848,7 @@
                 "threadId",
                 "planVersionId",
                 "cardRevision",
+                "intentRevision",
                 "admittedAt",
                 "missing",
                 "turns"
@@ -123689,6 +123698,7 @@
                 "threadId",
                 "planVersionId",
                 "cardRevision",
+                "intentRevision",
                 "admittedAt",
                 "missing",
                 "turns"
@@ -201025,5 +201035,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:130f474ee0aa31fc333d62acb1b83c1d5f2c868cff57768c9d8dccef78a73223"
+  "x-openkit-source-digest": "sha256:9eb5c95171b186d3d23da7deb208f63597992a70e6125b3085fbfc2d3d73ed31"
 }

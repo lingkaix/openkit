@@ -659,7 +659,7 @@ for (const theme of ['light', 'dark']) {
       (value) =>
         localStorage.setItem(
           'openkit-theme',
-          JSON.stringify({ state: { theme: value }, version: 1 })
+          JSON.stringify({ state: { theme: value, style: 'spectrum' }, version: 2 })
         ),
       theme
     );

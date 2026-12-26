@@ -5,11 +5,7 @@ import { persist } from 'zustand/middleware';
 /** Appearance mode (DESIGN.md §4.5): follow the OS, or pin Light or Dark. */
 export type ThemeChoice = 'system' | 'light' | 'dark';
 
-/**
- * Appearance style (engineer decision 2026-11-18): Spectrum, or Classic = Paper in
- * light mode and Noir in dark mode. Independent of the mode, so Classic follows the
- * OS under System.
- */
+/** Appearance style is independent of mode. Both styles follow the OS under System. */
 export type StyleChoice = 'spectrum' | 'classic';
 
 const STORAGE_KEY = 'openkit-theme';
@@ -26,35 +22,6 @@ interface ThemeState {
   setStyle: (style: StyleChoice) => void;
 }
 
-type StoredTheme = Pick<ThemeState, 'theme' | 'style'>;
-
-/**
- * Maps stored state of any earlier version onto mode × style. Pre-A1 theme names:
- * `spectrum` is Light, `paper` is Classic in Light, `noir` is Classic in Dark. A stored
- * mode keeps its style (Spectrum when absent). Unknown values fall back to System.
- *
- * @param stored Persisted state of any earlier version.
- * @returns The current state shape.
- */
-export function migrateThemeState(stored: unknown): StoredTheme {
-  const state = stored as { theme?: unknown; style?: unknown } | null;
-  const style: StyleChoice = state?.style === 'classic' ? 'classic' : 'spectrum';
-  switch (state?.theme) {
-    case 'paper':
-      return { theme: 'light', style: 'classic' };
-    case 'noir':
-      return { theme: 'dark', style: 'classic' };
-    case 'spectrum':
-      return { theme: 'light', style: 'spectrum' };
-    case 'light':
-    case 'dark':
-    case 'system':
-      return { theme: state.theme, style };
-    default:
-      return { theme: 'system', style };
-  }
-}
-
 /**
  * UI-only store for the appearance choice. Server state never lives here (that is
  * TanStack Query's domain). The choice persists to local storage and restores on
@@ -68,7 +35,18 @@ export const useThemeStore = create<ThemeState>()(
       setTheme: (theme) => set({ theme }),
       setStyle: (style) => set({ style }),
     }),
-    { name: STORAGE_KEY, version: 2, migrate: migrateThemeState }
+    {
+      name: STORAGE_KEY,
+      version: 2,
+      merge(stored, current) {
+        const { theme, style } = (stored ?? {}) as { theme?: unknown; style?: unknown };
+        return {
+          ...current,
+          theme: theme === 'light' || theme === 'dark' ? theme : 'system',
+          style: style === 'classic' ? style : 'spectrum',
+        };
+      },
+    }
   )
 );
 

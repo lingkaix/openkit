@@ -94,7 +94,7 @@ export interface KeptContext {
   /** The search that found the pages of the package. */
   readonly trace: {
     readonly reference: RetrievalTraceReference;
-    readonly contentDigest: string | undefined;
+    readonly contentDigest: string;
   } | null;
   readonly digest: string;
   /** The Material revisions that the package holds. */
@@ -115,6 +115,7 @@ export function readKeptContext(recordText: string, manifestText: string): KeptC
   const manifestBytes = Buffer.from(manifestText, 'utf8');
   if (digestOfContext(record, manifestBytes) !== digest) return null;
   const search = record.knowledgeSelectionInput;
+  if (search && typeof search.retrievalTraceDigest !== 'string') return null;
   return {
     record,
     files: keptFiles(manifest, manifestBytes),

@@ -66,15 +66,7 @@ import { createProviderDiagnostics } from '../providers/diagnostics.js';
 import { type ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
 import { fileWorkerReadConfigTree } from '../storage/file-worker-client.js';
 import { parseAgentManifestsFromEntries } from './agents-loader.js';
-import {
-  type GatewayStartupPreparationResult,
-  isLegacyUnmigratedGatewayConfig,
-  prepareGatewayConfigForStartup,
-} from './gateway-routing-migration.js';
 import { parseJsoncObject } from './jsonc.js';
-
-export { type GatewayStartupPreparationResult, prepareGatewayConfigForStartup };
-
 import { parseModelCatalogFromText } from './model-catalog.js';
 import {
   type OpenKitConfig,
@@ -2016,11 +2008,6 @@ function parseServerScopedConfigText<T>(
   const raw = parseJsoncObject(entry.content, entry.path);
   const result = schema.safeParse(raw);
   if (!result.success) {
-    if (warningContext?.kind === 'gateway' && isLegacyUnmigratedGatewayConfig(raw)) {
-      throw new Error(
-        `Invalid runtime config ${entry.path}: pre-${GATEWAY_ROUTING_FEATURE} gateway.jsonc cannot be reloaded directly; restart NanoCore to migrate it automatically.`
-      );
-    }
     throw new Error(`Invalid runtime config ${entry.path}: ${z.prettifyError(result.error)}`);
   }
   if (warningContext)

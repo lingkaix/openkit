@@ -903,18 +903,13 @@ export function assertCatalogTargetsConfirmed(
   }
 }
 
-/**
- * Extracts the stored canonical command input hash (64 lowercase hex chars) from either v1
- * `supply_publication_json` or the legacy summary `[input=...]` marker when present.
- */
+/** Reads the command digest only from the validated publication evidence. */
 export function extractSupplyAuditInputHash(
   row: {
     readonly supplyPublicationJson: string | null;
-    readonly summary: string;
     readonly revision: number | null;
   },
   owner: ResourceCatalogOwner,
-  parseLegacySummaryHash: (summary: string) => string | null,
   check: string
 ): string | null {
   if (row.supplyPublicationJson !== null) {
@@ -927,5 +922,5 @@ export function extractSupplyAuditInputHash(
     );
     return evidence.commandInputDigest.slice('sha256:'.length);
   }
-  return parseLegacySummaryHash(row.summary);
+  return null;
 }

@@ -78,6 +78,7 @@ function view(): GoalView {
         threadId: 'th_00000000-0000-7c8c-8c46-80c1c4a0361b',
         planVersionId: 'p1',
         cardRevision: 1,
+        intentRevision: 0,
         admittedAt: at,
         missing: false,
         turns: [

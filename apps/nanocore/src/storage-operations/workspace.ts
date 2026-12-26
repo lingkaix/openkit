@@ -2923,14 +2923,13 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
            FROM lifecycle_original_commits
            WHERE object_name = 'Workspace'
              AND edge_id = 'W8'
-             AND original_key IN (?, ?)
+             AND original_key = ?
            LIMIT 1`,
           workspaceDeleteW8OriginalKey(
             input.del.workspaceId,
             input.caller.userId,
             input.del.requestId
-          ),
-          `workspace-w8:${input.del.workspaceId}:${input.del.requestId}`
+          )
         );
         if (priorW8) {
           throw refusal('recovery_required', 'workspace-delete-prior', 'receipt');
@@ -7196,7 +7195,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         input.caller.userId,
         input.requestId
       );
-      const legacyOriginalKey = `workspace-w8:${input.workspaceId}:${input.requestId}`;
       const origRow = ctx.tx.get<{ readonly intent_json: string }>(
         `SELECT intent_json
          FROM lifecycle_original_commits
@@ -7204,11 +7202,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
            AND owner_module = 'Workspace'
            AND edge_id = 'W8'
            AND committed_state = 'Deleted'
-           AND original_key IN (?, ?)
+           AND original_key = ?
            AND request_id = ?
          LIMIT 1`,
         actorOriginalKey,
-        legacyOriginalKey,
         input.requestId
       );
       if (receipt) {

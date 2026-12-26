@@ -7,7 +7,7 @@ export const GATEWAY_ROUTING_FEATURE = 'gateway.routing.v1' as const;
 
 /**
  * Maximum expanded concrete entries permitted for one Logical Model that references at least one
- * other Logical Model. Direct-only Logical Models stay unbounded so migrated flat files remain valid.
+ * other Logical Model. Direct-only Logical Models stay unbounded.
  */
 export const GATEWAY_MAX_NESTED_PLAN_ENTRIES = 256;
 
@@ -228,51 +228,6 @@ export type GatewayConfig = z.infer<typeof GatewayConfigSchema>;
 
 /** Authored logical model. */
 export type GatewayLogicalModel = z.infer<typeof GatewayLogicalModelSchema>;
-
-/** Pre-gateway.routing.v1 route member schema retained strictly for the accepted one-way startup migration. */
-const GatewayLegacyConcreteRouteMemberSchema = z
-  .object({
-    id: z.string().min(1),
-    providerProfileId: z.string().min(1),
-    providerModel: z.string().min(1),
-  })
-  .strip();
-
-/** Pre-gateway.routing.v1 logical model schema retained strictly for the accepted one-way startup migration. */
-const GatewayLegacyLogicalModelSchema = z
-  .object({
-    id: z.string().min(1),
-    displayName: z.string().trim().min(1),
-    routing: GatewayTranscriptionRoutingSchema.optional(),
-    contextManagement: z.array(GatewayContextManagementSchema).length(1),
-    routes: z.array(GatewayLegacyConcreteRouteMemberSchema).min(1),
-  })
-  .strip()
-  .superRefine((value, ctx) => addDuplicateIdIssues(value.routes, ctx, ['routes']));
-
-/** Pre-gateway.routing.v1 Gateway config schema used solely by the one-way startup migrator. */
-export const GatewayConfigLegacySchema = z
-  .object({
-    schemaVersion: z.literal(1),
-    enabled: z.boolean().default(true),
-    defaultLogicalModelId: z.string().min(1).optional(),
-    titleLogicalModelId: z.string().min(1).optional(),
-    logicalModels: z.array(GatewayLegacyLogicalModelSchema).default([]),
-    providerAccessShapes: z.array(StaticProviderAccessShapeSchema).optional(),
-    transcription: z.preprocess(normalizeTranscription, GatewayTranscriptionSchema.optional()),
-    requiredFeatures: authoredConfigRequiredFeaturesSchema([]).default([]),
-    extensions: z.record(z.string().min(1), z.unknown()).optional(),
-  })
-  .strip()
-  .superRefine((value, ctx) => {
-    addDuplicateIdIssues(value.logicalModels, ctx, ['logicalModels']);
-    if (value.providerAccessShapes)
-      addDuplicateIdIssues(value.providerAccessShapes, ctx, ['providerAccessShapes']);
-    addDefaultBindingIssues(value, ctx);
-  });
-
-/** Pre-gateway.routing.v1 authored Gateway configuration. */
-export type GatewayConfigLegacy = z.infer<typeof GatewayConfigLegacySchema>;
 
 function addDefaultBindingIssues(
   value: {

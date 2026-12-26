@@ -51,10 +51,7 @@ export function hasAssistantAnswer(tx: StorageReadTx, turns: readonly TurnRow[])
     ({ state, turn }) =>
       state === 'Completed' &&
       turn.agentId === QUICK_CHAT_AGENT_ID &&
-      // Answers of earlier releases have the second identity.
-      [conversationAnswerId(turn.id), deriveEntityId('it', ['chat-answer', turn.id])].some(
-        (answerId) => hasItem(tx, answerId)
-      )
+      hasItem(tx, conversationAnswerId(turn.id))
   );
 }
 

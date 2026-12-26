@@ -166,7 +166,7 @@ The Gateway maps stable logical model IDs to layered private Provider routes. A 
 }
 ```
 
-`defaultLogicalModelId` is the final model fallback after an explicit request, User preference, Workspace preference, Agent preference, or internal-role preference fails to choose one. Each logical model declares `routes` containing concrete `(providerProfileId, providerModel)` members, nested `logicalModelId` references, or an empty array `[]` when a declared name has no supply yet, and selects among members with per-layer `routing.strategy` (`order` default, `manual` with optional direct-member `routing.pick`, `rotate`, or `smart`). Pre-`gateway.routing.v1` files are upgraded once automatically on NanoCore startup under the instance lock while preserving comments, order, bindings, and extensions; live reloads refuse unmigrated files until restart.
+`defaultLogicalModelId` is the final model fallback after an explicit request, User preference, Workspace preference, Agent preference, or internal-role preference fails to choose one. Each logical model declares `routes` containing concrete `(providerProfileId, providerModel)` members, nested `logicalModelId` references, or an empty array `[]` when a declared name has no supply yet, and selects among members with per-layer `routing.strategy` (`order` default, `manual` with optional direct-member `routing.pick`, `rotate`, or `smart`). Include `"gateway.routing.v1"` in `requiredFeatures`. NanoCore rejects a file without it at startup and on reload.
 
 ## `config/internal-role-profiles.jsonc`
 

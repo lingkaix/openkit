@@ -56,7 +56,7 @@ const SERVER_PROHIBITION = 'server-prohibit:';
 
 /**
  * The allowances that Core makes itself from the role or the credential of a person. No Policy
- * statement is behind them. Stored decisions keep these names, so a changed name stays here too.
+ * statement is behind them.
  */
 const CORE_ASSOCIATIONS = [
   'assoc:credential-current',
@@ -73,24 +73,6 @@ const CORE_ASSOCIATIONS = [
   'assoc:workspace-owner-withdraw',
 ] as const;
 type CoreAssociation = (typeof CORE_ASSOCIATIONS)[number];
-
-/**
- * What a match in the kernel trace of a stored Workspace decision proves about Policy statements: null
- * when Core made the rule itself, and `statementId: null` when the name does not prove its origin. The
- * ID of a statement can be any text, so the beginning of a name proves nothing.
- */
-export function policyStatementOfKernelMatch(
-  match: string,
-  kind: 'association' | 'prohibition'
-): { readonly statementId: string | null } | null {
-  if (kind === 'association') {
-    if (CORE_ASSOCIATIONS.some((name) => name === match)) return null;
-    // The allowance of a Goal domain gives one association for each resource, with the index behind.
-    return { statementId: /^([^:]+):\d+$/.exec(match)?.[1] ?? null };
-  }
-  // Each prohibition that Core names itself has a colon in its name.
-  return { statementId: match.includes(':') ? null : match };
-}
 
 interface IndexedKernelRule {
   readonly document: PolicyDocumentScopeV1;

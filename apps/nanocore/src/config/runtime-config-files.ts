@@ -75,7 +75,6 @@ import {
 } from '../storage/file-worker-client.js';
 import { VaultBackendError, VaultChangeUnknownError } from '../vault/vault-backend.js';
 import { workspaceRepositorySource } from '../workspace/repository-source.js';
-import { isLegacyUnmigratedGatewayConfig } from './gateway-routing-migration.js';
 import { parseJsoncObject } from './jsonc.js';
 import {
   NANO_HOST_TRANSPORT_RESTART_PATH,
@@ -1175,23 +1174,6 @@ export class RuntimeConfigFileService {
         }));
       }
       return [];
-    }
-
-    if (
-      spec.kind === 'gateway' &&
-      isLegacyUnmigratedGatewayConfig(parsed as Record<string, unknown>)
-    ) {
-      return [
-        {
-          fileId: spec.relativePath,
-          severity: 'error',
-          code: 'invalid_gateway_config',
-          message: `Pre-${GATEWAY_ROUTING_FEATURE} gateway.jsonc draft cannot be validated or reloaded directly; add "${GATEWAY_ROUTING_FEATURE}" to requiredFeatures and replace chat routing.autoFailover with routing.strategy ("order" or "manual"), or keep the existing file on disk and restart NanoCore to migrate it automatically.`,
-          source: spec.relativePath,
-          jsonPath: '$',
-          range: null,
-        },
-      ];
     }
 
     return [

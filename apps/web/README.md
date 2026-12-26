@@ -10,7 +10,7 @@ Vault administration shows lock state and diagnostics. Vault references and use 
 
 - The app reaches the server only through [`@openkit/core-client`](../../packages/core-client/README.md). Request and response shapes come from [`@openkit/app-api-schemas`](../../packages/app-api-schemas/README.md). `src/app/core-client.tsx` wires both.
 - Every package that the app imports must run in a browser, through all of its transitive imports. `test/browser-package-boundary.test.ts` rejects Node modules and Node globals. The root entry of `@openkit/config-schema` uses Node modules, so no package on that path may import it.
-- Server state lives in TanStack Query. Zustand holds UI state only, such as the selected Workspace and the theme.
+- Server state lives in TanStack Query. Zustand holds UI state only, such as the selected Workspace and the theme. The appearance store restores mode and style independently.
 - The app never infers authority. It hides or disables a control for clarity, and the server checks every request again. When a command is refused with 401 or 403, the affected cached values are cleared and read again (`src/app/core-client-observed-denial.test.tsx`).
 - Data of one account or one Workspace never appears after a switch. A new query key names its owner, and a new cache joins the account transition.
 - Secret input stays in component state until it is sent. It never enters a query cache, a mutation cache, browser storage or a URL.

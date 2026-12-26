@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GatewayConfigLegacySchema, GatewayConfigSchema } from './gateway.js';
+import { GatewayConfigSchema } from './gateway.js';
 import {
   BLOCKED_DELEGATED_REFRESH_STRATEGIES,
   DELEGATED_REFRESH_MATERIAL_KEYS,
@@ -57,33 +57,23 @@ describe('Provider access-shape delegated refresh intent', () => {
     ).toBe(false);
   });
 
-  // rc.9-to-stable freeze: an rc.9-shape config, without `refresh`, admits byte-identically.
-  it('admits an rc.9-shape gateway config byte-identically', () => {
-    // Canonical member order, as rc.9 already re-emits endpoints in schema order.
-    const rc9Shape = {
+  it('admits a gateway config without refresh byte-identically', () => {
+    const staticShape = {
       ...shape,
       endpoints: [
         { binaries: ['/usr/bin/curl'], host: 'api.example.test', name: 'api', port: 443 },
       ],
     };
-    const rc9 = JSON.stringify({
-      schemaVersion: 1,
-      enabled: true,
-      logicalModels: [],
-      providerAccessShapes: [rc9Shape],
-      requiredFeatures: [],
-    });
     const v1 = JSON.stringify({
       schemaVersion: 1,
       enabled: true,
       logicalModels: [],
-      providerAccessShapes: [rc9Shape],
+      providerAccessShapes: [staticShape],
       requiredFeatures: ['gateway.routing.v1'],
     });
-    expect(JSON.stringify(GatewayConfigLegacySchema.parse(JSON.parse(rc9)))).toBe(rc9);
     expect(JSON.stringify(GatewayConfigSchema.parse(JSON.parse(v1)))).toBe(v1);
-    expect(JSON.stringify(StaticProviderAccessShapeSchema.parse(rc9Shape))).toBe(
-      JSON.stringify(rc9Shape)
+    expect(JSON.stringify(StaticProviderAccessShapeSchema.parse(staticShape))).toBe(
+      JSON.stringify(staticShape)
     );
   });
 

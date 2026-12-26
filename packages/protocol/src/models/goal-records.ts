@@ -152,8 +152,8 @@ export const GoalTaskLinkSchema = z.object({
   threadId: ThreadIdSchema,
   planVersionId: goalId,
   cardRevision: goalRevision,
-  /** The intent that the Task was given under. Absent when an older release did not record it. */
-  intentRevision: goalRevision.optional(),
+  /** The intent that the Task was given under. */
+  intentRevision: goalRevision,
 });
 
 /** One read journey joins records without creating a second Task lifecycle. */

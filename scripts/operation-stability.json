@@ -552,12 +552,12 @@
     "goal.completion.accept": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:6e39333656244446b9d31e987bae25530646fba4debc0a509e9a37e6ba635b2d"
+      "digest": "sha256:fe9d4c6f977ca3e9307a425cfd1c6a6617e4b7ef4dbf5a908ef22b06637af0f7"
     },
     "goal.create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:8d3fe00a94e2e63ba8f693e1e0e2bf4084ed1339b04e8985208ab9329d48bd74"
+      "digest": "sha256:c260111434e93ed9269512fa983657becd2c9da3f69aa2d6055932dd79795df7"
     },
     "goal.intent.revise": {
       "stability": "release-coupled",
@@ -566,7 +566,7 @@
     "goal.plan.approve": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:c5d93679b062ceb2e1ceebde6ef1e75e9576b7d39eeae71bcb6a06c22442f7b7"
+      "digest": "sha256:6fb9eac0941162244431b7963e91218b8f890146dca8609448a293fd1d8c24ae"
     },
     "goal.plan.propose": {
       "stability": "release-coupled",
@@ -575,7 +575,7 @@
     "goal.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:454c445417265c8ce024ac71795a9df7c47c21e15eed6df0b33579c2a59ade4f"
+      "digest": "sha256:7a0f360498aac5fff696eb4eae8c1090e4abc0cc2752b8497f823ab725c234e6"
     },
     "kernel.apps.create": {
       "stability": "release-coupled",

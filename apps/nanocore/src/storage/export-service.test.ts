@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { zstdDecompressSync } from 'node:zlib';
 import { parsePortableAgentResourceCatalog } from '@openkit/config-schema';
@@ -592,7 +592,6 @@ function rewriteExport(
   root: string,
   change: {
     readonly texts?: Readonly<Record<string, string>>;
-    readonly paths?: Readonly<Record<string, string>>;
     readonly features?: (features: readonly string[]) => readonly string[];
   }
 ): void {
@@ -605,13 +604,8 @@ function rewriteExport(
     .map((entry) => {
       const text = change.texts?.[entry.path];
       if (text !== undefined) writeFileSync(join(root, entry.path), text);
-      const moved = change.paths?.[entry.path];
-      if (moved) {
-        mkdirSync(dirname(join(root, moved)), { recursive: true });
-        renameSync(join(root, entry.path), join(root, moved));
-      }
       return {
-        path: moved ?? entry.path,
+        path: entry.path,
         ...(text === undefined
           ? { digest: entry.digest, bytes: entry.bytes }
           : { digest: `sha256:${sha256Hex(text)}`, bytes: Buffer.byteLength(text) }),
@@ -701,24 +695,6 @@ describe('the download of an export', () => {
     for (const [path, digest] of expected)
       expect(`sha256:${sha256Hex(files.get(path)!)}`).toBe(digest);
   }, 60_000);
-
-  it('is possible for an export that keeps observations as 0.2.0-rc.4 did', async () => {
-    const { asCore, exportAs, filesOf, startTurn, placeOf } = await openWorkspace();
-    const { threadId, turnId } = await startTurn();
-    const observation = {
-      id: 'seen',
-      type: 'runtime.observed',
-      ts: NOW,
-      obs: 'worker-shim' as const,
-      payload: { text: 'kept' },
-    };
-    await recordTurnObservation(asCore, turnId, observation);
-    await endTurn(asCore, turnId, { outcome: 'completed', completedAt: NOW });
-    const { exportId } = await exportAs();
-    const earlier = `workspace-files/threads/${threadId}/turns/${turnId}/observations.jsonl`;
-    rewriteExport(placeOf(exportId), { paths: { 'records/turn-observations.jsonl': earlier } });
-    expect((await filesOf(exportId)).get(earlier)?.toString('utf8')).toContain('"kept"');
-  });
 });
 
 describe('an export with a Turn that had no room for an observation', () => {
@@ -726,7 +702,7 @@ describe('an export with a Turn that had no room for an observation', () => {
   async function exportFullTurn(kept: number) {
     const workspace = await openWorkspace();
     const { asCore, exportAs, startTurn, placeOf, dataRoot, workspaceId } = workspace;
-    const { threadId, turnId } = await startTurn();
+    const { turnId } = await startTurn();
     const observation = (id: string, text: string) => ({
       id,
       type: 'runtime.observed',
@@ -755,8 +731,6 @@ describe('an export with a Turn that had no room for an observation', () => {
     const observationsPath = 'records/turn-observations.jsonl';
     return {
       exported,
-      threadId,
-      turnId,
       turn: linesOf('turns.jsonl')[0],
       rows: linesOf('turn-observations.jsonl'),
       /** Opens the export after it says this instead. Its own digests are right. */
@@ -800,29 +774,14 @@ describe('an export with a Turn that had no room for an observation', () => {
     await open(turn, [...rows, added('capture.published')]);
     await expect(open(turn, [])).rejects.toThrow(CONTRADICTION);
     await expect(open(turn, [row])).rejects.toThrow(CONTRADICTION);
+    // The first omitted observation cannot also be in the export.
+    await expect(open(turn, [...rows, { ...row, id: 'o3', seq: 3 }])).rejects.toThrow(
+      CONTRADICTION
+    );
     await expect(open(turn, [row, added('capture.published')])).rejects.toThrow(CONTRADICTION);
     await expect(open(turn, [...rows, { ...row, id: 'o3' }, { ...row, id: 'o4' }])).rejects.toThrow(
       CONTRADICTION
     );
-  });
-
-  it('is read with the rows that 0.2.0-rc.4 added, which have no number either', async () => {
-    const { open, turn, turnId, rows } = await exportFullTurn(1);
-    const { observationTruncation: summary } = turn;
-    const [row] = rows;
-    const gap = { ...row, id: 'model-1:publication', parent: 'model-1', type: 'model.capture-gap' };
-    const reap = (truncation?: object) => ({
-      ...row,
-      id: 'reap',
-      type: 'turn.reap',
-      turnId,
-      payload: { truncation },
-    });
-    await open(turn, [row, gap, { ...row, id: 'p', type: 'content.published' }, reap(summary)]);
-    // A Turn from before the limit kept what its summary omits.
-    await open(turn, [row, { ...row, id: 'o2' }, reap(summary)]);
-    for (const other of [undefined, { ...summary, reason: 'row-count' }])
-      await expect(open(turn, [row, reap(other)])).rejects.toThrow(CONTRADICTION);
   });
 
   it('is refused when the export and the Turn do not both say it', async () => {

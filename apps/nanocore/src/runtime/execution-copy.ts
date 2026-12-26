@@ -213,13 +213,8 @@ const contexts: WorkspaceRecords = {
       if (!context?.trace) continue;
       const tracePath = retrievalTraceRelativePath(context.trace.reference);
       const { contentDigest } = context.trace;
-      // An older record names the trace and not its bytes.
-      const state = contentDigest
-        ? copy.stateOf(tracePath, { contentDigest })
-        : copy.files.has(tracePath)
-          ? 'whole'
-          : 'missing';
-      if (contentDigest && state === 'whole') whole.add(tracePath);
+      const state = copy.stateOf(tracePath, { contentDigest });
+      if (state === 'whole') whole.add(tracePath);
       expect(tracePath, state);
     }
 
