@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
@@ -429,5 +429,158 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
     } finally {
       await core.stop();
     }
+  }, 180_000);
+
+  it('keeps unchanged MCP personActions on, clears personActions when removed after backup, and clears all with --replaces none', async () => {
+    const team = await seedTeam();
+    const { workspaceId, administrator } = team;
+    const personTool = {
+      name: 'search_docs',
+      effect: 'read' as const,
+      definition: {
+        name: 'search_docs',
+        inputSchema: {
+          type: 'object',
+          properties: { query: { type: 'string' } },
+          additionalProperties: false,
+        },
+      },
+    };
+
+    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+    const operator = await openOperator(core, administrator);
+
+    const openPersonOnlyMcp = async (id: string, expectedRevision: number) => {
+      const created = ok(
+        await core.call(
+          'catalog.mcp-create',
+          {
+            workspaceId,
+            id,
+            expectedRevision,
+            displayName: `Person MCP ${id}`,
+            allowedTools: ['search_docs'],
+            declaration: { kind: 'http', endpoint: `https://${id}.example.invalid/mcp` },
+          },
+          operator
+        )
+      ) as { revision: number; entry: { id: string; bindingRevision: number } };
+      const bound = ok(
+        await core.call(
+          'catalog.mcp-binding',
+          {
+            workspaceId,
+            expectedRevision: created.revision,
+            mcpId: created.entry.id,
+            allowedTools: ['search_docs'],
+            bindingRevision: created.entry.bindingRevision,
+            enabled: false,
+            schemaPolicy: 'tracking',
+            timeoutMs: 10_000,
+            personActions: { tools: [personTool], credentialBindings: [] },
+          },
+          operator
+        )
+      ) as { revision: number };
+      const listed = ok(await core.call('catalog.mcp-list', { workspaceId }, operator)) as {
+        items: Array<{ id: string; bindingRevision: number }>;
+      };
+      const entry = listed.items.find((item) => item.id === created.entry.id);
+      expect(entry).toBeDefined();
+      return {
+        mcpId: created.entry.id,
+        bindingRevision: entry!.bindingRevision,
+        revision: bound.revision,
+      };
+    };
+
+    const kept = await openPersonOnlyMcp('ws-person-kept', 0);
+    const closed = await openPersonOnlyMcp('ws-person-closed', kept.revision);
+
+    const { backupId } = ok(await core.call('backup.create', {}, administrator.session)) as {
+      backupId: string;
+    };
+    const backupRoot = join(`${team.dataRoot}.backups`, backupId);
+
+    // Close personActions on ws-person-closed after backup while leaving ws-person-kept unchanged.
+    ok(
+      await core.call(
+        'catalog.mcp-binding',
+        {
+          workspaceId,
+          expectedRevision: closed.revision,
+          mcpId: closed.mcpId,
+          allowedTools: ['search_docs'],
+          bindingRevision: closed.bindingRevision,
+          enabled: false,
+          schemaPolicy: 'tracking',
+          timeoutMs: 10_000,
+          personActions: null,
+        },
+        operator
+      )
+    );
+    await core.stop();
+
+    const readBindings = async (dataRoot: string) => {
+      const raw = JSON.parse(
+        await readFile(join(dataRoot, 'workspaces', workspaceId, 'catalog', 'catalog.json'), 'utf8')
+      ) as {
+        mcp: { bindings: Array<{ entryId: string; enabled: boolean; personActions?: unknown }> };
+      };
+      return new Map(raw.mcp.bindings.map((binding) => [binding.entryId, binding]));
+    };
+
+    const comparedRoot = await copyRoot(team.dataRoot);
+    const comparedRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(backupRoot),
+      '--data-root',
+      comparedRoot
+    );
+    expect(comparedRun.code, comparedRun.output).toBe(0);
+    const comparedSummary = JSON.parse(comparedRun.output) as {
+      reconciliation: {
+        disabledSupplyTargets: Array<{
+          scope: string;
+          workspaceId: string | null;
+          targetId: string;
+        }>;
+      };
+    };
+    expect(comparedSummary.reconciliation.disabledSupplyTargets).toEqual([
+      expect.objectContaining({
+        scope: 'workspace',
+        workspaceId,
+        targetId: closed.mcpId,
+      }),
+    ]);
+    const comparedBindings = await readBindings(comparedRoot);
+    expect(comparedBindings.get(kept.mcpId)?.enabled).toBe(false);
+    expect(comparedBindings.get(kept.mcpId)?.personActions).toBeDefined();
+    expect(comparedBindings.get(closed.mcpId)?.enabled).toBe(false);
+    expect(comparedBindings.get(closed.mcpId)?.personActions).toBeUndefined();
+
+    const noneRoot = join(await fixtureRoot(), 'restored-none-person-actions');
+    const noneRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(backupRoot),
+      '--data-root',
+      noneRoot,
+      '--replaces',
+      'none'
+    );
+    expect(noneRun.code, noneRun.output).toBe(0);
+    const noneSummary = JSON.parse(noneRun.output) as {
+      reconciliation: {
+        disabledSupplyTargets: Array<{ targetId: string }>;
+      };
+    };
+    expect(noneSummary.reconciliation.disabledSupplyTargets.map((t) => t.targetId).sort()).toEqual(
+      [closed.mcpId, kept.mcpId].sort()
+    );
+    const noneBindings = await readBindings(noneRoot);
+    expect(noneBindings.get(kept.mcpId)?.personActions).toBeUndefined();
+    expect(noneBindings.get(closed.mcpId)?.personActions).toBeUndefined();
   }, 180_000);
 });
