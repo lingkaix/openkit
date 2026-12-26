@@ -547,6 +547,9 @@ export async function flushPendingSandboxDrainAttempt(input: {
       if (escalatedMidFlight) input.scheduleRetry();
       return { settled: !escalatedMidFlight, cutoffIso: refreshed.drainCutoffAt };
     }
+    if (nowMs() - pending.firstRequestedAtMs >= retryBudgetMs) {
+      input.onBudgetExhausted();
+    }
     input.scheduleRetry();
     return { settled: false, cutoffIso: null };
   } catch (error) {
@@ -1002,12 +1005,34 @@ export function createWorkerTurnRunner(deps: {
   function interruptLiveSandboxActiveTurns(live: LiveSharedSandbox): void {
     for (const tid of live.activeTurnIds) {
       const run = activeRuns.get(tid);
-      if (run && run.instructions !== 'closed') {
-        run.interruptedByStop = true;
-        run.armInterruptDeadline?.();
-        interruptRun(run);
+      if (run) {
+        if (run.instructions !== 'closed') {
+          run.interruptedByStop = true;
+          run.armInterruptDeadline?.();
+          interruptRun(run);
+        }
+      } else {
+        interruptRequested.add(tid);
+        sandboxOfJob.get(tid)?.placement.abort();
       }
     }
+  }
+
+  /**
+   * Enforces the bounded drain-commit retry budget across live Sandboxes that still hold an
+   * unresolved Draining decision and reports whether any pending drain still requires retry.
+   */
+  function enforceExpiredPendingDrainBudgets(nowMs: number = Date.now()): boolean {
+    let anyPending = false;
+    for (const live of liveSandboxes.values()) {
+      const pending = live.pendingDrain;
+      if (!pending || live.wholeStopping) continue;
+      anyPending = true;
+      if (nowMs - pending.firstRequestedAtMs >= DRAIN_COMMIT_RETRY_BUDGET_MS) {
+        interruptLiveSandboxActiveTurns(live);
+      }
+    }
+    return anyPending;
   }
 
   function flushPendingSandboxDrain(
@@ -2127,10 +2152,15 @@ export function createWorkerTurnRunner(deps: {
     const run = (async () => {
       let hasPending = false;
       try {
+        const knownBeforeScan = new Set(liveSandboxes.keys());
         const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown);
         const openSandboxIds = new Set(openSandboxes.map((s) => s.sandboxRuntimeId));
         for (const live of liveSandboxes.values()) {
-          if (live.pendingDrain && !openSandboxIds.has(live.sandboxRuntimeId)) {
+          if (
+            live.pendingDrain &&
+            knownBeforeScan.has(live.sandboxRuntimeId) &&
+            !openSandboxIds.has(live.sandboxRuntimeId)
+          ) {
             live.pendingDrain = null;
           }
         }
@@ -2168,8 +2198,10 @@ export function createWorkerTurnRunner(deps: {
         }
         const tailPending = await settlePostStoppedTailItems(shutdown);
         if (tailPending) hasPending = true;
+        if (enforceExpiredPendingDrainBudgets()) hasPending = true;
       } catch (error) {
         hasPending = true;
+        enforceExpiredPendingDrainBudgets();
         if (!shutdown.aborted) {
           logRedactedErrorCause('worker_sandbox_reconcile_scan_failed', error);
         }

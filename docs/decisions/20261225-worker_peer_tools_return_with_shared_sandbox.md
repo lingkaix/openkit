@@ -17,7 +17,7 @@ supersedes: worker_peer_tools_wait_for_shared_sandbox
 ## Options
 
 - Keep `work.peer.list` and `work.peer.read` withheld after shared Sandboxes land. Rejected because co-resident Workers need read-only awareness of sibling work in the same Sandbox.
-- Restore the earlier rc.4 projection that listed handles and runtime metadata for unreadable peers and checked only human Thread visibility. Rejected because live Agent-scoped `thread.read` authorization is required on every call and private or Policy-denied Threads must not be exposed by handle, id, name, or count.
+- Restore a projection that lists handles and runtime metadata for unreadable peers and checks only human Thread visibility. Rejected because live Agent-scoped `thread.read` authorization is required on every call and private or Policy-denied Threads must not be exposed by handle, id, name, or count.
 - Offer `work.peer.list` and `work.peer.read` on `openkit-work` backed by `apps/nanocore/src/runtime/openkit-work-peers.ts`, resolving live Agent-scoped `thread.read` rights through `readerOf` on every call, omitting unauthorized peers completely from `work.peer.list`, and returning `peer_not_found` from `work.peer.read` for unknown, non-peer, private, or Policy-denied Threads. Chosen.
 
 ## Criteria
@@ -42,4 +42,4 @@ Engineering Doctrine D-P5, D-P8, D-P13, and D-P15; `docs/core/sandbox.md` (`A-SB
 
 ## Reasoning
 
-Restoring peer visibility together with shared Sandboxes ensures the Tools return truthful co-resident information while closing the rc.4 metadata-leak gap by checking live Agent-scoped `thread.read` on every call and hiding denied or private Threads completely.
+Restoring peer visibility together with shared Sandboxes ensures the Tools return truthful information about co-resident Workers, check the live Agent-scoped `thread.read` on every call, and do not show denied or private Threads.
