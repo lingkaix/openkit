@@ -2537,7 +2537,7 @@ export function settleRestoredSchedulerClaimsInTx(
     if (row.disposition === 'not_accepted') {
       const updated = tx.run(
         `UPDATE scheduler_admission_entries
-         SET status = 'cancelled', denial_reason = NULL
+         SET status = 'expired', denial_reason = NULL
          WHERE queue_entry_id = ? AND status IN ('queued', 'admitted')`,
         row.queueEntryId
       );
@@ -2547,7 +2547,7 @@ export function settleRestoredSchedulerClaimsInTx(
 
   const remainingQueued = tx.run(
     `UPDATE scheduler_admission_entries
-     SET status = 'cancelled', denial_reason = NULL
+     SET status = 'expired', denial_reason = NULL
      WHERE status = 'queued'`
   );
   cancelledSchedulerAdmissions += remainingQueued.changes;

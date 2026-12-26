@@ -195,7 +195,7 @@ describe('whole-deployment restore settles captured waiting work and pauses sche
           const turn = ok(
             await restoredCore.call(
               'turn.read',
-              { workspaceId: task.workspaceId, turnId: task.turnId },
+              { workspaceId: task.workspaceId, threadId: task.threadId, turnId: task.turnId },
               ownerAfter.session
             )
           ) as { status: string; error?: { code?: string } | null };
@@ -204,9 +204,9 @@ describe('whole-deployment restore settles captured waiting work and pauses sche
         }
 
         // Both schedules read as paused with nextScheduledAt: null, and occurrence history is preserved.
-        const listed = ok(
-          await restoredCore.call('automation.list', { workspaceId }, ownerAfter.session)
-        ) as { items: Array<{ id: string; status: string; nextScheduledAt: string | null }> };
+        const listed = ok(await restoredCore.call('automation.list', {}, ownerAfter.session)) as {
+          items: Array<{ id: string; status: string; nextScheduledAt: string | null }>;
+        };
         for (const scheduleId of [dueSchedule.automationId, futureSchedule.automationId]) {
           expect(listed.items).toContainEqual(
             expect.objectContaining({ id: scheduleId, status: 'paused', nextScheduledAt: null })
@@ -218,9 +218,15 @@ describe('whole-deployment restore settles captured waiting work and pauses sche
             { automationId: dueSchedule.automationId },
             ownerAfter.session
           )
-        ) as { items: Array<{ record: { turnId?: string } }> };
+        ) as {
+          items: Array<{
+            record: { turnId?: string | null; state?: string; publicationIssue?: string | null };
+          }>;
+        };
         expect(dueHistory.items.length).toBeGreaterThanOrEqual(1);
         expect(dueHistory.items[0]?.record.turnId).toBe(plannedTask.turnId);
+        expect(dueHistory.items[0]?.record.state).toBe('expired');
+        expect(dueHistory.items[0]?.record.publicationIssue).toBeNull();
 
         // Wait past futureDueAt (+ scan ticks) and confirm zero launches from the restored snapshot.
         const remainingMs = Math.max(0, Date.parse(futureDueAt) - Date.now()) + 1_500;

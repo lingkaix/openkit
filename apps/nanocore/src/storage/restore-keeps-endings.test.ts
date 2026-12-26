@@ -367,7 +367,7 @@ beforeAll(async () => {
   const enrolledHost = ok(
     await core.call(
       'nanohost.enroll',
-      { targetSlot: 'A', expiresAt: '2027-01-20T00:00:00.000Z' },
+      { hostId: 'stand-in-host', targetSlot: 'A', expiresAt: '2027-01-20T00:00:00.000Z' },
       team.administrator.session
     )
   ) as { identityId: string; record: { tokenId: string } };
@@ -458,7 +458,13 @@ beforeAll(async () => {
     )
   );
   // 6. Decommission NanoHost.
-  ok(await core.call('nanohost.decommission', {}, team.administrator.session));
+  ok(
+    await core.call(
+      'nanohost.decommission',
+      { hostId: 'stand-in-host' },
+      team.administrator.session
+    )
+  );
   // 7. Archive and permanently delete deletedWorkspaceId.
   ok(await core.call('workspace.archive', { workspaceId: deletedWorkspaceId }, team.owner.session));
   const listedBeforeDelete = ok(await core.call('workspace.list', {}, team.owner.session)) as {
@@ -1574,13 +1580,13 @@ describe('whole-deployment restore preserves access endings', () => {
     });
     await core.stop();
 
-    // Server Policy prohibits a post-backup User AND existing member on workspace.write.
+    // Server Policy prohibits a person absent from the backup AND existing member on workspace.write.
     await installAdmittedServerPolicy(team.dataRoot, team.administrator.userId, [
       serverProhibitUserStatement(
         'prohibit-post-backup-user',
         team.administrator.userId,
-        newcomer.userId,
-        ['backup.create']
+        'usr_00000000-0000-7000-8000-000000000099',
+        ['workspace.write']
       ),
       serverProhibitUserStatement(
         'prohibit-member-write',
@@ -1640,7 +1646,7 @@ describe('whole-deployment restore preserves access endings', () => {
         ).status
       ).toBe(404);
 
-      // Prohibited member gets 403 on write.
+      // Prohibited member gets 403 on write, and the carried Server Policy retains the post-backup prohibition.
       expect(
         (
           await core.call(
@@ -1650,6 +1656,12 @@ describe('whole-deployment restore preserves access endings', () => {
           )
         ).status
       ).toBe(403);
+      const restoredServerConfig = await readFile(
+        join(team.dataRoot, 'config', 'server.jsonc'),
+        'utf8'
+      );
+      expect(restoredServerConfig).toContain('prohibit-post-backup-user');
+      expect(restoredServerConfig).toContain('usr_00000000-0000-7000-8000-000000000099');
 
       // New owner can change Workspace Policy cleanly after restore.
       await restrictThread(core, team.workspaceId, newcomerAfter, {
