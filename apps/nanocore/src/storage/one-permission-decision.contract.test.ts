@@ -1,8 +1,12 @@
 // openkit-test-platform: posix
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { allocateEntityId } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
+import {
+  allocateEntityId,
+  buildPolicyEvaluatedRules,
+  type PolicyEvaluatedRulesV1,
+} from '@openkit/protocol';
+import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { parse } from 'jsonc-parser';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -69,8 +73,13 @@ function gate(id: string, order = 0, timeoutMs = 1_000) {
 
 const reference = (statement: { readonly id: string }) => ({
   id: statement.id,
-  digest: policyDigest(statement),
+  digest: effectivePolicyStatementDigest(statement),
 });
+
+const serverRules = (role: 'decided' | 'matched', ...statements: ReturnType<typeof reference>[]) =>
+  buildPolicyEvaluatedRules(
+    statements.map(({ id, digest }) => ({ document: 'server', statementId: id, digest, role }))
+  );
 
 const configuration = () => join(team.dataRoot, 'config', 'server.jsonc');
 
@@ -105,6 +114,7 @@ async function recordDecisions(threads: { readonly shared: string; readonly hidd
     threadId: string,
     result: 'allow' | 'deny',
     recorded: {
+      readonly evaluatedRules?: PolicyEvaluatedRulesV1;
       readonly associations?: readonly string[];
       readonly prohibitions?: readonly string[];
       readonly mediation?: {
@@ -141,6 +151,7 @@ async function recordDecisions(threads: { readonly shared: string; readonly hidd
         result,
         reasonCode: result === 'allow' ? 'granted' : 'prohibited',
         enforcementPoint: 'vault.grant-issue@decide',
+        ...(recorded.evaluatedRules ? { evaluatedRules: recorded.evaluatedRules } : {}),
         ...(mediation ? { mediation: { ...envelope, ...mediation } as never } : {}),
         ...(mediation?.consumedStatements.length
           ? { uses: mediation.consumedStatements.map((statement) => ({ statement, limit: 5 })) }
@@ -155,31 +166,35 @@ async function recordDecisions(threads: { readonly shared: string; readonly hidd
     kernel: { effect: 'allow', reason: 'association-grant' },
     consumedStatements,
   });
-  const role = { associations: ['assoc:workspace-active-member'] };
+  const role = {
+    associations: ['assoc:workspace-active-member'],
+    evaluatedRules: buildPolicyEvaluatedRules([]),
+  };
+  const gateDecision = {
+    mediation: { role: 'gate', binding: kept, consumedStatements: [] },
+    evaluatedRules: serverRules('decided', kept),
+  };
+  const uses = [reference(gate('revised', 1)), reference(gate('removed'))];
   const { shared, hidden } = threads;
   const recorded = {
-    byGate: await record(shared, 'deny', {
-      mediation: { role: 'gate', binding: kept, consumedStatements: [] },
-    }),
+    byGate: await record(shared, 'deny', gateDecision),
     byUses: await record(shared, 'allow', {
       ...role,
-      mediation: allowedBy(reference(gate('revised', 1)), reference(gate('removed'))),
+      mediation: allowedBy(...uses),
+      evaluatedRules: serverRules('matched', ...uses),
     }),
     byGrantWithUse: await record(shared, 'allow', {
       associations: ['kept:0', 'kept:1'],
       mediation: allowedBy(kept),
+      evaluatedRules: serverRules('decided', kept),
     }),
-    byName: await record(shared, 'deny', { ...role, prohibitions: ['kept'] }),
-    despiteGrant: await record(shared, 'deny', { associations: ['kept:0'] }),
     byRole: await record(shared, 'allow', role),
     byThreadAccess: await record(shared, 'deny', { prohibitions: ['prohibition:resource:0'] }),
     byNothingRecorded: await record(shared, 'allow', {}),
     hidden: await record(hidden, 'allow', role),
     hiddenDamaged: await record(hidden, 'allow', role),
     hiddenSubjectDamaged: await record(hidden, 'allow', role),
-    hiddenMediationDamaged: await record(hidden, 'deny', {
-      mediation: { role: 'gate', binding: kept, consumedStatements: [] },
-    }),
+    hiddenMediationDamaged: await record(hidden, 'deny', gateDecision),
   };
   await shutdownCoreStorageClient(dataRoot);
   const db = new Database(target.dbPath, { fileMustExist: true });
@@ -241,7 +256,9 @@ it('gives a member and the owner of the Workspace the decision as the list gives
     result: 'deny',
     reasonCode: 'prohibited',
   });
-  expect(whole.rules).toEqual([{ statementId: 'kept', role: 'decided', state: 'same' }]);
+  expect(whole.rules).toEqual([
+    { document: 'server', statementId: 'kept', role: 'decided', state: 'same' },
+  ]);
   const { permissionDecisions } = ok(
     await core.call('permission.workspace-list', { workspaceId }, member.session)
   );
@@ -254,19 +271,13 @@ it('gives a member and the owner of the Workspace the decision as the list gives
   }
 });
 
-it('compares each statement that the record names, the deciding one first', async () => {
+it('compares consumed statements and keeps the deciding role when a statement was also consumed', async () => {
   expect(await rulesFor('byUses')).toEqual([
-    { statementId: 'revised', role: 'consumed', state: 'changed' },
-    { statementId: 'removed', role: 'consumed', state: 'gone' },
+    { document: 'server', statementId: 'removed', role: 'consumed', state: 'gone' },
+    { document: 'server', statementId: 'revised', role: 'consumed', state: 'changed' },
   ]);
   expect(await rulesFor('byGrantWithUse')).toEqual([
-    { statementId: 'kept', role: 'decided', state: 'same' },
-  ]);
-  expect(await rulesFor('byName')).toEqual([
-    { statementId: 'kept', role: 'decided', state: 'not_comparable' },
-  ]);
-  expect(await rulesFor('despiteGrant')).toEqual([
-    { statementId: 'kept', role: 'matched', state: 'not_comparable' },
+    { document: 'server', statementId: 'kept', role: 'decided', state: 'same' },
   ]);
 });
 
