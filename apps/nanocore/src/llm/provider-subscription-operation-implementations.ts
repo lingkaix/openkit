@@ -68,10 +68,6 @@ const ERROR_RESPONSES = {
     409,
     'Nobody knows whether this change of the account was made. Read the account first.',
   ],
-  vault_unlock_required: [
-    409,
-    'The credential of this account was changed. It can be used after the Vault is unlocked again.',
-  ],
 } as const;
 
 /** Native account and quota dependencies; provider identity remains data in the exact pair. */

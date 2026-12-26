@@ -209,6 +209,14 @@ export class CoreStorageClient {
     await this.dispatch(target, { kind: 'open' }, options);
   }
 
+  /** Attempts one truncating checkpoint after earlier commits, without waiting on a reader. */
+  async checkpoint(
+    target: StorageDbTarget,
+    options: CoreStorageReadOptions = {}
+  ): Promise<boolean> {
+    return (await this.dispatch(target, { kind: 'checkpoint' }, options)).value === true;
+  }
+
   /** Closes one SQLite database handle (or `'*'` for all) in worker queue order, by default clean. */
   async closeDb(
     dbKey: string,
@@ -600,7 +608,7 @@ export class CoreStorageClient {
   private async dispatch(
     target: StorageDbTarget,
     call:
-      | { readonly kind: 'open' }
+      | { readonly kind: 'open' | 'checkpoint' }
       | { readonly kind: 'read'; readonly op: string; readonly payload: unknown }
       | {
           readonly kind: 'write';
@@ -627,7 +635,7 @@ export class CoreStorageClient {
             scope: target.scope,
             ...(target.generation !== undefined ? { generation: target.generation } : {}),
             ...call,
-            ...(call.kind === 'open'
+            ...(call.kind === 'open' || call.kind === 'checkpoint'
               ? {}
               : { deadlineAtMs: deadline.deadlineMs, originBudgetMs: deadline.originBudgetMs }),
           },

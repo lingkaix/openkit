@@ -162,7 +162,6 @@ describe('human User Login acquisition contract', () => {
       );
     expect(value.outputSchema.parse(dto)).toEqual(dto);
     const historical = {
-      backendKind: 'encrypted-file',
       referenceId,
       grantId: 'grant_00000000-0000-7000-8000-000000000502',
       grantScope: 'launch',

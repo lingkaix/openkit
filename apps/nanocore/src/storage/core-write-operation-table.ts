@@ -377,6 +377,7 @@ export interface StorageWriteSpec<
    * no effect on a target that belongs to no Workspace.
    */
   readonly whileArchiving?: true | undefined;
+  readonly whileArchived?: true | undefined;
   /** Lets the handler use `changeTables`. Only an app database has tables that change in use. */
   readonly changesTables?: true | undefined;
   /**
@@ -430,6 +431,7 @@ export type AnyStorageOperationSpec =
       readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
       readonly whileFrozen?: ((payload: never) => string) | undefined;
       readonly whileArchiving?: true | undefined;
+      readonly whileArchived?: true | undefined;
       readonly changesTables?: true | undefined;
       readonly createsApp?: true | undefined;
       readonly readsCore?: true | undefined;
@@ -561,6 +563,7 @@ interface RegisteredWriteEntry {
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
   readonly whileFrozen?: ((payload: unknown) => string) | undefined;
   readonly whileArchiving?: true | undefined;
+  readonly whileArchived?: true | undefined;
   readonly changesTables?: true | undefined;
   readonly createsApp?: true | undefined;
   readonly effects?:
@@ -757,6 +760,9 @@ export function defineOwnerStorageOperations<
         throw new Error(
           `Only a Core operation decides about a frozen Workspace, not "${spec.op}".`
         );
+      if (spec.whileArchived && (owner !== 'Vault' || spec.op !== 'vault.material.move')) {
+        throw new Error('Only the Vault value migration may write an archived Workspace.');
+      }
       if (spec.whileArchiving && !spec.families.some((it) => it === 'workspace' || it === 'app'))
         throw new Error(`Only a Workspace has an archiving state, so "${spec.op}" needs one.`);
       if (spec.lifecycleObjects) {
@@ -810,6 +816,7 @@ export function defineOwnerStorageOperations<
         ...(spec.whileFrozen
           ? { whileFrozen: spec.whileFrozen as RegisteredWriteEntry['whileFrozen'] }
           : {}),
+        ...(spec.whileArchived ? { whileArchived: true as const } : {}),
         ...(spec.whileArchiving ? { whileArchiving: true as const } : {}),
         ...(spec.changesTables ? { changesTables: true as const } : {}),
         ...(spec.createsApp ? { createsApp: true as const } : {}),

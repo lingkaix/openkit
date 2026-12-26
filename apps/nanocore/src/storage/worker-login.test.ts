@@ -96,7 +96,6 @@ async function runningWorker(
     .run(ownerId, `${ownerId}@example.test`);
 
   const vault = createVaultUnlockState({
-    backendKind: 'encrypted-file',
     dataRoot,
   });
   await vault.unlock({ masterKey: randomBytes(32) });
@@ -114,16 +113,16 @@ async function runningWorker(
       }),
       metadata: { ownerScope: 'user', userId: ownerId },
     },
-    async () =>
+    async (_version, sealed) =>
       (
         await vaultStorage.createVaultReferenceOffMain(dataRoot, {
+          sealed,
+          actor: { kind: 'system', id: 'core', responsibleUserId: null },
           referenceId,
           ownerScope: 'user',
           userId: ownerId,
           displayName: 'Codex harness Login',
           secretKind: 'codex-auth-json',
-          backendKind: 'encrypted-file',
-          backendLocator: `encrypted-file://user/${ownerId}/vault/${referenceId}`,
           login: { provider: 'codex', accountId: ACCOUNT, quarantined: false },
         })
       ).reference
@@ -468,7 +467,10 @@ const callers: Record<
     return [requests.acquire];
   },
   'a login that its owner no longer shares': async ({ requests, dataRoot, grantId }) => {
-    await vaultStorage.revokeVaultGrantOffMain(dataRoot, { grantId });
+    await vaultStorage.revokeVaultGrantOffMain(dataRoot, {
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
+      grantId,
+    });
     return [requests.acquire];
   },
   'a login that is quarantined': async ({ requests, dataRoot, ownerId, referenceId }) => {
@@ -517,7 +519,10 @@ it('refuses a login that its owner withdraws while Core opens it', async () => {
   const record = vaultStorage.createVaultUseRecordOffMain;
   vi.spyOn(vaultStorage, 'createVaultUseRecordOffMain').mockImplementationOnce(async (...input) => {
     const use = await record(...input);
-    await vaultStorage.revokeVaultGrantOffMain(worker.dataRoot, { grantId: worker.grantId });
+    await vaultStorage.revokeVaultGrantOffMain(worker.dataRoot, {
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
+      grantId: worker.grantId,
+    });
     return use;
   });
   expect(await worker.send(worker.requests.acquire)).toEqual(refused);
@@ -869,16 +874,16 @@ it('records Audit on failed and unknown emergency secret withdrawal and marks st
       material: 'workspace-emergency-audit-secret',
       metadata: { ownerScope: 'workspace', workspaceId },
     },
-    async () =>
+    async (_version, sealed) =>
       (
         await vaultStorage.createVaultReferenceOffMain(dataRoot, {
+          sealed,
+          actor: { kind: 'system', id: 'core', responsibleUserId: null },
           referenceId: secretRefId,
           ownerScope: 'workspace',
           workspaceId,
           displayName: 'Audit Secret',
           secretKind: 'github-token',
-          backendKind: 'encrypted-file',
-          backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${secretRefId}`,
         })
       ).reference
   );
@@ -974,7 +979,6 @@ it('records Audit on failed and unknown emergency secret withdrawal and marks st
     workspaceId,
     vaultReferenceId: secretRefId,
     materialVersion: 1,
-    backendKind: 'encrypted-file',
     resolvingPath: 'grant',
     grantId: wsGrantId,
     launchId,

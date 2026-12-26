@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listServerAuditEvents, listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
@@ -17,6 +18,7 @@ import { PolicyInterception } from '../policy/interception.js';
 import { createGate, getGate, respondGate } from '../runtime/gate.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn } from '../runtime/work-history-writes.js';
+import { fixtureMaterial } from '../test-support/vault-values.js';
 import { createServerMcpVaultOperationImplementations } from '../vault/server-mcp-vault-operations.js';
 import { checkVaultGrantCommandIntentAsync } from '../vault/vault-grant-requests.js';
 import { createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
@@ -153,7 +155,6 @@ async function setupVaultFixture(): Promise<{
     scope: { kind: 'workspace', workspaceId },
   };
   const unlockState = createVaultUnlockState({
-    backendKind: 'encrypted-file',
     dataRoot,
   });
   const masterKey = randomBytes(32);
@@ -184,13 +185,17 @@ describe('Vault rows only the storage owner can arrange', () => {
     const now = new Date().toISOString();
 
     await createVaultReferenceOffMain(dataRoot, {
+      sealed: fixtureMaterial(
+        { ownerScope: 'workspace', workspaceId: workspaceId },
+        referenceId,
+        1
+      ),
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       referenceId,
       ownerScope: 'workspace',
       workspaceId,
       displayName: 'Sealed key',
       secretKind: 'api-key',
-      backendKind: 'encrypted-file',
-      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
     });
     await createVaultGrantOffMain(dataRoot, {
       grantId,
@@ -273,6 +278,7 @@ describe('Vault rows only the storage owner can arrange', () => {
     const rotatedValue = `vault-tier1-rotated-${randomBytes(12).toString('hex')}`;
 
     const vaultOps = createVaultOperationImplementations({
+      runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
       coreDb: { dataRoot },
       dataRoot,
       vaultUnlockState: unlockState,
@@ -374,16 +380,16 @@ describe('Vault rows only the storage owner can arrange', () => {
         material: `intent-secret-${randomBytes(8).toString('hex')}`,
         metadata: { ownerScope: 'workspace', workspaceId },
       },
-      async () =>
+      async (_version, sealed) =>
         (
           await createVaultReferenceOffMain(dataRoot, {
+            sealed,
+            actor: { kind: 'system', id: 'core', responsibleUserId: null },
             referenceId,
             ownerScope: 'workspace',
             workspaceId,
             displayName: 'Intent key',
             secretKind: 'api-key',
-            backendKind: 'encrypted-file',
-            backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
           })
         ).reference
     );
@@ -470,6 +476,7 @@ describe('Vault rows only the storage owner can arrange', () => {
 
     // Once the reference is revoked, the approval intent check immediately refuses.
     await revokeVaultReferenceOffMain(dataRoot, {
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       referenceId,
       owner: { ownerScope: 'workspace', workspaceId },
     });
@@ -504,16 +511,16 @@ describe('Vault rows only the storage owner can arrange', () => {
         material: `b1-secret-${randomBytes(8).toString('hex')}`,
         metadata: { ownerScope: 'workspace', workspaceId },
       },
-      async () =>
+      async (_version, sealed) =>
         (
           await createVaultReferenceOffMain(dataRoot, {
+            sealed,
+            actor: { kind: 'system', id: 'core', responsibleUserId: null },
             referenceId,
             ownerScope: 'workspace',
             workspaceId,
             displayName: 'Reviewed grant key',
             secretKind: 'api-key',
-            backendKind: 'encrypted-file',
-            backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
           })
         ).reference
     );
@@ -530,6 +537,7 @@ describe('Vault rows only the storage owner can arrange', () => {
     });
 
     const vaultOps = createVaultOperationImplementations({
+      runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
       coreDb: { dataRoot },
       dataRoot,
       vaultUnlockState: unlockState,
@@ -788,14 +796,14 @@ describe('Vault rows only the storage owner can arrange', () => {
     const now = new Date(nowMs).toISOString();
     await unlockState.backend().store(
       { referenceId, material: `fixture-secret-${randomUUID()}`, metadata: owner },
-      async () =>
+      async (_version, sealed) =>
         (
           await createVaultReferenceOffMain(dataRoot, {
+            sealed,
+            actor: { kind: 'system', id: 'core', responsibleUserId: null },
             ...{ referenceId, ...owner },
             displayName: 'Key',
             secretKind: 'api-key',
-            backendKind: 'encrypted-file',
-            backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
           })
         ).reference
     );
@@ -820,6 +828,7 @@ describe('Vault rows only the storage owner can arrange', () => {
       return decision;
     });
     const vaultOps = createVaultOperationImplementations({
+      runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
       coreDb: { dataRoot },
       dataRoot,
       vaultUnlockState: unlockState,
@@ -995,13 +1004,17 @@ describe('Vault rows only the storage owner can arrange', () => {
     const now = new Date().toISOString();
 
     await createVaultReferenceOffMain(dataRoot, {
+      sealed: fixtureMaterial(
+        { ownerScope: 'workspace', workspaceId: workspaceId },
+        referenceId,
+        1
+      ),
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       referenceId,
       ownerScope: 'workspace',
       workspaceId,
       displayName: 'Cross-DB live-view secret',
       secretKind: 'api-key',
-      backendKind: 'encrypted-file',
-      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
     });
     for (const grantId of [grantRevokeId, grantRotateId, grantSealId]) {
       await createVaultGrantOffMain(dataRoot, {
@@ -1022,6 +1035,7 @@ describe('Vault rows only the storage owner can arrange', () => {
 
     // 1. Delayed revocation: revoke in Workspace DB, then attempt direct Core planCreate -> refused via ctx.ownerTx.
     await revokeVaultGrantOffMain(dataRoot, {
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       grantId: grantRevokeId,
       owner: { ownerScope: 'workspace', workspaceId },
       now,
@@ -1059,6 +1073,7 @@ describe('Vault rows only the storage owner can arrange', () => {
       now: () => now,
     });
     await advanceVaultReferenceOffMain(dataRoot, {
+      sealed: fixtureMaterial({ ownerScope: 'workspace', workspaceId }, referenceId, 2),
       referenceId,
       owner: { ownerScope: 'workspace', workspaceId },
       currentVersion: 2,
@@ -1166,6 +1181,7 @@ describe('Vault rows only the storage owner can arrange', () => {
     workspaceDb.sqlite.close();
     coreDb.sqlite.close();
     const vaultOps = createVaultOperationImplementations({
+      runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
       coreDb: { dataRoot },
       dataRoot,
       vaultUnlockState: unlockState,
@@ -1231,6 +1247,11 @@ describe('Vault rows only the storage owner can arrange', () => {
 
         await expect(
           advanceVaultReferenceOffMain(dataRoot, {
+            sealed: fixtureMaterial(
+              { ownerScope: 'workspace', workspaceId },
+              created.referenceId,
+              2
+            ),
             referenceId: created.referenceId,
             owner: { ownerScope: 'workspace', workspaceId },
             currentVersion: 2,

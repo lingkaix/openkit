@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { expect, it } from 'vitest';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { fixtureMaterial } from '../test-support/vault-values.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import { prepareVaultAdminAudit } from '../vault/vault-admin-audit-events.js';
 import {
   createVaultGrantOffMain,
   createVaultReferenceOffMain,
@@ -13,6 +15,7 @@ import { deriveWorkspaceInvitationId } from '../workspace-provisioning.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { withReadOnlySqliteInWorker } from './migrate.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
+import { VaultAuditEventSchema } from './vault-native-codecs.js';
 import { workspaceTarget } from './workspace-target.js';
 
 it('preserves who created an item and who first withdrew it and its grant', async () => {
@@ -27,12 +30,12 @@ it('preserves who created an item and who first withdrew it and its grant', asyn
     const grantId = allocateEntityId('grant');
     const now = '2026-12-22T01:00:00.000Z';
     await createVaultReferenceOffMain(dataRoot, {
+      sealed: fixtureMaterial(owner, referenceId, 1),
       ...owner,
       actor,
       referenceId,
       displayName: 'Example',
       secretKind: 'api-key',
-      backendKind: 'encrypted-file',
     });
     await createVaultGrantOffMain(dataRoot, {
       ...owner,
@@ -41,6 +44,7 @@ it('preserves who created an item and who first withdrew it and its grant', asyn
       allowedInjectionPaths: ['gateway-only'],
       lifetime: 'workspace',
     });
+    await expect(revokeVaultReferenceOffMain(dataRoot, { owner, referenceId })).rejects.toThrow();
     await revokeVaultReferenceOffMain(dataRoot, { owner, referenceId, actor: other, now });
     await revokeVaultReferenceOffMain(dataRoot, { owner, referenceId, actor });
     const ending = { ended_at: now, ended_by_json: JSON.stringify(other) };
@@ -53,8 +57,16 @@ it('preserves who created an item and who first withdrew it and its grant', asyn
       ...ending,
       ended_reason: 'item-withdrawn',
     });
-    workspace.exec("UPDATE vault_grants SET status='active', ended_reason='later-reason'");
+    expect(() => workspace.exec('UPDATE vault_grants SET ended_by_json = NULL')).toThrow();
+    expect(() => workspace.exec("UPDATE vault_references SET fields_json = 'broken'")).toThrow();
+    workspace.exec("UPDATE vault_grants SET ended_reason='later-reason'");
     expect((await getVaultGrantOffMain(dataRoot, owner, grantId))?.status).toBe('revoked');
+    // A revoked row from before the upgrade has no evidence of who ended it.
+    workspace.exec(
+      'UPDATE vault_references SET ended_by_json=NULL, ended_at=NULL, ended_reason=NULL'
+    );
+    await revokeVaultReferenceOffMain(dataRoot, { owner, referenceId, actor });
+    expect(workspace.prepare('SELECT ended_at FROM vault_references').pluck().get()).toBeNull();
   } finally {
     await fixture.close();
   }
@@ -115,4 +127,19 @@ it('gives a returning member a fresh membership without changing the owner membe
   } finally {
     await fixture.close();
   }
+});
+
+it('reads earlier Vault Audit evidence and writes the same marker without a storage kind', () => {
+  const { audit } = prepareVaultAdminAudit({
+    action: 'vault.lock',
+    outcome: 'succeeded',
+    summary: 'Vault locked.',
+  });
+  expect(VaultAuditEventSchema.parse(audit).kernelEvidence).toEqual({ kind: 'vault.admin' });
+  const earlier = {
+    ...audit,
+    resource: 'vault:encrypted-file',
+    kernelEvidence: { kind: 'vault.admin', backendKind: 'encrypted-file' },
+  };
+  expect(VaultAuditEventSchema.parse(earlier).kernelEvidence).toEqual(earlier.kernelEvidence);
 });

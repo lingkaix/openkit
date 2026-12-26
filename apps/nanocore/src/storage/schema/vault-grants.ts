@@ -70,6 +70,14 @@ export const vaultGrants = sqliteTable(
     endedReason: text('ended_reason'),
   },
   (table) => [
+    check(
+      'grants_endedBy_json',
+      sql`${table.endedByJson} IS NULL OR json_valid(${table.endedByJson})`
+    ),
+    check(
+      'grants_ending',
+      sql`(${table.endedAt} IS NULL) = (${table.endedByJson} IS NULL) AND (${table.endedAt} IS NULL) = (${table.endedReason} IS NULL)`
+    ),
     check('vault_grants_issuance_check', sql`${table.issuance} IN ('target', 'imported-history')`),
     index('vault_grants_reference_idx').on(table.vaultReferenceId, table.status),
     index('vault_grants_owner_idx').on(

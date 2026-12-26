@@ -1086,7 +1086,7 @@ export class ControlStore {
   /** Makes bounded checkpoint progress without busy-waiting on pinned readers. */
   checkpoint(): ControlCheckpoint {
     this.assertIdle();
-    const progress = (
+    let progress = (
       this.sqlite.pragma('wal_checkpoint(PASSIVE)') as [
         { busy: number; log: number; checkpointed: number },
       ]
@@ -1097,7 +1097,8 @@ export class ControlStore {
       const timeout = this.sqlite.pragma('busy_timeout', { simple: true });
       try {
         this.sqlite.pragma('busy_timeout = 0');
-        this.sqlite.pragma('wal_checkpoint(TRUNCATE)');
+        // A reader can still pin the log after PASSIVE copied every frame.
+        [progress] = this.sqlite.pragma('wal_checkpoint(TRUNCATE)') as [typeof progress];
       } finally {
         this.sqlite.pragma(`busy_timeout = ${timeout}`);
       }

@@ -1493,12 +1493,12 @@
     "vault.server-mcp-reference-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:f4f531056ee80ff676aed5cf57e4943c3ee28023dbfb732a2696fe714dd4d072"
+      "digest": "sha256:cb87c53208ab720a3507992379acd79130889620bf18865ddd3a0a0b9fb6a7ff"
     },
     "vault.server-mcp-secret-create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:054cbcdb53dd1f95c8a5df3a8f5514b7276d427db576e3959f44f9c41bf23c5e"
+      "digest": "sha256:7c89e96a6a8009f5eadf6744cbc41875d5dba723e49b20cd61091801783d64f9"
     },
     "vault.server-mcp-secret-revoke": {
       "stability": "release-coupled",
@@ -1507,7 +1507,7 @@
     "vault.server-mcp-secret-rotate": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:ec22416ea450e0ed840037fa547a1801376aa340d0086a21ee0514c30002ed56"
+      "digest": "sha256:f2f130821aea15cc2f32050e13b55be25e11131873bfbbdbe1f00e23f056073b"
     },
     "vault.server-use-list": {
       "stability": "release-coupled",
@@ -1516,7 +1516,7 @@
     "vault.status": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:55822553b3dd825a3ee483b1d938c2d0900369ffdeff2ed9ac8099bcbc57af90"
+      "digest": "sha256:1b1a09665411ff5aefa47834fa6b1188f6cef3d8c9267d448bdacc0a80eb1b1a"
     },
     "vault.unlock": {
       "stability": "release-coupled",

@@ -1,6 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -104,7 +103,6 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
     });
 
     const unlockState = createVaultUnlockState({
-      backendKind: 'encrypted-file',
       dataRoot: fixture.dataRoot,
     });
     await unlockState.unlock({ masterKey: randomBytes(32) });

@@ -1,6 +1,6 @@
 # Vault
 
-This directory owns NanoCore's encrypted-file Vault backend contract, unlock state, non-secret reference and grant records, audited material resolution, Vault use evidence, and Vault operation implementations.
+This directory owns encrypted values in the databases of their owners, unlock state, non-secret reference and grant records, audited material resolution, Vault use evidence, and Vault operation implementations.
 
 A quarantined Login is visible in the list of Logins and in the Audit of its person. Core sends no notification about it.
 
@@ -20,36 +20,20 @@ A quarantined Login is visible in the list of Logins and in the Audit of its per
 
 ## How a Change Is Decided
 
-The commit of the metadata decides each change of a secret. A change is made if and only if that commit happened. The encrypted files only hold material: they prepare it before the commit, and publish or erase it afterwards.
+The transaction in `vault-storage.ts` changes the reference and its encrypted value together. A refused commit leaves the previous version usable. After a lost answer Core reads what was committed. An unreadable result stays unknown. No publication follows a commit.
 
-- A creation or a rotation first writes the next version into the files. Nobody can use this version, because neither Core nor `state.json` names it. Core then stores the version in the metadata, and the files publish it. When the commit is refused, the old version still works and the prepared one is discarded.
-- The change itself owns its publication and tries it three times. When it still fails, the answer is `vault_unlock_required`: the change was made, and the secret can be used after the Vault is unlocked again. The Audit says that the change succeeded. Until then each use, each new grant and each further rotation is refused for the same reason. A use that comes between the commit and the publication of a running change waits for that change.
-- A withdrawal commits first and ends the open uses. Its material is erased beside that. Erasing does not undo the commit or the Audit; `vault.secret-revoke` and `vault.secret-emergency-revoke` report `storedValueErased` in their response, and when erasure fails or the Vault is locked the log records `vault_withdrawn_secret_kept` and the next unlock repeats it.
-- When the answer of a commit is lost, `vault-storage.ts` reads whether the change is stored, so the caller gets an ordinary answer. Only when Core cannot read it either is the end unknown: the caller gets `recovery_required` (a provider key keeps its own code `provider_api_key_recovery_required`), the Audit says `unknown` once, the open uses of a withdrawn or replaced credential are closed, and the prepared version stays until the next unlock reads what is stored. When the change turns out to be stored, a use says `vault_unlock_required` until then.
-- A use needs the active reference in the metadata and gets exactly the version that the metadata names. What the files say about versions permits nothing. A new grant, or a request for one, needs the same: the files must hold exactly the stored version for its owner (`usable-secret.ts`).
-- An unlock, also the one at the start of Core, settles what a crash or a failed file step left (`settled-vault-files.ts`): it publishes a committed version, discards a version that was never committed, and erases the material of a withdrawn reference. It guesses nothing, and no use, grant or status does its work. Published material without a reference, and files that are ahead of the metadata, stay as they are, nobody can use them, and the log names them (`vault_references_need_inspection`).
-
-The files of a reference can be ahead of its metadata only from v0.2.0-rc.4 or earlier, where the file step came first and a fault could come between both steps. Such a reference stays closed. A new secret for the same reference makes it usable again, and a subscription account needs its removal and a new sign-in.
-
-Three limits are accepted. A crash between a commit and an Audit event that is written after it leaves the change without that event: the stored fact decides, and the event only tells about it. When the commit of a refreshed subscription credential is refused, the refreshed token is discarded although the provider may have ended the old one, and the person signs in again. Data goes forward only: v0.2.0-rc.4 and earlier refuse a reference that still has a prepared version.
+- `vault-material.ts` binds each value to the identity and version that the requesting owner supplies. The provider and slot of a subscription account are private parts of that identity. The record retains them after withdrawal.
+- A withdrawal deletes the row even while locked. A complete checkpoint started after the commit and a check for remaining live copies decide `storedValueErased`. Repeat the withdrawal if a reader still holds the log open. A backup has its own lifetime.
+- `vault-move.ts` moves older values when the key is available. Each owner gets one transaction. The next unlock repeats missing work and removes leftover files of committed values. A held database and an earlier version in its grace period wait. A proved bad entry closes the item and its grants. Its file stays for inspection.
+- An interrupted operation can lack a separate Audit event. If a provider invalidated a previous credential before a refused refresh commit, the person signs in again.
 
 ## File Map
 
-- `vault-backend.ts`, `vault-encrypted-file-*`, `vault-key-file.ts`, and `vault-store-directory.ts` own the encrypted-file backend contract and material storage mechanics.
-
-- `removeSecretsOfWorkspaces` in `vault-encrypted-file-backend.ts` removes the stored secrets of deleted Workspaces, also while the Vault is locked. `../storage/README.md` tells when Core does it.
-
-- `vault-unlock-state.ts` owns the process-local locked or available backend state. It holds the key, asks the file worker for each step, and runs the steps around a commit. Changes and unlocks run one after the other, so a prepared version belongs to the change that runs or to nobody.
-
-- `settled-vault-files.ts` brings the files to what the metadata says at each unlock.
-
+- `vault-backend.ts` defines the Vault operations. `vault-unlock-state.ts` owns the key and serializes changes and unlocks. A lock invalidates earlier handles.
+- `legacy-vault.ts`, `vault-encrypted-file-store.ts` and `vault-store-directory.ts` read and remove old entries. Workspace deletion removes remaining entries even while locked. See [Storage](../storage/README.md).
 - `vault-references.ts` and `vault-grants.ts` own non-secret durable Vault records.
-
-- `vault-references.ts` also owns idempotent insert evidence, advancement to a later material version, and atomic dependent-state revocation.
-
-- `vault-use-audited-backend.ts` owns audited material resolution across server and workspace scopes. It decides each use on the metadata: on the reference that the caller has just read, or on its own read when the caller has none, and once more after the record of the use.
-
-- `vault-steps.ts` is what the file worker does for the Vault. Each step opens the store, does one thing and ends without a wait.
+- `vault-use-audited-backend.ts` checks the reference before and after recording a use.
+- `vault-steps.ts` gives the file worker the key source and the one-way upgrade steps.
 
 - `recorded-vault-change.ts` is the one place that decides how a change of the Vault ended (`succeeded`, `failed` or `unknown`) and writes its one Audit event. The steps below it only return or throw. A record that is written in the same transaction as its change stays there: the narrowing of a grant and the changes of Server MCP secrets and grants. The grant of a shared Login has its record there too, and only a failure or an unknown end is written to the Audit of the person. The creation and the rotation of a Server MCP secret use both, under one Audit id: the transaction holds the record of a change that is made, and a failure gets its record afterwards.
 
@@ -57,11 +41,9 @@ Three limits are accepted. A crash between a commit and an Audit event that is w
 
 - `credential-holders.ts` owns the single holder finder `findCredentialHolders` shared by `vault.withdrawal-preview`, ordinary withdrawal, and emergency withdrawal, classifying paths through `handsOutSecretValue` from `@openkit/app-api-schemas` and filtering visible holder Turns by viewer Thread access.
 
-- No file of the Vault is used on the main thread. A message to the file worker carries a copy of the key and the material of that one step, both move with it, and the side that is done with them wipes them. A reason that names a file stays in the log of the server.
+- The file worker reads the key source and the old files. It receives a key copy for one upgrade step, returns only sealed values and metadata from the move, and wipes the key and clear bytes. The storage worker receives only sealed values.
 
 - A change runs under `asFileWriter`, so it waits while a copy of the whole deployment is made. The copy holds all of a change or nothing of it, and a read does not wait for it.
-
-- An expired version is refused by the time alone. A read leaves its file, and a later change on the file worker destroys it.
 
 - `knownSecrets()` is the one answer to whether a secret of the Server can be used, for everything that cannot wait: the diagnostics, the supply of the Gateway, a start of a Turn and the change of the credential of a provider. For each active reference it holds what the same check as a use said of the stored version. Core checks again after each unlock and each change, and before it answers a diagnostic. It permits nothing and repairs nothing: each use is decided for itself.
 
@@ -73,13 +55,13 @@ Three limits are accepted. A crash between a commit and an Audit event that is w
 
 ## Runtime Lifecycle
 
-- The encrypted-file backend becomes available only after its raw 32-byte master key authenticates `header.json`; an empty store may initialize the header, while a non-empty headerless store fails closed without mutation.
+- The Vault verifies the master key against its check in Core and any remaining legacy header. Core records its check before the first value, even on an empty deployment.
 
 - `vault-key-file.ts` accepts only an absolute regular non-symlink file owned by the process user with exact `0600` mode and exactly 32 raw bytes, using one bounded no-follow descriptor read.
 
 - The unlock state owns one mutable key buffer. Failed replacement, lock, orderly shutdown, and exit cleanup zero owned material; key-file and operation callers zero their temporary buffers in `finally`.
 
-- Retained encrypted-file backend references fail locked after state replacement or lock, so a cleared key cannot be reused to write new material.
+- Earlier Vault handles fail locked after state replacement or lock, so a cleared key cannot be reused to write new material.
 
 ## Withdrawal
 

@@ -162,7 +162,7 @@ it('gives access only to the owner when the live database opens but members are 
 
   expect(backup.members()).toEqual([
     { id: 'member', status: 'removed', revision: 2 },
-    { id: 'owner', status: 'active', revision: 1 },
+    { id: 'owner', status: 'active', revision: 2 },
   ]);
   expect(backup.invitations()).toEqual([{ id: 'open', status: 'revoked', revision: 2 }]);
 });

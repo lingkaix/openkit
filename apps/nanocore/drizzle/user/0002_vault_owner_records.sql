@@ -7,23 +7,25 @@ CREATE TABLE vault_material (
   created_at TEXT NOT NULL
 );
 --> statement-breakpoint
-ALTER TABLE vault_references ADD COLUMN fields_json TEXT NOT NULL DEFAULT '[{"id":"value","type":"concealed"}]';
+ALTER TABLE vault_references ADD COLUMN fields_json TEXT NOT NULL DEFAULT '[{"id":"value","type":"concealed"}]' CHECK (json_valid(fields_json));
 --> statement-breakpoint
 ALTER TABLE vault_references ADD COLUMN workers_may_hold INTEGER NOT NULL DEFAULT 0 CHECK (workers_may_hold IN (0, 1));
 --> statement-breakpoint
 ALTER TABLE vault_references ADD COLUMN people_may_see INTEGER NOT NULL DEFAULT 0 CHECK (people_may_see IN (0, 1));
 --> statement-breakpoint
-ALTER TABLE vault_references ADD COLUMN destinations_json TEXT;
+ALTER TABLE vault_references ADD COLUMN destinations_json TEXT CHECK (destinations_json IS NULL OR json_valid(destinations_json));
 --> statement-breakpoint
 ALTER TABLE vault_references ADD COLUMN expires_at TEXT;
 --> statement-breakpoint
-ALTER TABLE vault_references ADD COLUMN created_by_json TEXT;
+ALTER TABLE vault_references ADD COLUMN created_by_json TEXT CHECK (created_by_json IS NULL OR json_valid(created_by_json));
 --> statement-breakpoint
 ALTER TABLE vault_references ADD COLUMN ended_at TEXT;
 --> statement-breakpoint
-ALTER TABLE vault_references ADD COLUMN ended_by_json TEXT;
+ALTER TABLE vault_references ADD COLUMN ended_by_json TEXT CHECK (ended_by_json IS NULL OR json_valid(ended_by_json));
 --> statement-breakpoint
-ALTER TABLE vault_references ADD COLUMN ended_reason TEXT;
+ALTER TABLE vault_references ADD COLUMN ended_reason TEXT CHECK (
+  (ended_at IS NULL) = (ended_by_json IS NULL) AND (ended_at IS NULL) = (ended_reason IS NULL)
+);
 --> statement-breakpoint
 ALTER TABLE vault_grants ADD COLUMN field TEXT;
 --> statement-breakpoint
@@ -36,9 +38,11 @@ ALTER TABLE vault_grants ADD COLUMN connection_id TEXT CHECK (
 --> statement-breakpoint
 ALTER TABLE vault_grants ADD COLUMN ended_at TEXT;
 --> statement-breakpoint
-ALTER TABLE vault_grants ADD COLUMN ended_by_json TEXT;
+ALTER TABLE vault_grants ADD COLUMN ended_by_json TEXT CHECK (ended_by_json IS NULL OR json_valid(ended_by_json));
 --> statement-breakpoint
-ALTER TABLE vault_grants ADD COLUMN ended_reason TEXT;
+ALTER TABLE vault_grants ADD COLUMN ended_reason TEXT CHECK (
+  (ended_at IS NULL) = (ended_by_json IS NULL) AND (ended_at IS NULL) = (ended_reason IS NULL)
+);
 --> statement-breakpoint
 CREATE TABLE vault_use_records (
   use_id TEXT PRIMARY KEY NOT NULL,
@@ -63,9 +67,9 @@ CREATE TABLE vault_use_records (
   connection_id TEXT,
   holder_kind TEXT CHECK (holder_kind IN ('worker', 'program', 'unknown')),
   holder_id TEXT,
-  holder_place_json TEXT,
+  holder_place_json TEXT CHECK (holder_place_json IS NULL OR json_valid(holder_place_json)),
   delivered_at TEXT,
-  delivery_proof_json TEXT,
+  delivery_proof_json TEXT CHECK (delivery_proof_json IS NULL OR json_valid(delivery_proof_json)),
   value_expires_at TEXT,
   holder_ended_at TEXT,
   holder_end_proof TEXT
@@ -92,6 +96,8 @@ CREATE TABLE vault_shares (
   created_at TEXT NOT NULL,
   expires_at TEXT,
   ended_at TEXT,
-  ended_by_json TEXT,
-  ended_reason TEXT
+  ended_by_json TEXT CHECK (ended_by_json IS NULL OR json_valid(ended_by_json)),
+  ended_reason TEXT CHECK (
+  (ended_at IS NULL) = (ended_by_json IS NULL) AND (ended_at IS NULL) = (ended_reason IS NULL)
+)
 );

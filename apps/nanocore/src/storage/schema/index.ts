@@ -61,13 +61,11 @@ export { vaultInjectionPlans } from './vault-injection-plans.js';
 export type { VaultInjectionReceiptRevocationStatus } from './vault-injection-receipts.js';
 export { vaultInjectionReceipts } from './vault-injection-receipts.js';
 export type {
-  VaultReferenceBackendKind,
   VaultReferenceOwnerScope,
   VaultReferenceStatus,
 } from './vault-references.js';
 export { vaultReferences } from './vault-references.js';
 export type {
-  VaultUseBackendKind,
   VaultUseOutcome,
   VaultUseOwnerScope,
   VaultUseResolvingPath,

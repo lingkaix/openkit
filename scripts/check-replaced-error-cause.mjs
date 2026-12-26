@@ -188,11 +188,9 @@ storage/migrate.ts 200ce508a7a2c6a1 | Control storage maps native failures to ex
 storage/nanohost-desired-objects-codecs.ts a434639688f0bedf 7eac8c7773312b4f | The desired object codec creates a typed decoding fault with its own options.
 vault/codex-login-refresh.ts 795b2342d500fc35 | Raw provider and decoder failures may contain authentication JSON. Only a sanitized classification may escape.
 vault/codex-login-refresh.ts fbb50e034db84164 | Login refresh sanitizes the provider failure to keep credential bytes private.
-vault/vault-encrypted-file-backend.ts 0890d549132cc86b c74dd14e9480a343 d60c40c4f2968d4f d60c40c4f2968d4f 37820a111327bcb3 172c91bd2e000962 1d2a0c715cd86d9d ca5c17cff31adc5c 95605c2d99632059 | The Vault backend controls which diagnostic may accompany its unavailable error.
-vault/vault-encrypted-file-backend.ts 035e4be7de926e78 | The vault rejects unsupported reference state without disclosing encrypted file details.
-vault/vault-encrypted-file-store.ts 11b2f772ff827145 fdf97473b2dcacf4 3d561fee0ed23a95 8349498972d7892e f915635a53961b8c 3dd5241efacdddb1 3760bc47f0039a4d 1d07fa0fbc5ca900 86392f41e357c4bf f97e59857d2a2582 | Vault format validation delegates cause handling to the encrypted store factory.
+vault/vault-encrypted-file-store.ts fdf97473b2dcacf4 8349498972d7892e f915635a53961b8c 3dd5241efacdddb1 1d07fa0fbc5ca900 | Vault format validation delegates cause handling to the encrypted store factory.
 vault/vault-key-file.ts 2bc7e0c024f49dbd | The Vault key file owner handles cause options behind its secure read refusal.
-vault/vault-store-directory.ts c6813efeb50600aa 6c2dede5e9c5d465 4e18cf4b9c3d8b5b | Vault directory validation uses the secure directory error factory.
+vault/vault-store-directory.ts 6c2dede5e9c5d465 | Vault directory validation uses the secure directory error factory.
 worker-environments/worker-environment-operations.ts 19b696ee97d75fcf 19b696ee97d75fcf | Environment purge uses its decision error mapper to preserve refusal semantics.
 workspace/repository-supply.ts 839ecdd1341aa6a7 | Repository acquisition delegates policy classification to the supply owner.
 `

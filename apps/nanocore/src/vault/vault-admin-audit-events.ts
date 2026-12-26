@@ -11,7 +11,6 @@ import { auditAuthenticationFromActor, resolveDelegatedBy } from '../auth/audit-
 import type { Actor } from '../auth/identity.js';
 import type { CoreDb, UserScope, WorkspaceDb } from '../storage/db.js';
 import type { VAULT_ADMIN_ACTIONS } from '../storage/vault-native-codecs.js';
-import type { VaultBackendKind } from './vault-backend.js';
 
 /** Input for recording one server-owned vault admin audit event. */
 export interface RecordVaultAdminAuditEventInput {
@@ -31,8 +30,6 @@ export interface RecordVaultAdminAuditEventInput {
   readonly summary: string;
   /** Stable error code when applicable. */
   readonly errorCode?: string | null;
-  /** Backend kind administered by the action. */
-  readonly backendKind: VaultBackendKind;
   /** Exact affected Workspace when the administrative effect is Workspace-scoped. */
   readonly workspaceId?: string;
   /** Grant created by the administrative effect, when applicable. */
@@ -69,14 +66,14 @@ export async function recordVaultAdminAuditEvent(
     actor,
     ...(delegatedBy === undefined ? {} : { delegatedBy }),
     ...(input.actor ? { authentication: auditAuthenticationFromActor(input.actor) } : {}),
-    kernelEvidence: { kind: 'vault.admin', backendKind: input.backendKind },
+    kernelEvidence: { kind: 'vault.admin' },
     action: input.action,
     auditEventId,
     category: 'system',
     errorCode: input.errorCode ?? null,
     now,
     outcome: input.outcome,
-    resource: input.resource ?? `vault:${input.backendKind}`,
+    resource: input.resource ?? 'vault',
     workspaceId: input.workspaceId ?? null,
     vaultGrantId: input.vaultGrantId ?? null,
     requestId: input.requestId ?? null,
@@ -105,14 +102,14 @@ export function prepareVaultAdminAudit(input: Omit<RecordVaultAdminAuditEventInp
     actor,
     ...(delegatedBy === undefined ? {} : { delegatedBy }),
     authentication: input.actor ? auditAuthenticationFromActor(input.actor) : undefined,
-    kernelEvidence: { kind: 'vault.admin', backendKind: input.backendKind },
+    kernelEvidence: { kind: 'vault.admin' },
     action: input.action,
     auditEventId,
     category: 'system',
     errorCode: input.errorCode ?? null,
     now,
     outcome: input.outcome,
-    resource: input.resource ?? `vault:${input.backendKind}`,
+    resource: input.resource ?? 'vault',
     workspaceId: input.workspaceId ?? null,
     vaultGrantId: input.vaultGrantId ?? null,
     requestId: input.requestId ?? null,

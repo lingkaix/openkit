@@ -55,7 +55,6 @@ const vault: WorkspaceRecords = {
           referenceId: row.reference_id,
           displayName: row.display_name,
           secretKind: row.secret_kind,
-          backendKind: row.backend_kind,
           status: row.status,
           currentVersion: row.current_version,
           createdAt: row.created_at,

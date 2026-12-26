@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents, prepareAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { PolicyInterception } from '../policy/interception.js';
 import { getGate, respondGate } from '../runtime/gate.js';
@@ -12,6 +13,7 @@ import { createThread } from '../runtime/work-history-writes.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { fixtureMaterial } from '../test-support/vault-values.js';
 import {
   createLocalWorkspaceFixture,
   type WorkspaceFixture,
@@ -72,7 +74,6 @@ async function setupVaultFixture(): Promise<{
     scope: { kind: 'workspace', workspaceId },
   };
   const unlockState = createVaultUnlockState({
-    backendKind: 'encrypted-file',
     dataRoot,
   });
   const masterKey = randomBytes(32);
@@ -100,13 +101,17 @@ describe('Vault Tier 1 storage contracts', () => {
     const now = new Date().toISOString();
 
     await createVaultReferenceOffMain(dataRoot, {
+      sealed: fixtureMaterial(
+        { ownerScope: 'workspace', workspaceId: workspaceId },
+        referenceId,
+        1
+      ),
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       referenceId,
       ownerScope: 'workspace',
       workspaceId,
       displayName: 'API key',
       secretKind: 'api-key',
-      backendKind: 'encrypted-file',
-      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
     });
 
     await createVaultGrantOffMain(dataRoot, {
@@ -155,7 +160,6 @@ describe('Vault Tier 1 storage contracts', () => {
       workspaceId,
       vaultReferenceId: referenceId,
       materialVersion: 1,
-      backendKind: 'encrypted-file',
       resolvingPath: 'plan',
       grantId,
       planId,
@@ -175,6 +179,7 @@ describe('Vault Tier 1 storage contracts', () => {
 
     // Revoke grant: cascades plan and receipt immediately; next plan/receipt refuses with zero grace.
     await revokeVaultGrantOffMain(dataRoot, {
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       grantId,
       owner: { ownerScope: 'workspace', workspaceId },
     });
@@ -229,6 +234,7 @@ describe('Vault Tier 1 storage contracts', () => {
       lifetime: 'workspace',
     });
     await revokeVaultReferenceOffMain(dataRoot, {
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       referenceId,
       owner: { ownerScope: 'workspace', workspaceId },
     });
@@ -265,13 +271,17 @@ describe('Vault Tier 1 storage contracts', () => {
     const planId = `plan_${randomUUID()}`;
 
     await createVaultReferenceOffMain(dataRoot, {
+      sealed: fixtureMaterial(
+        { ownerScope: 'workspace', workspaceId: workspaceId },
+        referenceId,
+        1
+      ),
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       referenceId,
       ownerScope: 'workspace',
       workspaceId,
       displayName: 'MCP key',
       secretKind: 'api-key',
-      backendKind: 'encrypted-file',
-      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
     });
     await createVaultGrantOffMain(dataRoot, {
       grantId: wideGrantId,
@@ -294,6 +304,7 @@ describe('Vault Tier 1 storage contracts', () => {
     // No-op narrowing refuses with 400 and leaves original grant active.
     await expect(
       narrowVaultGrantOffMain(dataRoot, {
+        actor: { kind: 'system', id: 'core', responsibleUserId: null },
         grantId: wideGrantId,
         replacementGrantId: allocateEntityId('grant'),
         constraints: {},
@@ -335,6 +346,7 @@ describe('Vault Tier 1 storage contracts', () => {
     // Changing capability to a sibling (non-narrowing) refuses with 400.
     await expect(
       narrowVaultGrantOffMain(dataRoot, {
+        actor: { kind: 'system', id: 'core', responsibleUserId: null },
         grantId: narrowGrantId,
         replacementGrantId: allocateEntityId('grant'),
         constraints: { targetCapabilityId: 'mcp.call-tool' },
@@ -433,13 +445,17 @@ describe('Vault Tier 1 storage contracts', () => {
     const now = new Date().toISOString();
 
     await createVaultReferenceOffMain(dataRoot, {
+      sealed: fixtureMaterial(
+        { ownerScope: 'workspace', workspaceId: workspaceId },
+        referenceId,
+        1
+      ),
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       referenceId,
       ownerScope: 'workspace',
       workspaceId,
       displayName: 'Workspace supply key',
       secretKind: 'api-key',
-      backendKind: 'encrypted-file',
-      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
     });
 
     // 1. Short-lived grant: plan created before expiry, then deadline passes -> receipt refuses.
@@ -494,6 +510,7 @@ describe('Vault Tier 1 storage contracts', () => {
       lifetime: 'workspace',
     });
     await revokeVaultGrantOffMain(dataRoot, {
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       grantId: racedGrantId,
       owner: { ownerScope: 'workspace', workspaceId },
     });
@@ -539,6 +556,7 @@ describe('Vault Tier 1 storage contracts', () => {
       now: () => now,
     });
     await advanceVaultReferenceOffMain(dataRoot, {
+      sealed: fixtureMaterial({ ownerScope: 'workspace', workspaceId }, referenceId, 2),
       owner: { ownerScope: 'workspace', workspaceId },
       referenceId,
       currentVersion: 2,
@@ -578,13 +596,17 @@ describe('Vault Tier 1 storage contracts', () => {
     const now = new Date().toISOString();
 
     await createVaultReferenceOffMain(dataRoot, {
+      sealed: fixtureMaterial(
+        { ownerScope: 'workspace', workspaceId: workspaceId },
+        referenceId,
+        1
+      ),
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       referenceId,
       ownerScope: 'workspace',
       workspaceId,
       displayName: 'Use conflict key',
       secretKind: 'api-key',
-      backendKind: 'encrypted-file',
-      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
     });
     await createVaultGrantOffMain(dataRoot, {
       grantId,
@@ -610,7 +632,6 @@ describe('Vault Tier 1 storage contracts', () => {
       workspaceId,
       vaultReferenceId: referenceId,
       materialVersion: 1,
-      backendKind: 'encrypted-file',
       resolvingPath: 'grant',
       grantId,
       outcome: 'succeeded',
@@ -636,7 +657,6 @@ describe('Vault Tier 1 storage contracts', () => {
         workspaceId,
         vaultReferenceId: referenceId,
         materialVersion: 1,
-        backendKind: 'encrypted-file',
         resolvingPath: 'grant',
         grantId,
         outcome: 'failed',
@@ -669,13 +689,17 @@ describe('Vault Tier 1 storage contracts', () => {
     const now = new Date().toISOString();
 
     await createVaultReferenceOffMain(dataRoot, {
+      sealed: fixtureMaterial(
+        { ownerScope: 'workspace', workspaceId: workspaceId },
+        referenceId,
+        1
+      ),
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       referenceId,
       ownerScope: 'workspace',
       workspaceId,
       displayName: 'Version-checked Workspace secret',
       secretKind: 'api-key',
-      backendKind: 'encrypted-file',
-      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
     });
     await createVaultGrantOffMain(dataRoot, {
       grantId,
@@ -751,6 +775,7 @@ describe('Vault Tier 1 storage contracts', () => {
 
     // Revoking the grant marks the existing receipt revoked; an exact retry with version 1 returns revoked.
     await revokeVaultGrantOffMain(dataRoot, {
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       grantId,
       owner: { ownerScope: 'workspace', workspaceId },
       now,
@@ -802,6 +827,7 @@ describe('Vault Tier 1 storage contracts', () => {
     });
 
     const vaultOps = createVaultOperationImplementations({
+      runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
       coreDb: { dataRoot },
       dataRoot,
       vaultUnlockState: unlockState,

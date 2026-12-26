@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -33,9 +33,8 @@ import {
 } from '../storage/file-worker-client.js';
 import { ensureConfigTemplateSurface, userDbPath } from '../storage/fs-layout.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { rotateSecret } from '../test-support/vault-files.js';
+import { oldSecretFiles } from '../test-support/legacy-vault.js';
 import {
   createLocalWorkspaceFixture,
   type WorkspaceFixture,
@@ -48,32 +47,30 @@ import {
 import { createServerMcpVaultOperationImplementations } from './server-mcp-vault-operations.js';
 import { recordVaultAdminAuditEvent } from './vault-admin-audit-events.js';
 import {
-  VaultChangeUnpublishedError,
   type VaultEntryMetadata,
   vaultOwnerOf,
   vaultSecretMaterialToString,
 } from './vault-backend.js';
-import { createEncryptedFileVaultBackend } from './vault-encrypted-file-backend.js';
+
 import { createVaultOperationImplementations } from './vault-operation-implementations.js';
 import type { VaultReferenceRecord } from './vault-references.js';
 import type { VaultStep } from './vault-steps.js';
 import * as vaultStorage from './vault-storage.js';
 import {
-  advanceVaultReferenceOffMain,
   createVaultGrantOffMain,
   createVaultReferenceOffMain,
   listVaultGrantsOffMain,
   listVaultReferencesOffMain,
   vaultStorageOperations,
 } from './vault-storage.js';
-import { createVaultUnlockState, vaultStoreDir } from './vault-unlock-state.js';
+import { createVaultUnlockState } from './vault-unlock-state.js';
 
 vi.mock('../storage/file-worker-client.js', { spy: true });
 vi.mock('./vault-storage.js', { spy: true });
 vi.mock('./vault-admin-audit-events.js', { spy: true });
 
 /*
- * What Core stores about a secret decides each change of it, and the encrypted files only follow. The
+ * The owner stores a change to a secret and its encrypted value together. The
  * anchors are A-VLT-7 and A-VLT-13 in docs/core/vault.md and the evidence of a change in
  * docs/core/evidence.md. The storage, its worker threads, the files and the operations are real. Only the
  * answers of the threads are lost here, as they are when a thread ends.
@@ -102,7 +99,7 @@ beforeEach(async () => {
   userId = fixture.memberIds[0]!;
   const { dataRoot, workspaceId } = fixture;
   ensureConfigTemplateSurface(dataRoot);
-  vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
+  vault = createVaultUnlockState({ dataRoot });
   await vault.unlock({ masterKey: MASTER_KEY });
   context = {
     kind: 'public',
@@ -124,6 +121,7 @@ afterEach(async () => {
 const operations = () => {
   const { dataRoot } = fixture;
   return createVaultOperationImplementations({
+    runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
     coreDb: { dataRoot },
     dataRoot,
     vaultUnlockState: vault,
@@ -134,21 +132,6 @@ const operations = () => {
   });
 };
 
-/** The file worker does the next step of this kind, and its answer is lost. */
-async function loseFileAnswer(kind: VaultStep['kind']): Promise<void> {
-  const { fileWorkerVault: ask } = await vi.importActual<
-    typeof import('../storage/file-worker-client.js')
-  >('../storage/file-worker-client.js');
-  let isLost = false;
-  vi.mocked(fileWorkerVault).mockImplementation(async (step, secrets) => {
-    const answer = await ask(step, secrets);
-    if (step.kind !== kind || isLost) return answer;
-    isLost = true;
-    throw new FileWorkerError('recovery_required', 'The answer is lost.');
-  });
-}
-
-/** The next steps of this kind do nothing: the file worker cannot do them. */
 async function failFileStep(kind: VaultStep['kind'], times = 1): Promise<void> {
   const { fileWorkerVault: ask } = await vi.importActual<
     typeof import('../storage/file-worker-client.js')
@@ -202,10 +185,6 @@ async function loseStorage(write: VaultWrite): Promise<void> {
   });
 }
 
-const filesOf = (referenceId: string): string[] => {
-  const place = join(vaultStoreDir(fixture.dataRoot), 'entries', referenceId);
-  return existsSync(place) ? readdirSync(place).sort() : [];
-};
 const references = async (): Promise<VaultReferenceRecord[]> => {
   const { dataRoot, workspaceId } = fixture;
   return [
@@ -220,46 +199,24 @@ const references = async (): Promise<VaultReferenceRecord[]> => {
 /** What each reference gives to a use: its secret, or why there is none. */
 async function secrets(): Promise<Record<string, string>> {
   const seen: Record<string, string> = {};
-  for (const { referenceId, status, currentVersion: version } of await references())
+  for (const reference of await references()) {
+    const { referenceId, status, currentVersion: version } = reference;
     seen[referenceId] =
       status !== 'active'
         ? status
         : await vault
             .backend()
-            .resolve({ referenceId, version })
+            .resolve({ referenceId, version, owner: vaultOwnerOf(reference) })
             .then(vaultSecretMaterialToString, (error: { code: string }) => error.code);
+  }
   return seen;
 }
-
-/** Every file of every secret. */
-const allFiles = (): Record<string, string[]> => {
-  const entries = join(vaultStoreDir(fixture.dataRoot), 'entries');
-  return existsSync(entries)
-    ? Object.fromEntries(readdirSync(entries).map((id) => [id, filesOf(id)]))
-    : {};
-};
 
 /** Core starts again and unlocks the Vault. */
 async function restart(): Promise<void> {
   vault.lock();
-  vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot: fixture.dataRoot });
+  vault = createVaultUnlockState({ dataRoot: fixture.dataRoot });
   await vault.unlock({ masterKey: MASTER_KEY });
-}
-
-/** The files say exactly what Core stored: one usable version of an active secret, and no other material. */
-async function expectSettledFiles(): Promise<void> {
-  const known = await references();
-  const files = allFiles();
-  for (const { referenceId, status, currentVersion } of known) {
-    const left = files[referenceId] ?? [];
-    if (status === 'active') {
-      expect(left).toContain('state.json');
-      expect(left).toContain(`${currentVersion}.enc`);
-      expect(left).not.toContain(`${currentVersion + 1}.enc`);
-    } else expect(left.filter((name) => name.endsWith('.enc'))).toEqual([]);
-  }
-  const ids = new Set(known.map(({ referenceId }) => referenceId));
-  expect(Object.keys(files).filter((id) => !ids.has(id))).toEqual([]);
 }
 
 async function auditEvents() {
@@ -459,17 +416,14 @@ async function prepareChange(
 
   // An imported Workspace knows its secret and has no material for it. Capture and restore make
   // exactly that shape, because a portable backup omits the material of the Vault.
-  const unbound = allocateEntityId('vault');
+  let unbound = '';
   if (operation === 'reference-rebind') {
-    await createVaultReferenceOffMain(dataRoot, {
-      referenceId: unbound,
-      ownerScope: 'workspace',
-      workspaceId,
-      displayName: 'Imported secret',
-      secretKind: 'api-key',
-      backendKind: 'encrypted-file',
-      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${unbound}`,
-    });
+    unbound = (
+      await vaultOps['vault.secret-create'](
+        { workspaceId, secretKind: 'api-key', material: FIRST },
+        context
+      )
+    ).referenceId;
     await restoreWorkspaceWithImportedVault();
   }
 
@@ -492,15 +446,15 @@ async function prepareChange(
     .backend()
     .store(
       { referenceId: login, material: FIRST, metadata: { ownerScope: 'user', userId } },
-      async () => {
+      async (_version, sealed) => {
         const created = await createVaultReferenceOffMain(dataRoot, {
+          actor: context.actorRef,
+          sealed,
           referenceId: login,
           ownerScope: 'user',
           userId,
           displayName: 'Codex harness Login',
           secretKind: 'codex-auth-json',
-          backendKind: 'encrypted-file',
-          backendLocator: `encrypted-file://user/${userId}/vault/${login}`,
           login: { provider: 'codex', accountId: 'FAKE-account', quarantined: false },
         });
         return created.reference;
@@ -587,7 +541,7 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
   /** Runs the change and gives back what ended it, and what the Audit says about it. */
   const run = async (disturb: () => unknown) => {
     const { change, target } = await prepareChange(operation);
-    const [before, files] = [await secrets(), allFiles()];
+    const before = await secrets();
     const old = new Set((await auditEvents()).map(({ id }) => id));
     await disturb();
     const failure = await change().then(
@@ -603,7 +557,7 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
     if (operation !== 'login-quarantine') expect(holderEvents).toEqual([]);
     else if (failure === null) expect(holderEvents).toMatchObject([{ outcome: 'succeeded' }]);
     const recorded = primaryEvents.map(({ outcome }) => outcome).sort();
-    return { target, before, files, failure, recorded };
+    return { target, before, failure, recorded };
   };
   /** The change is made: it did its effect, and nothing else. */
   const expectMade = async (before: Record<string, string>, target: string, given = SECOND) => {
@@ -630,15 +584,13 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
       expect(failure).toBeNull();
       expect(recorded).toEqual(['succeeded']);
       await expectMade(before, target);
-      await expectSettledFiles();
     }));
 
   it('changes nothing for anybody when Core did not store it', () =>
     asAdministrator(async () => {
-      const { before, files, failure, recorded } = await run(() => loseStorageAnswer(write, false));
+      const { before, failure, recorded } = await run(() => loseStorageAnswer(write, false));
       expectRefusal(failure, recorded);
       expect(await secrets()).toEqual(before);
-      expect(allFiles()).toEqual(files);
     }));
 
   it('has an unknown end when Core cannot read whether it is stored', () =>
@@ -657,67 +609,11 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
       // it says that they got no answer.
       if (operation === 'grant-issue') expect(recorded).toEqual(['succeeded', 'unknown']);
       else expect(recorded).toEqual([audited === 'after' ? 'unknown' : 'succeeded']);
-      // It was stored, so nobody gets the old secret, and the next unlock finishes its files.
-      await expectMade(before, target, 'unlock-required');
+      // The commit also decides a use before the restart.
+      await expectMade(before, target);
       await restart();
       await expectMade(before, target);
-      await expectSettledFiles();
     }));
-
-  if (effect === 'creates' || effect === 'replaces')
-    it('changes nothing for anybody when its material cannot be prepared', () =>
-      asAdministrator(async () => {
-        const { before, failure, recorded } = await run(() => loseFileAnswer('prepare'));
-        expectRefusal(failure, recorded);
-        expect(await secrets()).toEqual(before);
-        await restart();
-        expect(await secrets()).toEqual(before);
-        await expectSettledFiles();
-      }));
-
-  if (effect === 'creates' || effect === 'replaces') {
-    it('says that it is made and waits for an unlock when its files cannot follow', () =>
-      asAdministrator(async () => {
-        const { before, target, failure, recorded } = await run(() =>
-          failFileStep('publish', Number.POSITIVE_INFINITY)
-        );
-        expect(failure).toMatchObject({
-          code: 'vault_unlock_required',
-          status: 409,
-          message: expect.stringMatching(/was made.*unlocked again/),
-        });
-        expect(recorded).toEqual(['succeeded']);
-        await expectMade(before, target, 'unlock-required');
-        // The files can be written again. Only an unlock finishes them.
-        vi.mocked(fileWorkerVault).mockReset();
-        await expectMade(before, target, 'unlock-required');
-        await vault.unlock({ masterKey: MASTER_KEY });
-        await expectMade(before, target);
-        await expectSettledFiles();
-      }));
-
-    it('is made at once when the answer of its files is lost', () =>
-      asAdministrator(async () => {
-        const { before, target, failure } = await run(() => loseFileAnswer('publish'));
-        expect(failure).toBeNull();
-        await expectMade(before, target);
-        await expectSettledFiles();
-      }));
-  }
-
-  if (effect !== 'keeps')
-    it('is made also when the work on its files fails once', () =>
-      asAdministrator(async () => {
-        const { before, target, failure, recorded } = await run(() =>
-          failFileStep(effect === 'withdraws' ? 'erase' : 'publish')
-        );
-        expect(failure).toBeNull();
-        expect(recorded).toEqual(['succeeded']);
-        await expectMade(before, target);
-        await restart();
-        await expectMade(before, target);
-        await expectSettledFiles();
-      }));
 });
 
 // A-VLT-7 and A-VLT-15: nobody gets a new grant for a secret that nobody can use, and the answer names
@@ -729,75 +625,46 @@ describe.each<[asked: string, owner: 'workspace' | 'server' | 'user', inspect: s
   ['vault.grant-request', 'server', 'vault_reference_not_active'],
   ['vault.grant-request', 'user', 'vault_reference_not_active'],
 ])('%s for a secret of the %s', (asked, owner, inspect) => {
-  const nothing = async () => {};
-  const failPublication = () => failFileStep('publish', Number.POSITIVE_INFINITY);
-  const replace = async (reference: VaultReferenceRecord) => {
-    await failPublication();
-    await vault.backend().rotate({ reference, material: SECOND }, (currentVersion) =>
-      advanceVaultReferenceOffMain(fixture.dataRoot, {
-        owner: vaultOwnerOf(reference),
-        referenceId: reference.referenceId,
-        currentVersion,
-        expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
-      })
-    );
-  };
-  const loseMaterial = async ({ referenceId }: VaultReferenceRecord) =>
-    rmSync(join(vaultStoreDir(fixture.dataRoot), 'entries', referenceId, '1.enc'));
-
-  type GrantCase = [
-    name: string,
-    before: () => Promise<void>,
-    after: (reference: VaultReferenceRecord) => Promise<void>,
-    code: string | null,
-  ];
-  // Only the Worker of a Login replaces its secret.
-  const replaced: GrantCase[] =
-    owner === 'user'
-      ? []
-      : [['names the unlock that a new version needs', nothing, replace, 'vault_unlock_required']];
-  it.each<GrantCase>([
-    ['is given', nothing, nothing, null],
-    ['names the unlock that a new secret needs', failPublication, nothing, 'vault_unlock_required'],
-    ...replaced,
-    ['is refused when the material is missing', nothing, loseMaterial, inspect],
-  ])('%s', (_name, before, after, code) =>
+  it.each([
+    ['is given', null],
+    ['is refused when the value is missing', inspect],
+  ] as const)('%s', (_name, code) =>
     asAdministrator(async () => {
       const { dataRoot, workspaceId } = fixture;
       const referenceId = allocateEntityId('vault');
-      const [own, place] = {
-        workspace: [{ ownerScope: 'workspace', workspaceId } as const, `workspace/${workspaceId}`],
-        server: [{ ownerScope: 'server' } as const, 'server'],
-        user: [{ ownerScope: 'user', userId } as const, `user/${userId}`],
-      }[owner] as [VaultEntryMetadata, string];
-      await before();
-      /** A change that waits for an unlock says so, and it is made. */
-      const settle = <T>(change: Promise<T>) =>
-        change.catch((error: unknown) => {
-          if (!(error instanceof VaultChangeUnpublishedError)) throw error;
-          return error.reference;
-        });
-      const reference = await settle(
-        vault.backend().store({ referenceId, material: FIRST, metadata: own }, async () => {
+      const own: VaultEntryMetadata =
+        owner === 'server'
+          ? { ownerScope: 'server' }
+          : owner === 'workspace'
+            ? { ownerScope: 'workspace', workspaceId }
+            : { ownerScope: 'user', userId };
+      await vault
+        .backend()
+        .store({ referenceId, material: FIRST, metadata: own }, async (_version, sealed) => {
           const created = await createVaultReferenceOffMain(dataRoot, {
             ...own,
+            actor: context.actorRef,
+            sealed,
             referenceId,
             displayName: 'A secret',
             secretKind: { workspace: 'api-key', server: 'mcp-credential', user: 'codex-auth-json' }[
               owner
             ],
-            backendKind: 'encrypted-file',
-            backendLocator: `encrypted-file://${place}/vault/${referenceId}`,
             ...(owner === 'user'
               ? { login: { provider: 'codex', accountId: 'FAKE-account', quarantined: false } }
               : {}),
           });
           return created.reference;
-        })
-      );
+        });
       const threadId = allocateEntityId('th');
       await openThread(threadId);
-      await settle(after(reference));
+      if (code) {
+        const client = getCoreStorageClient(dataRoot);
+        const read = client.read.bind(client);
+        vi.spyOn(client, 'read').mockImplementation(async (target, op, input, options) =>
+          op === ops.materialRead ? [] : read(target, op, input, options)
+        );
+      }
 
       const vaultOps = operations();
       const give = {
@@ -894,13 +761,6 @@ describe('the key of a provider', () => {
       return (error as { readonly code: string }).code;
     }
   };
-  /** The files of the Vault while Core does not run. */
-  const files = () =>
-    createEncryptedFileVaultBackend({
-      masterKey: new Uint8Array(MASTER_KEY),
-      storeDir: vaultStoreDir(fixture.dataRoot),
-    });
-
   it.each([
     ['is withdrawn when its file cannot be erased', () => failFileStep('erase'), null],
     [
@@ -917,7 +777,8 @@ describe('the key of a provider', () => {
       const remove = () =>
         revokeVaultProviderCredential(
           { coreDb: { dataRoot: fixture.dataRoot }, vaultBackend: () => vault.backend() },
-          `vault://${referenceId}`
+          `vault://${referenceId}`,
+          context.actorRef
         );
       if (code) await expect(remove()).rejects.toMatchObject({ code, status: 409 });
       else await remove();
@@ -925,7 +786,6 @@ describe('the key of a provider', () => {
       // The same request completes the removal.
       await remove();
       expect(await use(referenceId)).toBe('reference-revoked');
-      await expectSettledFiles();
     })
   );
 
@@ -974,12 +834,27 @@ describe('the key of a provider', () => {
     const file = join(fixture.dataRoot, 'config/providers/openai-default.provider.jsonc');
     const authored = readFileSync(file, 'utf8');
     return {
-      write: () => writeFileSync(file, authored),
+      write: (id?: string) =>
+        writeFileSync(file, id ? authored.replace(/vault:\/\/[^"]+/, `vault://${id}`) : authored),
       writeWithoutVault: () =>
         writeFileSync(file, authored.replace(/vault:\/\/[^"]+/, 'env:OPENKIT_TEST_NO_KEY')),
       remove: () => rmSync(file),
     };
   };
+
+  it('leaves an earlier entry without a record for inspection when the profile names its ID', () =>
+    asAdministrator(async () => {
+      const { dataRoot } = fixture;
+      const { input, file } = oldSecretFiles(dataRoot, MASTER_KEY, { ownerScope: 'server' });
+      profile().write(input.referenceId);
+      await vault.unlock({ masterKey: MASTER_KEY });
+      await expect(setKey(SECOND)).rejects.toMatchObject({
+        code: 'provider_api_key_recovery_required',
+        status: 409,
+      });
+      await vault.unlock({ masterKey: MASTER_KEY });
+      expect(existsSync(file)).toBe(true);
+    }));
 
   it('is shown to an administrator as a use finds it, and reading it repairs nothing', () =>
     asAdministrator(async () => {
@@ -987,15 +862,7 @@ describe('the key of a provider', () => {
       const { referenceId } = await key();
       const core = runningCore();
       expect(await core.shown()).toBe('available');
-      await failFileStep('publish', Number.POSITIVE_INFINITY);
-      await expect(setKey(SECOND)).rejects.toMatchObject({ code: 'vault_unlock_required' });
-      expect(await core.shown()).toBe('provider_api_key_missing');
-      expect(await use(referenceId)).toBe('unlock-required');
-      // The files can be written again. Only an unlock finishes them.
-      vi.mocked(fileWorkerVault).mockReset();
-      expect(await core.shown()).toBe('provider_api_key_missing');
-      expect(await use(referenceId)).toBe('unlock-required');
-      await vault.unlock({ masterKey: MASTER_KEY });
+      await setKey(SECOND);
       expect(await core.shown()).toBe('available');
       expect(await use(referenceId)).toBe(SECOND);
     }));
@@ -1008,8 +875,7 @@ describe('the key of a provider', () => {
       const core = runningCore();
       openai.write();
       expect(await core.planned()).toBe('applied');
-      await failFileStep('publish', Number.POSITIVE_INFINITY);
-      await expect(setKey(SECOND)).rejects.toMatchObject({ code: 'vault_unlock_required' });
+      vault.lock();
       expect(await core.planned()).toBe('requires-restart');
       vi.mocked(fileWorkerVault).mockReset();
       await vault.unlock({ masterKey: MASTER_KEY });
@@ -1017,21 +883,7 @@ describe('the key of a provider', () => {
     }));
 
   it.each<[when: string, disturb: (core: ReturnType<typeof runningCore>) => Promise<unknown>]>([
-    [
-      'it waits for an unlock',
-      async () => {
-        await failFileStep('publish', Number.POSITIVE_INFINITY);
-        await expect(setKey(SECOND)).rejects.toMatchObject({ code: 'vault_unlock_required' });
-      },
-    ],
     ['the Vault is locked', async () => vault.lock()],
-    [
-      'the secrets cannot be checked',
-      async (core) => {
-        await failFileStep('check-all', Number.POSITIVE_INFINITY);
-        expect(await core.shown()).toBe('provider_api_key_missing');
-      },
-    ],
   ])('has to be withdrawn before its profile is removed, also while %s', (_when, disturb) =>
     asAdministrator(async () => {
       await setKey(FIRST);
@@ -1045,33 +897,10 @@ describe('the key of a provider', () => {
       expect(await core.planned()).toBe('requires-restart');
       await revokeVaultProviderCredential(
         { coreDb: { dataRoot: fixture.dataRoot }, vaultBackend: () => vault.backend() },
-        `vault://${referenceId}`
+        `vault://${referenceId}`,
+        context.actorRef
       );
       expect(await core.planned()).toBe('applied');
     })
   );
-
-  it('works from a store of v0.2.0-rc.4, and stays closed only when a fault put its file ahead', () =>
-    asAdministrator(async () => {
-      await setKey(FIRST);
-      const reference = await key();
-      const { referenceId } = reference;
-      // That release replaced the file first and then stored the version, in one request.
-      rotateSecret(files(), { referenceId, material: SECOND });
-      await advanceVaultReferenceOffMain(fixture.dataRoot, {
-        referenceId,
-        currentVersion: 2,
-        expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
-      });
-      await restart();
-      expect(await use(referenceId)).toBe(SECOND);
-
-      // It ended between the two steps, so nothing proves which key the person meant.
-      rotateSecret(files(), { referenceId, material: 'FAKE-unproven' });
-      await restart();
-      expect(await use(referenceId)).toBe('version-expired');
-      await setKey('FAKE-third');
-      expect(await use(referenceId)).toBe('FAKE-third');
-      await expectSettledFiles();
-    }));
 });

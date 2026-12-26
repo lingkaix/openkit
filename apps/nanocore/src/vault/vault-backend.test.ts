@@ -1,54 +1,28 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import {
-  assertVaultEntryMetadata,
-  createLockedVaultBackend,
-  VaultBackendError,
-} from './vault-backend.js';
-import type { VaultReferenceRecord } from './vault-references.js';
+import { assertVaultEntryMetadata } from './vault-backend.js';
 
-describe('vault backend boundary', () => {
-  it('reports locked health without blocking NanoCore boot', () => {
-    const backend = createLockedVaultBackend({
-      diagnostic: 'No unlock source is configured.',
-      kind: 'encrypted-file',
-    });
+import { createVaultUnlockState } from './vault-unlock-state.js';
 
-    expect(backend.health()).toEqual({
-      diagnostic: 'No unlock source is configured.',
-      kind: 'encrypted-file',
-      state: 'locked',
-    });
-  });
-
-  it('fails locked operations with typed redacted errors', async () => {
-    const backend = createLockedVaultBackend({
-      diagnostic: 'No unlock source is configured.',
-      kind: 'encrypted-file',
-    });
-    const material = 'live_secret_value';
+describe('Vault boundary', () => {
+  it('refuses locked operations without storing or disclosing a value', async () => {
+    const backend = createVaultUnlockState({ dataRoot: 'unused' }).backend();
+    expect(backend.health().state).toBe('locked');
     const referenceId = 'vault_00000000-0000-78b6-b4ac-a24bcc5d78a3';
-    const metadata = { ownerScope: 'server' } as const;
     const commit = vi.fn();
-    for (const use of [
+    for (const action of [
       () => backend.resolve({ referenceId }),
-      () => backend.store({ referenceId, material, metadata }, commit),
       () =>
-        backend.rotate({ reference: { referenceId } as VaultReferenceRecord, material }, commit),
+        backend.store(
+          { referenceId, metadata: { ownerScope: 'server' }, material: 'fixture' },
+          commit
+        ),
       () => backend.listReferences(),
       async () => backend.knownSecrets(),
     ]) {
-      const error = await use().then(
-        () => null,
-        (failure: unknown) => failure
-      );
-      expect(error).toBeInstanceOf(VaultBackendError);
-      expect(error).toMatchObject({ code: 'vault-locked' });
-      expect(String(error)).not.toContain(material);
+      await expect(action()).rejects.toMatchObject({ code: 'vault-locked' });
     }
     expect(commit).not.toHaveBeenCalled();
-    // A withdrawal is decided without the files. The next unlock erases the material.
-    await expect(backend.erase({ referenceId })).resolves.toBe(false);
   });
 
   it.each([

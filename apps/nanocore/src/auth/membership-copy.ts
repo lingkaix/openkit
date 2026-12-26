@@ -51,7 +51,7 @@ function keepCurrentPeople({ copy, replaced, ownerUserId, now }: WorkspaceRestor
       `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision,
          created_at, updated_at) VALUES (?, ?, 'active', ?, 1, ?, ?)
        ON CONFLICT(workspace_id, user_id) DO UPDATE SET status = 'active', removed_at = NULL,
-         membership_id = excluded.membership_id, revision = revision + (status <> 'active'),
+         membership_id = excluded.membership_id, revision = revision + 1,
          updated_at = excluded.updated_at`,
       ...[workspaceId, ownerUserId, now, now, now]
     );

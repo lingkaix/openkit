@@ -17,8 +17,6 @@ const reference: VaultReferenceRecord = {
   userId: null,
   displayName: 'Writer case',
   secretKind: 'http-bearer',
-  backendKind: 'encrypted-file',
-  backendLocator: null,
   status: 'active',
   currentVersion: 1,
   createdAt: '2026-11-15T00:00:00.000Z',

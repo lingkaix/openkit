@@ -24,7 +24,8 @@ import {
  * records every User database once it exists. A recorded database that is absent or empty is lost:
  * nothing creates a new one in its place. Only boot preparation and the storage worker call this.
  */
-const recordKey = (userId: string) => `storage.user-database:${userId}`;
+export const userDatabaseRecordPrefix = 'storage.user-database:';
+const recordKey = (userId: string) => userDatabaseRecordPrefix + userId;
 const serverOwnerRecordKey = (owner: SplitStorageOwner) => `storage.server-owner:${owner}`;
 
 /** `lost` also covers an empty file: this module never leaves one behind. */

@@ -135,16 +135,13 @@ export function readVaultReferenceId(secretRef: string): string | null {
 /** Whether Core knows this reference as a server key in this backend. A removal can be repeated. */
 async function isServerProviderKey(
   { dataRoot }: VaultDataRootOwner,
-  backend: VaultBackend,
   referenceId: string
 ): Promise<boolean> {
   const reference = await getVaultReferenceOffMain(dataRoot, { ownerScope: 'server' }, referenceId);
   return (
     reference?.ownerScope === 'server' &&
     reference.status !== 'unbound' &&
-    reference.secretKind === 'provider-api-key' &&
-    reference.backendKind === backend.kind &&
-    reference.backendLocator === `${backend.kind}://server/vault/${referenceId}`
+    reference.secretKind === 'provider-api-key'
   );
 }
 
@@ -158,7 +155,8 @@ async function isServerProviderKey(
  */
 export async function revokeVaultProviderCredential(
   input: Pick<CreateVaultProviderCredentialResolverInput, 'coreDb' | 'vaultBackend'>,
-  secretRef: string
+  secretRef: string,
+  actor: import('@openkit/protocol').ActorRef
 ): Promise<void> {
   const referenceId = readVaultReferenceId(secretRef);
   if (!referenceId)
@@ -167,17 +165,11 @@ export async function revokeVaultProviderCredential(
       'Provider secret reference cannot be revoked through Vault.'
     );
   const backend = input.vaultBackend();
-  const health = backend.health().state;
-  if (health !== 'available')
-    throw new VaultBackendError(
-      health === 'locked' ? 'vault-locked' : 'backend-unavailable',
-      'Vault backend is not available.'
-    );
   try {
-    if (!(await isServerProviderKey(input.coreDb, backend, referenceId))) {
+    if (!(await isServerProviderKey(input.coreDb, referenceId))) {
       throw new Error('Vault storage requires inspection.');
     }
-    await revokeVaultReference(input.coreDb, { referenceId });
+    await revokeVaultReference(input.coreDb, { referenceId, actor });
   } catch (cause) {
     if (isUnknownVaultEnd(cause)) throw new VaultChangeUnknownError({ cause });
     throw new VaultBackendError(

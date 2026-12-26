@@ -84,7 +84,7 @@ Use the deployment's named volume instead of the first bind mount when it owns `
 
 ## Vault Startup
 
-Local and server modes use the encrypted-file Vault under `DATA_ROOT/server/vault/`. The raw 32-byte master key remains in an exact-`0600` file outside the Data Root and is configured through `vault.encryptedFile.keyFilePath`.
+In both modes the Vault stores each encrypted value in the database of its owner. After an upgrade, unlock with the existing key to move the values. If an owner was unavailable, unlock again when it is available. Leave the old files in place for Core to remove. The raw 32-byte master key remains in an exact-`0600` file outside the Data Root and is configured through `vault.encryptedFile.keyFilePath`.
 
 A missing, invalid, or wrong key leaves Vault locked and readiness degraded without exposing key or filesystem details. See [NanoCore DATA_ROOT Config](nanocore-data-root-config.en.md) for key creation, backup warnings, and the complete config shape.
 

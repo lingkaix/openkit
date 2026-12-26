@@ -42,7 +42,7 @@ describe('Core composition and unwired operation startup check', () => {
     ensureConfigTemplateSurface(dataRoot);
     const bootId = createBootId();
     const stopping = new AbortController();
-    const vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
+    const vault = createVaultUnlockState({ dataRoot });
     try {
       const composed = composeCore(
         {

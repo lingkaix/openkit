@@ -1493,7 +1493,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     const keyFilePath = serverCfg.vault?.encryptedFile?.keyFilePath;
     expect(keyFilePath).toBeTruthy();
     const masterKey = await readFile(keyFilePath!);
-    const vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
+    const vault = createVaultUnlockState({ dataRoot });
     await vault.unlock({ masterKey });
     const loginRefId = allocateEntityId('vault');
     await vault.backend().store(
@@ -1502,15 +1502,15 @@ describe('Server Policy restricts named Users across credentials and contexts', 
         material: JSON.stringify({ tokens: { access_token: 'fixture-login-token' } }),
         metadata: { ownerScope: 'user', userId: member.userId },
       },
-      async () => {
+      async (_version, sealed) => {
         const created = await createVaultReferenceOffMain(dataRoot, {
+          sealed,
+          actor: { kind: 'system', id: 'core', responsibleUserId: null },
           referenceId: loginRefId,
           ownerScope: 'user',
           userId: member.userId,
           displayName: 'Member Codex Login',
           secretKind: 'codex-auth-json',
-          backendKind: 'encrypted-file',
-          backendLocator: `encrypted-file://user/${member.userId}/vault/${loginRefId}`,
           login: { provider: 'codex', accountId: 'acct-member', quarantined: false },
         });
         return created.reference;

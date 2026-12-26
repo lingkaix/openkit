@@ -554,7 +554,7 @@ export function AccountScreen({
       {credentials?.canManageServerCredentials ? (
         <div className="border-t border-separator pt-3">
           <h2 className="text-lg font-heading text-fg-strong">Server administration</h2>
-          <AccountSection title="Vault backend" {...disclosure('vault-admin')}>
+          <AccountSection title="Vault administration" {...disclosure('vault-admin')}>
             {vaultAdmin}
           </AccountSection>
         </div>

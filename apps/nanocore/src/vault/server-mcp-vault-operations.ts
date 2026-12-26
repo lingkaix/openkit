@@ -72,7 +72,6 @@ function projectReference(value: VaultReferenceRecord) {
     ownerScope: 'server' as const,
     workspaceId: null,
     secretKind: 'mcp-credential' as const,
-    backendKind: value.backendKind,
     currentVersion: value.currentVersion,
     status: value.status,
   };
@@ -262,14 +261,13 @@ export function createServerMcpVaultOperationImplementations(
         const created = await recordFailure(event, 'created', () =>
           vault.store(
             { referenceId, material: input.material, metadata: { ownerScope: 'server' } },
-            async () => {
+            async (_version, sealed) => {
               const { reference } = await createVaultReferenceOffMain(dataRoot, {
+                sealed,
                 referenceId,
                 ownerScope: 'server',
                 secretKind: 'mcp-credential',
                 displayName: 'Shared MCP credential',
-                backendKind: vault.kind,
-                backendLocator: `${vault.kind}://server/vault/${referenceId}`,
                 audit: prepareAuditEvent({
                   ...event,
                   outcome: 'succeeded',
@@ -294,18 +292,21 @@ export function createServerMcpVaultOperationImplementations(
         const event = auditEventOf(context, input.requestId, 'secret-rotate', input.referenceId);
         const updated = await changeCredential(() =>
           recordFailure(event, 'rotated', () =>
-            vault.rotate({ reference: current, material: input.material }, (currentVersion) =>
-              advanceVaultReferenceOffMain(dataRoot, {
-                owner: { ownerScope: 'server' },
-                referenceId: input.referenceId,
-                currentVersion,
-                expectedWriterGeneration: vaultCredentialWriterOf(current).generation,
-                audit: prepareAuditEvent({
-                  ...event,
-                  outcome: 'succeeded',
-                  summary: 'Server MCP credential rotated.',
-                }),
-              })
+            vault.rotate(
+              { reference: current, material: input.material },
+              (currentVersion, sealed) =>
+                advanceVaultReferenceOffMain(dataRoot, {
+                  sealed,
+                  owner: { ownerScope: 'server' },
+                  referenceId: input.referenceId,
+                  currentVersion,
+                  expectedWriterGeneration: vaultCredentialWriterOf(current).generation,
+                  audit: prepareAuditEvent({
+                    ...event,
+                    outcome: 'succeeded',
+                    summary: 'Server MCP credential rotated.',
+                  }),
+                })
             )
           )
         );

@@ -52,7 +52,7 @@ import {
 /**
  * The single generic off-Main storage wire envelope (CLEAN-BASE-1222 one shape).
  *
- * Only 6 structural kinds exist (`open`, `close`, `freeze`, `thaw`, `write`, `read`) — zero
+ * Only structural kinds exist (`open`, `checkpoint`, `close`, `freeze`, `thaw`, `write`, `read`) — zero
  * per-domain message kinds and zero domain imports in Database. Every serving `open`, `write`, and `read` binds the
  * owner-derived canonical file under `dataRoot` and (for a Workspace and its Light Apps) the active
  * generation of that Workspace (CR-STORAGE-INV-1222 #1).
@@ -60,7 +60,7 @@ import {
 export type StorageWorkerRequest =
   | {
       readonly id: number;
-      readonly kind: 'open';
+      readonly kind: 'open' | 'checkpoint';
       readonly dbKey: string;
       readonly dbPath: string;
       readonly scope: StorageScope;
@@ -485,7 +485,7 @@ export function wireStorageWorker(
 
   /**
    * An archiving or archived Workspace stays readable. Only an active one accepts writes, except that
-   * an archiving one accepts the writes that end its open work (`whileArchiving`).
+   * an archiving one accepts writes ending its open work and a schema migration may finish at unlock.
    */
   const admittedStates = {
     read: new Set(['active', 'archiving', 'archived']),
@@ -496,7 +496,10 @@ export function wireStorageWorker(
 
   const accessOf = (
     entry: PreparedStorageWriteRequest['entry'] | PreparedStorageReadRequest['entry']
-  ): Access => (entry.kind === 'write' && entry.whileArchiving ? 'drain' : entry.kind);
+  ): Access => {
+    if (entry.kind === 'read' || entry.whileArchived) return 'read';
+    return entry.whileArchiving ? 'drain' : 'write';
+  };
 
   /**
    * Decides from Core, for each use, whether a target names the selected database of its Workspace.
@@ -1081,10 +1084,26 @@ export function wireStorageWorker(
     let stage = 'validate';
     try {
       switch (message.kind) {
-        case 'open': {
+        case 'open':
+        case 'checkpoint': {
           stage = 'open';
-          ensureOpen(message.dbKey, message.dbPath, message.scope, message.generation, 'read');
-          postReadReply({ id, ok: true, value: undefined });
+          const entry = ensureOpen(
+            message.dbKey,
+            message.dbPath,
+            message.scope,
+            message.generation,
+            'read'
+          );
+          let complete: boolean | undefined;
+          if (message.kind === 'checkpoint') {
+            const result = controlStoreFor(entry.sqlite).checkpoint();
+            complete =
+              result.busy === 0 &&
+              result.log === 0 &&
+              result.checkpointed === 0 &&
+              result.walBytes === 0;
+          }
+          postReadReply({ id, ok: true, value: complete });
           return;
         }
         case 'close': {

@@ -91,7 +91,7 @@ Each owner validates its file and journal. An unavailable service or extension b
 | `nanohost` | Optional private NanoHost HTTP/2 identity, bind, rendezvous, credential reference, and two file-backed rotation slots. |
 | `nanohost.deploymentId` | Optional assertion of `deploymentId` from `DATA_ROOT/server/layout.json`. Omit it to use the Data Root identity directly. Enrollment refuses a conflicting assertion before writing any enrollment state. |
 
-Server mode requires a `BETTER_AUTH_SECRET` of at least 32 characters. The encrypted Vault store lives under `DATA_ROOT/server/vault/`, while its key file should live outside `DATA_ROOT` and must never be regenerated for an existing store.
+Server mode requires a `BETTER_AUTH_SECRET` of at least 32 characters. The Vault keeps each encrypted value in the database of the Server, User or Workspace that owns it. Keep the key file outside `DATA_ROOT` and never regenerate it for an existing Vault.
 
 ## `config/providers/*.provider.jsonc`
 

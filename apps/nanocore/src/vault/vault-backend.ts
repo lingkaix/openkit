@@ -7,11 +7,7 @@ import {
 } from '@openkit/config-schema';
 import { OperationError } from '../operation-error-core.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import type { VaultReferenceRecord } from '../storage/vault-native-codecs.js';
-
-/** Concrete Vault backend kind supported by NanoCore. */
-export type VaultBackendKind = 'encrypted-file';
-
+import type { StoredMaterial, VaultReferenceRecord } from '../storage/vault-native-codecs.js';
 /** Owner scope recorded with non-secret vault material metadata. */
 export type VaultOwnerScope = 'server' | 'user' | 'workspace';
 
@@ -33,7 +29,6 @@ export type VaultBackendErrorCode =
   | 'backend-unavailable'
   | 'reference-not-found'
   | 'reference-revoked'
-  | 'unlock-required'
   | 'vault-locked'
   | 'version-expired';
 
@@ -42,8 +37,6 @@ export type VaultBackendHealthState = 'available' | 'locked' | 'unavailable';
 
 /** Redacted backend health projection. */
 export interface VaultBackendHealth {
-  /** Concrete backend kind. */
-  readonly kind: VaultBackendKind;
   /** Current availability and lock state. */
   readonly state: VaultBackendHealthState;
   /** Redacted human-readable diagnostic. */
@@ -67,20 +60,10 @@ export interface VaultEntryMetadata {
   };
 }
 
-/** Non-secret inventory row returned by list operations. */
-export interface VaultReferenceInventoryEntry extends VaultEntryMetadata {
-  /** Stable vault reference id. */
-  readonly referenceId: string;
-  /** Backend kind that stores this reference's material. */
-  readonly backendKind: VaultBackendKind;
-  /** Current material version. */
-  readonly currentVersion: number;
-  /** Number of versions known to the backend. */
-  readonly versionCount: number;
-  /** True when every version is revoked. */
-  readonly revoked: boolean;
-  /** ISO timestamp for the latest material update. */
-  readonly updatedAt: string;
+/** The server reference and its private subscription identity, from one snapshot. */
+export interface VaultReferenceInventoryEntry {
+  readonly reference: VaultReferenceRecord;
+  readonly providerSubscriptionAccount?: VaultEntryMetadata['providerSubscriptionAccount'];
 }
 
 /** What a use of a Server secret would get now. */
@@ -100,10 +83,10 @@ export interface VaultResolveInput {
   /** Optional explicit version; current version is used when omitted. */
   readonly version?: number;
   /** Whose material this must be. Material of anyone else is refused. */
-  readonly owner?: Pick<VaultListReferencesInput, 'ownerScope' | 'workspaceId' | 'userId'>;
+  readonly owner?: VaultEntryMetadata;
 }
 
-/** Whose secret a reference is, as its files say it. */
+/** Whose secret a reference is, as its record says it. */
 export const vaultOwnerOf = ({ ownerScope, workspaceId, userId }: VaultReferenceRecord) => ({
   ownerScope,
   ...(workspaceId === null ? {} : { workspaceId }),
@@ -128,63 +111,37 @@ export interface VaultRotateInput {
   readonly material: VaultSecretMaterial;
 }
 
-/**
- * Stores in the metadata of Core that `version` is the current one, and answers with the reference.
- * This write alone decides whether a secret is changed.
- */
-export type CommitVaultVersion = (version: number) => Promise<VaultReferenceRecord>;
+export type CommitVaultVersion = (
+  version: number,
+  sealed: StoredMaterial
+) => Promise<VaultReferenceRecord>;
 
 /** Input used to erase the material of a withdrawn reference. */
 export interface VaultEraseInput {
   /** Stable vault reference id. */
   readonly referenceId: string;
   /** Whose material this must be. Material of anyone else stays. */
-  readonly owner?: Pick<VaultListReferencesInput, 'ownerScope' | 'workspaceId'>;
+  readonly owner?: VaultEntryMetadata;
 }
 
-/** Input used to list non-secret reference metadata. */
-export interface VaultListReferencesInput {
-  /** Exact reference to authenticate without inspecting unrelated references. */
-  readonly referenceId?: string;
-  /** Optional owner scope filter. */
-  readonly ownerScope?: VaultOwnerScope;
-  /** Optional workspace id filter. */
-  readonly workspaceId?: string;
-  /** Optional user id filter. */
-  readonly userId?: string;
-}
-
-/**
- * The Vault as the rest of Core uses it.
- *
- * Its files are read and written off the main thread. A refusal is a `VaultBackendError`.
- *
- * The metadata of Core decides every change. The files prepare a version that nobody can use before
- * that, and publish or erase afterwards. What a file step leaves is finished at the next unlock. Until
- * then, a version that is stored and not published refuses each use with `unlock-required`.
- */
+/** The Vault as the rest of Core uses it. Only Vault opens a value. */
 export interface VaultBackend {
-  /** Concrete backend kind. */
-  readonly kind: VaultBackendKind;
   /** Returns redacted backend health. */
   health(): VaultBackendHealth;
   /** Resolves one secret material version. The caller owns the bytes. */
   resolve(input: VaultResolveInput): Promise<VaultSecretMaterial>;
   /** Refuses as `resolve` does, and gives nobody the secret. */
   check(input: VaultResolveInput): Promise<void>;
-  /**
-   * Stores the material of a new reference, or of an imported one that has none, when `commit` stores
-   * the reference. A failure of `commit` is thrown as it is.
-   *
-   * @throws VaultChangeUnpublishedError when the change is made and its files cannot follow.
-   */
+  /** Commits a new value and its record together. */
   store(input: VaultStoreInput, commit: CommitVaultVersion): Promise<VaultReferenceRecord>;
   /** Gives a reference a new current version when `commit` stores it, with the same failures. */
   rotate(input: VaultRotateInput, commit: CommitVaultVersion): Promise<VaultReferenceRecord>;
   /** Destroys the material of a reference that Core has withdrawn. Returns true when erased or absent, false when not erased yet. */
   erase(input: VaultEraseInput): Promise<boolean>;
-  /** Lists non-secret inventory metadata of the asked references, each proven by its files. */
-  listReferences(input?: VaultListReferencesInput): Promise<VaultReferenceInventoryEntry[]>;
+  /** An authored provider reference may still name an unresolved entry from the upgrade. */
+  hasUnclaimedEntry(referenceId: string): boolean;
+  /** Lists Server references, including withdrawn subscription accounts. */
+  listReferences(): Promise<VaultReferenceInventoryEntry[]>;
   /**
    * The active secrets of the Server, each with the answer that a use of its stored version got when
    * Core last checked it. It is for answers that cannot wait, and it permits nothing.
@@ -224,29 +181,6 @@ export class VaultChangeUnknownError extends OperationError {
     message = 'Nobody knows whether this change of the Vault was made. Inspect the inventory before a new request.'
   ) {
     super('recovery_required', message, 409, options);
-  }
-}
-
-/** A secret was changed and its files could not follow, so nobody can use it before the next unlock. */
-export class VaultUnlockRequiredError extends OperationError {
-  constructor(options: ErrorOptions, what = 'This secret was changed.') {
-    super(
-      'vault_unlock_required',
-      `${what} The secret can be used after the Vault is unlocked again.`,
-      409,
-      options
-    );
-  }
-}
-
-/** The change that was asked for is made, and its secret waits for the next unlock. */
-export class VaultChangeUnpublishedError extends VaultUnlockRequiredError {
-  constructor(
-    /** The reference as the change stored it. */
-    readonly reference: VaultReferenceRecord,
-    options: ErrorOptions
-  ) {
-    super(options, 'This change of the Vault was made.');
   }
 }
 
@@ -310,95 +244,6 @@ export function assertVaultEntryMetadata(metadata: VaultEntryMetadata): void {
       'backend-unavailable',
       'Vault entry metadata does not match its owner scope.'
     );
-  }
-}
-
-/** Input used to create a locked backend projection. */
-export interface CreateLockedVaultBackendInput {
-  /** Concrete backend kind. */
-  readonly kind: VaultBackendKind;
-  /** Redacted lock diagnostic. */
-  readonly diagnostic: string;
-}
-
-/**
- * Creates a backend projection that truthfully reports locked state.
- *
- * @param input Locked backend kind and diagnostic.
- * @returns Vault backend whose material operations fail with vault-locked.
- */
-export function createLockedVaultBackend(input: CreateLockedVaultBackendInput): VaultBackend {
-  return new LockedVaultBackend(input.kind, input.diagnostic);
-}
-
-/** Locked backend implementation used before a concrete backend is unlocked. */
-class LockedVaultBackend implements VaultBackend {
-  public readonly kind: VaultBackendKind;
-
-  private readonly diagnostic: string;
-
-  /**
-   * Creates a locked backend implementation.
-   *
-   * @param kind Concrete backend kind.
-   * @param diagnostic Redacted lock diagnostic.
-   */
-  public constructor(kind: VaultBackendKind, diagnostic: string) {
-    this.kind = kind;
-    this.diagnostic = diagnostic;
-  }
-
-  /**
-   * Returns the locked health projection.
-   *
-   * @returns Redacted locked backend health.
-   */
-  public health(): VaultBackendHealth {
-    return {
-      diagnostic: this.diagnostic,
-      kind: this.kind,
-      state: 'locked',
-    };
-  }
-
-  public async resolve(): Promise<never> {
-    throw this.lockedError();
-  }
-
-  public async check(): Promise<never> {
-    throw this.lockedError();
-  }
-
-  public async store(): Promise<never> {
-    throw this.lockedError();
-  }
-
-  public async rotate(): Promise<never> {
-    throw this.lockedError();
-  }
-
-  /** The next unlock erases it. */
-  public async erase(): Promise<boolean> {
-    return false;
-  }
-
-  public async listReferences(): Promise<never> {
-    throw this.lockedError();
-  }
-
-  public knownSecrets(): never {
-    throw this.lockedError();
-  }
-
-  public async refreshKnownSecrets(): Promise<void> {}
-
-  /**
-   * Builds the shared locked-state error.
-   *
-   * @returns Typed locked vault backend error.
-   */
-  private lockedError(): VaultBackendError {
-    return new VaultBackendError('vault-locked', this.diagnostic);
   }
 }
 

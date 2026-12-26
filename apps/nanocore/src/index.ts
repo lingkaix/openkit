@@ -68,7 +68,6 @@ const dataRoot = resolveDataRoot(process.env);
 const bootId = createBootId();
 const stopping = new AbortController();
 const vault = createVaultUnlockState({
-  backendKind: 'encrypted-file',
   dataRoot,
 });
 const facts: LiveFacts = {};

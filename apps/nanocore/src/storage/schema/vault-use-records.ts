@@ -1,13 +1,8 @@
 import { sql } from 'drizzle-orm';
-import { index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
-
-import type { VaultReferenceBackendKind } from './vault-references.js';
+import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 /** Durable vault use ownership scopes. */
 export type VaultUseOwnerScope = 'server' | 'workspace';
-
-/** Durable vault use backend kinds. */
-export type VaultUseBackendKind = VaultReferenceBackendKind;
 
 /** Durable vault use resolution paths. */
 export type VaultUseResolvingPath = 'grant' | 'plan' | 'admin' | 'provider';
@@ -31,8 +26,6 @@ export const vaultUseRecords = sqliteTable(
     vaultReferenceId: text('vault_reference_id').notNull(),
     /** Secret material version resolved when known. */
     materialVersion: integer('material_version'),
-    /** Backend that resolved or attempted the use. */
-    backendKind: text('backend_kind').$type<VaultUseBackendKind>().notNull(),
     /** Path that triggered resolution. */
     resolvingPath: text('resolving_path').$type<VaultUseResolvingPath>().notNull(),
     /** Vault grant id when grant-based. */
@@ -71,6 +64,14 @@ export const vaultUseRecords = sqliteTable(
     holderEndProof: text('holder_end_proof'),
   },
   (table) => [
+    check(
+      'use_records_holderPlace_json',
+      sql`${table.holderPlaceJson} IS NULL OR json_valid(${table.holderPlaceJson})`
+    ),
+    check(
+      'use_records_deliveryProof_json',
+      sql`${table.deliveryProofJson} IS NULL OR json_valid(${table.deliveryProofJson})`
+    ),
     index('vault_use_records_owner_idx').on(table.ownerScope, table.workspaceId, table.outcome),
     index('vault_use_records_reference_idx').on(
       table.vaultReferenceId,

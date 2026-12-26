@@ -32,7 +32,6 @@ import {
 } from '@openkit/storage';
 import { assertScopeAdmitted, isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
-import { ensureEncryptedFileVaultStoreDirectory } from '../vault/vault-store-directory.js';
 import {
   ServerOwnerAdmissionError,
   SPLIT_STORAGE_DB_PATHS,
@@ -124,8 +123,6 @@ export interface FsLayoutPaths {
   serverRuntimeAgents: string;
   /** Server-owned runtime session directory. */
   serverRuntimeSessions: string;
-  /** Server-owned secret vault directory. */
-  serverVault: string;
   /** Server-owned migration artifact directory. */
   serverMigrations: string;
   /** Server-owned vendored metadata directory. */
@@ -258,7 +255,6 @@ export function ensureLayoutDirectories(root: string): FsLayoutPaths {
     serverRuntimeConfig: join(serverRoot, 'runtime', 'config'),
     serverRuntimeAgents: join(serverRoot, 'runtime', 'agents'),
     serverRuntimeSessions: join(serverRoot, 'runtime', 'sessions'),
-    serverVault: join(serverRoot, 'vault'),
     serverMigrations: join(serverRoot, 'migrations'),
     serverVendor: join(serverRoot, 'vendor'),
     serverModelsDev: join(serverRoot, 'vendor', 'models.dev'),
@@ -268,11 +264,10 @@ export function ensureLayoutDirectories(root: string): FsLayoutPaths {
   ensureDataRootLayoutMarker(root);
 
   for (const path of Object.values(paths).filter(
-    (path) => path !== paths.root && path !== paths.server && path !== paths.serverVault
+    (path) => path !== paths.root && path !== paths.server
   )) {
     ensureLayoutDirectory(path);
   }
-  ensureEncryptedFileVaultStoreDirectory({ storeDir: paths.serverVault });
 
   ensureConfigTemplateSurface(root);
 

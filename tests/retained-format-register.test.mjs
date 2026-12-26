@@ -1,7 +1,10 @@
 // openkit-test-platform: posix
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 const root = new URL('..', import.meta.url);
 const migrations = new URL('apps/nanocore/drizzle/', root);
@@ -94,7 +97,7 @@ function columnsOf(body) {
 
 /**
  * Lists the tables and `table.column` names that the migrations of one database leave behind.
- * Reads CREATE TABLE, ALTER TABLE ADD COLUMN, RENAME TO and DROP TABLE from the migration text.
+ * Reads CREATE TABLE, ALTER TABLE ADD or DROP COLUMN, RENAME TO and DROP TABLE from the migration text.
  * An ALTER TABLE or CREATE TABLE it does not read fails the check.
  */
 function tablesOf(directory) {
@@ -114,6 +117,15 @@ function tablesOf(directory) {
       const added = statement.match(/^ALTER\s+TABLE\s+(\S+)\s+ADD\s+(?:COLUMN\s+)?(\S+)/iu);
       if (added) {
         tables.get(identifier(added[1]).name).push(identifier(added[2]).name);
+        continue;
+      }
+      const removed = statement.match(/^ALTER\s+TABLE\s+(\S+)\s+DROP\s+COLUMN\s+(\S+)\s*$/iu);
+      if (removed) {
+        const table = identifier(removed[1]).name;
+        const column = identifier(removed[2]).name;
+        const columns = tables.get(table);
+        assert.ok(columns?.includes(column), `${name} drops unknown column ${table}.${column}`);
+        columns.splice(columns.indexOf(column), 1);
         continue;
       }
       const renamed = statement.match(/^ALTER\s+TABLE\s+(\S+)\s+RENAME\s+TO\s+(\S+)/iu);
@@ -144,6 +156,21 @@ function tablesOf(directory) {
   assert.ok(names.size > 0, `${directory} has no tables`);
   return names;
 }
+
+test('a dropped column must exist in that table at that step', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'format-journal-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const folder = pathToFileURL(dir).href;
+  writeFileSync(
+    join(dir, '0000.sql'),
+    'CREATE TABLE items (id TEXT, old TEXT); ALTER TABLE items DROP COLUMN old;'
+  );
+  assert.deepEqual([...tablesOf(folder)], ['items', 'items.id']);
+  for (const table of ['items', 'other']) {
+    writeFileSync(join(dir, '0001.sql'), `ALTER TABLE ${table} DROP COLUMN old;`);
+    assert.throws(() => tablesOf(folder), /drops unknown column/u);
+  }
+});
 
 const databases = {
   NanoHost: tablesOf('extensions/nanohost'),

@@ -231,7 +231,6 @@ const VAULT_REFERENCES = {
   apiKey: 'reference-field-poison-should-never-render',
   items: [
     {
-      backendKind: 'encrypted-file',
       currentVersion: 2,
       ownerScope: 'workspace',
       referenceId: 'vault_00000000-0000-7fce-81f5-bbcd6886eec4',
@@ -241,7 +240,6 @@ const VAULT_REFERENCES = {
       accessToken: 'reference-row-poison-should-never-render',
     },
     {
-      backendKind: 'encrypted-file',
       currentVersion: 1,
       ownerScope: 'workspace',
       referenceId: 'vault_00000000-0000-79ba-85de-cbbc8f50e6fa',
@@ -250,7 +248,6 @@ const VAULT_REFERENCES = {
       workspaceId: WORKSPACE.id,
     },
     {
-      backendKind: 'encrypted-file',
       currentVersion: 0,
       ownerScope: 'workspace',
       referenceId: 'vault_00000000-0000-771c-a997-47522da0dafe',
@@ -333,7 +330,6 @@ const VAULT_USE_RECORDS = {
       workspaceId: WORKSPACE.id,
       vaultReferenceId: 'vault_00000000-0000-7fce-81f5-bbcd6886eec4',
       materialVersion: 2,
-      backendKind: 'encrypted-file',
       resolvingPath: 'grant',
       grantId: 'grant_00000000-0000-7904-88dd-6de9f2d54a4e',
       planId: null,
@@ -352,7 +348,6 @@ const VAULT_USE_RECORDS = {
       workspaceId: WORKSPACE.id,
       vaultReferenceId: 'vault_00000000-0000-7a31-b0e1-45f0875d4f6f',
       materialVersion: null,
-      backendKind: 'encrypted-file',
       resolvingPath: 'grant',
       grantId: null,
       planId: null,
@@ -370,7 +365,6 @@ const VAULT_USE_RECORDS = {
       workspaceId: WORKSPACE.id,
       vaultReferenceId: 'vault_00000000-0000-718b-bed8-d5cdaac28798',
       materialVersion: null,
-      backendKind: 'encrypted-file',
       resolvingPath: 'provider',
       grantId: null,
       planId: null,
@@ -1140,7 +1134,7 @@ describe('Vault settings (board 15)', () => {
     const renderedText = document.body.textContent ?? '';
     expect(renderedText).toContain('vault_00000000-0000-7fce-81f5-bbcd6886eec4');
     expect(renderedText).toContain('Release worker [redacted]');
-    expect(screen.queryByText('Vault backend', { exact: true })).not.toBeInTheDocument();
+    expect(screen.queryByText('Vault administration', { exact: true })).not.toBeInTheDocument();
     expect(
       screen.queryByText(DEPLOYMENT_ADMIN_VAULT_STATUS.backendKind, { exact: true })
     ).not.toBeInTheDocument();

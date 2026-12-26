@@ -1,6 +1,8 @@
 import {
   AgentEnvironmentCredentialDeclarationSchema,
   AgentEnvironmentPackageSchema,
+  ProviderSubscriptionAccountSlotIdSchema,
+  SubscriptionProviderIdSchema,
 } from '@openkit/config-schema';
 import {
   type ActorRef,
@@ -27,10 +29,8 @@ import type {
   VaultGrantStatus,
   VaultInjectionPlanStatus,
   VaultInjectionReceiptRevocationStatus,
-  VaultReferenceBackendKind,
   VaultReferenceOwnerScope,
   VaultReferenceStatus,
-  VaultUseBackendKind,
   VaultUseOutcome,
   VaultUseOwnerScope,
   VaultUseResolvingPath,
@@ -83,10 +83,6 @@ export interface VaultReferenceRecord {
   readonly displayName: string;
   /** Non-secret secret kind. */
   readonly secretKind: string;
-  /** Backend that owns secret material. */
-  readonly backendKind: VaultReferenceBackendKind;
-  /** Redacted backend locator. */
-  readonly backendLocator: string | null;
   /** Reference lifecycle status. */
   readonly status: VaultReferenceStatus;
   /** Current material version known to metadata. */
@@ -103,14 +99,12 @@ export interface VaultReferenceRecord {
 
 /** Raw SQLite row for one vault reference. */
 export interface VaultReferenceRow {
-  readonly ended_reason: string | null;
   readonly reference_id: string;
   readonly owner_scope: VaultReferenceOwnerScope;
   readonly workspace_id: string | null;
   readonly user_id: string | null;
   readonly display_name: string;
   readonly secret_kind: string;
-  readonly backend_kind: VaultReferenceBackendKind;
   readonly backend_locator: string | null;
   readonly status: VaultReferenceStatus;
   readonly current_version: number;
@@ -125,6 +119,7 @@ export interface VaultReferenceRow {
 
 /** Input used to create one non-secret vault reference. */
 export interface CreateVaultReferenceInput {
+  readonly sealed: StoredMaterial;
   readonly actor?: ActorRef | undefined;
   /** Stable vault reference id. */
   readonly referenceId: string;
@@ -138,10 +133,6 @@ export interface CreateVaultReferenceInput {
   readonly displayName: string;
   /** Non-secret secret kind. */
   readonly secretKind: string;
-  /** Backend that owns secret material. */
-  readonly backendKind: VaultReferenceBackendKind;
-  /** Redacted backend locator. */
-  readonly backendLocator?: string | null;
   /** Trusted explicit User harness subtype; no public metadata setter initializes it. */
   readonly login?: HarnessLoginMetadata;
   /** Optional deterministic clock. */
@@ -158,6 +149,7 @@ export interface CreateVaultReferenceResult {
 
 /** Input used to advance one active vault reference's material version. */
 export interface AdvanceActiveVaultReferenceVersionInput {
+  readonly sealed: StoredMaterial;
   /** Reference whose material version should advance. */
   readonly referenceId: string;
   /** Exact stored or next material version reported by the backend. */
@@ -179,14 +171,11 @@ export interface RevokeVaultReferenceInput {
 
 /** Input used to bind local material to one imported workspace vault reference. */
 export interface RebindWorkspaceVaultReferenceInput {
+  readonly sealed: StoredMaterial;
   /** Workspace that owns the reference. */
   readonly workspaceId: string;
   /** Reference to bind. */
   readonly referenceId: string;
-  /** Backend that now owns local secret material. */
-  readonly backendKind: VaultReferenceBackendKind;
-  /** Redacted backend locator. */
-  readonly backendLocator: string;
   /** Current material version returned by the backend. */
   readonly currentVersion: number;
   /** Optional deterministic clock. */
@@ -218,7 +207,12 @@ export function getVaultReference(
  * @param input Vault reference creation input.
  * @throws Error when scope identity fields are inconsistent.
  */
-export function assertVaultReferenceScope(input: CreateVaultReferenceInput): void {
+export function assertVaultReferenceScope(
+  input: Pick<
+    CreateVaultReferenceInput,
+    'ownerScope' | 'workspaceId' | 'userId' | 'referenceId' | 'login'
+  >
+): void {
   if (!isEntityId('vault', input.referenceId))
     throw new Error('Vault reference identity must use the canonical vault kind.');
   if (input.ownerScope === 'server' && (input.workspaceId || input.userId)) {
@@ -257,9 +251,7 @@ export function vaultReferenceSelectSql(): string {
     reference_id,
     display_name,
     secret_kind,
-    backend_kind,
     backend_locator,
-    ended_reason,
     status,
     current_version,
     login_provider,
@@ -317,15 +309,13 @@ export function mapVaultReferenceRow(row: VaultReferenceRow): VaultReferenceReco
   return {
     ...(login ? { login } : {}),
     ...(credentialWriter ? { credentialWriter } : {}),
-    backendKind: row.backend_kind,
-    backendLocator: row.backend_locator,
     createdAt: row.created_at,
     currentVersion: row.current_version,
     displayName: row.display_name,
     ownerScope: row.owner_scope,
     referenceId: row.reference_id,
     secretKind: row.secret_kind,
-    status: row.status === 'active' && row.ended_reason != null ? 'revoked' : row.status,
+    status: row.status,
     updatedAt: row.updated_at,
     userId: row.user_id,
     workspaceId: row.workspace_id,
@@ -399,7 +389,6 @@ export interface VaultGrantRecord {
 
 /** Raw SQLite row for one vault grant. */
 export interface VaultGrantRow {
-  readonly ended_reason: string | null;
   readonly reference_scope: VaultReferenceOwnerScope | null;
   readonly reference_owner_id: string | null;
   readonly reference_generation: number | null;
@@ -610,7 +599,6 @@ export function vaultGrantSelectSql(): string {
     lifetime,
     policy_decision_id,
     approval_id,
-    ended_reason,
     status,
     created_at,
     expires_at
@@ -638,7 +626,7 @@ export function mapVaultGrantRow(row: VaultGrantRow): VaultGrantRecord {
     lifetime: row.lifetime,
     ownerScope: row.owner_scope,
     policyDecisionId: row.policy_decision_id,
-    status: row.status === 'active' && row.ended_reason != null ? 'revoked' : row.status,
+    status: row.status,
     subjectSummary: row.subject_summary,
     targetAgentId: row.target_agent_id,
     targetLaunchId: row.target_launch_id,
@@ -684,8 +672,6 @@ export interface VaultUseRecord {
   readonly vaultReferenceId: string;
   /** Secret material version resolved when known. */
   readonly materialVersion: number | null;
-  /** Backend that resolved or attempted the use. */
-  readonly backendKind: VaultUseBackendKind;
   /** Path that triggered resolution. */
   readonly resolvingPath: VaultUseResolvingPath;
   /** Vault grant id when grant-based. */
@@ -717,7 +703,6 @@ export interface VaultUseRow {
   readonly workspace_id: string | null;
   readonly vault_reference_id: string;
   readonly material_version: number | null;
-  readonly backend_kind: VaultUseBackendKind;
   readonly resolving_path: VaultUseResolvingPath;
   readonly grant_id: string | null;
   readonly plan_id: string | null;
@@ -743,8 +728,6 @@ export interface CreateVaultUseRecordInput {
   readonly vaultReferenceId: string;
   /** Secret material version resolved when known. */
   readonly materialVersion?: number | null;
-  /** Backend that resolved or attempted the use. */
-  readonly backendKind: VaultUseBackendKind;
   /** Path that triggered resolution. */
   readonly resolvingPath: VaultUseResolvingPath;
   /** Vault grant id when grant-based. */
@@ -805,7 +788,6 @@ export function vaultUseSelectSql(): string {
     workspace_id,
     vault_reference_id,
     material_version,
-    backend_kind,
     resolving_path,
     grant_id,
     plan_id,
@@ -830,7 +812,6 @@ export function mapVaultUseRow(row: VaultUseRow): VaultUseRecord {
   const record: VaultUseRecord = {
     launchId: row.launch_id,
     auditEventId: row.audit_event_id,
-    backendKind: row.backend_kind,
     capabilityCallId: row.capability_call_id,
     failureCode: row.failure_code,
     grantId: row.grant_id,
@@ -1185,6 +1166,26 @@ export const HarnessLoginIdentitySchema = z
 export const HarnessLoginMetadataSchema = HarnessLoginIdentitySchema.extend({
   observations: HarnessLoginObservationsSchema.nullable().optional(),
 }).strict();
+export const SealedValueSchema = z
+  .object({
+    formatVersion: z.literal(1),
+    nonce: z.instanceof(Uint8Array).refine((bytes) => bytes.length === 12),
+    ciphertext: z.instanceof(Uint8Array).refine((bytes) => bytes.length >= 16),
+  })
+  .strict();
+
+export type SealedValue = z.infer<typeof SealedValueSchema>;
+
+export const SubscriptionPairSchema = z.strictObject({
+  subscriptionProviderId: SubscriptionProviderIdSchema,
+  accountSlotId: ProviderSubscriptionAccountSlotIdSchema,
+});
+
+export const StoredMaterialSchema = SealedValueSchema.extend({
+  providerSubscriptionAccount: SubscriptionPairSchema.optional(),
+});
+export type StoredMaterial = z.infer<typeof StoredMaterialSchema>;
+
 export const referenceFields = {
   referenceId: z.string(),
   ownerScope,
@@ -1192,8 +1193,6 @@ export const referenceFields = {
   userId: optionalString,
   displayName: z.string(),
   secretKind: z.string(),
-  backendKind: z.literal('encrypted-file'),
-  backendLocator: optionalString,
   login: HarnessLoginIdentitySchema.optional(),
   now: clock,
 };
@@ -1262,7 +1261,6 @@ export const useFields = {
   workspaceId: optionalString,
   vaultReferenceId: z.string(),
   materialVersion: z.number().nullable().optional(),
-  backendKind: z.literal('encrypted-file'),
   resolvingPath: z.enum(['grant', 'plan', 'admin', 'provider']),
   grantId: optionalString,
   planId: optionalString,
@@ -1284,7 +1282,6 @@ export const VaultReferenceRecordSchema = z
     credentialWriter: VaultCredentialWriterSchema.optional(),
     workspaceId: nullableString,
     userId: nullableString,
-    backendLocator: nullableString,
     status: z.enum(['active', 'revoked', 'unbound']),
     currentVersion: z.number(),
     createdAt: z.string(),
@@ -1674,6 +1671,7 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
       record: z
         .object({
           ...referenceFields,
+          sealed: StoredMaterialSchema,
           serverMcp: serverMcpAuthority.optional(),
           publicMutation: publicMutationAuthority.optional(),
         })
@@ -1709,6 +1707,7 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
           referenceId: z.string(),
           currentVersion: z.number(),
           expectedWriterGeneration: z.number().int().nonnegative().safe(),
+          sealed: StoredMaterialSchema,
           now: clock,
           serverMcp: serverMcpAuthority.optional(),
           publicMutation: publicMutationAuthority.optional(),
@@ -1752,8 +1751,7 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
         .object({
           workspaceId: z.string(),
           referenceId: z.string(),
-          backendKind: z.literal('encrypted-file'),
-          backendLocator: z.string(),
+          sealed: StoredMaterialSchema,
           currentVersion: z.number(),
           now: clock,
           publicMutation: publicMutationAuthority.optional(),

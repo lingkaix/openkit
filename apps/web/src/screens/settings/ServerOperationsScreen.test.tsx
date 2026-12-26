@@ -41,7 +41,7 @@ describe('Server operations destination', () => {
     expect(cleanup).toHaveBeenCalledExactlyOnceWith({});
     for (const [name, path] of [
       ['Configuration and Policy', '/settings/configuration'],
-      ['Vault backend and secrets', '/settings/vault-admin'],
+      ['Vault administration', '/settings/vault-admin'],
       ['Hosts', '/settings/hosts'],
       ['Server audit', '/settings/server-audit'],
       ['App update', '/settings/app-update'],

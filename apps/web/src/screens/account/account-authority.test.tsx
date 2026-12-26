@@ -134,7 +134,7 @@ describe('Account authority after admission', () => {
     operations['credential.list'].mockRejectedValue(denied);
     open();
     await screen.findByText('Local account');
-    expect(screen.queryByText('Vault backend')).toBeNull();
+    expect(screen.queryByText('Vault administration')).toBeNull();
     expect(operations['vault.status']).not.toHaveBeenCalled();
   });
 
@@ -203,7 +203,7 @@ describe('Account authority after admission', () => {
     ['/settings/access-tokens', 'Credentials'],
     ['/settings/admin-access', 'My admin access'],
     ['/workspace/vault', 'Vault'],
-    ['/settings/vault-admin', 'Vault backend'],
+    ['/settings/vault-admin', 'Vault administration'],
   ])('opens only the requested Account section from %s', async (path, heading) => {
     const { operations, email, open } = account(`${path}?view=compact#details`);
     operations['caller.read'].mockResolvedValue(session);

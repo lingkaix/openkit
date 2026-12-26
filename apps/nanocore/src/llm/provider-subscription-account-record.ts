@@ -155,7 +155,6 @@ export function classifyProviderSubscriptionAccountPair(
   if (!record) return 'subscription_account_absent';
   if (!bound) return 'subscription_account_logged_out';
   const secret = known.get(bound);
-  if (secret?.refusal === 'unlock-required') return 'subscription_vault_unavailable';
   return secret?.refusal === null && sameSubscriptionAccountPair(secret.account, pair)
     ? null
     : 'subscription_account_integrity_unavailable';

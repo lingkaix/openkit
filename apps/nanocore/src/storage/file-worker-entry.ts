@@ -96,7 +96,7 @@ import { decodeItemBody } from '../runtime/history-records.js';
 import type { WorkSources } from '../runtime/source-lineage-read.js';
 import { readWorkerTranscript } from '../runtime/worker-transcript-reading.js';
 import { containsQueryInFields, parseSearchQuery } from '../search-text.js';
-import { removeSecretsOfWorkspaces } from '../vault/vault-encrypted-file-backend.js';
+import { removeSecretsOfWorkspaces } from '../vault/legacy-vault.js';
 import { runVaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
 import {
   AgentEnvironmentSnapshotPreparationError,

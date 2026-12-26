@@ -1,8 +1,5 @@
 // openkit-test-platform: posix
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { chmod, readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { GRANT_VALUE_HANDOUT_DISCLOSURE } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -26,6 +23,7 @@ import {
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { storedBytes } from '../test-support/vault-values.js';
 import {
   countOpenSandboxes,
   type DeclaredSecret,
@@ -41,7 +39,7 @@ import { skillOperator } from '../test-support/workspace-skills.js';
  * Acceptance contract tests for the two kinds of credential withdrawal (`credential-withdraw-modes-1224`):
  * ordinary vs emergency revocation, withdrawal preview with private-Thread counting, human-session-only
  * enforcement (`human_session_required`), Workspace owner rights (A-IDN-21), grant hand-out disclosure,
- * running-memory redaction after ordinary withdrawal (A-VLT-30), unbound and locked-Vault erasure, and
+ * running-memory redaction after ordinary withdrawal (A-VLT-30), and
  * uncollected file closure on grant vs secret withdrawal and short Host outages.
  */
 
@@ -62,20 +60,6 @@ afterAll(async () => {
   await disposeCores();
   await provider?.close();
 });
-
-async function encryptedFiles(dataRoot: string, referenceId: string): Promise<string[]> {
-  const dir = join(dataRoot, 'server', 'vault', 'entries', referenceId);
-  if (!existsSync(dir)) return [];
-  return (await readdir(dir)).filter((name) => name.endsWith('.enc')).sort();
-}
-
-async function storedBytes(core: Core): Promise<Buffer> {
-  const entries = await readdir(core.dataRoot, { recursive: true, withFileTypes: true });
-  const files = entries.filter((entry) => entry.isFile());
-  return Buffer.concat(
-    await Promise.all(files.map(({ parentPath, name }) => readFile(join(parentPath, name))))
-  );
-}
 
 async function issueWorkspaceToken(
   core: Core,
@@ -792,118 +776,6 @@ describe('two kinds of credential withdrawal', () => {
     },
     180_000
   );
-
-  // Acceptance #16 & #17: withdrawing an unbound secret after Workspace restore, and locked-Vault erasure.
-  it('withdraws an unbound restored secret and reports storedValueErased=false while Vault is locked until unlock erases it', async () => {
-    const dataRoot = await copyRoot(seed.team.dataRoot);
-    const core = await startCore({ dataRoot, mode: 'server', identified: true });
-    const { administrator, owner } = seed.team;
-    const createdWs = ok(
-      await core.call('workspace.create', { name: 'Restore + lock check' }, owner.session)
-    );
-    const workspaceId = (createdWs.workspaceId ?? createdWs.id) as string;
-
-    // Case 16: secret becomes unbound after Workspace restore -> vault.secret-revoke erases its file.
-    const restoreSecret = ok(
-      await core.call(
-        'vault.secret-create',
-        { workspaceId, secretKind: 'api-key', material: `unbound-${randomUUID()}` },
-        administrator.session
-      )
-    ) as { referenceId: string };
-    expect(await encryptedFiles(dataRoot, restoreSecret.referenceId)).toEqual(['1.enc']);
-    const backupId = allocateEntityId('wsbak');
-    ok(
-      await core.call(
-        'workspace.backup-capture',
-        { workspaceId, backupId, purpose: 'backup' },
-        administrator.session
-      )
-    );
-    ok(await core.call('workspace.archive', { workspaceId }, administrator.session));
-    ok(
-      await core.call(
-        'workspace.backup-restore',
-        { workspaceId, backupId, acknowledgeLostSafety: true },
-        administrator.session
-      )
-    );
-    const refsAfterRestore = ok(
-      await core.call('vault.reference-list', { workspaceId }, owner.session)
-    ).items as { referenceId: string; status: string }[];
-    expect(
-      refsAfterRestore.find((item) => item.referenceId === restoreSecret.referenceId)?.status
-    ).toBe('unbound');
-    const revokedUnbound = ok(
-      await core.call(
-        'vault.secret-revoke',
-        { workspaceId, referenceId: restoreSecret.referenceId },
-        owner.session
-      )
-    );
-    expect(revokedUnbound).toMatchObject({
-      status: 'revoked',
-      storedValueErased: true,
-    });
-    expect(await encryptedFiles(dataRoot, restoreSecret.referenceId)).toEqual([]);
-
-    // Case 17: secret withdrawn while Vault is locked reports storedValueErased: false, then unlock erases it.
-    const lockedSecret = ok(
-      await core.call(
-        'vault.secret-create',
-        { workspaceId, secretKind: 'api-key', material: `locked-${randomUUID()}` },
-        administrator.session
-      )
-    ) as { referenceId: string };
-    expect(await encryptedFiles(dataRoot, lockedSecret.referenceId)).toEqual(['1.enc']);
-    ok(await core.call('vault.lock', {}, administrator.session));
-    const revokedLocked = ok(
-      await core.call(
-        'vault.secret-revoke',
-        { workspaceId, referenceId: lockedSecret.referenceId },
-        administrator.session
-      )
-    );
-    expect(revokedLocked).toMatchObject({
-      status: 'revoked',
-      storedValueErased: false,
-    });
-    expect(await encryptedFiles(dataRoot, lockedSecret.referenceId)).toEqual(['1.enc']);
-    ok(await core.call('vault.unlock', {}, administrator.session));
-    expect(await encryptedFiles(dataRoot, lockedSecret.referenceId)).toEqual([]);
-
-    // Case 17 (file cannot be erased while Vault is unlocked): reports storedValueErased: false,
-    // and the next unlock erases the file once writable again.
-    const protectedSecret = ok(
-      await core.call(
-        'vault.secret-create',
-        { workspaceId, secretKind: 'api-key', material: `unremovable-${randomUUID()}` },
-        administrator.session
-      )
-    ) as { referenceId: string };
-    const protectedDir = join(dataRoot, 'server', 'vault', 'entries', protectedSecret.referenceId);
-    expect(await encryptedFiles(dataRoot, protectedSecret.referenceId)).toEqual(['1.enc']);
-    await chmod(protectedDir, 0o500);
-    try {
-      const failedErase = ok(
-        await core.call(
-          'vault.secret-revoke',
-          { workspaceId, referenceId: protectedSecret.referenceId },
-          administrator.session
-        )
-      );
-      expect(failedErase).toMatchObject({
-        status: 'revoked',
-        storedValueErased: false,
-      });
-      expect(await encryptedFiles(dataRoot, protectedSecret.referenceId)).toEqual(['1.enc']);
-    } finally {
-      await chmod(protectedDir, 0o700);
-    }
-    ok(await core.call('vault.lock', {}, administrator.session));
-    ok(await core.call('vault.unlock', {}, administrator.session));
-    expect(await encryptedFiles(dataRoot, protectedSecret.referenceId)).toEqual([]);
-  }, 120_000);
 
   // Acceptance #19: short Host outage after Worker ends: active secret retries and stores files; withdrawn secret does not retry and closes directory.
   it('retries file collection after a short Host outage when active, and stops retrying once withdrawn', async () => {

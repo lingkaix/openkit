@@ -31,7 +31,8 @@ export function createConfigModule(services: CoreServices): CoreModule {
       revokeProviderSecret: (secretRef) =>
         revokeVaultProviderCredential(
           { coreDb: { dataRoot }, vaultBackend: () => vault.backend() },
-          secretRef
+          secretRef,
+          { kind: 'user', id: actor.userId }
         ),
       onCredentialBindingChange: async (change) => {
         await recordWorkspaceAuditEvent(dataRoot, {

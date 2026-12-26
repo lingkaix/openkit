@@ -27,19 +27,32 @@ export const vaultKeyCheck = sqliteTable(
   (table) => [check('single_key_check', sql`${table.id} = 1`)]
 );
 
-export const vaultShares = sqliteTable('vault_shares', {
-  shareId: text('share_id').primaryKey().notNull(),
-  vaultReferenceId: text('vault_reference_id').notNull(),
-  workspaceId: text('workspace_id').notNull(),
-  audience: text('audience', { enum: ['own-work', 'workspace'] }).notNull(),
-  workersMayHold: integer('workers_may_hold', { mode: 'boolean' }).notNull(),
-  membershipId: text('membership_id').notNull(),
-  createdAt: text('created_at').notNull(),
-  expiresAt: text('expires_at'),
-  endedAt: text('ended_at'),
-  endedByJson: text('ended_by_json'),
-  endedReason: text('ended_reason'),
-});
+export const vaultShares = sqliteTable(
+  'vault_shares',
+  {
+    shareId: text('share_id').primaryKey().notNull(),
+    vaultReferenceId: text('vault_reference_id').notNull(),
+    workspaceId: text('workspace_id').notNull(),
+    audience: text('audience', { enum: ['own-work', 'workspace'] }).notNull(),
+    workersMayHold: integer('workers_may_hold', { mode: 'boolean' }).notNull(),
+    membershipId: text('membership_id').notNull(),
+    createdAt: text('created_at').notNull(),
+    expiresAt: text('expires_at'),
+    endedAt: text('ended_at'),
+    endedByJson: text('ended_by_json'),
+    endedReason: text('ended_reason'),
+  },
+  (table) => [
+    check(
+      'shares_endedBy_json',
+      sql`${table.endedByJson} IS NULL OR json_valid(${table.endedByJson})`
+    ),
+    check(
+      'shares_ending',
+      sql`(${table.endedAt} IS NULL) = (${table.endedByJson} IS NULL) AND (${table.endedAt} IS NULL) = (${table.endedReason} IS NULL)`
+    ),
+  ]
+);
 
 export const vaultRestores = sqliteTable(
   'vault_restores',
@@ -55,6 +68,11 @@ export const vaultRestores = sqliteTable(
     confirmedAt: text('confirmed_at'),
   },
   (table) => [
+    check('restores_unreadableOwners_json', sql`json_valid(${table.unreadableOwnersJson})`),
+    check(
+      'restores_confirmedBy_json',
+      sql`${table.confirmedByJson} IS NULL OR json_valid(${table.confirmedByJson})`
+    ),
     check(
       'workspace_restore',
       sql`(${table.kind} = 'workspace') = (${table.workspaceId} IS NOT NULL)`

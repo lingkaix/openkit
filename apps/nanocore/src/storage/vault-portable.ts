@@ -1,7 +1,9 @@
 import type Database from 'better-sqlite3';
+import { clearCopiedVaultValues } from './vault-material.js';
 
 /** Only for a private bundle copy or a private W1 candidate. Never edits the source owner. */
 export function makeVaultHistoryInert(sqlite: Database.Database): void {
+  clearCopiedVaultValues(sqlite);
   sqlite.exec(`UPDATE vault_references SET backend_locator=NULL, current_version=0,
     status='unbound', login_provider=NULL, login_account_id=NULL, login_quarantined=NULL,
     login_observations_json=NULL, credential_writer_json=NULL;

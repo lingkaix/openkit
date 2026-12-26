@@ -49,6 +49,7 @@ import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
+import { fixtureMaterial } from '../test-support/vault-values.js';
 import { createVaultGrantOffMain, createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import {
@@ -1158,13 +1159,17 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     // 1. Workspace-scoped team MCP server with a Vault grant naming agent-a and operation 'mcp.call-tool' ONLY.
     const wsRefId = allocateEntityId('vault');
     await createVaultReferenceOffMain(f.fixture.dataRoot, {
+      sealed: fixtureMaterial(
+        { ownerScope: 'workspace', workspaceId: f.fixture.workspaceId },
+        wsRefId,
+        1
+      ),
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       ownerScope: 'workspace',
       workspaceId: f.fixture.workspaceId,
       referenceId: wsRefId,
       secretKind: 'api-key',
       displayName: 'Team Tool WS Secret',
-      backendKind: 'encrypted-file',
-      backendLocator: `encrypted-file://workspace/${f.fixture.workspaceId}/vault/${wsRefId}`,
     });
     const wsGrantId = allocateEntityId('grant');
     await createVaultGrantOffMain(f.fixture.dataRoot, {
@@ -1257,13 +1262,13 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     // 2. Server-scoped team MCP server with a Server Vault grant allowing agent-a ONLY.
     const srvRefId = allocateEntityId('vault');
     await createVaultReferenceOffMain(f.fixture.dataRoot, {
+      sealed: fixtureMaterial({ ownerScope: 'server' }, srvRefId, 1),
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       ownerScope: 'server',
       workspaceId: null,
       referenceId: srvRefId,
       secretKind: 'api-key',
       displayName: 'Server MCP Secret',
-      backendKind: 'encrypted-file',
-      backendLocator: `encrypted-file://server/vault/${srvRefId}`,
     });
     const srvGrantId = allocateEntityId('grant');
     await createVaultGrantOffMain(f.fixture.dataRoot, {
@@ -1350,13 +1355,17 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
 
     const refId = allocateEntityId('vault');
     const createdRef = await createVaultReferenceOffMain(f.fixture.dataRoot, {
+      sealed: fixtureMaterial(
+        { ownerScope: 'workspace', workspaceId: f.fixture.workspaceId },
+        refId,
+        1
+      ),
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
       ownerScope: 'workspace',
       workspaceId: f.fixture.workspaceId,
       referenceId: refId,
       secretKind: 'api-key',
       displayName: 'Agent A Secret',
-      backendKind: 'encrypted-file',
-      backendLocator: `encrypted-file://workspace/${f.fixture.workspaceId}/vault/${refId}`,
     });
     const ref = createdRef.reference;
     const grantId = allocateEntityId('grant');

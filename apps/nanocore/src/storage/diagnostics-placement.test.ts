@@ -16,10 +16,9 @@ import { createGatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { storeSecret } from '../test-support/vault-files.js';
-import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
+
 import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
-import { createVaultUnlockState, vaultStoreDir } from '../vault/vault-unlock-state.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
@@ -182,7 +181,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
     }
   });
 
-  it('places all Vault and subscription inventory reads, parsing, and authentication in the off-Main file worker while keeping live supply checks accurate', async () => {
+  it('keeps Vault and subscription file access off Main while keeping live supply checks accurate', async () => {
     expect(isMainThread).toBe(true);
 
     const adminId = allocateEntityId('usr');
@@ -200,42 +199,45 @@ describe('Diagnostics internal placement and live-count checks', () => {
       allowedLogicalModelIds: ['vault-smart', 'codex-smart'],
     });
 
-    const storeDir = vaultStoreDir(fixture.dataRoot);
     const masterKey = randomBytes(32);
     const subVaultRefId = allocateEntityId('vault');
-    const backend = createEncryptedFileVaultBackend({ storeDir, masterKey });
-    storeSecret(backend, {
-      referenceId: vaultRefId,
-      material: 'fixture-off-main-diagnostics-key',
-      metadata: { ownerScope: 'server' },
-    });
-    storeSecret(backend, {
-      referenceId: subVaultRefId,
-      material: JSON.stringify({
-        access: 'tok-access',
-        refresh: 'tok-refresh',
-        expires: 4_102_444_800_000,
-      }),
-      metadata: {
-        ownerScope: 'server',
-        providerSubscriptionAccount: {
-          subscriptionProviderId: 'openai-codex',
-          accountSlotId: 'primary',
-        },
-      },
-    });
+    const vault = createVaultUnlockState(fixture);
+    const backend = await vault.unlock({ masterKey });
     for (const [referenceId, secretKind] of [
       [vaultRefId, 'provider-api-key'],
       [subVaultRefId, 'provider-subscription-oauth'],
-    ] as const)
-      await createVaultReferenceOffMain(fixture.dataRoot, {
-        referenceId,
-        ownerScope: 'server',
-        displayName: 'A secret of the Server',
-        secretKind,
-        backendKind: 'encrypted-file',
-        backendLocator: `encrypted-file://server/vault/${referenceId}`,
-      });
+    ] as const) {
+      const subscription = referenceId === subVaultRefId;
+      const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' } as const;
+      const material = subscription
+        ? JSON.stringify({
+            access: 'fixture-access',
+            refresh: 'fixture-refresh',
+            expires: 4102444800000,
+          })
+        : 'fixture-off-main-diagnostics-key';
+      await backend.store(
+        {
+          referenceId,
+          material,
+          metadata: {
+            ownerScope: 'server',
+            ...(subscription ? { providerSubscriptionAccount: pair } : {}),
+          },
+        },
+        async (_version, sealed) =>
+          (
+            await createVaultReferenceOffMain(fixture.dataRoot, {
+              referenceId,
+              secretKind,
+              displayName: 'Server credential',
+              ownerScope: 'server',
+              sealed,
+              actor: { kind: 'user', id: adminId },
+            })
+          ).reference
+      );
+    }
     const subAccountDir = join(
       fixture.dataRoot,
       'server',
@@ -263,12 +265,6 @@ describe('Diagnostics internal placement and live-count checks', () => {
         2
       )}\n`
     );
-    const vault = createVaultUnlockState({
-      backendKind: 'encrypted-file',
-      dataRoot: fixture.dataRoot,
-    });
-    await vault.unlock({ masterKey });
-
     const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
     const counter = createInFlightMutatingCommandCounter();
     const baseServices = {
@@ -325,7 +321,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
       if (
         isMainThread &&
         (stack.includes('vault-encrypted-file-store') ||
-          stack.includes('vault-encrypted-file-backend') ||
+          stack.includes('legacy-vault') ||
           stack.includes('provider-subscription-account'))
       ) {
         mainThreadStorageJsonParses += 1;
@@ -429,7 +425,6 @@ describe('Diagnostics internal placement and live-count checks', () => {
 
     const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
     const vault = createVaultUnlockState({
-      backendKind: 'encrypted-file',
       dataRoot: fixture.dataRoot,
     });
     const counter = createInFlightMutatingCommandCounter();

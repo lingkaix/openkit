@@ -81,8 +81,7 @@ export interface VaultUseAuditedBackend {
 /**
  * Opens secrets for one purpose and records each attempt as a VaultUse without the secret.
  *
- * What Core stores about a reference decides whether it can be used, and with which version. The files
- * of the Vault only hold the material.
+ * The owner database decides whether the reference can be used and holds its current version.
  */
 export function createVaultUseAuditedBackend(
   input: CreateVaultUseAuditedBackendInput
@@ -284,7 +283,6 @@ class AuditedVaultUse implements VaultUseAuditedBackend {
     await createVaultUseRecordOffMain(this.input.db.dataRoot, {
       launchId: this.input.launchId ?? null,
       auditEventId,
-      backendKind: this.input.backend.kind,
       capabilityCallId: this.input.capabilityCallId ?? null,
       failureCode,
       grantId: this.input.grantId ?? null,

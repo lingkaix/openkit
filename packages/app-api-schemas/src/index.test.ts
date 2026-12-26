@@ -1605,7 +1605,6 @@ describe('app api schemas', () => {
   it('keeps credential-pattern rejection on secret-adjacent Vault metadata', () => {
     expect(
       VaultAdminStatusResponseSchema.safeParse({
-        backendKind: 'encrypted-file',
         state: 'available',
         diagnostic: 'Public fixture ghp_FAKE_8',
       }).success
@@ -1615,7 +1614,6 @@ describe('app api schemas', () => {
   it('accepts redacted vault admin payloads and rejects secret-shaped responses', () => {
     expect(
       VaultAdminStatusResponseSchema.parse({
-        backendKind: 'encrypted-file',
         state: 'locked',
         diagnostic: 'Vault backend is locked.',
       }).state
@@ -1662,7 +1660,6 @@ describe('app api schemas', () => {
     ).toBe(Buffer.from('workspace-secret').toString('base64'));
     expect(
       VaultAdminRebindWorkspaceReferenceResponseSchema.parse({
-        backendKind: 'encrypted-file',
         currentVersion: 1,
         ownerScope: 'workspace',
         referenceId: 'vault_00000000-0000-7f9a-ae09-1112bc878c49',
@@ -1675,7 +1672,6 @@ describe('app api schemas', () => {
       VaultAdminListWorkspaceReferencesResponseSchema.parse({
         items: [
           {
-            backendKind: 'encrypted-file',
             currentVersion: 0,
             ownerScope: 'workspace',
             referenceId: 'vault_00000000-0000-7f9a-ae09-1112bc878c49',
@@ -1689,14 +1685,12 @@ describe('app api schemas', () => {
     ).toBe('unbound');
     expect(
       VaultAdminUnlockResponseSchema.parse({
-        backendKind: 'encrypted-file',
         state: 'available',
         diagnostic: 'Vault backend is available.',
       }).state
     ).toBe('available');
     expect(
       VaultAdminLockResponseSchema.parse({
-        backendKind: 'encrypted-file',
         state: 'locked',
         diagnostic: 'Vault backend is locked.',
       }).state
@@ -1704,7 +1698,6 @@ describe('app api schemas', () => {
     for (const secret of rawSecretShapes) {
       expect(
         VaultAdminStatusResponseSchema.safeParse({
-          backendKind: 'encrypted-file',
           state: 'available',
           diagnostic: `raw secret ${secret}`,
         }).success
@@ -1722,7 +1715,6 @@ describe('app api schemas', () => {
       ).toBe(false);
       expect(
         VaultAdminRebindWorkspaceReferenceResponseSchema.safeParse({
-          backendKind: 'encrypted-file',
           currentVersion: 1,
           ownerScope: 'workspace',
           referenceId: 'vault_00000000-0000-7f9a-ae09-1112bc878c49',
@@ -4738,7 +4730,6 @@ describe('app api schemas', () => {
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             vaultReferenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
             materialVersion: 1,
-            backendKind: 'encrypted-file',
             resolvingPath: 'grant',
             grantId: 'grant_00000000-0000-7fe9-9377-b84721e910b4',
             planId: null,
@@ -4762,7 +4753,6 @@ describe('app api schemas', () => {
             workspaceId: null,
             vaultReferenceId: 'vault_00000000-0000-74ac-b50a-3150f74675d0',
             materialVersion: 1,
-            backendKind: 'encrypted-file',
             resolvingPath: 'provider',
             grantId: null,
             planId: null,

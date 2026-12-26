@@ -48,7 +48,7 @@ beforeEach(async () => {
   const { dataRoot } = fixture;
   received = [];
   server = await createMcpHttpStub({ onCall: (message) => received.push(message) });
-  vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
+  vault = createVaultUnlockState({ dataRoot });
   await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
   gateway = createGatewayModule({
     dataRoot,
@@ -177,11 +177,7 @@ it.each<Change>(['secret-rotate', 'secret-revoke', 'grant-revoke', 'grant-narrow
       expect(await next).toBe('refused');
       expect(received).toEqual(['before']);
 
-      // The advice holds: the same request makes sure of the change. A replaced secret needs an unlock first.
-      if (operation === 'secret-rotate') {
-        await expect(ask()).rejects.toMatchObject({ code: 'vault_unlock_required' });
-        await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
-      }
+      // A repeat can use the committed version immediately.
       await expect(ask()).resolves.toBeDefined();
     })
 );
