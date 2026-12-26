@@ -6,7 +6,6 @@ This directory answers which Agents a Workspace can use, and turns an authored A
 - `readiness.ts` says whether a launch may use an Agent. An Agent that its author disabled never starts.
 - `selector.ts` chooses the Agent when a request names none.
 - `setup-resolver.ts` makes the setup. It asks the model Gateway whether each logical model has selectable supply now across its authored route layers and per-layer `routing.strategy` (`order`, `manual`, `rotate`, `smart`), enforcing `allowedLogicalModelIds` across nested hops as well as direct names. Declared logical models with empty or currently unavailable routes stay valid references in an explicit allowlist and are hidden until supply returns; without supply for the selected model the setup is not ready.
-- `setup-ledger-records.ts` and `setup-retained-v1.ts` keep a redacted record of the setup that a Turn got, and `agents-copy.ts` verifies and exports `resolved_agent_setups` for Workspace copies.
 - `worker-list.ts` lists the Workers that exist now, for the Threads that the caller may see.
 
 Two refusals come before any Worker starts. `agent_setup.missing_control_binary`: the Agent must declare `/usr/local/bin/node` and `/usr/local/bin/openkit-worker-shim`. `agent_setup.unsupported_resources`: `resources` must be empty, because no Worker enforces such limits. A ready setup does not prove what the image holds, or that a Host is there.

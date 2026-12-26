@@ -14,6 +14,7 @@ import { type ChannelProof, requireChannelProof } from '../channels/discord-stor
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
+  ANSWERS_NO_RECORD,
   compareWithEarlier,
   DEFAULT_IDEMPOTENCY_TTL_MS,
   defineOwnerStorageOperations,
@@ -37,10 +38,14 @@ import {
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
 import type { TurnState } from '../storage/retained-work-metadata-v1.js';
+import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import { endingFields } from './gate-outcomes.js';
 import {
+  endPendingGate,
   type GateItemStep,
   gateItemId,
+  gateNeedsRunningTurn,
+  pendingGatesOfEndedTurns,
   SELECT_GATE_COLUMNS,
   selectGateRow,
   writeGateAuditInTx,
@@ -706,6 +711,14 @@ function assertSelectedGeneration(
       stage: 'execute',
     });
   }
+}
+
+/** Whether a pending Gate can still be decided under the state of its raising Turn (`A-POL-106`). */
+function isTurnDecidableForGate(turnStatus: string, gate: StoredGateRow): boolean {
+  return (
+    DECIDABLE_TURN_STATES.has(turnStatus) &&
+    !(turnStatus === 'Completed' && gateNeedsRunningTurn(gate))
+  );
 }
 
 function loadLiveParentTurn(
@@ -2036,7 +2049,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
               current.thread_id,
               current.raising_turn_id
             );
-            if (!DECIDABLE_TURN_STATES.has(turn.status)) {
+            if (!isTurnDecidableForGate(turn.status, current)) {
               throw new StorageOperationRefusalError('pending_request_parent_invalid', {
                 owner: 'History',
                 check: 'parent-turn-status',
@@ -2392,7 +2405,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
               current.thread_id,
               current.raising_turn_id
             );
-            if (!DECIDABLE_TURN_STATES.has(turn.status)) {
+            if (!isTurnDecidableForGate(turn.status, current)) {
               throw new StorageOperationRefusalError('pending_request_parent_invalid', {
                 owner: 'History',
                 check: 'parent-turn-status',
@@ -2655,7 +2668,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
               current.thread_id,
               current.raising_turn_id
             );
-            if (!DECIDABLE_TURN_STATES.has(turn.status)) {
+            if (!isTurnDecidableForGate(turn.status, current)) {
               throw new StorageOperationRefusalError('pending_request_parent_invalid', {
                 owner: 'History',
                 check: 'parent-turn-status',
@@ -3271,6 +3284,63 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       return due;
     },
   },
+
+  settleEndedTurns: {
+    kind: 'write',
+    op: 'gate.settle-ended-turns',
+    families: ['workspace'],
+    lifecycleObjects: ['Gate'],
+    effects: (ctx): LifecycleEffect[] =>
+      pendingGatesOfEndedTurns(ctx.tx).map(({ request_id: requestId }) => ({
+        object: 'Gate',
+        subjectKey: { requestId },
+        endsIn: ['Denied'],
+      })),
+    validateInput: (payload: unknown): { readonly workspaceId: string } => {
+      const obj = assertObjectRecord(payload, 'gate.settle-ended-turns');
+      return { workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId') };
+    },
+    bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
+    authorize: (
+      ctx,
+      input: { readonly workspaceId: string }
+    ): StorageAuthorityDecision<GateWriteGrant> => {
+      const ws = ctx.tx.get(`SELECT 1 FROM control_workspaces WHERE id = ?`, input.workspaceId);
+      if (!ws) return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+      return {
+        allowed: true,
+        grant: {
+          workspaceId: input.workspaceId,
+          actorId: 'system:turn-ending',
+          isDeploymentAdministrator: false,
+          allowSensitive: true,
+        },
+      };
+    },
+    validateOutput: (value: unknown): number => {
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'History',
+          check: 'output-settle-ended-turns',
+          stage: 'project',
+        });
+      }
+      return value;
+    },
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx): number => {
+      const stale = pendingGatesOfEndedTurns(ctx.tx);
+      for (const gate of stale) {
+        endPendingGate(ctx.tx, gate, {
+          reason: 'cancelled',
+          endingActor: { kind: 'system', id: 'system:turn-ending' },
+          now: ctx.now,
+        });
+      }
+      return stale.length;
+    },
+  },
 });
 
 /** Sealed operation tokens exported through History port P190. */
@@ -3526,4 +3596,22 @@ export function startGateExpirySweep(options: {
       clearInterval(timer);
     },
   };
+}
+
+/**
+ * Ends any open request whose raising Turn is already terminal and cannot carry it any longer
+ * (`A-POL-106`), across all active Workspaces at boot. Surviving requests on completed Turns stay
+ * pending (`A-PRT-72`).
+ */
+export async function settleEndedTurnGates(dataRoot: string): Promise<void> {
+  for (const target of await activeWorkspaceTargets(dataRoot)) {
+    const workspaceId = workspaceIdFromTarget(target);
+    try {
+      await getCoreStorageClient(dataRoot).write(target, gateStorageOps.settleEndedTurns, {
+        workspaceId,
+      });
+    } catch (error) {
+      console.warn('Ended-turn pending requests of a Workspace could not be settled.', error);
+    }
+  }
 }

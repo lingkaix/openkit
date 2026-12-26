@@ -780,18 +780,4 @@ describe('internal Agent context ownership', () => {
     expect(call).toHaveBeenCalledTimes(1);
     expect(call.mock.calls[0]?.[0]).not.toHaveProperty('contextManagement');
   });
-
-  it('keeps admitted history when a dependency returns an obsolete compaction checkpoint', async () => {
-    const initial = input();
-    const message = assistantMessage([{ type: 'text', text: 'Answer.' }]);
-    const response = {
-      message,
-      compactedMessages: [userMessage('Provider-owned replacement.')],
-    };
-
-    const result = await runInternalAgentLoop(initial, async () => response);
-
-    expect(result).toEqual({ kind: 'quiescent', messages: [...initial.messages, message] });
-    expect(initial.messages).toEqual([userMessage()]);
-  });
 });

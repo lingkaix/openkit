@@ -159,14 +159,14 @@ export function VaultAdminScreen() {
               Refresh status
             </Button>
           </Card>
-          {vault?.state === 'available' &&
+          {(vault?.state === 'available' || vault?.state === 'locked') &&
           !status.isFetching &&
           !statusRetained &&
           !operation.isPending &&
           !operation.isError ? (
             <>
-              <SelectedWorkspaceSecrets />
-              <ServerVaultSecretsPanel />
+              <SelectedWorkspaceSecrets vaultLocked={vault.state === 'locked'} />
+              {vault.state === 'available' ? <ServerVaultSecretsPanel /> : null}
             </>
           ) : null}
           {operation.isPending ? (
@@ -181,10 +181,10 @@ export function VaultAdminScreen() {
 }
 
 /** Keep backend administration available even when no Workspace is selected. */
-function SelectedWorkspaceSecrets() {
+function SelectedWorkspaceSecrets({ vaultLocked = false }: { readonly vaultLocked?: boolean }) {
   const workspaceId = useCurrentWorkspaceId();
   return workspaceId ? (
-    <VaultSecretsPanel key={workspaceId} workspaceId={workspaceId} />
+    <VaultSecretsPanel key={workspaceId} workspaceId={workspaceId} vaultLocked={vaultLocked} />
   ) : (
     <p className="text-sm text-fg-muted">Select a Workspace to manage its secrets.</p>
   );

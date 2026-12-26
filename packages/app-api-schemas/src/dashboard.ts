@@ -347,6 +347,7 @@ export const ThreadDashboardResponseSchema = z
           state: z.enum([...PendingRequestStateSchema.options, 'inspect-only']),
           resolution: PendingRequestResolutionSchema.nullable(),
           ending: PendingRequestEndingSchema.nullable(),
+          invalidatingEvent: z.string().min(1).nullable().optional(),
           disposition: PendingRequestDispositionSchema.nullable(),
         })
       )

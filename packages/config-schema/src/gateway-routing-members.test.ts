@@ -221,3 +221,83 @@ it('refuses a doubling nested graph whose leaf logical model has routes: [] with
     )
   ).toBe(true);
 });
+
+it('accepts routes: "shipped" on pro, core, flash, and lite and refuses non-shipped IDs, unknown strings, and manual pick', () => {
+  for (const tierId of ['pro', 'core', 'flash', 'lite'] as const) {
+    const ok = GatewayConfigSchema.safeParse(
+      document({
+        id: tierId,
+        displayName: tierId,
+        routing: { strategy: 'smart' },
+        contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
+        routes: 'shipped',
+      })
+    );
+    expect(ok.success, `expected routes: "shipped" to pass for ${tierId}`).toBe(true);
+  }
+
+  const wrongId = GatewayConfigSchema.safeParse(
+    document({
+      id: 'custom',
+      displayName: 'Custom',
+      contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
+      routes: 'shipped',
+    })
+  );
+  expect(wrongId.success).toBe(false);
+  expect(
+    wrongId.error?.issues.some(
+      (issue) => issue.message.includes('custom') && issue.message.includes('pro')
+    )
+  ).toBe(true);
+
+  const unknownString = GatewayConfigSchema.safeParse(
+    document({
+      id: 'core',
+      displayName: 'Core',
+      contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
+      routes: 'auto',
+    })
+  );
+  expect(unknownString.success).toBe(false);
+
+  const withPick = GatewayConfigSchema.safeParse(
+    document({
+      id: 'core',
+      displayName: 'Core',
+      routing: { strategy: 'manual', pick: 'a' },
+      contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
+      routes: 'shipped',
+    })
+  );
+  expect(withPick.success).toBe(false);
+
+  // Doubling graph ending at a shipped tier still respects the 256-entry nested limit.
+  const shippedDoubling = [
+    ...Array.from({ length: 20 }, (_, i) =>
+      model(`s${i}`, [
+        { id: 'a', logicalModelId: i === 19 ? 'core' : `s${i + 1}` },
+        { id: 'b', logicalModelId: i === 19 ? 'core' : `s${i + 1}` },
+      ])
+    ),
+    {
+      id: 'core',
+      displayName: 'Core',
+      contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
+      routes: 'shipped',
+    },
+  ];
+  const bounded = GatewayConfigSchema.safeParse({
+    schemaVersion: 1,
+    enabled: true,
+    requiredFeatures: [feature],
+    defaultLogicalModelId: 's0',
+    logicalModels: shippedDoubling,
+  });
+  expect(bounded.success).toBe(false);
+  expect(
+    bounded.error?.issues.some(
+      (issue) => issue.message.includes('s0') && issue.message.includes('256')
+    )
+  ).toBe(true);
+});

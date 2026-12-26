@@ -1,11 +1,16 @@
 import { z } from 'zod';
+import type { ContentOwner } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
   type StorageReadContext,
 } from '../storage/core-write-operation-table.js';
-import { isOpenToEveryMember, mayReadThreadRecord } from '../storage/storage-caller.js';
+import {
+  isOpenToEveryMember,
+  mayReadThreadRecord,
+  type StorageCaller,
+} from '../storage/storage-caller.js';
 import { THREAD_ITEM_SOURCE_TYPES } from '../thread-item-body.js';
 import {
   authorizeHistoryCaller,
@@ -43,6 +48,47 @@ interface LineageThread {
   readonly visibility: string | null;
   readonly privateOwnerUserId: string | null;
   readonly parentThreadId: string | null;
+}
+
+/** Thread audience attributes evaluated by `mayUseThreadForDestination`. */
+export interface LineageThreadAudience {
+  readonly id: string;
+  readonly owner: ContentOwner;
+  readonly visibility?: string | null | undefined;
+  readonly privateOwnerUserId?: string | null | undefined;
+  readonly parentThreadId?: string | null | undefined;
+}
+
+/**
+ * Single owner of the destination-audience rule deciding whether a source Thread's records may be
+ * used for an answer directed to `destination`.
+ */
+export function mayUseThreadForDestination(
+  thread: LineageThreadAudience,
+  caller: StorageCaller,
+  destination: {
+    readonly output?: LineageThreadAudience | null | undefined;
+    readonly isForEveryMember?: boolean | undefined;
+    readonly isPersonalWorkspace?: boolean | undefined;
+  }
+): boolean {
+  if (!mayReadThreadRecord(thread, caller)) return false;
+  if (destination.isForEveryMember) {
+    const isOwnThread = caller.kind === 'user' && thread.privateOwnerUserId === caller.userId;
+    return (
+      isOpenToEveryMember(thread, caller) ||
+      (destination.isPersonalWorkspace === true && isOwnThread)
+    );
+  }
+  const output = destination.output ?? null;
+  if (!output) return true;
+  return (
+    thread.id === output.id ||
+    isOpenToEveryMember(thread, caller) ||
+    // Only its owner reads a private Thread, and this caller may read the source.
+    (output.visibility === 'private' &&
+      (thread.visibility !== 'private' || thread.privateOwnerUserId === output.privateOwnerUserId))
+  );
 }
 
 const ids = z.array(z.string().min(1).max(256)).max(100_000);
@@ -125,20 +171,14 @@ export const sourceLineageOperations = defineOwnerStorageOperations('History', {
           `SELECT json_extract(record_json, '$.kind') AS kind FROM control_workspaces WHERE id = ?`,
           owner.workspaceId
         )?.kind === 'personal';
-      const isOwnThread = (thread: LineageThread) =>
-        caller.kind === 'user' && thread.privateOwnerUserId === caller.userId;
       const open = new Set(
         threads
           .filter((thread) =>
-            isForEveryMember
-              ? isOpenToEveryMember(thread, caller) || (isPersonal && isOwnThread(thread))
-              : !output ||
-                thread.id === output.id ||
-                isOpenToEveryMember(thread, caller) ||
-                // Only its owner reads a private Thread, and this caller may read the source.
-                (output.visibility === 'private' &&
-                  (thread.visibility !== 'private' ||
-                    thread.privateOwnerUserId === output.privateOwnerUserId))
+            mayUseThreadForDestination(thread, caller, {
+              output,
+              isForEveryMember,
+              isPersonalWorkspace: isPersonal,
+            })
           )
           .map(({ id }) => id)
       );

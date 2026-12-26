@@ -3,13 +3,14 @@ import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Supply: Workspace Skill, MCP, and Agent Plugin catalog operations. */
 export function createSupplyModule(
-  services: Pick<CoreServices, 'dataRoot' | 'runtimeConfig'>
+  services: Pick<CoreServices, 'dataRoot' | 'runtimeConfig' | 'vault'>
 ): CoreModule {
   return {
     owner: 'Supply',
     operations: createCatalogOperationImplementations({
       dataRoot: services.dataRoot,
       runtimeConfig: services.runtimeConfig,
+      vaultUnlockState: services.vault,
     }),
   };
 }

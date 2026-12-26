@@ -1370,6 +1370,23 @@ export interface OpenExecutionSandboxSummary {
   readonly members: readonly OpenExecutionSandboxMember[];
 }
 
+/** The launches whose Workers ran in a Sandbox, or were about to. */
+export function openSandboxLaunchesOf({
+  launchId,
+  members,
+  historicalLaunchIds,
+}: OpenExecutionSandboxSummary): string[] {
+  const result: string[] = [];
+  if (launchId) result.push(launchId);
+  for (const member of members) {
+    if (!result.includes(member.launchId)) result.push(member.launchId);
+  }
+  for (const historical of historicalLaunchIds) {
+    if (!result.includes(historical)) result.push(historical);
+  }
+  return result;
+}
+
 const ListUnfinishedWorkerTurnsInputSchema = z.strictObject({
   caller: z.unknown().transform(parseStorageCaller),
   workspaceId: WorkspaceIdSchema,

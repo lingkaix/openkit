@@ -1,5 +1,10 @@
 import type { WorkspaceRecords } from '../storage/workspace-copy.js';
-import { capabilityCallFromRow, usageRecordFromRow } from './gateway-storage.js';
+import {
+  type CapabilityCallRow,
+  capabilityCallFromRow,
+  stripActionReceiptResultFromRow,
+  usageRecordFromRow,
+} from './gateway-storage.js';
 
 const calls: WorkspaceRecords = {
   name: 'usage history',
@@ -10,7 +15,20 @@ const calls: WorkspaceRecords = {
     for (const row of copy.rows('capability_calls')) capabilityCallFromRow(row);
     for (const row of copy.rows('usage_records')) usageRecordFromRow(row);
   },
-  exports: { rows: ['capability_calls', 'usage_records', 'mcp_tool_schema_snapshots'] },
+  exports: {
+    rows: ['usage_records', 'mcp_tool_schema_snapshots'],
+    written: ['capability_calls'],
+    write: async (copy, out) => {
+      function* projectedCalls() {
+        for (const { copy_rowid: _position, ...row } of copy.rows<
+          CapabilityCallRow & { readonly copy_rowid?: number }
+        >('capability_calls')) {
+          yield stripActionReceiptResultFromRow(row);
+        }
+      }
+      await out.lines('records/tables/capability_calls.jsonl', projectedCalls());
+    },
+  },
 };
 
 export const gatewayCopy: readonly WorkspaceRecords[] = [calls];

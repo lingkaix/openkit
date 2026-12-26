@@ -1,4 +1,3 @@
-import { agentsCopy } from './agents/agents-copy.js';
 import { membershipCopy } from './auth/membership-copy.js';
 import { gatewayCopy } from './capability/gateway-copy.js';
 import { supplyCopy } from './catalog/supply-copy.js';
@@ -22,7 +21,6 @@ export const WORKSPACE_RECORDS: readonly WorkspaceRecords[] = [
   ...executionCopy,
   ...filesCopy,
   ...knowledgeCopy,
-  ...agentsCopy,
   ...supplyCopy,
   ...lightAppsCopy,
   ...policyCopy,

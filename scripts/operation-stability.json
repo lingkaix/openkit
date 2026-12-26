@@ -98,7 +98,7 @@
     "administration.server-mcp-update-binding": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:aeee012eb71e1a1c36d806865769dfff188b95596a0c99fac7927de06eb3813c"
+      "digest": "sha256:53d9d7ba6529f0fc7048607534fbc77c465c372f86044388e9acf58f89bc5fb4"
     },
     "agent.health-refresh": {
       "stability": "release-coupled",
@@ -141,7 +141,7 @@
     "app.search": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1d949144f18e02acc30c08663cd93eb9c67a92c91ae5fb5d92e52ed5fbee07e4"
+      "digest": "sha256:2dfc36d33c7bee3bf9b2bf9de22e1c7b7d35a718dbb25053c2292b7f07008efa"
     },
     "approval.respond": {
       "stability": "settled",
@@ -314,7 +314,7 @@
     "catalog.mcp-binding": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:64bedde0708fbe9aebaa0c2ca2949ef459b0f216140f0807f5b41d91a633e33f"
+      "digest": "sha256:1bece92f15487092bfa549cbdb68e1a781d87a056251277eba0fd6589a81f3d6"
     },
     "catalog.mcp-create": {
       "stability": "settled",
@@ -467,6 +467,10 @@
       "stability": "settled",
       "state": "active",
       "digest": "sha256:5b7c46e00381baa8d1a8dcc3687805fbdd79b6435b416c4a61388b571baeda52"
+    },
+    "diagnostics.security-posture": {
+      "stability": "release-coupled",
+      "state": "active"
     },
     "diagnostics.setup": {
       "stability": "release-coupled",
@@ -1162,7 +1166,7 @@
     },
     "sync.backend-handle-list": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "sync.change-set-list": {
       "stability": "settled",
@@ -1236,7 +1240,7 @@
     "thread.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:6a42532521d6dea8dc6070ba7c521a36b3cc18385a6843a797068fc8e444553f"
+      "digest": "sha256:e6b41ec2a2738282746db7c67518a1953df91af9c1f0d88eeeae35a8a5ac19d6"
     },
     "thread.item-body": {
       "stability": "release-coupled",
@@ -1377,32 +1381,32 @@
     "vault.grant-issue": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:e571efbbb4f17e29fdf0c4d7d1fc5811781b1480d1edf7b1a78e07b4e10c278c"
+      "digest": "sha256:36f4165038865d3982a2798f6e0c95b6d2a08ac64e65bf63fe3526dea2f5f946"
     },
     "vault.grant-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:84bf221ba4236a25e7829fdf706dc8c4400040c5c8f718b19c9aa8329d8a256a"
+      "digest": "sha256:5ab96141fe5efe1099ecdb40fd4a38d9a13b962e259c6496c714857c5f459fad"
     },
     "vault.grant-narrow": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:62ac7c205cbc7bf1911a1e0619a17cb1be83552bd0cad3e2454eb3614c62b040"
+      "digest": "sha256:1782b3a216e29e7bf45d75b0f47b65d7ed75e1c8a26628e23dba040fa0b9bb0b"
     },
     "vault.grant-request": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:7169a78e3b8d3ea5ae45cefcbce534526f0a51ccb80f1f955d9baaab56457ac8"
+      "digest": "sha256:fe2cec0e8ef2164d3d0286bb3689abc66cb05ce70677defbe8a5cd04302d91d9"
     },
     "vault.grant-request-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:108394b116efccd94652181e575236469285ed40f91c00aeab9cd5858bd621e5"
+      "digest": "sha256:e2a50e5e15543c220849203779f9e1242cdb74b43a3135c0c5975a3ac7fbaabb"
     },
     "vault.grant-revoke": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:12d3e9e01b5e8d76325cecc0affd714709a8a80d27821d9b78f3628ecaa4e1ed"
+      "digest": "sha256:71196272bc1107e9bf038e3e67d583f7c194e13ca193f6c92db42ad824ecf022"
     },
     "vault.grant-withdraw": {
       "stability": "release-coupled",
@@ -1448,6 +1452,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "vault.secret-emergency-revoke": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "vault.secret-revoke": {
       "stability": "release-coupled",
       "state": "active"
@@ -1459,7 +1467,7 @@
     "vault.server-mcp-grant-create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:6540a0b76b25cdbeb60179202a9518ae0c04acf7b5dab65bc1264f7eb694f8d9"
+      "digest": "sha256:323eb18d3f4265871c2be0bff786a86ecec25b99ab6a1a249c00fcccd2c26c7e"
     },
     "vault.server-mcp-grant-list": {
       "stability": "release-coupled",
@@ -1515,6 +1523,10 @@
       "state": "active"
     },
     "vault.use-list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.withdrawal-preview": {
       "stability": "release-coupled",
       "state": "active"
     },

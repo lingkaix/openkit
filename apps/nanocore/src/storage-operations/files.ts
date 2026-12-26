@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readRetainedV1 } from '@openkit/protocol';
 import type {
-  BackendWorkspaceHandle,
   StagedWorkspaceReview,
   WorkerOutputManifest,
   WorkspaceApplyPlan,
@@ -42,6 +41,7 @@ import {
   moveAcceptedBase,
   type RawWorkspaceCapture,
   RawWorkspaceCaptureV1Schema,
+  readUncollectedRecords,
   readWorkspaceCollection,
   readWorkspaceSnapshotCursor,
   recoverWorkspaceSnapshotCursor,
@@ -100,7 +100,6 @@ import {
   ControlWorkspaceCaptureSchema,
 } from '../storage/workspace-capture-codecs.js';
 import {
-  listBackendWorkspaceHandles,
   listWorkerOutputManifests,
   listWorkspaceInputSnapshots,
   listWorkspaceMaterializationRecords,
@@ -295,7 +294,6 @@ export type FilesSyncListQuery =
   | { readonly kind: 'turn-changes'; readonly threadId: string; readonly turnId: string }
   | { readonly kind: 'input-snapshots' }
   | { readonly kind: 'materializations' }
-  | { readonly kind: 'backend-handles' }
   | { readonly kind: 'output-manifests' }
   | { readonly kind: 'change-sets' }
   | { readonly kind: 'staged-reviews' }
@@ -319,7 +317,8 @@ export type FilesCaptureReadQuery =
       readonly workSlot: string;
       readonly collectionId: string;
     }
-  | { readonly kind: 'bundle'; readonly collectionId: string };
+  | { readonly kind: 'bundle'; readonly collectionId: string }
+  | { readonly kind: 'uncollected-launches' };
 
 /** Files-owned off-Main Sync, Capture, Review, Apply and Reconciliation storage operations. */
 export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', {
@@ -1089,7 +1088,6 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       | StoredTurnWorkspaceChanges
       | WorkspaceInputSnapshot[]
       | WorkspaceMaterializationRecord[]
-      | BackendWorkspaceHandle[]
       | WorkerOutputManifest[]
       | WorkspaceChangeSet[]
       | StagedWorkspaceReview[]
@@ -1217,10 +1215,6 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           case 'materializations':
             return listWorkspaceMaterializationRecords(ctx.tx, input.workspaceId).filter((record) =>
               visibility.canReadMaterialization(record.id, record.readinessEvidence)
-            );
-          case 'backend-handles':
-            return listBackendWorkspaceHandles(ctx.tx, input.workspaceId).filter((handle) =>
-              visibility.canReadBackendHandle(handle)
             );
           case 'output-manifests':
             return listWorkerOutputManifests(ctx.tx, input.workspaceId).filter((manifest) =>
@@ -1403,6 +1397,26 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             return readRetainedV1({ schemaVersion: row.schema_version }, () =>
               EvidenceBundleRecordSchema.parse(JSON.parse(row.payload_json))
             );
+          }
+          case 'uncollected-launches': {
+            const places = ctx.tx.all<{
+              readonly storage_ref: string;
+              readonly work_slot: string;
+            }>(
+              `SELECT DISTINCT storage_ref, work_slot FROM workspace_snapshot_collections
+               WHERE workspace_id = ?`,
+              input.workspaceId
+            );
+            const launchIds = new Set<string>();
+            for (const place of places) {
+              const { uncollected } = readUncollectedRecords(ctx.tx, {
+                workspaceId: input.workspaceId,
+                storageRef: place.storage_ref,
+                workSlot: place.work_slot,
+              });
+              for (const worker of uncollected) launchIds.add(worker.launchId);
+            }
+            return { launchIds: [...launchIds] };
           }
         }
       } catch (error: unknown) {

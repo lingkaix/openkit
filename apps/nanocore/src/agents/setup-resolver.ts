@@ -8,6 +8,7 @@ import type {
 import { ReasoningEffortSchema } from '@openkit/protocol';
 import { planLogicalModel } from '../llm/gateway-execution.js';
 import {
+  collectEmptyShippedReasons,
   hasSelectableAvailableLeaf,
   type ResolvedLogicalModel,
   resolveHarnessLogicalModelCatalog,
@@ -301,7 +302,7 @@ export function resolveAgentSetup(
         namedByAllowlist &&
         !hasEligibleModelSupply(authored, isLogicalModelAllowed)
       ) {
-        reportMissingModelSupply(config.id, preferredLogicalModelId, diagnostics);
+        reportMissingModelSupply(config.id, authored, diagnostics, isLogicalModelAllowed);
       } else {
         diagnostics.push({
           agentId: config.id,
@@ -572,10 +573,13 @@ function hasEligibleModelSupply(
  */
 function reportMissingModelSupply(
   agentId: string,
-  logicalModelId: string,
-  diagnostics: AgentSetupDiagnostic[]
+  logicalModel: ResolvedLogicalModel,
+  diagnostics: AgentSetupDiagnostic[],
+  isLogicalModelAllowed?: (logicalModelId: string) => boolean
 ): void {
-  const message = `Agent ${agentId} has no eligible model supply for logical model: ${logicalModelId}.`;
+  const emptyReasons = collectEmptyShippedReasons(logicalModel, isLogicalModelAllowed);
+  const detail = emptyReasons.length > 0 ? ` ${emptyReasons.join(' ')}` : '';
+  const message = `Agent ${agentId} has no eligible model supply for logical model: ${logicalModel.id}.${detail}`;
   if (diagnostics.some((diagnostic) => diagnostic.message === message)) return;
   diagnostics.push({
     agentId,

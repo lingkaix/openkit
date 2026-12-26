@@ -17,7 +17,10 @@ import { recordProductPermissionDecision } from '../policy/permission-decisions.
 import { ProviderRegistry } from '../providers/registry.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn } from '../runtime/work-history-writes.js';
-import { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
+import {
+  WorkerControlGateway,
+  WorkerControlGatewayError,
+} from '../runtime/worker-control-gateway.js';
 import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
@@ -233,6 +236,7 @@ it('diagnostics.app returns the strategy and both direct target kinds under the 
     }),
     readinessPorts: () => ({
       dataRoot: null,
+      mode: 'server',
       updateState: 'unconfigured',
       isIdle: () => true,
       hasOpenMaintenanceWork: () => false,
@@ -244,6 +248,7 @@ it('diagnostics.app returns the strategy and both direct target kinds under the 
         freshEmpty: null,
       }),
     }),
+    securityPosturePorts: () => ({}) as never,
   });
   const raw = await impl['diagnostics.app']({}, {
     caller: CORE_CALLER,
@@ -819,4 +824,109 @@ it('Worker Turn keeps using its started root model when removed from live Agent 
   });
   expect(secondRes.status).toBe(200);
   expect(contacted).toEqual(['allowed-p', 'primary-p']);
+});
+
+it('preserves 503 service_unavailable from WorkerControlGatewayError while keeping 401 and 403 unauthorized without leaking reasons', async () => {
+  const userId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId]);
+  onTestFinished(fixture.close);
+
+  const authResults: Array<() => never> = [
+    () => {
+      throw new WorkerControlGatewayError(
+        'shared_sandbox_drain_pending',
+        'Private internal drain reason that must not leak.',
+        503
+      );
+    },
+    () => {
+      throw new WorkerControlGatewayError(
+        'token_mismatch',
+        'Private unauthorized reason that must not leak.',
+        401
+      );
+    },
+    () => {
+      throw new WorkerControlGatewayError(
+        'token_forbidden',
+        'Private forbidden reason that must not leak.',
+        403
+      );
+    },
+  ];
+  let index = 0;
+  const controlGateway = {
+    authenticatePackageToken: async () => {
+      const next = authResults[index++]!;
+      return next();
+    },
+  } as unknown as WorkerControlGateway;
+
+  const app = new Hono<{ Variables: AuthVariables }>();
+  registerWorkerInferenceRoutes({
+    app,
+    coreDb: { dataRoot: fixture.dataRoot },
+    isOn: async () => true,
+    llmGatewayDispatcher: new LLMGatewayProviderDispatcher({}),
+    workerControlGateway: controlGateway,
+    runtimeConfig: () =>
+      ({
+        gatewayConfig: gateway(writing),
+        providerRegistry: available,
+        openKitConfig: { schemaVersion: 1 },
+      }) as unknown as RuntimeConfigSnapshot,
+    resolveGatewayProvider: () => {
+      throw new Error('Should not be called');
+    },
+    onRawOutputStop: async () => {},
+  });
+
+  const unavailableRes = await app.request('/api/worker-inference/v1/responses', {
+    method: 'POST',
+    headers: { authorization: 'Bearer tok', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'writing', input: 'Hello' }),
+  });
+  expect(unavailableRes.status).toBe(503);
+  const unavailableBody = (await unavailableRes.json()) as {
+    error: { code: string; message: string; type: string };
+  };
+  expect(unavailableBody.error).toEqual({
+    code: 'worker_inference_unavailable',
+    message: 'OpenKit could not check the access of this Worker right now. Try the request again.',
+    type: 'service_unavailable',
+  });
+  expect(JSON.stringify(unavailableBody)).not.toContain('shared_sandbox_drain_pending');
+  expect(JSON.stringify(unavailableBody)).not.toContain('Private internal drain');
+
+  const unauthRes = await app.request('/api/worker-inference/v1/responses', {
+    method: 'POST',
+    headers: { authorization: 'Bearer tok', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'writing', input: 'Hello' }),
+  });
+  expect(unauthRes.status).toBe(401);
+  const unauthBody = (await unauthRes.json()) as {
+    error: { code: string; message: string; type: string };
+  };
+  expect(unauthBody.error).toEqual({
+    code: 'worker_inference_unauthorized',
+    message: 'Worker inference authorization failed.',
+    type: 'invalid_request_error',
+  });
+  expect(JSON.stringify(unauthBody)).not.toContain('Private unauthorized');
+
+  const forbiddenRes = await app.request('/api/worker-inference/v1/responses', {
+    method: 'POST',
+    headers: { authorization: 'Bearer tok', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'writing', input: 'Hello' }),
+  });
+  expect(forbiddenRes.status).toBe(403);
+  const forbiddenBody = (await forbiddenRes.json()) as {
+    error: { code: string; message: string; type: string };
+  };
+  expect(forbiddenBody.error).toEqual({
+    code: 'worker_inference_unauthorized',
+    message: 'Worker inference authorization failed.',
+    type: 'invalid_request_error',
+  });
+  expect(JSON.stringify(forbiddenBody)).not.toContain('Private forbidden');
 });

@@ -145,7 +145,7 @@ export function getDefaultRevokeConnectionCommands(): ((connectionId: string) =>
 
 /** Owning database scope identity carried on an admitted NanoHost owner binding. */
 export interface NanoHostOpeningRef {
-  readonly kind: 'server' | 'workspace' | 'nanohost' | 'app' | 'communication' | 'vault';
+  readonly kind: 'server' | 'workspace' | 'nanohost' | 'app' | 'vault';
   readonly ownerId: string;
   readonly databaseKey: string;
   readonly openingGeneration: number;

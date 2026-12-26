@@ -15,7 +15,11 @@ import {
   type VaultVersion,
 } from './vault-encrypted-file-backend.js';
 import { verifyEncryptedFileVaultKey } from './vault-encrypted-file-store.js';
-import { loadEncryptedFileVaultKeyFile } from './vault-key-file.js';
+import {
+  inspectEncryptedFileVaultKeyFileMode,
+  loadEncryptedFileVaultKeyFile,
+  type VaultKeyFileModeInspection,
+} from './vault-key-file.js';
 
 /*
  * What the file worker does for the Vault. Each step opens the store, does one thing and ends without
@@ -66,6 +70,11 @@ export type VaultStep =
       readonly keyFilePath: string;
       readonly storeDir: string;
     }
+  | {
+      readonly kind: 'inspect-key-file';
+      readonly dataRoot: string;
+      readonly keyFilePath: string;
+    }
   | (VaultUse & VaultStorePlace);
 
 /** What a step answers. */
@@ -78,6 +87,8 @@ export interface VaultStepAnswer {
   /** The number of a prepared version. */
   readonly version?: number;
   readonly inspection?: VaultFilesInspection;
+  /** Redacted external key-file permission observation. */
+  readonly keyFileMode?: VaultKeyFileModeInspection;
   /** References with versions that are expired and still have a file. */
   readonly expired?: readonly string[];
 }
@@ -86,6 +97,7 @@ export interface VaultStepAnswer {
 export const changesVault = ({ kind }: Pick<VaultStep, 'kind'>): boolean =>
   kind !== 'load-key' &&
   kind !== 'check-key' &&
+  kind !== 'inspect-key-file' &&
   kind !== 'resolve' &&
   kind !== 'check' &&
   kind !== 'check-all' &&
@@ -113,6 +125,9 @@ export function runVaultStep(step: VaultStep): VaultStepAnswer {
 
 function run(step: VaultStep): VaultStepAnswer {
   if (step.kind === 'load-key') return { secret: ownBuffer(loadEncryptedFileVaultKeyFile(step)) };
+  if (step.kind === 'inspect-key-file') {
+    return { keyFileMode: inspectEncryptedFileVaultKeyFileMode(step) };
+  }
   if (step.kind === 'check-key') {
     const key = loadEncryptedFileVaultKeyFile(step);
     try {

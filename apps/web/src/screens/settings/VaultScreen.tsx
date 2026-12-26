@@ -1,6 +1,7 @@
-import { Fragment, type ReactNode } from 'react';
+import { Fragment, type ReactNode, useState } from 'react';
 import { useConnection } from '../../app/core-client';
 import {
+  Button,
   Card,
   EmptyState,
   InlineAlert,
@@ -31,6 +32,12 @@ import {
   matchesLoadedRow,
 } from './LongList';
 import { VaultGrantRequestsPanel } from './VaultGrantRequestsPanel';
+import {
+  VaultRemainingHoldersBanner,
+  VaultWithdrawalDialog,
+  type VaultWithdrawalTarget,
+  type WatchedVaultHolders,
+} from './VaultWithdrawalDialog';
 
 /**
  * Maps a Vault lifecycle value to the fixed status-chip vocabulary.
@@ -59,7 +66,7 @@ function vaultStatus(value: string): { label: string; tone: StatusTone } {
   return { label: 'Failed', tone: 'negative' };
 }
 
-/** Live, read-only Vault metadata and status projection for board 15. */
+/** Live Workspace Vault metadata, grant requests, and withdrawal controls. */
 export function VaultScreen() {
   const workspaces = useWorkspaces();
   const workspaceId = useCurrentWorkspaceId();
@@ -67,6 +74,9 @@ export function VaultScreen() {
   const plans = useVaultInjectionPlans(workspaceId);
   const receipts = useVaultInjectionReceipts(workspaceId);
   const { failed: disconnected } = useConnection();
+  const [withdrawTarget, setWithdrawTarget] = useState<VaultWithdrawalTarget | null>(null);
+  const [withdrawalStatus, setWithdrawalStatus] = useState<string | null>(null);
+  const [watchedHolders, setWatchedHolders] = useState<WatchedVaultHolders | null>(null);
 
   if (workspaces.isLoading || vault.isLoading) {
     return (
@@ -123,6 +133,8 @@ export function VaultScreen() {
         workspaceId={workspaceId}
         references={vault.isSuccess && !vault.isFetching ? vault.data.references : []}
       />
+      {withdrawalStatus ? <p role="status">{withdrawalStatus}</p> : null}
+      <VaultRemainingHoldersBanner workspaceId={workspaceId} watched={watchedHolders} />
       {vault.isError ? (
         <InlineAlert message="Couldn't load Vault records." onRetry={() => void vault.refetch()} />
       ) : vault.data ? (
@@ -136,7 +148,21 @@ export function VaultScreen() {
               key: reference.referenceId,
               outcome: reference.status,
               title: reference.referenceId,
-              node: <ReferenceRow reference={reference} />,
+              node: (
+                <ReferenceRow
+                  reference={reference}
+                  disabled={disconnected}
+                  onWithdraw={() =>
+                    setWithdrawTarget({
+                      kind: 'secret',
+                      id: reference.referenceId,
+                      label: `${reference.secretKind} · version ${reference.currentVersion} · ${reference.referenceId}`,
+                      secretKind: reference.secretKind,
+                      status: reference.status,
+                    })
+                  }
+                />
+              ),
             }))}
           />
 
@@ -149,7 +175,23 @@ export function VaultScreen() {
               key: grant.grantId,
               outcome: grant.status,
               title: grant.subjectSummary ?? grant.grantId,
-              node: <GrantRow grant={grant} />,
+              node: (
+                <GrantRow
+                  grant={grant}
+                  disabled={disconnected}
+                  onWithdraw={
+                    grant.status === 'active'
+                      ? () =>
+                          setWithdrawTarget({
+                            kind: 'grant',
+                            id: grant.grantId,
+                            label: `${grant.subjectSummary ?? grant.grantId} · ${grant.vaultReferenceId}`,
+                            status: grant.status,
+                          })
+                      : undefined
+                  }
+                />
+              ),
             }))}
           />
 
@@ -201,6 +243,17 @@ export function VaultScreen() {
           title: receipt.receiptId,
           node: <ReceiptRow receipt={receipt} />,
         }))}
+      />
+
+      <VaultWithdrawalDialog
+        workspaceId={workspaceId}
+        target={withdrawTarget}
+        onClose={() => setWithdrawTarget(null)}
+        onOrdinaryComplete={(message) => setWithdrawalStatus(message)}
+        onWatchedHoldersChange={(watched) => setWatchedHolders(watched)}
+        onInventoryChanged={async () => {
+          await vault.refetch();
+        }}
       />
     </Page>
   );
@@ -309,7 +362,15 @@ function VaultList({
  *
  * @param props Safe reference metadata.
  */
-function ReferenceRow({ reference }: { reference: VaultReferenceRow }) {
+function ReferenceRow({
+  reference,
+  disabled,
+  onWithdraw,
+}: {
+  reference: VaultReferenceRow;
+  disabled: boolean;
+  onWithdraw: () => void;
+}) {
   return (
     <ListRow>
       <div className="min-w-0 flex-1">
@@ -318,6 +379,9 @@ function ReferenceRow({ reference }: { reference: VaultReferenceRow }) {
           {reference.secretKind} · version {reference.currentVersion}
         </p>
       </div>
+      <Button size="sm" variant="secondary" isDisabled={disabled} onPress={onWithdraw}>
+        {reference.status === 'revoked' ? 'Check holders / Emergency withdrawal' : 'Withdraw'}
+      </Button>
       <VaultStatusLight value={reference.status} />
     </ListRow>
   );
@@ -328,7 +392,15 @@ function ReferenceRow({ reference }: { reference: VaultReferenceRow }) {
  *
  * @param props Safe grant metadata.
  */
-function GrantRow({ grant }: { grant: VaultGrantRow }) {
+function GrantRow({
+  grant,
+  disabled,
+  onWithdraw,
+}: {
+  grant: VaultGrantRow;
+  disabled: boolean;
+  onWithdraw?: () => void;
+}) {
   return (
     <ListRow>
       <div className="min-w-0 flex-1">
@@ -337,6 +409,11 @@ function GrantRow({ grant }: { grant: VaultGrantRow }) {
           {grant.vaultReferenceId} · {grant.lifetime} · {grant.allowedInjectionPaths.join(', ')}
         </p>
       </div>
+      {onWithdraw ? (
+        <Button size="sm" variant="secondary" isDisabled={disabled} onPress={onWithdraw}>
+          Withdraw grant
+        </Button>
+      ) : null}
       <VaultStatusLight value={grant.status} />
     </ListRow>
   );

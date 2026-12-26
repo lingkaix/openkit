@@ -55,6 +55,7 @@ import {
   mutateExecutionSandboxLifecycleOffMain,
   type OpenExecutionSandboxMember,
   type OpenExecutionSandboxSummary,
+  openSandboxLaunchesOf,
   readEffectiveLaunchOffMain,
   readSandboxTokenFenceOffMain,
   updateWorkerAttemptOffMain,
@@ -87,6 +88,17 @@ import {
   withLifecycleStageTelemetry,
 } from '../telemetry.js';
 import { VaultChangeUnknownError } from '../vault/vault-backend.js';
+import type {
+  PendingStopWishMark,
+  StopWorkerOutcome,
+  StopWorkersOfOptions,
+} from '../vault/vault-operation-implementations.js';
+import { settleProvedStopWishesOffMain } from '../vault/vault-stop-wishes.js';
+import {
+  listOpenStopRequestedUsesOffMain,
+  listVaultHomesOffMain,
+  markReferenceStopRequestedOffMain,
+} from '../vault/vault-storage.js';
 import type { ReplaceSecretFile, SecretFileReplacement } from '../vault/worker-secret-bindings.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { readWorkerEnvironmentAudienceAndWorkOffMain } from '../worker-environments/worker-environment-storage-ops.js';
@@ -265,6 +277,8 @@ const STEER_SETTLE_MS = 10_000;
 /** How long the withdrawal of a credential waits for the proof that no Worker has it any more. */
 const WITHDRAWAL_PROOF_MS = 60_000;
 const WITHDRAWAL_POLL_MS = 250;
+const WITHDRAWAL_BACKOFF_INITIAL_MS = 1_000;
+const WITHDRAWAL_BACKOFF_MAX_MS = 60_000;
 /** How long Core waits until the Host proves the new version of a secret file. */
 const SECRET_FILE_ANSWER_MS = 20_000;
 /** How long a stop of Core waits until the last endings of Turns are stored. */
@@ -306,19 +320,7 @@ function isHeldForItsFiles(sandbox: OpenExecutionSandboxSummary): boolean {
 }
 
 /** The launches whose Workers ran in a Sandbox, or were about to (including disposed bringers). */
-function launchesOf({
-  launchId,
-  members,
-  historicalLaunchIds,
-}: OpenExecutionSandboxSummary): string[] {
-  return [
-    ...new Set([
-      ...(launchId ? [launchId] : []),
-      ...members.map((member) => member.launchId),
-      ...historicalLaunchIds,
-    ]),
-  ];
-}
+const launchesOf = openSandboxLaunchesOf;
 
 /** The Turns whose Workers ran in a Sandbox, or were about to. */
 function turnsOf({ turnId, members, participants }: OpenExecutionSandboxSummary): string[] {
@@ -635,11 +637,15 @@ export interface WorkerTurnRunner {
   /** The run whose credential programs can ask now. */
   readonly helperRunOf: (turnId: string) => WorkerHelperRun | null;
   /**
-   * Stops the Workers of these launches, because a credential that they got was withdrawn. It returns
-   * when the Sandbox of each of them is proved to have ended, and fails when the time for that is over.
-   * The stop goes on after a failure.
+   * Stops the Workers of these launches, because a credential that they got was withdrawn. Returns
+   * per-launch proof outcomes (`'proved'` once its Sandbox ended, or `'unproved'` when the wait
+   * ends or the Host is offline); durable `stop_requested_at` wishes continue stopping unproved
+   * holders when the Host reconnects and across restarts.
    */
-  stopWorkersOf(launchIds: readonly string[]): Promise<void>;
+  stopWorkersOf(
+    launchIds: readonly string[],
+    options?: StopWorkersOfOptions
+  ): Promise<ReadonlyMap<string, StopWorkerOutcome>>;
   readonly replaceSecretFile: ReplaceSecretFile;
   /** Looks again at the Sandboxes that no Turn uses, because something about them has just changed. */
   releaseSandboxes(): void;
@@ -827,8 +833,8 @@ export function createWorkerTurnRunner(deps: {
   const waitingTurns = () =>
     queue.length + turnsBeforeClaim + turnsBeingAdmitted + (isPlacing ? 1 : 0);
   const canWait = () => waitingTurns() < WAITING_TURN_LIMIT;
-  /** The launches that may not go on with a credential that they have, while their Sandbox is still open. */
-  const credentialEnds = new Map<string, CredentialEnd>();
+  /** Shared-Sandbox launches stopped because live sharing parity broke for their Sandbox. */
+  const sharedSandboxParityEnds = new Map<string, CredentialEnd>();
   /** In-process registry of open Sandboxes owned by this Core process, keyed by sandboxRuntimeId. */
   const liveSandboxes = new Map<string, LiveSharedSandbox>();
   const liveSandboxByBindingRef = new Map<string, LiveSharedSandbox>();
@@ -883,6 +889,384 @@ export function createWorkerTurnRunner(deps: {
     liveSandboxes.delete(sandboxRuntimeId);
     liveSandboxByBindingRef.delete(live.sandboxBindingRef);
     notifySlotWaiters();
+  }
+  /** Launches that must end because a file replacement outcome was unknown. */
+  const fileReplacementUnknownEnds = new Set<string>();
+  /** Known open durable stop-wish launches grouped by store key ('server' | 'workspace:<id>'). */
+  const storedStopWishLaunchesByStore = new Map<string, Set<string>>();
+  /** Launches with an open durable `vault_use_records.stop_requested_at` wish (single source of truth). */
+  const storedStopWishLaunches = new Set<string>();
+  /** Launches whose stop request could not be stored yet, kept live until persisted or proved stopped. */
+  const unstoredStopWishLaunches = new Set<string>();
+  /** Failed stop-wish mark writes retried by the existing watcher once storage recovers. */
+  const pendingStopWishMarks = new Map<
+    string,
+    PendingStopWishMark & { readonly launchIds: Set<string> }
+  >();
+  /** Store keys whose last open-wish read failed ('server' | 'workspaces' | 'workspace:<id>'). */
+  const unreadStopWishStores = new Set<string>();
+  /** Launches currently awaited inside a synchronous `stopWorkersOf` call. */
+  const activeStopWaits = new Set<string>();
+  /** Active runs whose interrupt failed while the Host was offline and must be re-sent on reconnect. */
+  const needsInterruptRetry = new Set<string>();
+  let stopWishSyncTail: Promise<void> = Promise.resolve();
+  let stopWishWatcher: Promise<void> | null = null;
+  let stopWishRetryPending = false;
+  let stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+  let stopWishWake: (() => void) | null = null;
+  const hasPendingStopWishes = () =>
+    storedStopWishLaunches.size > 0 ||
+    unstoredStopWishLaunches.size > 0 ||
+    pendingStopWishMarks.size > 0 ||
+    stopWishRetryPending ||
+    unreadStopWishStores.size > 0;
+  function pendingStopWishMarkKey(mark: PendingStopWishMark): string {
+    return mark.ownerScope === 'workspace'
+      ? `workspace:${mark.workspaceId ?? ''}:${mark.referenceId}`
+      : `all-workspaces:${mark.referenceId}`;
+  }
+  function registerPendingStopWishMarks(
+    launchIds: readonly string[],
+    marks: readonly PendingStopWishMark[]
+  ): void {
+    if (marks.length === 0) return;
+    for (const launchId of launchIds) unstoredStopWishLaunches.add(launchId);
+    for (const mark of marks) {
+      const key = pendingStopWishMarkKey(mark);
+      const existing = pendingStopWishMarks.get(key);
+      if (existing) {
+        for (const launchId of launchIds) existing.launchIds.add(launchId);
+      } else {
+        pendingStopWishMarks.set(key, { ...mark, launchIds: new Set(launchIds) });
+      }
+    }
+  }
+  async function flushPendingStopWishMarks(
+    openSandboxes: readonly OpenExecutionSandboxSummary[]
+  ): Promise<{
+    readonly flushedAny: boolean;
+    readonly flushedByStore: ReadonlyMap<string, ReadonlySet<string>>;
+  }> {
+    const openSandboxLaunches = new Set(openSandboxes.flatMap(launchesOf));
+    for (const launchId of [...unstoredStopWishLaunches]) {
+      if (!openSandboxLaunches.has(launchId)) unstoredStopWishLaunches.delete(launchId);
+    }
+    const flushedByStore = new Map<string, Set<string>>();
+    if (pendingStopWishMarks.size === 0) return { flushedAny: false, flushedByStore };
+    let flushedAny = false;
+    const openWorkspaceIds = new Set<string>();
+    for (const sandbox of openSandboxes) {
+      if (sandbox.workspaceId) openWorkspaceIds.add(sandbox.workspaceId);
+      for (const member of sandbox.members) openWorkspaceIds.add(member.workspaceId);
+    }
+    const noteFlushed = (storeKey: string, launchIds: ReadonlySet<string>) => {
+      let set = flushedByStore.get(storeKey);
+      if (!set) {
+        set = new Set<string>();
+        flushedByStore.set(storeKey, set);
+      }
+      for (const launchId of launchIds) set.add(launchId);
+    };
+    for (const [key, mark] of [...pendingStopWishMarks]) {
+      const scopeStillOpen =
+        mark.ownerScope === 'workspace'
+          ? Boolean(mark.workspaceId && openWorkspaceIds.has(mark.workspaceId))
+          : openSandboxes.length > 0;
+      if (!scopeStillOpen) {
+        for (const launchId of mark.launchIds) unstoredStopWishLaunches.delete(launchId);
+        pendingStopWishMarks.delete(key);
+        loggedProblems.delete(`stop_wish_backfill:${key}`);
+        continue;
+      }
+      const payload = {
+        referenceId: mark.referenceId,
+        requestedAt: mark.requestedAt,
+        ...(mark.excludePlans !== undefined ? { excludePlans: mark.excludePlans } : {}),
+        ...(mark.openLaunchIds !== undefined ? { openLaunchIds: mark.openLaunchIds } : {}),
+        ...(mark.markUsedAtOrAfter !== undefined
+          ? { markUsedAtOrAfter: mark.markUsedAtOrAfter }
+          : {}),
+      };
+      if (mark.ownerScope === 'workspace' && mark.workspaceId) {
+        try {
+          await markReferenceStopRequestedOffMain(
+            dataRoot,
+            { ownerScope: 'workspace', workspaceId: mark.workspaceId },
+            payload
+          );
+          pendingStopWishMarks.delete(key);
+          noteFlushed(`workspace:${mark.workspaceId}`, mark.launchIds);
+          loggedProblems.delete(`stop_wish_backfill:${key}`);
+          flushedAny = true;
+        } catch (error) {
+          logProblemOnce('worker.stop_wish_backfill_failed', `stop_wish_backfill:${key}`, error, {
+            referenceId: mark.referenceId,
+            workspaceId: mark.workspaceId,
+          });
+        }
+      } else {
+        try {
+          const homes = await listVaultHomesOffMain(dataRoot);
+          const failedWorkspaces: string[] = [];
+          for (const { workspaceId } of homes.workspaces) {
+            if (!openWorkspaceIds.has(workspaceId)) continue;
+            try {
+              await markReferenceStopRequestedOffMain(
+                dataRoot,
+                { ownerScope: 'workspace', workspaceId },
+                payload
+              );
+            } catch (error) {
+              failedWorkspaces.push(workspaceId);
+              logProblemOnce(
+                'worker.stop_wish_backfill_failed',
+                `stop_wish_backfill:workspace:${workspaceId}:${mark.referenceId}`,
+                error,
+                { referenceId: mark.referenceId, workspaceId }
+              );
+            }
+          }
+          pendingStopWishMarks.delete(key);
+          loggedProblems.delete(`stop_wish_backfill:${key}`);
+          if (failedWorkspaces.length === 0) {
+            noteFlushed('workspaces', mark.launchIds);
+            flushedAny = true;
+          } else {
+            for (const workspaceId of failedWorkspaces) {
+              const wsKey = `workspace:${workspaceId}:${mark.referenceId}`;
+              if (!pendingStopWishMarks.has(wsKey)) {
+                pendingStopWishMarks.set(wsKey, {
+                  ...mark,
+                  ownerScope: 'workspace',
+                  workspaceId,
+                  launchIds: new Set(mark.launchIds),
+                });
+              }
+            }
+          }
+        } catch (error) {
+          logProblemOnce('worker.stop_wish_backfill_failed', `stop_wish_backfill:${key}`, error, {
+            referenceId: mark.referenceId,
+          });
+        }
+      }
+    }
+    return { flushedAny, flushedByStore };
+  }
+  function wakeStopWishWatcher(resetBackoff = true): void {
+    if (resetBackoff) stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+    const wake = stopWishWake;
+    stopWishWake = null;
+    wake?.();
+  }
+  function credentialEndOf(launchId: string): CredentialEnd | undefined {
+    const sharedEnd = sharedSandboxParityEnds.get(launchId);
+    if (sharedEnd) return sharedEnd;
+    if (fileReplacementUnknownEnds.has(launchId)) return CREDENTIAL_UNKNOWN;
+    if (
+      storedStopWishLaunches.has(launchId) ||
+      unstoredStopWishLaunches.has(launchId) ||
+      activeStopWaits.has(launchId)
+    )
+      return CREDENTIAL_WITHDRAWN;
+    return undefined;
+  }
+  function driveOpenStopLaunches(openLaunches: ReadonlySet<string>): void {
+    const isHostGone = hosts.readCurrentReadiness() === null;
+    for (const [turnId, { launchId, placement }] of sandboxOfJob) {
+      if (!openLaunches.has(launchId)) continue;
+      const run = activeRuns.get(turnId);
+      if (!run?.turnStartSubmitted) placement.abort();
+      if (!run) continue;
+      if (run.instructions !== 'closed') {
+        if (isHostGone && run.isStarted) needsInterruptRetry.add(launchId);
+        interruptRun(run);
+      } else if (!isHostGone && needsInterruptRetry.has(launchId) && run.isStarted) {
+        needsInterruptRetry.delete(launchId);
+        run.interruptSent = false;
+        interruptRun(run);
+      }
+    }
+  }
+  async function waitForNextStopWishPass(): Promise<void> {
+    if (shutdown.aborted) return;
+    const wakeController = new AbortController();
+    const onShutdown = () => wakeController.abort();
+    shutdown.addEventListener('abort', onShutdown, { once: true });
+    let woken = false;
+    stopWishWake = () => {
+      woken = true;
+      wakeController.abort();
+    };
+    try {
+      const hostGone = hosts.readCurrentReadiness() === null;
+      const needsLocalRetry =
+        stopWishRetryPending || unreadStopWishStores.size > 0 || pendingStopWishMarks.size > 0;
+      if (hostGone && !needsLocalRetry) {
+        await hosts.objectExchange.waitForSessionReady(wakeController.signal).catch(() => {});
+        stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+        return;
+      }
+      if (activeStopWaits.size > 0) {
+        stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+        await delay(WITHDRAWAL_POLL_MS, wakeController.signal).catch(() => {});
+        return;
+      }
+      const pauseMs = stopWishBackoffMs;
+      if (hostGone) {
+        const reason = await Promise.race([
+          delay(pauseMs, wakeController.signal)
+            .then(() => 'timer' as const)
+            .catch(() => 'woken' as const),
+          hosts.objectExchange
+            .waitForSessionReady(wakeController.signal)
+            .then(() => 'host-ready' as const)
+            .catch(() => 'woken' as const),
+        ]);
+        wakeController.abort();
+        if (reason === 'host-ready' || woken) {
+          stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+        } else {
+          stopWishBackoffMs = Math.min(pauseMs * 2, WITHDRAWAL_BACKOFF_MAX_MS);
+        }
+        return;
+      }
+      await delay(pauseMs, wakeController.signal).catch(() => {});
+      if (woken) {
+        stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+      } else {
+        stopWishBackoffMs = Math.min(pauseMs * 2, WITHDRAWAL_BACKOFF_MAX_MS);
+      }
+    } finally {
+      stopWishWake = null;
+      shutdown.removeEventListener('abort', onShutdown);
+    }
+  }
+  function ensureStopWishHostWatcher(): void {
+    if (stopWishWatcher || shutdown.aborted || !hasPendingStopWishes()) return;
+    stopWishWatcher = (async () => {
+      try {
+        while (!shutdown.aborted && hasPendingStopWishes()) {
+          await waitForNextStopWishPass();
+          if (shutdown.aborted) return;
+          try {
+            await syncStoredStopWishes(shutdown);
+            loggedProblems.delete('stop_wish_sync');
+          } catch (error) {
+            stopWishRetryPending = true;
+            logProblemOnce('worker.stop_wish_sync_failed', 'stop_wish_sync', error, {});
+          }
+          if (storedStopWishLaunches.size > 0 || unstoredStopWishLaunches.size > 0)
+            void triggerReconcileUnreleasedSandboxes();
+        }
+      } catch (error) {
+        logProblemOnce('worker.stop_wish_watcher_failed', 'stop_wish_watcher', error, {});
+      } finally {
+        stopWishWatcher = null;
+        if (!shutdown.aborted && hasPendingStopWishes()) ensureStopWishHostWatcher();
+      }
+    })();
+  }
+  function syncStoredStopWishes(signal: AbortSignal): Promise<void> {
+    const step = async () => {
+      if (signal.aborted) return;
+      const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, signal);
+      const { flushedAny, flushedByStore } = await flushPendingStopWishMarks(openSandboxes);
+      const { uses, unread } = await listOpenStopRequestedUsesOffMain(dataRoot);
+      const unreadKeys = new Set<string>();
+      for (const entry of unread) {
+        unreadKeys.add(entry.storeKey);
+        logProblemOnce(
+          'worker.stop_wish_read_failed',
+          `stop_wish_read:${entry.storeKey}`,
+          entry.error,
+          { storeKey: entry.storeKey }
+        );
+      }
+      let recoveredUnreadStore = false;
+      for (const previousKey of unreadStopWishStores) {
+        if (!unreadKeys.has(previousKey)) {
+          loggedProblems.delete(`stop_wish_read:${previousKey}`);
+          recoveredUnreadStore = true;
+        }
+      }
+      const openSandboxLaunches = new Set(openSandboxes.flatMap(launchesOf));
+      const settled = await settleProvedStopWishesOffMain(dataRoot, {
+        openUses: uses,
+        openSandboxLaunches,
+        activeStopWaits,
+        emitDelayedAudit: true,
+        logProblem: (key, event, error, facts) => logProblemOnce(event, key, error, facts),
+        clearProblem: (key) => loggedProblems.delete(key),
+      });
+      stopWishRetryPending = settled.retryPendingLaunchIds.length > 0;
+      const freshByStore = new Map<string, Set<string>>();
+      for (const use of uses) {
+        if (!use.launchId || !openSandboxLaunches.has(use.launchId)) continue;
+        const key =
+          use.ownerScope === 'workspace' && use.workspaceId
+            ? `workspace:${use.workspaceId}`
+            : 'server';
+        let set = freshByStore.get(key);
+        if (!set) {
+          set = new Set<string>();
+          freshByStore.set(key, set);
+        }
+        set.add(use.launchId);
+      }
+      const workspacesListingFailed = unreadKeys.has('workspaces');
+      for (const existingKey of [...storedStopWishLaunchesByStore.keys()]) {
+        const isUnread =
+          unreadKeys.has(existingKey) ||
+          (workspacesListingFailed && existingKey.startsWith('workspace:'));
+        if (isUnread) continue;
+        const fresh = freshByStore.get(existingKey);
+        if (fresh && fresh.size > 0) storedStopWishLaunchesByStore.set(existingKey, fresh);
+        else storedStopWishLaunchesByStore.delete(existingKey);
+      }
+      for (const [storeKey, fresh] of freshByStore) {
+        if (fresh.size > 0) storedStopWishLaunchesByStore.set(storeKey, fresh);
+      }
+      storedStopWishLaunches.clear();
+      for (const launches of storedStopWishLaunchesByStore.values()) {
+        for (const launchId of launches) storedStopWishLaunches.add(launchId);
+      }
+      for (const [storeKey, flushedLaunches] of flushedByStore) {
+        const storeWasUnread =
+          unreadKeys.has(storeKey) ||
+          (workspacesListingFailed &&
+            (storeKey === 'workspaces' || storeKey.startsWith('workspace:')));
+        if (storeWasUnread) continue;
+        for (const launchId of flushedLaunches) {
+          const stillPendingInOtherMark = [...pendingStopWishMarks.values()].some((mark) =>
+            mark.launchIds.has(launchId)
+          );
+          if (!stillPendingInOtherMark) unstoredStopWishLaunches.delete(launchId);
+        }
+      }
+      unreadStopWishStores.clear();
+      for (const key of unreadKeys) unreadStopWishStores.add(key);
+      if (settled.settledLaunchIds.length > 0 || recoveredUnreadStore || flushedAny) {
+        stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+      }
+      const activeStopLaunches = new Set<string>([
+        ...storedStopWishLaunches,
+        ...unstoredStopWishLaunches,
+      ]);
+      if (activeStopLaunches.size > 0) {
+        driveOpenStopLaunches(activeStopLaunches);
+        const hasUnownedWish = openSandboxes.some(
+          (sandbox) =>
+            !isSandboxOwnedByActiveRun(sandbox.sandboxRuntimeId) &&
+            launchesOf(sandbox).some((id) => activeStopLaunches.has(id))
+        );
+        if (hasUnownedWish) void triggerReconcileUnreleasedSandboxes();
+      }
+      if (hasPendingStopWishes()) ensureStopWishHostWatcher();
+    };
+    const next = stopWishSyncTail.then(step, step);
+    stopWishSyncTail = next.catch(() => {});
+    return next;
   }
   /** Whether a Sandbox has to end without more attempts to collect the files of its Worker. */
   const mustEndNow = (isCredentialEnded: boolean) =>
@@ -1349,12 +1733,12 @@ export function createWorkerTurnRunner(deps: {
       reason: 'sharing-parity-broken',
     });
     for (const worker of live.knownParticipants.values()) {
-      credentialEnds.set(worker.launchId, SHARED_SANDBOX_ACCESS_CHANGED_END);
+      sharedSandboxParityEnds.set(worker.launchId, SHARED_SANDBOX_ACCESS_CHANGED_END);
     }
     for (const turnId of live.activeTurnIds) {
       const run = activeRuns.get(turnId);
       if (run && run.instructions !== 'closed') {
-        credentialEnds.set(run.launchId, SHARED_SANDBOX_ACCESS_CHANGED_END);
+        sharedSandboxParityEnds.set(run.launchId, SHARED_SANDBOX_ACCESS_CHANGED_END);
         run.interruptedByStop = true;
         run.armInterruptDeadline?.();
         interruptRun(run);
@@ -1528,31 +1912,93 @@ export function createWorkerTurnRunner(deps: {
       .catch(() => {});
   }
 
-  async function stopWorkersOf(launchIds: readonly string[]): Promise<void> {
+  async function settleProvedStopLaunches(
+    proved: readonly string[],
+    stillOpen: ReadonlySet<string>
+  ): Promise<void> {
+    if (proved.length === 0) return;
+    const { uses, unread } = await listOpenStopRequestedUsesOffMain(dataRoot).catch((error) => ({
+      uses: [] as const,
+      unread: [{ storeKey: 'workspaces', workspaceId: null, error }] as const,
+    }));
+    for (const entry of unread) unreadStopWishStores.add(entry.storeKey);
+    const provedSet = new Set(proved);
+    const relevantUses = uses.filter((use) => use.launchId !== null && provedSet.has(use.launchId));
+    if (relevantUses.length === 0) return;
+    const settled = await settleProvedStopWishesOffMain(dataRoot, {
+      openUses: relevantUses,
+      openSandboxLaunches: stillOpen,
+      activeStopWaits: new Set(),
+      emitDelayedAudit: false,
+      logProblem: (key, event, error, facts) => logProblemOnce(event, key, error, facts),
+      clearProblem: (key) => loggedProblems.delete(key),
+    });
+    if (settled.retryPendingLaunchIds.length > 0) stopWishRetryPending = true;
+  }
+
+  async function stopWorkersOf(
+    launchIds: readonly string[],
+    options?: StopWorkersOfOptions
+  ): Promise<ReadonlyMap<string, StopWorkerOutcome>> {
+    registerPendingStopWishMarks(launchIds, options?.pendingMarks ?? []);
     const affected = new Set(launchIds);
-    const deadline = deadlineFromTimeoutMs(WITHDRAWAL_PROOF_MS);
-    for (;;) {
-      const open = (await listOpenExecutionSandboxesOffMain(dataRoot, shutdown))
-        .flatMap(launchesOf)
-        .filter((launchId) => affected.has(launchId));
-      if (open.length === 0) return;
-      for (const launchId of open) credentialEnds.set(launchId, CREDENTIAL_WITHDRAWN);
-      for (const [turnId, { launchId, placement }] of sandboxOfJob) {
-        if (!affected.has(launchId)) continue;
-        const run = activeRuns.get(turnId);
-        if (!run?.turnStartSubmitted) placement.abort();
-        // A Worker that is done, or was asked to end, needs no other request.
-        if (run && run.instructions !== 'closed') interruptRun(run);
+    const outcomes = new Map<string, StopWorkerOutcome>();
+    if (affected.size === 0) {
+      if (hasPendingStopWishes()) {
+        wakeStopWishWatcher(true);
+        ensureStopWishHostWatcher();
       }
-      // Without its Host nobody can prove the end of a Sandbox. The next Host that connects does.
-      const isHostGone = hosts.readCurrentReadiness() === null;
-      if (isHostGone || remainingTimeMs(deadline) <= 0 || shutdown.aborted)
-        throw new OperationError(
-          'credential_containment_unresolved',
-          `OpenKit has no proof yet that every Worker that already had it is stopped${isHostGone ? ', because the Host is not connected' : ''}. The stop goes on.`,
-          409
+      return outcomes;
+    }
+    for (const launchId of affected) activeStopWaits.add(launchId);
+    wakeStopWishWatcher(true);
+    const deadline = deadlineFromTimeoutMs(WITHDRAWAL_PROOF_MS);
+    try {
+      for (;;) {
+        await syncStoredStopWishes(shutdown).catch((error) => {
+          stopWishRetryPending = true;
+          logRedactedErrorCause('worker.stop_wish_sync_failed', error);
+        });
+        const open = new Set(
+          (await listOpenExecutionSandboxesOffMain(dataRoot, shutdown))
+            .flatMap(launchesOf)
+            .filter((launchId) => affected.has(launchId))
         );
-      await delay(WITHDRAWAL_POLL_MS, shutdown);
+        if (open.size === 0) {
+          for (const launchId of affected) outcomes.set(launchId, 'proved');
+          await settleProvedStopLaunches([...affected], open).catch((error) => {
+            stopWishRetryPending = true;
+            logProblemOnce('worker.stop_wish_settle_failed', 'stop_wish_settle', error, {});
+          });
+          return outcomes;
+        }
+        driveOpenStopLaunches(open);
+        // Without its Host nobody can prove the end of a Sandbox; durable stop wishes continue when the Host returns.
+        const isHostGone = hosts.readCurrentReadiness() === null;
+        if (isHostGone || remainingTimeMs(deadline) <= 0 || shutdown.aborted) {
+          const proved: string[] = [];
+          for (const launchId of affected) {
+            const state = open.has(launchId) ? 'unproved' : 'proved';
+            outcomes.set(launchId, state);
+            if (state === 'proved') proved.push(launchId);
+          }
+          if (proved.length > 0) {
+            await settleProvedStopLaunches(proved, open).catch((error) => {
+              stopWishRetryPending = true;
+              logProblemOnce('worker.stop_wish_settle_failed', 'stop_wish_settle', error, {});
+            });
+          }
+          ensureStopWishHostWatcher();
+          return outcomes;
+        }
+        await delay(WITHDRAWAL_POLL_MS, shutdown);
+      }
+    } catch (error) {
+      stopWishRetryPending = true;
+      throw error;
+    } finally {
+      for (const launchId of affected) activeStopWaits.delete(launchId);
+      if (hasPendingStopWishes()) ensureStopWishHostWatcher();
     }
   }
 
@@ -1577,7 +2023,7 @@ export function createWorkerTurnRunner(deps: {
     } catch (error) {
       // A Worker that is done, or was asked to end, needs no other request.
       if (error instanceof VaultChangeUnknownError && isAtWork(run)) {
-        credentialEnds.set(run.launchId, CREDENTIAL_UNKNOWN);
+        fileReplacementUnknownEnds.add(run.launchId);
         interruptRun(run);
       }
       throw error;
@@ -1834,7 +2280,17 @@ export function createWorkerTurnRunner(deps: {
       { kind: 'complete-stop', ...stop },
       signal
     );
-    for (const launchId of launchIds) credentialEnds.delete(launchId);
+    for (const launchId of launchIds) {
+      fileReplacementUnknownEnds.delete(launchId);
+      needsInterruptRetry.delete(launchId);
+      unstoredStopWishLaunches.delete(launchId);
+    }
+    if (hasPendingStopWishes()) {
+      wakeStopWishWatcher(true);
+      void syncStoredStopWishes(shutdown).catch((error) =>
+        logProblemOnce('worker.stop_wish_release_sync_failed', 'stop_wish_release_sync', error, {})
+      );
+    }
   }
 
   /**
@@ -1872,7 +2328,7 @@ export function createWorkerTurnRunner(deps: {
     let waitsForFiles = false;
     const workers: WorkerWithFiles[] = [];
     const mustEnd = () =>
-      mustEndNow(launchesOf(sandbox).some((launchId) => credentialEnds.has(launchId)));
+      mustEndNow(launchesOf(sandbox).some((launchId) => credentialEndOf(launchId) !== undefined));
 
     // 1. Collect the files of every Worker of this Sandbox, or decide that they are not collected.
     for (const member of requiredMembers) {
@@ -2800,7 +3256,7 @@ export function createWorkerTurnRunner(deps: {
 
     const storageLayout: WorkerStorageLayout = inspected.layout;
 
-    const credentialEnd = () => credentialEnds.get(launchId);
+    const credentialEnd = () => credentialEndOf(launchId);
     let sandboxBindingRef = `sbind_${incarnationId}`;
     let sandboxIntegrationBindingRef = `sibind_${incarnationId}`;
     let harnessInstanceId = `hinst_${randomUUID()}`;
@@ -4493,8 +4949,10 @@ export function createWorkerTurnRunner(deps: {
             sessionOpenSent = false;
             sessionNeedsClose = false;
           }
-          // What is wrong in the configuration of the person says nothing about the earlier conversation.
-          throw place.resume && !sessionOpen.body.nativeConfiguration
+          // What is wrong in the configuration of the person or the Skill supply says nothing about the earlier conversation.
+          throw place.resume &&
+            !sessionOpen.body.nativeConfiguration &&
+            !sessionOpen.body.skillSupply
             ? new WorkerStartRefusedError(
                 'recovery_required',
                 'The Worker could not open the earlier conversation of this Thread. Try again, or start a new Task.',
@@ -6140,6 +6598,7 @@ export function createWorkerTurnRunner(deps: {
     releaseSandboxes() {
       // A pass that runs now can have read the Sandboxes before the change.
       void Promise.resolve(reconcileAllInFlight).then(triggerReconcileUnreleasedSandboxes);
+      if (hasPendingStopWishes()) wakeStopWishWatcher(true);
     },
 
     async recover() {
@@ -6440,12 +6899,14 @@ export function createWorkerTurnRunner(deps: {
         signal: shutdown,
       });
       await settlePostStoppedTailItems(shutdown);
+      await syncStoredStopWishes(shutdown);
     },
 
     start() {
       isRecovered = true;
       if (queue.length > 0) notifyPump();
       void triggerReconcileUnreleasedSandboxes();
+      if (hasPendingStopWishes()) ensureStopWishHostWatcher();
     },
 
     async stop() {

@@ -18,6 +18,8 @@ import {
   type HarnessSessionOpenBody,
   HarnessSessionOpenBodySchema,
   type HarnessSessionSelectorBody,
+  type HarnessSkillSupplyRefusal,
+  HarnessSkillSupplyRefusalSchema,
   type HarnessTurnInterruptBody,
   type HarnessTurnStartBody,
   HarnessTurnStartBodySchema,
@@ -440,6 +442,7 @@ class ResidentRuntime {
         } catch (error) {
           throw Object.assign(harnessError('dependency_failed'), {
             startupFailure: describeWorkerStartupFailure('workspace_materialization', error),
+            ...skillSupplyOf(error),
           });
         }
         const hostManagedLogin = await raceOpen(() =>
@@ -528,7 +531,7 @@ class ResidentRuntime {
               (error.retainedSessionWork === 'suspended' || error.retainedSessionWork === 'queued')
             )
               Object.assign(refusal, { retainedSessionWork: error.retainedSessionWork });
-            throw Object.assign(refusal, nativeConfigurationOf(error));
+            throw Object.assign(refusal, nativeConfigurationOf(error), skillSupplyOf(error));
           });
         let openCompleted = false;
         closeResident =
@@ -880,6 +883,7 @@ class ResidentRuntime {
             cause: error,
             startupFailure,
             ...nativeConfigurationOf(error),
+            ...skillSupplyOf(error),
           });
         }
       ),
@@ -1345,6 +1349,7 @@ export class WorkerHarness {
           : {}),
         ...(startupFailure ? { startupFailure } : {}),
         ...nativeConfigurationOf(error),
+        ...skillSupplyOf(error),
       });
     }
   }
@@ -1357,6 +1362,15 @@ function nativeConfigurationOf(error: unknown): {
   if (!isRecord(error)) return {};
   const { data } = HarnessNativeConfigurationRefusalSchema.safeParse(error.nativeConfiguration);
   return data ? { nativeConfiguration: data } : {};
+}
+
+/** Reads which supplied Skill could not be placed or loaded, and nothing else of its error. */
+function skillSupplyOf(error: unknown): {
+  skillSupply?: HarnessSkillSupplyRefusal;
+} {
+  if (!isRecord(error)) return {};
+  const { data } = HarnessSkillSupplyRefusalSchema.safeParse(error.skillSupply);
+  return data ? { skillSupply: data } : {};
 }
 
 /** Retains the original start while child observations and local cleanup advance independently. */

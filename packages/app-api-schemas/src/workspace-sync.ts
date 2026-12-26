@@ -6,7 +6,6 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import {
-  BackendWorkspaceHandleSchema,
   StagedWorkspaceReviewDiffSummarySchema,
   StagedWorkspaceReviewSchema,
   StagedWorkspaceReviewStatusSchema,
@@ -118,13 +117,6 @@ export const ListWorkspaceInputSnapshotsResponseSchema = z
 export const ListWorkspaceMaterializationRecordsResponseSchema = z
   .object({
     items: z.array(WorkspaceMaterializationRecordSchema),
-  })
-  .strict();
-
-/** App API response listing durable backend workspace handles for one workspace. */
-export const ListBackendWorkspaceHandlesResponseSchema = z
-  .object({
-    items: z.array(BackendWorkspaceHandleSchema),
   })
   .strict();
 
@@ -256,10 +248,6 @@ export type ListWorkspaceInputSnapshotsResponse = z.infer<
 /** App API response listing durable workspace materialization records for one workspace. */
 export type ListWorkspaceMaterializationRecordsResponse = z.infer<
   typeof ListWorkspaceMaterializationRecordsResponseSchema
->;
-/** App API response listing durable backend workspace handles for one workspace. */
-export type ListBackendWorkspaceHandlesResponse = z.infer<
-  typeof ListBackendWorkspaceHandlesResponseSchema
 >;
 /** App API response listing durable worker output manifests for one workspace. */
 export type ListWorkerOutputManifestsResponse = z.infer<

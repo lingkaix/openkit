@@ -18,7 +18,6 @@ import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   copyRetainedEvidenceTree,
-  createPrivateRetainedTreeRoot,
   prepareRetainedPrivateDirectory,
   syncRetainedDirectory,
   writeRetainedPrivateFile,
@@ -108,25 +107,6 @@ const bytes = Buffer.from([0, 255, 128, 13, 10, 1, 254]);
 // exact, output is private and exclusive, and sync precedes acknowledgement.
 // Fault residue and error precedence characterize the original physical owner.
 describe('retained deletion closure physical construction', () => {
-  it('creates the four caller-admitted roots privately and commits ancestor entries in order', () => {
-    const parent = fixture();
-    const family = join(parent, 'family');
-    const owner = join(family, 'owner');
-    const root = join(owner, 'closure');
-
-    createPrivateRetainedTreeRoot(parent, family, owner, root);
-
-    for (const path of [family, owner, root]) expect(lstatSync(path).mode & 0o777).toBe(0o700);
-    expect(
-      physical.events.filter(({ operation }) => operation === 'sync').map(({ path }) => path)
-    ).toEqual([parent, family, owner]);
-    writeFileSync(join(root, 'retained'), bytes);
-    expect(() => createPrivateRetainedTreeRoot(parent, family, owner, root)).toThrow(
-      expect.objectContaining({ code: 'EEXIST' })
-    );
-    expect(readFileSync(join(root, 'retained'))).toEqual(bytes);
-  });
-
   it('prepares nested private directories and restores an existing directory to 0700', () => {
     const parent = fixture();
     const nested = join(parent, 'nested', 'empty');

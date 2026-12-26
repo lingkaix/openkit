@@ -69,3 +69,15 @@ export function isProviderProfileDispatchable(profile: ProviderProfile): boolean
     profile.readiness.status === 'degraded'
   );
 }
+
+/**
+ * Reads the adapter identity declared by a runtime provider profile.
+ *
+ * @param profile Provider profile loaded from runtime config.
+ * @returns Declared vendor id, or the configured instance id when no vendor is present.
+ */
+export function readProviderAdapterId(profile: ProviderProfile): string {
+  const vendor = (profile as { vendor?: unknown }).vendor;
+
+  return normalizeProviderId(typeof vendor === 'string' && vendor.trim() ? vendor : profile.id);
+}

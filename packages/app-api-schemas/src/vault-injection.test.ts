@@ -2,6 +2,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { InjectionVisibilitySchema } from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
 import {
+  GRANT_VALUE_HANDOUT_DISCLOSURE,
   handsOutSecretValue,
   ListWorkspaceVaultGrantsResponseSchema,
   ListWorkspaceVaultInjectionPlansResponseSchema,
@@ -92,7 +93,13 @@ describe('workspace vault grant, plan, and receipt schemas', () => {
     expect(
       ListWorkspaceVaultGrantsResponseSchema.parse({
         workspaceId,
-        items: [validGrant],
+        items: [
+          {
+            ...validGrant,
+            handsOutSecretValue: true,
+            valueDisclosure: GRANT_VALUE_HANDOUT_DISCLOSURE,
+          },
+        ],
       }).items
     ).toHaveLength(1);
   });

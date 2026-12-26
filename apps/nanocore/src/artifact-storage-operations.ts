@@ -29,6 +29,7 @@ import {
   type ThreadRow,
 } from './runtime/history-records.js';
 import { createTurn, endTurn } from './runtime/history-turns.js';
+import { containsQueryInFields, parseSearchQuery } from './search-text.js';
 import {
   type ArtifactStore,
   acceptArtifactVersion,
@@ -37,6 +38,7 @@ import {
   currentArtifactVersion,
   listArtifactVersions,
   listCurrentArtifacts,
+  listCurrentArtifactsNewestFirst,
   NewArtifactContentSchema,
   readArtifactVersion,
 } from './storage/artifacts/artifact-version-records.js';
@@ -81,6 +83,11 @@ export const artifactRequestShape = {
 const version = z.number().int().positive();
 
 const ReadInput = z.strictObject(artifactRequestShape);
+const SearchArtifactsInput = z.strictObject({
+  ...artifactRequestShape,
+  query: z.string(),
+  limit: z.number().int().positive().default(50),
+});
 const ReadVersionInput = z.strictObject({
   ...artifactRequestShape,
   artifactId: ArtifactIdSchema,
@@ -510,6 +517,52 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
         const record = readArtifactVersion(store, artifactId, current);
         return record ? [record.artifact] : [];
       });
+    },
+  },
+  search: {
+    ...shared,
+    kind: 'read',
+    op: 'history.artifact.search',
+    validateInput: (payload: unknown) => {
+      const input = parseArtifactInput(SearchArtifactsInput, payload);
+      const parsed = parseSearchQuery(input.query);
+      if (!parsed.ok || parsed.query.terms.length === 0) {
+        refuseArtifact('invalid_request', 'artifact-search');
+      }
+      return input;
+    },
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly items: readonly {
+          readonly id: string;
+          readonly title: string;
+          readonly threadId?: string | undefined;
+        }[];
+        readonly truncated: boolean;
+      },
+    handler: (
+      ctx: StorageReadContext,
+      input: ArtifactRequest & { readonly query: string; readonly limit: number }
+    ) => {
+      const parsed = parseSearchQuery(input.query);
+      if (!parsed.ok || parsed.query.terms.length === 0) {
+        return { items: [], truncated: false };
+      }
+      const backing = reviewBackingArtifacts(ctx.tx);
+      const store = artifactStore(ctx.tx, input);
+      const items: { id: string; title: string; threadId?: string }[] = [];
+      for (const { artifactId, version: current } of listCurrentArtifactsNewestFirst(ctx.tx)) {
+        if (backing.has(artifactId) || !mayReadArtifact(ctx.tx, input, artifactId)) continue;
+        const record = readArtifactVersion(store, artifactId, current);
+        if (!record) continue;
+        const { id, title, summary, threadId } = record.artifact;
+        if (!containsQueryInFields([title, summary], parsed.query)) continue;
+        if (items.length >= input.limit) {
+          return { items, truncated: true };
+        }
+        items.push({ id, title, ...(threadId ? { threadId } : {}) });
+      }
+      return { items, truncated: false };
     },
   },
   read: {

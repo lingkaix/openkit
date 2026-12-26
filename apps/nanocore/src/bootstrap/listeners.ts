@@ -19,12 +19,29 @@ import {
   readNativeTlsSource,
 } from '../native-listener-tls.js';
 
+/** Non-secret live binding and TLS expiry observation for one Core listener. */
+export interface CoreListenerEndpointSnapshot {
+  readonly bindHost: string;
+  readonly port: number;
+  readonly loopback: boolean;
+  readonly tlsEnabled: boolean;
+  readonly certificateNotAfter: string | null;
+}
+
+/** Live snapshot of Core's App and optional NanoHost listeners. */
+export interface CoreListenerSnapshot {
+  readonly app: CoreListenerEndpointSnapshot;
+  readonly nanoHost: CoreListenerEndpointSnapshot | null;
+}
+
 /** The two listeners of Core: one for people and tools, one for NanoHosts. */
 export interface CoreListeners {
   /** Finds and installs a renewed certificate. A listener without TLS has no such check. */
   readonly checkTlsChange?: NativeTlsReloadCheck | undefined;
   /** Expiry of the certificate that a secure NanoHost listener presents. */
   readonly nanoHostCertificateNotAfter: () => string | null;
+  /** Current live binding and TLS certificate expiry of Core's listeners. */
+  readonly snapshot: () => CoreListenerSnapshot;
   readonly open: (app: CoreApp) => Promise<void>;
   /** Stops new connections of people and tools, and resolves when the open ones have ended. */
   readonly closeApp: () => Promise<void>;
@@ -79,26 +96,47 @@ export async function prepareListeners(
         return server;
       }
     );
-  let notAfter: string | null = null;
+  let appNotAfter: string | null = null;
+  let nanoHostNotAfter: string | null = null;
   let tls: Awaited<ReturnType<typeof loadNativeTlsMaterial>>['listenOptions'] | undefined;
   let checkTlsChange: NativeTlsReloadCheck | undefined;
   if (appUsesTls || nanoHost?.secure) {
     const source = readNativeTlsSource(env);
     const material = await loadNativeTlsMaterial(source);
     tls = material.listenOptions;
-    if (nanoHost?.secure) notAfter = material.leafNotAfter;
+    if (appUsesTls) appNotAfter = material.leafNotAfter;
+    if (nanoHost?.secure) nanoHostNotAfter = material.leafNotAfter;
     checkTlsChange = createNativeTlsReloadCheck(source, material.publicGeneration, {
       listenOptions: material.listenOptions,
       listeners: secureListeners,
       installed: (expiry) => {
-        if (nanoHost?.secure) notAfter = expiry;
+        if (appUsesTls) appNotAfter = expiry;
+        if (nanoHost?.secure) nanoHostNotAfter = expiry;
       },
     });
   }
 
   return {
     checkTlsChange,
-    nanoHostCertificateNotAfter: () => notAfter,
+    nanoHostCertificateNotAfter: () => nanoHostNotAfter,
+    snapshot: () => ({
+      app: {
+        bindHost: hostname,
+        port,
+        loopback: !appUsesTls,
+        tlsEnabled: appUsesTls,
+        certificateNotAfter: appNotAfter,
+      },
+      nanoHost: nanoHost
+        ? {
+            bindHost: nanoHost.hostname,
+            port: nanoHost.port,
+            loopback: isLoopbackHost(nanoHost.hostname),
+            tlsEnabled: nanoHost.secure,
+            certificateNotAfter: nanoHostNotAfter,
+          }
+        : null,
+    }),
     open: async (app) => {
       const { appFetch, nanoHostFetch } = createListenerFetches(app.fetch);
       open.app = await listen(

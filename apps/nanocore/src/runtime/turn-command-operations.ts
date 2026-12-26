@@ -383,13 +383,14 @@ type OutcomesInput = HistoryRequest & { readonly threadId: string; readonly turn
 /** The outcomes that this Turn would bring. Without any, or in a busy Thread, no Turn starts. */
 function outcomesToStart(tx: StorageReadTx, input: StartForOutcomesInput): readonly ShownOutcome[] {
   const { thread } = visibleThread(tx, input, input.threadId);
-  return thread.status === 'active' &&
-    !readActiveTurnRow(tx, input.owner, input.threadId) &&
-    !(
-      input.owner.kind === 'workspace' && whyNoTaskWork(tx, input.owner.workspaceId, input.threadId)
-    )
-    ? readyForWorker(tx, input.threadId, input.facts.agentId, input.userId)
-    : [];
+  if (
+    thread.status !== 'active' ||
+    readActiveTurnRow(tx, input.owner, input.threadId) ||
+    (input.owner.kind === 'workspace' && whyNoTaskWork(tx, input.owner.workspaceId, input.threadId))
+  )
+    return [];
+  const ready = readyForWorker(tx, input.threadId, input.facts.agentId, input.userId);
+  return ready.some(({ gate }) => gate.invalidating_event !== 'turn_ended') ? ready : [];
 }
 
 /** The commands of a person on Worker Turns, each with its receipt and its Audit record. */

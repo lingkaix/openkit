@@ -112,9 +112,10 @@ export function SearchScreen() {
 
   // Only a read finished after this mount shows hits; a paused or failed read hides them.
   const settled = search.isFetchedAfterMount && search.isSuccess && search.fetchStatus === 'idle';
+  const truncated = settled && search.data.truncated;
   const groups = useMemo(() => {
     const allowed = TYPE_OPTIONS.find((option) => option.id === typeFilter)?.groups ?? [];
-    const results = (settled ? search.data : [])
+    const results = (settled ? search.data.items : [])
       .map((hit) => resultForHit(hit, pathForSearchHit(hit)))
       .filter((result): result is SearchResult => result !== null)
       .filter((result) => allowed.includes(result.group))
@@ -185,7 +186,15 @@ export function SearchScreen() {
       ) : !settled ? (
         <Skeleton lines={3} />
       ) : groups.length === 0 ? (
-        <EmptyState icon="search" title="No results" hint={`Nothing matches “${query}”.`} />
+        <EmptyState
+          icon="search"
+          title="No results"
+          hint={
+            truncated
+              ? `Nothing in this view matches “${query}”. Not all matches are shown. Narrow your search to see the others.`
+              : `Nothing matches “${query}”.`
+          }
+        />
       ) : (
         <div className="flex flex-col gap-6">
           {groups.map((group) => (
@@ -236,6 +245,11 @@ export function SearchScreen() {
               </ul>
             </section>
           ))}
+          {truncated ? (
+            <p role="status" className="text-sm text-fg-muted">
+              Not all matches are shown. Narrow your search to see the others.
+            </p>
+          ) : null}
         </div>
       )}
     </Page>

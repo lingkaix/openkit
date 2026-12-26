@@ -122,11 +122,15 @@ export const ConnectorDeclarationSchema = z.strictObject({
 });
 export type ConnectorDeclaration = z.infer<typeof ConnectorDeclarationSchema>;
 
+export const ConnectorShopIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+
 export const ConnectorConnectionSchema = z.strictObject({
   connectionId: ConnectorIdSchema,
   region: z.enum(['CN', 'SEA', 'US', 'EU']),
   corporationId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
   workspaceIds: z.array(WorkspaceIdSchema).max(256).refine(unique),
+  /** Allowed shop IDs for connector reads. Omitting `shopIds` means no shop may be read (not every shop) and leaves the connector digest unchanged. */
+  shopIds: z.array(ConnectorShopIdSchema).max(512).refine(unique).optional(),
   grants: z
     .strictObject({ appKey: VaultGrantIdSchema, secretKey: VaultGrantIdSchema })
     .refine((g) => g.appKey !== g.secretKey),

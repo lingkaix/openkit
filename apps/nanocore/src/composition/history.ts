@@ -20,7 +20,7 @@ import {
   passesCommandIntentCheck,
 } from '../pending-request-operations.js';
 import { type CapturedCall, settleInterruptedCommands } from '../runtime/approved-commands.js';
-import { startGateExpirySweep } from '../runtime/gate.js';
+import { settleEndedTurnGates, startGateExpirySweep } from '../runtime/gate.js';
 import { deliverOutcomes, recoverOutcomes } from '../runtime/gate-delivery.js';
 import { readRestoredEarlierDirectory } from '../runtime/restored-earlier-directory.js';
 import { mayUseThread } from '../runtime/thread-access.js';
@@ -183,6 +183,7 @@ export function createHistoryModule(
     },
     recover: async () => {
       await settleInterruptedCommands(dataRoot);
+      await settleEndedTurnGates(dataRoot);
       await recoverOutcomes(dataRoot);
     },
     start: () => {

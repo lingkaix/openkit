@@ -32,6 +32,7 @@ import {
   getVaultGrantOffMain,
   getVaultInjectionReceiptOffMain,
   getVaultPlanSupplyOffMain,
+  hasOpenStopRequestForLaunchOffMain,
   listVaultUseRecordsOffMain,
   observeVaultLoginOffMain,
 } from '../vault/vault-storage.js';
@@ -419,6 +420,8 @@ export function createWorkerLogin(
       responsibleUserId: responsibleUserIdForActor(triggerActor),
     };
     const { login, material } = await whileAuthorized(caller, async () => {
+      if (await hasOpenStopRequestForLaunchOffMain(dataRoot, { workspaceId, launchId }))
+        throw new Error('The Worker was asked to stop.');
       const planned = await plannedLogin(caller);
       const material = readMaterial(
         vaultSecretMaterialToString(
@@ -441,7 +444,9 @@ export function createWorkerLogin(
     if (material.account_id !== login.accountId)
       throw new Error('A stored login belongs to another account.');
     run.keepSecret(material.access_token);
-    // The run, the person, the grant or the login can have ended while the material was opened.
+    // The run, the person, a stop wish, the grant or the login can have ended while the material was opened.
+    if (await hasOpenStopRequestForLaunchOffMain(dataRoot, { workspaceId, launchId }))
+      throw new Error('The Worker was asked to stop.');
     const later = await callerOf(c, request);
     await whileAuthorized(later, () => plannedLogin(later));
     requireTime(later.run);

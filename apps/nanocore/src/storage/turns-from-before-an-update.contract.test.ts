@@ -134,8 +134,9 @@ it('goes on as before with a Turn from before the list', async () => {
   ok(next.response);
   expect(next.seen).toContain(ANSWER);
   expect(next.seen).not.toMatch(/earlier_knowledge|sourcesCannotBeChecked/);
-  const all = { items: [{ text: QUESTION }, { text: ANSWER }] };
-  expect(next.results).toMatchObject([all, all]);
+  const chronological = { items: [{ text: QUESTION }, { text: ANSWER }] };
+  const newestFirst = { items: [{ text: ANSWER }, { text: QUESTION }] };
+  expect(next.results).toMatchObject([newestFirst, chronological]);
   expect((await items()).map(({ type }) => type)).not.toContain('status');
 });
 
@@ -147,7 +148,7 @@ it('goes on, and says it, when a Turn lost its list', async () => {
   expect(next.seen).toContain(ANSWER);
   expect(next.seen).toContain('earlier_knowledge');
   expect(next.results).toMatchObject([
-    { items: [{ text: QUESTION }, { knowledge: { sourcesCannotBeChecked: true } }] },
+    { items: [{ knowledge: { sourcesCannotBeChecked: true } }, { text: QUESTION }] },
   ]);
   const backupId = `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
   const input = { workspaceId, backupId, purpose: 'backup' };

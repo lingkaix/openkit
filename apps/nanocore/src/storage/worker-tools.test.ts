@@ -6,6 +6,7 @@ import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import {
   lastToolResult,
   type ModelProvider,
+  proposePolicy,
   startModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
@@ -257,7 +258,7 @@ async function waitingForApproval() {
   expect(pending).toEqual({
     status: 'pending-approval',
     requestId: expect.any(String),
-    nextStep: expect.stringContaining('later Turn'),
+    nextStep: expect.stringContaining('This request ends when this Turn ends.'),
   });
   const { threadId, turnId } = worker.lineage;
   const decide = (decision: 'granted' | 'denied', requestId = randomUUID()) =>
@@ -303,7 +304,7 @@ it('A-POL-118: a call that needs approval waits once, and runs once after a pers
   );
 });
 
-it('A-POL-118: a call has no effect when a person refuses it, or allows it after its Turn', async () => {
+it('A-POL-106, A-POL-118: a call has no effect when a person refuses it, and its approval ends with its Turn', async () => {
   const refused = await waitingForApproval();
   ok(await refused.decide('denied'));
   expect(await refused.artifacts()).toEqual([]);
@@ -311,14 +312,10 @@ it('A-POL-118: a call has no effect when a person refuses it, or allows it after
   const late = await waitingForApproval();
   accepted(await late.worker.finish());
   await endOfTask(late.core, late.host, late.task, late.owner);
-  ok(await late.decide('granted'));
+  const reply = await late.decide('granted');
+  expect(reply.status, reply.raw).toBe(409);
+  expect(reply.body).toMatchObject({ code: 'pending_request_already_decided' });
   expect(await late.artifacts()).toEqual([]);
-  const next = await eventually(
-    'the Turn with the outcome',
-    async () => late.host.turns.find(({ lineage }) => lineage.turnId !== late.task.turnId),
-    late.host
-  );
-  expect(next.input).toContain('"disposition":"execution-error","reason":"turn_not_active"');
 });
 
 it('A-PRT-104, A-FLT-60: a repeat of a call keeps the request that it joined, also after the decision and a restart', async () => {
@@ -424,16 +421,52 @@ it('A-POL-118: the decision about an approved call is stored with its record, al
     },
   ]);
 
-  const late = await waitingForApproval();
-  accepted(await late.worker.finish());
-  await endOfTask(late.core, late.host, late.task, late.owner);
-  ok(await late.decide('granted'));
-  expect(await executions(late)).toEqual([
+  const prohibited = await waitingForApproval();
+  const { workspaceId, administrator, owner } = seed.team;
+  const anchor = { owner: { kind: 'workspace', workspaceId }, kind: 'workspace', id: workspaceId };
+  const proposal = await eventually('the end of a backup that Core takes by itself', () =>
+    proposePolicy(prohibited.core, provider, administrator, (document) => ({
+      ...document,
+      statements: [
+        ...document.statements,
+        {
+          id: 'prohibit-submit-before-grant',
+          kind: 'permission',
+          state: 'active',
+          effect: 'prohibit',
+          grant: { kind: 'ordinary' },
+          author: { kind: 'human', id: administrator.userId },
+          authority: { kind: 'human', userId: administrator.userId },
+          authoredAt: '2026-12-22T00:00:00.000Z',
+          scope: {
+            subjects: [{ kind: 'human', id: owner.userId }],
+            actions: ['tool.use'],
+            resources: [
+              { kind: 'mcp-tool', workspaceId, serverId: 'openkit-work', toolName: SUBMIT },
+            ],
+          },
+          lifetime: { anchor },
+        },
+      ],
+    })).catch((error) => {
+      if (!String(error).includes('workspace_frozen')) throw error;
+      return undefined;
+    })
+  );
+  ok(
+    await prohibited.core.call(
+      'administration.configuration-apply',
+      proposal,
+      administrator.session
+    )
+  );
+  ok(await prohibited.decide('granted'));
+  expect(await executions(prohibited)).toEqual([
     {
       result: 'deny',
       reasonCode: 'mcp_approval_submission_refused',
-      approvalId: late.pending.requestId,
-      call: 'failed',
+      approvalId: prohibited.pending.requestId,
+      call: 'denied',
       used: 0,
       audited,
     },
@@ -542,7 +575,7 @@ it('A-PRT-63: a question is asked once, never for a secret, and only a bounded n
   const pending = {
     status: 'pending-input',
     requestId,
-    nextStep: expect.stringContaining('later Turn'),
+    nextStep: expect.stringContaining('The outcome arrives as input of a later Turn.'),
   };
   expect(await ask(requestId)).toEqual(pending);
   expect(await ask(requestId)).toEqual(pending);
