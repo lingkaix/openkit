@@ -2281,6 +2281,7 @@ export function createWorkerTurnRunner(deps: {
       signal
     );
     for (const launchId of launchIds) {
+      sharedSandboxParityEnds.delete(launchId);
       fileReplacementUnknownEnds.delete(launchId);
       needsInterruptRetry.delete(launchId);
       unstoredStopWishLaunches.delete(launchId);

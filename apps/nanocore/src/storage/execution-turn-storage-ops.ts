@@ -1370,12 +1370,14 @@ export interface OpenExecutionSandboxSummary {
   readonly members: readonly OpenExecutionSandboxMember[];
 }
 
-/** The launches whose Workers ran in a Sandbox, or were about to. */
+/** The launches whose Workers ran in a Sandbox, or were about to (including disposed bringers). */
 export function openSandboxLaunchesOf({
   launchId,
   members,
-  historicalLaunchIds,
-}: OpenExecutionSandboxSummary): string[] {
+  historicalLaunchIds = [],
+}: Pick<OpenExecutionSandboxSummary, 'launchId' | 'members'> & {
+  readonly historicalLaunchIds?: readonly string[] | undefined;
+}): string[] {
   const result: string[] = [];
   if (launchId) result.push(launchId);
   for (const member of members) {
