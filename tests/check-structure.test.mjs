@@ -863,3 +863,144 @@ test('named owner, entrypoint, and baseline file paths fail closed when missing 
     assert.deepEqual(JSON.parse(readFileSync(baseline, 'utf8')), emptyBaseline());
   });
 });
+
+const core = 'apps/nanocore/src';
+const vaultDirectory = {
+  path: `${core}/vault`,
+  owner: 'vault',
+  entries: [{ path: `${core}/vault/grants.ts`, reason: 'Callers check grant use.' }],
+};
+
+function entryTree(directories = [vaultDirectory]) {
+  return {
+    'docs/core/module-map.json': JSON.stringify({ version: 4, bridgeFiles: [], directories }),
+    [`${core}/composition/modules.ts`]: [
+      "import { createVaultModule } from './vault.js';",
+      "import { createWorkspaceModule } from './workspace.js';",
+      'export const modules = [createVaultModule(), createWorkspaceModule()];',
+    ].join('\n'),
+    [`${core}/composition/vault.ts`]: 'export function createVaultModule() {}',
+    [`${core}/composition/workspace.ts`]: 'export function createWorkspaceModule() {}',
+    [`${core}/vault/grants.ts`]: 'export interface Grant {}',
+    [`${core}/vault/vault-storage.ts`]: 'export interface Secret {} export const read = () => 1;',
+    [`${core}/workspace/export-service.ts`]: "import type { Grant } from '../vault/grants.js';",
+  };
+}
+
+test('module entries admit owner siblings and fixed callers, and report unchecked owners', () => {
+  const internal = "import '../vault/vault-storage.js';";
+  withTree(
+    {
+      ...entryTree([vaultDirectory, { path: `${core}/keys`, owner: 'vault', entries: [] }]),
+      [`${core}/keys/key.ts`]: internal,
+      [`${core}/composition/vault.ts`]: internal,
+      [`${core}/storage-operations/vault.ts`]: internal,
+      [`${core}/storage-worker-entry.ts`]: "import './vault/vault-storage.js';",
+      [`${core}/workspace-record-families.ts`]: "import './vault/vault-copy.js';",
+      [`${core}/vault/vault-copy.ts`]: '',
+      [`${core}/workspace/internal.test.ts`]: internal,
+      [`${core}/workspace/internal.test-d.ts`]: internal,
+      [`${core}/workspace/private.ts`]: '',
+      [`${core}/caller.ts`]: "import './workspace/private.js';",
+      'baseline.json': JSON.stringify(emptyBaseline()),
+    },
+    (root) => {
+      const run = spawnSync(
+        process.execPath,
+        [script, '--root', root, '--baseline', join(root, 'baseline.json')],
+        { encoding: 'utf8' }
+      );
+      assert.equal(run.status, 0, run.stderr);
+      assert.match(run.stdout, /not checked yet: workspace/);
+    }
+  );
+});
+
+test('module entries reject private imports and name the caller, target and allowed entries', () => {
+  for (const statement of [
+    "import { read } from '../vault/vault-storage.js';",
+    "import type { Secret } from '../vault/vault-storage.js';",
+    "export type { Secret } from '../vault/vault-storage.js';",
+    "type Secret = import('../vault/vault-storage.js').Secret;",
+    "declare function use(input: import('../vault/vault-storage.js').Secret): void;",
+    "export * from '../vault/vault-storage.js';",
+    "void import('../vault/vault-storage.js');",
+    "const storage = require('../vault/vault-storage.js');",
+  ]) {
+    withTree({ ...entryTree(), [`${core}/workspace/caller.ts`]: statement }, (root) => {
+      assert.throws(
+        () => analyzeStructure(root),
+        /workspace\/caller\.ts.*vault\/vault-storage\.ts.*vault\/grants\.ts/,
+        statement
+      );
+    });
+  }
+});
+
+test('module entries limit composition and copy access and require an external caller', () => {
+  const internal = "import '../vault/vault-storage.js';";
+  for (const [caller, statement, expected] of [
+    ['composition/workspace.ts', internal, /workspace\.ts.*vault-storage/],
+    [
+      'workspace-record-families.ts',
+      "import './vault/vault-storage.js';",
+      /families\.ts.*vault-storage/,
+    ],
+    ['workspace/export-service.ts', '', /unused.*grants\.ts/],
+  ]) {
+    withTree(
+      {
+        ...entryTree(),
+        [`${core}/composition/vault.ts`]: "import '../vault/grants.js';",
+        [`${core}/vault/own.ts`]: "import './grants.js';",
+        [`${core}/${caller}`]: statement,
+      },
+      (root) => assert.throws(() => analyzeStructure(root), expected)
+    );
+  }
+});
+
+test('module declarations require a running owner, plain production paths and a reason', () => {
+  const [entry] = vaultDirectory.entries;
+  for (const [change, expected] of [
+    [{ owner: 'missing' }, /owner.*missing/],
+    [{ path: `${core}/missing` }, /directory.*missing/],
+    [{ path: `${core}/./vault` }, /directory.*vault/],
+    [{ entries: [{ ...entry, reason: ' ' }] }, /reason/],
+    [{ entries: [{ ...entry, path: `${core}/vault/missing.ts` }] }, /entry.*missing/],
+    [{ entries: [{ ...entry, path: `${core}/vault/../vault/grants.ts` }] }, /entry.*grants/],
+    [
+      { entries: [{ ...entry, path: `${core}/workspace/export-service.ts` }] },
+      /entry.*export-service/,
+    ],
+    [{ entries: [{ ...entry, path: `${core}/vault/vault-storage.ts` }] }, /entry.*vault-storage/],
+    [{ entries: [{ ...entry, path: `${core}/vault/keys-backend.ts` }] }, /entry.*keys-backend/],
+    [{ entries: [{ ...entry, path: `${core}/vault/barrel.ts` }] }, /only forwards/],
+    [{ entries: [entry, entry] }, /duplicate.*grants/],
+  ]) {
+    withTree(
+      {
+        ...entryTree([{ ...vaultDirectory, ...change }]),
+        [`${core}/vault/barrel.ts`]: "export * from './vault-storage.js';",
+        [`${core}/vault/keys-backend.ts`]: 'export const keys = [];',
+      },
+      (root) => assert.throws(() => analyzeStructure(root), expected)
+    );
+  }
+});
+
+test('module entries keep a checked owner private even with no public entries', () => {
+  const caller = { [`${core}/workspace/caller.ts`]: "import '../vault/vault-storage.js';" };
+  withTree({ ...entryTree([]), ...caller }, (root) => {
+    assert.deepEqual(analyzeStructure(root).uncheckedOwners, ['vault', 'workspace']);
+  });
+  withTree(
+    {
+      ...entryTree([{ ...vaultDirectory, entries: [] }]),
+      ...caller,
+      [`${core}/workspace/export-service.ts`]: '',
+    },
+    (root) =>
+      assert.throws(() => analyzeStructure(root), /caller\.ts.*vault-storage.*entries: none/)
+  );
+});

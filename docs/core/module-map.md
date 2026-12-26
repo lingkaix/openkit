@@ -55,8 +55,12 @@ Each owner module has its own directories (`auth/` holds `identity`, `runtime/` 
 - A module gets the live object of another one as an argument from the composition. It does not reach into the other module for it.
 - A module holds no database handle. All stored data goes through one path: a module registers its reads and writes as storage operations, and the storage worker checks the caller and runs each write in one transaction, together with the receipt that the operation declares and the audit event that it writes. `scripts/storage-path-baseline.json` lists the files that do not follow this yet; that list only shrinks. `apps/nanocore/src/storage-operations/` lists the registered operations of each module, and `apps/nanocore/src/storage-worker-entry.ts` joins them.
 - A package never imports an app, and the schema packages stay free of runtime code.
+- Production code outside an owner uses its public entry files for both values and types. Directories of the same owner share their internals. The owner’s composition file builds the module, the storage operation bundles and worker entry assemble its storage operations, and `workspace-record-families.ts` imports its `*-copy.ts` hooks for backup and restore.
+- Each entry serves a caller outside those roles. A storage implementation (`*-storage.ts`), a backend (`*-backend.ts`) or a file that only forwards exports cannot be an entry.
 
-`scripts/check-storage-path.mjs` guards the storage path, `scripts/check-package-boundaries.mjs` guards the packages, and `scripts/check-structure.mjs` guards import cycles and shared decisions. No check finds an import that goes past the entry of another module inside NanoCore; a reviewer looks for it.
+[`module-map.json`](module-map.json) declares the entry files and caller needs for `agents`, `app-update`, `diagnostics`, `entry` and `evaluation`. An empty entry list keeps the directory private. `scripts/check-structure.mjs` checks these boundaries, import cycles and shared decisions. It lists the other running owners as “not checked yet” for a reviewer to check by hand.
+
+`scripts/check-storage-path.mjs` guards the storage path and `scripts/check-package-boundaries.mjs` guards the packages.
 
 ## Files That Serve Several Owners
 
