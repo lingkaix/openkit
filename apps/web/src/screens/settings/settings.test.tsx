@@ -1111,7 +1111,7 @@ describe('Vault settings (board 15)', () => {
     const serializedDom = document.documentElement.outerHTML;
     expect(serializedDom).not.toContain(POISON_SECRET);
     for (const poison of VAULT_FIELD_POISONS) expect(serializedDom).not.toContain(poison);
-    expect(screen.queryByRole('button', { name: /add secret/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /add secret/i })).toBeInTheDocument();
     expect(screen.queryAllByRole('button', { name: /more actions/i })).toHaveLength(0);
 
     for (const excludedRead of [

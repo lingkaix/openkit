@@ -44,8 +44,10 @@ const EXPECTED_PRODUCT_OPERATION_ACCESS_RIGHTS = {
   'vault.admin': 'ar:vault-admin',
   'vault.delegate-refresh': 'ar:vault-delegate-refresh',
   'vault.read': 'ar:vault-read',
+  'vault.reveal': 'ar:vault-reveal',
   'vault.use': 'ar:vault-use',
   'vault.withdraw': 'ar:vault-withdraw',
+  'vault.write': 'ar:vault-write',
   'workspace.configure': 'ar:workspace-configure',
   'workspace.export': 'ar:workspace-export',
   'workspace.leave': 'ar:workspace-leave',
@@ -218,20 +220,42 @@ describe('Workspace current-fact Policy projection', () => {
     const adminFacts = { ...facts, userId: 'admin-user', administrator: true };
     const nonMemberTarget = { ...target, membership: null };
 
-    // Plain member has neither vault.admin nor vault.withdraw.
+    // Plain member has neither vault.admin nor vault.withdraw, and does have vault.write and vault.reveal.
     expect(
       evaluatePolicyKernel({ facts, target, operation: 'vault.admin', mutating: true }).effect
     ).toBe('deny');
     expect(
       evaluatePolicyKernel({ facts, target, operation: 'vault.withdraw', mutating: true }).effect
     ).toBe('deny');
+    expect(
+      evaluatePolicyKernel({ facts, target, operation: 'vault.write', mutating: true }).effect
+    ).toBe('allow');
+    expect(
+      evaluatePolicyKernel({ facts, target, operation: 'vault.reveal', mutating: true }).effect
+    ).toBe('allow');
 
-    // Workspace owner has vault.withdraw only, not vault.admin.
+    // Workspace owner has vault.withdraw, vault.write and vault.reveal, not vault.admin.
     expect(
       evaluatePolicyKernel({
         facts,
         target: ownerTarget,
         operation: 'vault.withdraw',
+        mutating: true,
+      }).effect
+    ).toBe('allow');
+    expect(
+      evaluatePolicyKernel({
+        facts,
+        target: ownerTarget,
+        operation: 'vault.write',
+        mutating: true,
+      }).effect
+    ).toBe('allow');
+    expect(
+      evaluatePolicyKernel({
+        facts,
+        target: ownerTarget,
+        operation: 'vault.reveal',
         mutating: true,
       }).effect
     ).toBe('allow');
@@ -263,7 +287,7 @@ describe('Workspace current-fact Policy projection', () => {
     const prohibit = (
       id: string,
       userId: string,
-      actions: ('vault.admin' | 'vault.withdraw' | 'vault.read')[]
+      actions: ('vault.admin' | 'vault.withdraw' | 'vault.read' | 'vault.write' | 'vault.reveal')[]
     ) => ({
       document: {
         schemaVersion: 1 as const,
@@ -319,10 +343,12 @@ describe('Workspace current-fact Policy projection', () => {
       'server-prohibit:deny-admin-vault-admin',
     ]);
 
-    // An unknown right in a stored Policy rule still fails closed, while vault.withdraw and vault.read are accepted.
+    // An unknown right in a stored Policy rule still fails closed, while vault.withdraw, vault.read, vault.write and vault.reveal are accepted.
     expect(ProductOperationSchema.safeParse('vault.unknown').success).toBe(false);
     expect(ProductOperationSchema.safeParse('vault.withdraw').success).toBe(true);
     expect(ProductOperationSchema.safeParse('vault.read').success).toBe(true);
+    expect(ProductOperationSchema.safeParse('vault.write').success).toBe(true);
+    expect(ProductOperationSchema.safeParse('vault.reveal').success).toBe(true);
     const validAuthorId = allocateEntityId('usr');
     const validSubjectId = allocateEntityId('usr');
     const validWorkspaceId = allocateEntityId('ws');
@@ -356,8 +382,8 @@ describe('Workspace current-fact Policy projection', () => {
       },
       lifetime: { anchor: workspaceContainer },
     });
-    // Positive controls: valid vault.withdraw and vault.read statements are accepted by validatePolicyDocument.
-    for (const right of ['vault.withdraw', 'vault.read'] as const) {
+    // Positive controls: valid vault.withdraw, vault.read, vault.write and vault.reveal statements are accepted by validatePolicyDocument.
+    for (const right of ['vault.withdraw', 'vault.read', 'vault.write', 'vault.reveal'] as const) {
       expect(() =>
         validatePolicyDocument({
           schemaVersion: 1,
@@ -379,7 +405,7 @@ describe('Workspace current-fact Policy projection', () => {
       })
     ).toThrow(/Unsupported Workspace Policy scope/i);
 
-    // A stored prohibition naming only vault.admin also refuses vault.read and cites that rule, while the reverse does not hold.
+    // A stored prohibition naming only vault.admin also refuses vault.read, vault.write and vault.reveal and cites that rule, while the reverse does not hold.
     const memberReadProhibited = evaluatePolicyKernel({
       facts,
       target,
@@ -394,6 +420,19 @@ describe('Workspace current-fact Policy projection', () => {
     expect(memberReadProhibited.trace.matchedProhibitions).toEqual([
       'server-prohibit:deny-member-vault-admin',
     ]);
+    for (const deniedRight of ['vault.write', 'vault.reveal'] as const) {
+      const memberWriteOrRevealProhibited = evaluatePolicyKernel({
+        facts,
+        target,
+        operation: deniedRight,
+        mutating: true,
+        serverPolicy: prohibit('deny-member-vault-admin', facts.userId, ['vault.admin']),
+      });
+      expect(memberWriteOrRevealProhibited.effect, deniedRight).toBe('deny');
+      expect(memberWriteOrRevealProhibited.reasons).toEqual([
+        { code: 'restriction', prohibitionId: 'server-prohibit:deny-member-vault-admin' },
+      ]);
+    }
     const denyAdminRead = prohibit('deny-admin-vault-read', adminFacts.userId, ['vault.read']);
     expect(
       evaluatePolicyKernel({
@@ -404,7 +443,12 @@ describe('Workspace current-fact Policy projection', () => {
         serverPolicy: denyAdminRead,
       }).effect
     ).toBe('deny');
-    for (const keptRight of ['vault.admin', 'vault.withdraw'] as const) {
+    for (const keptRight of [
+      'vault.admin',
+      'vault.withdraw',
+      'vault.write',
+      'vault.reveal',
+    ] as const) {
       expect(
         evaluatePolicyKernel({
           facts: adminFacts,
@@ -430,7 +474,13 @@ describe('Workspace current-fact Policy projection', () => {
           mutating: false,
         }).effect
       ).toBe('allow');
-      for (const deniedRight of ['vault.read', 'vault.admin', 'vault.withdraw'] as const) {
+      for (const deniedRight of [
+        'vault.read',
+        'vault.admin',
+        'vault.withdraw',
+        'vault.write',
+        'vault.reveal',
+      ] as const) {
         expect(
           evaluatePolicyKernel({
             facts: callerFacts,
