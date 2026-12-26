@@ -422,8 +422,10 @@ describe('admission and reconnect', () => {
     render(
       <QueryClientProvider client={queryClient}>
         <CoreClientProvider client={core}>
-          <DisconnectedBanner />
-          <ThreadStream workspaceId="ws" threadId="th" lens="full" />
+          <MemoryRouter>
+            <DisconnectedBanner />
+            <ThreadStream workspaceId="ws" threadId="th" lens="full" />
+          </MemoryRouter>
         </CoreClientProvider>
       </QueryClientProvider>
     );

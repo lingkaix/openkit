@@ -5,6 +5,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Caller,
   type Core,
@@ -333,4 +334,60 @@ it('records a pause and calls no model', async () => {
   expect(paused).toBe(true);
   expect(provider.requests).toHaveLength(before);
   await core.stop();
+}, 120_000);
+
+it('one daily pass learns the next batch and tells readers what still waits (A-KNW-15)', async () => {
+  const root = await copyRoot(team.dataRoot);
+  const { workspaceId } = team;
+  await arrangeConversationPolicy(root, team.administrator.userId);
+  const { core, owner } = await startDay(root);
+  const { id: threadId } = ok(
+    await core.call(
+      'thread.create',
+      { workspaceId, name: 'Log', visibility: 'workspace' },
+      owner.session
+    )
+  );
+  provider.answer = () => ({ text: 'Recorded.' });
+  for (const fact of ['Breakfast', 'Lunch']) {
+    ok(
+      await core.call(
+        'thread.message-append',
+        { workspaceId, threadId, text: fact + ' tea'.repeat(9000) },
+        owner.session
+      )
+    );
+  }
+  await core.stop();
+  await enableSchedule(root);
+  const learned: string[][] = [];
+  provider.answer = (request) => {
+    const text = JSON.stringify(request.body.messages);
+    learned.push(['Breakfast', 'Lunch'].filter((fact) => text.includes(fact)));
+    return {
+      toolCalls: [
+        { name: 'knowledge_notebook_update', arguments: { summary: 'Recorded the log.' } },
+      ],
+    };
+  };
+  const day = await startDay(root);
+  try {
+    await expect
+      .poll(async () => {
+        const id = await maintenanceThread(day);
+        if (!id) return [];
+        const { items } = ok(
+          await day.core.call('thread.items', { workspaceId, threadId: id }, day.owner.session)
+        );
+        return items
+          .filter(
+            (item: { knowledgeMaintenanceResult?: unknown }) => item.knowledgeMaintenanceResult
+          )
+          .map((item: { summary: string }) => item.summary);
+      })
+      .toEqual([expect.stringMatching(/1 (?:conversation )?message.*wait/i), 'Recorded the log.']);
+    expect(learned).toEqual([['Breakfast'], ['Lunch']]);
+  } finally {
+    await day.core.stop();
+  }
 }, 120_000);

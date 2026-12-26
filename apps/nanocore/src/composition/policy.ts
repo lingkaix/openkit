@@ -7,7 +7,13 @@ import { decodeContinuation, encodeContinuation } from '../evidence-paging.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import {
+  isPolicyAdmissionUnavailable,
+  readAdmittedPolicyDocumentOffMain,
+} from '../policy/admitted-document.js';
+import { comparePermissionDecisionRules } from '../policy/decision-rules.js';
+import {
   readServerPermissionDecisionsPageOffMain,
+  readWorkspacePermissionDecisionOffMain,
   readWorkspacePermissionDecisionsPageOffMain,
 } from '../policy/permission-decisions.js';
 import { createResourcePolicyOperationImplementations } from '../policy/resource-policy-operations.js';
@@ -115,6 +121,43 @@ export function createPolicyModule(services: CoreServices): CoreModule {
                     last.decisionId,
                   ])
                 : null,
+          };
+        } catch (error) {
+          policyReadFailure(error);
+        }
+      },
+      'permission.decision-read': async ({ workspaceId, decisionId }, { caller }) => {
+        try {
+          const decision = await readWorkspacePermissionDecisionOffMain(
+            dataRoot,
+            workspaceId,
+            decisionId,
+            caller
+          );
+          if (!decision)
+            throw new OperationError('not_found', 'The permission decision was not found.', 404);
+          const permissionDecision = {
+            ...decision,
+            ownerScope: 'workspace' as const,
+            workspaceId,
+          };
+          // Everybody else gets the recorded decision as the list gives it. Only a current
+          // administrator credential gets the comparison with the present Policy.
+          if (caller.kind !== 'user' || !caller.isDeploymentAdministrator)
+            return { workspaceId, permissionDecision };
+          return {
+            workspaceId,
+            permissionDecision,
+            rules: comparePermissionDecisionRules(
+              decision,
+              await readAdmittedPolicyDocumentOffMain(
+                dataRoot,
+                runtimeConfig.current().openKitConfig.policy?.mediation
+              ).catch((error: unknown) => {
+                if (isPolicyAdmissionUnavailable(error)) return null;
+                throw error;
+              })
+            ),
           };
         } catch (error) {
           policyReadFailure(error);

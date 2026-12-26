@@ -70,7 +70,9 @@ function expectObjectToolSchema(surface: string, name: string, schema: Record<st
   }
 }
 
-const wireTools = (request: ModelRequest) =>
+const wireTools = (
+  request: ModelRequest
+): Array<{ name: string; parameters: Record<string, unknown> }> =>
   (request.body?.tools ?? []).map(
     (tool: { function: { name: string; parameters: Record<string, unknown> } }) => ({
       name: tool.function.name,

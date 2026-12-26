@@ -5,6 +5,12 @@ import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkWorkflows } from './check-workflows.mjs';
+import {
+  DRIZZLE_ROOT,
+  journalScopesFromPaths,
+  unionJournalScopes,
+  validateJournalEntries,
+} from './lib/drizzle-journal.mjs';
 import { NANOHOST_TARGETS } from './lib/nanohost-elf.mjs';
 import {
   isDirectStableTag,
@@ -16,8 +22,10 @@ import { canonical, sha as digestHex, noSecrets } from './release-safety.mjs';
 
 export { isDirectStableTag, isFreshInstallCandidateTag, parseVersionTag };
 
+// Declaration-shape validation of forward-migration ledgers. Which journals are checked
+// is NOT decided here: the journal loop below discovers every journal folder by listing.
 const drizzleScopes = ['app', 'core', 'user', 'workspace'];
-const drizzleRoot = 'apps/nanocore/drizzle';
+const drizzleRoot = DRIZZLE_ROOT;
 const hasExactKeys = (value, keys) =>
   value &&
   typeof value === 'object' &&
@@ -419,24 +427,25 @@ function checkMigrationLedgers(repoRoot, tag, sha, predecessor, migration) {
     fail(`expected distinct previous tag and exact checkout of ${tag}`);
   const ledgers = [];
   const expectedSql = [];
-  for (const scope of drizzleScopes) {
+  const scopesAt = (ref) =>
+    journalScopesFromPaths(
+      git('ls-tree', '-r', '--name-only', ref, '--', drizzleRoot).split('\n').filter(Boolean)
+    );
+  const previousScopes = scopesAt(previous);
+  const candidateScopes = scopesAt(candidate);
+  const { union: unionScopes, onlyOne } = unionJournalScopes(previousScopes, candidateScopes);
+  if (unionScopes.length === 0) fail(`no journal folder under ${drizzleRoot} at either tag`);
+  if (onlyOne.length > 0)
+    fail(
+      `journal folder in only one of the two tags: ${onlyOne.map((scope) => `${drizzleRoot}/${scope}`).join(', ')}`
+    );
+  for (const scope of unionScopes) {
     const journal = (ref) => {
       const { entries, ...other } = JSON.parse(
         git('show', `${ref}:${drizzleRoot}/${scope}/meta/_journal.json`)
       );
-      if (
-        !Array.isArray(entries) ||
-        entries.length === 0 ||
-        entries.some(
-          (entry, idx) =>
-            entry?.idx !== idx ||
-            !/^[0-9]{4}_[a-z0-9_]+$/u.test(entry.tag ?? '') ||
-            Number(entry.tag.slice(0, 4)) !== idx ||
-            !Number.isSafeInteger(entry.when) ||
-            (idx > 0 && entry.when <= entries[idx - 1].when)
-        )
-      )
-        fail(`invalid drizzle.${scope} journal`);
+      const violations = validateJournalEntries(entries, scope);
+      if (violations.length > 0) fail(violations.join('; '));
       return { entries, other };
     };
     const before = journal(previous);
@@ -460,7 +469,7 @@ function checkMigrationLedgers(repoRoot, tag, sha, predecessor, migration) {
     previous,
     candidate,
     '--',
-    `:(glob)${drizzleRoot}/*/*.sql`
+    `:(glob)${drizzleRoot}/**/*.sql`
   );
   if (sql !== expectedSql.sort().join('\n'))
     fail('SQL changes differ from the appended journal entries');

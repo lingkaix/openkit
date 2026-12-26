@@ -27,6 +27,7 @@ import {
 } from '../runtime/work-history.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import type { ContentOwner } from '../storage/content-body.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
@@ -40,6 +41,12 @@ import {
   type KnowledgeMaintenanceScheduleTurn,
   scanDailyKnowledgeMaintenance,
 } from './knowledge-maintenance-schedule.js';
+import {
+  followTells,
+  maintenanceThread,
+  reportFollowUpError,
+  waitingTells,
+} from './pending-tells.js';
 import { listStaleOpenServerProposalsAsync } from './server-knowledge-service.js';
 import { listStaleOpenUserProposalsAsync } from './user-memory-service.js';
 import { listStaleOpenWorkspaceProposalsAsync } from './workspace-knowledge-service.js';
@@ -47,17 +54,15 @@ import { listStaleOpenWorkspaceProposalsAsync } from './workspace-knowledge-serv
 const STALE_PROPOSAL_INSTRUCTION =
   'Revise this open Proposal against the current notebook revision so a person can review the updated version.';
 const MAX_DAILY_STALE_PROPOSALS = 5;
+const MAX_DAILY_BATCHES = 8;
 
-/**
- * Keeps one notebook current. It does not ask the run to learn from recent conversations.
- * That slice is separate, and this pass does not start it.
- */
+/** Keeps one notebook current and learns durable facts from recent eligible conversations. */
 const WORKSPACE_INSTRUCTION =
-  'Keep this notebook current. Preserve edits that a person made, keep the overview current, and do not invent sources.';
+  'Keep this notebook current and learn durable facts from recent Workspace conversations, citing each human message as item:<itemId>. Preserve edits that a person made, keep the overview current, and do not invent sources.';
 const SERVER_INSTRUCTION =
   'Organize explicit Server inputs and human notebook edits, preserve them, and keep the overview current. Do not learn from Workspace or User Threads.';
 const USER_INSTRUCTION =
-  'Consolidate this User notebook and its admitted explicit personal information. Preserve human edits and keep the Memory overview current. Do not learn from Workspace Threads.';
+  'Consolidate this User notebook from recent private conversations and admitted personal information, citing each human message as item:<itemId>. Preserve human edits and keep the Memory overview current. Do not learn from Workspace Threads.';
 
 const ACTION = 'knowledge.maintenance.schedule';
 /** How long after a pass the shared scan may look again. The stored Turn decides the day. */
@@ -115,6 +120,7 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
   const reported = new Map<string, string>();
   let running: Promise<void> | undefined;
   let scannedAt = 0;
+  let lastTellPass: string | undefined;
   let stopped = false;
   const inflight = new Set<Promise<void>>();
 
@@ -257,7 +263,8 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
       entry.config.knowledgeMaintenance?.schedule?.enabled === true ? [entry.userId] : []
     );
     const serverOn = snapshot.openKitConfig.knowledgeMaintenance?.schedule?.enabled === true;
-    if (scheduledWorkspaces.length === 0 && usersOn.length === 0 && !serverOn) return [];
+    const resume = lastTellPass !== dayOf() && !snapshot.openKitConfig.security?.pauseAgentWork;
+    if (scheduledWorkspaces.length === 0 && usersOn.length === 0 && !serverOn && !resume) return [];
 
     let workspaces: string[] = [];
     if (scheduledWorkspaces.length > 0) {
@@ -292,6 +299,14 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
         error
       );
       return [];
+    }
+    if (resume && !shutdown.aborted) {
+      // The same authority read serves both scans. A model working on a tell must not hold
+      // up the daily admission of an unrelated notebook.
+      lastTellPass = dayOf();
+      const pending = resumeTells(owners, users).catch(reportFollowUpError);
+      inflight.add(pending);
+      void pending.finally(() => inflight.delete(pending));
     }
     const due: Due[] = [];
     for (const workspaceId of workspaces) {
@@ -520,7 +535,12 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
    * Retains the Turn, then hands back the model work.
    * The scan does not wait for that work. A skip leaves no Turn.
    */
-  async function prepareDue(due: Due) {
+  async function prepareDue(
+    due: Due,
+    batch = 1
+  ): Promise<
+    import('./knowledge-maintenance-schedule.js').PreparedKnowledgeMaintenanceScheduleRun | null
+  > {
     const selection = selectRoleModel(services, gateway, {
       roleId: KNOWLEDGE_MANAGER_AGENT_ID,
       userId: due.actor.userId,
@@ -530,7 +550,7 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
       await audit(due, 'failed', 'the model is not available');
       return null;
     }
-    const requestId = uuidv5(JSON.stringify([due.command, due.ownerScope, dayOf()]));
+    const requestId = uuidv5(JSON.stringify([due.command, due.ownerScope, dayOf(), batch]));
     noteScheduledMaintenance(requestId);
     const release = () => {
       if (isScheduledMaintenance(requestId)) releaseScheduledMaintenance(requestId);
@@ -553,9 +573,15 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
         const start = takeScheduledModelStart(requestId);
         return {
           execute: () => {
-            const pending = (start?.() ?? Promise.resolve())
+            const pending = (start?.() ?? Promise.resolve(false))
               .finally(release)
-              .then(() => reviseStaleProposals(due));
+              .then(async (more) => {
+                if (more && !shutdown.aborted && batch < MAX_DAILY_BATCHES) {
+                  const next = await prepareDue(due, batch + 1);
+                  if (next) return next.execute();
+                }
+                await reviseStaleProposals(due);
+              });
             const settled = pending.catch((caught) => {
               if (!shutdown.aborted)
                 logRedactedErrorCause('knowledge_daily_maintenance_failed', caught);
@@ -584,6 +610,46 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
       await audit(due, 'failed', null, code);
       return null;
     }
+  }
+
+  // Like boot admission, leave the optional Server database closed until it has work.
+  const server = serverHistory(dataRoot, CORE_CALLER);
+  const serverOwner = { kind: 'server' } as const;
+  let serverWaiting = true;
+  async function recover() {
+    try {
+      const thread = await maintenanceThread(server, serverOwner);
+      serverWaiting =
+        !!thread && (await waitingTells(server, serverOwner, thread.id)).waiting.length > 0;
+    } catch (error) {
+      reportFollowUpError(error);
+    } finally {
+      await getCoreStorageClient(dataRoot).closeDb('server-knowledge', { checkpoint: false });
+    }
+  }
+
+  async function resumeTells(
+    owners: ReadonlyMap<string, string>,
+    users: Readonly<Record<string, WorkspaceAuthorityUserFact>>
+  ) {
+    for (const workspaceId of owners.keys()) {
+      if (shutdown.aborted) return;
+      await followTells(services, workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
+        kind: 'workspace',
+        workspaceId,
+      }).catch(reportFollowUpError);
+    }
+    for (const [userId, person] of Object.entries(users)) {
+      if (shutdown.aborted) return;
+      if (person.personalWorkspaceId)
+        await followTells(
+          services,
+          workspaceHistory(dataRoot, person.personalWorkspaceId, CORE_CALLER),
+          { kind: 'user', userId }
+        ).catch(reportFollowUpError);
+    }
+    if (serverWaiting) await followTells(services, server, serverOwner).catch(reportFollowUpError);
+    serverWaiting = true;
   }
 
   async function pass(): Promise<void> {
@@ -632,6 +698,7 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
   }
 
   return {
+    recover,
     scan,
     stop: async () => {
       stopped = true;

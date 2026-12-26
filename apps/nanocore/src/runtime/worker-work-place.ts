@@ -303,6 +303,8 @@ export interface WorkerWorkPlace {
   readonly hadEarlierWorkers: boolean;
   /** Whether an earlier Worker in this directory used Git, had none, or could not be verified. */
   readonly earlierGitSourceState: AttachedWorkerGitSourceState;
+  /** Live Sandbox binding currently holding this storage when shared reuse is permitted, else null. */
+  readonly attachedSandboxBindingRef?: string | null | undefined;
 }
 
 const NEW_TASK = 'Start a new Task to work without the earlier conversation.';
@@ -406,6 +408,8 @@ export async function selectWorkerPlace(
     readonly choice: PlaceChoice | null;
     /** Waits for the end of the earlier Turn, and tells whether its storage may be free by then. */
     readonly mayLookAgain: () => Promise<boolean>;
+    /** Returns true when this Turn may join the open Sandbox that currently holds this attached storage. */
+    readonly canShareAttachedStorage?: (storageRef: string, sandboxBindingRef: string) => boolean;
   },
   signal?: AbortSignal
 ): Promise<WorkerWorkPlace> {
@@ -463,14 +467,28 @@ export async function selectWorkerPlace(
         409
       );
     let binding = await bindingOf(storageRef);
+    const canJoinAttached = () =>
+      binding?.state === 'attached' &&
+      binding.currentSandboxBindingRef !== null &&
+      Boolean(
+        input.canShareAttachedStorage?.(binding.storageRef, binding.currentSandboxBindingRef)
+      );
     const isLost = () => binding?.state === 'unknown' && binding.deleteLossReason === 'host_fenced';
     const isInUse = () =>
-      !isLost() && (binding?.state === 'attached' || binding?.state === 'unknown');
+      !isLost() &&
+      !canJoinAttached() &&
+      (binding?.state === 'attached' || binding?.state === 'unknown');
     while (isInUse() && (await input.mayLookAgain())) binding = await bindingOf(storageRef);
     if (isLost()) {
       const files = { workspaceId, storageRef, workSlot: workSlotRef };
       const { uncollected } = await readSandboxCaptureStateOffMain(dataRoot, files, signal);
       throw conversationStorageLost(uncollected.length > 0);
+    }
+    if (binding && canJoinAttached()) {
+      return {
+        ...(await existing(binding, workSlotRef, { locator: launchId, digest })),
+        attachedSandboxBindingRef: binding.currentSandboxBindingRef,
+      };
     }
     if (binding?.state !== 'idle') throw conversationStorageUnavailable();
     return existing(binding, workSlotRef, { locator: launchId, digest });
@@ -485,6 +503,25 @@ export async function selectWorkerPlace(
       responsibleUserId: input.responsibleUserId,
       reuseWorkSlotRef: choice.reuseWorkSlotRef,
     });
+    if (
+      access.status === 'storage_unavailable' &&
+      access.cause === 'busy' &&
+      binding?.state === 'attached' &&
+      binding.currentSandboxBindingRef !== null &&
+      (choice.expectedRevision === undefined || binding.revision === choice.expectedRevision) &&
+      input.canShareAttachedStorage?.(binding.storageRef, binding.currentSandboxBindingRef) &&
+      (choice.reuseWorkSlotRef === undefined ||
+        binding.contributors.some((one) => one.workSlotRef === choice.reuseWorkSlotRef))
+    ) {
+      return {
+        ...(await existing(
+          binding,
+          resolveWorkerStorageWorkSlotRef(binding, { ...input, ...choice }),
+          null
+        )),
+        attachedSandboxBindingRef: binding.currentSandboxBindingRef,
+      };
+    }
     if (access.status !== 'usable') throw chosenStorageUnavailable();
     return existing(binding!, access.workSlotRef, null);
   }

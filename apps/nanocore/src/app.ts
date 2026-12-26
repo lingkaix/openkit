@@ -4,16 +4,17 @@ import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { asApiError, asOperationError } from './api-errors.js';
-import type { AuthVariables, BetterAuthServer } from './auth/middleware.js';
+import type { AuthVariables } from './auth/middleware.js';
 import { createRequestAuthentication } from './auth/request-authentication.js';
 import { createBrowserOriginCheck } from './browser-origin.js';
 import type { CoreComposition } from './composition/compose.js';
-import type { CoreApp } from './composition/core-module.js';
+import type { BrowserAuth, CoreApp } from './composition/core-module.js';
+import { browserSignIn } from './mcp-oauth.js';
 import { createAppOpenApiDocument } from './openapi.js';
 import { projectOperationError } from './operation-error.js';
 import { registerOperationJsonRoutes } from './operation-json-routes.js';
 import { recordRemoteMcpRequest } from './remote-mcp-audit.js';
-import { requireServedRoutes } from './route-exposure.js';
+import { isRouteOn, requireServedRoutes } from './route-exposure.js';
 import { createHttpTelemetryMiddleware } from './telemetry.js';
 
 const CONTENT_SECURITY_POLICY = "script-src 'self'; object-src 'none'; base-uri 'self'";
@@ -30,12 +31,11 @@ type NodeConnection = {
  * exceptions are the routes that a module declares as self-authenticated, such as those of a Worker
  * that presents its own launch credential.
  */
-export function createApp(input: {
-  readonly composition: CoreComposition;
-  /** The one person of a local deployment. */
-  readonly localUserId?: string | undefined;
-  readonly betterAuth?: BetterAuthServer | undefined;
-}): CoreApp {
+export function createApp(
+  input: {
+    readonly composition: CoreComposition;
+  } & BrowserAuth
+): CoreApp {
   const { composition, localUserId, betterAuth } = input;
   const { services, modules } = composition;
   const { dataRoot, mode, runtimeConfig } = services;
@@ -61,8 +61,11 @@ export function createApp(input: {
     const { outgoing } = (c.env ?? {}) as Partial<HttpBindings>;
     outgoing?.setHeader?.('Content-Security-Policy', CONTENT_SECURITY_POLICY);
     await next();
-    if (c.res !== RESPONSE_ALREADY_SENT)
-      c.header('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+    if (c.res === RESPONSE_ALREADY_SENT) return;
+    if (c.req.path === '/oauth/authorize') {
+      c.header('Content-Security-Policy', `${CONTENT_SECURITY_POLICY}; frame-ancestors 'none'`);
+      c.header('X-Frame-Options', 'DENY');
+    } else c.header('Content-Security-Policy', CONTENT_SECURITY_POLICY);
   });
   app.use(createHttpTelemetryMiddleware());
   app.use(async (c, next) => {
@@ -92,6 +95,14 @@ export function createApp(input: {
   app.use('/mcp', async (c, next) => {
     await next();
     c.res.headers.set('Cache-Control', 'no-store');
+    if (c.res.status === 401) {
+      const { issuer } = await browserSignIn(services, input);
+      if (issuer && (await isRouteOn(services, 'POST /mcp')))
+        c.header(
+          'WWW-Authenticate',
+          `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource/mcp"`
+        );
+    }
   });
   for (const path of ['/api/*', '/v1/*', '/mcp']) app.use(path, browserOrigin, authenticate);
 
@@ -105,7 +116,7 @@ export function createApp(input: {
   app.get('/api/openapi.json', (c) =>
     c.body(openApiJson, 200, { 'content-type': 'application/json' })
   );
-  for (const module of modules) module.routes?.(app);
+  for (const module of modules) module.routes?.(app, { localUserId, betterAuth });
   registerOperationJsonRoutes({
     app,
     invoke: services.invoke,
@@ -118,6 +129,7 @@ export function createApp(input: {
 
 /** Tells whether a request can start or change product work. */
 function startsProductWork(method: string, path: string): boolean {
+  if (method === 'POST' && path === '/api/oauth/token') return true;
   if (method === 'POST' && path.startsWith('/api/app/operations/')) {
     const id = path.slice('/api/app/operations/'.length);
     return (

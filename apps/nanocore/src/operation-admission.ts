@@ -567,6 +567,13 @@ export async function prepareOperation(
                 mayReadActions,
                 mayCallActions,
               });
+              // Only schedule mutations consume the refreshed Thread restrictions at their write.
+              if (
+                id === 'automation.create' ||
+                id === 'automation.update' ||
+                id === 'automation.delete'
+              )
+                Object.assign(context, { caller });
             }
           );
         const context: AdmittedOperationContext = { ...admitted, recheckAdmission };
@@ -1391,11 +1398,19 @@ export async function callableOperations(
   candidates: readonly OperationId[]
 ): Promise<ReadonlySet<OperationId>> {
   const { actor } = entry;
-  const everywhere = { ...workspaceAuthority(owner, actor), mode: 'all' as const };
-  return await withWorkerWorkspaceMembership(owner, everywhere, async () => {
+  const needsWorkspaces = candidates.some((id) => {
+    const { kind } = OPERATION_DEFINITIONS[id].scope;
+    return kind !== 'user' && kind !== 'server';
+  });
+  const selector = needsWorkspaces
+    ? { ...workspaceAuthority(owner, actor), mode: 'all' as const }
+    : { ...workspaceAuthority(owner, actor), mode: 'none' as const };
+  return await withWorkerWorkspaceMembership(owner, selector, async () => {
     await entry.recheckEntry?.();
-    const workspaces = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces ?? {};
-    const visible = authorizedWorkspaceSet(owner, actor, WORKSPACE_READ);
+    const workspaces = needsWorkspaces
+      ? (resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces ?? {})
+      : {};
+    const visible = needsWorkspaces ? authorizedWorkspaceSet(owner, actor, WORKSPACE_READ) : [];
     const active = visible.filter((id) => workspaces[id]?.lifecycleState === 'active');
     const isPaused = owner.runtimeConfig.current().openKitConfig.security?.pauseAgentWork === true;
 

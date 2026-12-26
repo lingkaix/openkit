@@ -163,11 +163,11 @@ describe('timeline evidence, policy, and plan segments', () => {
     renderRun('full', 'complete');
     expect(screen.getByRole('link', { name: 'Denied by policy' })).toHaveAttribute(
       'href',
-      '/workspace/usage?capabilityCallId=call-denied&decision=decision-denied'
+      `/w/${owner.workspaceId}/decisions/decision-denied`
     );
     expect(screen.getByRole('link', { name: 'Allowed by policy' })).toHaveAttribute(
       'href',
-      '/workspace/usage?capabilityCallId=call-allowed&decision=decision-allowed'
+      `/w/${owner.workspaceId}/decisions/decision-allowed`
     );
     expect(screen.getByText('preview')).toBeInTheDocument();
     expect(screen.getByText('npm test')).toBeInTheDocument();

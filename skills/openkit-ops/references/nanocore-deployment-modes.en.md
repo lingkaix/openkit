@@ -160,7 +160,25 @@ pnpm -w test:e2e:real-task-mode
 
 ## Administrator CLI And Remote MCP Access
 
-Ordinary product work uses Web or remote MCP at the configured public origin plus `/mcp`. Use a client that supports Streamable HTTP and a protected per-user static `Authorization: Bearer` header. An administrator issues the user's appropriately scoped Token through the supported Web procedure or this administrator CLI's named secret-safe sink. Transfer it into the client's protected credential configuration without prompts, argv, logs or evidence. Non-loopback endpoints require HTTPS. Query, body, cookies and implicit local authority do not authenticate MCP; browser OAuth and refresh tokens are unavailable in this release. A client without static-header support has an unmet prerequisite. Read the remote guide; use native tools or search and route by effect, describing tail operations when the exact contract is needed. Give each change a new UUID as `requestId`: in the input of a native tool, or beside `input` in `openkit_call`. The same `requestId` with the same input returns the first result. Under the shipped default Policy, mutating external MCP Actions (`action.call` with `origin: "mcp"`) ask the person in OpenKit for a separate confirmation by default for each call because OpenKit cannot undo effects on external servers (`action.describe` returns `requiresApproval: true`), while reads, Light App Actions, and Workers follow their own rules. Connection does not grant operation permission. Every message is checked again, so a revoked or expired Token gets HTTP 401 from the next message on, also in a client that is already connected. Lost Workspace access returns `workspace_access_denied` as the result of the tool. The endpoint takes POST only; it answers another method with HTTP 405.
+To connect a desktop agent, enter the public address of OpenKit followed by `/mcp` in a client that supports Streamable HTTP. You can sign in through the browser or use a Token issued by an administrator.
+
+### Sign in through the browser
+
+1. Start the connection in your client. OpenKit opens in the browser. Sign in to the account whose Workspaces you want to share. In local mode the browser uses the local account.
+2. Check the client name and the exact return address. The client supplies its name and OpenKit cannot verify it. Deny the request if you did not start it or do not recognize the address.
+3. Select one or more Workspaces. Access starts read-only. Choose **Read and write** only if the client needs to make changes. Check the end date and shorten it if needed.
+4. Choose **Approve** to return to your client. If the browser stays on OpenKit, choose **Continue to client** within one minute. If the code expires or the server restarts before the exchange, start again in the client.
+5. To end access, open **Settings → Account → Access Tokens** and revoke the Token with the reference shown at approval. A client receives no refresh token. When access expires, sign in again.
+
+Set `server.publicBaseUrl` to the origin that serves both the Web app and NanoCore. Use HTTPS outside loopback. Local mode requires a loopback origin. Keep the `mcp` entry enabled. A custom proxy must serve the Web app at `/oauth/authorize` with framing disabled and forward `/mcp`, every path under `/api`, `/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-authorization-server` to NanoCore. The client needs dynamic registration, proof key for code exchange (PKCE) with S256, and the resource parameter for the exact `/mcp` address. Use an HTTPS return address or an HTTP loopback listener. If the client needs to register again after a restart, start a new connection.
+
+### Use a Token issued by an administrator
+
+If browser sign-in is unavailable, use a client with a protected per-user static `Authorization: Bearer` header. An administrator issues the user's appropriately scoped Token through the supported Web procedure or this administrator CLI's named secret-safe sink. Transfer it into the client's protected credential configuration without prompts, argv, logs or evidence. This method works without a configured public origin. Turning off the MCP entry stops both methods.
+
+### Use the connection
+
+Query, body, cookies and implicit local authority do not authenticate MCP. Read the remote guide; use native tools or search and route by effect, describing tail operations when the exact contract is needed. Give each change a new UUID as `requestId`: in the input of a native tool, or beside `input` in `openkit_call`. The same `requestId` with the same input returns the first result. Under the shipped default Policy, mutating external MCP Actions (`action.call` with `origin: "mcp"`) ask the person in OpenKit for a separate confirmation by default for each call because OpenKit cannot undo effects on external servers (`action.describe` returns `requiresApproval: true`), while reads, Light App Actions, and Workers follow their own rules. Connection does not grant operation permission. Every message is checked again, so a revoked or expired Token gets HTTP 401 from the next message on, also in a client that is already connected. Lost Workspace access returns `workspace_access_denied` as the result of the tool. The endpoint takes POST only; it answers another method with HTTP 405.
 
 The bundled administrator CLI uses public NanoCore contracts and is not a separate package. It does not start NanoCore, manage host services or expose private deployment state. A currently usable administrator bearer remains subject to read-only, expiry, revocation, per-effect approvals and model-delivery restrictions. Keep its endpoint store separate from issued named credentials. Replace the complete operations package on version mismatch; there is no compatibility alias.
 
@@ -210,7 +228,7 @@ For service diagnostics, use `scripts/openkit doctor --credential member`. Docto
 
 The selector reads only the exact endpoint/name slot. Missing, unreadable or unsafe storage returns `credential_unavailable` before network contact. Invalid or reserved names fail locally. A revoked, expired or insufficiently scoped Token produces the server's refusal. Do not remove the selector or substitute the administrator credential to bypass it. Ask the administrator to inspect Token inventory and explicitly reissue or rotate when appropriate. Local selection neither changes the endpoint administrator slot nor persists as a default.
 
-This CLI procedure needs no raw-token export or client launcher. Remote MCP still requires the protected header delivery described above. When that client prerequisite is unavailable, use this explicit CLI path for the authorized bounded member operation. Do not claim that a CLI connection configured the MCP client.
+This CLI procedure needs no raw-token export or client launcher. When neither browser sign-in nor protected header delivery is available in a client, use this explicit CLI path for the authorized bounded member operation. Do not claim that a CLI connection configured the MCP client.
 
 ## Handle credentials safely
 

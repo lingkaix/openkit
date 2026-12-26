@@ -47,6 +47,7 @@ import { createExternalTriggerOperationImplementations } from '../runtime/extern
 import { createHostFenceOperations } from '../runtime/host-fence.js';
 import { settleHostFencesOffMain } from '../runtime/host-fence-storage.js';
 import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
+import { SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE } from '../runtime/sandbox-sharing-admission.js';
 import { createSchedulerAdmissionOperationImplementations } from '../runtime/scheduler-admission-operations.js';
 import { createStoppedWorkOperations } from '../runtime/stopped-work.js';
 import { submissionIdOf } from '../runtime/submission-mark.js';
@@ -748,6 +749,15 @@ export function createExecutionModule(
         turnId,
         turnRunnerRef?.secretsOf(turnId) ?? []
       ),
+    checkSharedSandboxParity: (input) =>
+      turnRunnerRef
+        ? turnRunnerRef.checkSharedSandboxParity(input)
+        : Promise.resolve({
+            allowed: false as const,
+            status: 503 as const,
+            code: 'shared_sandbox_parity_unavailable',
+            message: SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE,
+          }),
   });
   const turnRunner = createWorkerTurnRunner({
     dataRoot,
@@ -971,6 +981,7 @@ export function createExecutionModule(
       ...createAutomationOperationImplementations({
         automationStore,
         dataRoot,
+        access: admission,
       }),
       ...createExternalTriggerOperationImplementations({
         dataRoot,

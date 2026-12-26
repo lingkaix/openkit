@@ -2,18 +2,25 @@ import type { ReactNode } from 'react';
 import { useLayoutEffect } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { EmptyState, Page, PageHeader } from '../primitives';
-import { AccountBoundary, AccountScreen, WorkspaceInvitationRoute } from '../screens/account';
+import {
+  AccountBoundary,
+  AccountScreen,
+  McpAuthorizationRoute,
+  WorkspaceInvitationRoute,
+} from '../screens/account';
 import { ArtifactsScreen } from '../screens/artifacts';
 import { AutomationsScreen } from '../screens/automations';
 import { ChatStarter } from '../screens/chat';
 import { Issue791FixtureScreen } from '../screens/chat/timeline/Issue791FixtureScreen';
 import { SteerFixtureScreen } from '../screens/chat/timeline/SteerFixtureScreen';
 import { TimelineFixtureScreen } from '../screens/chat/timeline/TimelineFixtureScreen';
+import { DecisionScreen } from '../screens/decision';
 import { GenerativeScreen } from '../screens/generative';
 import { ArtifactReviewScreen } from '../screens/goal';
 import { MaterialScreen } from '../screens/material';
 import { RecoveryScreen } from '../screens/operations';
 import { PortabilityScreen } from '../screens/portability';
+import { RunStartScreen } from '../screens/run';
 import { SearchScreen } from '../screens/search/SearchScreen';
 import {
   AccessTokensScreen,
@@ -98,6 +105,8 @@ export const SURFACE_ELEMENTS: Record<string, ReactNode> = {
   new: <ChatStarter />,
   search: <SearchScreen />,
   thread: <ThreadRoute />,
+  'run-environment': <RunStartScreen />,
+  'permission-decision': <DecisionScreen />,
   'artifact-review': <ArtifactReviewScreen />,
   material: <MaterialScreen />,
   'needs-you': <OverviewScreen />,
@@ -186,6 +195,7 @@ function elementFor(surface: Surface) {
 export function AppRoutes() {
   useDocumentTheme();
   const { pathname, search } = useLocation();
+  if (pathname === '/oauth/authorize') return <McpAuthorizationRoute />;
   if (pathname === '/invite/workspace') return <WorkspaceInvitationRoute />;
   const registration = pathname === '/' && new URLSearchParams(search).get('register') === '1';
   return (

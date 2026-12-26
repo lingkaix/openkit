@@ -85,6 +85,12 @@ export interface LiveFacts
   readonly waitingTurnResults?: (() => WaitingResults) | undefined;
 }
 
+/** The accounts attached when the application opens its HTTP listener. */
+export interface BrowserAuth {
+  readonly localUserId?: string | undefined;
+  readonly betterAuth?: import('../auth/middleware.js').BetterAuthServer | undefined;
+}
+
 /** The HTTP application that receives the routes. Authentication already runs before them. */
 export type CoreApp = Hono<{ Variables: AuthVariables }>;
 
@@ -116,8 +122,8 @@ export interface CoreModule {
    * is authenticated before them; a route that a browser may call uses `browserOrigin` itself.
    */
   readonly selfAuthenticatedRoutes?: (app: CoreApp, browserOrigin: MiddlewareHandler) => void;
-  /** Registers the routes that are not JSON operations. The caller is authenticated already. */
-  readonly routes?: (app: CoreApp) => void;
+  /** Registers non-operation routes after the shared HTTP authentication middleware. */
+  readonly routes?: (app: CoreApp, auth: BrowserAuth) => void;
   /** Settles work that an earlier process left unfinished. It runs before the listeners open. */
   readonly recover?: () => Promise<void>;
   /** Starts background work after the listeners open. */

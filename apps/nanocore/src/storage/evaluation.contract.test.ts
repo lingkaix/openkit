@@ -163,7 +163,9 @@ describe('Evaluation public HTTP contract (docs/core/work-model.md, A-PRT-103..1
       const memberList = ok(
         await core.call('evaluation.candidate-set-list', { workspaceId }, member.session)
       );
-      expect(memberList.items.map((item) => item.candidateSetId)).toEqual([sharedSetReq]);
+      expect(
+        memberList.items.map((item: { candidateSetId: string }) => item.candidateSetId)
+      ).toEqual([sharedSetReq]);
 
       const memberRead = ok(
         await core.call(
@@ -286,7 +288,7 @@ describe('Evaluation public HTTP contract (docs/core/work-model.md, A-PRT-103..1
         )
       );
       expect(
-        reviews.reviews.some((r) =>
+        reviews.reviews.some((r: { judgements: Array<{ requestId: string; kind: string }> }) =>
           r.judgements.some((j) => j.requestId === artJudgeReq && j.kind === 'accept')
         )
       ).toBe(true);
@@ -392,7 +394,10 @@ describe('Evaluation public HTTP contract (docs/core/work-model.md, A-PRT-103..1
           owner.session
         )
       );
-      expect(afterRestart.judgements.map((j) => j.requestId)).toEqual([selectReq, setJudgeReq]);
+      expect(afterRestart.judgements.map((j: { requestId: string }) => j.requestId)).toEqual([
+        selectReq,
+        setJudgeReq,
+      ]);
 
       // Exact repeats still replay after expiry and pruning.
       expect(
@@ -483,7 +488,7 @@ describe('Evaluation public HTTP contract (docs/core/work-model.md, A-PRT-103..1
             { workspaceId, candidateSetId: sharedSetReq },
             owner.session
           )
-        ).judgements.map((j) => j.requestId)
+        ).judgements.map((j: { requestId: string }) => j.requestId)
       ).toEqual([selectReq, setJudgeReq]);
       expect(
         ok(

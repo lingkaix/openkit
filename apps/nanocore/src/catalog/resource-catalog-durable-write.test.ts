@@ -169,7 +169,7 @@ describe('resource catalog durable publication', () => {
           (event) =>
             event.op === 'sync' &&
             !event.directory &&
-            event.path === durability.events[renameAt].from
+            event.path === durability.events[renameAt]?.from
         )
     ).toBe(true);
     expect(
@@ -344,7 +344,7 @@ describe('resource catalog durable publication', () => {
       (event) => event.op === 'rename' && event.from?.endsWith('.staging')
     );
     expect(renameAt).toBeGreaterThan(0);
-    const publication = durability.events[renameAt];
+    const publication = durability.events[renameAt]!;
     const staged = publication.from as string;
     const before = durability.events.slice(0, renameAt);
     const fileAt = before.findLastIndex(
@@ -387,7 +387,7 @@ describe('resource catalog durable publication', () => {
     expect(readFileSync(join(publication.path, 'scripts', 'run.sh'), 'utf8')).toBe(
       '#!/bin/sh\nprintf retained\n'
     );
-    expect(f.read().payloads[0].payload.tree).toEqual(
+    expect(f.read().payloads[0]?.payload.tree).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ path: 'scripts/run.sh', executable: true }),
       ])
@@ -483,7 +483,7 @@ describe('resource snapshot acknowledgement recovery', () => {
     const retained = f.read();
     expect(retained.catalog.skills.versions).toHaveLength(1);
     expect(retained.payloads).toHaveLength(1);
-    expect(retained.payloads[0].payload.tree).toEqual(
+    expect(retained.payloads[0]?.payload.tree).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           path: 'scripts/run.sh',

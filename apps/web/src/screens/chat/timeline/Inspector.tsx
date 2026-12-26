@@ -7,7 +7,7 @@ import { capInlineOutput, utf8ByteLength } from '../../../primitives/inline-outp
 import type { ThreadItem } from '../data';
 import { ItemView } from '../ItemView';
 import { timelineCopy } from './copy';
-import { RunEnvironment } from './environment';
+import { RunEnvironment, RunStartLink } from './environment';
 import { OwnerRunError } from './owner-error';
 import { isStepItem } from './present';
 import { auditUsageHref } from './resolve';
@@ -124,6 +124,8 @@ export function Inspector({
           workspaceId={scope?.workspaceId ?? null}
           threadId={scope?.threadId ?? null}
         />
+      ) : scope ? (
+        <RunStartLink {...scope} turnId={turnId} />
       ) : null}
       {presentation ? <OwnerRunError presentation={presentation} /> : null}
       {scope ? (

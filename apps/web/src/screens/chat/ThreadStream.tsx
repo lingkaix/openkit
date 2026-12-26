@@ -25,7 +25,7 @@ import {
   TurnSeparator,
   toastQueue,
 } from '../../primitives';
-import { useAepSnapshotDetail, useAepSnapshots } from '../settings/data';
+import { useRunStarts } from '../run/data';
 import { openHrefForRow } from '../workspace/data';
 import { approvedCallEnd, availableApprovalEffect, endedApprovalText } from './approval-effect';
 import {
@@ -97,6 +97,7 @@ import {
   type VisibleTextAnchor,
 } from './timeline/TimelineScroll';
 import { TimelineShortcutHelp } from './timeline/TimelineShortcutHelp';
+import { PolicyBadge } from './timeline/tb7';
 import {
   durationDateTime,
   TimelineNowProvider,
@@ -547,14 +548,9 @@ export function ThreadStream({
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [inspectedTurnId, setInspectedTurnId] = useState<string | null>(null);
   const activeInspectId = phone ? phoneInspectId : inspectedTurnId;
-  const aepSnapshots = useAepSnapshots(workspaceId, Boolean(workspaceId && activeInspectId));
-  const aepSnapshotRows = aepSnapshots.kind === 'observed' ? aepSnapshots.data : undefined;
-  const inspectedSnapshotId = activeInspectId
-    ? (aepSnapshotRows?.find((snapshot) => snapshot.turnId === activeInspectId)?.snapshotId ?? null)
-    : null;
-  const inspectedSnapshot = useAepSnapshotDetail(workspaceId, inspectedSnapshotId);
+  const inspectedStarts = useRunStarts(workspaceId, activeInspectId);
   const inspectedSkillSupply =
-    inspectedSnapshot.kind === 'observed' ? inspectedSnapshot.data.skills : undefined;
+    inspectedStarts.kind === 'observed' ? inspectedStarts.data.at(-1)?.skills : undefined;
   const inspectButtonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const [portalNode, setPortalNode] = useState<HTMLElement | null>(null);
@@ -2191,6 +2187,15 @@ export function ThreadStream({
       ? level2.completeItems
       : feedItems;
   const stepItems = stepSource.filter((item) => item.turnId === stepsSheetId && isStepItem(item));
+  // A phone shows its steps only in this sheet, so the sheet carries the badges of the full lens.
+  const sheetPolicies = new Map(
+    stepsSheetId && lens === 'full'
+      ? [
+          ...(entryByTurn.get(stepsSheetId)?.policies ?? []),
+          ...(level2TurnId === stepsSheetId ? policyRows(level2.data?.items) : []),
+        ].map((row) => [row.id, row.policy] as const)
+      : []
+  );
   const runOrder = new Map((windowRuns ?? []).map((run) => [run.id, run.admissionOrder]));
   for (const item of locatedUnread) {
     if (!runOrder.has(item.turnId)) runOrder.set(item.turnId, item.admissionOrder);
@@ -2610,6 +2615,10 @@ export function ThreadStream({
             {stepItems.map((item) => (
               <li key={item.id} id={`timeline-item-${item.id}`} tabIndex={-1} className="ok-step">
                 {renderTimelineItem(item)}
+                <PolicyBadge
+                  policy={sheetPolicies.get(item.id) ?? null}
+                  workspaceId={workspaceId}
+                />
               </li>
             ))}
             {level2.data?.afterCursor ? (

@@ -142,6 +142,96 @@ export type KnowledgeProposalDecisionInput = {
   source: Extract<AttentionRow['source'], { type: 'knowledge' }>;
   decision: KnowledgeProposalDecision;
 };
+/** Unified Proposal preview payload returned by Workspace, Memory, and Server proposal readers. */
+export type KnowledgeProposalPreview = Awaited<
+  ReturnType<CoreClient['operations']['knowledge.proposal.read']>
+>;
+
+type KnowledgeProposalSource = KnowledgeProposalDecisionInput['source'];
+
+/** Whether a Knowledge attention source belongs to the given Workspace notebook. */
+export function isWorkspaceKnowledgeProposalSource(
+  source: KnowledgeProposalSource,
+  workspaceId: string
+): boolean {
+  const scope = source.ownerScope as
+    | { readonly kind?: unknown; readonly workspaceId?: unknown }
+    | undefined;
+  return scope?.kind === 'workspace' && scope.workspaceId === workspaceId;
+}
+
+/** Whether the Web knows how to read and decide a Knowledge attention source's owning notebook. */
+export function isSupportedKnowledgeProposalOwnerScope(source: KnowledgeProposalSource): boolean {
+  const scope = source.ownerScope as
+    | { readonly kind?: unknown; readonly workspaceId?: unknown; readonly userId?: unknown }
+    | undefined;
+  if (!scope) return false;
+  if (scope.kind === 'workspace') return scope.workspaceId === source.workspaceId;
+  if (scope.kind === 'user') return typeof scope.userId === 'string' && scope.userId.length > 0;
+  return scope.kind === 'server';
+}
+
+/** Stable cache key segment distinguishing Workspace, User Memory, and Server Knowledge owners. */
+export function knowledgeProposalOwnerScopeKey(
+  ownerScope: KnowledgeProposalSource['ownerScope']
+): string {
+  const scope = ownerScope as
+    | { readonly kind?: unknown; readonly workspaceId?: unknown; readonly userId?: unknown }
+    | undefined;
+  if (scope?.kind === 'workspace' && typeof scope.workspaceId === 'string') {
+    return `workspace:${scope.workspaceId}`;
+  }
+  if (scope?.kind === 'user' && typeof scope.userId === 'string') {
+    return `user:${scope.userId}`;
+  }
+  if (scope?.kind === 'server') return 'server';
+  return 'unknown';
+}
+
+/** Plain label identifying non-Workspace Knowledge Proposals in Needs you and review rows. */
+export function knowledgeProposalOwnerLabel(
+  ownerScope: KnowledgeProposalSource['ownerScope']
+): string | null {
+  const scope = ownerScope as { readonly kind?: unknown } | undefined;
+  if (scope?.kind === 'workspace') return null;
+  if (scope?.kind === 'user') return 'Personal Memory';
+  if (scope?.kind === 'server') return 'Server Knowledge';
+  return 'Unsupported notebook';
+}
+
+/** Reads one Knowledge Proposal preview from its exact owning notebook operation. */
+export function readKnowledgeProposal(
+  client: CoreClient,
+  source: KnowledgeProposalSource,
+  options?: { readonly path?: string; readonly offset?: number }
+): Promise<KnowledgeProposalPreview> {
+  const scope = source.ownerScope as
+    | { readonly kind?: unknown; readonly workspaceId?: unknown; readonly userId?: unknown }
+    | undefined;
+  if (scope?.kind === 'workspace' && scope.workspaceId === source.workspaceId) {
+    return client.operations['knowledge.proposal.read']({
+      workspaceId: source.workspaceId,
+      proposalId: source.knowledgeProposalId,
+      ...(options?.path !== undefined ? { path: options.path } : {}),
+      ...(options?.offset !== undefined ? { offset: options.offset } : {}),
+    });
+  }
+  if (scope?.kind === 'user' && typeof scope.userId === 'string' && scope.userId.length > 0) {
+    return client.operations['memory.proposal.read']({
+      proposalId: source.knowledgeProposalId,
+      ...(options?.path !== undefined ? { path: options.path } : {}),
+      ...(options?.offset !== undefined ? { offset: options.offset } : {}),
+    });
+  }
+  if (scope?.kind === 'server') {
+    return client.operations['knowledge.server.proposal.read']({
+      proposalId: source.knowledgeProposalId,
+      ...(options?.path !== undefined ? { path: options.path } : {}),
+      ...(options?.offset !== undefined ? { offset: options.offset } : {}),
+    });
+  }
+  throw new Error('This Knowledge Proposal belongs to an unsupported notebook.');
+}
 /** Exact replayable Notebook page create bound to one Workspace. */
 export type CreateKnowledgeCommand = {
   workspaceId: string;
@@ -786,22 +876,45 @@ export function useCheckKnowledgeHealth() {
   });
 }
 
-/** Submit one Knowledge Proposal decision without claiming read-model settlement. */
+/** Submit one Knowledge Proposal decision to its exact owning notebook without claiming settlement. */
 export function useSubmitKnowledgeProposalDecision() {
   const client = useCoreClient();
   return useMutation({
-    mutationFn: (input: KnowledgeProposalDecisionInput) => {
+    mutationFn: async (input: KnowledgeProposalDecisionInput): Promise<unknown> => {
       const { candidateRevision } = input.source;
       if (!candidateRevision) {
         throw new Error('This Knowledge Proposal requires recovery and cannot be decided.');
       }
-      return client.operations['knowledge.proposal.decide']({
-        workspaceId: input.source.workspaceId,
-        proposalId: input.source.knowledgeProposalId,
-        candidateRevision,
-        decision: input.decision,
-        requestId: createRequestId(),
-      });
+      const scope = input.source.ownerScope as
+        | { readonly kind?: unknown; readonly workspaceId?: unknown; readonly userId?: unknown }
+        | undefined;
+      const requestId = createRequestId();
+      if (scope?.kind === 'workspace' && scope.workspaceId === input.source.workspaceId) {
+        return client.operations['knowledge.proposal.decide']({
+          workspaceId: input.source.workspaceId,
+          proposalId: input.source.knowledgeProposalId,
+          candidateRevision,
+          decision: input.decision,
+          requestId,
+        });
+      }
+      if (scope?.kind === 'user' && typeof scope.userId === 'string' && scope.userId.length > 0) {
+        return client.operations['memory.proposal.decide']({
+          proposalId: input.source.knowledgeProposalId,
+          candidateRevision,
+          decision: input.decision,
+          requestId,
+        });
+      }
+      if (scope?.kind === 'server') {
+        return client.operations['knowledge.server.proposal.decide']({
+          proposalId: input.source.knowledgeProposalId,
+          candidateRevision,
+          decision: input.decision,
+          requestId,
+        });
+      }
+      throw new Error('This Knowledge Proposal belongs to an unsupported notebook.');
     },
     retry: false,
   });
@@ -929,6 +1042,8 @@ function acceptsAttentionAnchor(path: string): boolean {
 
 /** Open the owning workspace-change, thread, goal, or artifact surface for a Needs-you row. */
 export function openHrefForRow(row: AttentionRow): string | null {
+  // Knowledge rows open inline or via Open in Knowledge (Workspace-owned only), never via Open.
+  if (row.source.type === 'knowledge') return null;
   const resolved = resolve(attentionRefFromRow(row));
   if (!('path' in resolved)) return null;
   // Knowledge and agent readiness had no Open link.
