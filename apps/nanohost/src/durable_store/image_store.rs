@@ -784,9 +784,12 @@ impl ImageStore {
         deadline: Option<Instant>,
     ) -> Result<File, StoreError> {
         match self.open_indexed_locked(digest) {
-            Ok((content, true)) => {
-                let bound = deadline.map(crate::exec_core::ExecDeadline::from_std_deadline);
-                self.verify_opened_locked(digest, content, bound.as_ref())
+            Ok((mut content, true)) => {
+                if let Err(error) = verify_content(&mut content, digest, deadline) {
+                    drop(content);
+                    return self.handle_archive_failure(digest, error);
+                }
+                Ok(content)
             }
             Ok((_, false)) | Err(StoreError::InvalidMetadata) => {
                 if self.recover_retained_locked(digest, lineage, acquired_at, deadline)? {
@@ -1306,18 +1309,17 @@ fn read_entry_file(path: &Path) -> Result<StoreEntry, StoreEntryReadError> {
     StoreEntry::decode(&contents).map_err(|_| StoreEntryReadError::Malformed)
 }
 
+/// Only Gateway startup admits an export with a startup deadline. Apply the
+/// same import checks to retained, interrupted and freshly exported pins.
 fn verify_content(
     file: &mut File,
     digest: &str,
-    deadline: Option<Instant>,
+    start_deadline: Option<Instant>,
 ) -> Result<(), AcquisitionError> {
-    match deadline {
-        Some(deadline) => {
-            super::oci_archive::verify_oci_archive_before(file, Some(digest), deadline)
-        }
-        None => super::oci_archive::verify_oci_archive(file, Some(digest)),
+    match start_deadline {
+        Some(deadline) => super::oci_archive::verify_start_archive_before(file, digest, deadline),
+        None => super::oci_archive::verify_oci_archive(file, Some(digest)).map(|_| ()),
     }
-    .map(|_| ())
 }
 
 fn inspect_retained_content(

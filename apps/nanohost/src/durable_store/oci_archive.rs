@@ -182,6 +182,10 @@ impl ImageIoFailure {
         Self { stage, ..self }
     }
 
+    pub(crate) fn timed_out(self) -> bool {
+        self.kind == io::ErrorKind::TimedOut
+    }
+
     fn journal_kind(self) -> &'static str {
         match self.kind {
             io::ErrorKind::StorageFull => "storage_full",
@@ -622,6 +626,21 @@ pub fn verify_oci_archive_before<R: Read + Seek>(
     verify_oci_archive(&mut bounded, expected_digest)
 }
 
+/// A start pin must also be importable. Keep a reserved name distinct from
+/// damage so the store preserves the archive on a policy refusal.
+pub(super) fn verify_start_archive_before<R: Read + Seek>(
+    archive: &mut R,
+    digest: &str,
+    deadline: Instant,
+) -> Result<(), AcquisitionError> {
+    let mut bounded = DeadlineReader::new(archive, deadline);
+    verify_oci_archive(&mut bounded, Some(digest))?;
+    if import_uses_reserved_alias(&mut bounded)? {
+        return Err(AcquisitionError::InvalidRegistryReference);
+    }
+    Ok(())
+}
+
 /// Rejects archive-carried names that could mutate the retained-parent alias namespace.
 ///
 /// # Errors
@@ -629,6 +648,13 @@ pub fn verify_oci_archive_before<R: Read + Seek>(
 /// Rejects malformed or ambiguous naming metadata and any normalized name in the
 /// fixed private retained-parent repository. The reader is rewound on success.
 pub fn verify_raw_import_names<R: Read + Seek>(archive: &mut R) -> Result<(), AcquisitionError> {
+    if import_uses_reserved_alias(archive)? {
+        return Err(AcquisitionError::InvalidOciResult);
+    }
+    Ok(())
+}
+
+fn import_uses_reserved_alias<R: Read + Seek>(archive: &mut R) -> Result<bool, AcquisitionError> {
     let index_bytes = read_bounded_tar_member(archive, "index.json", OCI_DOCUMENT_MAX_BYTES)?
         .ok_or(AcquisitionError::InvalidOciResult)?;
     let index: serde_json::Value =
@@ -656,7 +682,7 @@ pub fn verify_raw_import_names<R: Read + Seek>(archive: &mut R) -> Result<(), Ac
             if let Some(value) = annotations.get(key) {
                 let value = value.as_str().ok_or(AcquisitionError::InvalidOciResult)?;
                 if image_name_uses_reserved_alias(value)? {
-                    return Err(AcquisitionError::InvalidOciResult);
+                    return Ok(true);
                 }
             }
         }
@@ -687,13 +713,13 @@ pub fn verify_raw_import_names<R: Read + Seek>(archive: &mut R) -> Result<(), Ac
                     .as_str()
                     .ok_or(AcquisitionError::InvalidOciResult)?;
                 if image_name_uses_reserved_alias(repo_tag)? {
-                    return Err(AcquisitionError::InvalidOciResult);
+                    return Ok(true);
                 }
             }
         }
     }
     archive.seek(SeekFrom::Start(0))?;
-    Ok(())
+    Ok(false)
 }
 
 /// Verifies raw import names while enforcing an absolute caller deadline.

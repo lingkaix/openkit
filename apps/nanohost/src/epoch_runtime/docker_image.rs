@@ -196,6 +196,9 @@ fn start_store_error(error: StoreError) -> &'static str {
         StoreError::DigestMismatch | StoreError::Corrupt => {
             "OpenShell archive verification failed. Check the release pin and the Docker export"
         }
+        StoreError::Io(error) if error.timed_out() => {
+            "startup deadline expired while reading or saving an OpenShell image. Check disk and Docker performance"
+        }
         StoreError::Io(error) => {
             crate::durable_store::AcquisitionError::Io(error)
                 .report_effect_failure(&mut io::stderr().lock());
@@ -237,8 +240,14 @@ impl DockerImageBackend {
             .as_secs();
         match store.read_start_image(digest, lineage.clone(), acquired_at, deadline) {
             Ok(content) => {
-                self.import_verified_before(content, deadline)
-                    .map_err(|_| "private Docker could not load the verified image. Check the Docker log and free disk space")?;
+                self.load_checked_archive(content, deadline, None, None)
+                    .map_err(|_| {
+                        if Instant::now() >= deadline {
+                            "startup deadline expired during image load. Check the Docker log"
+                        } else {
+                            "private Docker could not load the verified image. Check the Docker log and free disk space"
+                        }
+                    })?;
                 let mut command = self.command();
                 command.args(["image", "tag", digest, tag]);
                 run_image_metadata_command(command, deadline).map_err(
@@ -891,6 +900,18 @@ impl DockerImageBackend {
                 );
             }
         }
+        self.load_checked_archive(content, deadline, cancelled, backend_contacted)
+    }
+
+    /// Start images arrive with names checked under the store lock. Other
+    /// imports check them in the caller before entering the same load gate.
+    fn load_checked_archive(
+        &self,
+        content: File,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+        backend_contacted: Option<&AtomicBool>,
+    ) -> Result<(), GatedLoadError> {
         // Single ImageLoadGate immediately before physical backend spawn (G2).
         if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             return Err(GatedLoadError::CancelledBeforeContact);

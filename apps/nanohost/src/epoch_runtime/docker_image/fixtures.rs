@@ -45,6 +45,7 @@ case "$2" in
         ;;
     load)
         cat > loaded
+        test ! -f reject-load
         cmp -s archive loaded
         ;;
     tag)
@@ -122,6 +123,45 @@ esac
             fs::write(content, bytes).unwrap();
         }
 
+        fn seed_compatibility_manifest(&self, tags: serde_json::Value) -> (Vec<u8>, usize) {
+            let archive = self.root.join("archive");
+            let mut bytes = fs::read(&archive).unwrap();
+            bytes.truncate(bytes.len() - 1024);
+            let blobs: Vec<_> = bytes
+                .as_chunks::<512>()
+                .0
+                .iter()
+                .filter(|block| block.starts_with(b"blobs/sha256/"))
+                .map(|block| std::str::from_utf8(block.split(|b| *b == 0).next().unwrap()).unwrap())
+                .collect();
+            let manifest = serde_json::json!([{
+                "Config": blobs[1], "Layers": [blobs[2]], "RepoTags": tags
+            }]);
+            let start = bytes.len() + 512;
+            crate::durable_store::append_test_tar_member(
+                &mut bytes,
+                "manifest.json",
+                manifest.to_string().as_bytes(),
+            );
+            bytes.extend_from_slice(&[0; 1024]);
+            fs::write(archive, &bytes).unwrap();
+            self.seed();
+            (bytes, start)
+        }
+
+        fn damage_compatibility_manifest(&self) {
+            let (mut bytes, start) = self.seed_compatibility_manifest(serde_json::Value::Null);
+            bytes[start] = b'!';
+            fs::write(
+                self.root.join("store/content").join(&self.digest[7..]),
+                bytes,
+            )
+            .unwrap();
+            self.store
+                .read_verified(&self.digest)
+                .expect("the OCI graph is unchanged");
+        }
+
         fn prepare(&self) -> Result<(), &'static str> {
             let deadline = Instant::now() + Duration::from_secs(5);
             self.docker
@@ -184,6 +224,65 @@ esac
             "{reason}"
         );
         assert!(!f.root.join("loaded").exists());
+    }
+
+    #[test]
+    fn damaged_compatibility_manifest_is_replaced_once_before_use() {
+        let f = Fixture::new("manifest");
+        f.damage_compatibility_manifest();
+        f.prepare().unwrap();
+        f.offline();
+        f.prepare().unwrap();
+        assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "pull\n");
+    }
+
+    #[test]
+    fn damaged_compatibility_manifest_reports_registry_failure_offline() {
+        let f = Fixture::new("manifest-offline");
+        f.damage_compatibility_manifest();
+        f.offline();
+        let reason = f.prepare().unwrap_err();
+        assert!(
+            reason.contains("damaged") && reason.contains("registry"),
+            "{reason}"
+        );
+        assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "pull\n");
+        assert!(!f.root.join("loaded").exists());
+    }
+
+    #[test]
+    fn docker_load_failure_preserves_the_verified_pin_without_download() {
+        let f = Fixture::new("reject-load");
+        f.seed();
+        fs::write(f.root.join("reject-load"), []).unwrap();
+        assert!(f.prepare().unwrap_err().contains("load"));
+        assert!(!f.root.join("calls").exists());
+        f.store.read_verified(&f.digest).unwrap();
+    }
+
+    #[test]
+    fn reserved_import_name_is_refused_without_discarding_content() {
+        let f = Fixture::new("reserved");
+        f.seed_compatibility_manifest(serde_json::json!([
+            "openkit.invalid/retained-parent:latest"
+        ]));
+        f.prepare().unwrap_err();
+        assert!(!f.root.join("calls").exists());
+        assert!(!f.root.join("loaded").exists());
+        f.store.read_verified(&f.digest).unwrap();
+    }
+
+    #[test]
+    fn expired_verification_keeps_the_verified_pin_without_download() {
+        let f = Fixture::new("deadline");
+        f.seed();
+        let reason = f
+            .docker
+            .prepare_start_image(&f.store, &f.pin, Instant::now())
+            .unwrap_err();
+        assert!(reason.contains("deadline"), "{reason}");
+        assert!(!f.root.join("calls").exists());
+        f.store.read_verified(&f.digest).unwrap();
     }
 
     #[test]
