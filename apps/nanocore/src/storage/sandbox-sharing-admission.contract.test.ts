@@ -2,8 +2,9 @@
  * Contract witnesses and ablation tests for live shared-Sandbox admission and call-time parity
  * (`apps/nanocore/src/runtime/sandbox-sharing-admission.ts`).
  *
- * Covers every rule of `design-s8-sharing-admission-1225.md` Rev 2 plus all R2 rules from
- * `416e6323` (#1-#8) and `6fea68ab` (A1, A2, B1-B4, #1-#7), and logs the measured 2-Worker
+ * Covers shared-Sandbox admission, live call-time parity, value-bearing secret isolation,
+ * and single-variable sharing boundaries (A-SBX-18, A-SBX-25, A-SBX-26, A-SBX-29, A-VLT-21),
+ * and logs the measured 2-Worker
  * call-time parity latency.
  *
  * Anchors:
@@ -573,8 +574,8 @@ async function setupSharingFixture() {
   };
 }
 
-describe('Sprint S8 sharing admission and call-time parity contracts', () => {
-  it('admits two different Agents of one person with different Harnesses and different default models when no secret or Policy divides them (416e6323 & 6fea68ab main positive case)', async () => {
+describe('shared-Sandbox admission and call-time parity contracts', () => {
+  it('admits two different Agents of one person with different Harnesses and different default models when no secret or Policy divides them', async () => {
     const f = await setupSharingFixture();
     const owner = {
       dataRoot: f.fixture.dataRoot,
@@ -641,7 +642,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     }
   });
 
-  it('refuses sharing across different people, different Workspaces, Session vs Token, two different Tokens, or mismatched admin Tokens while giving the joiner its own Sandbox (416e6323, 6fea68ab)', async () => {
+  it('refuses sharing across different people, different Workspaces, Session vs Token, two different Tokens, or mismatched admin Tokens while giving the joiner its own Sandbox', async () => {
     const f = await setupSharingFixture();
     const owner = {
       dataRoot: f.fixture.dataRoot,
@@ -763,7 +764,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'person-or-credential-mismatch' });
   });
 
-  it('enforces Server Policy tool prohibitions and required gates naming one Agent at both join and call time (416e6323 #1, 6fea68ab A1)', async () => {
+  it('enforces Server Policy tool prohibitions and required gates naming one Agent at both join and call time', async () => {
     const f = await setupSharingFixture();
     const workerA = f.makeWorker({
       threadId: f.threadA,
@@ -917,7 +918,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     });
   });
 
-  it('refuses sharing when live allowedLogicalModelIds differ between two Agents (416e6323 #2, 6fea68ab #2)', async () => {
+  it('refuses sharing when live allowedLogicalModelIds differ between two Agents', async () => {
     const f = await setupSharingFixture();
     const workerA = f.makeWorker({
       threadId: f.threadA,
@@ -985,7 +986,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     });
   });
 
-  it('keeps a Goal Task out of a shared Sandbox beside an ordinary Task of the same person and Agent (416e6323 #3, 6fea68ab #3/A2)', async () => {
+  it('keeps a Goal Task out of a shared Sandbox beside an ordinary Task of the same person and Agent', async () => {
     const f = await setupSharingFixture();
     const owner = {
       dataRoot: f.fixture.dataRoot,
@@ -1207,7 +1208,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     });
   });
 
-  it('compares live Team Tool servers and per-operation Workspace & Server Vault grants via team-tool-credentials.ts (416e6323 #4)', async () => {
+  it('compares live Team Tool servers and per-operation Workspace & Server Vault grants via team-tool-credentials.ts', async () => {
     const f = await setupSharingFixture();
     const adminCaller = {
       kind: 'user' as const,
@@ -1662,7 +1663,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     );
   });
 
-  it('gives automation Turns an own Sandbox, enforces authoritative stored participants, requires disposedResidualPackages, and fails closed on unreadable Workspace Policy (416e6323 #5-#8)', async () => {
+  it('gives automation Turns an own Sandbox, enforces authoritative stored participants, and fails closed on unreadable Workspace Policy', async () => {
     const f = await setupSharingFixture();
     const owner = {
       dataRoot: f.fixture.dataRoot,
@@ -1720,7 +1721,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'stored-participants-mismatch' });
 
     // Call-time parity with 2 stored open Workers in nanohost.sqlite and only 1 handed over MUST
-    // REFUSE THIS CALL (never fast path) WITHOUT stopping healthy siblings (6fea68ab #13)!
+    // REFUSE THIS CALL (never fast path) WITHOUT stopping healthy siblings!
     const parityMismatch = await evaluateSharedSandboxCallParity({
       owner,
       sandboxRuntimeId: 'sbx_stored_mismatch',
@@ -1861,7 +1862,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     }
   });
 
-  it('catches Agent-specific Workspace Policy narrowing, enforces durable token-fence across restart even when 1 Worker remains, and measures 2-Worker parity cost (416e6323, 6fea68ab)', async () => {
+  it('catches Agent-specific Workspace Policy narrowing, enforces durable token-fence across restart even when 1 Worker remains, and measures 2-Worker parity cost', async () => {
     const f = await setupSharingFixture();
     const openOwner = {
       dataRoot: f.fixture.dataRoot,
@@ -2116,7 +2117,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       neighbourMessage: SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
     });
 
-    // Legacy Sandbox, missing fact, and revoked candidate Token ALL return `separate-sandbox` (416e6323 #5).
+    // Legacy Sandbox, missing fact, and revoked candidate Token ALL return `separate-sandbox`.
     expect(
       await evaluateSandboxSharingAdmission({
         owner: openOwner,
@@ -2176,7 +2177,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       .run(f.tokenA);
     coreRestore.close();
 
-    // Measure 2-Worker call-time parity cost (30 warm runs) for 416e6323 and 6fea68ab evidence.
+    // Measure 2-Worker call-time parity cost (30 warm runs) for main-loop budget verification.
     const samplesMs: number[] = [];
     const benchStored = {
       fenced: false,
@@ -2203,7 +2204,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     expect(medianMs).toBeLessThan(250);
   });
 
-  it('refuses only the single call (never stops siblings) on missing-required-fact or stored-participants-mismatch and recovers on the next call (6fea68ab #13)', async () => {
+  it('refuses only the single call (never stops siblings) on missing-required-fact or stored-participants-mismatch and recovers on the next call', async () => {
     const f = await setupSharingFixture();
     const owner = {
       dataRoot: f.fixture.dataRoot,
@@ -2283,7 +2284,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     ).toEqual({ allowed: true, fastPath: false });
   });
 
-  it('shares one Sandbox across default installation Agents built through real readWorkerSupply and buildWorkerEnvironmentPackage, and isolates runtime-file secrets (6fea68ab #14)', async () => {
+  it('shares one Sandbox across default installation Agents built through real readWorkerSupply and buildWorkerEnvironmentPackage, and isolates runtime-file secrets', async () => {
     const f = await setupSharingFixture();
     const agentsDir = resolve(process.cwd(), 'data-templates/config/agents');
     const loadDefaultManifest = (fileName: string) =>
@@ -2584,7 +2585,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     });
   });
 
-  it('keeps main-thread-only event-loop block time within budget with a 300-statement Server Policy (6fea68ab #15)', async () => {
+  it('keeps main-thread-only event-loop block time within budget with a 300-statement Server Policy', async () => {
     const f = await setupSharingFixture();
     const statements: PolicyDocumentV1['statements'] = [];
     for (let i = 0; i < 150; i += 1) {

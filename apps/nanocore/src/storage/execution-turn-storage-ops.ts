@@ -2419,7 +2419,7 @@ function deriveOpenSandboxMembersInTx(
       packageSnapshotId: backend.packageSnapshotId,
       storageRef: participant?.storageRef ?? sandbox.storageRef,
       attachmentGeneration: participant?.attachmentGeneration ?? sandbox.attachmentGeneration,
-      // Never borrow another Worker's slot when a participant row is missing (6fea68ab B2).
+      // Never borrow another Worker's slot when a participant row is missing (A-SBX-15, A-SBX-32).
       workSlotRef: participant?.workSlotRef ?? ownContributorSlot(),
       participantState: participant?.state ?? null,
       backendState: backend.state,

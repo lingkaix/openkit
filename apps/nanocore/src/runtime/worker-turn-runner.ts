@@ -1140,7 +1140,7 @@ export function createWorkerTurnRunner(deps: {
     if (decision.allowed) return { allowed: true };
     if (decision.action === 'refuse-call-only') {
       // Transient storage read failure, missing fact, or membership race refuses ONLY this call
-      // without fencing or stopping healthy siblings (6fea68ab #13).
+      // without fencing or stopping healthy siblings.
       return {
         allowed: false,
         status: 503,
@@ -3186,7 +3186,7 @@ export function createWorkerTurnRunner(deps: {
     // 5a. If sharing is allowed for this package (A-VLT-21 closed value-secret check passed),
     //     coalesce briefly with any compatible allocating Sandbox in this Workspace and attempt
     //     to join an open accepting Sandbox with identical static & live reach before allocating
-    //     a new Sandbox (A-SBX-14, A-SBX-18, design-s8-sharing-admission-1225).
+    //     a new Sandbox (A-SBX-14, A-SBX-18).
     if (allowSharingForPackage) {
       const allocatingDeadline = deadlineFromTimeoutMs(ALLOCATING_JOIN_WAIT_MS);
       const coalescingAbort = new AbortController();

@@ -71,7 +71,7 @@ export const SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE =
 
 /**
  * Truthful 503 message returned when shared-Sandbox access parity cannot be checked right now
- * before a mediated Worker call executes any effect (S-8 approved).
+ * before a mediated Worker call executes any effect.
  */
 export const SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE =
   'OpenKit could not check the access of the Workers in this shared Sandbox right now. This call did nothing. Try it again.' as const;
@@ -1423,7 +1423,7 @@ async function loadSharedContext(input: {
 
 /**
  * Single shared evaluator used by both `evaluateSandboxSharingAdmission` and
- * `evaluateSharedSandboxCallParity` (6fea68ab B3) so admission and call-time parity cannot drift.
+ * `evaluateSharedSandboxCallParity` so admission and call-time parity cannot drift.
  */
 async function evaluateWorkerSetParity(input: {
   readonly owner: SharingEvaluationOwner;
@@ -1488,7 +1488,7 @@ async function evaluateWorkerSetParity(input: {
     } catch {
       return { ok: false, reason: 'missing-required-fact', isAuthorityLoss: false };
     }
-    // Unreadable Workspace Policy restrictions must fail closed as a missing fact (416e6323 #8).
+    // Unreadable Workspace Policy restrictions must fail closed as a missing fact.
     if (closed?.workspaceIds.includes(workspaceId)) {
       return { ok: false, reason: 'missing-required-fact', isAuthorityLoss: false };
     }
@@ -1612,7 +1612,7 @@ export async function evaluateCreatorSharingEnvelope(input: {
  * (and prior `disposedParticipants` of the same incarnation), re-checking every subject,
  * credential, Server/Workspace Policy, Goal Task, Model, Team Tool, Vault grant, and Thread right.
  *
- * Returns only `admit` or `separate-sandbox` (416e6323 #5): every doubt gives the candidate its
+ * Returns only `admit` or `separate-sandbox`: every doubt gives the candidate its
  * own Sandbox rather than refusing a permitted Turn.
  */
 export async function evaluateSandboxSharingAdmission(input: {
@@ -1705,7 +1705,7 @@ export async function evaluateSandboxSharingAdmission(input: {
 }
 
 /**
- * Evaluates call-time sharing parity for a mediated Worker-token request (416e6323 Q2 & #6).
+ * Evaluates call-time sharing parity for a mediated Worker-token request (A-SBX-29, A-SBX-44).
  *
  * - Reads durable token-fence state AND stored open participants from `nanohost.sqlite` first
  *   (unless the caller passes an already-read `storedState` from the same request).
@@ -1756,7 +1756,7 @@ export async function evaluateSharedSandboxCallParity(input: {
       input.storedState ?? (await readSandboxTokenFenceOffMain(owner.dataRoot, sandboxRuntimeId));
   } catch {
     // A transient storage read error (for example a busy database) is not a proven loss of rights:
-    // refuse this single call without fencing or stopping the Sandbox (6fea68ab #13).
+    // refuse this single call without fencing or stopping the Sandbox.
     return refuseCallOnly('missing-required-fact');
   }
   if (stored.recoveryRequired) return refuseAndStop('sandbox-recovery-required');

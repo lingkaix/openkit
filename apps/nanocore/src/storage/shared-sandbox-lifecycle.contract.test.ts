@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 /**
- * Contract witnesses for Sprint S8 Node 2 shared-Sandbox storage, migration 0003,
+ * Contract witnesses for shared-Sandbox storage, migration 0003,
  * per-Worker slot closeout (F1c), Draining monotonicity & derived cutoff (A-SBX-34..40),
  * durable token fencing (sbx-fence:), in-transaction readsCore sharing checks,
  * backup/restore during Draining, and Issue #1034 concurrent Thread admission.
@@ -413,7 +413,7 @@ async function setupOnlineHostAndReadySandbox(
   };
 }
 
-describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () => {
+describe('shared-Sandbox storage and lifecycle contracts', () => {
   it('upgrades an existing Data Root whose nanohost database stands at 0002 to 0003 while preserving every row (F1a, format seat 2)', async () => {
     const userId = allocateEntityId('usr');
     const workspaceId = allocateEntityId('ws');
@@ -866,7 +866,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     });
 
     // Sandbox stays open (InUse) with B still Claimed, Volume still attached, historicalLaunchIds includes A,
-    // and listOpenExecutionSandboxesOffMain reads sp-j1: closeDeadlineAt via parseParticipantCloseIntent (28e5fe96 #1)!
+    // and listOpenExecutionSandboxesOffMain reads sp-j1: closeDeadlineAt via parseParticipantCloseIntent!
     const [afterA] = await listOpenExecutionSandboxesOffMain(fixture.dataRoot);
     expect(afterA?.lifecycleState).toBe('open');
     expect(afterA?.recoveryRequired).toBe(false);
@@ -1034,7 +1034,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       'idle'
     );
 
-    // Every sp-j1: and sp-j2: commit uses closed schemaVersion 1 (28e5fe96 #1).
+    // Every sp-j1: and sp-j2: commit uses closed schemaVersion 1.
     const nhIntents = new Database(nhPath, { readonly: true });
     try {
       const spRows = nhIntents
@@ -1059,7 +1059,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     }
   });
 
-  it('never assigns a neighbour slot to a creator or Worker without a participant row across all readers (6fea68ab B2/#8, 9967722a #6)', async () => {
+  it('never assigns a neighbour slot to a creator or Worker without a participant row across all readers', async () => {
     const userId = allocateEntityId('usr');
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
@@ -2347,8 +2347,8 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       currentRev = refreshed!.membershipRevision;
     }
 
-    // Worker A closes, stop unproved -> begin-drain validates workspaceId (9967722a smaller point)
-    // and enforces MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS (9967722a #9, 6fea68ab #11).
+    // Worker A closes, stop unproved -> begin-drain validates workspaceId
+    // and enforces MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS.
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'close-participant',
       sandboxRuntimeId: sbx.sandboxRuntimeId,
@@ -2497,7 +2497,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       admittedDeadlines: { sp_b: '2099-12-31T23:59:59.000Z' },
     });
 
-    // Even after Worker A is disposed with late stop proof (leaving only B) AND Core restarts, tokenFenced stays TRUE (416e6323)!
+    // Even after Worker A is disposed with late stop proof (leaving only B) AND Core restarts, tokenFenced stays TRUE!
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'dispose-participant',
       sandboxRuntimeId: sbx.sandboxRuntimeId,
@@ -2518,7 +2518,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     expect(afterFenceRestart?.tokenFenced).toBe(true);
     expect(afterFenceRestart?.drainCutoffAt).toBe(deadlineB);
 
-    // Cutoff reached after restart -> S7 begin-stop closes Sandbox cleanly and writes v1 sp-j1: for sp_b (28e5fe96 #1)!
+    // Cutoff reached after restart -> S7 begin-stop closes Sandbox cleanly and writes v1 sp-j1: for sp_b!
     const stopping = await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'begin-stop',
       sandboxRuntimeId: sbx.sandboxRuntimeId,
@@ -2623,7 +2623,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       )
     ).toThrow(/Recovery is required/u);
 
-    // Exact pre-v1 rc.7 default transition rows decode cleanly; arbitrary legacy objects fail closed (28e5fe96 #1).
+    // Exact pre-v1 rc.7 default transition rows decode cleanly; arbitrary legacy objects fail closed.
     expect(
       parseParticipantCloseIntent(
         JSON.stringify({
@@ -2657,7 +2657,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     expect(() => parseParticipantDisposeIntent(JSON.stringify({ schemaVersion: 2 }))).toThrow();
   });
 
-  it('isolates a damaged Draining record to that Sandbox only so healthy Sandboxes continue and the damaged Sandbox can still be stopped as a whole (28e5fe96 #2)', async () => {
+  it('isolates a damaged Draining record to that Sandbox only so healthy Sandboxes continue and the damaged Sandbox can still be stopped as a whole', async () => {
     const userId = allocateEntityId('usr');
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
@@ -2820,7 +2820,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     });
     expect(stoppedDmg.lifecycleState).toBe('stopped');
 
-    // mark-lost writes schemaVersion 1 on sp-j1-lost: and decodes cleanly without recoveryRequired (28e5fe96 R2).
+    // mark-lost writes schemaVersion 1 on sp-j1-lost: and decodes cleanly without recoveryRequired.
     const lostRes = await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'mark-lost',
       sandboxRuntimeId: sbxHealthy.sandboxRuntimeId,
@@ -2858,7 +2858,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       nhCheckLost.close();
     }
 
-    // Non-recovery_required storage errors (not a damaged record) propagate instead of reporting recoveryRequired (28e5fe96 R2).
+    // Non-recovery_required storage errors (not a damaged record) propagate instead of reporting recoveryRequired.
     const nhBreakRead = new Database(nhPath);
     try {
       nhBreakRead.exec(`DROP TABLE lifecycle_original_commits`);
@@ -2871,7 +2871,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     ).rejects.toThrow();
   });
 
-  it('refuses a neighbour on a pre-S8 legacy Sandbox (exposure_version = 1) and enforces in-tx readsCore credential parity on join-participant (F1b #5, 6fea #3)', async () => {
+  it('refuses a neighbour on a legacy Sandbox (exposure_version = 1) and enforces in-tx readsCore credential parity on join-participant', async () => {
     const userId = allocateEntityId('usr');
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
@@ -2893,7 +2893,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     });
     seedSession(fixture.core, { sessionId: sess1, userId });
 
-    // 1. Unshared first Worker (omits atomic `sharing` -> writes exposure_version='1') NEVER admits a neighbour (28e5fe96 #5, 6fea68ab B1).
+    // 1. Unshared first Worker (omits atomic `sharing` -> writes exposure_version='1') NEVER admits a neighbour.
     const legacyA = await seedAdmittedAttempt(fixture, {
       userId,
       agentId: 'codex',
@@ -3105,7 +3105,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     expect(listed?.activeParticipantCount).toBe(2);
   });
 
-  it('preserves durable Draining state, admitted participant, and past cutoff across deployment backup and restore while allowing concurrent Threads and Workspace archive fencing (Issue #1034, 9967722a #7)', async () => {
+  it('preserves durable Draining state, admitted participant, and past cutoff across deployment backup and restore while allowing concurrent Threads and Workspace archive fencing (Issue #1034)', async () => {
     const provider = await startModelProvider();
     cleanupFns.push(() => provider.close());
     const seeded = await seedWorkers(provider);
@@ -3368,7 +3368,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     await restoredCore.stop();
 
     // Unconditionally assert the restored Draining state, admitted participant, and past derived cutoff
-    // (automatic post-cutoff ending on restart/restore belongs to the node that wires `begin-drain`, 6fea68ab #10).
+    // (automatic post-cutoff ending on restart/restore is covered in the runtime contract suite).
     const openAfterRestore = await listOpenExecutionSandboxesOffMain(restoredRoot);
     const restoredDraining = openAfterRestore.find((s) => s.sandboxRuntimeId === drainedSbxId);
     expect(restoredDraining).toBeDefined();

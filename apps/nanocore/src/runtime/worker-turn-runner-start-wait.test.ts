@@ -336,7 +336,7 @@ describe('WorkerTurnRunner placement wait guards', () => {
     }
   });
 
-  it('returns 503 with the S-8 approved message when checkSharedSandboxParity sees no live Sandbox (416e6323 #4, #5)', async () => {
+  it('returns 503 with the transient parity-unavailable message when checkSharedSandboxParity sees no live Sandbox', async () => {
     const ctx = await setupSeededRunner({
       waitForSessionReady: async () => {},
       inspectImage: async () => {},

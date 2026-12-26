@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 /**
- * Real-Core end-to-end contract witnesses for Sprint S8 (Node 5): multiple Workers with different
+ * Real-Core end-to-end contract witnesses for shared Sandboxes: multiple Workers with different
  * Harnesses sharing one Sandbox, live sharing boundaries, call-time parity fencing, withdrawn
  * credentials after bringer disposal, unproved member stop Draining, and automatic Draining cutoff
  * settlement across Core restart and deployment backup/restore.
@@ -369,7 +369,7 @@ function makeControlledWorker(host: OutsideHost) {
   };
 }
 
-describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
+describe('shared-Sandbox runtime end-to-end contract', () => {
   it('runs codex and pi concurrently in one Sandbox on a 1-slot Host, serves authorized peer tools, isolates per-Worker stop and file collection, and leaves 0 open Sandboxes', async () => {
     // A-SBX-15, A-SBX-19, A-SBX-21, A-SBX-23, A-SBX-50, A-SBX-51
     const { workspaceId, owner, member } = seed.team;
@@ -568,7 +568,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
   }, 240_000);
 
   it('refuses 403 with neutral message, fences durably, and stops all siblings when mid-Turn Policy breaks sharing parity', async () => {
-    // A-SBX-29, A-SBX-44, design-s8-sharing-admission-1225
+    // A-SBX-29, A-SBX-44
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
     makeControlledWorker(host);
@@ -611,7 +611,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
   }, 180_000);
 
   it('isolates runtime-file, runtime-env, and runtime-token secrets in both directions including across restart, keeps live binding-replace working, and lets SSH agent share while ending access on Worker exit', async () => {
-    // A-VLT-21, A-SBX-46, 416e6323 22:42Z ruling, 28e5fe96 operator manual witness
+    // A-VLT-21, A-SBX-46: value-bearing secret isolation and SSH agent sharing witness
     const { workspaceId, administrator, owner } = seed.team;
 
     // Helper: configures WORKER_AGENT (codex) with one declared secret while PI_AGENT remains plain,
@@ -1013,7 +1013,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
   }, 420_000);
 
   it('keeps healthy siblings passing while one of three Workers ends normally or unproved and compares the lone survivor against an unproved closing neighbour', async () => {
-    // A-SBX-21, A-SBX-29, A-SBX-34..36, 416e6323 #1-#5
+    // A-SBX-21, A-SBX-29, A-SBX-34..36
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openMultiHarnessWorkers(seed, undefined, 1);
     const ctrl = makeControlledWorker(host);
@@ -1139,7 +1139,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
     expect(host.failure).toBeUndefined();
   }, 240_000);
 
-  it('keeps in-memory fence 403 even if the durable fence write fails and one Worker leaves first (416e6323 #3)', async () => {
+  it('keeps in-memory fence 403 even if the durable fence write fails and one Worker leaves first', async () => {
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
     const ctrl = makeControlledWorker(host);
@@ -1243,7 +1243,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
   }, 180_000);
 
   it('completes a Turn in its own Sandbox after a store-refused join, a post-join pre-T1 parity refusal, or a last-Worker exit during join', async () => {
-    // 6fea68ab #1, #2
+    // A-SBX-18, A-SBX-27: refused join falls back cleanly to its own Sandbox
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
     const ctrl = makeControlledWorker(host);
@@ -1377,7 +1377,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
     expect((await endOfTask(core, host, taskA, owner)).status).toBe('completed');
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
 
-    // (c) Last Worker ending during a join (`6fea68ab` #2):
+    // (c) Last Worker ending during a join:
     //     D0 and D1 share Sandbox D. Interrupt D0 during `session.open` so D0 runs `session.close`
     //     inside `closingPromises` (gated!). Then finish D1 so D1 becomes the last active Worker,
     //     sets `wholeStopping = true; ready = false;` in memory, and waits on D0's `closingPromises`
@@ -1464,7 +1464,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
     expect((await endOfTask(core, host, taskE, owner)).status).toBe('completed');
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
 
-    // (d) Refused joiner is the last active member (`6fea68ab` #3):
+    // (d) Refused joiner is the last active member:
     //     Worker F runs in Sandbox F; F is interrupted with its `session.close` gated (still in
     //     `activeTurnIds`, Sandbox still `ready` and not `wholeStopping`). Worker G commits
     //     `join-participant` on Sandbox F, a post-insert trigger fences Sandbox F so G fails
@@ -1602,7 +1602,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
   }, 240_000);
 
   it('drains a shared Sandbox when an opened session before turn.start cannot prove close, and stops a post-restart Sandbox immediately when one sibling is still running', async () => {
-    // 6fea68ab #4, #5
+    // A-SBX-32, A-SBX-34: opened session requires proved close; post-restart stops immediately when any member still ran
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
     const ctrl = makeControlledWorker(host);
@@ -1717,7 +1717,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
   }, 240_000);
 
   it('bounds the wait for an allocating Sandbox with truthful startWait and falls back on fresh Host facts', async () => {
-    // 6fea68ab #6
+    // A-SBX-18: bounded wait for an allocating Sandbox with truthful startWait and fresh Host facts
     const { workspaceId, owner } = seed.team;
 
     // (a) 1-slot Host: while Turn A is still allocating (`sandbox.create` held), Turn B MUST report
@@ -1856,7 +1856,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
     expect(host.failure).toBeUndefined();
   }, 180_000);
 
-  it('automatically ends a Draining Sandbox past cutoff on Core restart without any manual begin-stop (6fea68ab #10)', async () => {
+  it('automatically ends a Draining Sandbox past cutoff on Core restart without any manual begin-stop', async () => {
     // A-SBX-34, A-SBX-37, A-SBX-52
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
@@ -1915,8 +1915,8 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
     expect(host.failure).toBeUndefined();
   }, 180_000);
 
-  it('automatically settles a Draining Sandbox restored from a real deployment backup past cutoff without any manual begin-stop (9967722a #8)', async () => {
-    // A-SBX-34, A-SBX-37, A-SBX-52, 9967722a #8
+  it('automatically settles a Draining Sandbox restored from a real deployment backup past cutoff without any manual begin-stop', async () => {
+    // A-SBX-34, A-SBX-37, A-SBX-52
     const { workspaceId, administrator, owner } = seed.team;
     const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
     makeControlledWorker(host);
@@ -2003,7 +2003,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
     }
   }, 240_000);
 
-  it('keeps startWait truthful when a Turn can join an open shared Sandbox on a 1-slot Host (6fea68ab)', async () => {
+  it('keeps startWait truthful when a Turn can join an open shared Sandbox on a 1-slot Host', async () => {
     // A-SBX-50, startWait truthfulness for joinable Turns
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openMultiHarnessWorkers(seed, undefined, 1);
@@ -2045,7 +2045,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
     expect(host.failure).toBeUndefined();
   }, 180_000);
 
-  it('places an Agent whose Worker image digest changed into a new Sandbox while the old Sandbox finishes (6fea68ab)', async () => {
+  it('places an Agent whose Worker image digest changed into a new Sandbox while the old Sandbox finishes', async () => {
     // A-SBX-18, same imageDigest required for joining
     const { workspaceId, administrator, owner } = seed.team;
     const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
@@ -2117,7 +2117,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
     expect(host.failure).toBeUndefined();
   }, 240_000);
 
-  it('reports earlier_worker_ending during storageRelease and never host_places_in_use for a queued sibling (6fea68ab)', async () => {
+  it('reports earlier_worker_ending during storageRelease and never host_places_in_use for a queued sibling', async () => {
     // storageRelease waitsForCapacity split: Turn waiting for Thread storage release must report
     // `earlier_worker_ending`, and a queued Turn behind it on a 2-slot Host must NEVER say
     // `host_places_in_use`.
