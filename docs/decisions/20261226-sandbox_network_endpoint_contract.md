@@ -3,7 +3,7 @@ status: Accepted
 id: sandbox_network_endpoint_contract
 date: "2026-12-26"
 level: L1
-decider: Track T6 primary (416e6323) and Track T1 primary (6fea68ab)
+decider: Access owner and Host owner
 ruling: "Sandbox network endpoint contract: enforce public-only destinations at connection time while keeping retained configuration readable"
 discussion: "Sandbox network endpoint contract review across Core configuration, NanoHost OpenShell policy rendering, and OpenShell 0.1.10 destination validation"
 supersedes: none
@@ -31,7 +31,7 @@ Product Vision and `docs/core/sandbox.md` (`A-SBX-5`, `A-SBX-7`); Engineering Do
 - **Configuration writes:** `RuntimeConfigFileService` refuses newly created or edited Agent and Workspace network grants whose host fails `isNonPublicWorkerSandboxNetworkHost` (`invalid_sandbox_network_host`), while allowing edits to unrelated fields of a retained file whose pre-existing grant is unchanged.
 - **Turn admission:** `workerSandboxPolicy` refuses any Turn that would activate a network grant failing `isNonPublicWorkerSandboxNetworkHost` (`409 worker-policy-unsupported`) before any Sandbox creation or Host effect, naming the grant ID and host.
 - **NanoHost rendering and OpenShell enforcement:** `apps/nanohost/src/contract/openshell_policy.rs` rejects non-public IPv4/IPv6 literals (including CGNAT `100.64.0.0/10`, `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15`, multicast/reserved, ULA, IPv4-mapped, IPv4-compatible, and NAT64) and local/gateway host aliases (`localhost`, `*.localhost`, `host.openshell.internal`, `host.containers.internal`, `host.docker.internal`, `metadata.google.internal`), and sets `advisor_proposed = true` on every rendered `NetworkEndpoint` (covering both Agent grants and provider profiles). `openshell_provider_policy.rs` fails closed if any effective endpoint omits `advisor_proposed = true` or names a non-public host.
-- **Upgrade verification:** `apps/nanohost/openshell/network-endpoint-assumptions.json` and `tests/nanohost-transport-assumptions.test.mjs` bind the pinned OpenShell `sandbox-policy.rego` and `proxy/destination.rs` clauses to `apps/nanohost/openshell/release.json`, and `docs/cookbooks/openshell-upgrade.md` requires real-stock qualification to confirm public-only resolved-address enforcement on every OpenShell upgrade.
+- **Upgrade verification:** `apps/nanohost/openshell/network-endpoint-assumptions.json` and `tests/nanohost-transport-assumptions.test.mjs` bind the pinned OpenShell `sandbox-policy.rego`, `proxy/destination.rs`, and `openshell-core/src/net.rs` clauses to `apps/nanohost/openshell/release.json`, and `docs/cookbooks/openshell-upgrade.md` requires real-stock qualification to confirm public-only resolved-address enforcement on every OpenShell upgrade.
 - **Operator reference:** `skills/openkit-ops/references/nanocore-data-root-config.en.md` documents beside Sandbox network grants that grants reach public addresses only, describes the proxy refusal (HTTP 403 with `ssrf_denied`), and states how to resolve a stored grant that names a non-public host.
 
 ## Premises
@@ -46,7 +46,7 @@ Product Vision and `docs/core/sandbox.md` (`A-SBX-5`, `A-SBX-7`); Engineering Do
 - `apps/nanocore/src/runtime/worker-sandbox-policy.ts`, `apps/nanocore/src/config/runtime-config-files.ts`, and `apps/nanocore/src/contract/sandbox-network-endpoint-contract.test.ts`: enforce public-only hosts at Turn admission and new/edited config writes while keeping stored files readable and editable on unrelated fields.
 - `apps/nanohost/src/contract/openshell_policy.rs`, `apps/nanohost/src/contract/openshell_provider_policy.rs`, and `apps/nanohost/src/openshell_provider_tests.rs`: enforce `advisor_proposed = true` and refuse non-public host literals and aliases on every rendered endpoint.
 - `apps/nanohost/openshell/network-endpoint-assumptions.json`, `apps/nanohost/openshell/git-objects/`, `apps/nanohost/openshell/README.md`, `tests/nanohost-transport-assumptions.test.mjs`, and `docs/cookbooks/openshell-upgrade.md`: pin and test OpenShell's `advisor_proposed -> DefaultPublicOnly` clauses across upgrades.
-- `skills/openkit-ops/references/nanocore-data-root-config.en.md` and `skills/openkit-ops/scripts/openkit`: document the public-only Sandbox network grant contract and refresh the operator CLI bundle.
+- `skills/openkit-ops/references/nanocore-data-root-config.en.md`: document the public-only Sandbox network grant contract.
 
 ## Reasoning
 
