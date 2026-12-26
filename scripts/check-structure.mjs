@@ -843,6 +843,16 @@ function composedOwners(source) {
   return owners;
 }
 
+function onlyForwardsExports(source) {
+  return source.statements.every((stmt) => {
+    if (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)) return true;
+    if (!ts.isExportAssignment(stmt)) return false;
+    // With no local declarations, a bound identifier can only come from an import.
+    const value = unwrap(stmt.expression);
+    return ts.isIdentifier(value) && moduleBindings(source).has(value.text);
+  });
+}
+
 /** A declared directory is private by default. No baseline can admit a private import. */
 function checkModuleEntries(directories, sources, imports) {
   const composition = sources.get(`${CORE_SRC}composition/modules.ts`);
@@ -879,13 +889,7 @@ function checkModuleEntries(directories, sources, imports) {
       if (typeof entry.reason !== 'string' || !entry.reason.trim())
         fail(`missing reason for ${file}`);
       if (entriesByPath.has(file)) fail(`duplicate entry: ${file}`);
-      if (
-        source.statements.every(
-          (stmt) => ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)
-        )
-      ) {
-        fail(`entry only forwards exports: ${file}`);
-      }
+      if (onlyForwardsExports(source)) fail(`entry only forwards exports: ${file}`);
       entriesByPath.set(file, owner);
     }
   }

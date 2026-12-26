@@ -1004,3 +1004,24 @@ test('module entries keep a checked owner private even with no public entries', 
       assert.throws(() => analyzeStructure(root), /caller\.ts.*vault-storage.*entries: none/)
   );
 });
+
+for (const [kind, statement] of [
+  ['named', "import { read } from './vault-storage.js'; export default read;"],
+  ['namespace', "import * as calls from './vault-storage.js'; export default calls;"],
+  ['implementation', "import { read } from './vault-storage.js'; export default () => read() > 0;"],
+]) {
+  test(`module entry default export: ${kind}`, () => {
+    withTree(
+      {
+        ...entryTree(),
+        [`${core}/vault/grants.ts`]: statement,
+        [`${core}/workspace/export-service.ts`]: "import grants from '../vault/grants.js';",
+      },
+      (root) => {
+        if (kind === 'implementation') assert.doesNotThrow(() => analyzeStructure(root));
+        else
+          assert.throws(() => analyzeStructure(root), /only forwards exports: .*vault\/grants\.ts/);
+      }
+    );
+  });
+}
