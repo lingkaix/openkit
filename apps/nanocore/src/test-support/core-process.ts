@@ -895,6 +895,8 @@ export interface LiveTreeEntry {
 /**
  * Walks a directory tree while Core is running. Subdirectories that disappear mid-walk (for example
  * backup or export staging folders) count as empty; a missing root or any non-ENOENT error fails.
+ * A file that Core moves during the walk can be missed, so a case that proves "no copy is left"
+ * must walk when Core has finished the operation.
  */
 export async function walkLiveTree(
   root: string,
