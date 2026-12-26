@@ -4,16 +4,16 @@ import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { asApiError, asOperationError } from './api-errors.js';
+import { browserSignIn } from './auth/mcp-oauth.js';
 import type { AuthVariables } from './auth/middleware.js';
 import { createRequestAuthentication } from './auth/request-authentication.js';
 import { createBrowserOriginCheck } from './browser-origin.js';
 import type { CoreComposition } from './composition/compose.js';
 import type { BrowserAuth, CoreApp } from './composition/core-module.js';
-import { browserSignIn } from './mcp-oauth.js';
+import { recordRemoteMcpRequest } from './entry/remote-mcp-audit.js';
 import { createAppOpenApiDocument } from './openapi.js';
 import { projectOperationError } from './operation-error.js';
 import { registerOperationJsonRoutes } from './operation-json-routes.js';
-import { recordRemoteMcpRequest } from './remote-mcp-audit.js';
 import { isRouteOn, requireServedRoutes } from './route-exposure.js';
 import { createHttpTelemetryMiddleware } from './telemetry.js';
 

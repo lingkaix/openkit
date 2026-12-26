@@ -7,12 +7,12 @@ import type {
   WorkspaceReconciliationRecord,
   WorkspaceSyncReviewItem,
 } from '@openkit/protocol/retained';
-import { readArtifact } from '../artifacts.js';
-import type { AttentionSource } from '../attention.js';
-import { createMaterialOperationImplementations } from '../material-operation-implementations.js';
+import type { AttentionSource } from '../entry/attention.js';
+import { readArtifact } from '../files/artifacts.js';
+import { createMaterialOperationImplementations } from '../files/material-operation-implementations.js';
+import { createWorkspaceSyncOperationImplementations } from '../files/workspace-sync-operations.js';
+import { readTurnStarts, workspaceHistory } from '../history/work-history.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { readTurnStarts, workspaceHistory } from '../runtime/work-history.js';
-import { createWorkspaceSyncOperationImplementations } from '../runtime/workspace-sync-operations.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';

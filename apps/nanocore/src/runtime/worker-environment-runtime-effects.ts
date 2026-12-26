@@ -14,13 +14,16 @@ import {
   canonicalNativeEnvironment,
   NativeEnvironmentValuesSchema,
 } from '@openkit/worker-protocol';
-import { commandInputHash } from '../storage/control-store-input.js';
-import { WorkerEnvironmentOperationError } from '../worker-environments/worker-environment-operations.js';
 import {
   workerEnvironmentEffectRequestId as effectRequestId,
   NanoHostEffectNotEnqueuedError,
-} from './nanohost-effect-identity.js';
-import type { HostImageObjectRequest, NanoHostObjectExchange } from './nanohost-object-exchange.js';
+} from '../hosts/nanohost-effect-identity.js';
+import type {
+  HostImageObjectRequest,
+  NanoHostObjectExchange,
+} from '../hosts/nanohost-object-exchange.js';
+import { commandInputHash } from '../storage/control-store-input.js';
+import { WorkerEnvironmentOperationError } from '../worker-environments/worker-environment-operations.js';
 import type { WorkerStorageBinding, WorkerStorageLayout } from './worker-storage-bindings.js';
 import { workerStorageLayoutDigest } from './worker-storage-bindings.js';
 

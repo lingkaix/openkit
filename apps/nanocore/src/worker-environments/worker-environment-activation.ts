@@ -16,24 +16,24 @@ import { NativeEnvironmentRecordSchema } from '@openkit/worker-protocol';
 import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
-import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { PairedWorkerImage } from '../diagnostics/release-identity.js';
-import { type OperationAdmissionOwner, workspaceAuthority } from '../operation-admission.js';
-import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
-import { commandInputHash } from '../storage/control-store-input.js';
 import {
   admitWorkerImageEnvironmentOffMain,
   readWorkerImageEnvironmentOffMain,
-} from '../storage/nanohost-desired-objects-storage-ops.js';
-import type { StorageCaller } from '../storage/storage-caller.js';
+} from '../hosts/nanohost-desired-objects-storage-ops.js';
+import { type OperationAdmissionOwner, workspaceAuthority } from '../operation-admission.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { isWorkspaceOperationAuthorized } from '../policy/operation-authorizer.js';
+import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import {
   readWorkerEnvironmentGroupOffMain,
   readWorkerStorageBindingsByRefsOffMain,
-} from '../storage/worker-storage-binding-storage-ops.js';
+} from '../runtime/worker-storage-binding-storage-ops.js';
+import { commandInputHash } from '../storage/control-store-input.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import { WorkerEnvironmentOperationError } from './worker-environment-operations.js';
 import {
   type DeriveWorkerEnvironmentAffectedStorageInput,

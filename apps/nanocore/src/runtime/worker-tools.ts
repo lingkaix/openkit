@@ -17,11 +17,6 @@ import {
 import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
 import { bodyLimit } from 'hono/body-limit';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
-import {
-  currentWorkspaceAuthority,
-  type WorkspaceAuthority,
-  type WorkspaceAuthorityOptions,
-} from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { boundedJsonText } from '../bounded-read-text.js';
 import {
@@ -30,7 +25,17 @@ import {
   type StartedCapabilityCall,
   startCapabilityCallOffMain,
 } from '../capability/gateway-storage.js';
+import {
+  MCP_RESULT_MAX_BYTES,
+  MCP_RESULT_TOO_LARGE_MESSAGE,
+  WorkerMcpGatewayCallError,
+} from '../capability/worker-mcp-gateway.js';
 import type { CoreApp, CoreServices } from '../composition/core-module.js';
+import { type GoalTaskScope, goalTaskOperations } from '../goals/goal-task-operations.js';
+import { evaluateGoalTaskEnvelopeEffect } from '../goals/goal-task-plan.js';
+import type { CapturedCall } from '../history/approved-commands.js';
+import type { GateRecord } from '../history/gate.js';
+import { type ShownCall, serverCallDecisionId } from '../history/server-call-item.js';
 import {
   redactInternalAgentBeginning,
   redactInternalAgentText,
@@ -43,6 +48,11 @@ import {
 } from '../operation-error.js';
 import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
 import { PolicyInterception } from '../policy/interception.js';
+import {
+  currentWorkspaceAuthority,
+  type WorkspaceAuthority,
+  type WorkspaceAuthorityOptions,
+} from '../policy/operation-authorizer.js';
 import {
   type PreparedControlPermissionDecision,
   recordPermissionDecisionOffMain,
@@ -64,15 +74,11 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { findAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
-import type { CapturedCall } from './approved-commands.js';
 import {
   OPENKIT_GENERATIVE_MCP_ID,
   OPENKIT_WORK_MCP_ID,
   toolCallNeedsRunningTurn,
 } from './built-in-tool-servers.js';
-import type { GateRecord } from './gate.js';
-import { type GoalTaskScope, goalTaskOperations } from './goal-task-operations.js';
-import { evaluateGoalTaskEnvelopeEffect } from './goal-task-plan.js';
 import { createOpenkitGenerativeTools } from './openkit-generative-tools.js';
 import {
   type CaptureWorkerFile,
@@ -80,14 +86,8 @@ import {
   createOpenkitWorkTools,
   pendingResult,
 } from './openkit-work-tools.js';
-import { type ShownCall, serverCallDecisionId } from './server-call-item.js';
 import type { WorkerControlGateway } from './worker-control-gateway.js';
 import { createSecretCheck } from './worker-file-secrets.js';
-import {
-  MCP_RESULT_MAX_BYTES,
-  MCP_RESULT_TOO_LARGE_MESSAGE,
-  WorkerMcpGatewayCallError,
-} from './worker-mcp-gateway.js';
 import {
   DISCOVERY_CALL,
   DISCOVERY_MCP_ID,

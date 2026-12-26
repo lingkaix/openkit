@@ -14,7 +14,6 @@ import { resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
-import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import {
   type RuntimeConfigManager,
@@ -37,6 +36,7 @@ import {
   TurnStartValidationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
+import { isWorkspaceOperationAuthorized } from '../policy/operation-authorizer.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { withTrackedFileWork } from '../storage/file-worker-client.js';

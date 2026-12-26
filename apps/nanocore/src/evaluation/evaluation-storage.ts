@@ -22,23 +22,31 @@ import {
   JudgementRecordSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
+import { verifyArtifactFileDigest } from '../files/file-records.js';
+import {
+  appendMaterialJudgement,
+  readMaterialJudgement,
+} from '../files/material-range-corrections.js';
+import {
+  assertWorkspaceMaterialRange,
+  mapMaterialErrorToStorageRefusal,
+  readWorkspaceMaterialSensitivity,
+} from '../files/workspace-materials.js';
 import {
   addReviewJudgement,
   createArtifactReview,
   listArtifactReviewRecords,
   readArtifactReview,
-} from '../artifact-review-storage-operations.js';
+} from '../history/artifact-review-storage-operations.js';
 import {
   type ArtifactRequest,
   artifactRequestShape,
   artifactStore,
   isReviewBackingArtifact,
   mayReadArtifact,
-} from '../artifact-storage-operations.js';
-import { appendMaterialJudgement, readMaterialJudgement } from '../material-range-corrections.js';
-import { readTurnRow } from '../runtime/history-records.js';
-import { readArtifactVersion } from '../storage/artifacts/artifact-version-records.js';
-import { verifyArtifactFileDigest } from '../storage/artifacts/file-records.js';
+} from '../history/artifact-storage-operations.js';
+import { readArtifactVersion } from '../history/artifact-version-records.js';
+import { readTurnRow } from '../history/history-records.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   type ApprovedStorageRefusalCode,
@@ -57,11 +65,6 @@ import {
   type StorageCaller,
 } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import {
-  assertWorkspaceMaterialRange,
-  mapMaterialErrorToStorageRefusal,
-  readWorkspaceMaterialSensitivity,
-} from '../workspace-materials.js';
 
 const [acceptJudgement, rejectJudgement, , , rateJudgement] = JudgementRecordSchema.options;
 const serverJudgementFields = {

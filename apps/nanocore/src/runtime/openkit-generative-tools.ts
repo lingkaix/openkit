@@ -7,8 +7,8 @@ import {
   PublishGenerativePresentationResponseSchema,
 } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { actionApprovalWords, actionNotFound } from '../action-calls.js';
 import type { CoreServices } from '../composition/core-module.js';
+import { actionApprovalWords, actionNotFound } from '../generative-kernel/action-calls.js';
 import { presentationResource } from '../generative-ui/commands.js';
 import { parseOperationInput } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';

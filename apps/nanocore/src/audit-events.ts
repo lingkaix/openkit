@@ -14,9 +14,9 @@ import {
   SupplyPublicationEvidenceV1Schema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { readThreadRow } from './history/history-records.js';
 import { OperationError } from './operation-error-core.js';
 import { readAuditEventRowV1 } from './policy/retained-records-v1.js';
-import { readThreadRow } from './runtime/history-records.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from './storage/core-write-entry.js';
 import {

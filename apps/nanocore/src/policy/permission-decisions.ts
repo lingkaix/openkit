@@ -6,11 +6,11 @@ import {
   type PolicyInvocationV1,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
 import type { BootPolicyKernel } from '../bootstrap/policy.js';
 import type { CoreDb, UserDb, UserScope, WorkspaceDb } from '../storage/db.js';
 import type { PermissionDecisionResult } from '../storage/schema/index.js';
 import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
+import type { AuthorityDataRoot } from './operation-authorizer.js';
 import {
   listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,

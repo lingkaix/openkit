@@ -9,14 +9,7 @@ import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
 import { auditAuthenticationFromActor, resolveDelegatedBy } from '../auth/audit-attribution.js';
 import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
-import {
-  authorizeWorkspace,
-  isCurrentDeploymentAdministrator,
-  isWorkspaceOperationAuthorized,
-  requireAdministratorOperation,
-} from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { createAutomationOperationImplementations } from '../automation-operations.js';
 import { captureCoverageOf, resolveDefaultAgentId } from '../config/runtime-config.js';
 import {
   type AsyncRuntimeConfigFileService,
@@ -25,28 +18,43 @@ import {
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { pairedWorkerImage } from '../diagnostics/release-identity.js';
 import { reportWorkerImageNotice } from '../diagnostics/setup.js';
-import { AutomationStore } from '../lib/automation-store.js';
+import type { CapturedCall } from '../history/approved-commands.js';
+import type { ReadTurnExecutionFacts } from '../history/turn-operations.js';
+import { getTurn, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
+import { createHostFenceOperations } from '../hosts/host-fence.js';
+import { settleHostFencesOffMain } from '../hosts/host-fence-storage.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import {
+  authorizeWorkspace,
+  isCurrentDeploymentAdministrator,
+  isWorkspaceOperationAuthorized,
+  requireAdministratorOperation,
+} from '../policy/operation-authorizer.js';
 import {
   admissionOfApprovedCall,
   currentWorkerLineageWorkspaceAuthority,
   peopleBehindSchedulerAdmission,
   selectorForSchedulerAdmission,
 } from '../policy/worker-lineage-authorizer.js';
-import type { CapturedCall } from '../runtime/approved-commands.js';
+import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
 import {
   type AutomationSelectionOutcome,
   mayPersonRunOccurrence,
   runAutomationScanOnce,
 } from '../runtime/automation-admission.js';
+import { createAutomationOperationImplementations } from '../runtime/automation-operations.js';
+import { AutomationStore } from '../runtime/automation-store.js';
 import { createDeletedWorkspaceStorageRemoval } from '../runtime/deleted-workspace-storages.js';
 import { createEnvironmentOperationImplementations } from '../runtime/environment-operation-implementations.js';
 import { createExecutionAttentionSource } from '../runtime/execution-attention.js';
+import {
+  findAdmissionOfWorkerRequestOffMain,
+  findWorkerAdmissionForInferenceOffMain,
+  listOpenExecutionSandboxesOffMain,
+} from '../runtime/execution-turn-storage-ops.js';
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
-import { createHostFenceOperations } from '../runtime/host-fence.js';
-import { settleHostFencesOffMain } from '../runtime/host-fence-storage.js';
 import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
 import { SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE } from '../runtime/sandbox-sharing-admission.js';
 import { createSchedulerAdmissionOperationImplementations } from '../runtime/scheduler-admission-operations.js';
@@ -54,10 +62,8 @@ import { createStoppedWorkOperations } from '../runtime/stopped-work.js';
 import { submissionIdOf } from '../runtime/submission-mark.js';
 import { createTeamToolServers, requireCurrentDefinitionReview } from '../runtime/team-tools.js';
 import { DEFINITION_REVIEW } from '../runtime/tool-definition-review.js';
-import { admitStartedTurn, recordInputConsumed } from '../runtime/turn-commands.js';
 import { TOO_MANY_WAIT, type TurnExecution, type TurnStart } from '../runtime/turn-execution.js';
 import { concludeInstruction } from '../runtime/turn-steer-obligations.js';
-import { getTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
 import { readTakenContext } from '../runtime/worker-context-record.js';
 import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
@@ -68,24 +74,18 @@ import { createWorkerLogin } from '../runtime/worker-login.js';
 import { createWorkerObservationKeeper } from '../runtime/worker-observations.js';
 import { createRecoveryOperationImplementations } from '../runtime/worker-recovery-operations.js';
 import { admitWorkerSource } from '../runtime/worker-sources.js';
-import { createWorkerTools, type WorkerToolPorts } from '../runtime/worker-tools.js';
-import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker-turn-runner.js';
-import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { cancelMonotonicTimer, scheduleMonotonicTimer } from '../storage/core-write-time.js';
-import type { CoreDb } from '../storage/db.js';
-import {
-  findAdmissionOfWorkerRequestOffMain,
-  findWorkerAdmissionForInferenceOffMain,
-  listOpenExecutionSandboxesOffMain,
-} from '../storage/execution-turn-storage-ops.js';
-import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import {
   readWorkerStorageBindingOffMain,
   settleExpiredWorkerStoragePurgesOffMain,
-} from '../storage/worker-storage-binding-storage-ops.js';
+} from '../runtime/worker-storage-binding-storage-ops.js';
+import { createWorkerTools, type WorkerToolPorts } from '../runtime/worker-tools.js';
+import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker-turn-runner.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { cancelMonotonicTimer, scheduleMonotonicTimer } from '../storage/core-write-time.js';
+import type { CoreDb } from '../storage/db.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
-import type { ReadTurnExecutionFacts } from '../turn-operations.js';
+import { admitStartedTurn, recordInputConsumed } from '../turns/turn-commands.js';
 import type { StopWorkersOf } from '../vault/vault-operation-implementations.js';
 import type { ReplaceSecretFile } from '../vault/worker-secret-bindings.js';
 import {

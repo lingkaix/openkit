@@ -18,7 +18,6 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents, recordWorkspaceAuditEvent } from '../audit-events.js';
-import { isNanoHostStorageAvailableOffMain } from '../auth/nanohost-transport-native.js';
 import {
   computeBootReadinessSnapshot,
   createBootId,
@@ -26,7 +25,8 @@ import {
   scopeAuthorityFailure,
   withScopeAdmissionReadiness,
 } from '../bootstrap/readiness.js';
-import { markItemsSeen, readSeenItemIds } from '../runtime/thread-read-receipts.js';
+import { markItemsSeen, readSeenItemIds } from '../history/thread-read-receipts.js';
+import { isNanoHostStorageAvailableOffMain } from '../hosts/nanohost-transport-native.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDbWithIntegrityCheck } from './db.js';

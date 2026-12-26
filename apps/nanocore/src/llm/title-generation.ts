@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import type { ActorRef } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Actor } from '../auth/identity.js';
-import { authorizeWorkspace, currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import {
   type CapabilityLedgerOwner,
@@ -11,17 +10,18 @@ import {
 } from '../capability/usage-ledger.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
-import { admitModelRequest } from '../context/model-request-admission.js';
+import { getThread, workspaceHistory } from '../history/work-history.js';
+import { updateThread } from '../history/work-history-writes.js';
 import { trackLocalTitleAbort } from '../local-ai/title-abort.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { getThread, workspaceHistory } from '../runtime/work-history.js';
-import { updateThread } from '../runtime/work-history-writes.js';
-import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
+import { authorizeWorkspace, currentWorkspaceAuthority } from '../policy/operation-authorizer.js';
+import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { bindGatewayProvider, dispatchLogicalModel } from './gateway-routes.js';
 import { recordInternalLlmGatewayUsage } from './gateway-usage.js';
 import { resolveLogicalModel } from './logical-models.js';
+import { admitModelRequest } from './model-request-admission.js';
 import {
   type OpenAICompatibleChatCompletionRequest,
   type OpenAICompatibleChatCompletionResponse,

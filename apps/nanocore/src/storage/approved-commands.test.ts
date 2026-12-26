@@ -1,15 +1,15 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { OperationError } from '../operation-error.js';
 import {
   approvedCommandOperations,
   type CommandEffect,
   runApprovedCommand,
   settleInterruptedCommands,
-} from '../runtime/approved-commands.js';
-import { createGate, respondGate } from '../runtime/gate.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn } from '../runtime/work-history-writes.js';
+} from '../history/approved-commands.js';
+import { createGate, respondGate } from '../history/gate.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn } from '../history/work-history-writes.js';
+import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';

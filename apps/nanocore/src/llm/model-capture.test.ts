@@ -1,8 +1,8 @@
 import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
+import * as observations from '../history/turn-observations.js';
+import * as history from '../history/work-history.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
-import * as observations from '../runtime/turn-observations.js';
-import * as history from '../runtime/work-history.js';
 import { asPiAiGatewayClientDouble } from '../test-support/pi-ai-gateway-client-double.js';
 import { ModelCapture, ModelCaptureError } from './model-capture.js';
 import type { ModelTextCheck } from './model-credential-check.js';

@@ -7,13 +7,6 @@ import {
   PolicySubjectV1Schema,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import {
-  type AuthorityDataRoot,
-  evaluateProductAuthorization,
-  isCanonicalUserActive,
-  isCurrentServerPolicyAuthor,
-  readCurrentWorkspacePolicy,
-} from '../auth/operation-authorizer.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
@@ -21,6 +14,13 @@ import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
 import { statementAuthorApplies } from '../policy/default-policy.js';
 import type { InterceptionInput, PolicyInterception } from '../policy/interception.js';
+import {
+  type AuthorityDataRoot,
+  evaluateProductAuthorization,
+  isCanonicalUserActive,
+  isCurrentServerPolicyAuthor,
+  readCurrentWorkspacePolicy,
+} from '../policy/operation-authorizer.js';
 import type { PolicyProposal } from '../policy/statements.js';
 import type { GoalTaskAccessResult } from '../policy/workspace-access.js';
 

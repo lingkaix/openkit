@@ -7,25 +7,24 @@ import {
 } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { recoverWorkspaces } from '../bootstrap/workspace-recovery-walk.js';
-import { OperationError } from '../operation-error.js';
-import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
-import { handoffIds, handoffRequestId } from '../runtime/assistant-handoff.js';
-import type { ProposedHandoff } from '../runtime/assistant-handoff-operations.js';
-import { askForHandoff } from '../runtime/assistant-handoffs.js';
-import { conversationTurnId } from '../runtime/conversation-turn-operations.js';
+import { QUICK_CHAT_AGENT_ID } from '../conversation/quick-chat-agent.js';
+import { handoffIds, handoffRequestId } from '../history/assistant-handoff.js';
+import type { ProposedHandoff } from '../history/assistant-handoff-operations.js';
+import { askForHandoff } from '../history/assistant-handoffs.js';
+import { conversationTurnId } from '../history/conversation-turn-operations.js';
 import {
   type ConversationMessage,
   listUnfinishedCoreTurns,
   submitConversationTurn,
-} from '../runtime/conversation-turns.js';
+} from '../history/conversation-turns.js';
 import {
   CORE_AGENT_NAMES,
   conversationAnswerId,
   conversationMessageId,
   KNOWLEDGE_MANAGER_AGENT_ID,
   SERVER_STOPPED,
-} from '../runtime/core-run-turns.js';
-import type { TurnMetadata } from '../runtime/history-records.js';
+} from '../history/core-run-turns.js';
+import type { TurnMetadata } from '../history/history-records.js';
 import {
   getTurn,
   getTurnMetadata,
@@ -33,8 +32,9 @@ import {
   serverHistory,
   type WorkspaceHistoryScope,
   workspaceHistory,
-} from '../runtime/work-history.js';
-import { endTurn } from '../runtime/work-history-writes.js';
+} from '../history/work-history.js';
+import { endTurn } from '../history/work-history-writes.js';
+import { OperationError } from '../operation-error.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { redactInternalAgentText } from './redaction.js';

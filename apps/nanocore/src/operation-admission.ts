@@ -15,17 +15,6 @@ import { accessTokenActor, type OpenKitAccessTokenRecord } from './auth/access-t
 import { auditAuthenticationFromActor, resolveDelegatedBy } from './auth/audit-attribution.js';
 import type { Actor } from './auth/identity.js';
 import { resolveWorkspaceAuthoritySnapshot } from './auth/identity-port.js';
-import {
-  authorizedWorkspaceSet,
-  authorizeWorkspace,
-  classifyUnusableCredentialDenial,
-  DeploymentAdminRequiredError,
-  evaluateProductAuthorization,
-  isCanonicalUserOperationAuthorized,
-  isCurrentDeploymentAdministrator,
-  permitsEntry,
-  type WorkspaceAuthority,
-} from './auth/operation-authorizer.js';
 import { listLoadedWorkspaceMembershipSnapshots } from './auth/workspace-membership-context.js';
 import {
   authorityActorFromActor,
@@ -34,6 +23,15 @@ import {
 } from './auth/workspace-membership-worker-read.js';
 import { assertScopeAdmitted } from './bootstrap/readiness.js';
 import type { RuntimeConfigManager } from './config/runtime-config.js';
+import { GOAL_COORDINATOR_AGENT_ID } from './history/core-run-turns.js';
+import { readGateLineage } from './history/gate.js';
+import {
+  closedThreadsOf,
+  policyAuthorFacts,
+  requireThreadAccess,
+  type WorkerAgent,
+} from './history/thread-access.js';
+import { getTurnMetadata, workspaceHistory } from './history/work-history.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type {
   AdmittedOperationContext,
@@ -50,17 +48,19 @@ import { actionConditions } from './policy/action-conditions.js';
 import { admittedPolicyWrites } from './policy/admitted-document.js';
 import { SELF_PROTECTIVE_OPERATIONS } from './policy/default-policy.js';
 import { PolicyInterception } from './policy/interception.js';
-import { isActionConditionRight } from './policy/statements.js';
-import { GOAL_COORDINATOR_AGENT_ID } from './runtime/core-run-turns.js';
-import { readGateLineage } from './runtime/gate.js';
 import {
-  closedThreadsOf,
-  policyAuthorFacts,
-  requireThreadAccess,
-  type WorkerAgent,
-} from './runtime/thread-access.js';
-import { getTurnMetadata, workspaceHistory } from './runtime/work-history.js';
-import { assertAgentWorkNotPaused } from './security/agent-work-pause.js';
+  authorizedWorkspaceSet,
+  authorizeWorkspace,
+  classifyUnusableCredentialDenial,
+  DeploymentAdminRequiredError,
+  evaluateProductAuthorization,
+  isCanonicalUserOperationAuthorized,
+  isCurrentDeploymentAdministrator,
+  permitsEntry,
+  type WorkspaceAuthority,
+} from './policy/operation-authorizer.js';
+import { isActionConditionRight } from './policy/statements.js';
+import { assertAgentWorkNotPaused } from './runtime/agent-work-pause.js';
 import { CORE_CALLER, mayReadLess, type StorageCaller } from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 import { formatToolInputError } from './tool-input.js';

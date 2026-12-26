@@ -4,7 +4,7 @@ import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { workerEnvironmentPurgeConfirmation } from '@openkit/app-api-schemas';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { EMPTY_DIRECTORY, sameWorkspaceSnapshot } from '../runtime/workspace-collect-wire.js';
+import { EMPTY_DIRECTORY, sameWorkspaceSnapshot } from '../files/workspace-collect-wire.js';
 import { serverStoragePath, workspaceGenerationPath } from '../storage/fs-layout.js';
 import {
   type Core,

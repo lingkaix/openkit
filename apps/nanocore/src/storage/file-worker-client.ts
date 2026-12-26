@@ -21,6 +21,13 @@ import type {
   ConfigSaveResult,
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
+import type { FileBackedEntry } from '../history/history-records.js';
+import type {
+  KnowledgePackageFile,
+  KnowledgePackageLimits,
+  KnowledgePackageManifest,
+  KnowledgePackageMetadata,
+} from '../knowledge/knowledge-package/format.js';
 import type {
   KnowledgePackageContent,
   RemintedKnowledgePackage,
@@ -37,20 +44,27 @@ import {
   type SubscriptionAccountAnswer,
   type SubscriptionAccountStep,
 } from '../llm/provider-subscription-account-steps.js';
-import type { FileBackedEntry } from '../runtime/history-records.js';
 import type {
   ReadTranscriptInput,
   ReadTranscriptResult,
 } from '../runtime/worker-transcript-reading.js';
 import type {} from '../storage-operations/workspace.js';
 import { changesVault, type VaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
-import type { ContentOwner } from './content-body.js';
 import type {
   DataRootBackupPostureSummary,
   SealDataRootBackupInput,
   VerifiedDataRootBackup,
-} from './data-root-backup.js';
-import type { CaptureDataRootInput, CapturedDataRoot } from './data-root-capture.js';
+} from '../workspace/data-root-backup.js';
+import type { CaptureDataRootInput, CapturedDataRoot } from '../workspace/data-root-capture.js';
+import type {
+  ServerWorkspaceBackupPurpose,
+  ServerWorkspaceBackupRequestBinding,
+} from '../workspace/workspace-backup-bundle.js';
+import type {
+  listWorkspaceBackups,
+  WorkspaceBackupPostureSummary,
+} from '../workspace/workspace-backup-shelf.js';
+import type { ContentOwner } from './content-body.js';
 import type {
   FileWorkerBackupDownloadChunkResult,
   FileWorkerBackupDownloadPlan,
@@ -87,20 +101,6 @@ import type {
   SerializedAepSnapshotRecord,
 } from './file-worker-protocol.js';
 import type { UnsupportedRecord } from './fs-layout.js';
-import type {
-  KnowledgePackageFile,
-  KnowledgePackageLimits,
-  KnowledgePackageManifest,
-  KnowledgePackageMetadata,
-} from './knowledge-package/format.js';
-import type {
-  ServerWorkspaceBackupPurpose,
-  ServerWorkspaceBackupRequestBinding,
-} from './workspace-backup-bundle.js';
-import type {
-  listWorkspaceBackups,
-  WorkspaceBackupPostureSummary,
-} from './workspace-backup-shelf.js';
 
 /** Typed error raised by the shared off-Main file worker. */
 export class FileWorkerError extends Error {

@@ -1,5 +1,5 @@
 import { listCapabilityCallsOffMain } from '../capability/gateway-storage.js';
-import type { TurnEnding } from './history-turns.js';
+import type { TurnEnding } from '../history/history-turns.js';
 
 /*
  * How a Turn ends whose Worker reported its end. The Core that started the Worker and a Core that started

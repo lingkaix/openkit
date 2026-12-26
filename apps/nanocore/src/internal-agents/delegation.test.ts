@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { WORKER_REPORTING_GUIDANCE } from '../agent-reporting.js';
+import { WORKER_REPORTING_GUIDANCE } from './agent-reporting.js';
 
 import {
   createStructuredWorkerDelegationRequest,

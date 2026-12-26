@@ -3,17 +3,17 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { discordDigest, discordView, discordViewDigest } from '../channels/discord-interaction.js';
 import { discordStorage } from '../channels/discord-storage.js';
-import { attentionStorage } from '../notifications/attention.js';
 import {
   answerGate,
   createGate,
   gateDecisionRecorded,
   readGateLineage,
   watchPendingRequests,
-} from '../runtime/gate.js';
-import { openThread } from '../runtime/thread-commands.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createTurn } from '../runtime/work-history-writes.js';
+} from '../history/gate.js';
+import { openThread } from '../history/thread-commands.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createTurn } from '../history/work-history-writes.js';
+import { attentionStorage } from '../notifications/attention.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';

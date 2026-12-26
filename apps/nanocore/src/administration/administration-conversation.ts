@@ -4,18 +4,16 @@ import {
   SubmitAdministrationConversationResponseSchema,
 } from '@openkit/app-api-schemas';
 import { type ActorRef, allocateEntityId, type Turn } from '@openkit/protocol';
-import { outputArtifact } from '../artifacts.js';
 import type { Actor } from '../auth/identity.js';
-import {
-  DeploymentAdminRequiredError,
-  requireAdministratorOperation,
-} from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { applyDelegatedConfiguration } from '../config/configuration-apply.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import { outputArtifact } from '../files/artifacts.js';
+import type { ConversationMessage } from '../history/conversation-turns.js';
+import { getThread, type WorkspaceHistoryScope } from '../history/work-history.js';
 import {
   answerWithModel,
   lastAnswerText,
@@ -36,10 +34,11 @@ import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
 import { POLICY_ADMIN_LOCKOUT_REFUSAL } from '../policy/default-policy.js';
-import { ADMINISTRATION_AGENT_ID } from '../runtime/conversation-identity.js';
-import type { ConversationMessage } from '../runtime/conversation-turns.js';
-import { getThread, type WorkspaceHistoryScope } from '../runtime/work-history.js';
-import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
+import {
+  DeploymentAdminRequiredError,
+  requireAdministratorOperation,
+} from '../policy/operation-authorizer.js';
+import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   type AdministrationEnvironmentTools,
@@ -49,6 +48,7 @@ import {
   createAdministrationConfigurationTools,
   POLICY_SELF_WIDENING_REFUSAL,
 } from './configuration-tools.js';
+import { ADMINISTRATION_AGENT_ID } from './conversation-identity.js';
 import {
   createAdministrationEnvironmentCandidateTools,
   createAdministrationEnvironmentTools,

@@ -7,26 +7,26 @@ import type {
   WorkspaceWorkerWork,
 } from '@openkit/app-api-schemas';
 import { compareCodeUnits } from '@openkit/protocol';
-import { authorizeWorkspace } from '../auth/operation-authorizer.js';
 import { readLatestCurrentLaunchLlmUsageOffMain } from '../capability/gateway-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
-import { StoreRecordNotFoundError } from '../lib/store-errors.js';
-import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
-import {
-  type AgentEnvironmentPackageSnapshotRecord,
-  findAgentEnvironmentPackageSnapshotOffMain,
-} from '../runtime/aep-snapshot-store.js';
 import {
   getThread,
   getTurnMetadata,
   type WorkspaceHistoryScope,
   workspaceHistory,
-} from '../runtime/work-history.js';
+} from '../history/work-history.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
+import { authorizeWorkspace } from '../policy/operation-authorizer.js';
+import {
+  type AgentEnvironmentPackageSnapshotRecord,
+  findAgentEnvironmentPackageSnapshotOffMain,
+} from '../runtime/aep-snapshot-store.js';
 import {
   listWorkspaceResidentWorkersOffMain,
   type WorkspaceResidentWorker,
-} from '../storage/worker-backend-session-storage-ops.js';
-import { getWorkerCheckpointOffMain } from '../storage/worker-checkpoint-storage-ops.js';
+} from '../runtime/worker-backend-session-storage-ops.js';
+import { getWorkerCheckpointOffMain } from '../runtime/worker-checkpoint-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 
 /**

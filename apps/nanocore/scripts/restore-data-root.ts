@@ -1,4 +1,4 @@
-import { runDataRootRestoreCli } from '../src/storage/data-root-restore-cli.js';
+import { runDataRootRestoreCli } from '../src/workspace/data-root-restore-cli.js';
 
 try {
   await runDataRootRestoreCli(process.argv.slice(2));

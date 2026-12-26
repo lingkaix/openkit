@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
+import type { NanoHostObjectExchange } from '../hosts/nanohost-object-exchange.js';
 import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
 
 const DIGEST = `sha256:${'a'.repeat(64)}`;

@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { withStagedMediaSource } from '@openkit/storage';
 import { z } from 'zod';
-import { UPLOAD_PREFIX } from '../storage/artifacts/file-payload.js';
+import { UPLOAD_PREFIX } from '../files/file-payload.js';
 import {
   type MediaByteSource,
   MediaProcessFailure,

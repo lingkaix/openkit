@@ -4,8 +4,8 @@ import type {
   OperationId,
 } from '@openkit/app-api-schemas';
 import type { ActorRef } from '@openkit/protocol';
-import type { createAutomationOperationImplementations } from './automation-operations.js';
 import type { OperationImplementations } from './operation-contract.js';
+import type { createAutomationOperationImplementations } from './runtime/automation-operations.js';
 
 /** Actual family factory keys, rather than a restated generic alias, must remain exact. */
 export type ActualAutomationJoin = AssertTrue<

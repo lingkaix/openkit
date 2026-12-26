@@ -35,10 +35,6 @@ import {
   type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
 import {
-  closeAttemptRow,
-  hasSandboxReleaseHandoff,
-} from '../storage/execution-turn-storage-ops.js';
-import {
   authorizeServerCaller,
   parseStorageCaller,
   type StorageCaller,
@@ -46,6 +42,7 @@ import {
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 import { listUnfinishedDeletions } from '../storage-operations/workspace.js';
+import { closeAttemptRow, hasSandboxReleaseHandoff } from './execution-turn-storage-ops.js';
 import { readOpenInstructions } from './turn-steer-obligation-operations.js';
 
 /*

@@ -3,10 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
-import { createGate } from '../runtime/gate.js';
-import { openThread } from '../runtime/thread-commands.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createTurn } from '../runtime/work-history-writes.js';
+import { createGate } from '../history/gate.js';
+import { openThread } from '../history/thread-commands.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createTurn } from '../history/work-history-writes.js';
 import {
   disposeCores,
   ok,

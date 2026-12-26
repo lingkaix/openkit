@@ -1,12 +1,12 @@
 import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import { isCurrentServerPolicyAuthor } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import {
   type CompiledServerPolicyRuntimeConfig,
   readAdmittedPolicyDocument,
 } from './admitted-document.js';
 import { statementAuthorApplies } from './default-policy.js';
+import { isCurrentServerPolicyAuthor } from './operation-authorizer.js';
 import { evaluatePolicyKernel } from './workspace-access.js';
 
 export type WorkerMaintenanceDecision =

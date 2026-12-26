@@ -22,7 +22,7 @@ This directory lets a person see and answer their waiting requests in Discord. [
 ## Verification
 
 ```bash
-pnpm --filter @openkit/nanocore exec vitest run src/channels src/discord-interaction-routes.test.ts src/contract/discord-speaks-only-for-its-paired-person.test.ts
+pnpm --filter @openkit/nanocore exec vitest run src/channels src/channels/discord-interaction-routes.test.ts src/contract/discord-speaks-only-for-its-paired-person.test.ts
 ```
 
 The tests contact no Discord server.

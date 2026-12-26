@@ -7,8 +7,9 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import { isAnsweredByCore, isCoordinatorTurn } from '../runtime/core-run-turns.js';
-import { StoredGoalV1Schema } from '../runtime/goal-retained-v1.js';
+import { StoredGoalV1Schema } from '../goals/goal-retained-v1.js';
+import { isAnsweredByCore, isCoordinatorTurn } from '../history/core-run-turns.js';
+import { decodeTurnRow, type StoredTurnColumns } from '../history/turn-record.js';
 import type { StorageReadTx } from './control-store.js';
 import {
   type BuiltRunnerStatement,
@@ -17,7 +18,6 @@ import {
   requireNonEmptyId,
   startStateOnly,
 } from './lifecycle-binding.js';
-import { decodeTurnRow, type StoredTurnColumns } from './turn-record.js';
 
 const kind = z.enum(['chat', 'task', 'goal']);
 const keyShape = z.tuple([WorkspaceIdSchema, z.int().positive(), kind, z.string().min(1)]);

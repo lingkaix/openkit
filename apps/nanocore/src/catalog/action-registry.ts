@@ -10,7 +10,7 @@ import {
 } from '@openkit/config-schema/action-declaration';
 import { canonicalJsonText } from '@openkit/protocol';
 import { z } from 'zod';
-import { connectorEndpoint } from '../runtime/action-http.js';
+import { connectorEndpoint } from './action-http.js';
 
 function freeze<T>(value: T): T {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {

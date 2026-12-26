@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
-import { createHostFenceOperations } from '../runtime/host-fence.js';
-import { settleHostFencesOffMain } from '../runtime/host-fence-storage.js';
+import { createHostFenceOperations } from '../hosts/host-fence.js';
+import { settleHostFencesOffMain } from '../hosts/host-fence-storage.js';
 import {
   type Core,
   disposeCores,

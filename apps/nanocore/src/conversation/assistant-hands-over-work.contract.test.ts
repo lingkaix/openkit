@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { handoffIds } from '../runtime/assistant-handoff.js';
+import { handoffIds } from '../history/assistant-handoff.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,

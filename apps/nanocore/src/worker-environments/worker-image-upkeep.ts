@@ -5,17 +5,17 @@ import type { AgentManifest } from '../agents/manifest.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { PairedWorkerImage } from '../diagnostics/release-identity.js';
+import {
+  admitWorkerImageEnvironmentOffMain,
+  readWorkerImageEnvironmentOffMain,
+} from '../hosts/nanohost-desired-objects-storage-ops.js';
+import type { NanoHostObjectExchange } from '../hosts/nanohost-object-exchange.js';
 import { currentWorkerMaintenance } from '../policy/worker-environment-maintenance.js';
-import type { NanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
 import type {
   PreparedWorkerEnvironmentImage,
   WorkerEnvironmentRuntimeEffects,
 } from '../runtime/worker-environment-runtime-effects.js';
 import { commandInputHash } from '../storage/control-store-input.js';
-import {
-  admitWorkerImageEnvironmentOffMain,
-  readWorkerImageEnvironmentOffMain,
-} from '../storage/nanohost-desired-objects-storage-ops.js';
 import { activeWorkerDigest, planWorkerImageSelection } from './worker-environment-activation.js';
 import { materializeRuntimeImage } from './worker-environment-preparation.js';
 import { workerImageSelections } from './worker-environment-storage-ops.js';

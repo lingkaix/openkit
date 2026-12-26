@@ -143,7 +143,7 @@ if (import.meta.main) {
 
 function allowances() {
   return `
-administration/mcp-discovery-preview.ts 5ec5e8559136642f | Preview cleanup preserves a preceding unknown commit outcome.
+capability/mcp-discovery-preview.ts 5ec5e8559136642f | Preview cleanup preserves a preceding unknown commit outcome.
 catalog/skill-ecosystem-source.ts 8cf2a66a23e71d78 8cf2a66a23e71d78 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
 catalog/skill-local-source.ts 8cf2a66a23e71d78 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
 catalog/skill-source.ts 8cf2a66a23e71d78 8cf2a66a23e71d78 8cf2a66a23e71d78 8cf2a66a23e71d78 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
@@ -175,17 +175,17 @@ local-ai/store.ts d2ab5c4a5dad9f4a | The local state reader reports corrupt stat
 local-ai/supervisor.ts 9e0b7ab087997c77 | The supervisor builds the established local service diagnostic from selected failure details.
 native-listener-tls.ts 23a3f3cdcc48cb2e | Invalid TLS pairs use a fixed refusal to avoid exposing private key material.
 operation-admission.ts d3cd70f28cb711a0 ccf9a3507de617ef | Public operation classification can replace an unusable credential denial.
-pending-request-operations.ts 5a82aea39cf6521e 1e41b44e10b470bd 3657f8e0cf3801e6 | The pending request owner assigns the public command failure code.
-runtime/filesystem-workspace-sync.ts 3f6362ea11935c2a 438c66c58846ac72 324622c9f04dd6e2 | Cleanup retains multiple failures in the aggregate. The primary failure can differ from the innermost caught error.
+history/pending-request-operations.ts 5a82aea39cf6521e 1e41b44e10b470bd 3657f8e0cf3801e6 | The pending request owner assigns the public command failure code.
+files/filesystem-workspace-sync.ts 3f6362ea11935c2a 438c66c58846ac72 324622c9f04dd6e2 | Cleanup retains multiple failures in the aggregate. The primary failure can differ from the innermost caught error.
 runtime/scheduler-admission-operations.ts 9028baf0ba1b4419 | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
-runtime/worker-mcp-gateway.ts 53f56af58c0ada8d fbb50e034db84164 | MCP normalization retains upstream delivery and cancellation state.
-runtime/worker-mcp-gateway.ts 5e43e77fd251b7b5 48d1380e0f981742 bd5e8e6fa8d07fe0 d05af2ef2ef4e711 | MCP cleanup attaches upstream effect state to its recovery error.
-runtime/worker-mcp-gateway.ts 81d955ccde83bb99 | The gateway maps discovery failures into MCP list errors.
-runtime/worker-mcp-gateway.ts 9b3fc257c3c25390 9b3fc257c3c25390 | MCP normalization preserves the known upstream effect and cancellation classification.
-runtime/workspace-sync-operations.ts 03eaaaefd8f8b197 03eaaaefd8f8b197 bad50285a51d2010 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 16e869f7fe2e2094 03eaaaefd8f8b197 03eaaaefd8f8b197 | The command owner classifies the original error using an operation-specific fallback.
-storage/artifacts/zip-snapshot.ts 7b9b2da7d84f7179 | Artifact cleanup passes the failure list through its own constructor.
+capability/worker-mcp-gateway.ts 53f56af58c0ada8d fbb50e034db84164 | MCP normalization retains upstream delivery and cancellation state.
+capability/worker-mcp-gateway.ts 5e43e77fd251b7b5 48d1380e0f981742 bd5e8e6fa8d07fe0 d05af2ef2ef4e711 | MCP cleanup attaches upstream effect state to its recovery error.
+capability/worker-mcp-gateway.ts 81d955ccde83bb99 | The gateway maps discovery failures into MCP list errors.
+capability/worker-mcp-gateway.ts 9b3fc257c3c25390 9b3fc257c3c25390 | MCP normalization preserves the known upstream effect and cancellation classification.
+files/workspace-sync-operations.ts 03eaaaefd8f8b197 03eaaaefd8f8b197 bad50285a51d2010 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 16e869f7fe2e2094 03eaaaefd8f8b197 03eaaaefd8f8b197 | The command owner classifies the original error using an operation-specific fallback.
+files/zip-snapshot.ts 7b9b2da7d84f7179 | Artifact cleanup passes the failure list through its own constructor.
 storage/migrate.ts 200ce508a7a2c6a1 | Control storage maps native failures to existing admission, precondition and revision codes at the worker boundary.
-storage/nanohost-desired-objects-codecs.ts a434639688f0bedf 7eac8c7773312b4f | The desired object codec creates a typed decoding fault with its own options.
+hosts/nanohost-desired-objects-codecs.ts a434639688f0bedf 7eac8c7773312b4f | The desired object codec creates a typed decoding fault with its own options.
 vault/codex-login-refresh.ts 795b2342d500fc35 | Raw provider and decoder failures may contain authentication JSON. Only a sanitized classification may escape.
 vault/codex-login-refresh.ts fbb50e034db84164 | Login refresh sanitizes the provider failure to keep credential bytes private.
 vault/vault-encrypted-file-backend.ts 0890d549132cc86b c74dd14e9480a343 d60c40c4f2968d4f d60c40c4f2968d4f 37820a111327bcb3 172c91bd2e000962 1d2a0c715cd86d9d ca5c17cff31adc5c 95605c2d99632059 | The Vault backend controls which diagnostic may accompany its unavailable error.

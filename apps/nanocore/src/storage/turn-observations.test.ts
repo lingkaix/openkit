@@ -1,17 +1,17 @@
 import { createHash, randomBytes } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { ModelCapture, ModelCaptureError } from '../llm/model-capture.js';
-import { TURN_OBSERVATION_LIMITS } from '../runtime/turn-observation-account.js';
-import { CONTENT_PART_BYTES, OBSERVATION_ROW_BYTES } from '../runtime/turn-observation-records.js';
+import { TURN_OBSERVATION_LIMITS } from '../history/turn-observation-account.js';
+import { CONTENT_PART_BYTES, OBSERVATION_ROW_BYTES } from '../history/turn-observation-records.js';
 import {
   listTurnObservations,
   type ObservationIntake,
   recordObservationContent,
   recordTurnObservation,
-} from '../runtime/turn-observations.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { endTurn } from '../runtime/work-history-writes.js';
+} from '../history/turn-observations.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { endTurn } from '../history/work-history-writes.js';
+import { ModelCapture, ModelCaptureError } from '../llm/model-capture.js';
 import { startPrivateTurn } from '../test-support/running-turn.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';

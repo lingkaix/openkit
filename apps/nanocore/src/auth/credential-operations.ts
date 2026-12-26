@@ -13,6 +13,8 @@ import {
   type TurnStatus,
 } from '@openkit/protocol';
 import type { CoreMode } from '../config/mode.js';
+import type { NanoHostTransportSessionAuthority } from '../hosts/nanohost-transport-session.js';
+import type { NanoHostTransportTokenRecord } from '../hosts/nanohost-transport-token-store.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
@@ -20,9 +22,10 @@ import {
 } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readAdmittedServerPolicy } from '../policy/admitted-document.js';
+import { isCurrentDeploymentAdministrator } from '../policy/operation-authorizer.js';
+import { findSchedulerAdmissionForTurnOffMain } from '../runtime/scheduler-storage-ops.js';
 import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
 import type { CoreDb } from '../storage/db.js';
-import { findSchedulerAdmissionForTurnOffMain } from '../storage/scheduler-storage-ops.js';
 import {
   AccessTokenScopeError,
   createOpenKitAccessTokenSecret,
@@ -44,9 +47,6 @@ import {
   setDefaultServerAdminTokenOffMain,
 } from './identity-storage.js';
 import { presentControlFacts } from './identity-tx.js';
-import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
-import type { NanoHostTransportTokenRecord } from './nanohost-transport-token-store.js';
-import { isCurrentDeploymentAdministrator } from './operation-authorizer.js';
 
 /** Preserves the existing public refusal codes after native current-fact revalidation. */
 function requireTokenLifecycleResult(
