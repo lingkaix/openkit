@@ -107,7 +107,7 @@ describe('Account authority after admission', () => {
       'Account',
       'Appearance',
       'New workspace',
-      'Channels',
+      'My channels',
       'Portability',
       'Configuration',
       'App update',

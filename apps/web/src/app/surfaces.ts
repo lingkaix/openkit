@@ -456,7 +456,7 @@ export const SURFACES: Surface[] = [
   // Current-user channel settings.
   {
     id: 'channels',
-    title: 'Channels',
+    title: 'My channels',
     path: '/settings/channels',
     tier: 'A',
     nav: 'settings-user',
