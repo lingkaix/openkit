@@ -81,6 +81,35 @@ function startPair() {
   return { files, first: start('a'), second: start('b') };
 }
 
+it.each([{ enabled: false }, { held: 'login refused' }])(
+  'bounds the last report wait for an unavailable connection: %o',
+  async (change) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { files, first, second } = startPair();
+    try {
+      await first.initialize();
+      files.configure({
+        ...files.configuration,
+        connections: files.configuration.connections.map((c) =>
+          c.id === 'a' ? { ...c, ...change } : c
+        ),
+      });
+      // The deadline starts with the write, even if the program has no request in flight.
+      await vi.advanceTimersByTimeAsync(9999);
+      await first.send('status', { report: 1, state: 'problem', text: 'login refused' });
+      expect(first.stopNow).not.toHaveBeenCalled();
+      await first.send('status', { report: 2, state: 'problem', text: 'login refused' });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(first.stopNow).toHaveBeenCalledOnce();
+      expect(second.stopNow).not.toHaveBeenCalled();
+    } finally {
+      first.stopNow();
+      second.stopNow();
+      vi.useRealTimers();
+    }
+  }
+);
+
 it.each(['ready', 'refusal'] as const)(
   'another program reporting %s cannot cancel an unchanged start',
   async (state) => {

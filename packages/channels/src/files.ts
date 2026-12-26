@@ -130,6 +130,9 @@ export class ChannelFiles {
     }
   }
 
+  /** The worker's process owner must see a hold even when a program has gone silent. */
+  onConfigured?: () => void;
+
   configure(next: Configuration, now = Date.now()) {
     const config = ConfigurationSchema.parse(next);
     if (config.set !== this.header.set) throw new Error('Channel configuration set changed');
@@ -154,6 +157,7 @@ export class ChannelFiles {
       if (first) replace(this.historyPath, `${JSON.stringify(this.header)}\n`);
       this.config = config;
     });
+    this.onConfigured?.();
   }
 
   append(entry: HistoryEntry) {
