@@ -11,6 +11,7 @@ import type {
 } from '../config/runtime-config-file-ops.js';
 import type { KnowledgePackageContent } from '../knowledge/knowledge-package-remint.js';
 import type { NotebookCommitMetadata } from '../knowledge/notebook.js';
+import type { NotebookPageEdits } from '../knowledge/notebook-edit.js';
 import type { NotebookErrorCode } from '../knowledge/notebook-error.js';
 import type { NotebookComparison, NotebookIdentity } from '../knowledge/notebook-origins.js';
 import type {
@@ -171,9 +172,11 @@ export type FileWorkerRequest =
       readonly kind: 'parse-scope-schema';
       readonly scopeSchemaText: string;
     }
+  | ({ readonly id: number; readonly kind: 'attribute-notebook-pages' } & NotebookPageEdits)
   | {
       readonly id: number;
       readonly kind: 'validate-notebook-candidate';
+      readonly checkCredentials?: true;
       readonly ownerScope: KnowledgeOwnerScope;
       readonly pageScopeId?: string;
       readonly baseFiles: Readonly<Record<string, string>>;
@@ -835,6 +838,8 @@ export interface FileWorkerKnowledgeSearchMatch {
 
 /** The validation of one notebook candidate, done inside the file worker. */
 export interface FileWorkerNotebookValidation {
+  /** Present only for a valid candidate that requested a credential check. */
+  readonly reviewRequired?: boolean;
   readonly changedPaths: readonly string[];
   readonly removedPaths: readonly string[];
   readonly sourceReferences: readonly string[];
