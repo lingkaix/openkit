@@ -11,6 +11,7 @@ export interface ProgramServices {
   /** During a management change only the outstanding result may complete. */
   stopping?: ReadonlyMap<string, () => void>;
   observe?(connection: string, now: number, problem?: string | null): void;
+  reconcile?(): Promise<void>;
   /** Polling and the final release check are separate from admission to the poll. */
   next(connection: string, session: string, signal: AbortSignal): Promise<ChannelSend | null>;
 }
@@ -20,7 +21,7 @@ export async function programRequest(
   connection: string,
   request: ChannelRequest,
   now: number,
-  { files, sessions, incoming, next, stopping, observe }: ProgramServices,
+  { files, sessions, incoming, next, stopping, observe, reconcile }: ProgramServices,
   assigned?: string
 ): Promise<ChannelResponse> {
   const {
@@ -76,6 +77,7 @@ export async function programRequest(
       now,
       params.state === 'problem' ? params.text : params.state === 'ready' ? null : undefined
     );
+    if (params.state === 'ready' && params.account.id !== source.account) await reconcile?.();
     return { ...response, result: {} };
   }
   const current =

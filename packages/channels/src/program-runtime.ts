@@ -1,9 +1,11 @@
+import { isDeepStrictEqual } from 'node:util';
 import { sha256Hex } from '@openkit/protocol/digest';
 import type { Confirmations } from './confirmation.js';
 import { type Manage, runManagement } from './management.js';
 import { OfficialPrograms } from './official-programs.js';
 import { type ProgramServices, programRequest } from './program-endpoint.js';
 import { parseProgramRequest } from './program-request.js';
+import type { Connection } from './records.js';
 
 /** The worker shares the same sessions and receipts between management and both transports. */
 export class ProgramRuntime {
@@ -18,7 +20,8 @@ export class ProgramRuntime {
 
   constructor(
     services: ProgramServices,
-    private readonly confirmations: Confirmations
+    private readonly confirmations: Confirmations,
+    private readonly allowed: (connection: Connection) => Promise<boolean>
   ) {
     this.services = {
       ...services,
@@ -72,17 +75,27 @@ export class ProgramRuntime {
     }
   };
 
-  /** Null is a transport refusal. Even a malformed frame needs a current key first. */
-  async request(key: string, frame: Uint8Array) {
+  private connectionFor(key: string) {
     const digest = `sha256:${sha256Hex(key)}`;
     const matches = this.services.files.configuration.connections.filter(
       (c) => c.program === 'own' && c.keyHash === digest
     );
-    const connection = matches[0];
-    if (!connection || matches.length !== 1) return null;
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  async authenticate(key: string) {
+    const connection = this.connectionFor(key);
+    if (!connection || !(await this.allowed(connection))) return null;
+    return isDeepStrictEqual(this.connectionFor(key), connection) ? connection.id : null;
+  }
+
+  /** Recheck after reading the HTTP body. A replacement key can overtake that read. */
+  async request(key: string, frame: Uint8Array) {
+    const connection = await this.authenticate(key);
+    if (!connection) return null;
     const now = Date.now();
     const request = parseProgramRequest(frame, now);
     if ('error' in request) return request;
-    return programRequest(connection.id, request, now, this.services);
+    return programRequest(connection, request, now, this.services);
   }
 }

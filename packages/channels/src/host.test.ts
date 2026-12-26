@@ -1,0 +1,204 @@
+// openkit-test-platform: posix
+
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { build } from 'esbuild';
+import { beforeAll, expect, it, vi } from 'vitest';
+import type { createChannelHost } from './host.js';
+
+let createHost: typeof createChannelHost;
+beforeAll(async () => {
+  // Workers do not inherit Vitest's TypeScript loader. Exercise both real entries together.
+  const outdir = mkdtempSync(join(tmpdir(), 'channel-worker-code-'));
+  await build({
+    entryPoints: ['host', 'worker'].map((file) =>
+      fileURLToPath(new URL(`./${file}.ts`, import.meta.url))
+    ),
+    outdir,
+    bundle: true,
+    platform: 'node',
+    target: 'node24',
+    format: 'esm',
+  });
+  createHost = (await import(pathToFileURL(join(outdir, 'host.js')).href)).createChannelHost;
+});
+const root = () => mkdtempSync(join(tmpdir(), 'channel-worker-'));
+const add = { owner: { kind: 'server' }, program: 'own', by: 'person', name: 'Chat' } as const;
+const frame = (method: string, params: object) =>
+  Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }));
+const start = (session: string, input = true) =>
+  frame('initialize', {
+    protocolVersion: 1,
+    session,
+    replaces: null,
+    program: { name: 'example', version: '1' },
+    capabilities: { input, textLimit: 2000 },
+  });
+const poll = (session: string) => frame('next', { session, after: 0, outcome: null });
+
+it('shares the worker between management and authenticated requests, including reentrant reconciliation', async () => {
+  const path = root();
+  const session = randomUUID();
+  const reconcile = vi.fn(async () => {
+    const saved = await host.manage('configuration', null);
+    expect(saved.connections[0]?.account).toBe('account');
+  });
+  const host = createHost(path, { reconcile, allowed: async () => true });
+  const dir = join(path, 'server', 'extensions', 'channels');
+  let key: string;
+  try {
+    expect(await host.manage('configuration', null)).toEqual({ channels: [], connections: [] });
+    expect(await host.authenticate('invalid')).toBe(false);
+    expect(existsSync(dir)).toBe(false);
+    const added = await host.manage('connection-add', add);
+    if (!added.key) throw new Error('Expected an own key');
+    key = added.key;
+    expect(await host.authenticate(key)).toBe(true);
+    expect(await host.request('invalid', Buffer.from('{'))).toBeNull();
+    expect(await host.request(key, Buffer.from('{'))).toMatchObject({ error: { code: -32700 } });
+    expect(await host.request(key, start(session))).toHaveProperty('result');
+    const ready = frame('status', {
+      session,
+      report: 1,
+      state: 'ready',
+      account: { id: 'account', name: 'Chat' },
+    });
+    for (let i = 0; i < 2; i++) expect(await host.request(key, ready)).toHaveProperty('result');
+    expect(reconcile).toHaveBeenCalledOnce();
+    const opened = await host.manage('open', {
+      owner: 'person',
+      connection: added.connection,
+      inside: { kind: 'inbox', workspaces: null },
+    });
+    expect('channel' in opened).toBe(true);
+    const view = await host.manage('list', {
+      user: 'person',
+      owners: [],
+      access: { [added.connection]: 'use' },
+      status: {},
+    });
+    expect(view.channels[0]?.expiresAt).not.toBeNull();
+  } finally {
+    await host.close();
+  }
+  const restarted = createHost(path, { reconcile, allowed: async () => true });
+  try {
+    const view = await restarted.manage('list', {
+      user: 'person',
+      owners: [],
+      access: {},
+      status: {},
+    });
+    expect(view.channels[0]?.expiresAt).toBeNull();
+    expect(await restarted.request(key, start(session))).toHaveProperty('result');
+  } finally {
+    await restarted.close();
+  }
+  writeFileSync(join(dir, 'channels.json'), '{');
+  const damaged = createHost(path, { reconcile, allowed: async () => true });
+  try {
+    await expect(damaged.manage('configuration', null)).rejects.toThrow('Channel');
+  } finally {
+    await damaged.close();
+  }
+});
+
+it('refuses a key replaced during the owner check and never releases a cancelled confirmation', async () => {
+  const allowed = vi.fn(async () => true);
+  const host = createHost(root(), { reconcile: async () => {}, allowed });
+  const hold = () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<boolean>();
+    allowed.mockImplementationOnce(async () => {
+      entered.resolve();
+      return release.promise;
+    });
+    return { entered: entered.promise, resume: () => release.resolve(true) };
+  };
+  try {
+    const { connection, key } = await host.manage('connection-add', add);
+    if (!key) throw new Error('Expected an own key');
+    const first = hold();
+    const abandoned = host.request(key, start(randomUUID()));
+    await first.entered;
+    const changed = await host.manage('connection-key', { id: connection, by: 'person' });
+    first.resume();
+    expect(await abandoned).toBeNull();
+    if (!('key' in changed)) throw new Error('Expected a new key');
+    const session = randomUUID();
+    expect(await host.request(changed.key, start(session, false))).toHaveProperty('result');
+    const input = {
+      owner: 'person',
+      connection,
+      place: 'destination',
+      inside: { kind: 'inbox', workspaces: null },
+    } as const;
+    const opened = await host.manage('open', input);
+    if (!('channel' in opened)) throw new Error('Expected a waiting confirmation');
+    allowed.mockResolvedValueOnce(true);
+    const last = hold();
+    const waiting = host.request(changed.key, poll(session));
+    await last.entered;
+    await host.manage('close', { id: opened.channel, owner: input.owner });
+    last.resume();
+    expect(await waiting).toMatchObject({ result: { send: null } });
+    await host.manage('open', input);
+    const reply = await host.request(changed.key, poll(session));
+    const send = reply && 'result' in reply && 'send' in reply.result ? reply.result.send : null;
+    expect(send?.number).toBe(2);
+    expect(send?.place).toBe(input.place);
+    expect(send?.text.startsWith('Your OpenKit confirmation code is ')).toBe(true);
+  } finally {
+    await host.close();
+  }
+});
+
+it('checks the current owner before accepting input and again after recording a fixed reply attempt', async () => {
+  const allowed = vi.fn(async (_connection: unknown) => true);
+  const host = createHost(root(), { reconcile: async () => {}, allowed });
+  try {
+    const { connection, key } = await host.manage('connection-add', add);
+    if (!key) throw new Error('Expected an own key');
+    const session = randomUUID();
+    allowed.mockResolvedValueOnce(false);
+    expect(await host.request(key, start(session))).toBeNull();
+    expect(await host.request(key, start(session))).toHaveProperty('result');
+    expect(
+      await host.request(
+        key,
+        frame('message', {
+          session,
+          id: 'blank',
+          sender: 'visitor',
+          place: 'place',
+          time: new Date().toISOString(),
+          text: '',
+        })
+      )
+    ).toHaveProperty('result');
+    allowed.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    expect(await host.request(key, poll(session))).toMatchObject({ result: { send: null } });
+    const sent = await host.request(key, poll(session));
+    expect(sent).toMatchObject({
+      result: {
+        send: {
+          number: 2,
+          place: 'place',
+          text: 'This place is not connected to an agent. Open My channels in the App.',
+        },
+      },
+    });
+    allowed.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    expect(await host.request(key, poll(session))).toMatchObject({ result: { send: null } });
+    expect(await host.request(key, poll(session))).toMatchObject({ result: { send: null } });
+    expect(allowed).toHaveBeenCalledWith(
+      expect.objectContaining({ id: connection, owner: add.owner, by: add.by })
+    );
+    for (const args of allowed.mock.calls) expect(args[0]).not.toHaveProperty('keyHash');
+  } finally {
+    await host.close();
+  }
+});

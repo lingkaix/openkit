@@ -38,7 +38,8 @@ async function openSend() {
         async () => 'later'
       ),
     },
-    confirmations
+    confirmations,
+    async () => true
   );
   const { connection: id, key } = await runtime.manage('connection-add', {
     program: 'own',
@@ -85,7 +86,7 @@ it('answers a pending poll when a key is replaced without waiting for discovery'
     key,
     frame('next', { session, after: 1, outcome: { result: 'sent', text: null } })
   );
-  expect(next).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(next).toHaveBeenCalledOnce());
   await runtime.manage('connection-key', { id, by: 'admin' });
   try {
     expect(
