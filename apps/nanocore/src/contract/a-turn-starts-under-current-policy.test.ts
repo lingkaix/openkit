@@ -400,6 +400,10 @@ describe('a Turn starts under the current Policy', () => {
     );
 
     let restrictedAtBaseline = false;
+    let markRestricted!: () => void;
+    const baselineRestricted = new Promise<void>((resolve) => {
+      markRestricted = resolve;
+    });
     host.beforeChecks = async (mode) => {
       if (mode !== 'baseline' || restrictedAtBaseline) return;
       restrictedAtBaseline = true;
@@ -409,9 +413,11 @@ describe('a Turn starts under the current Policy', () => {
         actions: READ_AND_WORK_ACTIONS,
         agent: { agentId: WORKER_AGENT, actions: AGENT_ACTIONS },
       });
+      markRestricted();
     };
 
     const refusedTask = await queueDirectTurn(core, workspaceId, threadId, member.session);
+    await baselineRestricted;
     const endedRefused = await endOfTask(core, host, refusedTask, owner);
 
     expect(restrictedAtBaseline).toBe(true);
