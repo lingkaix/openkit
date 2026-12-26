@@ -216,6 +216,12 @@ describe('a stored secret', () => {
         const reply = await core.call(operation, input, caller);
         expect([401, 403], `${operation}: ${reply.raw}`).toContain(reply.status);
       }
+    const unauthenticatedCreate = await core.call(
+      'vault.secret-create',
+      { workspaceId, secretKind: 'api-key', material: newSecret() },
+      {}
+    );
+    expect([401, 403]).toContain(unauthenticatedCreate.status);
     for (const caller of [owner.session, member.session]) {
       const created = ok(
         await core.call(

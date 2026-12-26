@@ -1590,7 +1590,8 @@ describe('Server Policy restricts named Users across credentials and contexts', 
       member.session,
       randomUUID()
     );
-    expect(withoutShare.status, withoutShare.raw).toBeGreaterThanOrEqual(400);
+    expect(withoutShare.status).toBeGreaterThanOrEqual(400);
+    expect(withoutShare.status).toBeLessThan(500);
     const consentRequestId = randomUUID();
     const consentReq = ok(
       await core.call(
@@ -1682,6 +1683,12 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     const approvedWorkspaceScope = await prepareApprovedLoginRequest(
       'Approved for Workspace check'
     );
+    const approvedAdminServer = await prepareApprovedLoginRequest(
+      'Approved for administrator Server check'
+    );
+    const approvedAdminWorkspace = await prepareApprovedLoginRequest(
+      'Approved for administrator Workspace check'
+    );
     const requestThread = await openThread('Request check thread');
 
     const assertRestricted = async (
@@ -1721,7 +1728,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
         randomUUID()
       );
       expect(reqLogin.status, `${label} grant-request login`).toBe(403);
-      const issueLogin = await core.call(
+      const memberIssue = await core.call(
         'vault.grant-issue',
         {
           workspaceId,
@@ -1730,12 +1737,40 @@ describe('Server Policy restricts named Users across credentials and contexts', 
         },
         member.session
       );
-      expect(issueLogin.status, `${label} grant-issue login`).toBe(403);
+      expect(memberIssue.status, `${label} member grant-issue login`).toBe(403);
+      const administratorIssue = ok(
+        await core.call(
+          'vault.grant-issue',
+          {
+            workspaceId,
+            threadId: approved.threadId,
+            approvalRequestId: approved.approvalRequestId,
+          },
+          administrator.session
+        )
+      );
+      expect(administratorIssue.grantId).toBeTruthy();
       // Another unrestricted member still reads all four lists.
       for (const op of lists) {
         const reply = await core.call(op, { workspaceId }, owner.session);
         expect(reply.status, `${label} owner ${op}: ${reply.raw}`).toBe(200);
       }
+    };
+
+    const assertAdministratorIssueRestricted = async (
+      label: string,
+      approved: { readonly threadId: string; readonly approvalRequestId: string }
+    ) => {
+      const issueLogin = await core.call(
+        'vault.grant-issue',
+        {
+          workspaceId,
+          threadId: approved.threadId,
+          approvalRequestId: approved.approvalRequestId,
+        },
+        administrator.session
+      );
+      expect(issueLogin.status, `${label} administrator grant-issue login`).toBe(403);
     };
 
     // 1. Server-scoped prohibition naming only vault.admin.
@@ -1771,6 +1806,48 @@ describe('Server Policy restricts named Users across credentials and contexts', 
       await core.call('administration.configuration-apply', applyWorkspace, administrator.session)
     );
     await assertRestricted('workspace-vault-admin', approvedWorkspaceScope);
+
+    // 3. The eligible issuer is the administrator. Restrict that issuer and keep an equivalent approved request.
+    const denyAdminServer = serverUserProhibition(
+      'restrict-admin-vault-admin-server',
+      administrator.userId,
+      administrator.userId,
+      ['vault.admin']
+    );
+    const applyAdminServer = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [
+        ...document.statements.filter((entry: { id: string }) => entry.id !== denyWorkspace.id),
+        denyAdminServer,
+      ],
+    }));
+    ok(
+      await core.call('administration.configuration-apply', applyAdminServer, administrator.session)
+    );
+    await assertAdministratorIssueRestricted('server-admin-vault-admin', approvedAdminServer);
+
+    const denyAdminWorkspace = serverUserProhibition(
+      'restrict-admin-vault-admin-workspace',
+      administrator.userId,
+      administrator.userId,
+      ['vault.admin'],
+      { owner: { kind: 'workspace', workspaceId }, kind: 'workspace', id: workspaceId }
+    );
+    const applyAdminWorkspace = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [
+        ...document.statements.filter((entry: { id: string }) => entry.id !== denyAdminServer.id),
+        denyAdminWorkspace,
+      ],
+    }));
+    ok(
+      await core.call(
+        'administration.configuration-apply',
+        applyAdminWorkspace,
+        administrator.session
+      )
+    );
+    await assertAdministratorIssueRestricted('workspace-admin-vault-admin', approvedAdminWorkspace);
   });
 
   it('keeps a Server prohibition and a required gate in force after their authoring administrator loses the server-admin Token', async () => {
