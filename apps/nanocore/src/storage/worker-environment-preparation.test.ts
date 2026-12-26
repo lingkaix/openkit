@@ -65,7 +65,9 @@ describe('The preparation of a Worker environment', () => {
         id: 'agents/codex.agent.jsonc',
         kind: 'agent' as const,
         path: 'config/agents/codex.agent.jsonc',
+        exists: true,
         revision: expectedRevision,
+        updatedAt: null,
       },
       content: sampleAgentManifestJson(),
     }));
@@ -79,7 +81,10 @@ describe('The preparation of a Worker environment', () => {
         readonly spec: Record<string, unknown>;
         readonly settlementMeta: Record<string, unknown> | null;
         readonly lastStatus: {
+          readonly id: string;
+          readonly kind: 'image';
           readonly phase: 'succeeded';
+          readonly attempt: number;
           readonly result: { readonly digest: string };
         };
         readonly settledAt: string;
@@ -226,7 +231,13 @@ describe('The preparation of a Worker environment', () => {
       kind: 'image',
       spec: savedBinding!.spec,
       settlementMeta: savedBinding!.settlementMeta,
-      lastStatus: { phase: 'succeeded', result: { digest: IMAGE_DIGEST } },
+      lastStatus: {
+        id: savedBinding!.objectId,
+        kind: 'image',
+        phase: 'succeeded',
+        attempt: 1,
+        result: { digest: IMAGE_DIGEST },
+      },
       settledAt: new Date().toISOString(),
     });
 
@@ -351,7 +362,9 @@ describe('The preparation of a Worker environment', () => {
         id: 'agents/codex.agent.jsonc',
         kind: 'agent' as const,
         path: 'config/agents/codex.agent.jsonc',
+        exists: true,
         revision: expectedRevision,
+        updatedAt: null,
       },
       content: sampleAgentManifestJson(),
     }));
@@ -360,7 +373,9 @@ describe('The preparation of a Worker environment', () => {
         id: 'agents/codex.agent.jsonc',
         kind: 'agent' as const,
         path: 'config/agents/codex.agent.jsonc',
+        exists: true,
         revision: updatedRevision,
+        updatedAt: null,
       },
       diagnostics: [],
     }));
@@ -406,7 +421,7 @@ describe('The preparation of a Worker environment', () => {
       storageLayout: {
         family: SAMPLE_LAYOUT.family,
         gid: SAMPLE_LAYOUT.gid,
-        targets: SAMPLE_LAYOUT.targets,
+        targets: SAMPLE_LAYOUT.targets.map((target) => ({ ...target })),
         uid: SAMPLE_LAYOUT.uid,
         version: SAMPLE_LAYOUT.version,
         workingDirectory: SAMPLE_LAYOUT.workingDirectory,
@@ -587,6 +602,47 @@ describe('The preparation of a Worker environment', () => {
       outcome: 'completed',
       completedAt: new Date().toISOString(),
     });
+    const priorAttemptId = `att_${randomUUID()}`;
+    const priorQueueId = `sched_${randomUUID()}`;
+    const priorNow = new Date().toISOString();
+    fixture.core
+      .prepare(
+        `INSERT INTO scheduler_admission_entries (
+           backend_id, input_hash, queue_entry_id, request_id, trigger_actor_json,
+           server_admin_token_id, credential_ref_json, workspace_cwd, workspace_roots_json,
+           workspace_id, thread_id, turn_id, input_id, input_digest, requested_agent_id,
+           enqueued_at, status, schema_version
+         ) VALUES ('nanohost', ?, ?, ?, ?, NULL, NULL, '/workspace', '[]', ?, ?, ?, ?, ?, 'agent_codex_host', ?, 'dispatched', 1)`
+      )
+      .run(
+        'a'.repeat(64),
+        priorQueueId,
+        randomUUID(),
+        JSON.stringify({ kind: 'user', id: env.adminUserId }),
+        fixture.workspaceId,
+        workThreadId,
+        priorTurn.id,
+        `in_${priorTurn.id}`,
+        'b'.repeat(64),
+        priorNow
+      );
+    fixture.core
+      .prepare(
+        `INSERT INTO scheduler_execution_attempts (
+           attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
+           launch_id, input_ref, phase, disposition, created_at, schema_version
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 'accepted', ?, 1)`
+      )
+      .run(
+        priorAttemptId,
+        priorQueueId,
+        fixture.workspaceId,
+        workThreadId,
+        priorTurn.id,
+        launchId,
+        `aep_${priorTurn.id}`,
+        priorNow
+      );
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'join-participant',
       sandboxRuntimeId,
@@ -594,7 +650,7 @@ describe('The preparation of a Worker environment', () => {
       workspaceId: fixture.workspaceId,
       threadId: workThreadId,
       turnId: priorTurn.id,
-      attemptId: `att_${randomUUID()}`,
+      attemptId: priorAttemptId,
       launchId,
       agentId: 'agent_codex_host',
       principalId: env.adminUserId,
@@ -684,6 +740,7 @@ describe('The preparation of a Worker environment', () => {
       .asyncView()
       .readFile('agents/codex.agent.jsonc');
     const expectedRevision = initialConfigRead.file.revision;
+    if (!expectedRevision) throw new Error('Expected initial agent config revision.');
 
     const syncCredentialSpy = vi.fn(() => {
       throw new Error('SYNC_CREDENTIAL_READ_ON_MAIN_FORBIDDEN');
@@ -734,7 +791,13 @@ describe('The preparation of a Worker environment', () => {
               kind: 'image',
               spec: req.spec,
               settlementMeta: req.settlementMeta ?? null,
-              lastStatus: { phase: 'succeeded', attempt: 1, result: { digest: IMAGE_DIGEST } },
+              lastStatus: {
+                id: req.objectId,
+                kind: 'image',
+                phase: 'succeeded',
+                attempt: 1,
+                result: { digest: IMAGE_DIGEST },
+              },
               settledAt: new Date().toISOString(),
             });
             return {

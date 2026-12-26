@@ -722,8 +722,7 @@ function withdrawClosedSandboxesInCoreTx(
       (sandbox.lifecycleState === 'closing' ||
         sandbox.lifecycleState === 'lost' ||
         sandbox.lifecycleState === 'stopped' ||
-        sandbox.stopRequestId !== null ||
-        sandbox.wholeRetirementPinned !== 0);
+        sandbox.stopRequestId !== null);
     if (!shouldWithdraw) continue;
     const reply = applyNanoHostDesiredObjectsMutation(
       tx,

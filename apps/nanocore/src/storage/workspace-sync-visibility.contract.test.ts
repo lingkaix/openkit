@@ -2170,7 +2170,9 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     const { items } = ok(
       await core.call('worker-environment.list', { workspaceId }, administrator.session)
     );
-    const [{ storageRef, revision }] = items as { storageRef: string; revision: number }[];
+    const first = (items as { storageRef: string; revision: number }[])[0];
+    expect(first).toBeDefined();
+    const { storageRef, revision } = first!;
     const choice = {
       workerStorageChoice: {
         kind: 'selected' as const,

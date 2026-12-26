@@ -36,6 +36,20 @@
 		}
 	}
 
+	@oauth_metadata path /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /.well-known/oauth-authorization-server
+	handle @oauth_metadata {
+		reverse_proxy 127.0.0.1:{$OPENKIT_HTTP_PORT:4317} {
+			import nanocore_transport
+		}
+	}
+
+	header /oauth/authorize {
+		Content-Security-Policy "script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		Cache-Control no-store
+	}
+
 	handle /mcp {
 		reverse_proxy 127.0.0.1:{$OPENKIT_HTTP_PORT:4317} {
 			import nanocore_transport

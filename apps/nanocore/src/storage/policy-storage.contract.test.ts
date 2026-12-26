@@ -524,6 +524,53 @@ describe('Policy Tier 1 storage contracts', () => {
     ).rejects.toThrow();
   });
 
+  it('fails the list of a Workspace in one same way, whichever part of a decision is damaged', async () => {
+    const { dataRoot, workspaceDb, workspaceId, memberUserId } = setupCoreWithUserAndWorkspace(
+      'openkit-pol-contract-damaged-'
+    );
+    const decisionId = allocateEntityId('pd');
+    await recordProductPermissionDecision({
+      workspaceDb,
+      decisionId,
+      ownerScope: 'workspace',
+      workspaceId,
+      policyEngineVersion: 'nanocore-policy:v1',
+      policySnapshotId: 'snap-ws',
+      subjectSummary: { id: memberUserId },
+      action: 'workspace.read',
+      resourceSummary: { workspaceId },
+      contextSummary: {},
+      result: 'allow',
+      reasonCode: 'granted',
+      enforcementPoint: 'workspace.read@decide',
+    });
+    const list = () =>
+      listWorkspacePermissionDecisionsOffMain(dataRoot, workspaceId, {
+        kind: 'user',
+        userId: memberUserId,
+        isDeploymentAdministrator: false,
+      });
+    // The Thread of a decision is read from its context and subject before the whole record is checked.
+    for (const column of [
+      'context_summary_json',
+      'subject_summary_json',
+      'resource_summary_json',
+    ]) {
+      workspaceDb.sqlite
+        .prepare(`UPDATE permission_decisions SET ${column} = '{' WHERE decision_id = ?`)
+        .run(decisionId);
+      await expect(list(), column).rejects.toMatchObject({
+        name: 'ControlStoreWorkerError',
+        code: 'sql-failed',
+        commit: 'not-committed',
+      });
+      workspaceDb.sqlite
+        .prepare(`UPDATE permission_decisions SET ${column} = '{}' WHERE decision_id = ?`)
+        .run(decisionId);
+      expect(await list(), column).toHaveLength(1);
+    }
+  });
+
   it('keeps boot policy self-check idempotent and refuses contradictory state with recovery_required', async () => {
     const { coreDb } = setupCoreWithUserAndWorkspace('openkit-pol-contract-boot-');
     const kernel = loadBootPolicyKernel();

@@ -8,7 +8,7 @@ This directory decides whether a subject may do something now, and records that 
 - `action-conditions.ts` holds the human conditions on Actions. `resource-policy-*.ts` handle a request for access to a Workspace resource, its Review and its application.
 - `worker-lineage-authorizer.ts` ties a call of a Worker to the admission of its Turn.
 - `worker-environment-maintenance.ts` checks the author's current right to activate and the Server permission for one Agent. The author, authority and sole human subject are the same person. The action is `worker-environment.maintenance-apply`; the resource and lifetime anchor are the same Server Agent. `notAfter` is optional. The grant gives no ordinary access.
-- `permission-decisions.ts` and `policy-storage.ts` store decisions and their audit events. `retained-records-v1.ts` reads the stored form.
+- `permission-decisions.ts` and `policy-storage.ts` store decisions and their audit events. `retained-records-v1.ts` reads the stored form. `decision-rules.ts` compares the statements that a stored decision names with the present Policy, for an administrator.
 
 ## Rules
 

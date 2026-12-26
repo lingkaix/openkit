@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { type Core, disposeCores, ok, type Person } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
@@ -53,6 +54,9 @@ async function opened() {
 const list = (core: Core, { session }: Person) =>
   core.call('environment.snapshot-list', { workspaceId: seed.team.workspaceId }, session);
 
+const listOfTurn = (core: Core, turnId: string, { session }: Person) =>
+  core.call('environment.snapshot-list', { workspaceId: seed.team.workspaceId, turnId }, session);
+
 const read = (core: Core, snapshotId: string, { session }: Person) =>
   core.call(
     'environment.snapshot-read',
@@ -92,6 +96,12 @@ const answerOf = async (reply: ReturnType<typeof read>, snapshotId: string) => {
   return { status, body: JSON.parse(JSON.stringify(rest).replaceAll(snapshotId, 'record')) };
 };
 
+const recordPath = ({ dataRoot }: Core, { launchId, snapshotId }: EnvironmentRecord) =>
+  join(
+    ...[dataRoot, 'workspaces', seed.team.workspaceId, 'runtime', 'launches', launchId],
+    ...['aep-snapshots', `${snapshotId}.json`]
+  );
+
 async function expectMissing(core: Core, { snapshotId }: EnvironmentRecord, person: Person) {
   const missing = `aepsnap_${randomUUID()}`;
   expect(await answerOf(read(core, snapshotId, person), snapshotId)).toEqual(
@@ -127,9 +137,8 @@ it('keeps a damaged environment record to the people who may read its Thread', a
   const { core, host } = await opened();
   const shared = await run(core, host, startTask(core, workspaceId, owner));
   const own = await run(core, host, startPrivateTurn(core));
-  const { launchId, snapshotId } = own.record;
-  const launch = join(core.dataRoot, 'workspaces', workspaceId, 'runtime', 'launches', launchId);
-  const path = join(launch, 'aep-snapshots', `${snapshotId}.json`);
+  const { snapshotId } = own.record;
+  const path = recordPath(core, own.record);
   const { agentId: _agentId, ...damaged } = JSON.parse(await readFile(path, 'utf8'));
 
   await writeFile(path, JSON.stringify(damaged));
@@ -143,4 +152,29 @@ it('keeps a damaged environment record to the people who may read its Thread', a
     expect(await turnsIn(core, person)).toEqual([shared.turnId]);
     await expectMissing(core, own.record, person);
   }
+});
+
+it('gives the environment records of one run, whatever is wrong with the record of another', async () => {
+  const { workspaceId, owner, member } = seed.team;
+  const { core, host } = await opened();
+  const shared = await run(core, host, startTask(core, workspaceId, owner));
+  const other = await run(core, host, startTask(core, workspaceId, owner));
+  const own = await run(core, host, startPrivateTurn(core));
+
+  for (const person of [owner, member]) {
+    expect(ok(await listOfTurn(core, shared.turnId, person)).items).toEqual([shared.record]);
+  }
+  expect(ok(await listOfTurn(core, own.turnId, owner)).items).toEqual([own.record]);
+  // A run that a person may not see and a run that does not exist give one same answer.
+  for (const turnId of [own.turnId, allocateEntityId('tu')]) {
+    expect(ok(await listOfTurn(core, turnId, member))).toEqual({ items: [] });
+  }
+
+  const path = recordPath(core, other.record);
+  const { agentId: _agentId, ...damaged } = JSON.parse(await readFile(path, 'utf8'));
+  await writeFile(path, JSON.stringify(damaged));
+  expect((await list(core, member)).status).toBe(404);
+  expect(ok(await listOfTurn(core, shared.turnId, member)).items).toEqual([shared.record]);
+  // The damaged run itself says that its record cannot be read, never that there is none.
+  expect((await listOfTurn(core, other.turnId, member)).status).toBe(404);
 });

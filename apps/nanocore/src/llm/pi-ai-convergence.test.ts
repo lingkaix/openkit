@@ -141,7 +141,12 @@ it.each([
               },
             ];
     return new Response(
-      events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''),
+      events
+        .map((event) => {
+          const eventType = 'type' in event ? event.type : 'message';
+          return `event: ${eventType}\ndata: ${JSON.stringify(event)}\n\n`;
+        })
+        .join(''),
       { headers: { 'content-type': 'text/event-stream' } }
     );
   });

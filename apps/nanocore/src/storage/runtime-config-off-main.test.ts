@@ -343,9 +343,6 @@ describe('Serving configuration file operations execute off Main via the shared 
     const actor: Actor = {
       kind: 'local',
       userId: adminId,
-      role: 'admin',
-      displayName: 'Admin',
-      subjectId: adminId,
     };
     const syncListSpy = vi.spyOn(RuntimeConfigFileService.prototype, 'listFiles');
     const syncReadSpy = vi.spyOn(RuntimeConfigFileService.prototype, 'readFile');
@@ -378,29 +375,39 @@ describe('Serving configuration file operations execute off Main via the shared 
       dispatch: () => Promise.reject(new Error('Nothing is applied here.')),
     });
 
-    const readRes = await readTool.execute({
-      targetFamily: 'provider',
-      targetId: 'tool-provider',
-    });
+    const toolCtx = { callId: 'call_1', toolOccurrence: 1, signal: new AbortController().signal };
+    const readRes = await readTool.execute(
+      {
+        targetFamily: 'provider',
+        targetId: 'tool-provider',
+      },
+      toolCtx
+    );
     expect(readRes.isError).toBeFalsy();
     const parsedRead = JSON.parse((readRes.content[0] as { text: string }).text) as {
       expectedRevision: string;
     };
     expect(parsedRead.expectedRevision).toBeTruthy();
 
-    const proposeRes = await proposeTool.execute({
-      targetFamily: 'provider',
-      targetId: 'tool-provider',
-      expectedRevision: parsedRead.expectedRevision,
-      changes: { displayName: 'Tool Provider Renamed' },
-    });
+    const proposeRes = await proposeTool.execute(
+      {
+        targetFamily: 'provider',
+        targetId: 'tool-provider',
+        expectedRevision: parsedRead.expectedRevision,
+        changes: { displayName: 'Tool Provider Renamed' },
+      },
+      toolCtx
+    );
     expect(proposeRes.isError).toBeFalsy();
 
     // Also exercise Policy read and proposal through the same administration Tools.
-    const policyReadRes = await readTool.execute({
-      targetFamily: 'policy',
-      targetId: 'server',
-    });
+    const policyReadRes = await readTool.execute(
+      {
+        targetFamily: 'policy',
+        targetId: 'server',
+      },
+      toolCtx
+    );
     expect(policyReadRes.isError).toBeFalsy();
     const parsedPolicyRead = JSON.parse((policyReadRes.content[0] as { text: string }).text) as {
       expectedRevision: string;
@@ -414,15 +421,18 @@ describe('Serving configuration file operations execute off Main via the shared 
         memberUserIds: [adminId],
       },
       () =>
-        proposeTool.execute({
-          targetFamily: 'policy',
-          targetId: 'server',
-          expectedRevision: parsedPolicyRead.expectedRevision,
-          changes: {
-            proposed: { schemaVersion: 1, statements: [] },
-            rationale: 'Verify off-Main policy proposal',
+        proposeTool.execute(
+          {
+            targetFamily: 'policy',
+            targetId: 'server',
+            expectedRevision: parsedPolicyRead.expectedRevision,
+            changes: {
+              proposed: { schemaVersion: 1, statements: [] },
+              rationale: 'Verify off-Main policy proposal',
+            },
           },
-        })
+          toolCtx
+        )
     );
     expect(policyProposeRes.isError).toBeFalsy();
 

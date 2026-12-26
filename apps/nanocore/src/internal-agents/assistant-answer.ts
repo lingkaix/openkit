@@ -57,6 +57,8 @@ export interface AssistantQuestion {
   readonly systemPrompt: string;
   /** What the person asked, as the model shall read it. */
   readonly text: string;
+  /** Fresh non-persisted messages placed before conversation history on every call of this Turn. */
+  readonly prefixMessages?: readonly AgentMessage[] | undefined;
   readonly tools: readonly AgentTool[];
   /** Bounds of the run, when the chosen profile sets none. */
   readonly limits?: InternalAgentLoopInput['limits'] | undefined;
@@ -222,6 +224,8 @@ export async function answerWithModel(
           providerCredentialConfigured
         ),
       dispatcher,
+      getLiveProviderRegistry: () => runtimeConfig.current().providerRegistry,
+      providerCredentialAuthority: gateway.providerCredentialAuthority,
       resolveGatewayProvider,
       providerSubscriptionAccountManager,
       promptCacheScope: {
@@ -265,6 +269,9 @@ export async function answerWithModel(
       model,
       bounds: logicalModel.contract ?? { context: undefined, output: undefined },
       requiredMessages: [{ role: 'user', content: [{ type: 'text', text: question.text }] }],
+      ...(question.prefixMessages && question.prefixMessages.length > 0
+        ? { prefixMessages: question.prefixMessages }
+        : {}),
       profileId: profile?.id ?? null,
       limits: profile?.limits ?? question.limits ?? DEFAULT_LIMITS,
       signal,

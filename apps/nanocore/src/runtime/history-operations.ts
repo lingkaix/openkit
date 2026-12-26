@@ -132,6 +132,8 @@ export interface TurnRead {
   readonly filesKeptBy: TurnRow['stored']['fileInputsTurn'] | null;
   /** The traces of what this Turn was given of Knowledge, or null when it names no list. */
   readonly knowledgeTraces: TurnRow['stored']['knowledgeTraces'] | null;
+  /** Core-internal Knowledge maintenance frontier and waiting-tell state, or null when absent. */
+  readonly knowledgeMaintenance: TurnRow['stored']['knowledgeMaintenance'] | null;
   /** Whether that list is missing although the Turn says that it has one. */
   readonly isKnowledgeLost: boolean;
   readonly page: ItemPage;
@@ -383,6 +385,7 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
         captureCoverage: row.stored.captureCoverage ?? null,
         filesKeptBy: row.stored.fileInputsTurn ?? null,
         knowledgeTraces: row.stored.knowledgeTraces ?? null,
+        knowledgeMaintenance: row.stored.knowledgeMaintenance ?? null,
         isKnowledgeLost: losesKnowledge(row.stored),
         page: input.withItems
           ? listTurnItems(ctx.tx, input.owner, input.turnId, 0)

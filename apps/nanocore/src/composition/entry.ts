@@ -4,6 +4,7 @@ import { createAuditOperations } from '../audit-operations.js';
 import { isStartupInProgress } from '../bootstrap/readiness.js';
 import { createCallerOperationImplementations } from '../caller-operation-implementations.js';
 import { readOwnedWorkspace } from '../caller-workspace.js';
+import { createMcpOAuth } from '../mcp-oauth.js';
 import { registerRemoteMcpRoutes } from '../remote-mcp-routes.js';
 import { registerServiceRoutes } from '../service-routes.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -15,9 +16,11 @@ export function createEntryModule(
   search: readonly SearchSource[]
 ): CoreModule {
   const { dataRoot, mode } = services;
+  const oauth = createMcpOAuth(services);
   return {
     owner: 'Entry',
     operations: {
+      ...oauth.operations,
       ...createAppSearchOperation(search),
       ...createAttentionOperations(dataRoot, attention),
       ...createAuditOperations(dataRoot),
@@ -25,7 +28,8 @@ export function createEntryModule(
         readOwnedWorkspace(dataRoot, workspaceId, context)
       ),
     },
-    routes: (app) => {
+    routes: (app, auth) => {
+      oauth.routes(app, auth);
       registerServiceRoutes({
         app,
         mode,

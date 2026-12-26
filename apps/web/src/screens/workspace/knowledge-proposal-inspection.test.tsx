@@ -12,6 +12,7 @@ import { KnowledgeProposalReview } from './KnowledgeProposalRow';
 const workspaceId = allocateEntityId('ws');
 const source = {
   type: 'knowledge' as const,
+  ownerScope: { kind: 'workspace' as const, workspaceId },
   workspaceId,
   knowledgeProposalId: 'release',
   versionNumber: 1,

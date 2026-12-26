@@ -86,7 +86,7 @@ function images(host: OutsideHost) {
   ] as const) {
     const image = { ...host.image, digest, releaseIdentity: identity };
     host.imagesByReference.set(reference, image);
-    host.imagesByReference.set(digest, image);
+    host.images.set(digest, image);
   }
 }
 
