@@ -35,10 +35,35 @@ export const TurnStartWaitSchema = z
   .strict();
 export type TurnStartWait = z.infer<typeof TurnStartWaitSchema>;
 
+/** Counts cover every observed child. A larger sum than the list length means the list was cut. */
+const childCount = z.int().nonnegative();
+const ChildActivitySchema = z.union([
+  z.strictObject({ reporting: z.enum(['unsupported', 'unknown']) }),
+  z.strictObject({
+    reporting: z.enum(['complete', 'partial']),
+    counts: z.strictObject({
+      running: childCount,
+      ended: childCount,
+      failed: childCount,
+      unknown: childCount,
+    }),
+    children: z
+      .array(
+        z.strictObject({
+          state: z.enum(['running', 'ended', 'failed', 'unknown']),
+          firstObservedAt: z.iso.datetime().optional(),
+          lastObservedAt: z.iso.datetime().optional(),
+        })
+      )
+      .max(32),
+  }),
+]);
+
 /** Only the authorized App read can disclose a preparation result. */
 export const AppTurnReadProjectionSchema = z.intersection(
   StrictTurnReadProjectionSchema.extend({
     preparation: WorkerEnvironmentPreparationViewSchema.optional(),
+    childActivity: ChildActivitySchema.optional(),
     /** Live wait state while this Turn waits to start on an execution Host; nothing is stored. */
     startWait: TurnStartWaitSchema.optional(),
     /** The Worker is done, and Core repeats the write of its result until the storage takes it. */
