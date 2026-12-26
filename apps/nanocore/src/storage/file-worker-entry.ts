@@ -628,10 +628,10 @@ function syncWorkspaceConfigSync(input: {
   const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
   const wsRoot = workspaceLiveDir(input.dataRoot, workspaceId);
   assertCanonicalDirectory(wsRoot);
-  const { text } = readWorkspaceSettings(wsRoot);
-  if (sha256Hex(text) !== input.expectedBaseDigest)
+  const settings = readWorkspaceSettings(wsRoot);
+  if (sha256Hex(settings.text) !== input.expectedBaseDigest)
     return { synced: false, reason: 'base-changed' };
-  return { synced: true, changed: editWorkspaceSettings(wsRoot, input.edit) };
+  return { synced: true, changed: editWorkspaceSettings(settings, input.edit) };
 }
 
 /** Makes a directory, and makes each new entry on the way to it durable. */

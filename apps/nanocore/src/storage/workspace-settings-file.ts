@@ -24,9 +24,11 @@ export function readWorkspaceSettings(root: string) {
   return { directory, path, text, config };
 }
 
-/** Changes only the named settings, durably. Returns whether the file changed. */
-export function editWorkspaceSettings(root: string, edit: WorkspaceSettingsEdit): boolean {
-  const { directory, path, config } = readWorkspaceSettings(root);
+/** Changes only the named settings of the text that was read, durably. Returns whether it changed. */
+export function editWorkspaceSettings(
+  { directory, path, config }: ReturnType<typeof readWorkspaceSettings>,
+  edit: WorkspaceSettingsEdit
+): boolean {
   const { name = config.workspace.name, channels: choice } = edit;
   const { channels: stored, ...workspace } = config.workspace;
   const channels = choice ? (choice === 'off' ? choice : undefined) : stored;

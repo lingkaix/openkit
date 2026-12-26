@@ -308,10 +308,11 @@ export interface RuntimeConfigManager {
    */
   refusesChannels(workspaceId: string): boolean;
   /**
-   * Refuses Channels at once, before the settings are stored. It holds until the stored choice of the
-   * Workspace is published, by an update or by a reload.
+   * Refuses Channels at once, before the settings are stored. It holds until an update publishes the
+   * stored choice of the Workspace. After a failed update also a reload settles it, if it began to read
+   * the files after the failure.
    */
-  blockChannels(workspaceId: string): void;
+  blockChannels(workspaceId: string, until: 'published' | 'reloaded'): void;
   /** Whether such a refusal stands now. A restore keeps it, because the present file may lack it. */
   isBlockingChannels(workspaceId: string): boolean;
   /** Publishes the stored choice of a Workspace about Channels and no other saved edit. */
@@ -858,7 +859,7 @@ export function createRuntimeConfigManager(
   }
 
   /** Workspaces that refuse Channels although their loaded settings do not say so yet. */
-  const channelsBlocked = new Set<string>();
+  const channelsBlocked = new Map<string, { readonly until: 'published' | 'reloaded' }>();
 
   return {
     current: () => current,
@@ -870,8 +871,8 @@ export function createRuntimeConfigManager(
         !loaded || loaded.config.workspace.channels === 'off' || channelsBlocked.has(workspaceId)
       );
     },
-    blockChannels: (workspaceId) => {
-      channelsBlocked.add(workspaceId);
+    blockChannels: (workspaceId, until) => {
+      channelsBlocked.set(workspaceId, { until });
     },
     isBlockingChannels: (workspaceId) => channelsBlocked.has(workspaceId),
     publishWorkspaceChannels: async (workspaceId, choice) => {
@@ -1158,9 +1159,11 @@ export function createRuntimeConfigManager(
           // read carries it. Every installation is one synchronous step, so an installation that
           // answers is never replaced by a tree that ended before it.
           if (outcome === READ_AGAIN) continue;
-          // From here the files that were just read decide about these Workspaces.
+          // The files that were just read decide about these refusals, and not about a later one.
           if (outcome.status === 'applied')
-            for (const workspaceId of blockedBeforeRead) channelsBlocked.delete(workspaceId);
+            for (const [workspaceId, block] of blockedBeforeRead)
+              if (block.until === 'reloaded' && channelsBlocked.get(workspaceId) === block)
+                channelsBlocked.delete(workspaceId);
           return outcome;
         }
       } catch (error) {

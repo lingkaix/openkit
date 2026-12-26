@@ -8,7 +8,11 @@ import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { StoredWorkspaceV1Schema } from './retained-work-metadata-v1.js';
 import type { WorkspaceCopy, WorkspaceRecords, WorkspaceRestore } from './workspace-copy.js';
-import { editWorkspaceSettings, refusesChannels } from './workspace-settings-file.js';
+import {
+  editWorkspaceSettings,
+  readWorkspaceSettings,
+  refusesChannels,
+} from './workspace-settings-file.js';
 
 const SETTINGS = 'config/workspace.jsonc';
 const DATA_SOURCES = 'config/data-sources.jsonc';
@@ -30,7 +34,7 @@ function keepChannelRefusal({
   restoredBy,
 }: WorkspaceRestore): void {
   if (!channelsBlocked && !refusesChannels(liveRoot)) return;
-  if (!editWorkspaceSettings(copy.root, { channels: 'off' })) return;
+  if (!editWorkspaceSettings(readWorkspaceSettings(copy.root), { channels: 'off' })) return;
   appendAuditEvent(
     copy.tx,
     prepareAuditEvent({

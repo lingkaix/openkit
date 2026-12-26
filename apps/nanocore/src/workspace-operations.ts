@@ -802,8 +802,8 @@ export function createWorkspaceOperations(
               access: 'write',
               signal: context.signal,
             });
-            const block = () => {
-              if (channels === 'off') runtimeConfig.blockChannels(workspaceId);
+            const block = (until: 'published' | 'reloaded') => {
+              if (channels === 'off') runtimeConfig.blockChannels(workspaceId, until);
             };
             const write = client.write(
               target,
@@ -824,7 +824,7 @@ export function createWorkspaceOperations(
             );
             const committed = await write.catch((error: unknown) => {
               // Unless storage refused the update, nobody knows whether it was stored.
-              if (!(error instanceof StorageOperationRefusalError)) block();
+              if (!(error instanceof StorageOperationRefusalError)) block('reloaded');
               throw error;
             });
             // workspace.jsonc is the single owner of editable names (review2-n1-4f0842d45 A1/B2, S-5):
@@ -843,7 +843,7 @@ export function createWorkspaceOperations(
                 }
               } else {
                 // A refusal holds from here on, also when one of the next steps fails.
-                block();
+                block('published');
                 try {
                   const expectedBaseDigest = committed.value.baseConfigDigest;
                   if (!expectedBaseDigest) {
@@ -901,6 +901,7 @@ export function createWorkspaceOperations(
                         confirm: {
                           workspaceId,
                           requestId,
+                          ...(channels !== undefined ? { channels } : {}),
                         },
                       },
                       { signal: context.signal }
@@ -914,7 +915,7 @@ export function createWorkspaceOperations(
                     );
                   }
                 } catch (error) {
-                  block();
+                  block('reloaded');
                   throw error;
                 }
                 if (name !== undefined)

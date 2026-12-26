@@ -1337,6 +1337,7 @@ const changesSettings = ({
 const WorkspaceRecordUpdateConfirmPayloadSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   requestId: RequestIdSchema,
+  channels: z.enum(['on', 'off']).optional(),
 });
 
 /**
@@ -4753,7 +4754,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           resourceRevision: row.revision + 1,
           severity: 'info',
           summary: input.update.channels
-            ? `Workspace metadata updated. Channels are ${input.update.channels === 'off' ? 'refused' : 'allowed'}.`
+            ? `Workspace update requested: ${input.update.channels === 'off' ? 'refuse' : 'allow'} Channels.`
             : 'Workspace metadata updated.',
         })
       );
@@ -4861,7 +4862,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           resource,
           ...(prior.resourceRevision !== null ? { resourceRevision: prior.resourceRevision } : {}),
           severity: 'info',
-          summary: 'Workspace settings synchronized.',
+          summary: input.confirm.channels
+            ? `Workspace settings synchronized. Channels are ${input.confirm.channels === 'off' ? 'refused' : 'allowed'}.`
+            : 'Workspace settings synchronized.',
         })
       );
       return { recorded: true };
