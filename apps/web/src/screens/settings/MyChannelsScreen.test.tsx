@@ -4,34 +4,37 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
 import { surfaceById } from '../../app/surfaces';
 import { accountAdmissionKey, accountChannelsKey, useAccountMutation } from '../account/session';
 import { MyChannelsScreen } from './MyChannelsScreen';
 import {
-  buildConnectionLabels,
-  buildWorkspaceLabels,
+  analyzeOutsideValue,
+  buildDisplayIndex,
   type ChannelConnectionRecord,
   type ChannelInventory,
   type ChannelProgramRecord,
   type ChannelRecord,
-  formatInsideTarget,
 } from './my-channels-model';
 
 const USER_ID = allocateEntityId('usr');
 const OTHER_USER_ID = allocateEntityId('usr');
 const WS_ALPHA = allocateEntityId('ws');
 const WS_BETA = allocateEntityId('ws');
-const WS_GAMMA = allocateEntityId('ws');
-const NOW_ISO = '2026-12-26T08:00:00.000Z';
-const EXPIRES_FAR = '2027-12-26T08:00:00.000Z';
-const EXPIRES_SOON = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString();
+const WS_MISSING = allocateEntityId('ws');
+const THREAD_ID = allocateEntityId('th');
 
-const ONE_TIME_KEY = 'okch_FAKE_one_time_program_key_9012';
-const ONE_TIME_CODE = 'okc_FAKE_one_time_code_789012';
-const OUTGOING_CODE = 'okc_FAKE_outgoing_code_543210';
+const T1 = '2026-12-26T08:00:00.000Z';
+const T2 = '2026-12-26T08:01:00.000Z';
+const EXPIRES_WAITING = '2026-12-26T08:10:00.000Z';
+const EXPIRES_OPEN = '2027-12-26T08:00:00.000Z';
+
+const SECRET_KEY_1 = 'chkey_test_fixture_alpha_1111';
+const SECRET_KEY_2 = 'chkey_test_fixture_beta_2222';
+const SECRET_CODE_1 = 'chcode_test_fixture_gamma_3333';
+const TYPED_CODE = 'chcode_test_fixture_typed_4444';
 
 const PROGRAMS: ChannelProgramRecord[] = [
   { id: 'own', name: 'Own program', fields: [] },
@@ -42,7 +45,7 @@ const PROGRAMS: ChannelProgramRecord[] = [
   },
 ];
 
-const OWN_CONNECTION: ChannelConnectionRecord = {
+const OWN_CONN: ChannelConnectionRecord = {
   id: 'conn_own_1',
   name: 'Signal bridge',
   program: 'own',
@@ -53,11 +56,25 @@ const OWN_CONNECTION: ChannelConnectionRecord = {
   input: true,
   account: 'bridge-acct-1',
   problem: null,
-  lastRequestAt: NOW_ISO,
+  lastRequestAt: T1,
 };
 
-const OWN_SEND_ONLY_CONNECTION: ChannelConnectionRecord = {
-  id: 'conn_mail_1',
+const SECOND_CONN: ChannelConnectionRecord = {
+  id: 'conn_own_2',
+  name: 'Backup bridge',
+  program: 'own',
+  owner: { kind: 'user', id: USER_ID },
+  enabled: true,
+  canManage: true,
+  ready: true,
+  input: true,
+  account: 'bridge-acct-2',
+  problem: null,
+  lastRequestAt: T1,
+};
+
+const SEND_ONLY_CONN: ChannelConnectionRecord = {
+  id: 'conn_send_1',
   name: 'Alert bridge',
   program: 'own',
   owner: { kind: 'user', id: USER_ID },
@@ -70,61 +87,62 @@ const OWN_SEND_ONLY_CONNECTION: ChannelConnectionRecord = {
   lastRequestAt: null,
 };
 
-const SERVER_DISCORD_CONNECTION: ChannelConnectionRecord = {
-  id: 'conn_srv_1',
-  name: 'Team Discord',
-  program: 'discord',
-  owner: { kind: 'server' },
-  enabled: true,
-  canManage: false,
-  ready: true,
-  input: true,
-  account: null,
-  problem: null,
-  lastRequestAt: null,
-};
-
 const OPEN_CHANNEL: ChannelRecord = {
   id: 'ch_open_1',
-  connection: OWN_CONNECTION.id,
+  connection: OWN_CONN.id,
   inside: { kind: 'inbox', workspaces: null },
   outside: { place: 'dm:42', sender: 'alex' },
   state: 'open',
-  since: NOW_ISO,
-  expiresAt: EXPIRES_FAR,
+  since: T1,
+  expiresAt: EXPIRES_OPEN,
   problem: null,
 };
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((done, fail) => {
-    resolve = done;
-    reject = fail;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+function baseInventory(overrides: Partial<ChannelInventory> = {}): ChannelInventory {
+  return {
+    channels: [],
+    connections: [OWN_CONN],
+    connectionOwners: [{ kind: 'user', id: USER_ID }],
+    programs: PROGRAMS,
+    ...overrides,
+  };
 }
 
 function makeClient(
   options: {
     readonly inventory?: ChannelInventory;
     readonly userId?: string;
-    readonly meta?: () => Promise<unknown>;
     readonly overrides?: Partial<CoreClient['operations']>;
   } = {}
 ): CoreClient {
   const userId = options.userId ?? USER_ID;
-  const defaultInventory: ChannelInventory = options.inventory ?? {
-    channels: [],
-    connections: [],
-    connectionOwners: [{ kind: 'user', id: userId }],
-    programs: PROGRAMS,
-  };
+  const inv = options.inventory ?? baseInventory();
   return {
-    auth: { email: { signOut: vi.fn().mockResolvedValue({}) } },
-    core: { meta: options.meta ?? vi.fn().mockResolvedValue({}) },
+    auth: {
+      email: {
+        signIn: vi.fn().mockResolvedValue({}),
+        signOut: vi.fn().mockResolvedValue({}),
+        signUp: vi.fn().mockResolvedValue({}),
+        getSession: vi.fn().mockResolvedValue({ user: { id: userId, name: 'Test User' } }),
+      },
+    },
+    core: { meta: vi.fn().mockResolvedValue({}) },
     operations: {
-      'workspace.list': vi.fn().mockResolvedValue({ items: [] }),
+      'workspace.list': vi.fn().mockResolvedValue({
+        items: [
+          { workspace: { id: WS_ALPHA, name: 'Engineering', kind: 'general', status: 'active' } },
+        ],
+      }),
       'caller.read': vi.fn().mockResolvedValue({
         userId,
         credential: { kind: 'local', scope: null },
@@ -133,30 +151,31 @@ function makeClient(
       'conversation.targets': vi
         .fn()
         .mockRejectedValue(new ApiCallError(403, 'Not used in Part A')),
-      'channel.list': vi.fn().mockResolvedValue(defaultInventory),
+      'channel.list': vi.fn().mockResolvedValue(inv),
       'channel.open': vi.fn().mockResolvedValue({
         channel: {
           ...OPEN_CHANNEL,
           id: 'ch_new_1',
           outside: null,
           state: 'waiting',
-          expiresAt: null,
+          since: T1,
+          expiresAt: EXPIRES_WAITING,
         },
-        code: ONE_TIME_CODE,
+        code: SECRET_CODE_1,
       }),
       'channel.confirm': vi.fn().mockResolvedValue(OPEN_CHANNEL),
       'channel.update': vi.fn().mockResolvedValue({ channel: OPEN_CHANNEL, code: null }),
       'channel.close': vi.fn().mockResolvedValue({ id: OPEN_CHANNEL.id }),
       'channel.connection-add': vi.fn().mockResolvedValue({
-        connection: OWN_CONNECTION,
-        key: ONE_TIME_KEY,
+        connection: { ...OWN_CONN, id: 'conn_added_1', name: 'New bridge' },
+        key: SECRET_KEY_1,
       }),
       'channel.connection-update': vi.fn().mockResolvedValue({
-        connection: OWN_CONNECTION,
-        key: null,
+        connection: OWN_CONN,
+        key: SECRET_KEY_2,
       }),
-      'channel.connection-retry': vi.fn().mockResolvedValue(OWN_CONNECTION),
-      'channel.connection-remove': vi.fn().mockResolvedValue({ id: OWN_CONNECTION.id }),
+      'channel.connection-retry': vi.fn().mockResolvedValue(OWN_CONN),
+      'channel.connection-remove': vi.fn().mockResolvedValue({ id: OWN_CONN.id }),
       ...options.overrides,
     },
   } as unknown as CoreClient;
@@ -192,20 +211,35 @@ function renderScreen(
   return { ...view, queryClient };
 }
 
-async function selectPickerOption(
-  user: ReturnType<typeof userEvent.setup>,
-  container: HTMLElement,
-  label: string,
-  optionLabel: string | RegExp
-) {
-  const trigger = within(container).getByRole('button', { name: new RegExp(label) });
-  await user.click(trigger);
-  const listbox = await screen.findByRole('listbox');
-  await user.click(within(listbox).getByRole('option', { name: optionLabel }));
+function assertNoSecretInCaches(queryClient: QueryClient, secrets: readonly string[]) {
+  const qDump = JSON.stringify(
+    queryClient
+      .getQueryCache()
+      .getAll()
+      .map((q) => ({ key: q.queryKey, data: q.state.data }))
+  );
+  const mDump = JSON.stringify(
+    queryClient
+      .getMutationCache()
+      .getAll()
+      .map((m) => ({
+        key: m.options.mutationKey,
+        variables: m.state.variables,
+        data: m.state.data,
+      }))
+  );
+  for (const secret of secrets) {
+    expect(qDump).not.toContain(secret);
+    expect(mDump).not.toContain(secret);
+  }
 }
 
-describe('My channels screen (Part A inbox)', () => {
-  it('registers My channels as a Tier A user settings surface, offers inbox only with zero Thread reads, and has zero axe violations', async () => {
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('My channels screen (inbox)', () => {
+  it('registers Tier A surface, offers inbox only with zero Thread reads, shows Close only for agent channels, and has zero axe violations', async () => {
     expect(surfaceById('channels')).toMatchObject({
       id: 'channels',
       title: 'My channels',
@@ -215,21 +249,32 @@ describe('My channels screen (Part A inbox)', () => {
     });
 
     const user = userEvent.setup();
+    const agentChannel: ChannelRecord = {
+      id: 'ch_agent_1',
+      connection: OWN_CONN.id,
+      inside: { kind: 'agent', workspace: WS_ALPHA, thread: THREAD_ID, target: 'agent_pi' },
+      outside: { place: 'dm:9', sender: 'sam' },
+      state: 'open',
+      since: T1,
+      expiresAt: EXPIRES_OPEN,
+      problem: null,
+    };
     const client = makeClient({
-      inventory: {
-        channels: [],
-        connections: [OWN_CONNECTION],
-        connectionOwners: [{ kind: 'user', id: USER_ID }],
-        programs: PROGRAMS,
-      },
+      inventory: baseInventory({ channels: [agentChannel], connections: [OWN_CONN] }),
     });
     const view = renderScreen(client);
 
-    expect(await screen.findByRole('heading', { level: 1, name: 'My channels' })).toBeVisible();
-    expect(await screen.findByText('No channels yet')).toBeVisible();
-    await user.click(screen.getAllByRole('button', { name: 'Open channel' })[0]!);
+    expect(
+      await screen.findByText(/Connected to an agent\. Only closing this channel/i)
+    ).toBeVisible();
+    expect(screen.getByRole('heading', { level: 1, name: 'My channels' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Close channel' })).toBeEnabled();
+    expect(
+      screen.queryByRole('button', { name: /More actions for Signal bridge/i })
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Open channel' }));
     const dialog = await screen.findByRole('dialog', { name: 'Open channel' });
-    // Part A offers inbox only — never an agent/Thread target or thread.list read.
     expect(within(dialog).queryByRole('radio', { name: /Agent/i })).not.toBeInTheDocument();
     expect(client.operations['thread.list']).not.toHaveBeenCalled();
     expect(client.operations['conversation.targets']).not.toHaveBeenCalled();
@@ -237,8 +282,861 @@ describe('My channels screen (Part A inbox)', () => {
     expect(await axe(view.container)).toHaveNoViolations();
   });
 
-  it('distinguishes 401 Sign in required from 403 Access denied and 503 load failure with Try again', async () => {
-    const signedOutClient = makeClient({
+  it('Test 1: unknown outcome (500 and 408) locks the whole page across dismiss, leave, return, and failed list; only Close can be sent; a fresh list restores actions', async () => {
+    const user = userEvent.setup();
+    let failLists = false;
+    const inv = baseInventory({ channels: [OPEN_CHANNEL], connections: [OWN_CONN, SECOND_CONN] });
+    const listMock = vi.fn(async () => {
+      if (failLists) throw new ApiCallError(503, 'Unavailable');
+      return inv;
+    });
+    const addMock = vi.fn().mockRejectedValueOnce(new ApiCallError(408, 'Request Timeout'));
+    const openMock = vi.fn().mockRejectedValueOnce(new ApiCallError(500, 'Gateway Error'));
+    const keyMock = vi.fn().mockRejectedValueOnce(new ApiCallError(500, 'Gateway Error'));
+    const updateMock = vi.fn().mockRejectedValueOnce(new ApiCallError(500, 'Gateway Error'));
+    const closeMock = vi.fn().mockResolvedValue({ id: OPEN_CHANNEL.id });
+
+    const client = makeClient({
+      overrides: {
+        'channel.list': listMock,
+        'channel.connection-add': addMock,
+        'channel.open': openMock,
+        'channel.connection-update': keyMock,
+        'channel.update': updateMock,
+        'channel.close': closeMock,
+      },
+    });
+    const first = renderScreen(client);
+    const { queryClient } = first;
+
+    await screen.findByText('dm:42');
+
+    // 1A: Add returns 408 (unknown outcome) while post-settlement list fails (503).
+    failLists = true;
+    await user.click(screen.getByRole('button', { name: 'Add connection' }));
+    const addDialog = await screen.findByRole('dialog', { name: 'Add connection' });
+    await user.type(within(addDialog).getByLabelText('Name'), 'My bridge');
+    await user.click(within(addDialog).getByRole('button', { name: 'Add connection' }));
+
+    expect(
+      await within(addDialog).findByText(/Couldn't confirm whether this completed/i)
+    ).toBeVisible();
+    expect(within(addDialog).getByRole('button', { name: 'Add connection' })).toBeDisabled();
+
+    // Dismiss dialog, leave page (unmount), and return (remount) while list STILL fails.
+    await user.click(within(addDialog).getByRole('button', { name: 'Cancel' }));
+    first.unmount();
+
+    const second = renderScreen(client, { queryClient });
+    await screen.findByText(/Actions except closing a channel are paused/i);
+
+    // Every non-close action (Add, Open, Replace key, Move, Pause) is blocked by the page lock.
+    expect(screen.getByRole('button', { name: 'Add connection' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Open channel' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'Connection actions for Signal bridge' }));
+    expect(await screen.findByRole('menuitem', { name: 'Replace key' })).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
+    await user.keyboard('{Escape}');
+
+    await user.click(screen.getByRole('button', { name: 'More actions for Signal bridge' }));
+    expect(await screen.findByRole('menuitem', { name: 'Pause' })).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
+    expect(screen.getByRole('menuitem', { name: 'Move or start again' })).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
+
+    // ONLY Close channel passes the lock!
+    const closeItem = screen.getByRole('menuitem', { name: 'Close channel' });
+    expect(closeItem).not.toHaveAttribute('aria-disabled', 'true');
+    await user.click(closeItem);
+    const closeDialog = await screen.findByRole('dialog', { name: 'Close channel?' });
+    await user.click(within(closeDialog).getByRole('button', { name: 'Close channel' }));
+    await waitFor(() =>
+      expect(closeMock).toHaveBeenCalledWith({ id: OPEN_CHANNEL.id }, expect.any(Object))
+    );
+
+    // Still locked while list fails; a fresh successful list restores every action.
+    failLists = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Add connection' })).toBeEnabled()
+    );
+    expect(screen.getByRole('button', { name: 'Open channel' })).toBeEnabled();
+
+    // Verify Open, Replace key, and Move also close the page lock on 500 until a fresh list succeeds.
+    for (const action of ['open', 'key', 'move'] as const) {
+      failLists = true;
+      if (action === 'open') {
+        await user.click(screen.getByRole('button', { name: 'Open channel' }));
+        const d = await screen.findByRole('dialog', { name: 'Open channel' });
+        await user.click(within(d).getByRole('radio', { name: 'Signal bridge' }));
+        await user.click(within(d).getByRole('button', { name: 'Start confirmation' }));
+        expect(
+          await within(d).findByText(/Couldn't confirm whether this completed/i)
+        ).toBeVisible();
+        await user.click(within(d).getByRole('button', { name: 'Cancel' }));
+      } else if (action === 'key') {
+        await user.click(
+          screen.getByRole('button', { name: 'Connection actions for Signal bridge' })
+        );
+        await user.click(await screen.findByRole('menuitem', { name: 'Replace key' }));
+        const d = await screen.findByRole('dialog', { name: 'Replace connection key?' });
+        await user.click(within(d).getByRole('button', { name: 'Replace key' }));
+        expect(
+          await within(d).findByText(/Couldn't confirm whether this completed/i)
+        ).toBeVisible();
+        await user.click(within(d).getByRole('button', { name: 'Cancel' }));
+      } else {
+        await user.click(screen.getByRole('button', { name: 'More actions for Signal bridge' }));
+        await user.click(await screen.findByRole('menuitem', { name: 'Move or start again' }));
+        const d = await screen.findByRole('dialog', { name: 'Move or start confirmation again' });
+        await user.click(within(d).getByRole('button', { name: 'Start confirmation' }));
+        expect(
+          await within(d).findByText(/Couldn't confirm whether this completed/i)
+        ).toBeVisible();
+        await user.click(within(d).getByRole('button', { name: 'Cancel' }));
+      }
+      expect(screen.getByRole('button', { name: 'Add connection' })).toBeDisabled();
+      failLists = false;
+      await user.click(screen.getByRole('button', { name: 'Try again' }));
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'Add connection' })).toBeEnabled()
+      );
+    }
+
+    expect(addMock).toHaveBeenCalledTimes(1);
+    expect(openMock).toHaveBeenCalledTimes(1);
+    expect(keyMock).toHaveBeenCalledTimes(1);
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    second.unmount();
+  });
+
+  it('stops stale sends when dialog basis changes, keeps non-secret input, drops typed codes on Review again/refusal, ignores lastRequestAt, and lets Close ignore readiness/account', async () => {
+    const user = userEvent.setup();
+    const waitingSendOnly: ChannelRecord = {
+      id: 'ch_send_wait',
+      connection: SEND_ONLY_CONN.id,
+      inside: { kind: 'inbox', workspaces: null },
+      outside: { place: 'ops@example.com', sender: 'ops@example.com' },
+      state: 'waiting',
+      since: T1,
+      expiresAt: EXPIRES_WAITING,
+      problem: null,
+    };
+    let currentInv = baseInventory({
+      channels: [OPEN_CHANNEL, waitingSendOnly],
+      connections: [OWN_CONN, SECOND_CONN, SEND_ONLY_CONN],
+    });
+    const updateConnMock = vi.fn().mockResolvedValue({ connection: OWN_CONN, key: null });
+    const updateChMock = vi.fn().mockResolvedValue({ channel: OPEN_CHANNEL, code: null });
+    const openChMock = vi.fn().mockResolvedValue({ channel: waitingSendOnly, code: null });
+    const confirmMock = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiCallError(400, 'Code did not match.'))
+      .mockResolvedValue({ ...waitingSendOnly, state: 'open' });
+    const closeMock = vi.fn().mockResolvedValue({ id: OPEN_CHANNEL.id });
+
+    const client = makeClient({
+      overrides: {
+        'channel.list': vi.fn(async () => currentInv),
+        'channel.connection-update': updateConnMock,
+        'channel.update': updateChMock,
+        'channel.open': openChMock,
+        'channel.confirm': confirmMock,
+        'channel.close': closeMock,
+      },
+    });
+    const { queryClient } = renderScreen(client);
+    await screen.findByText('dm:42');
+
+    // 2A: New lastRequestAt does NOT block Edit connection.
+    await user.click(screen.getByRole('button', { name: 'Connection actions for Signal bridge' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Edit settings' }));
+    const editDialog = await screen.findByRole('dialog', { name: 'Edit connection' });
+    const nameInput = within(editDialog).getByLabelText('Name');
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Signal bridge updated');
+
+    currentInv = {
+      ...currentInv,
+      connections: currentInv.connections.map((c) =>
+        c.id === OWN_CONN.id ? { ...c, lastRequestAt: T2, problem: 'Transient note' } : c
+      ),
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
+    });
+    expect(
+      within(editDialog).queryByText(/changed while you were looking/i)
+    ).not.toBeInTheDocument();
+    await user.click(within(editDialog).getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(updateConnMock).toHaveBeenCalledTimes(1));
+
+    // 2B: Move opened on A; Channel moves to B -> blocks with "This changed while you were looking",
+    // Review again requires a fresh connection choice so A is never submitted blindly.
+    await user.click(screen.getByRole('button', { name: 'More actions for Signal bridge' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Move or start again' }));
+    const moveDialog = await screen.findByRole('dialog', {
+      name: 'Move or start confirmation again',
+    });
+    currentInv = {
+      ...currentInv,
+      channels: currentInv.channels.map((ch) =>
+        ch.id === OPEN_CHANNEL.id ? { ...ch, connection: SECOND_CONN.id, since: T2 } : ch
+      ),
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
+    });
+    expect(
+      await within(moveDialog).findByText(/This changed while you were looking/i)
+    ).toBeVisible();
+    expect(within(moveDialog).getByRole('button', { name: 'Start confirmation' })).toBeDisabled();
+    await user.click(within(moveDialog).getByRole('button', { name: 'Review again' }));
+    // After Review again, stale connection A was cleared so user must pick explicitly.
+    expect(within(moveDialog).getByRole('button', { name: 'Start confirmation' })).toBeDisabled();
+    expect(updateChMock).not.toHaveBeenCalled();
+    await user.click(within(moveDialog).getByRole('button', { name: 'Cancel' }));
+
+    // 2C: Open dialog basis includes ready and account; account change blocks.
+    await user.click(screen.getByRole('button', { name: 'Open channel' }));
+    const openDialog = await screen.findByRole('dialog', { name: 'Open channel' });
+    await user.click(within(openDialog).getByRole('radio', { name: 'Signal bridge' }));
+    currentInv = {
+      ...currentInv,
+      connections: currentInv.connections.map((c) =>
+        c.id === OWN_CONN.id ? { ...c, account: 'other-account-99' } : c
+      ),
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
+    });
+    expect(
+      await within(openDialog).findByText(/This changed while you were looking/i)
+    ).toBeVisible();
+    expect(within(openDialog).getByRole('button', { name: 'Start confirmation' })).toBeDisabled();
+    expect(openChMock).not.toHaveBeenCalled();
+    await user.click(within(openDialog).getByRole('button', { name: 'Cancel' }));
+
+    // 2D: Add dialog basis includes connectionOwners; changing owners blocks;
+    // in-flight draft is frozen, and a 400 refusal retains non-secret input.
+    const heldAddRefusal = deferred<{ connection: ChannelConnectionRecord; key: string }>();
+    const addRefusalMock = vi.fn(() => heldAddRefusal.promise);
+    (client.operations as Record<string, unknown>)['channel.connection-add'] = addRefusalMock;
+
+    await user.click(screen.getByRole('button', { name: 'Add connection' }));
+    const addDialog = await screen.findByRole('dialog', { name: 'Add connection' });
+    await user.type(within(addDialog).getByLabelText('Name'), 'Kept draft name');
+    currentInv = {
+      ...currentInv,
+      connectionOwners: [{ kind: 'user', id: USER_ID }, { kind: 'server' }],
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
+    });
+    expect(
+      await within(addDialog).findByText(/This changed while you were looking/i)
+    ).toBeVisible();
+    expect(within(addDialog).getByLabelText('Name')).toHaveValue('Kept draft name');
+
+    await user.click(within(addDialog).getByRole('button', { name: 'Review again' }));
+    await user.click(within(addDialog).getByRole('button', { name: 'Add connection' }));
+    // Draft stays open and frozen while operation runs.
+    await waitFor(() => expect(addRefusalMock).toHaveBeenCalledTimes(1));
+    expect(within(addDialog).getByLabelText('Name')).toBeDisabled();
+    expect(within(addDialog).getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    await act(async () => {
+      heldAddRefusal.reject(new ApiCallError(400, 'Name already exists.'));
+      await Promise.resolve();
+    });
+    expect(await within(addDialog).findByText('Name already exists.')).toBeVisible();
+    expect(within(addDialog).getByLabelText('Name')).toHaveValue('Kept draft name');
+    await user.click(within(addDialog).getByRole('button', { name: 'Cancel' }));
+
+    // 2D-ii: Withdrawn management rights (canManage: false) makes Edit dialog unavailable with 0 updates.
+    await user.click(screen.getByRole('button', { name: 'Connection actions for Signal bridge' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Edit settings' }));
+    const editRightsDialog = await screen.findByRole('dialog', { name: 'Edit connection' });
+    currentInv = {
+      ...currentInv,
+      connections: currentInv.connections.map((c) =>
+        c.id === OWN_CONN.id ? { ...c, canManage: false } : c
+      ),
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
+    });
+    expect(await within(editRightsDialog).findByText(/no longer available/i)).toBeVisible();
+    expect(
+      within(editRightsDialog).queryByRole('button', { name: 'Save changes' })
+    ).not.toBeInTheDocument();
+    expect(updateConnMock).toHaveBeenCalledTimes(1);
+    await user.click(within(editRightsDialog).getByRole('button', { name: 'Cancel' }));
+
+    // 2E: Typed code never goes into Review again and never stays after a 400 refusal.
+    await user.click(screen.getByRole('button', { name: 'Enter confirmation code' }));
+    const codeDialog = await screen.findByRole('dialog', { name: 'Enter confirmation code' });
+    await user.type(within(codeDialog).getByLabelText('Confirmation code'), TYPED_CODE);
+    assertNoSecretInCaches(queryClient, [TYPED_CODE]);
+    // 400 refusal keeps dialog open, shows error, and clears the secret code input.
+    await user.click(within(codeDialog).getByRole('button', { name: 'Confirm code' }));
+    expect(await within(codeDialog).findByText('Code did not match.')).toBeVisible();
+    expect(within(codeDialog).getByLabelText('Confirmation code')).toHaveValue('');
+    assertNoSecretInCaches(queryClient, [TYPED_CODE]);
+
+    // Retype code, then challenge restarts (since advances) -> Review again clears typed code.
+    await user.type(within(codeDialog).getByLabelText('Confirmation code'), TYPED_CODE);
+    currentInv = {
+      ...currentInv,
+      channels: currentInv.channels.map((ch) =>
+        ch.id === waitingSendOnly.id ? { ...ch, since: T2 } : ch
+      ),
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
+    });
+    expect(
+      await within(codeDialog).findByText(/This changed while you were looking/i)
+    ).toBeVisible();
+    await user.click(within(codeDialog).getByRole('button', { name: 'Review again' }));
+    expect(within(codeDialog).getByLabelText('Confirmation code')).toHaveValue('');
+    await user.click(within(codeDialog).getByRole('button', { name: 'Cancel' }));
+
+    // 2F: Close dialog does not require connection readiness or account.
+    await user.click(screen.getByRole('button', { name: 'More actions for Backup bridge' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Close channel' }));
+    const closeDialog = await screen.findByRole('dialog', { name: 'Close channel?' });
+    currentInv = {
+      ...currentInv,
+      connections: currentInv.connections.map((c) =>
+        c.id === SECOND_CONN.id ? { ...c, ready: false, account: null, canManage: false } : c
+      ),
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
+    });
+    expect(
+      within(closeDialog).queryByText(/changed while you were looking/i)
+    ).not.toBeInTheDocument();
+    await user.click(within(closeDialog).getByRole('button', { name: 'Close channel' }));
+    await waitFor(() =>
+      expect(closeMock).toHaveBeenCalledWith({ id: OPEN_CHANNEL.id }, expect.any(Object))
+    );
+  });
+
+  it('enforces one post-result list rule for lock and secrets, deletes contradicted secrets, clears previous key at once on replacement, and keeps secrets out of caches', async () => {
+    const user = userEvent.setup();
+    const waitingChannel: ChannelRecord = {
+      id: 'ch_wait_1',
+      connection: OWN_CONN.id,
+      inside: { kind: 'inbox', workspaces: null },
+      outside: null,
+      state: 'waiting',
+      since: T1,
+      expiresAt: EXPIRES_WAITING,
+      problem: null,
+    };
+    const addedConn: ChannelConnectionRecord = {
+      ...OWN_CONN,
+      id: 'conn_added_1',
+      name: 'Fresh bridge',
+    };
+
+    const heldPreList = deferred<ChannelInventory>();
+    const heldPostList = deferred<ChannelInventory>();
+    const listQueue: Array<() => Promise<ChannelInventory>> = [
+      // 1: initial load
+      async () => baseInventory({ connections: [OWN_CONN] }),
+      // 2: manual refresh started BEFORE open settles (will resolve late!)
+      () => heldPreList.promise,
+      // 3: post-open list FAILS (503) -> secret keeps waiting unseen!
+      async () => {
+        throw new ApiCallError(503, 'Temporary outage');
+      },
+      // 4: Try again -> succeeds with matching waiting channel -> shows code + Valid until!
+      () => heldPostList.promise,
+    ];
+    let currentInv = baseInventory({
+      connections: [OWN_CONN, addedConn],
+      channels: [waitingChannel],
+    });
+    const listMock = vi.fn(async () => {
+      const next = listQueue.shift();
+      return next ? next() : currentInv;
+    });
+
+    const keyReplaceMock = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiCallError(500, 'Key replace failed'));
+    const client = makeClient({
+      overrides: {
+        'channel.list': listMock,
+        'channel.open': vi.fn().mockResolvedValue({ channel: waitingChannel, code: SECRET_CODE_1 }),
+        'channel.connection-add': vi
+          .fn()
+          .mockResolvedValue({ connection: addedConn, key: SECRET_KEY_1 }),
+        'channel.connection-update': keyReplaceMock,
+      },
+    });
+    const { queryClient } = renderScreen(client);
+    await screen.findByText('Signal bridge');
+
+    // Start an older list read (#2) before opening the channel.
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(2));
+
+    // Open channel while list #2 is in flight.
+    await user.click(screen.getAllByRole('button', { name: 'Open channel' })[0]!);
+    const openDialog = await screen.findByRole('dialog', { name: 'Open channel' });
+    await user.click(within(openDialog).getByRole('button', { name: 'Start confirmation' }));
+
+    // Wait for list #3 (503) to fail; resolve older list #2 late with NO waiting channel.
+    await screen.findByText(/Could not confirm the latest list yet/i);
+    await act(async () => {
+      heldPreList.resolve(baseInventory({ connections: [OWN_CONN], channels: [] }));
+      await Promise.resolve();
+    });
+
+    // Older list #2 neither opened the lock nor showed nor deleted the waiting code!
+    expect(document.body.textContent).not.toContain(SECRET_CODE_1);
+    expect(screen.getByRole('button', { name: 'Add connection' })).toBeDisabled();
+    assertNoSecretInCaches(queryClient, [SECRET_CODE_1]);
+
+    // Try again starts list #4 (after settlement); resolving it with matching row shows code in the row!
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await act(async () => {
+      heldPostList.resolve(baseInventory({ connections: [OWN_CONN], channels: [waitingChannel] }));
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText('Confirmation code (shown once)')).toBeVisible();
+    expect(screen.getByText(/Valid until/i)).toBeVisible();
+    await user.click(screen.getByRole('switch', { name: 'Reveal confirmation code' }));
+    expect(screen.getByLabelText('Confirmation code')).toHaveValue(SECRET_CODE_1);
+    assertNoSecretInCaches(queryClient, [SECRET_CODE_1]);
+
+    // Adding a connection shows its key in its row WITHOUT displacing the channel's confirmation code!
+    await user.click(screen.getByRole('button', { name: 'Add connection' }));
+    const addDialog = await screen.findByRole('dialog', { name: 'Add connection' });
+    await user.type(within(addDialog).getByLabelText('Name'), 'Fresh bridge');
+    await user.click(within(addDialog).getByRole('button', { name: 'Add connection' }));
+
+    expect(await screen.findByText('Connection key (shown once)')).toBeVisible();
+    expect(screen.getByText('Confirmation code (shown once)')).toBeVisible();
+    assertNoSecretInCaches(queryClient, [SECRET_CODE_1, SECRET_KEY_1]);
+
+    // Sending Replace key ends display of the previous key at once even when the call fails.
+    await user.click(screen.getByRole('button', { name: 'Connection actions for Fresh bridge' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Replace key' }));
+    const replaceDialog = await screen.findByRole('dialog', { name: 'Replace connection key?' });
+    await user.click(within(replaceDialog).getByRole('button', { name: 'Replace key' }));
+    expect(screen.queryByText('Connection key (shown once)')).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(SECRET_KEY_1);
+    await user.click(within(replaceDialog).getByRole('button', { name: 'Cancel' }));
+
+    // Editing only inside Workspaces while waiting keeps the same `since` and keeps the code visible.
+    currentInv = baseInventory({
+      connections: [OWN_CONN, addedConn],
+      channels: [{ ...waitingChannel, inside: { kind: 'inbox', workspaces: [WS_ALPHA] } }],
+    });
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
+    });
+    expect(screen.getByText('Confirmation code (shown once)')).toBeVisible();
+
+    // Code vanishes when expiresAt becomes null and row offers Start again.
+    currentInv = baseInventory({
+      connections: [OWN_CONN, addedConn],
+      channels: [{ ...waitingChannel, expiresAt: null }],
+    });
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
+    });
+    await waitFor(() =>
+      expect(screen.queryByText('Confirmation code (shown once)')).not.toBeInTheDocument()
+    );
+    expect(document.body.textContent).not.toContain(SECRET_CODE_1);
+    expect(screen.getByRole('button', { name: 'Start again' })).toBeVisible();
+  });
+
+  it('deletes late open results after a newer challenge, a candidate, or Close unseen; settling after leaving invalidates the cache', async () => {
+    const user = userEvent.setup();
+    const returnedCh: ChannelRecord = {
+      id: 'ch_late_1',
+      connection: OWN_CONN.id,
+      inside: { kind: 'inbox', workspaces: null },
+      outside: null,
+      state: 'waiting',
+      since: T1,
+      expiresAt: EXPIRES_WAITING,
+      problem: null,
+    };
+
+    for (const contradiction of ['newer-since', 'candidate', 'closed'] as const) {
+      const heldOpen = deferred<{ channel: ChannelRecord; code: string }>();
+      let postInv: ChannelInventory = baseInventory();
+      const client = makeClient({
+        overrides: {
+          'channel.list': vi.fn(async () => postInv),
+          'channel.open': vi.fn(() => heldOpen.promise),
+        },
+      });
+      const view = renderScreen(client);
+      await screen.findByText('No channels yet');
+
+      await user.click(screen.getAllByRole('button', { name: 'Open channel' })[0]!);
+      const d = await screen.findByRole('dialog', { name: 'Open channel' });
+      await user.click(within(d).getByRole('button', { name: 'Start confirmation' }));
+
+      postInv =
+        contradiction === 'newer-since'
+          ? baseInventory({ channels: [{ ...returnedCh, since: T2 }] })
+          : contradiction === 'candidate'
+            ? baseInventory({
+                channels: [{ ...returnedCh, outside: { place: 'dm:7', sender: 'alex' } }],
+              })
+            : baseInventory({ channels: [] });
+
+      await act(async () => {
+        heldOpen.resolve({ channel: returnedCh, code: SECRET_CODE_1 });
+        await Promise.resolve();
+      });
+
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(screen.queryByText('Confirmation code (shown once)')).not.toBeInTheDocument();
+      expect(document.body.textContent).not.toContain(SECRET_CODE_1);
+      view.unmount();
+    }
+
+    // Operation settling after the page was left still cancels and marks the list invalid.
+    const heldAdd = deferred<{ connection: ChannelConnectionRecord; key: string }>();
+    let failReturnList = false;
+    const listMock = vi.fn(async () => {
+      if (failReturnList) throw new ApiCallError(503, 'Down');
+      return baseInventory();
+    });
+    const client = makeClient({
+      overrides: {
+        'channel.list': listMock,
+        'channel.connection-add': vi.fn(() => heldAdd.promise),
+      },
+    });
+    const first = renderScreen(client);
+    const { queryClient } = first;
+    await screen.findByText('Signal bridge');
+
+    await user.click(screen.getByRole('button', { name: 'Add connection' }));
+    const d = await screen.findByRole('dialog', { name: 'Add connection' });
+    await user.type(within(d).getByLabelText('Name'), 'Leave while running');
+    await user.click(within(d).getByRole('button', { name: 'Add connection' }));
+    await waitFor(() =>
+      expect(client.operations['channel.connection-add']).toHaveBeenCalledTimes(1)
+    );
+
+    // Leave page BEFORE Add settles, then let Add settle while unmounted.
+    first.unmount();
+    failReturnList = true;
+    await act(async () => {
+      heldAdd.reject(new ApiCallError(500, 'Unknown after leave'));
+      await Promise.resolve();
+    });
+
+    // Return to page while list fails -> gate is CLOSED!
+    const returned = renderScreen(client, { queryClient });
+    await screen.findByText(/Actions except closing a channel are paused/i);
+    expect(screen.getByRole('button', { name: 'Add connection' })).toBeDisabled();
+    returned.unmount();
+  });
+
+  it('distinguishes equal names with separate badges and no raw IDs, counts equal channels, bounds Workspace sets, keeps invisible Workspaces named, marks spaces/non-ASCII, and confirms the exact pair', async () => {
+    const user = userEvent.setup();
+
+    // Unit check: 8-item adversarial chain & Unicode/space/invisible collisions get distinct badges with no raw IDs.
+    const dupConnections: ChannelConnectionRecord[] = [
+      { ...OWN_CONN, id: 'conn_1', name: 'Bridge' },
+      { ...OWN_CONN, id: 'conn_2', name: ' bridge ' },
+      { ...OWN_CONN, id: 'conn_3', name: 'Bri\u200Bdge' },
+      { ...OWN_CONN, id: 'conn_4', name: 'Bridge (1 of 3 with this name)' },
+    ];
+    const display = buildDisplayIndex(baseInventory({ connections: dupConnections }), [
+      { id: WS_ALPHA, name: 'One' },
+      { id: WS_BETA, name: 'one' },
+    ]);
+    expect(display.connectionBadges.get('conn_1')).toBe('1 of 3 with this name');
+    expect(display.connectionBadges.get('conn_2')).toBe('2 of 3 with this name');
+    expect(display.connectionBadges.get('conn_3')).toBe('3 of 3 with this name');
+    expect(display.connectionBadges.get('conn_4')).toBeUndefined();
+    expect(display.workspaceBadges.get(WS_ALPHA)).toBe('1 of 2 with this name');
+    expect(display.workspaceBadges.get(WS_BETA)).toBe('2 of 2 with this name');
+
+    // Space & non-ASCII analysis distinguishes leading, trailing, repeated spaces, zero-width, and Cyrillic.
+    expect(analyzeOutsideValue(' alex ').notes).toEqual(['1 leading space', '1 trailing space']);
+    expect(analyzeOutsideValue('a  b').notes).toEqual(['repeated spaces (2 spaces)']);
+    expect(analyzeOutsideValue('al\u200Bex').notes).toEqual(['outside printable ASCII: U+200B']);
+    expect(analyzeOutsideValue('аlex').notes).toEqual(['outside printable ASCII: U+0430']);
+
+    const chSpaces: ChannelRecord = {
+      id: 'ch_spaces',
+      connection: 'conn_1',
+      inside: { kind: 'inbox', workspaces: [WS_ALPHA, WS_BETA, WS_MISSING] },
+      outside: { sender: ' alex ', place: 'room  1' },
+      state: 'waiting',
+      since: T1,
+      expiresAt: EXPIRES_WAITING,
+      problem: null,
+    };
+    const chInvis: ChannelRecord = {
+      id: 'ch_invis',
+      connection: 'conn_1',
+      inside: { kind: 'inbox', workspaces: [WS_ALPHA, WS_BETA, WS_MISSING] },
+      outside: { sender: 'al\u200Bex', place: 'room 1' },
+      state: 'waiting',
+      since: T1,
+      expiresAt: EXPIRES_WAITING,
+      problem: null,
+    };
+    const confirmMock = vi.fn().mockResolvedValue({ ...chSpaces, state: 'open' });
+    const client = makeClient({
+      inventory: baseInventory({
+        channels: [chSpaces, chInvis],
+        connections: dupConnections,
+      }),
+      overrides: { 'channel.confirm': confirmMock },
+    });
+    renderScreen(client, {
+      workspaces: [
+        { id: WS_ALPHA, name: 'One' },
+        { id: WS_BETA, name: 'Two' },
+      ],
+    });
+
+    // Separate Workspace boundaries (<li>) + Workspace no longer visible + equal-looking channels counted!
+    const lists = await screen.findAllByRole('list', { name: 'Included Workspaces' });
+    expect(
+      within(lists[0]!)
+        .getAllByRole('listitem')
+        .map((el) => el.textContent)
+    ).toEqual(['One', 'Two', 'Workspace no longer visible']);
+    expect(screen.getByText('1 of 2 matching channels')).toBeVisible();
+    expect(screen.getByText('2 of 2 matching channels')).toBeVisible();
+
+    // No raw IDs appear anywhere on screen (DESIGN.md).
+    expect(document.body.textContent).not.toContain('conn_1');
+    expect(document.body.textContent).not.toContain(WS_MISSING);
+
+    // Visible & accessible markers for outer/repeated spaces and invisible character.
+    expect(screen.getByText(/Includes 1 leading space; 1 trailing space\./)).toBeVisible();
+    expect(screen.getByText(/Includes repeated spaces \(2 spaces\)\./)).toBeVisible();
+    expect(screen.getByText(/Includes outside printable ASCII: U\+200B\./)).toBeVisible();
+
+    // Confirming the first candidate sends the EXACT unmodified pair from the basis!
+    await user.click(screen.getAllByRole('button', { name: 'Confirm account' })[0]!);
+    await waitFor(() =>
+      expect(confirmMock).toHaveBeenCalledWith(
+        {
+          id: 'ch_spaces',
+          answer: { place: 'room  1', sender: ' alex ' },
+        },
+        expect.any(Object)
+      )
+    );
+
+    // Close dialog also shows Workspace boundaries as distinct list items (never joined sentence).
+    await user.click(
+      screen.getByRole('button', { name: /More actions for Bridge \(1 of 2 matching channels\)/i })
+    );
+    await user.click(await screen.findByRole('menuitem', { name: 'Close channel' }));
+    const closeBoundaryDialog = await screen.findByRole('dialog', { name: 'Close channel?' });
+    const closeWsList = within(closeBoundaryDialog).getByRole('list', {
+      name: 'Included Workspaces',
+    });
+    expect(
+      within(closeWsList)
+        .getAllByRole('listitem')
+        .map((el) => el.textContent)
+    ).toEqual(['One', 'Two', 'Workspace no longer visible']);
+    await user.click(within(closeBoundaryDialog).getByRole('button', { name: 'Cancel' }));
+  });
+
+  it('sends nothing while offline (Close included) and sends nothing automatically after reconnecting', async () => {
+    const user = userEvent.setup();
+    let online = true;
+    vi.spyOn(navigator, 'onLine', 'get').mockImplementation(() => online);
+
+    const closeMock = vi.fn().mockResolvedValue({ id: OPEN_CHANNEL.id });
+    const addMock = vi.fn().mockResolvedValue({ connection: OWN_CONN, key: SECRET_KEY_1 });
+    const client = makeClient({
+      inventory: baseInventory({ channels: [OPEN_CHANNEL] }),
+      overrides: {
+        'channel.close': closeMock,
+        'channel.connection-add': addMock,
+      },
+    });
+    renderScreen(client);
+    await screen.findByText('dm:42');
+
+    // Open Close dialog while online, then go offline before pressing Close channel.
+    await user.click(screen.getByRole('button', { name: 'More actions for Signal bridge' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Close channel' }));
+    const closeDialog = await screen.findByRole('dialog', { name: 'Close channel?' });
+
+    await act(async () => {
+      online = false;
+      window.dispatchEvent(new Event('offline'));
+    });
+
+    expect(await within(closeDialog).findByText(/You are offline/i)).toBeVisible();
+    expect(within(closeDialog).getByRole('button', { name: 'Close channel' })).toBeDisabled();
+    expect(closeMock).not.toHaveBeenCalled();
+
+    // Cancel and verify Add/Open/Close are all disabled while offline.
+    await user.click(within(closeDialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByRole('button', { name: 'Add connection' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Open channel' })).toBeDisabled();
+
+    // Reconnect -> NOTHING is sent automatically by itself!
+    await act(async () => {
+      online = true;
+      window.dispatchEvent(new Event('online'));
+      await Promise.resolve();
+    });
+    expect(closeMock).not.toHaveBeenCalled();
+    expect(addMock).not.toHaveBeenCalled();
+  });
+
+  it('drops late results across sign-out/sign-in of the same person and across another user, denies foreign personal owners, handles 401/403, and moves focus to heading when dialog row disappears', async () => {
+    const user = userEvent.setup();
+
+    // 6A: Same user signs out and signs back in while channel.open is running -> late result dropped!
+    const heldOpen = deferred<{ channel: ChannelRecord; code: string }>();
+    const waitingCh: ChannelRecord = {
+      id: 'ch_same_user_late',
+      connection: OWN_CONN.id,
+      inside: { kind: 'inbox', workspaces: null },
+      outside: null,
+      state: 'waiting',
+      since: T1,
+      expiresAt: EXPIRES_WAITING,
+      problem: null,
+    };
+    const client = makeClient({
+      inventory: baseInventory({ connections: [OWN_CONN], channels: [] }),
+      overrides: {
+        'channel.open': vi.fn(() => heldOpen.promise),
+      },
+    });
+    const view = renderScreen(client);
+    const { queryClient } = view;
+    await screen.findByText('No channels yet');
+
+    await user.click(screen.getAllByRole('button', { name: 'Open channel' })[0]!);
+    const openDialog = await screen.findByRole('dialog', { name: 'Open channel' });
+    await user.click(within(openDialog).getByRole('button', { name: 'Start confirmation' }));
+    await waitFor(() => expect(client.operations['channel.open']).toHaveBeenCalledTimes(1));
+
+    // Sign out and sign back in as the SAME user while open is in flight!
+    const { result: authHook } = renderHook(() => useAccountMutation(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={queryClient}>
+          <CoreClientProvider client={client}>{children}</CoreClientProvider>
+        </QueryClientProvider>
+      ),
+    });
+    await act(async () => {
+      await authHook.current.mutateAsync({
+        operation: 'signOut',
+        email: '',
+        password: '',
+        name: '',
+      });
+      await authHook.current.mutateAsync({
+        operation: 'signIn',
+        email: 'a@example.com',
+        password: 'pw',
+        name: '',
+      });
+      queryClient.setQueryData(accountAdmissionKey, {
+        items: [
+          { workspace: { id: WS_ALPHA, name: 'Engineering', kind: 'general', status: 'active' } },
+        ],
+      });
+    });
+
+    await screen.findByText('No channels yet');
+
+    // Old sign-in's channel.open resolves late -> MUST be completely dropped!
+    await act(async () => {
+      heldOpen.resolve({ channel: waitingCh, code: SECRET_CODE_1 });
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).not.toContain(SECRET_CODE_1);
+    expect(screen.queryByText('Confirmation code (shown once)')).not.toBeInTheDocument();
+    view.unmount();
+
+    // 6A-ii: Another person signs in while channel.open is running -> nothing of the first appears!
+    let activeUser = USER_ID;
+    const heldOtherOpen = deferred<{ channel: ChannelRecord; code: string }>();
+    const otherUserClient = makeClient({
+      overrides: {
+        'caller.read': vi.fn(async () => ({
+          userId: activeUser,
+          credential: { kind: 'local' as const, scope: null },
+        })),
+        'channel.list': vi.fn(async () =>
+          activeUser === USER_ID
+            ? baseInventory({ connections: [OWN_CONN], channels: [OPEN_CHANNEL] })
+            : {
+                channels: [],
+                connections: [],
+                connectionOwners: [{ kind: 'user' as const, id: OTHER_USER_ID }],
+                programs: PROGRAMS,
+              }
+        ),
+        'channel.open': vi.fn(() => heldOtherOpen.promise),
+      },
+    });
+    const otherView = renderScreen(otherUserClient);
+    await screen.findByText('dm:42');
+    await user.click(screen.getByRole('button', { name: 'Open channel' }));
+    const openOtherDialog = await screen.findByRole('dialog', { name: 'Open channel' });
+    await user.click(within(openOtherDialog).getByRole('button', { name: 'Start confirmation' }));
+    await waitFor(() =>
+      expect(otherUserClient.operations['channel.open']).toHaveBeenCalledTimes(1)
+    );
+
+    activeUser = OTHER_USER_ID;
+    await act(async () => {
+      otherView.queryClient.setQueryData(accountAdmissionKey, {
+        items: [{ workspace: { id: WS_BETA, name: 'Design', kind: 'general', status: 'active' } }],
+      });
+    });
+    expect(await screen.findByText('No channels yet')).toBeVisible();
+    expect(screen.queryByText('dm:42')).not.toBeInTheDocument();
+    await act(async () => {
+      heldOtherOpen.resolve({ channel: waitingCh, code: SECRET_CODE_1 });
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).not.toContain(SECRET_CODE_1);
+    otherView.unmount();
+
+    // 6B: List naming another user as personal owner is treated as Access denied!
+    const foreignClient = makeClient({
+      inventory: baseInventory({
+        connections: [{ ...OWN_CONN, owner: { kind: 'user', id: OTHER_USER_ID } }],
+      }),
+    });
+    const foreignView = renderScreen(foreignClient);
+    expect(await screen.findByText('Access denied')).toBeVisible();
+    foreignView.unmount();
+
+    // 6C: 401 -> Sign in required; focus moves to <h1> when a dialog's opening row disappears.
+    const unauthClient = makeClient({
       overrides: {
         'channel.list': vi
           .fn()
@@ -247,1310 +1145,31 @@ describe('My channels screen (Part A inbox)', () => {
           ),
       },
     });
-    const first = renderScreen(signedOutClient);
+    const unauthView = renderScreen(unauthClient);
     expect(await screen.findByText('Sign in required')).toBeVisible();
-    expect(screen.queryByText('Access denied')).not.toBeInTheDocument();
-    first.unmount();
+    unauthView.unmount();
 
-    const deniedClient = makeClient({
-      overrides: {
-        'channel.list': vi
-          .fn()
-          .mockRejectedValue(new ApiCallError(403, 'Forbidden', { code: 'forbidden' })),
-      },
+    let liveInv = baseInventory({ channels: [OPEN_CHANNEL], connections: [OWN_CONN] });
+    const focusClient = makeClient({
+      overrides: { 'channel.list': vi.fn(async () => liveInv) },
     });
-    const second = renderScreen(deniedClient);
-    expect(await screen.findByText('Access denied')).toBeVisible();
-    second.unmount();
+    const focusView = renderScreen(focusClient);
+    await screen.findByText('dm:42');
 
-    const listFailed = vi
-      .fn()
-      .mockRejectedValueOnce(new ApiCallError(503, 'Unavailable', { code: 'unavailable' }))
-      .mockResolvedValueOnce({
-        channels: [OPEN_CHANNEL],
-        connections: [OWN_CONNECTION],
-        connectionOwners: [{ kind: 'user', id: USER_ID }],
-        programs: PROGRAMS,
-      });
-    const failingClient = makeClient({ overrides: { 'channel.list': listFailed } });
-    renderScreen(failingClient);
-    expect(await screen.findByText('Could not load your channels.')).toBeVisible();
-    await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(
-      await screen.findByText('Open and delivering messages between both ends.')
-    ).toBeVisible();
-    expect(listFailed).toHaveBeenCalledTimes(2);
-  });
-
-  it('hides prior caller ends immediately on account change while the new caller read is pending', async () => {
-    let activeUser = USER_ID;
-    const heldSecondList = deferred<ChannelInventory>();
-    const listMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        channels: [OPEN_CHANNEL],
-        connections: [OWN_CONNECTION],
-        connectionOwners: [{ kind: 'user', id: USER_ID }],
-        programs: PROGRAMS,
-      })
-      .mockImplementationOnce(() => heldSecondList.promise);
-
-    const client = makeClient({
-      overrides: {
-        'caller.read': vi.fn(async () => ({
-          userId: activeUser,
-          credential: { kind: 'local' as const, scope: null },
-        })),
-        'channel.list': listMock,
-      },
-    });
-    const { queryClient } = renderScreen(client);
-
-    expect(await screen.findByText('dm:42')).toBeVisible();
-
-    activeUser = OTHER_USER_ID;
-    await act(async () => {
-      queryClient.setQueryData(accountAdmissionKey, {
-        items: [{ workspace: { id: WS_BETA, name: 'Design', kind: 'general', status: 'active' } }],
-      });
-    });
-
-    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(2));
-    expect(screen.queryByText('dm:42')).not.toBeInTheDocument();
-    expect(screen.queryByText('Signal bridge')).not.toBeInTheDocument();
-
-    heldSecondList.resolve({
-      channels: [],
-      connections: [],
-      connectionOwners: [{ kind: 'user', id: OTHER_USER_ID }],
-      programs: PROGRAMS,
-    });
-    expect(await screen.findByText('No channels yet')).toBeVisible();
-  });
-
-  it('discards late connection key and confirmation code replies that resolve after 403 denial', async () => {
-    const user = userEvent.setup();
-    const heldAdd = deferred<{ connection: ChannelConnectionRecord; key: string }>();
-    const listMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        channels: [],
-        connections: [],
-        connectionOwners: [{ kind: 'user', id: USER_ID }],
-        programs: PROGRAMS,
-      })
-      .mockRejectedValue(new ApiCallError(403, 'Forbidden', { code: 'forbidden' }));
-
-    const client = makeClient({
-      overrides: {
-        'channel.list': listMock,
-        'channel.connection-add': vi.fn(() => heldAdd.promise),
-      },
-    });
-    const { queryClient, unmount } = renderScreen(client);
-
-    await screen.findByText('No connections yet');
-    await user.click(screen.getAllByRole('button', { name: 'Add connection' })[0]!);
-    const dialog = await screen.findByRole('dialog', { name: 'Add connection' });
-    await user.type(within(dialog).getByLabelText('Name'), 'Late key bridge');
-    await user.click(within(dialog).getByRole('button', { name: 'Add connection' }));
-    await waitFor(() =>
-      expect(client.operations['channel.connection-add']).toHaveBeenCalledTimes(1)
-    );
-
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
-    });
-    expect(await screen.findByText('Access denied')).toBeVisible();
-
-    await act(async () => {
-      heldAdd.resolve({ connection: OWN_CONNECTION, key: ONE_TIME_KEY });
-      await Promise.resolve();
-    });
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(document.body.textContent).not.toContain(ONE_TIME_KEY);
-    unmount();
-
-    const heldOpen = deferred<{ channel: ChannelRecord; code: string }>();
-    const listMock2 = vi
-      .fn()
-      .mockResolvedValueOnce({
-        channels: [],
-        connections: [OWN_CONNECTION],
-        connectionOwners: [{ kind: 'user', id: USER_ID }],
-        programs: PROGRAMS,
-      })
-      .mockRejectedValue(new ApiCallError(403, 'Forbidden', { code: 'forbidden' }));
-    const client2 = makeClient({
-      overrides: {
-        'channel.list': listMock2,
-        'channel.open': vi.fn(() => heldOpen.promise),
-      },
-    });
-    const second = renderScreen(client2);
-    await screen.findByText('No channels yet');
-    await user.click(screen.getAllByRole('button', { name: 'Open channel' })[0]!);
-    const openDialog = await screen.findByRole('dialog', { name: 'Open channel' });
-    await user.click(within(openDialog).getByRole('button', { name: 'Start confirmation' }));
-    await waitFor(() => expect(client2.operations['channel.open']).toHaveBeenCalledTimes(1));
-
-    await act(async () => {
-      await second.queryClient.invalidateQueries({ queryKey: accountChannelsKey });
-    });
-    expect(await screen.findByText('Access denied')).toBeVisible();
-
-    await act(async () => {
-      heldOpen.resolve({
-        channel: { ...OPEN_CHANNEL, state: 'waiting', outside: null },
-        code: ONE_TIME_CODE,
-      });
-      await Promise.resolve();
-    });
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(document.body.textContent).not.toContain(ONE_TIME_CODE);
-  });
-
-  it('reconciles open Edit, Remove, and Close dialogs against the newest list (Finding 2)', async () => {
-    const user = userEvent.setup();
-    const wsConn: ChannelConnectionRecord = {
-      ...OWN_CONNECTION,
-      id: 'conn_ws_mgr',
-      name: 'Workspace bridge',
-      owner: { kind: 'workspace', id: WS_ALPHA },
-      canManage: true,
-    };
-    const channelToClose: ChannelRecord = {
-      ...OPEN_CHANNEL,
-      id: 'ch_close_live',
-      connection: wsConn.id,
-      outside: { place: 'dm:before', sender: 'alex' },
-    };
-    let currentInventory: ChannelInventory = {
-      channels: [channelToClose],
-      connections: [wsConn],
-      connectionOwners: [{ kind: 'user', id: USER_ID }],
-      programs: PROGRAMS,
-    };
-    const connUpdateMock = vi.fn();
-    const connRemoveMock = vi.fn();
-    const channelCloseMock = vi.fn().mockResolvedValue({ id: channelToClose.id });
-
-    const client = makeClient({
-      overrides: {
-        'channel.list': vi.fn(async () => currentInventory),
-        'channel.connection-update': connUpdateMock,
-        'channel.connection-remove': connRemoveMock,
-        'channel.close': channelCloseMock,
-      },
-    });
-    const { queryClient } = renderScreen(client);
-
-    // 2A: Open Edit for a Workspace connection, refresh canManage -> false, Save must be disabled & send 0 updates.
-    const connActions = await screen.findByRole('button', {
-      name: 'Connection actions for Workspace bridge',
-    });
-    await user.click(connActions);
-    await user.click(await screen.findByRole('menuitem', { name: 'Edit settings' }));
-    const editDialog = await screen.findByRole('dialog', { name: 'Edit connection' });
-    expect(within(editDialog).getByRole('button', { name: 'Save changes' })).toBeEnabled();
-
-    currentInventory = {
-      ...currentInventory,
-      connections: [{ ...wsConn, canManage: false }],
-    };
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
-    });
-    expect(
-      await within(editDialog).findByText(/no longer have permission to manage this connection/i)
-    ).toBeVisible();
-    expect(within(editDialog).getByRole('button', { name: 'Save changes' })).toBeDisabled();
-    expect(connUpdateMock).not.toHaveBeenCalled();
-    await user.click(within(editDialog).getByRole('button', { name: 'Cancel' }));
-
-    // 2B: Open Remove for connection with canManage: true, refresh with connection removed -> Remove disabled & 0 calls.
-    currentInventory = {
-      ...currentInventory,
-      connections: [{ ...wsConn, canManage: true }],
-    };
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
-    });
-    await user.click(
-      await screen.findByRole('button', { name: 'Connection actions for Workspace bridge' })
-    );
-    await user.click(await screen.findByRole('menuitem', { name: 'Remove connection' }));
-    const removeDialog = await screen.findByRole('dialog', { name: 'Remove connection?' });
-
-    currentInventory = { ...currentInventory, connections: [] };
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
-    });
-    expect(
-      await within(removeDialog).findByText(/This connection was already removed/i)
-    ).toBeVisible();
-    expect(within(removeDialog).getByRole('button', { name: 'Remove connection' })).toBeDisabled();
-    expect(connRemoveMock).not.toHaveBeenCalled();
-    await user.click(within(removeDialog).getByRole('button', { name: 'Cancel' }));
-
-    // 2C: Open Close channel, refresh changes outside end while dialog is open -> asks again before Close enables.
-    currentInventory = {
-      channels: [channelToClose],
-      connections: [wsConn],
-      connectionOwners: [{ kind: 'user', id: USER_ID }],
-      programs: PROGRAMS,
-    };
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
-    });
-    await user.click(
-      await screen.findByRole('button', { name: 'More actions for Workspace bridge' })
-    );
-    await user.click(await screen.findByRole('menuitem', { name: 'Close channel' }));
-    const closeDialog = await screen.findByRole('dialog', { name: 'Close channel?' });
-    expect(within(closeDialog).getByText('dm:before')).toBeVisible();
-    expect(within(closeDialog).getByRole('button', { name: 'Close channel' })).toBeEnabled();
-
-    currentInventory = {
-      ...currentInventory,
-      channels: [{ ...channelToClose, outside: { place: 'dm:after', sender: 'jordan' } }],
-    };
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
-    });
-    expect(await within(closeDialog).findByText('dm:after')).toBeVisible();
-    expect(within(closeDialog).getByText('jordan')).toBeVisible();
-    expect(within(closeDialog).getByRole('button', { name: 'Close channel' })).toBeDisabled();
-    expect(channelCloseMock).not.toHaveBeenCalled();
-
-    // Reviewing updated details explicitly re-enables Close channel and closes once.
-    await user.click(within(closeDialog).getByRole('button', { name: 'Confirm updated details' }));
-    expect(within(closeDialog).getByRole('button', { name: 'Close channel' })).toBeEnabled();
-    await user.click(within(closeDialog).getByRole('button', { name: 'Close channel' }));
-    await waitFor(() => expect(channelCloseMock).toHaveBeenCalledWith({ id: channelToClose.id }));
-  });
-
-  it('keeps unknown outcomes across Cancel and reopen for Add, Open, and Replace key until a fresh list succeeds (Finding 3)', async () => {
-    const user = userEvent.setup();
-    const addMock = vi
-      .fn()
-      .mockRejectedValueOnce(new ApiCallError(400, 'Name already exists.'))
-      .mockRejectedValueOnce(new ApiCallError(500, 'Gateway timeout'));
-    const openMock = vi.fn().mockRejectedValueOnce(new ApiCallError(500, 'Timeout'));
-    const rotateMock = vi.fn().mockRejectedValueOnce(new ApiCallError(500, 'Timeout'));
-    const listMock = vi
-      .fn()
-      // Initial load
-      .mockResolvedValueOnce({
-        channels: [],
-        connections: [OWN_CONNECTION],
-        connectionOwners: [{ kind: 'user', id: USER_ID }],
-        programs: PROGRAMS,
-      })
-      // After 400 definite refusal on Add (auto-invalidation)
-      .mockResolvedValueOnce({
-        channels: [],
-        connections: [OWN_CONNECTION],
-        connectionOwners: [{ kind: 'user', id: USER_ID }],
-        programs: PROGRAMS,
-      })
-      // First Check current list for Add fails with 503
-      .mockRejectedValueOnce(new ApiCallError(503, 'Still down'))
-      // Second Check current list for Add succeeds
-      .mockResolvedValueOnce({
-        channels: [],
-        connections: [OWN_CONNECTION],
-        connectionOwners: [{ kind: 'user', id: USER_ID }],
-        programs: PROGRAMS,
-      })
-      // Check current list for Open succeeds
-      .mockResolvedValueOnce({
-        channels: [],
-        connections: [OWN_CONNECTION],
-        connectionOwners: [{ kind: 'user', id: USER_ID }],
-        programs: PROGRAMS,
-      })
-      // Check current list for Replace key succeeds
-      .mockResolvedValue({
-        channels: [],
-        connections: [OWN_CONNECTION],
-        connectionOwners: [{ kind: 'user', id: USER_ID }],
-        programs: PROGRAMS,
-      });
-
-    const client = makeClient({
-      overrides: {
-        'channel.list': listMock,
-        'channel.connection-add': addMock,
-        'channel.open': openMock,
-        'channel.connection-update': rotateMock,
-      },
-    });
-    renderScreen(client);
-
-    // 3A: Add -> 400 retains input -> 500 -> Cancel -> reopen Add -> STILL disabled -> failed check stays disabled -> successful check clears.
-    await screen.findByText('Signal bridge');
-    await user.click(screen.getByRole('button', { name: 'Add connection' }));
-    const addDialog = await screen.findByRole('dialog', { name: 'Add connection' });
-    await user.type(within(addDialog).getByLabelText('Name'), 'My bridge');
-    await user.click(within(addDialog).getByRole('button', { name: 'Add connection' }));
-    expect(await within(addDialog).findByText('Name already exists.')).toBeVisible();
-    expect(within(addDialog).getByLabelText('Name')).toHaveValue('My bridge');
-
-    await user.click(within(addDialog).getByRole('button', { name: 'Add connection' }));
-    expect(
-      await within(addDialog).findByRole('button', { name: 'Check current list' })
-    ).toBeVisible();
-    expect(within(addDialog).getByRole('button', { name: 'Add connection' })).toBeDisabled();
-
-    // Cancel and reopen Add -> submit MUST stay disabled with zero second add call.
-    await user.click(within(addDialog).getByRole('button', { name: 'Cancel' }));
-    expect(screen.getByRole('button', { name: 'Check current list' })).toBeVisible();
-    await user.click(screen.getByRole('button', { name: 'Add connection' }));
-    const reopenedAdd = await screen.findByRole('dialog', { name: 'Add connection' });
-    await user.type(within(reopenedAdd).getByLabelText('Name'), 'My bridge');
-    expect(within(reopenedAdd).getByRole('button', { name: 'Add connection' })).toBeDisabled();
-    expect(addMock).toHaveBeenCalledTimes(2);
-
-    // Failed Check current list keeps Add disabled; successful check closes and clears.
-    await user.click(within(reopenedAdd).getByRole('button', { name: 'Check current list' }));
-    expect(
-      await within(reopenedAdd).findByText(/Could not refresh the current list yet/)
-    ).toBeVisible();
-    expect(within(reopenedAdd).getByRole('button', { name: 'Add connection' })).toBeDisabled();
-
-    await user.click(within(reopenedAdd).getByRole('button', { name: 'Check current list' }));
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-
-    // 3B: Open -> 500 -> Cancel -> reopen Open -> Start confirmation STILL disabled until Check current list succeeds.
-    await user.click(screen.getAllByRole('button', { name: 'Open channel' })[0]!);
-    const openDialog = await screen.findByRole('dialog', { name: 'Open channel' });
-    await user.click(within(openDialog).getByRole('button', { name: 'Start confirmation' }));
-    expect(
-      await within(openDialog).findByRole('button', { name: 'Check current list' })
-    ).toBeVisible();
-    await user.click(within(openDialog).getByRole('button', { name: 'Cancel' }));
-    await user.click(screen.getAllByRole('button', { name: 'Open channel' })[0]!);
-    const reopenedOpen = await screen.findByRole('dialog', { name: 'Open channel' });
-    expect(within(reopenedOpen).getByRole('button', { name: 'Start confirmation' })).toBeDisabled();
-    expect(openMock).toHaveBeenCalledTimes(1);
-    await user.click(within(reopenedOpen).getByRole('button', { name: 'Check current list' }));
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-
-    // 3C: Replace key -> 500 -> Cancel -> reopen Replace key -> STILL disabled until Check current list succeeds.
-    await user.click(screen.getByRole('button', { name: 'Connection actions for Signal bridge' }));
-    await user.click(await screen.findByRole('menuitem', { name: 'Replace key' }));
-    const rotateDialog = await screen.findByRole('dialog', { name: 'Replace connection key?' });
-    await user.click(within(rotateDialog).getByRole('button', { name: 'Replace key' }));
-    expect(
-      await within(rotateDialog).findByRole('button', { name: 'Check current list' })
-    ).toBeVisible();
-    await user.click(within(rotateDialog).getByRole('button', { name: 'Cancel' }));
-    await user.click(screen.getByRole('button', { name: 'Connection actions for Signal bridge' }));
-    await user.click(await screen.findByRole('menuitem', { name: 'Replace key' }));
-    const reopenedRotate = await screen.findByRole('dialog', { name: 'Replace connection key?' });
-    expect(within(reopenedRotate).getByRole('button', { name: 'Replace key' })).toBeDisabled();
-    expect(rotateMock).toHaveBeenCalledTimes(1);
-    await user.click(within(reopenedRotate).getByRole('button', { name: 'Check current list' }));
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-  });
-
-  it('guarantees final-displayed label uniqueness under 3-item collisions, separates incoming sender/place, and withholds redacted confirmation (Finding 4)', async () => {
-    const user = userEvent.setup();
-
-    // 4A: 3-item crafted collision on Workspaces (ws3 named exactly what ws1 formats to) + same 6-char suffix.
-    const ws1Suffix = WS_ALPHA.slice(-6);
-    const wsLabels = buildWorkspaceLabels([
-      { id: WS_ALPHA, name: 'Office' },
-      { id: WS_BETA, name: 'Office' },
-      { id: WS_GAMMA, name: `Office (${ws1Suffix})` },
-    ]);
-    expect(new Set(wsLabels.values()).size).toBe(3);
-
-    const conn1: ChannelConnectionRecord = {
-      ...OWN_CONNECTION,
-      id: 'conn_aaaa_111111',
-      name: 'Bridge',
-    };
-    const conn2: ChannelConnectionRecord = {
-      ...OWN_CONNECTION,
-      id: 'conn_bbbb_111111',
-      name: 'Bridge',
-    };
-    const conn3: ChannelConnectionRecord = {
-      ...OWN_CONNECTION,
-      id: 'conn_cccc_333333',
-      name: 'Bridge · Own program · Personal (only you) (111111)',
-    };
-    const connLabels = buildConnectionLabels([conn1, conn2, conn3], PROGRAMS, wsLabels, USER_ID);
-    expect(new Set(connLabels.values()).size).toBe(3);
-
-    // 4B: Separate Sender and Place for {test, room} vs {'test (room)', 'test (room)'},
-    // plus redaction withholding when sender contains a secret-shaped token.
-    const waitingNormal: ChannelRecord = {
-      id: 'ch_pair_a',
-      connection: conn1.id,
-      inside: { kind: 'inbox', workspaces: null },
-      outside: { sender: 'test', place: 'room' },
-      state: 'waiting',
-      since: NOW_ISO,
-      expiresAt: null,
-      problem: null,
-    };
-    const waitingAmbiguousText: ChannelRecord = {
-      id: 'ch_pair_b',
-      connection: conn2.id,
-      inside: { kind: 'inbox', workspaces: null },
-      outside: { sender: 'test (room)', place: 'test (room)' },
-      state: 'waiting',
-      since: NOW_ISO,
-      expiresAt: null,
-      problem: null,
-    };
-    const syntheticToken = ['okt', 'redacted_test_fixture_99'].join('_');
-    const waitingRedacted: ChannelRecord = {
-      id: 'ch_redacted',
-      connection: conn3.id,
-      inside: { kind: 'inbox', workspaces: null },
-      outside: { sender: `user:${syntheticToken}`, place: 'dm:55' },
-      state: 'waiting',
-      since: NOW_ISO,
-      expiresAt: null,
-      problem: null,
-    };
-
-    const confirmMock = vi.fn().mockResolvedValue({ ...waitingNormal, state: 'open' });
-    const openMock = vi.fn().mockResolvedValue({ channel: waitingNormal, code: ONE_TIME_CODE });
-    const client = makeClient({
-      inventory: {
-        channels: [waitingNormal, waitingAmbiguousText, waitingRedacted],
-        connections: [conn1, conn2, conn3],
-        connectionOwners: [{ kind: 'user', id: USER_ID }],
-        programs: PROGRAMS,
-      },
-      overrides: {
-        'channel.confirm': confirmMock,
-        'channel.open': openMock,
-      },
-    });
-    renderScreen(client, {
-      workspaces: [
-        { id: WS_ALPHA, name: 'Office' },
-        { id: WS_BETA, name: 'Office' },
-        { id: WS_GAMMA, name: `Office (${ws1Suffix})` },
-      ],
-    });
-
-    // Separate Outside sender and Outside place rows distinguish {test, room} from {'test (room)', 'test (room)'}.
-    expect(await screen.findAllByText('Outside sender')).toHaveLength(3);
-    expect(screen.getAllByText('Outside place')).toHaveLength(3);
-    expect(screen.getByText('test')).toBeVisible();
-    expect(screen.getByText('room')).toBeVisible();
-    expect(screen.getAllByText('test (room)')).toHaveLength(2);
-
-    // Redacted incoming candidate must NOT show raw token and must NOT offer Confirm account.
-    expect(document.body.textContent).not.toContain(syntheticToken);
-    expect(screen.getAllByRole('button', { name: 'Confirm account' })).toHaveLength(2);
-    expect(
-      screen.getByText(/outside account identifier cannot be displayed safely for confirmation/i)
-    ).toBeVisible();
-
-    // Confirming the first candidate sends its exact { place, sender }.
-    await user.click(screen.getAllByRole('button', { name: 'Confirm account' })[0]!);
-    await waitFor(() =>
-      expect(confirmMock).toHaveBeenCalledWith({
-        id: 'ch_pair_a',
-        answer: { place: 'room', sender: 'test' },
-      })
-    );
-
-    // Selecting the second "Bridge" connection and second "Office" workspace submits their exact IDs.
-    await user.click(screen.getByRole('button', { name: 'Open channel' }));
-    const openDialog = await screen.findByRole('dialog', { name: 'Open channel' });
-    await selectPickerOption(
-      user,
-      openDialog,
-      'Connection',
-      new RegExp(connLabels.get(conn2.id)!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    );
-    await user.click(within(openDialog).getByRole('radio', { name: 'Selected Workspaces only' }));
-    await user.click(within(openDialog).getByRole('switch', { name: wsLabels.get(WS_BETA)! }));
-    await user.click(within(openDialog).getByRole('button', { name: 'Start confirmation' }));
-    await waitFor(() =>
-      expect(openMock).toHaveBeenCalledWith({
-        connection: conn2.id,
-        inside: { kind: 'inbox', workspaces: [WS_BETA] },
-      })
-    );
-  });
-
-  it('dismisses one-time code or key when a newer list shows its owner ended, ignores late replies for ended owners, and keeps normal first results (Finding 5)', async () => {
-    const user = userEvent.setup();
-    const createdChannel: ChannelRecord = {
-      id: 'ch_fresh_5',
-      connection: OWN_CONNECTION.id,
-      inside: { kind: 'inbox', workspaces: null },
-      outside: null,
-      state: 'waiting',
-      since: NOW_ISO,
-      expiresAt: null,
-      problem: null,
-    };
-    const otherConn: ChannelConnectionRecord = {
-      ...OWN_CONNECTION,
-      id: 'conn_other_5',
-      name: 'Backup bridge',
-    };
-    let currentInventory: ChannelInventory = {
-      channels: [],
-      connections: [OWN_CONNECTION, otherConn],
-      connectionOwners: [{ kind: 'user', id: USER_ID }],
-      programs: PROGRAMS,
-    };
-    const heldRotate = deferred<{ connection: ChannelConnectionRecord; key: string }>();
-
-    const client = makeClient({
-      overrides: {
-        'channel.list': vi.fn(async () => ({
-          ...currentInventory,
-          channels: [...currentInventory.channels],
-          connections: [...currentInventory.connections],
-        })),
-        'channel.open': vi.fn(async () => {
-          // Normal first result: next fresh list will include createdChannel in waiting + outside: null.
-          currentInventory = { ...currentInventory, channels: [createdChannel] };
-          return { channel: createdChannel, code: ONE_TIME_CODE };
-        }),
-        'channel.connection-add': vi.fn(async () => {
-          return { connection: OWN_CONNECTION, key: ONE_TIME_KEY };
-        }),
-        'channel.connection-update': vi.fn(() => heldRotate.promise),
-      },
-    });
-    const { queryClient } = renderScreen(client);
-
-    // 5A: Normal first channel.open keeps one-time code open across initial pre-create list and waiting outside=null refresh.
-    await screen.findByText('No channels yet');
-    await user.click(screen.getAllByRole('button', { name: 'Open channel' })[0]!);
-    const openDialog = await screen.findByRole('dialog', { name: 'Open channel' });
-    await selectPickerOption(user, openDialog, 'Connection', /Signal bridge/);
-    await user.click(within(openDialog).getByRole('button', { name: 'Start confirmation' }));
-
-    const codeDialog = await screen.findByRole('dialog', {
-      name: 'Send this confirmation code now',
-    });
-    expect(codeDialog).toBeVisible();
-
-    // 5B: Newer fresh list shows channel moved to another connection -> one-time code dialog dismisses & wipes secret.
-    currentInventory = {
-      ...currentInventory,
-      channels: [{ ...createdChannel, connection: otherConn.id }],
-    };
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
-    });
-    await waitFor(() =>
-      expect(
-        screen.queryByRole('dialog', { name: 'Send this confirmation code now' })
-      ).not.toBeInTheDocument()
-    );
-    expect(document.body.textContent).not.toContain(ONE_TIME_CODE);
-
-    // 5C: Open key via connection-add, then newer fresh list revokes canManage -> key dialog dismisses & wipes key.
-    await user.click(screen.getByRole('button', { name: 'Add connection' }));
-    const addDialog = await screen.findByRole('dialog', { name: 'Add connection' });
-    await user.type(within(addDialog).getByLabelText('Name'), 'Signal bridge');
-    await user.click(within(addDialog).getByRole('button', { name: 'Add connection' }));
-    expect(
-      await screen.findByRole('dialog', { name: 'Copy this connection key now' })
-    ).toBeVisible();
-
-    currentInventory = {
-      ...currentInventory,
-      connections: [{ ...OWN_CONNECTION, canManage: false }, otherConn],
-    };
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
-    });
-    await waitFor(() =>
-      expect(
-        screen.queryByRole('dialog', { name: 'Copy this connection key now' })
-      ).not.toBeInTheDocument()
-    );
-    expect(document.body.textContent).not.toContain(ONE_TIME_KEY);
-
-    // 5D: Late rotate-key reply after newer list already removed Backup bridge -> key modal NEVER opens.
-    await user.click(screen.getByRole('button', { name: 'Connection actions for Backup bridge' }));
-    await user.click(await screen.findByRole('menuitem', { name: 'Replace key' }));
-    const rotateConfirm = await screen.findByRole('dialog', { name: 'Replace connection key?' });
-    await user.click(within(rotateConfirm).getByRole('button', { name: 'Replace key' }));
-    await waitFor(() =>
-      expect(client.operations['channel.connection-update']).toHaveBeenCalledTimes(1)
-    );
-
-    currentInventory = {
-      ...currentInventory,
-      connections: [{ ...OWN_CONNECTION, canManage: false }],
-    };
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
-    });
-    await act(async () => {
-      heldRotate.resolve({ connection: otherConn, key: 'okch_FAKE_late_removed_key_777' });
-      await Promise.resolve();
-    });
-    expect(
-      screen.queryByRole('dialog', { name: 'Copy this connection key now' })
-    ).not.toBeInTheDocument();
-    expect(document.body.textContent).not.toContain('okch_FAKE_late_removed_key_777');
-  });
-
-  it('clears outgoing code drafts when the challenge ends, changes destination, or restarts locally to the same destination', async () => {
-    const user = userEvent.setup();
-    const baseWaiting: ChannelRecord = {
-      id: 'ch_mail_wait',
-      connection: OWN_SEND_ONLY_CONNECTION.id,
-      inside: { kind: 'inbox', workspaces: null },
-      outside: { place: 'alex@example.invalid', sender: 'alex@example.invalid' },
-      state: 'waiting',
-      since: NOW_ISO,
-      expiresAt: null,
-      problem: null,
-    };
-    let currentInventory: ChannelInventory = {
-      channels: [baseWaiting],
-      connections: [OWN_SEND_ONLY_CONNECTION],
-      connectionOwners: [{ kind: 'user', id: USER_ID }],
-      programs: PROGRAMS,
-    };
-    const client = makeClient({
-      overrides: {
-        'channel.list': vi.fn(async () => currentInventory),
-        'channel.update': vi.fn(async ({ change }) => {
-          if (change.kind === 'outside' && change.place) {
-            const next: ChannelRecord = {
-              ...baseWaiting,
-              outside: { place: change.place, sender: change.place },
-            };
-            currentInventory = { ...currentInventory, channels: [next] };
-            return { channel: next, code: null };
-          }
-          return { channel: baseWaiting, code: null };
-        }),
-        'channel.confirm': vi.fn(async () => {
-          const opened: ChannelRecord = {
-            ...currentInventory.channels[0]!,
-            state: 'open',
-            expiresAt: EXPIRES_FAR,
-          };
-          currentInventory = { ...currentInventory, channels: [opened] };
-          return opened;
-        }),
-      },
-    });
-    const { queryClient } = renderScreen(client);
-
-    expect(await screen.findByText(/Confirmation started for the destination below/)).toBeVisible();
-    expect(screen.getByText('alex@example.invalid')).toBeVisible();
-
-    const input = screen.getByLabelText('Confirmation code');
-    await user.type(input, 'stale-draft-1');
-
-    currentInventory = { ...currentInventory, channels: [{ ...baseWaiting, outside: null }] };
-    await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    expect(await screen.findByRole('button', { name: 'Start confirmation' })).toBeVisible();
-
-    currentInventory = {
-      ...currentInventory,
-      channels: [
-        {
-          ...baseWaiting,
-          outside: { place: 'sam@example.invalid', sender: 'sam@example.invalid' },
-        },
-      ],
-    };
-    await user.click(screen.getByRole('button', { name: 'Refresh' }));
-    const nextInput = await screen.findByLabelText('Confirmation code');
-    expect(nextInput).toHaveValue('');
-
-    await user.type(nextInput, 'stale-draft-2');
-    await user.click(screen.getByRole('button', { name: 'More actions for Alert bridge' }));
-    await user.click(await screen.findByRole('menuitem', { name: 'Change outside end' }));
-    const outsideDialog = await screen.findByRole('dialog', { name: 'Change outside end' });
-    await user.type(
-      within(outsideDialog).getByLabelText('Destination address'),
-      'sam@example.invalid'
-    );
-    await user.click(within(outsideDialog).getByRole('button', { name: 'Start confirmation' }));
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-    expect(await screen.findByLabelText('Confirmation code')).toHaveValue('');
-
-    await user.type(screen.getByLabelText('Confirmation code'), OUTGOING_CODE);
-    await user.click(screen.getByRole('button', { name: 'Confirm code' }));
-    await waitFor(() =>
-      expect(client.operations['channel.confirm']).toHaveBeenCalledWith({
-        id: 'ch_mail_wait',
-        answer: OUTGOING_CODE,
-      })
-    );
-    expect(document.body.textContent).not.toContain(OUTGOING_CODE);
-    expect(JSON.stringify(queryClient.getQueryCache().findAll())).not.toContain(OUTGOING_CODE);
-  });
-
-  it('uses authoritative canManage, connectionOwners, readiness, direction, and keeps Close usable on retained refreshes', async () => {
-    const user = userEvent.setup();
-    const unstartedConn: ChannelConnectionRecord = {
-      ...OWN_CONNECTION,
-      id: 'conn_unstarted',
-      name: 'Unstarted bridge',
-      enabled: true,
-      ready: false,
-      input: null,
-      account: null,
-    };
-    const disabledConn: ChannelConnectionRecord = {
-      ...OWN_CONNECTION,
-      id: 'conn_disabled',
-      name: 'Disabled bridge',
-      enabled: false,
-      ready: false,
-      input: true,
-    };
-    const adminDiscordConn: ChannelConnectionRecord = {
-      ...SERVER_DISCORD_CONNECTION,
-      canManage: true,
-      account: 'bot-app-42',
-    };
-    const openOnDisabled: ChannelRecord = {
-      ...OPEN_CHANNEL,
-      id: 'ch_on_disabled',
-      connection: disabledConn.id,
-      inside: { kind: 'inbox', workspaces: [WS_ALPHA] },
-    };
-
-    const listMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        channels: [openOnDisabled],
-        connections: [unstartedConn, disabledConn, adminDiscordConn],
-        connectionOwners: [
-          { kind: 'user', id: USER_ID },
-          { kind: 'workspace', id: WS_ALPHA },
-        ],
-        programs: PROGRAMS,
-      })
-      .mockRejectedValueOnce(new ApiCallError(503, 'Outage'));
-
-    const client = makeClient({ overrides: { 'channel.list': listMock } });
-    const { queryClient } = renderScreen(client);
-
-    expect(await screen.findByText('Direction not known yet')).toBeVisible();
-    expect(
-      screen.getByText(/This channel is open, but its connection is turned off/)
-    ).toBeVisible();
-
-    // Bundled Discord never shows Replace key.
-    await user.click(screen.getByRole('button', { name: 'Connection actions for Team Discord' }));
-    expect(await screen.findByRole('menuitem', { name: 'Edit settings' })).toBeVisible();
-    expect(screen.queryByRole('menuitem', { name: 'Replace key' })).not.toBeInTheDocument();
-    await user.keyboard('{Escape}');
-
-    // Add connection shows trust notice, excludes Vault-required Discord, and uses connectionOwners only.
-    await user.click(screen.getByRole('button', { name: 'Add connection' }));
-    const addDialog = await screen.findByRole('dialog', { name: 'Add connection' });
-    expect(
-      within(addDialog).getByText(/Whoever runs this program can write messages/)
-    ).toBeVisible();
-    expect(
-      within(addDialog).getByText(/Discord require credentials stored in the Vault/)
-    ).toBeVisible();
-    expect(within(addDialog).queryByRole('radio', { name: 'Server' })).not.toBeInTheDocument();
-    await user.click(within(addDialog).getByRole('button', { name: 'Cancel' }));
-
-    // Retained refresh hides management menus while preserving Close channel on one's own Channel.
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
-    });
-    expect(
-      await screen.findByText(/connection management is disabled until the list refreshes/)
-    ).toBeVisible();
-    expect(
-      screen.queryByRole('button', { name: 'Connection actions for Team Discord' })
-    ).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'More actions for Disabled bridge' }));
-    expect(await screen.findByRole('menuitem', { name: 'Close channel' })).toBeEnabled();
-  });
-
-  it('binds inbox inside edits to the channel actual connection, disables dialog submit on disconnect, and completes normal lifecycle + signOut cleanup', async () => {
-    const user = userEvent.setup();
-    const ROTATED_KEY = 'okch_FAKE_rotated_key_334455';
-    const disabledWsConn: ChannelConnectionRecord = {
-      ...OWN_CONNECTION,
-      id: 'conn_ws_disabled',
-      name: 'Disabled WS bridge',
-      owner: { kind: 'workspace', id: WS_ALPHA },
-      enabled: false,
-      ready: false,
-      input: true,
-    };
-    const channelOnDisabledWs: ChannelRecord = {
-      ...OPEN_CHANNEL,
-      id: 'ch_ws_disabled',
-      connection: disabledWsConn.id,
-      inside: { kind: 'inbox', workspaces: [WS_ALPHA] },
-      expiresAt: EXPIRES_SOON,
-    };
-    let currentInventory: ChannelInventory = {
-      channels: [channelOnDisabledWs],
-      connections: [OWN_CONNECTION, disabledWsConn],
-      connectionOwners: [{ kind: 'user', id: USER_ID }],
-      programs: PROGRAMS,
-    };
-    const client = makeClient({
-      overrides: {
-        'channel.list': vi.fn(async () => ({
-          ...currentInventory,
-          channels: [...currentInventory.channels],
-          connections: [...currentInventory.connections],
-        })),
-        'channel.update': vi.fn(async ({ id, change }) => {
-          const prev = currentInventory.channels.find((c) => c.id === id)!;
-          const next: ChannelRecord =
-            change.kind === 'pause'
-              ? { ...prev, state: 'paused' }
-              : change.kind === 'resume'
-                ? { ...prev, state: 'open' }
-                : change.kind === 'renew'
-                  ? { ...prev, expiresAt: EXPIRES_FAR }
-                  : change.kind === 'inside'
-                    ? { ...prev, inside: change.inside }
-                    : prev;
-          currentInventory = {
-            ...currentInventory,
-            channels: currentInventory.channels.map((c) => (c.id === id ? next : c)),
-          };
-          return { channel: next, code: null };
-        }),
-        'channel.connection-update': vi.fn(async ({ id, change }) => {
-          const prev = currentInventory.connections.find((c) => c.id === id)!;
-          if (change.kind === 'key') return { connection: prev, key: ROTATED_KEY };
-          return { connection: prev, key: null };
-        }),
-      },
-    });
-    const view = renderScreen(client);
-
-    // Inside edit on disabled Workspace-owned connection stays scoped to WS_ALPHA (never all Workspaces).
-    await user.click(
-      await screen.findByRole('button', { name: 'More actions for Disabled WS bridge' })
-    );
-    await user.click(await screen.findByRole('menuitem', { name: 'Change destination' }));
-    const insideDialog = await screen.findByRole('dialog', { name: 'Change destination' });
-    await user.click(within(insideDialog).getByRole('button', { name: 'Save destination' }));
-    await waitFor(() =>
-      expect(client.operations['channel.update']).toHaveBeenCalledWith({
-        id: channelOnDisabledWs.id,
-        change: { kind: 'inside', inside: { kind: 'inbox', workspaces: [WS_ALPHA] } },
-      })
-    );
-
-    // Pause, resume, renew, rotate key on own connection, and wipe rotated key on Done.
-    await user.click(screen.getByRole('button', { name: 'Pause' }));
-    await user.click(await screen.findByRole('button', { name: 'Resume' }));
-    await user.click(await screen.findByRole('button', { name: 'Renew' }));
-
-    await user.click(screen.getByRole('button', { name: 'Connection actions for Signal bridge' }));
-    await user.click(await screen.findByRole('menuitem', { name: 'Replace key' }));
-    const rotateConfirm = await screen.findByRole('dialog', { name: 'Replace connection key?' });
-    await user.click(within(rotateConfirm).getByRole('button', { name: 'Replace key' }));
-    const keyDialog = await screen.findByRole('dialog', { name: 'Copy this connection key now' });
-    await user.click(within(keyDialog).getByRole('switch', { name: 'Reveal key' }));
-    expect(within(keyDialog).getByLabelText('Connection key')).toHaveValue(ROTATED_KEY);
-    await user.click(within(keyDialog).getByRole('button', { name: 'Done' }));
-    expect(document.body.textContent).not.toContain(ROTATED_KEY);
-
-    // Mid-dialog disconnect displays notice inside open dialog and disables submit.
-    await user.click(screen.getByRole('button', { name: 'Add connection' }));
-    const addDialog = await screen.findByRole('dialog', { name: 'Add connection' });
-    await user.type(within(addDialog).getByLabelText('Name'), 'Offline bridge');
-    const onlineSpy = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false);
-    try {
-      act(() => {
-        window.dispatchEvent(new Event('offline'));
-      });
-      expect(
-        await within(addDialog).findByText(
-          'Disconnected. Changes are disabled until you reconnect.'
-        )
-      ).toBeVisible();
-      expect(within(addDialog).getByRole('button', { name: 'Add connection' })).toBeDisabled();
-    } finally {
-      onlineSpy.mockRestore();
-      act(() => {
-        window.dispatchEvent(new Event('online'));
-      });
-    }
-    await user.click(within(addDialog).getByRole('button', { name: 'Cancel' }));
-    expect(await axe(view.container)).toHaveNoViolations();
-    view.unmount();
-
-    // Account signOut clears all accountChannelsKey cache entries.
-    const transition = renderHook(() => useAccountMutation(), {
-      wrapper: ({ children }) => (
-        <QueryClientProvider client={view.queryClient}>
-          <CoreClientProvider client={client}>{children}</CoreClientProvider>
-        </QueryClientProvider>
-      ),
-    });
-    await act(async () => {
-      await transition.result.current.mutateAsync({
-        operation: 'signOut',
-        email: '',
-        password: '',
-        name: '',
-      });
-    });
-    expect(view.queryClient.getQueryCache().findAll({ queryKey: accountChannelsKey })).toHaveLength(
-      0
-    );
-  });
-
-  it('retains earlier unknown outcomes when a second uncertain action fails and keeps Close usable (R4 Finding 1)', async () => {
-    const user = userEvent.setup();
-    const waitingNoCandidate: ChannelRecord = {
-      id: 'ch_wait_r4_1',
-      connection: OWN_CONNECTION.id,
-      inside: { kind: 'inbox', workspaces: null },
-      outside: null,
-      state: 'waiting',
-      since: NOW_ISO,
-      expiresAt: null,
-      problem: null,
-    };
-    const addMock = vi.fn().mockRejectedValue(new ApiCallError(500, 'Add timeout'));
-    const rotateMock = vi.fn().mockRejectedValue(new ApiCallError(500, 'Rotate timeout'));
-    const updateMock = vi.fn().mockRejectedValue(new ApiCallError(500, 'Code timeout'));
-    const listMock = vi.fn().mockResolvedValue({
-      channels: [waitingNoCandidate],
-      connections: [OWN_CONNECTION],
-      connectionOwners: [{ kind: 'user', id: USER_ID }],
-      programs: PROGRAMS,
-    });
-    const client = makeClient({
-      overrides: {
-        'channel.list': listMock,
-        'channel.connection-add': addMock,
-        'channel.connection-update': rotateMock,
-        'channel.update': updateMock,
-      },
-    });
-    renderScreen(client);
-
-    // 1. Add returns 500 -> Cancel.
-    await screen.findByRole('button', { name: 'Request new code' });
-    await user.click(screen.getByRole('button', { name: 'Add connection' }));
-    const addDialog = await screen.findByRole('dialog', { name: 'Add connection' });
-    await user.type(within(addDialog).getByLabelText('Name'), 'First bridge');
-    await user.click(within(addDialog).getByRole('button', { name: 'Add connection' }));
-    expect(within(addDialog).getByRole('button', { name: 'Add connection' })).toBeDisabled();
-    await user.click(within(addDialog).getByRole('button', { name: 'Cancel' }));
-
-    // 2. Replace key returns 500 -> Cancel.
-    await user.click(screen.getByRole('button', { name: 'Connection actions for Signal bridge' }));
-    await user.click(await screen.findByRole('menuitem', { name: 'Replace key' }));
-    const rotateDialog = await screen.findByRole('dialog', { name: 'Replace connection key?' });
-    await user.click(within(rotateDialog).getByRole('button', { name: 'Replace key' }));
-    expect(within(rotateDialog).getByRole('button', { name: 'Replace key' })).toBeDisabled();
-    await user.click(within(rotateDialog).getByRole('button', { name: 'Cancel' }));
-
-    // 3. Request new code returns 500 -> Request new code becomes disabled too.
-    await user.click(screen.getByRole('button', { name: 'Request new code' }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Request new code' })).toBeDisabled()
-    );
-
-    // 4. Reopen Add: MUST STILL be disabled (not erased by Replace key or Request new code).
-    await user.click(screen.getByRole('button', { name: 'Add connection' }));
-    const reopenedAdd = await screen.findByRole('dialog', { name: 'Add connection' });
-    await user.type(within(reopenedAdd).getByLabelText('Name'), 'First bridge');
-    expect(within(reopenedAdd).getByRole('button', { name: 'Add connection' })).toBeDisabled();
-    expect(addMock).toHaveBeenCalledTimes(1);
-    await user.click(within(reopenedAdd).getByRole('button', { name: 'Cancel' }));
-
-    // 5. Safe Close channel stays usable even with pending uncertain checks.
     await user.click(screen.getByRole('button', { name: 'More actions for Signal bridge' }));
-    expect(await screen.findByRole('menuitem', { name: 'Close channel' })).toBeEnabled();
-    await user.keyboard('{Escape}');
-
-    // 6. One successful Check current list clears all pending restrictions.
-    await user.click(screen.getByRole('button', { name: 'Check current list' }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Request new code' })).toBeEnabled()
-    );
-  });
-
-  it('dismisses a one-time code when a newer list replaces the challenge since timestamp and ignores late superseded replies (R4 Finding 2)', async () => {
-    const user = userEvent.setup();
-    const T1 = '2026-12-26T08:00:00.000Z';
-    const T2 = '2026-12-26T08:05:00.000Z';
-    const T3 = '2026-12-26T08:10:00.000Z';
-    const waitingChannel: ChannelRecord = {
-      id: 'ch_wait_r4_2',
-      connection: OWN_CONNECTION.id,
-      inside: { kind: 'inbox', workspaces: null },
-      outside: null,
-      state: 'waiting',
-      since: T1,
-      expiresAt: null,
-      problem: null,
-    };
-    let currentInventory: ChannelInventory = {
-      channels: [waitingChannel],
-      connections: [OWN_CONNECTION],
-      connectionOwners: [{ kind: 'user', id: USER_ID }],
-      programs: PROGRAMS,
-    };
-    const heldSecondCode = deferred<{ channel: ChannelRecord; code: string }>();
-    const updateMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        channel: { ...waitingChannel, since: T1 },
-        code: ONE_TIME_CODE,
-      })
-      .mockImplementationOnce(() => heldSecondCode.promise);
-
-    const client = makeClient({
-      overrides: {
-        'channel.list': vi.fn(async () => ({
-          ...currentInventory,
-          channels: [...currentInventory.channels],
-          connections: [...currentInventory.connections],
-        })),
-        'channel.update': updateMock,
-      },
-    });
-    const { queryClient } = renderScreen(client);
-
-    // Request code -> shows code; first list with same since=T1 keeps disclosure open.
-    await user.click(await screen.findByRole('button', { name: 'Request new code' }));
-    expect(
-      await screen.findByRole('dialog', { name: 'Send this confirmation code now' })
-    ).toBeVisible();
-
-    // Second list with same connection, waiting, outside=null, but newer since=T2 -> dismisses & wipes old code.
-    currentInventory = {
-      ...currentInventory,
-      channels: [{ ...waitingChannel, since: T2 }],
-    };
+    await user.click(await screen.findByRole('menuitem', { name: 'Close channel' }));
+    const d = await screen.findByRole('dialog', { name: 'Close channel?' });
+    liveInv = baseInventory({ channels: [], connections: [OWN_CONN] });
     await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
+      await focusView.queryClient.invalidateQueries({ queryKey: accountChannelsKey });
     });
+    expect(await within(d).findByText(/no longer available/i)).toBeVisible();
+    await user.click(within(d).getByRole('button', { name: 'Cancel' }));
     await waitFor(() =>
-      expect(
-        screen.queryByRole('dialog', { name: 'Send this confirmation code now' })
-      ).not.toBeInTheDocument()
+      expect(document.activeElement).toBe(
+        screen.getByRole('heading', { level: 1, name: 'My channels' })
+      )
     );
-    expect(document.body.textContent).not.toContain(ONE_TIME_CODE);
-
-    // Late Request new code reply returning since=T2 after list already moved to since=T3 -> ignored.
-    await user.click(screen.getByRole('button', { name: 'Request new code' }));
-    await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(2));
-
-    currentInventory = {
-      ...currentInventory,
-      channels: [{ ...waitingChannel, since: T3 }],
-    };
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
-    });
-    await act(async () => {
-      heldSecondCode.resolve({
-        channel: { ...waitingChannel, since: T2 },
-        code: 'okc_FAKE_superseded_code_999',
-      });
-      await Promise.resolve();
-    });
-    expect(
-      screen.queryByRole('dialog', { name: 'Send this confirmation code now' })
-    ).not.toBeInTheDocument();
-    expect(document.body.textContent).not.toContain('okc_FAKE_superseded_code_999');
-  });
-
-  it('stops Change outside end when the Channel moves to another connection while the dialog is open until a fresh choice is made (R4 Finding 3)', async () => {
-    const user = userEvent.setup();
-    const connA: ChannelConnectionRecord = {
-      ...OWN_CONNECTION,
-      id: 'conn_move_a',
-      name: 'Conn A',
-    };
-    const connB: ChannelConnectionRecord = {
-      ...OWN_CONNECTION,
-      id: 'conn_move_b',
-      name: 'Conn B',
-    };
-    const waitingOnA: ChannelRecord = {
-      id: 'ch_move_r4_3',
-      connection: connA.id,
-      inside: { kind: 'inbox', workspaces: null },
-      outside: null,
-      state: 'waiting',
-      since: NOW_ISO,
-      expiresAt: null,
-      problem: null,
-    };
-    let currentInventory: ChannelInventory = {
-      channels: [waitingOnA],
-      connections: [connA, connB],
-      connectionOwners: [{ kind: 'user', id: USER_ID }],
-      programs: PROGRAMS,
-    };
-    const updateMock = vi
-      .fn()
-      .mockResolvedValue({ channel: { ...waitingOnA, connection: connB.id }, code: ONE_TIME_CODE });
-
-    const client = makeClient({
-      overrides: {
-        'channel.list': vi.fn(async () => ({
-          ...currentInventory,
-          channels: [...currentInventory.channels],
-          connections: [...currentInventory.connections],
-        })),
-        'channel.update': updateMock,
-      },
-    });
-    const { queryClient } = renderScreen(client);
-
-    // Open Change outside end while Channel is on Conn A (both Conn A and Conn B ready).
-    await user.click(await screen.findByRole('button', { name: 'More actions for Conn A' }));
-    await user.click(await screen.findByRole('menuitem', { name: 'Change outside end' }));
-    const dialog = await screen.findByRole('dialog', { name: 'Change outside end' });
-    expect(within(dialog).getByRole('button', { name: 'Start confirmation' })).toBeEnabled();
-
-    // Fresh list shows the same Channel moved to Conn B -> Start confirmation MUST disable and require a fresh choice.
-    currentInventory = {
-      ...currentInventory,
-      channels: [{ ...waitingOnA, connection: connB.id }],
-    };
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
-    });
-    expect(
-      await within(dialog).findByText(/moved to another connection while this window was open/i)
-    ).toBeVisible();
-    expect(within(dialog).getByRole('button', { name: 'Start confirmation' })).toBeDisabled();
-    expect(updateMock).not.toHaveBeenCalled();
-
-    // Making an explicit fresh choice re-enables Start confirmation and submits the chosen connection.
-    await selectPickerOption(user, dialog, 'Connection', /Conn B/);
-    expect(within(dialog).getByRole('button', { name: 'Start confirmation' })).toBeEnabled();
-    await user.click(within(dialog).getByRole('button', { name: 'Start confirmation' }));
-    await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith({
-        id: waitingOnA.id,
-        change: { kind: 'outside', connection: connB.id },
-      })
-    );
-  });
-
-  it('produces distinct labels for an 8-item adversarial Workspace chain and preserves inbox Workspace count and boundaries (R4 Finding 4)', () => {
-    // 8-Workspace chain matching REVIEW's exact construction: One, One, One (<s0>), One (<s0>) (<s2>), ...
-    const ids = Array.from(
-      { length: 8 },
-      (_, idx) => `ws_00000000-0000-7000-8000-00000000000${idx}`
-    );
-    const adversarial: { id: string; name: string }[] = [
-      { id: ids[0]!, name: 'One' },
-      { id: ids[1]!, name: 'One' },
-    ];
-    let prevDisplay = `One (${ids[0]!.slice(-6)})`;
-    adversarial.push({ id: ids[2]!, name: prevDisplay });
-    for (let i = 3; i < 8; i += 1) {
-      prevDisplay = `${prevDisplay} (${ids[i - 1]!.slice(-6)})`;
-      adversarial.push({ id: ids[i]!, name: prevDisplay });
-    }
-    const labels = buildWorkspaceLabels(adversarial);
-    expect(new Set(labels.values()).size).toBe(8);
-
-    // Distinct inbox descriptions for unscoped vs "All your Workspaces" and "One"+"Two" vs "One, Two".
-    const wsAll = 'ws_00000000-0000-7000-8000-0000000000a1';
-    const wsOne = 'ws_00000000-0000-7000-8000-0000000000a2';
-    const wsTwo = 'ws_00000000-0000-7000-8000-0000000000a3';
-    const wsComma = 'ws_00000000-0000-7000-8000-0000000000a4';
-    const boundaryLabels = buildWorkspaceLabels([
-      { id: wsAll, name: 'All your Workspaces' },
-      { id: wsOne, name: 'One' },
-      { id: wsTwo, name: 'Two' },
-      { id: wsComma, name: 'One, Two' },
-    ]);
-    const unscopedText = formatInsideTarget({ kind: 'inbox', workspaces: null }, boundaryLabels);
-    const singleNamedAllText = formatInsideTarget(
-      { kind: 'inbox', workspaces: [wsAll] },
-      boundaryLabels
-    );
-    const pairText = formatInsideTarget(
-      { kind: 'inbox', workspaces: [wsOne, wsTwo] },
-      boundaryLabels
-    );
-    const singleCommaText = formatInsideTarget(
-      { kind: 'inbox', workspaces: [wsComma] },
-      boundaryLabels
-    );
-    expect(singleNamedAllText).not.toBe(unscopedText);
-    expect(pairText).not.toBe(singleCommaText);
-    expect(singleNamedAllText).toContain('1 Workspace');
-    expect(pairText).toContain('2 Workspaces');
-    expect(singleCommaText).toContain('1 Workspace');
-  });
-
-  it('withholds incoming confirmation when sender or place contains significant whitespace while keeping exact pair submission for identifiable senders (R4 Finding 5)', async () => {
-    const user = userEvent.setup();
-    const paddedSenderChannel: ChannelRecord = {
-      id: 'ch_ws_padded',
-      connection: OWN_CONNECTION.id,
-      inside: { kind: 'inbox', workspaces: null },
-      outside: { sender: ' alex ', place: 'dm:42' },
-      state: 'waiting',
-      since: NOW_ISO,
-      expiresAt: null,
-      problem: null,
-    };
-    const normalChannel: ChannelRecord = {
-      id: 'ch_ws_clean',
-      connection: OWN_CONNECTION.id,
-      inside: { kind: 'inbox', workspaces: null },
-      outside: { sender: 'alex', place: 'dm:42' },
-      state: 'waiting',
-      since: NOW_ISO,
-      expiresAt: null,
-      problem: null,
-    };
-    const confirmMock = vi.fn().mockResolvedValue({ ...normalChannel, state: 'open' });
-    const client = makeClient({
-      inventory: {
-        channels: [paddedSenderChannel, normalChannel],
-        connections: [OWN_CONNECTION],
-        connectionOwners: [{ kind: 'user', id: USER_ID }],
-        programs: PROGRAMS,
-      },
-      overrides: {
-        'channel.confirm': confirmMock,
-      },
-    });
-    renderScreen(client);
-
-    // Only the clean identifiable pair offers Confirm account; padded ' alex ' is withheld with explicit guidance.
-    expect(
-      await screen.findByText(/leading, trailing, repeated, or hidden whitespace/i)
-    ).toBeVisible();
-    const confirmButtons = screen.getAllByRole('button', { name: 'Confirm account' });
-    expect(confirmButtons).toHaveLength(1);
-
-    await user.click(confirmButtons[0]!);
-    await waitFor(() =>
-      expect(confirmMock).toHaveBeenCalledWith({
-        id: 'ch_ws_clean',
-        answer: { place: 'dm:42', sender: 'alex' },
-      })
-    );
+    focusView.unmount();
   });
 });

@@ -1,567 +1,487 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import type { StatusTone } from '../../primitives';
-import { redactSecretShapedText } from './secret-safe';
+import type { QueryClient } from '@tanstack/react-query';
 
-/** Full payload returned by `channel.list`. */
 export type ChannelInventory = Awaited<ReturnType<CoreClient['operations']['channel.list']>>;
-/** One Channel belonging to the signed-in person. */
 export type ChannelRecord = ChannelInventory['channels'][number];
-/** One connection visible to the signed-in person. */
 export type ChannelConnectionRecord = ChannelInventory['connections'][number];
-/** One connection program descriptor returned by `channel.list`. */
+export type ChannelConnectionOwner = ChannelInventory['connectionOwners'][number];
 export type ChannelProgramRecord = ChannelInventory['programs'][number];
-/** Inside target union for `channel.open` and `channel.update`. */
 export type ChannelInsideTarget = ChannelRecord['inside'];
-/** Outside end address returned after confirmation or live challenge receipt. */
 export type ChannelOutsideEnd = NonNullable<ChannelRecord['outside']>;
-/** Connection owner union. */
-export type ChannelConnectionOwner = ChannelConnectionRecord['owner'];
+export type ChannelWorkspaceOption = { readonly id: string; readonly name: string };
+export type ChannelListSnapshot = {
+  readonly inventory: ChannelInventory;
+  readonly startedSeq: number;
+};
 
-/** Authorized Workspace summary projected for selectors and labels. */
-export interface ChannelWorkspaceOption {
-  readonly id: string;
-  readonly name: string;
-}
-
-/** One-time secret bound to its owning Channel or connection and cleared when that owner ends. */
-export type ChannelOneTimeSecret =
+export type SecretPayload =
   | {
-      readonly kind: 'connection-key';
-      readonly connectionId: string;
-      readonly connectionName: string;
-      readonly value: string;
-      readonly issuedAfterListSeq: number;
-    }
-  | {
-      readonly kind: 'channel-code';
+      readonly kind: 'code';
       readonly channelId: string;
       readonly connectionId: string;
-      readonly connectionName: string;
-      readonly channelSince: string;
+      readonly since: string;
       readonly value: string;
-      readonly issuedAfterListSeq: number;
-    };
-
-/** Page-scoped unresolved outcome that blocks duplicate non-idempotent submits until a fresh list succeeds. */
-export type PendingOutcomeCheckKind =
-  | 'add-connection'
-  | 'open-channel'
-  | 'change-outside'
-  | 'rotate-key';
-
-export interface PendingOutcomeCheck {
-  readonly kind: PendingOutcomeCheckKind;
-  readonly targetId: string | null;
-  readonly message: string;
-}
-
-/** Safe display projection for a Channel's outside end. */
-export type OutsideEndDisplay =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'destination'; readonly destination: string }
-  | {
-      readonly kind: 'pair';
-      readonly sender: string;
-      readonly place: string;
-      readonly identifiable: boolean;
-      readonly unidentifiableReason: 'redacted' | 'whitespace' | null;
-    };
-
-/** Plain-language status projection for a Channel or connection. */
-export interface PlainStatusDescription {
-  readonly tone: StatusTone;
-  readonly label: string;
-  readonly guidance: string;
-}
-
-/** Thirty-day window in which a Channel expiry notice is shown. */
-const EXPIRY_SOON_MS = 30 * 24 * 60 * 60 * 1000;
-
-/** Compact trailing disambiguator used when display labels collide. */
-export function shortIdentifier(id: string, length = 6): string {
-  const trimmed = id.trim();
-  return trimmed.length <= length ? trimmed : trimmed.slice(-length);
-}
-
-/** Formats an ISO timestamp for calm human reading. */
-export function formatChannelTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-}
-
-function findCollidingLabelIds<T>(
-  items: readonly T[],
-  getId: (item: T) => string,
-  labels: ReadonlyMap<string, string>
-): Set<string> {
-  const groups = new Map<string, string[]>();
-  for (const item of items) {
-    const id = getId(item);
-    const norm = (labels.get(id) ?? '').trim().toLowerCase();
-    const bucket = groups.get(norm);
-    if (bucket) bucket.push(id);
-    else groups.set(norm, [id]);
-  }
-  const collidingIds = new Set<string>();
-  for (const ids of groups.values()) {
-    if (ids.length > 1) {
-      for (const id of ids) collidingIds.add(id);
     }
+  | { readonly kind: 'key'; readonly connectionId: string; readonly value: string };
+
+export type ChannelSecret = SecretPayload & {
+  readonly id: string;
+  readonly afterSeq: number;
+  readonly visible: boolean;
+};
+
+export type BasisTarget =
+  | { readonly kind: 'add-connection' }
+  | { readonly kind: 'edit-connection'; readonly connectionId: string }
+  | { readonly kind: 'replace-key'; readonly connectionId: string }
+  | { readonly kind: 'declare-account-change'; readonly connectionId: string }
+  | { readonly kind: 'remove-connection'; readonly connectionId: string }
+  | { readonly kind: 'retry-connection'; readonly connectionId: string }
+  | { readonly kind: 'open-channel' }
+  | { readonly kind: 'move-channel'; readonly channelId: string }
+  | { readonly kind: 'change-inside'; readonly channelId: string }
+  | { readonly kind: 'confirm-code'; readonly channelId: string }
+  | { readonly kind: 'confirm-incoming'; readonly channelId: string }
+  | { readonly kind: 'pause-channel'; readonly channelId: string }
+  | { readonly kind: 'resume-channel'; readonly channelId: string }
+  | { readonly kind: 'renew-channel'; readonly channelId: string }
+  | { readonly kind: 'close-channel'; readonly channelId: string };
+
+export interface DisplayIndex {
+  readonly workspaceBadges: ReadonlyMap<string, string>;
+  readonly connectionBadges: ReadonlyMap<string, string>;
+  readonly channelBadges: ReadonlyMap<string, string>;
+}
+
+export interface OutsideValueAnalysis {
+  readonly raw: string;
+  readonly segments: readonly {
+    readonly text: string;
+    readonly kind: 'plain' | 'space' | 'non-ascii';
+  }[];
+  readonly notes: readonly string[];
+}
+
+export const channelIdOf = (target: BasisTarget): string | null =>
+  'channelId' in target ? target.channelId : null;
+
+export const connectionIdOf = (target: BasisTarget): string | null =>
+  'connectionId' in target ? target.connectionId : null;
+
+// Monotonic sequence shared by the page lock and post-result secret confirmation.
+let globalSeq = 0;
+export const nextSyncSeq = (): number => ++globalSeq;
+
+const settledSeqByClient = new WeakMap<QueryClient, Map<string, number>>();
+
+export function recordOperationSettled(queryClient: QueryClient, scopeKey: string): number {
+  const seq = nextSyncSeq();
+  let map = settledSeqByClient.get(queryClient);
+  if (!map) {
+    map = new Map();
+    settledSeqByClient.set(queryClient, map);
   }
-  return collidingIds;
+  const next = Math.max(map.get(scopeKey) ?? 0, seq);
+  map.set(scopeKey, next);
+  return next;
 }
 
-/**
- * Resolves a set of final displayed labels guaranteed to be pairwise distinct
- * (case-insensitively) across all provided items, even under arbitrary adversarial name chains
- * or shared trailing ID suffixes.
- */
-export function resolveDistinctLabels<T>(
-  items: readonly T[],
-  getId: (item: T) => string,
-  formatBase: (item: T) => string,
-  formatQualified: (item: T, stage: number) => string
-): ReadonlyMap<string, string> {
-  const labels = new Map<string, string>();
-  const stageById = new Map<string, number>();
-  for (const item of items) {
-    const id = getId(item);
-    labels.set(id, formatBase(item));
-    stageById.set(id, 0);
-  }
+export const latestSettledSeq = (queryClient: QueryClient, scopeKey: string): number =>
+  settledSeqByClient.get(queryClient)?.get(scopeKey) ?? 0;
 
-  for (let pass = 0; pass < 4; pass += 1) {
-    const collidingIds = findCollidingLabelIds(items, getId, labels);
-    if (collidingIds.size === 0) return labels;
-
-    for (const item of items) {
-      const id = getId(item);
-      if (!collidingIds.has(id)) continue;
-      const nextStage = (stageById.get(id) ?? 0) + 1;
-      stageById.set(id, nextStage);
-      labels.set(id, formatQualified(item, Math.min(nextStage, 3)));
-    }
-  }
-
-  // If an adversarial multi-hop chain still collides after friendly passes, assign a
-  // strictly injective unique prefix to every item so no two choices can ever share a label.
-  if (findCollidingLabelIds(items, getId, labels).size > 0) {
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index]!;
-      const id = getId(item);
-      labels.set(id, `#${index + 1} (${id}): ${formatBase(item)}`);
-    }
-  }
-  return labels;
-}
-
-/**
- * Builds unique human- and screen-reader-distinguishable labels for Workspaces.
- * Final displayed strings are rechecked after formatting so crafted names cannot collide.
- */
-export function buildWorkspaceLabels(
-  workspaces: readonly ChannelWorkspaceOption[]
-): ReadonlyMap<string, string> {
-  return resolveDistinctLabels(
-    workspaces,
-    (item) => item.id,
-    (item) => {
-      const name = item.name.trim();
-      return name.length > 0 ? name : `Unnamed workspace (${shortIdentifier(item.id)})`;
-    },
-    (item, stage) => {
-      const base = item.name.trim() || 'Unnamed workspace';
-      if (stage === 1) return `${base} (${shortIdentifier(item.id, 6)})`;
-      if (stage === 2) return `${base} (${shortIdentifier(item.id, 12)})`;
-      return `${base} [${item.id}]`;
-    }
-  );
-}
-
-/** Resolves a distinguishable Workspace display label from the label map. */
-export function workspaceLabelFor(
-  workspaceId: string,
-  workspaceLabels: ReadonlyMap<string, string>
-): string {
-  return workspaceLabels.get(workspaceId) ?? `Workspace (${shortIdentifier(workspaceId)})`;
-}
-
-/** Describes who runs a connection so people know who can read its messages. */
-export function formatConnectionOwner(
-  owner: ChannelConnectionOwner,
-  workspaceLabels: ReadonlyMap<string, string>,
-  callerUserId?: string
-): string {
-  if (owner.kind === 'server') return 'Server connection';
-  if (owner.kind === 'workspace') {
-    return `Workspace · ${workspaceLabelFor(owner.id, workspaceLabels)}`;
-  }
-  return callerUserId && owner.id === callerUserId ? 'Personal (only you)' : 'Personal connection';
-}
-
-/**
- * Builds unique final displayed labels for connections, rechecking collisions after qualification.
- */
-export function buildConnectionLabels(
-  connections: readonly ChannelConnectionRecord[],
-  programs: readonly ChannelProgramRecord[],
-  workspaceLabels: ReadonlyMap<string, string>,
-  callerUserId?: string
-): ReadonlyMap<string, string> {
-  const programNameById = new Map(programs.map((item) => [item.id, item.name]));
-  return resolveDistinctLabels(
-    connections,
-    (item) => item.id,
-    (item) => item.name.trim() || `Unnamed connection (${shortIdentifier(item.id)})`,
-    (item, stage) => {
-      const name = item.name.trim() || 'Unnamed connection';
-      const prog = programNameById.get(item.program) ?? item.program;
-      const owner = formatConnectionOwner(item.owner, workspaceLabels, callerUserId);
-      if (stage === 1) return `${name} · ${prog} · ${owner} (${shortIdentifier(item.id, 6)})`;
-      if (stage === 2) return `${name} · ${prog} · ${owner} (${shortIdentifier(item.id, 12)})`;
-      return `${name} · ${prog} · ${owner} [${item.id}]`;
-    }
-  );
-}
-
-/** Describes a connection's negotiated direction from Core (`connection.input`). */
-export function formatConnectionDirection(input: boolean | null): string {
-  if (input === true) return 'Two-way';
-  if (input === false) return 'Send only';
-  return 'Direction not known yet';
-}
-
-/**
- * Describes the OpenKit destination of a Channel in plain, distinguishable words.
- * Preserves the exact count and quoted boundaries of scoped Workspaces so multiple Workspaces
- * never look like one Workspace containing commas or named "All your Workspaces".
- * Part A supports inbox destinations only and performs no Thread reads.
- */
-export function formatInsideTarget(
-  inside: ChannelInsideTarget,
-  workspaceLabels: ReadonlyMap<string, string>
-): string {
-  if (inside.kind === 'inbox') {
-    if (!inside.workspaces || inside.workspaces.length === 0) {
-      return 'Inbox · All your Workspaces';
-    }
-    const count = inside.workspaces.length;
-    const names = inside.workspaces.map((id) =>
-      JSON.stringify(workspaceLabelFor(id, workspaceLabels))
-    );
-    return `Inbox · ${count} ${count === 1 ? 'Workspace' : 'Workspaces'}: ${names.join(', ')}`;
-  }
-  return `Agent · ${workspaceLabelFor(inside.workspace, workspaceLabels)}`;
-}
-
-/**
- * True when a string contains leading/trailing whitespace, repeated spaces, control characters,
- * or non-ASCII/zero-width/BiDi whitespace that HTML text collapses or hides from visual inspection.
- */
-function hasUnfaithfulWhitespace(raw: string): boolean {
-  if (raw !== raw.trim()) return true;
-  if (raw.includes('  ')) return true;
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    if (
-      code <= 0x1f ||
-      (code >= 0x7f && code <= 0xa0) ||
-      code === 0x1680 ||
-      (code >= 0x2000 && code <= 0x200f) ||
-      (code >= 0x2028 && code <= 0x202f) ||
-      (code >= 0x205f && code <= 0x206f) ||
-      code === 0x3000 ||
-      code === 0xfeff
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Projects a Channel's outside end safely.
- * Send-only destinations (`place === sender`) are displayed once as a single destination;
- * two-way channels always keep sender and place as two separate fields and mark the pair
- * unidentifiable whenever secret redaction or unfaithful whitespace prevents faithful display.
- */
-export function inspectOutsideEnd(
-  outside: ChannelRecord['outside'],
-  negotiatedInput: boolean | null
-): OutsideEndDisplay {
-  if (!outside) return { kind: 'none' };
-  const redactedPlace = redactSecretShapedText(outside.place);
-  const redactedSender = redactSecretShapedText(outside.sender);
-  if (negotiatedInput === false && outside.place === outside.sender) {
-    return { kind: 'destination', destination: redactedPlace };
-  }
-  const redacted = redactedSender !== outside.sender || redactedPlace !== outside.place;
-  const unfaithfulWhitespace =
-    hasUnfaithfulWhitespace(outside.sender) || hasUnfaithfulWhitespace(outside.place);
-  const unidentifiableReason: 'redacted' | 'whitespace' | null = redacted
-    ? 'redacted'
-    : unfaithfulWhitespace
-      ? 'whitespace'
-      : null;
-  const identifiable =
-    unidentifiableReason === null &&
-    redactedSender.trim().length > 0 &&
-    redactedPlace.trim().length > 0;
-  return {
-    kind: 'pair',
-    sender: redactedSender,
-    place: redactedPlace,
-    identifiable,
-    unidentifiableReason,
-  };
-}
-
-/**
- * Stable fingerprint of what Close channel would actually end, used to detect live changes
- * while the Close confirmation dialog is open.
- */
-export function channelCloseFingerprint(
-  channel: ChannelRecord,
-  connectionLabel: string,
-  insideLabel: string,
-  outsideDisplay: OutsideEndDisplay
-): string {
-  return JSON.stringify({
-    id: channel.id,
-    connection: channel.connection,
-    inside: channel.inside,
-    outside: channel.outside,
-    connectionLabel,
-    insideLabel,
-    outsideDisplay,
-  });
-}
-
-/**
- * Checks whether an open one-time disclosure still belongs to a valid live owner
- * in a newer successful `channel.list` snapshot.
- */
-export function isOneTimeSecretStillValid(
-  secret: ChannelOneTimeSecret,
+export function secretMatchesInventory(
+  secret: ChannelSecret,
   inventory: ChannelInventory
 ): boolean {
-  if (secret.kind === 'connection-key') {
-    const conn = inventory.connections.find((item) => item.id === secret.connectionId);
-    return Boolean(conn && conn.canManage);
+  if (secret.kind === 'code') {
+    const ch = inventory.channels.find((item) => item.id === secret.channelId);
+    return Boolean(
+      ch &&
+        ch.connection === secret.connectionId &&
+        ch.since === secret.since &&
+        ch.state === 'waiting' &&
+        ch.outside === null &&
+        ch.expiresAt !== null
+    );
   }
-  const ch = inventory.channels.find((item) => item.id === secret.channelId);
-  if (
-    !ch ||
-    ch.state !== 'waiting' ||
-    ch.connection !== secret.connectionId ||
-    ch.since !== secret.channelSince
-  ) {
-    return false;
-  }
-  return inventory.connections.some((item) => item.id === secret.connectionId);
+  return Boolean(inventory.connections.find((c) => c.id === secret.connectionId)?.canManage);
 }
 
-/**
- * Computes the unique live-challenge identity key for a waiting Channel's outgoing code draft.
- * Returns null whenever no live challenge is active on the Channel.
- */
-export function challengeDraftKey(channel: ChannelRecord, localResetSeq: number): string | null {
-  if (channel.state !== 'waiting' || !channel.outside) return null;
-  return `${channel.id}\0${channel.connection}\0${channel.since}\0${channel.outside.place}\0${channel.outside.sender}\0${localResetSeq}`;
-}
-
-/** True when a program declares a required setup field that cannot be entered yet. */
-export function programRequiresVaultSetup(program: ChannelProgramRecord): boolean {
-  return program.fields.some((field) => field.required);
-}
-
-/** Describes a Channel's current state using DESIGN.md §4.2 vocabulary and exact Core facts. */
-export function describeChannelStatus(
-  channel: ChannelRecord,
-  connection: ChannelConnectionRecord | undefined
-): PlainStatusDescription {
-  const safeProblem = channel.problem ? redactSecretShapedText(channel.problem) : null;
-  if (channel.state === 'waiting') {
-    if (!connection) {
-      return {
-        tone: 'notice',
-        label: 'Needs you',
-        guidance:
-          safeProblem ??
-          'The connection for this channel is not available right now. Choose another ready connection or close this channel.',
-      };
+/** Reconciles waiting/visible secrets against lists whose read began after the secret arrived. */
+export function reconcileSecrets(
+  secrets: readonly ChannelSecret[],
+  snapshot: ChannelListSnapshot
+): readonly ChannelSecret[] {
+  let changed = false;
+  const next: ChannelSecret[] = [];
+  for (const secret of secrets) {
+    if (snapshot.startedSeq <= secret.afterSeq) {
+      next.push(secret);
+    } else if (secretMatchesInventory(secret, snapshot.inventory)) {
+      if (!secret.visible) changed = true;
+      next.push(secret.visible ? secret : { ...secret, visible: true });
+    } else {
+      changed = true;
     }
-    if (connection.input === false) {
-      if (channel.outside) {
-        return {
-          tone: 'notice',
-          label: 'Needs you',
-          guidance:
-            safeProblem ??
-            'Confirmation started for the destination below. Once the code arrives there, enter it below within 10 minutes. Codes are cleared if the server restarts.',
-        };
+  }
+  return changed ? next : secrets;
+}
+
+export const normalizeDisplayKey = (value: string): string =>
+  value
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\p{White_Space}\p{Cf}\p{Cc}]+/gu, '');
+
+function countDuplicates<T>(
+  items: readonly T[],
+  idOf: (item: T) => string,
+  keyOf: (item: T) => string,
+  label: (index: number, total: number) => string
+): ReadonlyMap<string, string> {
+  const groups = new Map<string, string[]>();
+  for (const item of items) {
+    const key = keyOf(item);
+    const list = groups.get(key);
+    if (list) list.push(idOf(item));
+    else groups.set(key, [idOf(item)]);
+  }
+  const badges = new Map<string, string>();
+  for (const ids of groups.values()) {
+    if (ids.length > 1) {
+      ids.forEach((id, i) => {
+        badges.set(id, label(i + 1, ids.length));
+      });
+    }
+  }
+  return badges;
+}
+
+export function buildDisplayIndex(
+  inventory: ChannelInventory,
+  workspaces: readonly ChannelWorkspaceOption[]
+): DisplayIndex {
+  const workspaceBadges = countDuplicates(
+    workspaces,
+    (w) => w.id,
+    (w) => normalizeDisplayKey(w.name),
+    (i, n) => `${i} of ${n} with this name`
+  );
+  const connectionBadges = countDuplicates(
+    inventory.connections,
+    (c) => c.id,
+    (c) => normalizeDisplayKey(c.name),
+    (i, n) => `${i} of ${n} with this name`
+  );
+  const wsById = new Map(workspaces.map((w) => [w.id, w]));
+  const connById = new Map(inventory.connections.map((c) => [c.id, c]));
+  const channelBadges = countDuplicates(
+    inventory.channels,
+    (ch) => ch.id,
+    (ch) => {
+      const conn = connById.get(ch.connection);
+      const connKey = conn
+        ? `${normalizeDisplayKey(conn.name)}|${connectionBadges.get(conn.id) ?? ''}`
+        : 'missing';
+      const insideKey =
+        ch.inside.kind === 'agent'
+          ? 'agent'
+          : ch.inside.workspaces === null
+            ? 'inbox:all'
+            : `inbox:${ch.inside.workspaces
+                .map((id) => {
+                  const ws = wsById.get(id);
+                  return ws
+                    ? `${normalizeDisplayKey(ws.name)}|${workspaceBadges.get(id) ?? ''}`
+                    : 'missing';
+                })
+                .join('\u001f')}`;
+      const outsideKey = ch.outside
+        ? `${normalizeDisplayKey(ch.outside.sender)}\u001f${normalizeDisplayKey(ch.outside.place)}`
+        : 'none';
+      return `${connKey}\u001e${insideKey}\u001e${outsideKey}\u001e${ch.state}`;
+    },
+    (i, n) => `${i} of ${n} matching channels`
+  );
+  return { workspaceBadges, connectionBadges, channelBadges };
+}
+
+const isHiddenCodePoint = (code: number): boolean =>
+  code < 0x20 ||
+  (code >= 0x7f && code <= 0x9f) ||
+  code === 0x00a0 ||
+  code === 0x00ad ||
+  code === 0x034f ||
+  code === 0x061c ||
+  code === 0x1680 ||
+  (code >= 0x2000 && code <= 0x200f) ||
+  (code >= 0x2028 && code <= 0x202f) ||
+  (code >= 0x205f && code <= 0x206f) ||
+  code === 0x3000 ||
+  code === 0xfeff;
+
+/** Marks leading, trailing, and repeated spaces visibly and spells out anomalies for screen readers. */
+export function analyzeOutsideValue(raw: string): OutsideValueAnalysis {
+  const chars = Array.from(raw);
+  let leading = 0;
+  while (leading < chars.length && chars[leading] === ' ') leading += 1;
+  let trailing = 0;
+  if (leading < chars.length) {
+    while (trailing < chars.length && chars[chars.length - 1 - trailing] === ' ') trailing += 1;
+  }
+  const repeatedRuns: number[] = [];
+  const markedSpaces = new Set<number>();
+  for (let i = 0; i < leading; i += 1) markedSpaces.add(i);
+  for (let i = chars.length - trailing; i < chars.length; i += 1) markedSpaces.add(i);
+  for (let i = leading; i < chars.length - trailing; ) {
+    if (chars[i] !== ' ') {
+      i += 1;
+      continue;
+    }
+    const start = i;
+    while (i < chars.length - trailing && chars[i] === ' ') i += 1;
+    if (i - start >= 2) {
+      repeatedRuns.push(i - start);
+      for (let p = start; p < i; p += 1) markedSpaces.add(p);
+    }
+  }
+
+  const nonAscii: string[] = [];
+  const segments: { readonly text: string; readonly kind: 'plain' | 'space' | 'non-ascii' }[] = [];
+  chars.forEach((ch, idx) => {
+    const code = ch.codePointAt(0) ?? 0;
+    let kind: 'plain' | 'space' | 'non-ascii' = 'plain';
+    let text = ch;
+    if (markedSpaces.has(idx)) {
+      kind = 'space';
+      text = '␣';
+    } else if (code < 0x20 || code > 0x7e) {
+      const tag = `U+${code.toString(16).toUpperCase().padStart(4, '0')}`;
+      if (!nonAscii.includes(tag)) nonAscii.push(tag);
+      if (isHiddenCodePoint(code)) {
+        kind = 'non-ascii';
+        text = `[${tag}]`;
       }
-      return {
-        tone: 'notice',
-        label: 'Needs you',
-        guidance:
-          safeProblem ??
-          (connection.ready
-            ? 'No active confirmation code is waiting for this channel. A code is valid for 10 minutes and is cleared if the server restarts.'
-            : 'No active confirmation code is waiting. Start this connection program and wait until it shows Ready before starting a new confirmation.'),
-      };
     }
-    if (connection.input === true) {
-      if (channel.outside) {
-        return {
-          tone: 'notice',
-          label: 'Needs you',
-          guidance:
-            safeProblem ??
-            'A confirmation code arrived from the account below. Check both the sender and place, and accept only if this is you.',
-        };
-      }
-      return {
-        tone: 'notice',
-        label: 'Needs you',
-        guidance:
-          safeProblem ??
-          (connection.ready
-            ? 'No confirmation code has arrived yet. A code is valid for 10 minutes and is cleared if the server restarts. Send your code from the outside place, then select Refresh, or request a new code.'
-            : 'Start this connection program and wait until it shows Ready before requesting a new confirmation code.'),
-      };
+    const prev = segments[segments.length - 1];
+    if (kind === 'plain' && prev?.kind === 'plain') {
+      segments[segments.length - 1] = { kind: 'plain', text: `${prev.text}${text}` };
+    } else {
+      segments.push({ kind, text });
     }
-    return {
-      tone: 'notice',
-      label: 'Needs you',
-      guidance:
-        safeProblem ??
-        'This connection has not reported its capabilities yet. Start the program and wait until it shows Ready before starting confirmation.',
-    };
+  });
+
+  const notes: string[] = [];
+  if (leading > 0 && leading === chars.length) {
+    notes.push(`only ${leading} ${leading === 1 ? 'space' : 'spaces'}`);
+  } else {
+    if (leading > 0) notes.push(`${leading} leading ${leading === 1 ? 'space' : 'spaces'}`);
+    if (trailing > 0) notes.push(`${trailing} trailing ${trailing === 1 ? 'space' : 'spaces'}`);
   }
-  if (channel.state === 'open') {
-    if (safeProblem) {
-      return {
-        tone: 'notice',
-        label: 'Needs you',
-        guidance: safeProblem,
-      };
-    }
-    if (!connection) {
-      return {
-        tone: 'notice',
-        label: 'Blocked',
-        guidance: 'This channel is open, but its connection is unavailable right now.',
-      };
-    }
-    if (!connection.enabled) {
-      return {
-        tone: 'neutral',
-        label: 'Paused',
-        guidance:
-          'This channel is open, but its connection is turned off. Messages will not flow until the connection is enabled and ready.',
-      };
-    }
-    if (!connection.ready) {
-      return {
-        tone: 'notice',
-        label: 'Blocked',
-        guidance:
-          'This channel is open, but its connection program is not ready yet. Start the program and wait until it shows Ready so messages can flow.',
-      };
-    }
-    return {
-      tone: 'positive',
-      label: 'Ready',
-      guidance: 'Open and delivering messages between both ends.',
-    };
+  if (repeatedRuns.length > 0) {
+    notes.push(`repeated spaces (${repeatedRuns.map((n) => `${n} spaces`).join(', ')})`);
   }
-  return {
-    tone: 'neutral',
-    label: 'Paused',
-    guidance:
-      safeProblem ?? 'This channel is paused. Resume it whenever you want messages to flow again.',
-  };
+  if (nonAscii.length > 0) notes.push(`outside printable ASCII: ${nonAscii.join(', ')}`);
+  return { raw, segments, notes };
 }
 
-/** Describes a connection's current readiness and health strictly from Core facts. */
-export function describeConnectionStatus(
-  connection: ChannelConnectionRecord
-): PlainStatusDescription {
-  if (connection.problem) {
-    return {
-      tone: 'negative',
-      label: 'Error',
-      guidance: redactSecretShapedText(connection.problem),
-    };
-  }
-  if (!connection.enabled) {
-    return {
-      tone: 'neutral',
-      label: 'Paused',
-      guidance: 'Turned off. Channels on this connection will not send or receive until enabled.',
-    };
-  }
-  if (!connection.ready) {
-    return {
-      tone: 'neutral',
-      label: 'Stopped',
-      guidance:
-        'Start this connection program and wait until it shows Ready before requesting a confirmation code.',
-    };
-  }
-  return {
-    tone: 'positive',
-    label: 'Ready',
-    guidance: connection.account
-      ? `Connected as ${redactSecretShapedText(connection.account)}.`
-      : 'Connected and ready to exchange messages.',
-  };
-}
+export const programRequiresSetup = (program: ChannelProgramRecord): boolean =>
+  program.fields.some((f) => f.required);
 
-/** Whether a Channel's authorization expires within 30 days (or has already expired). */
-export function isChannelExpiringSoon(
-  expiresAt: string | null,
-  nowMs: number = Date.now()
+export const hasForeignPersonalOwner = (
+  inventory: ChannelInventory,
+  callerUserId: string
+): boolean =>
+  inventory.connections.some((c) => c.owner.kind === 'user' && c.owner.id !== callerUserId) ||
+  inventory.connectionOwners.some((o) => o.kind === 'user' && o.id !== callerUserId);
+
+export function isConnectionCompatibleForInbox(
+  conn: ChannelConnectionRecord,
+  inside: Extract<ChannelInsideTarget, { kind: 'inbox' }>
 ): boolean {
-  if (!expiresAt) return false;
-  const parsed = Date.parse(expiresAt);
-  if (Number.isNaN(parsed)) return false;
-  return parsed - nowMs <= EXPIRY_SOON_MS;
-}
-
-/**
- * True when an error means the server may or may not have applied the command.
- * Definite client refusals (400/401/403/404/409/422) are not uncertain.
- */
-export function isUncertainActionError(error: unknown): boolean {
-  if (error instanceof ApiCallError) {
-    return ![400, 401, 403, 404, 409, 422].includes(error.status);
+  if (!conn.enabled || !conn.ready || conn.input === null) return false;
+  if (conn.owner.kind === 'workspace') {
+    return inside.workspaces?.length === 1 && inside.workspaces[0] === conn.owner.id;
   }
   return true;
 }
 
-/** Maps a failed mutation error to honest plain-language guidance without leaking internals. */
-export function describeChannelActionError(error: unknown, fallback: string): string {
-  if (error instanceof ApiCallError) {
-    if (error.status === 401) {
-      return 'Sign in again to continue managing your channels.';
-    }
-    if (error.status === 403) {
-      return 'Access denied. Check your current account permissions and try again.';
-    }
-    if (error.status === 404) {
-      return 'That channel or connection is no longer available. Refresh to see the current list.';
-    }
-    if (error.status === 409) {
-      return 'That item changed before your request finished. Refresh and check the current state.';
-    }
-    if (error.status === 400 || error.status === 422) {
-      const safe = redactSecretShapedText(error.message).trim();
-      return safe.length > 0 ? safe : fallback;
-    }
-    return "We couldn't confirm whether that change finished. Check the current list before trying again.";
+export const formatConnectionDirection = (input: boolean | null): string =>
+  input === true ? 'Send and receive' : input === false ? 'Send only' : 'Not connected yet';
+
+export function formatOwnerLabel(
+  owner: ChannelConnectionOwner,
+  workspaces: readonly ChannelWorkspaceOption[],
+  callerUserId: string
+): string {
+  if (owner.kind === 'server') return 'Server (shared)';
+  if (owner.kind === 'user') {
+    return owner.id === callerUserId ? 'Personal (only you)' : 'Another person';
   }
-  return "We couldn't confirm whether that change finished. Check the current list before trying again.";
+  const ws = workspaces.find((item) => item.id === owner.id);
+  return ws ? `Workspace: ${ws.name}` : 'Workspace (no longer visible)';
+}
+
+export function formatChannelTimestamp(iso: string | null): string {
+  if (!iso) return 'Not set';
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms)
+    ? new Date(ms).toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : iso;
+}
+
+export const isDefiniteRefusal = (error: unknown): boolean =>
+  error instanceof ApiCallError &&
+  error.status >= 400 &&
+  error.status < 500 &&
+  error.status !== 408;
+
+export const formatRefusalMessage = (error: unknown): string =>
+  error instanceof ApiCallError && error.message.trim().length > 0
+    ? error.message.trim()
+    : 'The server could not complete this request. Review your details and try again.';
+
+/**
+ * The ONE pure basis function. Returns every fact an action rests on, or `null` if gone/disallowed.
+ * Omits `lastRequestAt`, `problem`, and open-channel token expiry, which change on their own.
+ */
+export function computeBasis(
+  target: BasisTarget,
+  inventory: ChannelInventory,
+  workspaces: readonly ChannelWorkspaceOption[],
+  display: DisplayIndex,
+  callerUserId: string
+): string | null {
+  const wsById = new Map(workspaces.map((w) => [w.id, w]));
+  const connById = new Map(inventory.connections.map((c) => [c.id, c]));
+  const chById = new Map(inventory.channels.map((ch) => [ch.id, ch]));
+  const wsFact = (id: string) => ({
+    id,
+    name: wsById.get(id)?.name ?? null,
+    badge: display.workspaceBadges.get(id) ?? null,
+  });
+  const connFact = (c: ChannelConnectionRecord, withReadiness: boolean) => ({
+    id: c.id,
+    name: c.name,
+    badge: display.connectionBadges.get(c.id) ?? null,
+    owner: c.owner,
+    ownerWs: c.owner.kind === 'workspace' ? wsFact(c.owner.id) : null,
+    program: c.program,
+    enabled: c.enabled,
+    canManage: c.canManage,
+    input: c.input,
+    ...(withReadiness ? { ready: c.ready, account: c.account } : {}),
+  });
+  const chFact = (ch: ChannelRecord) => ({
+    id: ch.id,
+    since: ch.since,
+    state: ch.state,
+    connection: ch.connection,
+    connectionName: connById.get(ch.connection)?.name ?? null,
+    connectionBadge: display.connectionBadges.get(ch.connection) ?? null,
+    channelBadge: display.channelBadges.get(ch.id) ?? null,
+    inside: ch.inside,
+    insideWorkspaces:
+      ch.inside.kind === 'inbox' && ch.inside.workspaces ? ch.inside.workspaces.map(wsFact) : null,
+    outside: ch.outside,
+  });
+
+  if (target.kind === 'add-connection') {
+    const programs = inventory.programs.filter((p) => !programRequiresSetup(p));
+    if (inventory.connectionOwners.length === 0 || programs.length === 0) return null;
+    return JSON.stringify({
+      k: target.kind,
+      callerUserId,
+      owners: inventory.connectionOwners.map((o) => ({
+        o,
+        ws: o.kind === 'workspace' ? wsFact(o.id) : null,
+      })),
+      programs: programs.map((p) => ({ id: p.id, name: p.name })),
+    });
+  }
+
+  if (target.kind === 'open-channel') {
+    const ready = inventory.connections.filter((c) => c.enabled && c.ready && c.input !== null);
+    if (ready.length === 0) return null;
+    return JSON.stringify({
+      k: target.kind,
+      connections: ready.map((c) => connFact(c, true)),
+      workspaces: workspaces.map((w) => wsFact(w.id)),
+    });
+  }
+
+  const connId = connectionIdOf(target);
+  if (connId !== null) {
+    const conn = connById.get(connId);
+    if (!conn?.canManage || (target.kind === 'replace-key' && conn.program !== 'own')) return null;
+    const withAffected =
+      target.kind === 'declare-account-change' || target.kind === 'remove-connection';
+    return JSON.stringify({
+      k: target.kind,
+      connection: connFact(conn, false),
+      ...(withAffected
+        ? { affected: inventory.channels.filter((ch) => ch.connection === conn.id).map(chFact) }
+        : {}),
+    });
+  }
+
+  const chId = channelIdOf(target);
+  const ch = chId ? chById.get(chId) : undefined;
+  if (!ch) return null;
+  if (target.kind === 'close-channel')
+    return JSON.stringify({ k: target.kind, channel: chFact(ch) });
+  if (ch.inside.kind !== 'inbox') return null;
+
+  const conn = connById.get(ch.connection);
+  if (target.kind === 'move-channel') {
+    const compatible = inventory.connections.filter((c) =>
+      isConnectionCompatibleForInbox(
+        c,
+        ch.inside as Extract<ChannelInsideTarget, { kind: 'inbox' }>
+      )
+    );
+    return JSON.stringify({
+      k: target.kind,
+      channel: chFact(ch),
+      current: conn ? connFact(conn, true) : null,
+      connections: compatible.map((c) => connFact(c, true)),
+    });
+  }
+  if (target.kind === 'change-inside') {
+    return JSON.stringify({
+      k: target.kind,
+      channel: chFact(ch),
+      connection: conn ? connFact(conn, false) : null,
+      workspaces: workspaces.map((w) => wsFact(w.id)),
+    });
+  }
+  if (target.kind === 'confirm-code') {
+    if (ch.state !== 'waiting' || ch.expiresAt === null || conn?.input !== false) return null;
+    return JSON.stringify({
+      k: target.kind,
+      channel: chFact(ch),
+      connection: connFact(conn, false),
+    });
+  }
+  if (target.kind === 'confirm-incoming') {
+    if (ch.state !== 'waiting' || ch.outside === null || conn?.input === false) return null;
+    return JSON.stringify({
+      k: target.kind,
+      channel: chFact(ch),
+      connection: conn ? connFact(conn, false) : null,
+    });
+  }
+  if (
+    (target.kind === 'pause-channel' && ch.state !== 'open') ||
+    (target.kind === 'resume-channel' && ch.state !== 'paused') ||
+    (target.kind === 'renew-channel' && ch.state !== 'open' && ch.state !== 'paused')
+  ) {
+    return null;
+  }
+  return JSON.stringify({ k: target.kind, channel: chFact(ch) });
 }

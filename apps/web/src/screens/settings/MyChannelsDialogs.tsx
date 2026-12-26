@@ -1,1173 +1,801 @@
-import { useState } from 'react';
 import {
   Button,
   Dialog,
   DialogFooter,
   InlineAlert,
   Modal,
-  Picker,
   RadioGroup,
   Switch,
+  Tag,
   TextField,
 } from '../../primitives';
 import {
+  analyzeOutsideValue,
+  type BasisTarget,
   type ChannelConnectionOwner,
   type ChannelConnectionRecord,
   type ChannelInsideTarget,
-  type ChannelOneTimeSecret,
-  type ChannelProgramRecord,
-  type ChannelRecord,
+  type ChannelInventory,
+  type ChannelOutsideEnd,
   type ChannelWorkspaceOption,
+  channelIdOf,
+  connectionIdOf,
+  type DisplayIndex,
+  formatChannelTimestamp,
   formatConnectionDirection,
-  formatConnectionOwner,
-  type OutsideEndDisplay,
-  programRequiresVaultSetup,
-  resolveDistinctLabels,
-  shortIdentifier,
-  workspaceLabelFor,
+  formatOwnerLabel,
+  isConnectionCompatibleForInbox,
+  programRequiresSetup,
 } from './my-channels-model';
 
-/**
- * Displays a one-time connection key or confirmation code once.
- * Never persists the value outside local state; closing immediately wipes it in the caller.
- */
-export function OneTimeSecretDialog({
-  secret,
-  onClose,
-}: {
-  readonly secret: ChannelOneTimeSecret;
-  readonly onClose: () => void;
-}) {
-  const [reveal, setReveal] = useState(false);
-  const [copyState, setCopyState] = useState<'idle' | 'busy' | 'done' | 'failed'>('idle');
-  const isKey = secret.kind === 'connection-key';
-
-  async function copyValue() {
-    setCopyState('busy');
-    try {
-      await navigator.clipboard.writeText(secret.value);
-      setCopyState('done');
-    } catch {
-      setCopyState('failed');
-    }
-  }
-
+/** Labelled, bidi-isolated, mono, non-truncated display of an outside sender and place. */
+export function OutsideEndView({ outside }: { readonly outside: ChannelOutsideEnd }) {
   return (
-    <Modal
-      isOpen
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-    >
-      <Dialog
-        title={isKey ? 'Copy this connection key now' : 'Send this confirmation code now'}
-        closeLabel="Close"
-      >
-        {isKey ? (
-          <p>
-            Store this key for <strong>{secret.connectionName}</strong> securely and supply it to
-            your program. Start the program and wait until it shows Ready before asking for a
-            confirmation code. Once you close this window, you cannot view this key again.
-          </p>
-        ) : (
-          <p>
-            Send this code from your outside account on <strong>{secret.connectionName}</strong>{' '}
-            within 10 minutes, then select Refresh to confirm the account. Codes are cleared if the
-            server restarts, and once you close this window this code is not shown again.
-          </p>
-        )}
-        <Switch isSelected={reveal} onChange={setReveal}>
-          {isKey ? 'Reveal key' : 'Reveal confirmation code'}
-        </Switch>
-        {reveal ? (
-          <TextField
-            label={isKey ? 'Connection key' : 'Confirmation code'}
-            value={secret.value}
-            autoComplete="off"
-            isReadOnly
-          />
-        ) : null}
-        {copyState === 'done' ? <p role="status">Copied to clipboard.</p> : null}
-        {copyState === 'failed' ? (
-          <InlineAlert
-            message={`Couldn't copy the ${isKey ? 'key' : 'code'}. Reveal it and copy it manually.`}
-          />
-        ) : null}
-        <DialogFooter>
-          <Button
-            variant="secondary"
-            isDisabled={copyState === 'busy'}
-            onPress={() => void copyValue()}
-          >
-            Copy
-          </Button>
-          <Button variant="primary" slot="close">
-            Done
-          </Button>
-        </DialogFooter>
-      </Dialog>
-    </Modal>
-  );
-}
-
-export type ChannelDialogState =
-  | { readonly kind: 'open' }
-  | {
-      readonly kind: 'change-inside';
-      readonly channelId: string;
-      readonly openedConnectionId: string;
-    }
-  | {
-      readonly kind: 'change-outside';
-      readonly channelId: string;
-      readonly openedConnectionId: string;
-      readonly openedInsideKey: string;
-    };
-
-function isConnectionCompatibleForOutside(
-  connection: ChannelConnectionRecord,
-  inside: ChannelInsideTarget
-): boolean {
-  if (!connection.enabled || !connection.ready || connection.input === null) return false;
-  if (inside.kind === 'agent') {
-    if (connection.input !== true) return false;
-    if (connection.owner.kind === 'workspace' && connection.owner.id !== inside.workspace) {
-      return false;
-    }
-    return true;
-  }
-  if (connection.owner.kind === 'workspace') {
-    const scoped = inside.workspaces;
-    return Boolean(scoped && scoped.length === 1 && scoped[0] === connection.owner.id);
-  }
-  return true;
-}
-
-/**
- * Dialog for opening an inbox Channel or changing its inbox scope or outside end.
- * Reconciles live against the latest observed list so deleted or moved targets cannot be submitted.
- */
-export function ChannelFormDialog({
-  mode,
-  liveChannel,
-  callerUserId,
-  connections,
-  programs,
-  workspaces,
-  workspaceLabels,
-  connectionLabels,
-  disconnected,
-  busy,
-  checkingList,
-  error,
-  pendingCheckError,
-  onCheckCurrentList,
-  onCancel,
-  onSubmitOpen,
-  onSubmitInside,
-  onSubmitOutside,
-}: {
-  readonly mode: ChannelDialogState;
-  readonly liveChannel: ChannelRecord | null;
-  readonly callerUserId: string;
-  readonly connections: readonly ChannelConnectionRecord[];
-  readonly programs: readonly ChannelProgramRecord[];
-  readonly workspaces: readonly ChannelWorkspaceOption[];
-  readonly workspaceLabels: ReadonlyMap<string, string>;
-  readonly connectionLabels: ReadonlyMap<string, string>;
-  readonly disconnected: boolean;
-  readonly busy: boolean;
-  readonly checkingList: boolean;
-  readonly error: string | null;
-  readonly pendingCheckError: string | null;
-  readonly onCheckCurrentList: () => Promise<void>;
-  readonly onCancel: () => void;
-  readonly onSubmitOpen: (input: {
-    readonly connection: string;
-    readonly inside: ChannelInsideTarget;
-    readonly place?: string;
-  }) => Promise<void>;
-  readonly onSubmitInside: (channelId: string, inside: ChannelInsideTarget) => Promise<void>;
-  readonly onSubmitOutside: (
-    channelId: string,
-    connection: string,
-    place?: string,
-    explicitChoice?: boolean
-  ) => Promise<void>;
-}) {
-  const showsOutside = mode.kind === 'open' || mode.kind === 'change-outside';
-  const showsInside = mode.kind === 'open' || mode.kind === 'change-inside';
-
-  const readyConnections = connections.filter(
-    (item) => item.enabled && item.ready && item.input !== null
-  );
-  const selectableConnections =
-    mode.kind === 'change-outside'
-      ? liveChannel
-        ? readyConnections.filter((item) =>
-            isConnectionCompatibleForOutside(item, liveChannel.inside)
-          )
-        : []
-      : readyConnections;
-
-  const initialConnectionId =
-    mode.kind === 'change-inside'
-      ? (liveChannel?.connection ?? mode.openedConnectionId)
-      : mode.kind === 'change-outside'
-        ? liveChannel && selectableConnections.some((item) => item.id === liveChannel.connection)
-          ? liveChannel.connection
-          : ''
-        : selectableConnections.length === 1
-          ? selectableConnections[0]!.id
-          : '';
-
-  const [connectionId, setConnectionId] = useState<string>(initialConnectionId);
-  const [userSelectedConnection, setUserSelectedConnection] = useState<boolean>(false);
-  const [place, setPlace] = useState<string>('');
-  const [inboxAllWorkspaces, setInboxAllWorkspaces] = useState<boolean>(
-    liveChannel?.inside.kind === 'inbox' ? liveChannel.inside.workspaces === null : true
-  );
-  const [selectedWorkspaceIds, setSelectedWorkspaceIds] = useState<string[]>(
-    liveChannel?.inside.kind === 'inbox' && liveChannel.inside.workspaces
-      ? [...liveChannel.inside.workspaces]
-      : []
-  );
-  // If an existing stored Channel points to an agent, require an explicit choice before switching to inbox.
-  const [explicitInboxChoice, setExplicitInboxChoice] = useState<boolean>(
-    mode.kind === 'open' || liveChannel?.inside.kind === 'inbox'
-  );
-
-  const channelGone = mode.kind !== 'open' && liveChannel === null;
-  const insideConnectionMoved =
-    mode.kind === 'change-inside' &&
-    liveChannel !== null &&
-    liveChannel.connection !== mode.openedConnectionId;
-  const outsideConnectionMoved =
-    mode.kind === 'change-outside' &&
-    liveChannel !== null &&
-    liveChannel.connection !== mode.openedConnectionId;
-  const outsideInsideChanged =
-    mode.kind === 'change-outside' &&
-    liveChannel !== null &&
-    JSON.stringify(liveChannel.inside) !== mode.openedInsideKey;
-  const outsideRequiresFreshChoice = outsideConnectionMoved && !userSelectedConnection;
-
-  const effectiveConnectionId = outsideRequiresFreshChoice ? '' : connectionId;
-
-  // Inside edits always stay bound to the Channel's actual connection, even if disabled.
-  const selectedConnection =
-    mode.kind === 'change-inside'
-      ? liveChannel
-        ? connections.find((item) => item.id === liveChannel.connection)
-        : undefined
-      : connections.find((item) => item.id === effectiveConnectionId);
-
-  const selectedConnectionNoLongerReady =
-    showsOutside &&
-    effectiveConnectionId.length > 0 &&
-    !selectableConnections.some((item) => item.id === effectiveConnectionId);
-
-  const isSendOnlyConnection = selectedConnection?.input === false;
-  const workspaceScopedConnectionId =
-    selectedConnection?.owner.kind === 'workspace' ? selectedConnection.owner.id : null;
-
-  const availableWorkspaceIdSet = new Set(workspaces.map((item) => item.id));
-  const missingSelectedWorkspaces = selectedWorkspaceIds.filter(
-    (id) => !availableWorkspaceIdSet.has(id)
-  );
-
-  const connectionPickerLabels = resolveDistinctLabels(
-    selectableConnections,
-    (item) => item.id,
-    (item) => {
-      const prog = programs.find((p) => p.id === item.program);
-      const display = connectionLabels.get(item.id) ?? item.name;
-      const alreadyQualified = display !== item.name;
-      return alreadyQualified
-        ? `${display} · ${formatConnectionDirection(item.input)}`
-        : `${display} · ${prog?.name ?? item.program} · ${formatConnectionDirection(item.input)} · ${formatConnectionOwner(item.owner, workspaceLabels, callerUserId)}`;
-    },
-    (item, stage) => {
-      const display = connectionLabels.get(item.id) ?? item.name;
-      const dir = formatConnectionDirection(item.input);
-      if (stage === 1) return `${display} · ${dir} (${shortIdentifier(item.id, 6)})`;
-      if (stage === 2) return `${display} · ${dir} (${shortIdentifier(item.id, 12)})`;
-      return `${display} · ${dir} [${item.id}]`;
-    }
-  );
-
-  function handleConnectionSelect(nextId: string) {
-    setConnectionId(nextId);
-    setUserSelectedConnection(nextId.length > 0);
-    const nextConn = connections.find((item) => item.id === nextId);
-    if (!nextConn) return;
-    if (mode.kind === 'open' && nextConn.owner.kind === 'workspace') {
-      setInboxAllWorkspaces(false);
-      setSelectedWorkspaceIds([nextConn.owner.id]);
-    }
-  }
-
-  function toggleWorkspace(id: string) {
-    setExplicitInboxChoice(true);
-    setSelectedWorkspaceIds((current) => {
-      const cleaned = current.filter((item) => availableWorkspaceIdSet.has(item));
-      return cleaned.includes(id) ? cleaned.filter((item) => item !== id) : [...cleaned, id];
-    });
-  }
-
-  function buildInside(): ChannelInsideTarget | null {
-    if (!explicitInboxChoice) return null;
-    if (workspaceScopedConnectionId) {
-      return { kind: 'inbox', workspaces: [workspaceScopedConnectionId] };
-    }
-    if (inboxAllWorkspaces) {
-      return { kind: 'inbox', workspaces: null };
-    }
-    if (missingSelectedWorkspaces.length > 0) return null;
-    return selectedWorkspaceIds.length > 0
-      ? { kind: 'inbox', workspaces: selectedWorkspaceIds }
-      : null;
-  }
-
-  const trimmedPlace = place.trim();
-  const outsideReady =
-    !showsOutside ||
-    (!outsideInsideChanged &&
-      !outsideRequiresFreshChoice &&
-      effectiveConnectionId.length > 0 &&
-      selectableConnections.some((item) => item.id === effectiveConnectionId) &&
-      (!isSendOnlyConnection || trimmedPlace.length > 0));
-  const builtInside = showsInside ? buildInside() : null;
-  const insideReady = !showsInside || (!insideConnectionMoved && builtInside !== null);
-  const canSubmit =
-    !busy && !disconnected && !pendingCheckError && !channelGone && outsideReady && insideReady;
-
-  async function handleSubmit() {
-    if (!canSubmit) return;
-    if (mode.kind === 'open' && builtInside) {
-      await onSubmitOpen({
-        connection: effectiveConnectionId,
-        inside: builtInside,
-        ...(isSendOnlyConnection ? { place: trimmedPlace } : {}),
-      });
-      return;
-    }
-    if (mode.kind === 'change-inside' && liveChannel && builtInside) {
-      await onSubmitInside(liveChannel.id, builtInside);
-      return;
-    }
-    if (mode.kind === 'change-outside' && liveChannel) {
-      await onSubmitOutside(
-        liveChannel.id,
-        effectiveConnectionId,
-        isSendOnlyConnection ? trimmedPlace : undefined,
-        userSelectedConnection
-      );
-    }
-  }
-
-  const title =
-    mode.kind === 'open'
-      ? 'Open channel'
-      : mode.kind === 'change-inside'
-        ? 'Change destination'
-        : 'Change outside end';
-
-  const submitLabel =
-    mode.kind === 'open'
-      ? 'Start confirmation'
-      : mode.kind === 'change-inside'
-        ? 'Save destination'
-        : 'Start confirmation';
-
-  return (
-    <Modal
-      isOpen
-      size="M"
-      onOpenChange={(open) => {
-        if (!open && !busy && !checkingList) onCancel();
-      }}
-    >
-      <Dialog title={title} closeLabel="Close">
-        {disconnected ? (
-          <InlineAlert
-            variant="notice"
-            message="Disconnected. Changes are disabled until you reconnect."
-          />
-        ) : null}
-
-        {channelGone ? (
-          <InlineAlert
-            variant="notice"
-            message="This channel is no longer available and cannot be updated."
-          />
-        ) : null}
-
-        {insideConnectionMoved ? (
-          <InlineAlert
-            variant="notice"
-            message="This channel moved to another connection while this window was open. Close this window and review the updated channel before making changes."
-          />
-        ) : null}
-
-        {outsideInsideChanged ? (
-          <InlineAlert
-            variant="notice"
-            message="This channel's destination changed while this window was open. Close this window and review the updated channel before changing its outside end."
-          />
-        ) : outsideRequiresFreshChoice ? (
-          <InlineAlert
-            variant="notice"
-            message="This channel moved to another connection while this window was open. Choose a connection below before starting confirmation."
-          />
-        ) : null}
-
-        {!channelGone && !outsideInsideChanged && showsOutside ? (
-          selectableConnections.length === 0 ? (
-            <InlineAlert
-              variant="notice"
-              message="No compatible connection is ready right now. Start the connection program and wait until it shows Ready before starting confirmation."
-            />
-          ) : (
-            <>
-              {selectedConnectionNoLongerReady ? (
-                <InlineAlert
-                  variant="notice"
-                  message="The previously selected connection is no longer ready. Choose a ready connection below or wait until it shows Ready."
-                />
-              ) : null}
-              <Picker
-                label="Connection"
-                placeholder="Choose a connection…"
-                items={selectableConnections.map((item) => ({
-                  id: item.id,
-                  label: connectionPickerLabels.get(item.id) ?? item.name,
-                }))}
-                selectedKey={
-                  selectableConnections.some((item) => item.id === effectiveConnectionId)
-                    ? effectiveConnectionId
-                    : null
-                }
-                onSelectionChange={(key) => handleConnectionSelect(String(key ?? ''))}
-                isDisabled={busy || disconnected || Boolean(pendingCheckError)}
-              />
-              {effectiveConnectionId && !selectedConnectionNoLongerReady && isSendOnlyConnection ? (
-                <TextField
-                  label="Destination address"
-                  value={place}
-                  onChange={setPlace}
-                  placeholder="name@example.com"
-                  description="OpenKit will start a confirmation for this destination. Once the code arrives there, enter it within 10 minutes."
-                  isDisabled={busy || disconnected || Boolean(pendingCheckError)}
-                />
-              ) : effectiveConnectionId && !selectedConnectionNoLongerReady ? (
-                <p className="text-xs text-fg-muted">
-                  OpenKit will show a one-time confirmation code valid for 10 minutes (cleared if
-                  the server restarts) for you to send from your outside place.
-                </p>
-              ) : null}
-              {mode.kind === 'change-outside' ? (
-                <p className="text-xs text-fg-muted">
-                  Changing the outside end replaces this channel&apos;s access and requires fresh
-                  confirmation before messages resume.
-                </p>
-              ) : null}
-            </>
-          )
-        ) : null}
-
-        {!channelGone && showsInside ? (
-          <>
-            {mode.kind === 'change-inside' && !selectedConnection ? (
-              <InlineAlert
-                variant="notice"
-                message="The connection for this channel is not currently listed. Check the destination carefully before saving."
-              />
-            ) : null}
-
-            {mode.kind === 'change-inside' &&
-            liveChannel?.inside.kind === 'agent' &&
-            !explicitInboxChoice ? (
-              <InlineAlert
-                variant="notice"
-                message="This channel currently points to an agent. Choose an Inbox option below only if you want to switch it to Inbox."
-              />
-            ) : null}
-
-            <p className="text-xs text-fg-muted">
-              Inbox channels deliver fixed notices and links for items waiting on you.
-            </p>
-
-            {workspaceScopedConnectionId ? (
-              <p className="text-xs text-fg-muted">
-                This Workspace connection serves only{' '}
-                <strong>{workspaceLabelFor(workspaceScopedConnectionId, workspaceLabels)}</strong>.
-              </p>
-            ) : (
-              <div className="flex flex-col gap-2">
-                <RadioGroup
-                  label="Workspaces included"
-                  value={explicitInboxChoice ? (inboxAllWorkspaces ? 'all' : 'selected') : ''}
-                  onChange={(value) => {
-                    setExplicitInboxChoice(true);
-                    setInboxAllWorkspaces(value === 'all');
-                  }}
-                  isDisabled={busy || disconnected || Boolean(pendingCheckError)}
-                  items={[
-                    { id: 'all', label: 'All my Workspaces' },
-                    { id: 'selected', label: 'Selected Workspaces only' },
-                  ]}
-                />
-                {explicitInboxChoice && !inboxAllWorkspaces ? (
-                  <>
-                    {missingSelectedWorkspaces.length > 0 ? (
-                      <InlineAlert
-                        variant="notice"
-                        message="One or more previously selected Workspaces are no longer available. Choose from your current Workspaces below before saving."
-                      />
-                    ) : null}
-                    {workspaces.length === 0 ? (
-                      <p className="text-xs text-fg-muted">No Workspaces are available yet.</p>
-                    ) : (
-                      <div className="flex flex-col gap-1.5 pl-1">
-                        {workspaces.map((ws) => (
-                          <Switch
-                            key={ws.id}
-                            isSelected={selectedWorkspaceIds.includes(ws.id)}
-                            onChange={() => toggleWorkspace(ws.id)}
-                            isDisabled={busy || disconnected || Boolean(pendingCheckError)}
-                          >
-                            {workspaceLabelFor(ws.id, workspaceLabels)}
-                          </Switch>
-                        ))}
-                      </div>
-                    )}
-                  </>
-                ) : null}
-              </div>
-            )}
-          </>
-        ) : null}
-
-        {pendingCheckError ? (
-          <InlineAlert
-            variant="notice"
-            message={pendingCheckError}
-            action={
-              <Button
-                variant="secondary"
-                size="sm"
-                isDisabled={checkingList || disconnected}
-                onPress={() => void onCheckCurrentList()}
+    <dl className="grid grid-cols-1 gap-2 rounded-ok border border-separator bg-sunken/40 p-2.5 text-xs">
+      {[
+        { label: 'Outside sender', value: outside.sender },
+        { label: 'Outside place', value: outside.place },
+      ].map(({ label, value }) => {
+        const analysis = analyzeOutsideValue(value);
+        return (
+          <div key={label} className="flex flex-col gap-0.5">
+            <dt className="font-bold text-fg-muted">{label}</dt>
+            <dd className="flex flex-col gap-0.5 text-fg">
+              <bdi
+                dir="auto"
+                className="font-mono text-sm whitespace-pre-wrap break-all text-fg-strong"
               >
-                {checkingList ? 'Checking…' : 'Check current list'}
-              </Button>
-            }
-          />
-        ) : error ? (
-          <InlineAlert message={error} />
-        ) : null}
-
-        <DialogFooter>
-          <Button variant="secondary" isDisabled={busy || checkingList} onPress={onCancel}>
-            Cancel
-          </Button>
-          <Button variant="primary" isDisabled={!canSubmit} onPress={() => void handleSubmit()}>
-            {busy ? 'Saving…' : submitLabel}
-          </Button>
-        </DialogFooter>
-      </Dialog>
-    </Modal>
+                {analysis.segments.map((seg, i) => (
+                  <span
+                    // biome-ignore lint/suspicious/noArrayIndexKey: deterministic segments of immutable text
+                    key={i}
+                    className={
+                      seg.kind === 'plain' ? undefined : 'rounded bg-overlay px-0.5 text-notice-fg'
+                    }
+                  >
+                    {seg.text}
+                  </span>
+                ))}
+              </bdi>
+              {analysis.notes.length > 0 ? (
+                <span className="text-xs text-notice-fg">
+                  Includes {analysis.notes.join('; ')}.
+                </span>
+              ) : null}
+            </dd>
+          </div>
+        );
+      })}
+    </dl>
   );
 }
 
-export type ConnectionDialogState =
-  | { readonly kind: 'add' }
-  | { readonly kind: 'edit'; readonly connectionId: string };
-
-/**
- * Dialog for adding or editing a connection, reconciled live against current management rights
- * and page-scoped unknown-outcome verification.
- */
-export function ConnectionFormDialog({
-  mode,
-  liveConnection,
-  hasCurrentAuthority,
-  programs,
-  connectionOwners,
-  workspaceLabels,
-  disconnected,
-  busy,
-  checkingList,
-  error,
-  pendingCheckError,
-  onCheckCurrentList,
-  onCancel,
-  onSubmitAdd,
-  onSubmitEdit,
+/** Bounded Workspace list (never one joined sentence; invisible Workspaces remain explicit). */
+export function InboxTargetView({
+  inside,
+  workspaces,
+  workspaceBadges,
 }: {
-  readonly mode: ConnectionDialogState;
-  readonly liveConnection: ChannelConnectionRecord | null;
-  readonly hasCurrentAuthority: boolean;
-  readonly programs: readonly ChannelProgramRecord[];
-  readonly connectionOwners: readonly ChannelConnectionOwner[];
-  readonly workspaceLabels: ReadonlyMap<string, string>;
-  readonly disconnected: boolean;
-  readonly busy: boolean;
-  readonly checkingList: boolean;
-  readonly error: string | null;
-  readonly pendingCheckError: string | null;
-  readonly onCheckCurrentList: () => Promise<void>;
-  readonly onCancel: () => void;
-  readonly onSubmitAdd: (input: {
-    readonly name: string;
-    readonly owner: ChannelConnectionOwner;
-    readonly program: string;
-  }) => Promise<void>;
-  readonly onSubmitEdit: (input: {
-    readonly id: string;
-    readonly name: string;
-    readonly enabled: boolean;
-  }) => Promise<void>;
+  readonly inside: ChannelInsideTarget;
+  readonly workspaces: readonly ChannelWorkspaceOption[];
+  readonly workspaceBadges: ReadonlyMap<string, string>;
 }) {
-  const connectablePrograms = programs.filter((item) => !programRequiresVaultSetup(item));
-  const unavailablePrograms = programs.filter((item) => programRequiresVaultSetup(item));
-
-  const userOwner = connectionOwners.find(
-    (item): item is Extract<ChannelConnectionOwner, { kind: 'user' }> => item.kind === 'user'
-  );
-  const workspaceOwners = connectionOwners.filter(
-    (item): item is Extract<ChannelConnectionOwner, { kind: 'workspace' }> =>
-      item.kind === 'workspace'
-  );
-  const hasServerOwner = connectionOwners.some((item) => item.kind === 'server');
-
-  const initialOwnerKind: 'user' | 'workspace' | 'server' | '' = userOwner
-    ? 'user'
-    : workspaceOwners.length > 0
-      ? 'workspace'
-      : hasServerOwner
-        ? 'server'
-        : '';
-
-  const [name, setName] = useState(liveConnection?.name ?? '');
-  const [programId, setProgramId] = useState(
-    liveConnection?.program ?? (connectablePrograms.length === 1 ? connectablePrograms[0]!.id : '')
-  );
-  const [ownerKind, setOwnerKind] = useState<'user' | 'workspace' | 'server' | ''>(
-    initialOwnerKind
-  );
-  const [ownerWorkspaceId, setOwnerWorkspaceId] = useState(
-    workspaceOwners.length === 1 ? workspaceOwners[0]!.id : ''
-  );
-  const [enabled, setEnabled] = useState(liveConnection?.enabled ?? true);
-
-  const editGone = mode.kind === 'edit' && liveConnection === null;
-  const editUnauthorized =
-    mode.kind === 'edit' &&
-    liveConnection !== null &&
-    (!hasCurrentAuthority || !liveConnection.canManage);
-
-  const trimmedName = name.trim();
-  const resolvedOwner: ChannelConnectionOwner | null =
-    ownerKind === 'user'
-      ? (userOwner ?? null)
-      : ownerKind === 'server'
-        ? hasServerOwner
-          ? { kind: 'server' }
-          : null
-        : ownerKind === 'workspace'
-          ? (workspaceOwners.find((item) => item.id === ownerWorkspaceId) ?? null)
-          : null;
-
-  const ownerNoLongerPermitted =
-    mode.kind === 'add' &&
-    hasCurrentAuthority &&
-    connectionOwners.length > 0 &&
-    ownerKind !== '' &&
-    resolvedOwner === null &&
-    (ownerKind !== 'workspace' || ownerWorkspaceId !== '');
-
-  const programValid =
-    mode.kind === 'edit' || connectablePrograms.some((item) => item.id === programId);
-  const ownerReady = mode.kind === 'edit' || (hasCurrentAuthority && resolvedOwner !== null);
-  const canSubmit =
-    !busy &&
-    !disconnected &&
-    !pendingCheckError &&
-    !editGone &&
-    !editUnauthorized &&
-    trimmedName.length > 0 &&
-    programValid &&
-    ownerReady;
-
-  async function handleSubmit() {
-    if (!canSubmit) return;
-    if (mode.kind === 'edit') {
-      if (!liveConnection) return;
-      await onSubmitEdit({ id: liveConnection.id, name: trimmedName, enabled });
-      return;
-    }
-    if (!resolvedOwner) return;
-    await onSubmitAdd({ name: trimmedName, owner: resolvedOwner, program: programId });
+  if (inside.kind === 'agent') {
+    return (
+      <p className="text-xs text-fg-muted">
+        Connected to an agent. Only closing this channel is available here.
+      </p>
+    );
   }
+  if (inside.workspaces === null) {
+    return <p className="text-xs text-fg-muted">Inbox · All your Workspaces</p>;
+  }
+  const byId = new Map(workspaces.map((item) => [item.id, item]));
+  return (
+    <div className="flex flex-col gap-1">
+      <span className="text-xs text-fg-muted">Inbox · Selected Workspaces</span>
+      <ul className="flex flex-wrap gap-1.5" aria-label="Included Workspaces">
+        {inside.workspaces.map((id) => {
+          const ws = byId.get(id);
+          const badge = workspaceBadges.get(id);
+          return (
+            <li
+              key={id}
+              className="inline-flex items-center gap-1.5 rounded-ok border border-border bg-sunken px-2 py-0.5 text-xs text-fg"
+            >
+              <span>{ws ? ws.name : 'Workspace no longer visible'}</span>
+              {badge ? <Tag>{badge}</Tag> : null}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
 
-  const fieldsDisabled =
-    busy || disconnected || Boolean(pendingCheckError) || editGone || editUnauthorized;
+export interface PageDraft {
+  readonly target: BasisTarget;
+  readonly basis: string;
+  readonly name: string;
+  readonly ownerKey: string;
+  readonly programId: string;
+  readonly enabled: boolean;
+  readonly connectionId: string;
+  readonly place: string;
+  readonly inboxScope: 'all' | 'selected';
+  readonly workspaceIds: readonly string[];
+  readonly code: string;
+  readonly error: string | null;
+  readonly unknownOutcome: boolean;
+}
+
+const DIALOG_COPY: Readonly<Record<string, { readonly title: string; readonly submit: string }>> = {
+  'add-connection': { title: 'Add connection', submit: 'Add connection' },
+  'edit-connection': { title: 'Edit connection', submit: 'Save changes' },
+  'replace-key': { title: 'Replace connection key?', submit: 'Replace key' },
+  'declare-account-change': { title: 'Declare account change?', submit: 'Confirm account change' },
+  'remove-connection': { title: 'Remove connection?', submit: 'Remove connection' },
+  'open-channel': { title: 'Open channel', submit: 'Start confirmation' },
+  'move-channel': { title: 'Move or start confirmation again', submit: 'Start confirmation' },
+  'change-inside': { title: 'Choose Workspaces', submit: 'Save Workspaces' },
+  'confirm-code': { title: 'Enter confirmation code', submit: 'Confirm code' },
+  'close-channel': { title: 'Close channel?', submit: 'Close channel' },
+};
+
+export const ownerSelectionKey = (owner: ChannelConnectionOwner): string =>
+  owner.kind === 'server' ? 'server' : `${owner.kind}:${owner.id}`;
+
+export const resolveOwnerByKey = (
+  key: string,
+  owners: readonly ChannelConnectionOwner[]
+): ChannelConnectionOwner | null => owners.find((item) => ownerSelectionKey(item) === key) ?? null;
+
+export function createInitialDraft(
+  target: BasisTarget,
+  basis: string,
+  inventory: ChannelInventory
+): PageDraft {
+  const base: PageDraft = {
+    target,
+    basis,
+    name: '',
+    ownerKey: '',
+    programId: '',
+    enabled: true,
+    connectionId: '',
+    place: '',
+    inboxScope: 'all',
+    workspaceIds: [],
+    code: '',
+    error: null,
+    unknownOutcome: false,
+  };
+  if (target.kind === 'add-connection') {
+    const connectable = inventory.programs.filter((p) => !programRequiresSetup(p));
+    const owner =
+      inventory.connectionOwners.find((o) => o.kind === 'user') ?? inventory.connectionOwners[0];
+    return {
+      ...base,
+      programId: connectable.length === 1 ? connectable[0]!.id : '',
+      ownerKey: owner ? ownerSelectionKey(owner) : '',
+    };
+  }
+  if (target.kind === 'edit-connection') {
+    const conn = inventory.connections.find((c) => c.id === target.connectionId);
+    return { ...base, name: conn?.name ?? '', enabled: conn?.enabled ?? true };
+  }
+  if (target.kind === 'open-channel') {
+    const ready = inventory.connections.filter((c) => c.enabled && c.ready && c.input !== null);
+    const only = ready.length === 1 ? ready[0]! : undefined;
+    return {
+      ...base,
+      connectionId: only?.id ?? '',
+      inboxScope: only?.owner.kind === 'workspace' ? 'selected' : 'all',
+      workspaceIds: only?.owner.kind === 'workspace' ? [only.owner.id] : [],
+    };
+  }
+  if (target.kind === 'move-channel') {
+    const ch = inventory.channels.find((item) => item.id === target.channelId);
+    const ok =
+      ch?.inside.kind === 'inbox' &&
+      inventory.connections.some(
+        (c) =>
+          c.id === ch.connection &&
+          isConnectionCompatibleForInbox(
+            c,
+            ch.inside as Extract<ChannelInsideTarget, { kind: 'inbox' }>
+          )
+      );
+    return { ...base, connectionId: ok && ch ? ch.connection : '' };
+  }
+  if (target.kind === 'change-inside') {
+    const ch = inventory.channels.find((item) => item.id === target.channelId);
+    if (ch?.inside.kind === 'inbox') {
+      return {
+        ...base,
+        inboxScope: ch.inside.workspaces === null ? 'all' : 'selected',
+        workspaceIds: ch.inside.workspaces ? [...ch.inside.workspaces] : [],
+      };
+    }
+  }
+  return base;
+}
+
+function DialogStatusBanner({
+  offline,
+  basisGone,
+  basisChanged,
+  unknownOutcome,
+  gateOpen,
+  isClose,
+  error,
+  submitting,
+  refreshingList,
+  onReviewAgain,
+  onRefreshList,
+}: {
+  readonly offline: boolean;
+  readonly basisGone: boolean;
+  readonly basisChanged: boolean;
+  readonly unknownOutcome: boolean;
+  readonly gateOpen: boolean;
+  readonly isClose: boolean;
+  readonly error: string | null;
+  readonly submitting: boolean;
+  readonly refreshingList: boolean;
+  readonly onReviewAgain: () => void;
+  readonly onRefreshList: () => void;
+}) {
+  if (offline) {
+    return (
+      <InlineAlert
+        variant="notice"
+        message="You are offline. Actions, including closing a channel, are paused until you reconnect."
+      />
+    );
+  }
+  if (basisGone) {
+    return (
+      <InlineAlert
+        variant="notice"
+        message="This changed while you were looking and is no longer available."
+      />
+    );
+  }
+  if (basisChanged) {
+    return (
+      <InlineAlert
+        variant="notice"
+        message="This changed while you were looking. Review the updated details before continuing."
+        action={
+          <Button variant="secondary" size="sm" isDisabled={submitting} onPress={onReviewAgain}>
+            Review again
+          </Button>
+        }
+      />
+    );
+  }
+  if (unknownOutcome) {
+    return (
+      <InlineAlert
+        variant="notice"
+        message={
+          error ??
+          "Couldn't confirm whether this completed. Check the current list before trying again."
+        }
+        action={
+          gateOpen ? (
+            <Button variant="secondary" size="sm" onPress={onReviewAgain}>
+              Review again
+            </Button>
+          ) : (
+            <Button
+              variant="secondary"
+              size="sm"
+              isDisabled={refreshingList}
+              onPress={onRefreshList}
+            >
+              Try again
+            </Button>
+          )
+        }
+      />
+    );
+  }
+  if (!gateOpen && !isClose) {
+    return (
+      <InlineAlert
+        variant="notice"
+        message="Waiting for a fresh list before sending changes."
+        action={
+          <Button variant="secondary" size="sm" isDisabled={refreshingList} onPress={onRefreshList}>
+            Try again
+          </Button>
+        }
+      />
+    );
+  }
+  return error ? <InlineAlert message={error} /> : null;
+}
+
+function WorkspaceScopeFields({
+  wsScopedConnId,
+  inboxScope,
+  workspaceIds,
+  workspaces,
+  workspaceBadges,
+  frozen,
+  onChange,
+}: {
+  readonly wsScopedConnId: string | null;
+  readonly inboxScope: 'all' | 'selected';
+  readonly workspaceIds: readonly string[];
+  readonly workspaces: readonly ChannelWorkspaceOption[];
+  readonly workspaceBadges: ReadonlyMap<string, string>;
+  readonly frozen: boolean;
+  readonly onChange: (patch: Partial<PageDraft>) => void;
+}) {
+  if (wsScopedConnId) {
+    return (
+      <p className="text-xs text-fg-muted">
+        This Workspace connection serves only{' '}
+        <strong>
+          {workspaces.find((w) => w.id === wsScopedConnId)?.name ?? 'Workspace no longer visible'}
+        </strong>
+        .
+      </p>
+    );
+  }
+  const visibleIds = new Set(workspaces.map((w) => w.id));
+  const invisibleIds = workspaceIds.filter((id) => !visibleIds.has(id));
+  const toggle = (id: string) =>
+    onChange({
+      workspaceIds: workspaceIds.includes(id)
+        ? workspaceIds.filter((x) => x !== id)
+        : [...workspaceIds, id],
+    });
+  return (
+    <div className="flex flex-col gap-2">
+      <RadioGroup
+        label="Workspaces included"
+        value={inboxScope}
+        onChange={(v) => onChange({ inboxScope: v === 'all' ? 'all' : 'selected' })}
+        isDisabled={frozen}
+        items={[
+          { id: 'all', label: 'All my Workspaces' },
+          { id: 'selected', label: 'Selected Workspaces only' },
+        ]}
+      />
+      {inboxScope === 'selected' ? (
+        <div className="flex flex-col gap-1.5 pl-1">
+          {invisibleIds.map((id) => (
+            <Switch key={id} isSelected onChange={() => toggle(id)} isDisabled={frozen}>
+              <span>Workspace no longer visible</span>
+            </Switch>
+          ))}
+          {workspaces.length === 0 && invisibleIds.length === 0 ? (
+            <p className="text-xs text-fg-muted">No Workspaces are available yet.</p>
+          ) : null}
+          {workspaces.map((ws) => {
+            const badge = workspaceBadges.get(ws.id);
+            return (
+              <Switch
+                key={ws.id}
+                isSelected={workspaceIds.includes(ws.id)}
+                onChange={() => toggle(ws.id)}
+                isDisabled={frozen}
+              >
+                <span className="inline-flex flex-wrap items-center gap-1.5">
+                  <span>{ws.name}</span>
+                  {badge ? <Tag>{badge}</Tag> : null}
+                </span>
+              </Switch>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** Single modal dialog for every My channels action, governed by one basis and one gate. */
+export function MyChannelsDialog({
+  draft,
+  currentBasis,
+  inventory,
+  workspaces,
+  display,
+  callerUserId,
+  gateOpen,
+  offline,
+  submitting,
+  refreshingList,
+  onChange,
+  onReviewAgain,
+  onRefreshList,
+  onCancel,
+  onSubmit,
+}: {
+  readonly draft: PageDraft;
+  readonly currentBasis: string | null;
+  readonly inventory: ChannelInventory;
+  readonly workspaces: readonly ChannelWorkspaceOption[];
+  readonly display: DisplayIndex;
+  readonly callerUserId: string;
+  readonly gateOpen: boolean;
+  readonly offline: boolean;
+  readonly submitting: boolean;
+  readonly refreshingList: boolean;
+  readonly onChange: (patch: Partial<PageDraft>) => void;
+  readonly onReviewAgain: () => void;
+  readonly onRefreshList: () => void;
+  readonly onCancel: () => void;
+  readonly onSubmit: () => void;
+}) {
+  const isClose = draft.target.kind === 'close-channel';
+  const basisGone = currentBasis === null;
+  const basisChanged = !basisGone && currentBasis !== draft.basis;
+  const frozen = submitting || offline || basisGone || basisChanged || (!gateOpen && !isClose);
+
+  const chId = channelIdOf(draft.target);
+  const connId = connectionIdOf(draft.target);
+  const targetChannel = chId ? (inventory.channels.find((c) => c.id === chId) ?? null) : null;
+  const targetConnection = connId
+    ? (inventory.connections.find((c) => c.id === connId) ?? null)
+    : null;
+
+  const programName = (id: string) => inventory.programs.find((p) => p.id === id)?.name ?? id;
+  const connectable = inventory.programs.filter((p) => !programRequiresSetup(p));
+  const unavailable = inventory.programs.filter((p) => programRequiresSetup(p));
+  const readyConnections = inventory.connections.filter(
+    (c) => c.enabled && c.ready && c.input !== null
+  );
+  const moveConnections =
+    draft.target.kind === 'move-channel' && targetChannel?.inside.kind === 'inbox'
+      ? inventory.connections.filter((c) =>
+          isConnectionCompatibleForInbox(
+            c,
+            targetChannel.inside as Extract<ChannelInsideTarget, { kind: 'inbox' }>
+          )
+        )
+      : [];
+
+  const chosenConn: ChannelConnectionRecord | null =
+    draft.target.kind === 'open-channel' || draft.target.kind === 'move-channel'
+      ? (inventory.connections.find((c) => c.id === draft.connectionId) ?? null)
+      : draft.target.kind === 'change-inside' && targetChannel
+        ? (inventory.connections.find((c) => c.id === targetChannel.connection) ?? null)
+        : null;
+  const wsScopedConnId = chosenConn?.owner.kind === 'workspace' ? chosenConn.owner.id : null;
+  const isSendOnly = chosenConn?.input === false;
+  const affectedChannels = targetConnection
+    ? inventory.channels.filter((ch) => ch.connection === targetConnection.id)
+    : [];
+
+  const inputValid = (() => {
+    switch (draft.target.kind) {
+      case 'add-connection':
+        return (
+          draft.name.trim().length > 0 &&
+          connectable.some((p) => p.id === draft.programId) &&
+          resolveOwnerByKey(draft.ownerKey, inventory.connectionOwners) !== null
+        );
+      case 'edit-connection':
+        return draft.name.trim().length > 0 && targetConnection !== null;
+      case 'open-channel':
+        return (
+          readyConnections.some((c) => c.id === draft.connectionId) &&
+          (!isSendOnly || draft.place.trim().length > 0) &&
+          (wsScopedConnId !== null || draft.inboxScope === 'all' || draft.workspaceIds.length > 0)
+        );
+      case 'move-channel':
+        return (
+          moveConnections.some((c) => c.id === draft.connectionId) &&
+          (!isSendOnly || draft.place.trim().length > 0)
+        );
+      case 'change-inside':
+        return (
+          wsScopedConnId !== null || draft.inboxScope === 'all' || draft.workspaceIds.length > 0
+        );
+      case 'confirm-code':
+        return draft.code.trim().length > 0;
+      default:
+        return true;
+    }
+  })();
+
+  const copy = DIALOG_COPY[draft.target.kind] ?? { title: 'Channel action', submit: 'Continue' };
+  const connList = draft.target.kind === 'open-channel' ? readyConnections : moveConnections;
 
   return (
     <Modal
       isOpen
       size="M"
+      isDismissable={!submitting}
       onOpenChange={(open) => {
-        if (!open && !busy && !checkingList) onCancel();
+        if (!open && !submitting) onCancel();
       }}
     >
-      <Dialog title={mode.kind === 'add' ? 'Add connection' : 'Edit connection'} closeLabel="Close">
-        {disconnected ? (
-          <InlineAlert
-            variant="notice"
-            message="Disconnected. Changes are disabled until you reconnect."
-          />
-        ) : null}
-
-        {editGone ? (
-          <InlineAlert
-            variant="notice"
-            message="This connection was removed and can no longer be edited."
-          />
-        ) : editUnauthorized ? (
-          <InlineAlert
-            variant="notice"
-            message="You no longer have permission to manage this connection."
-          />
-        ) : null}
-
-        {mode.kind === 'add' ? (
-          <p className="text-xs text-fg-muted">
-            Whoever runs this program can write messages in the name of each person who confirms a
-            channel on it, and can read every message sent through it.
-          </p>
-        ) : null}
-
-        <TextField
-          label="Name"
-          value={name}
-          onChange={setName}
-          placeholder="Team bot or personal bridge"
-          isDisabled={fieldsDisabled}
+      <Dialog title={copy.title} closeLabel={submitting ? undefined : 'Close'}>
+        <DialogStatusBanner
+          offline={offline}
+          basisGone={basisGone}
+          basisChanged={basisChanged}
+          unknownOutcome={draft.unknownOutcome}
+          gateOpen={gateOpen}
+          isClose={isClose}
+          error={draft.error}
+          submitting={submitting}
+          refreshingList={refreshingList}
+          onReviewAgain={onReviewAgain}
+          onRefreshList={onRefreshList}
         />
 
-        {mode.kind === 'add' ? (
+        {!basisGone && draft.target.kind === 'add-connection' ? (
           <>
-            {connectablePrograms.length === 0 ? (
-              <InlineAlert
-                variant="notice"
-                message="No connection program can be added here right now."
-              />
-            ) : (
-              <Picker
+            <p className="text-xs text-fg-muted">
+              Whoever runs this program can write messages in the name of each person who confirms a
+              channel on it, and can read every message sent through it.
+            </p>
+            <TextField
+              label="Name"
+              value={draft.name}
+              onChange={(name) => onChange({ name })}
+              placeholder="Personal bridge or team bot"
+              isDisabled={frozen}
+            />
+            {connectable.length > 1 ? (
+              <RadioGroup
                 label="Program"
-                placeholder="Choose a program…"
-                items={connectablePrograms.map((item) => ({
-                  id: item.id,
-                  label: item.name,
-                }))}
-                selectedKey={programValid && programId ? programId : null}
-                onSelectionChange={(key) => setProgramId(String(key ?? ''))}
-                isDisabled={fieldsDisabled}
+                value={draft.programId}
+                onChange={(programId) => onChange({ programId })}
+                isDisabled={frozen}
+                items={connectable.map((p) => ({ id: p.id, label: p.name }))}
               />
-            )}
-
-            {unavailablePrograms.length > 0 ? (
+            ) : connectable.length === 1 ? (
               <p className="text-xs text-fg-muted">
-                {unavailablePrograms.map((item) => item.name).join(', ')} require credentials stored
-                in the Vault and cannot be connected from this page yet.
+                Program: <strong>{connectable[0]!.name}</strong>
               </p>
             ) : null}
+            {unavailable.length > 0 ? (
+              <p className="text-xs text-fg-muted">
+                {unavailable.map((p) => p.name).join(', ')} require additional credential setup and
+                cannot be added here yet.
+              </p>
+            ) : null}
+            <RadioGroup
+              label="Who manages this connection"
+              value={draft.ownerKey}
+              onChange={(ownerKey) => onChange({ ownerKey })}
+              isDisabled={frozen}
+              items={inventory.connectionOwners.map((owner) => {
+                const text = formatOwnerLabel(owner, workspaces, callerUserId);
+                const wsBadge =
+                  owner.kind === 'workspace'
+                    ? (display.workspaceBadges.get(owner.id) ?? null)
+                    : null;
+                return {
+                  id: ownerSelectionKey(owner),
+                  label: wsBadge ? `${text} (${wsBadge})` : text,
+                  content: (
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <span>{text}</span>
+                      {wsBadge ? <Tag>{wsBadge}</Tag> : null}
+                    </span>
+                  ),
+                };
+              })}
+            />
+          </>
+        ) : null}
 
-            {!hasCurrentAuthority || connectionOwners.length === 0 ? (
+        {!basisGone && draft.target.kind === 'edit-connection' && targetConnection ? (
+          <>
+            <TextField
+              label="Name"
+              value={draft.name}
+              onChange={(name) => onChange({ name })}
+              isDisabled={frozen}
+            />
+            <Switch
+              isSelected={draft.enabled}
+              onChange={(enabled) => onChange({ enabled })}
+              isDisabled={frozen}
+            >
+              Enabled
+            </Switch>
+          </>
+        ) : null}
+
+        {!basisGone && draft.target.kind === 'replace-key' && targetConnection ? (
+          <p>
+            Replace the program key for <strong>{targetConnection.name}</strong>? The current key
+            stops working right away, and any previous key shown on this page is cleared as soon as
+            you confirm.
+          </p>
+        ) : null}
+
+        {!basisGone &&
+        (draft.target.kind === 'declare-account-change' ||
+          draft.target.kind === 'remove-connection') &&
+        targetConnection ? (
+          <>
+            <p>
+              {draft.target.kind === 'remove-connection'
+                ? `Remove "${targetConnection.name}"? Every channel using it will be closed.`
+                : `Declare that the outside account for "${targetConnection.name}" changed? Open channels on it will require fresh confirmation.`}
+            </p>
+            {affectedChannels.length > 0 ? (
+              <ul className="flex flex-col gap-1.5" aria-label="Affected channels">
+                {affectedChannels.map((ch) => (
+                  <li
+                    key={ch.id}
+                    className="rounded-ok border border-separator bg-sunken/40 p-2 text-xs"
+                  >
+                    <InboxTargetView
+                      inside={ch.inside}
+                      workspaces={workspaces}
+                      workspaceBadges={display.workspaceBadges}
+                    />
+                    {ch.outside ? (
+                      <div className="mt-1.5">
+                        <OutsideEndView outside={ch.outside} />
+                      </div>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-xs text-fg-muted">No channels currently use this connection.</p>
+            )}
+          </>
+        ) : null}
+
+        {!basisGone &&
+        (draft.target.kind === 'open-channel' || draft.target.kind === 'move-channel') ? (
+          <>
+            {draft.target.kind === 'move-channel' && targetChannel ? (
+              <InboxTargetView
+                inside={targetChannel.inside}
+                workspaces={workspaces}
+                workspaceBadges={display.workspaceBadges}
+              />
+            ) : null}
+            {connList.length === 0 ? (
               <InlineAlert
                 variant="notice"
-                message="Your account does not currently have permission to add a connection."
+                message={
+                  draft.target.kind === 'move-channel'
+                    ? 'No compatible ready connection is available. Workspace connections only serve channels covering that single Workspace.'
+                    : 'No ready connection is available.'
+                }
               />
             ) : (
-              <>
-                {ownerNoLongerPermitted ? (
-                  <InlineAlert
-                    variant="notice"
-                    message="Your permission to add a connection for that owner has changed. Choose an allowed owner below or close this window."
-                  />
-                ) : null}
-                <RadioGroup
-                  label="Who owns this connection"
-                  value={ownerKind}
-                  onChange={(value) => {
-                    const next =
-                      value === 'server' ? 'server' : value === 'workspace' ? 'workspace' : 'user';
-                    setOwnerKind(next);
-                  }}
-                  isDisabled={fieldsDisabled}
-                  items={[
-                    ...(userOwner
-                      ? [
-                          {
-                            id: 'user',
-                            label: 'Personal (only you)',
-                            content: (
-                              <>
-                                <span className="font-bold text-fg-strong">
-                                  Personal (only you)
-                                </span>
-                                <span className="text-xs text-fg-muted">
-                                  Only you can open channels on this connection.
-                                </span>
-                              </>
-                            ),
-                          },
-                        ]
-                      : []),
-                    ...(workspaceOwners.length > 0
-                      ? [
-                          {
-                            id: 'workspace',
-                            label: 'Workspace',
-                            content: (
-                              <>
-                                <span className="font-bold text-fg-strong">Workspace</span>
-                                <span className="text-xs text-fg-muted">
-                                  Shared inside one Workspace.
-                                </span>
-                              </>
-                            ),
-                          },
-                        ]
-                      : []),
-                    ...(hasServerOwner
-                      ? [
-                          {
-                            id: 'server',
-                            label: 'Server',
-                            content: (
-                              <>
-                                <span className="font-bold text-fg-strong">Server</span>
-                                <span className="text-xs text-fg-muted">
-                                  Available to members across this server.
-                                </span>
-                              </>
-                            ),
-                          },
-                        ]
-                      : []),
-                  ]}
-                />
-              </>
+              <RadioGroup
+                label="Connection"
+                value={draft.connectionId}
+                onChange={(connectionId) => {
+                  const next = inventory.connections.find((c) => c.id === connectionId);
+                  onChange(
+                    draft.target.kind === 'open-channel' && next?.owner.kind === 'workspace'
+                      ? { connectionId, inboxScope: 'selected', workspaceIds: [next.owner.id] }
+                      : { connectionId }
+                  );
+                }}
+                isDisabled={frozen}
+                items={connList.map((conn) => {
+                  const dupBadge = display.connectionBadges.get(conn.id);
+                  const ownerWsBadge =
+                    conn.owner.kind === 'workspace'
+                      ? (display.workspaceBadges.get(conn.owner.id) ?? null)
+                      : null;
+                  return {
+                    id: conn.id,
+                    label: dupBadge ? `${conn.name} (${dupBadge})` : conn.name,
+                    content: (
+                      <span className="flex flex-col gap-0.5">
+                        <span className="flex flex-wrap items-center gap-1.5 font-medium text-fg-strong">
+                          <span>{conn.name}</span>
+                          {dupBadge ? <Tag>{dupBadge}</Tag> : null}
+                        </span>
+                        <span className="flex flex-wrap items-center gap-1.5 text-xs text-fg-muted">
+                          <span>{programName(conn.program)}</span>
+                          <span>·</span>
+                          <span>{formatConnectionDirection(conn.input)}</span>
+                          <span>·</span>
+                          <span>{formatOwnerLabel(conn.owner, workspaces, callerUserId)}</span>
+                          {ownerWsBadge ? <Tag>{ownerWsBadge}</Tag> : null}
+                          {conn.account ? <span>· Account: {conn.account}</span> : null}
+                        </span>
+                      </span>
+                    ),
+                  };
+                })}
+              />
             )}
-
-            {ownerKind === 'workspace' && workspaceOwners.length > 0 ? (
-              <Picker
-                label="Workspace"
-                placeholder="Choose a Workspace…"
-                items={workspaceOwners.map((ws) => ({
-                  id: ws.id,
-                  label: workspaceLabelFor(ws.id, workspaceLabels),
-                }))}
-                selectedKey={
-                  workspaceOwners.some((ws) => ws.id === ownerWorkspaceId) ? ownerWorkspaceId : null
-                }
-                onSelectionChange={(key) => setOwnerWorkspaceId(String(key ?? ''))}
-                isDisabled={fieldsDisabled}
-              />
-            ) : null}
-          </>
-        ) : (
-          <Switch isSelected={enabled} onChange={setEnabled} isDisabled={fieldsDisabled}>
-            Connection enabled
-          </Switch>
-        )}
-
-        {pendingCheckError ? (
-          <InlineAlert
-            variant="notice"
-            message={pendingCheckError}
-            action={
-              <Button
-                variant="secondary"
-                size="sm"
-                isDisabled={checkingList || disconnected}
-                onPress={() => void onCheckCurrentList()}
-              >
-                {checkingList ? 'Checking…' : 'Check current list'}
-              </Button>
-            }
-          />
-        ) : error ? (
-          <InlineAlert message={error} />
-        ) : null}
-
-        <DialogFooter>
-          <Button variant="secondary" isDisabled={busy || checkingList} onPress={onCancel}>
-            Cancel
-          </Button>
-          <Button variant="primary" isDisabled={!canSubmit} onPress={() => void handleSubmit()}>
-            {busy ? 'Saving…' : mode.kind === 'add' ? 'Add connection' : 'Save changes'}
-          </Button>
-        </DialogFooter>
-      </Dialog>
-    </Modal>
-  );
-}
-
-export type ConfirmChannelDangerState =
-  | {
-      readonly kind: 'close-channel';
-      readonly channelId: string;
-      readonly openedFingerprint: string;
-    }
-  | { readonly kind: 'remove-connection'; readonly connectionId: string }
-  | { readonly kind: 'rotate-key'; readonly connectionId: string }
-  | { readonly kind: 'declare-account'; readonly connectionId: string };
-
-/**
- * Explicit live-reconciled confirmation dialog for ending or resetting channels and connections.
- */
-export function ConfirmDangerDialog({
-  state,
-  hasCurrentAuthority,
-  liveChannel,
-  liveConnection,
-  connectionLabel,
-  insideLabel,
-  outsideDisplay,
-  affectedChannelCount,
-  closeTargetChanged,
-  onAcknowledgeCloseChange,
-  disconnected,
-  busy,
-  checkingList,
-  error,
-  pendingCheckError,
-  onCheckCurrentList,
-  onCancel,
-  onConfirm,
-}: {
-  readonly state: ConfirmChannelDangerState;
-  readonly hasCurrentAuthority: boolean;
-  readonly liveChannel: ChannelRecord | null;
-  readonly liveConnection: ChannelConnectionRecord | null;
-  readonly connectionLabel: string;
-  readonly insideLabel: string;
-  readonly outsideDisplay: OutsideEndDisplay;
-  readonly affectedChannelCount: number;
-  readonly closeTargetChanged: boolean;
-  readonly onAcknowledgeCloseChange: () => void;
-  readonly disconnected: boolean;
-  readonly busy: boolean;
-  readonly checkingList: boolean;
-  readonly error: string | null;
-  readonly pendingCheckError: string | null;
-  readonly onCheckCurrentList: () => Promise<void>;
-  readonly onCancel: () => void;
-  readonly onConfirm: () => Promise<void>;
-}) {
-  const destructive = state.kind === 'close-channel' || state.kind === 'remove-connection';
-  const title =
-    state.kind === 'close-channel'
-      ? 'Close channel?'
-      : state.kind === 'remove-connection'
-        ? 'Remove connection?'
-        : state.kind === 'rotate-key'
-          ? 'Replace connection key?'
-          : 'Confirm account change?';
-
-  const confirmLabel =
-    state.kind === 'close-channel'
-      ? 'Close channel'
-      : state.kind === 'remove-connection'
-        ? 'Remove connection'
-        : state.kind === 'rotate-key'
-          ? 'Replace key'
-          : 'Confirm account change';
-
-  const channelGone = state.kind === 'close-channel' && liveChannel === null;
-  const connGone = state.kind !== 'close-channel' && liveConnection === null;
-  const connUnauthorized =
-    state.kind !== 'close-channel' &&
-    liveConnection !== null &&
-    (!hasCurrentAuthority || !liveConnection.canManage);
-  const rotateUnsupported =
-    state.kind === 'rotate-key' && liveConnection !== null && liveConnection.program !== 'own';
-
-  const canConfirm =
-    !busy &&
-    !disconnected &&
-    !pendingCheckError &&
-    !channelGone &&
-    !connGone &&
-    !connUnauthorized &&
-    !rotateUnsupported &&
-    !(state.kind === 'close-channel' && closeTargetChanged);
-
-  return (
-    <Modal
-      isOpen
-      size="S"
-      onOpenChange={(open) => {
-        if (!open && !busy && !checkingList) onCancel();
-      }}
-    >
-      <Dialog title={title} closeLabel="Close">
-        {disconnected ? (
-          <InlineAlert
-            variant="notice"
-            message="Disconnected. Changes are disabled until you reconnect."
-          />
-        ) : null}
-
-        {channelGone ? (
-          <InlineAlert variant="notice" message="This channel is already closed." />
-        ) : connGone ? (
-          <InlineAlert variant="notice" message="This connection was already removed." />
-        ) : connUnauthorized ? (
-          <InlineAlert
-            variant="notice"
-            message="You no longer have permission to manage this connection."
-          />
-        ) : rotateUnsupported ? (
-          <InlineAlert
-            variant="notice"
-            message="Key replacement is not supported for this connection program."
-          />
-        ) : null}
-
-        {state.kind === 'close-channel' && !channelGone ? (
-          <>
-            <p>
-              Closing this channel ends it immediately and revokes its access. You will need to open
-              and confirm a new channel to reconnect.
-            </p>
-            <dl className="flex flex-col gap-1.5 rounded-ok border border-separator bg-sunken p-3 text-xs text-fg-muted">
-              <div>
-                <dt className="font-bold text-fg">Connection</dt>
-                <dd className="break-words">{connectionLabel}</dd>
-              </div>
-              <div>
-                <dt className="font-bold text-fg">Inside OpenKit</dt>
-                <dd className="break-words">{insideLabel}</dd>
-              </div>
-              {outsideDisplay.kind === 'destination' ? (
-                <div>
-                  <dt className="font-bold text-fg">Outside destination</dt>
-                  <dd className="break-words">{outsideDisplay.destination}</dd>
-                </div>
-              ) : outsideDisplay.kind === 'pair' ? (
-                <>
-                  <div>
-                    <dt className="font-bold text-fg">Outside sender</dt>
-                    <dd
-                      className={
-                        outsideDisplay.unidentifiableReason === 'whitespace'
-                          ? 'break-words font-mono whitespace-pre-wrap'
-                          : 'break-words'
-                      }
-                    >
-                      {outsideDisplay.unidentifiableReason === 'whitespace'
-                        ? JSON.stringify(outsideDisplay.sender)
-                        : outsideDisplay.sender}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="font-bold text-fg">Outside place</dt>
-                    <dd
-                      className={
-                        outsideDisplay.unidentifiableReason === 'whitespace'
-                          ? 'break-words font-mono whitespace-pre-wrap'
-                          : 'break-words'
-                      }
-                    >
-                      {outsideDisplay.unidentifiableReason === 'whitespace'
-                        ? JSON.stringify(outsideDisplay.place)
-                        : outsideDisplay.place}
-                    </dd>
-                  </div>
-                </>
-              ) : (
-                <div>
-                  <dt className="font-bold text-fg">Outside place</dt>
-                  <dd>Not confirmed yet</dd>
-                </div>
-              )}
-            </dl>
-            {closeTargetChanged ? (
-              <InlineAlert
-                variant="notice"
-                message="This channel changed while this window was open. Review the updated details above and confirm before closing it."
-                action={
-                  <Button variant="secondary" size="sm" onPress={onAcknowledgeCloseChange}>
-                    Confirm updated details
-                  </Button>
-                }
-              />
-            ) : null}
-          </>
-        ) : state.kind === 'remove-connection' && !connGone ? (
-          <>
-            <p>
-              Removing <strong>{connectionLabel}</strong> disconnects it and closes every channel
-              that uses it.
-            </p>
-            {affectedChannelCount > 0 ? (
+            {draft.target.kind === 'move-channel' &&
+            readyConnections.length > moveConnections.length ? (
               <p className="text-xs text-fg-muted">
-                {affectedChannelCount === 1
-                  ? '1 of your channels currently uses this connection and will close.'
-                  : `${affectedChannelCount} of your channels currently use this connection and will close.`}
+                Only connections compatible with this channel&apos;s Workspaces are offered.
+              </p>
+            ) : null}
+            {chosenConn && isSendOnly ? (
+              <TextField
+                label="Destination address"
+                value={draft.place}
+                onChange={(place) => onChange({ place })}
+                placeholder="name@example.com"
+                description="OpenKit sends a confirmation code to this destination. Enter the code once it arrives."
+                isDisabled={frozen}
+              />
+            ) : chosenConn ? (
+              <p className="text-xs text-fg-muted">
+                OpenKit will issue a one-time confirmation code for you to send from your outside
+                account.
               </p>
             ) : null}
           </>
-        ) : state.kind === 'rotate-key' && !connGone ? (
-          <p>
-            Replacing the key for <strong>{connectionLabel}</strong> invalidates the previous key,
-            ends its active session immediately, and shows a new key once for you to supply to your
-            program. Existing channel confirmations stay in place and do not move accounts.
-          </p>
-        ) : state.kind === 'declare-account' && !connGone ? (
-          <p>
-            When <strong>{connectionLabel}</strong> speaks through another account than before — or
-            names an account for the first time — every channel on this connection stops until its
-            owner confirms their outside account again.
-          </p>
         ) : null}
 
-        {pendingCheckError ? (
-          <InlineAlert
-            variant="notice"
-            message={pendingCheckError}
-            action={
-              <Button
-                variant="secondary"
-                size="sm"
-                isDisabled={checkingList || disconnected}
-                onPress={() => void onCheckCurrentList()}
-              >
-                {checkingList ? 'Checking…' : 'Check current list'}
-              </Button>
-            }
+        {!basisGone &&
+        (draft.target.kind === 'open-channel' || draft.target.kind === 'change-inside') ? (
+          <WorkspaceScopeFields
+            wsScopedConnId={wsScopedConnId}
+            inboxScope={draft.inboxScope}
+            workspaceIds={draft.workspaceIds}
+            workspaces={workspaces}
+            workspaceBadges={display.workspaceBadges}
+            frozen={frozen}
+            onChange={onChange}
           />
-        ) : error ? (
-          <InlineAlert message={error} />
+        ) : null}
+
+        {!basisGone && draft.target.kind === 'confirm-code' && targetChannel ? (
+          <>
+            <p className="text-xs text-fg-muted">
+              Valid until {formatChannelTimestamp(targetChannel.expiresAt)}.
+            </p>
+            {targetChannel.outside ? <OutsideEndView outside={targetChannel.outside} /> : null}
+            <TextField
+              label="Confirmation code"
+              value={basisChanged ? '' : draft.code}
+              onChange={(code) => onChange({ code })}
+              autoComplete="off"
+              isDisabled={frozen}
+            />
+          </>
+        ) : null}
+
+        {!basisGone && draft.target.kind === 'close-channel' && targetChannel ? (
+          <>
+            <p>
+              Close this channel? Messages will stop immediately and its outside access will be
+              revoked.
+            </p>
+            <InboxTargetView
+              inside={targetChannel.inside}
+              workspaces={workspaces}
+              workspaceBadges={display.workspaceBadges}
+            />
+            {targetChannel.outside ? <OutsideEndView outside={targetChannel.outside} /> : null}
+          </>
         ) : null}
 
         <DialogFooter>
-          <Button variant="secondary" isDisabled={busy || checkingList} onPress={onCancel}>
+          <Button variant="secondary" isDisabled={submitting} onPress={onCancel}>
             Cancel
           </Button>
-          <Button
-            variant={destructive ? 'negative' : 'primary'}
-            isDisabled={!canConfirm}
-            onPress={() => void onConfirm()}
-          >
-            {busy ? 'Working…' : confirmLabel}
-          </Button>
+          {!basisGone ? (
+            <Button
+              variant={
+                isClose || draft.target.kind === 'remove-connection' ? 'negative' : 'primary'
+              }
+              isDisabled={frozen || draft.unknownOutcome || !inputValid}
+              onPress={onSubmit}
+            >
+              {submitting ? 'Working…' : copy.submit}
+            </Button>
+          ) : null}
         </DialogFooter>
       </Dialog>
     </Modal>
