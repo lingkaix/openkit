@@ -1,0 +1,234 @@
+import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { listWorkspaceAuditEvents } from '../audit-events.js';
+import type { Actor } from '../auth/identity.js';
+import type { OperationInvocationContext } from '../operation-contract.js';
+import { createOperationEngine } from '../operation-invocation.js';
+import { PolicyInterception } from '../policy/interception.js';
+import * as executionStorage from '../runtime/execution-turn-storage-ops.js';
+import {
+  createLocalWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
+import { createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
+import { createVaultReferenceOffMain, listVaultReferencesOffMain } from '../vault/vault-storage.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { shutdownFileWorker } from './file-worker-client.js';
+import { coreDbPath, ensureConfigTemplateSurface, workspaceGenerationPath } from './fs-layout.js';
+import { CORE_CALLER } from './storage-caller.js';
+
+vi.mock('../runtime/execution-turn-storage-ops.js', { spy: true });
+
+/*
+ * Who can do the emergency withdrawal of a Workspace secret, decided by the real admission over the real
+ * storage. `../contract/two-kinds-of-credential-withdrawal.test.ts` asks a running Core. These cases need
+ * a moment that no public operation can hold: the call was admitted, and nothing is stored yet.
+ */
+
+const ISSUED = '2026-12-22T00:00:00.000Z';
+let fixture: WorkspaceFixture;
+let vault: ReturnType<typeof createVaultUnlockState>;
+let tokenId: string;
+let referenceId: string;
+
+function inServer(sql: string, ...values: readonly string[]): void {
+  const db = new Database(coreDbPath(fixture.dataRoot));
+  try {
+    db.pragma('busy_timeout = 5000');
+    expect(db.prepare(sql).run(...values).changes).toBe(1);
+  } finally {
+    db.close();
+  }
+}
+
+beforeEach(async () => {
+  fixture = await createLocalWorkspaceFixture();
+  const { dataRoot, workspaceId, memberIds } = fixture;
+  ensureConfigTemplateSurface(dataRoot);
+  vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
+  await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
+  tokenId = allocateEntityId('tok');
+  inServer(
+    `INSERT INTO openkit_access_tokens
+       (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at, principal_ref_json)
+     VALUES (?, 'hash', ?, 'server-admin', '[]', 'active', ?, '2099-01-01T00:00:00.000Z', ?)`,
+    tokenId,
+    memberIds[0]!,
+    ISSUED,
+    JSON.stringify({ kind: 'integration', id: tokenId, delegation: 'operations' })
+  );
+  referenceId = allocateEntityId('vault');
+  const backend = vault.backend();
+  await backend.store(
+    { referenceId, material: 'FAKE-value', metadata: { ownerScope: 'workspace', workspaceId } },
+    async () =>
+      (
+        await createVaultReferenceOffMain(dataRoot, {
+          referenceId,
+          ownerScope: 'workspace',
+          workspaceId,
+          displayName: 'Stored token',
+          secretKind: 'github-token',
+          backendKind: backend.kind,
+          backendLocator: `${backend.kind}://workspace/${workspaceId}/vault/${referenceId}`,
+        })
+      ).reference
+  );
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await shutdownFileWorker();
+  await fixture.close();
+});
+
+const administratorToken = (): Actor => ({
+  kind: 'token',
+  userId: fixture.memberIds[0]!,
+  tokenId,
+  tokenScope: 'server-admin',
+});
+
+function withdraw(entry: OperationInvocationContext) {
+  const { dataRoot, workspaceId } = fixture;
+  const invoke = createOperationEngine(
+    createVaultOperationImplementations({
+      coreDb: { dataRoot },
+      dataRoot,
+      vaultUnlockState: vault,
+      policyInterception: new PolicyInterception(),
+      readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
+      stopWorkersOf: async (ids) => new Map(ids.map((id) => [id, 'proved' as const])),
+      closeMcpCredentialGrants: async () => {},
+    }),
+    {
+      dataRoot,
+      runtimeConfig: { current: () => ({ openKitConfig: {}, workspaceConfigs: [] }) as never },
+      readers: {},
+    }
+  );
+  return invoke('vault.secret-emergency-revoke', { workspaceId, referenceId }, entry);
+}
+
+async function secretStatus(): Promise<string | undefined> {
+  const { dataRoot, workspaceId } = fixture;
+  const references = await listVaultReferencesOffMain(dataRoot, {
+    ownerScope: 'workspace',
+    workspaceId,
+  });
+  return references.find((reference) => reference.referenceId === referenceId)?.status;
+}
+
+async function withdrawalEvents() {
+  const { dataRoot, workspaceId } = fixture;
+  return (await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER)).filter(
+    ({ action }) => action === 'vault.secret-emergency-revoke'
+  );
+}
+
+const namesTheToken = () => ({
+  actor: { kind: 'integration', id: tokenId, responsibleUserId: fixture.memberIds[0] },
+  authentication: { credentialKind: 'token', credentialId: tokenId },
+});
+
+/** Runs `change` after the withdrawal was admitted and before it stores anything. */
+function beforeTheLastStep(change: () => void) {
+  const { listOpenExecutionSandboxesOffMain: list } = executionStorage;
+  const real = vi.mocked(list).getMockImplementation();
+  let ran = 0;
+  vi.mocked(list).mockImplementationOnce(async (...args) => {
+    ran += 1;
+    change();
+    return real ? await real(...args) : [];
+  });
+  return () => ran;
+}
+
+// A-VLT-13
+it.each([
+  { change: 'nothing', sql: null, code: null },
+  {
+    change: 'its delegation',
+    sql: 'UPDATE openkit_access_tokens SET principal_ref_json = NULL WHERE token_id = ?',
+    code: 'workspace_access_denied',
+  },
+  {
+    change: 'the Token itself',
+    sql: "UPDATE openkit_access_tokens SET status = 'revoked' WHERE token_id = ?",
+    code: expect.stringMatching(/./),
+  },
+])(
+  'withdraws with an administrator Token only while the right stands: $change ended before the last step',
+  async ({ sql, code }) => {
+    const ran = beforeTheLastStep(() => {
+      if (sql) inServer(sql, tokenId);
+    });
+    const call = withdraw({ kind: 'public', delivery: 'human', actor: administratorToken() });
+    if (code === null) await expect(call).resolves.toMatchObject({ status: 'revoked' });
+    else await expect(call).rejects.toMatchObject({ code });
+    expect(ran()).toBeGreaterThan(0);
+    expect(await secretStatus()).toBe(code === null ? 'revoked' : 'active');
+
+    // A refusal of the admission is no attempt that the Audit records as a withdrawal.
+    expect(await withdrawalEvents()).toMatchObject(
+      code === null ? [{ outcome: 'succeeded', ...namesTheToken() }] : []
+    );
+  }
+);
+
+// A-VLT-13
+it('names the administrator Token in the Audit event of a withdrawal that could not be stored', async () => {
+  const { dataRoot, workspaceId } = fixture;
+  const db = new Database(
+    workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1)
+  );
+  try {
+    db.exec(
+      "CREATE TRIGGER unwritable BEFORE UPDATE ON vault_references BEGIN SELECT RAISE(ABORT, 'unwritable'); END"
+    );
+  } finally {
+    db.close();
+  }
+  await expect(
+    withdraw({ kind: 'public', delivery: 'human', actor: administratorToken() })
+  ).rejects.toThrow();
+  expect(await secretStatus()).toBe('active');
+  expect(await withdrawalEvents()).toMatchObject([{ outcome: 'failed', ...namesTheToken() }]);
+});
+
+// A-VLT-13
+it('is refused for a Worker, a coordinator and a model whose person is an administrator', async () => {
+  const { workspaceId, memberIds } = fixture;
+  const userId = memberIds[0]!;
+  const requestId = '00000000-0000-4000-8000-000000000001';
+  const lineage = {
+    workspaceId,
+    threadId: allocateEntityId('th'),
+    turnId: allocateEntityId('tu'),
+  };
+  const entries = {
+    worker: {
+      kind: 'worker',
+      actor: { kind: 'agent', id: 'agent', responsibleUserId: userId },
+      lineage,
+      requestId,
+      bindings: { workspaceId },
+    },
+    coordinator: {
+      kind: 'coordinator',
+      actor: administratorToken(),
+      ...lineage,
+      goalId: '00000000-0000-4000-8000-000000000002',
+      requestId,
+    },
+    model: { kind: 'public', delivery: 'model', actor: administratorToken() },
+    'model of a session': { kind: 'public', delivery: 'model', actor: { kind: 'session', userId } },
+  };
+  for (const [name, entry] of Object.entries(entries))
+    await expect(
+      withdraw(entry as unknown as OperationInvocationContext),
+      name
+    ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
+  expect(await secretStatus()).toBe('active');
+});

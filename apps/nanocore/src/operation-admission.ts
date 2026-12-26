@@ -355,10 +355,18 @@ function isHumanSessionOnly(definition: OperationDefinition): boolean {
   );
 }
 
+/**
+ * Whether a Token that cannot carry the operation learns what to do instead.
+ *
+ * An administrator Token can do the emergency withdrawal, so that one is not for people only.
+ */
+const explainsTokenRefusal = (id: OperationId | null, definition: OperationDefinition): boolean =>
+  id === 'vault.secret-emergency-revoke' || isHumanSessionOnly(definition);
+
 function humanSessionRequired(id: OperationId | null): OperationError {
   const message =
     id === 'vault.secret-emergency-revoke'
-      ? 'Only a signed-in person can do this. Sign in to OpenKit in the Web and choose the emergency withdrawal there.'
+      ? 'This Token cannot do an emergency withdrawal. Sign in to OpenKit in the Web and choose the emergency withdrawal there, or use an administrator Token with the operations delegation.'
       : 'Only a signed-in person can do this. Sign in to OpenKit in the Web and do it there.';
   return new OperationError('human_session_required', message, 403);
 }
@@ -369,12 +377,12 @@ function requireCredential(
   entry: OwnedEntry
 ): void {
   if (takesCredential(definition, entry)) return;
-  // Defer token refusal on human-session-only operations until after scope authorization so a
-  // caller lacking the underlying right still receives the ordinary refusal.
+  // The Token learns the way out only after scope authorization, so a caller without the
+  // underlying right still receives the ordinary refusal.
   if (
     entry.kind === 'public' &&
     entry.actor.kind === 'token' &&
-    isHumanSessionOnly(definition) &&
+    explainsTokenRefusal(id, definition) &&
     definition.scope.kind !== 'actor-quick-chat-workspace'
   )
     return;

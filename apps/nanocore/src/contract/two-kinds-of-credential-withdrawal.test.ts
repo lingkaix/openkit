@@ -16,6 +16,7 @@ import {
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
 import {
   accepted,
   completeTurn,
@@ -39,8 +40,8 @@ import { skillOperator } from '../test-support/workspace-skills.js';
 
 /*
  * Acceptance contract tests for the two kinds of credential withdrawal (`credential-withdraw-modes-1224`):
- * ordinary vs emergency revocation, withdrawal preview with private-Thread counting, human-session-only
- * enforcement (`human_session_required`), Workspace owner rights (A-IDN-21), grant hand-out disclosure,
+ * ordinary vs emergency revocation, withdrawal preview with private-Thread counting, who may do the
+ * emergency withdrawal, Workspace owner rights (A-IDN-21), grant hand-out disclosure,
  * running-memory redaction after ordinary withdrawal (A-VLT-30), unbound and locked-Vault erasure, and
  * uncollected file closure on grant vs secret withdrawal and short Host outages.
  */
@@ -59,6 +60,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await closeAgents();
   await disposeCores();
   await provider?.close();
 });
@@ -100,7 +102,7 @@ async function issueWorkspaceToken(
 
 describe('two kinds of credential withdrawal', () => {
   // Acceptance #10, #13, #14 (A-IDN-21, A-VLT-13)
-  it('enforces Workspace owner rights, human-session-only emergency withdrawal, and grant hand-out disclosure', async () => {
+  it('enforces Workspace owner rights, who may withdraw in an emergency, and grant hand-out disclosure', async () => {
     const dataRoot = await copyRoot(seed.team.dataRoot);
     const core = await startCore({ dataRoot, mode: 'server', identified: true });
     const { workspaceId, administrator, owner, member, outsider } = seed.team;
@@ -269,29 +271,35 @@ describe('two kinds of credential withdrawal', () => {
       expect(missingWorkspaceReply.body.code).not.toBe('human_session_required');
     }
 
-    // Case 10: delegated admin token works for preview & ordinary withdrawal; access tokens are
-    // refused with human_session_required for emergency withdrawal; non-delegated / ordinary tokens
-    // and unauthorized tokens get ordinary 403.
+    // Case 10: an administrator Token with the operations delegation works for the preview and both
+    // kinds. A Token whose person has the right learns the way out of the emergency withdrawal. Every
+    // other Token gets the ordinary refusal.
     const ownerToken = await issueWorkspaceToken(core, administrator, workspaceId, owner.userId);
     const plainAdminToken = { authorization: `Bearer ${seed.team.setup.token}` };
     const memberToken = await issueWorkspaceToken(core, administrator, workspaceId, member.userId);
+    const emergency = { workspaceId, referenceId: ownerSecretEmergency.referenceId };
+    const ordinaryRefusal = (
+      await core.call('vault.secret-emergency-revoke', emergency, member.session)
+    ).body;
+    const wayOut = {
+      code: 'human_session_required',
+      message:
+        'This Token cannot do an emergency withdrawal. Sign in to OpenKit in the Web and choose the emergency withdrawal there, or use an administrator Token with the operations delegation.',
+    };
 
-    // Member token lacks vault.withdraw right -> ordinary refusal, NOT human_session_required.
-    const memberTokenEmergency = await core.call(
-      'vault.secret-emergency-revoke',
-      { workspaceId, referenceId: ownerSecretEmergency.referenceId },
-      memberToken
-    );
-    expect(memberTokenEmergency.status).toBe(403);
-    expect(memberTokenEmergency.body.code).not.toBe('human_session_required');
+    for (const tokenCaller of [memberToken, plainAdminToken]) {
+      const refused = await core.call('vault.secret-emergency-revoke', emergency, tokenCaller);
+      expect(refused.status).toBe(403);
+      expect(refused.body).toEqual(ordinaryRefusal);
+    }
+    const ownerRefused = await core.call('vault.secret-emergency-revoke', emergency, ownerToken);
+    expect(ownerRefused.status).toBe(403);
+    expect(ownerRefused.body).toMatchObject(wayOut);
 
     // Ordinary Workspace token and non-delegated admin token are refused for preview and ordinary withdrawal.
     for (const tokenCaller of [ownerToken, plainAdminToken]) {
       for (const [operation, input] of [
-        [
-          'vault.withdrawal-preview',
-          { workspaceId, referenceId: ownerSecretEmergency.referenceId },
-        ],
+        ['vault.withdrawal-preview', emergency],
         ['vault.grant-revoke', { workspaceId, grantId: ownerGrantOrdinary.grantId }],
         ['vault.secret-revoke', { workspaceId, referenceId: ownerSecretOrdinary.referenceId }],
       ] as const) {
@@ -301,33 +309,70 @@ describe('two kinds of credential withdrawal', () => {
       }
     }
 
-    // Delegated admin token works for preview & ordinary withdrawal, and both admin and owner tokens get
-    // 403 human_session_required with way-out text on emergency withdrawal without changing the secret.
+    // Over /mcp a person's Token gets the same two answers, and an administrator Token has no entry.
     const adminToken = await skillOperator(core, seed.team);
-    ok(
-      await core.call(
-        'vault.withdrawal-preview',
-        { workspaceId, referenceId: ownerSecretEmergency.referenceId },
-        adminToken
-      )
-    );
-    for (const tokenCaller of [ownerToken, adminToken]) {
-      const refused = await core.call(
-        'vault.secret-emergency-revoke',
-        { workspaceId, referenceId: ownerSecretEmergency.referenceId },
-        tokenCaller
-      );
-      expect(refused.status).toBe(403);
-      expect(refused.body).toMatchObject({
-        code: 'human_session_required',
-        message: expect.stringMatching(/Only a signed-in person.*emergency withdrawal there/),
-      });
+    for (const [person, answer] of [
+      [owner, wayOut],
+      [member, { code: ordinaryRefusal.code, message: ordinaryRefusal.message }],
+    ] as const) {
+      const { token } = await issueToken(core, administrator, person, { scope: 'user' });
+      const agent = await connectAgent(core, token);
+      const refused = await agent.call('vault.secret-emergency-revoke', emergency);
+      expect(refused.refused).toBe(true);
+      expect(refused.answer).toMatchObject({ ...answer, status: 403 });
+      const found = await agent.use('openkit_search', { query: 'vault.secret-emergency-revoke' });
+      expect(found.texts[0]).not.toContain('"id":"vault.secret-emergency-revoke"');
     }
+    const noEntry = await core.request(
+      '/mcp',
+      { headers: { 'content-type': 'application/json' }, body: '{}' },
+      adminToken
+    );
+    expect(noEntry.status).toBe(403);
+    expect(noEntry.body.error.code).toBe('core.auth.scope_forbidden');
+
     const stillActive = ok(await core.call('vault.reference-list', { workspaceId }, owner.session))
       .items as { referenceId: string; status: string }[];
     expect(
       stillActive.find((item) => item.referenceId === ownerSecretEmergency.referenceId)?.status
     ).toBe('active');
+
+    // The delegated administrator Token previews and withdraws in an emergency, and Audit names it.
+    const tokenSecret = await createSecret();
+    const byToken = { workspaceId, referenceId: tokenSecret.referenceId };
+    ok(await core.call('vault.withdrawal-preview', byToken, adminToken));
+    expect(ok(await core.call('vault.secret-emergency-revoke', byToken, adminToken))).toMatchObject(
+      {
+        status: 'revoked',
+        storedValueErased: true,
+        stillMayHave: { turns: [], hiddenCount: 0, complete: true },
+      }
+    );
+    const { items: credentials } = ok(
+      await core.call('credential.list', {}, administrator.session)
+    );
+    const { id: adminTokenId } = credentials.find(
+      ({ record }: { record?: { scope: string } }) => record?.scope === 'server-admin'
+    );
+    const { auditEvents } = ok(
+      await core.call('audit.workspace-list', { workspaceId, limit: 100 }, administrator.session)
+    );
+    expect(
+      auditEvents.filter(
+        ({ action }: { action: string }) => action === 'vault.secret-emergency-revoke'
+      )
+    ).toMatchObject([
+      {
+        outcome: 'succeeded',
+        resource: `vault-reference:${tokenSecret.referenceId}`,
+        actor: {
+          kind: 'integration',
+          id: adminTokenId,
+          responsibleUserId: administrator.userId,
+        },
+        authentication: { credentialKind: 'token', credentialId: adminTokenId },
+      },
+    ]);
 
     // Ordinary withdrawal with the delegated admin token works.
     expect(
