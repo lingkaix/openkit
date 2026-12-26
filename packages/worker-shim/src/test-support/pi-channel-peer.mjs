@@ -12,7 +12,12 @@ let handle = '';
 let previous = null;
 let activeId = '';
 let secret = '';
-setInterval(() => {}, 1000);
+// Keep-alive would otherwise hold this fixture after its parent ends. Channel
+// end is not that signal: disconnect mode ends fd 3 while the parent still lives.
+const parentPid = process.ppid;
+setInterval(() => {
+  if (process.ppid !== parentPid) process.exit(0);
+}, 1000);
 
 function send(value) {
   channel.write(`${JSON.stringify(value)}\n`);
