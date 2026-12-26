@@ -84,7 +84,8 @@ async function next(
       !permitted ||
       !live?.enabled ||
       live.held !== null ||
-      !isDeepStrictEqual(live, source) ||
+      // A display name does not change where the program can send this claim.
+      !isDeepStrictEqual({ ...live, name: source.name }, source) ||
       current?.start.session !== session ||
       current.open?.out !== claim.out
     )

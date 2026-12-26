@@ -86,7 +86,18 @@ export class ProgramRuntime {
   async authenticate(key: string) {
     const connection = this.connectionFor(key);
     if (!connection || !(await this.allowed(connection))) return null;
-    return isDeepStrictEqual(this.connectionFor(key), connection) ? connection.id : null;
+    // Only the key and the holder facts that Core checked decide authentication. The protocol
+    // answers for the latest account, session and availability, including connection_off.
+    const live = this.connectionFor(key);
+    if (
+      !live ||
+      live.id !== connection.id ||
+      !isDeepStrictEqual(live.owner, connection.owner) ||
+      live.by !== connection.by ||
+      live.membership !== connection.membership
+    )
+      return null;
+    return live.id;
   }
 
   /** Recheck after reading the HTTP body. A replacement key can overtake that read. */
