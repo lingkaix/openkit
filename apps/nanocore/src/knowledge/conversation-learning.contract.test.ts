@@ -1,9 +1,12 @@
 // openkit-test-platform: posix
+import { cp, rename } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
   disposeCores,
+  fixtureRoot,
   ok,
   type Person,
   seedTeam,
@@ -609,4 +612,73 @@ it('persists the learning frontier and Status Item readback cleanly across a ful
   );
   expect(afterRestart.outcome).toBe('no-change');
   expect(seenAfterRestart).toBeUndefined();
+});
+
+it('a lost personal citation blocks only the pages that repeat it (A-KNW-26)', async () => {
+  const { owner, dataRoot } = team;
+  const workspaceId = ownerPersonalWorkspaceId;
+  const personal = join(dataRoot, 'workspaces', workspaceId);
+  const backup = await fixtureRoot();
+  const saved = join(backup, 'older-personal-workspace');
+  const change = async (operation: string, pageId: string, sources: string[] = []) => {
+    const { notebookRevision: baseRevision } = ok(
+      await core.call('memory.list', {}, owner.session)
+    );
+    return core.call(
+      operation,
+      {
+        pageId,
+        baseRevision,
+        summary: 'Update tea notes.',
+        content: page(
+          pageId,
+          operation === 'memory.create' ? 'Tea.' : 'Green tea.',
+          { kind: 'user', userId: owner.userId },
+          sources
+        ),
+      },
+      owner.session
+    );
+  };
+  await core.stop();
+  await cp(personal, saved, { recursive: true });
+  core = await start();
+  const threadId = ok(
+    await core.call(
+      'thread.create',
+      { workspaceId, name: 'Tea', visibility: 'private' },
+      owner.session
+    )
+  ).id;
+  const { itemId } = await postHumanMessage(workspaceId, threadId, 'I prefer tea.', {
+    targetRef: 'internal-role:assistant',
+  });
+  const reference = 'item:' + itemId;
+  for (const id of ['repair', 'forget']) ok(await change('memory.create', id, [reference]));
+  ok(await change('memory.create', 'unrelated'));
+
+  // Restore just the personal Workspace, leaving the newer Memory in place.
+  await core.stop();
+  await rename(personal, join(backup, 'newer-personal-workspace'));
+  await rename(saved, personal);
+  core = await start();
+  const restored = await core.call('thread.items', { workspaceId, threadId }, owner.session);
+  if (restored.status !== 404)
+    expect(ok(restored).items.some((item: { id: string }) => item.id === itemId)).toBe(false);
+  ok(await change('memory.update', 'unrelated'));
+  const refused = await change('memory.update', 'repair', [reference]);
+  expect(refused.status).toBe(400);
+  expect(refused.raw).toContain(reference);
+  ok(await change('memory.update', 'repair'));
+  const { notebookRevision: baseRevision } = ok(await core.call('memory.list', {}, owner.session));
+  const input = { pageId: 'forget', baseRevision };
+  const preview = await core.call('memory.forget', input, owner.session);
+  expect(preview.body.code).toBe('cascade_confirmation_required');
+  ok(
+    await core.call(
+      'memory.forget',
+      { ...input, confirmationDigest: preview.body.details.confirmationDigest },
+      owner.session
+    )
+  );
 });

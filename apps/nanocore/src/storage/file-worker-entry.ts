@@ -1271,11 +1271,26 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     case 'validate-memory-candidate':
       return orRefusal((): FileWorkerNotebookValidation => {
         const { userId, pageScopeId, baseFiles, candidateFiles, scopeSchemaText } = request;
-        const { registeredSources, resolvedReferences } = admitMemoryPageSources(
-          candidateFiles,
-          request.sourceDigests,
-          new Set(request.allowedItemIds ?? [])
+        const changed = Object.fromEntries(
+          Object.entries(candidateFiles).filter(([path, content]) => baseFiles[path] !== content)
         );
+        const { registeredSources, resolvedReferences } = admitMemoryPageSources(
+          changed,
+          request.sourceDigests
+        );
+        const allowed = new Set(request.allowedItemIds);
+        for (const [pageId, references] of resolvedReferences) {
+          for (const target of references) {
+            if (!allowed.has(target.slice('item:'.length)))
+              return {
+                changedPaths: Object.keys(changed),
+                removedPaths: [],
+                sourceReferences: [],
+                errors: [{ pageId, code: 'source_not_available', target }],
+                diagnosticsTruncated: false,
+              };
+          }
+        }
         return validateNotebookCandidate({
           ownerScope: { kind: 'user', userId },
           pageScopeId,

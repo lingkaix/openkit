@@ -7,18 +7,10 @@ import {
   resolveRegisteredKnowledgeSourceReference,
 } from './okf.js';
 
-/**
- * Checks registered Source and admitted personal-conversation Item citations on already-parsed
- * Memory pages without parsing YAML on Main.
- *
- * When `allowedItemIds` is provided (candidate writes and Proposal acceptance), every `item:<id>`
- * citation must appear in that verified set; omitting it admits syntactically valid `item:<id>`
- * citations on readback of already-admitted Memory pages.
- */
+/** Collects references from parsed Memory pages. The candidate check decides current access. */
 export function admitParsedMemoryPageSources(
   pages: readonly { readonly path: string; readonly document: OkfDocument | null }[],
-  sourceDigests: ReadonlyMap<string, string>,
-  allowedItemIds?: ReadonlySet<string>
+  sourceDigests: ReadonlyMap<string, string>
 ): {
   readonly registeredSources: Map<string, string | null>;
   readonly resolvedReferences: Map<string, Set<string>>;
@@ -42,9 +34,6 @@ export function admitParsedMemoryPageSources(
       if (reference.startsWith('item:')) {
         const itemId = reference.slice('item:'.length);
         if (!ItemIdSchema.safeParse(itemId).success) throw new NotebookError('invalid_request');
-        if (allowedItemIds !== undefined && !allowedItemIds.has(itemId)) {
-          throw new NotebookError('invalid_request');
-        }
         pageResolved.add(reference);
         fingerprints.add(reference);
         continue;
@@ -70,8 +59,7 @@ export function admitParsedMemoryPageSources(
 /** The registered Sources and admitted Item citations on Memory pages. @throws NotebookError for any other citation. */
 export function admitMemoryPageSources(
   files: Readonly<Record<string, string>>,
-  sourceDigests: ReadonlyMap<string, string>,
-  allowedItemIds?: ReadonlySet<string>
+  sourceDigests: ReadonlyMap<string, string>
 ): {
   readonly registeredSources: Map<string, string | null>;
   readonly resolvedReferences: Map<string, Set<string>>;
@@ -83,5 +71,5 @@ export function admitMemoryPageSources(
     const parsed = parseOkfDocument({ path, content });
     parsedPages.push({ path, document: parsed.ok ? parsed.document : null });
   }
-  return admitParsedMemoryPageSources(parsedPages, sourceDigests, allowedItemIds);
+  return admitParsedMemoryPageSources(parsedPages, sourceDigests);
 }

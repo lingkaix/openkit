@@ -526,7 +526,9 @@ async function validateMemoryCandidate(input: {
       dataRoot,
       userId,
       caller,
-      candidateFiles,
+      Object.fromEntries(
+        Object.entries(candidateFiles).filter(([path, content]) => baseFiles[path] !== content)
+      ),
       [],
       signal
     ));
@@ -550,7 +552,9 @@ async function validateMemoryCandidate(input: {
         ? 'review_required'
         : 'invalid_request',
       undefined,
-      validation.errors.map(({ code }) => code)
+      validation.errors.flatMap(({ code, target }) =>
+        code === 'source_not_available' && target ? [code, target] : [code]
+      )
     );
   }
   return validation;
@@ -1117,11 +1121,12 @@ async function validateUserProposalCandidateAsync(input: {
   const availableDigests = new Map<string, string | null>(
     [...pointers.values()].map(({ source }) => [source.id, source.contentDigest])
   );
+  const changedPages = filesAt(candidateFiles, changedPaths);
   const allowedItemIds = await resolveAllowedUserMemoryItemIdsAsync(
     dataRoot,
     userId,
     caller,
-    candidateFiles,
+    changedPages,
     sourceReferences,
     signal
   );
@@ -1130,7 +1135,7 @@ async function validateUserProposalCandidateAsync(input: {
     if (reference.startsWith('item:')) {
       const itemId = reference.slice('item:'.length);
       if (!ItemIdSchema.safeParse(itemId).success || !allowedItemSet.has(itemId)) {
-        throw new NotebookError('invalid_request');
+        throw new NotebookError('invalid_request', undefined, ['source_not_available', reference]);
       }
       continue;
     }
@@ -1139,7 +1144,6 @@ async function validateUserProposalCandidateAsync(input: {
       throw new NotebookError('invalid_request');
     }
   }
-  const changedPages = filesAt(candidateFiles, changedPaths);
   if (citesForgottenSourceFromSuppressions(activeSuppressions, changedPages, pointers)) {
     throw new NotebookError('invalid_request', undefined, ['source_not_available']);
   }
