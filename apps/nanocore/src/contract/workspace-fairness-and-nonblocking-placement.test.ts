@@ -7,10 +7,12 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import {
   type Author,
   endOfTask,
+  firstRun,
   oneWorkerPerSandbox,
   openBeforeTheHost,
   openWorkers,
   readTask,
+  scheduleWork,
   seedWorkers,
   startTask,
   type WorkerSeed,
@@ -121,6 +123,52 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
     host.answersStorage = true;
     expect((await endOfTask(core, host, a1, owner)).status).toBe('completed');
   }, 180_000);
+
+  it('counts yielded Turns and Automation together at the server limit of 20', async () => {
+    const { workspaceId, owner, member } = seed.team;
+    const { core, host } = await openBeforeTheHost(seed, sharedTwoWorkers);
+    host.capacity = 2;
+    await host.connect();
+    const other = ok(await core.call('workspace.create', { name: 'B' }, owner.session)).id;
+    const ordinary = host.worker;
+    host.worker = (turn) => turn.start();
+    await workerTurn(host, await startTask(core, workspaceId, owner));
+    const resident = await workerTurn(host, await startTask(core, other, owner));
+    host.worker = ordinary;
+
+    // A queued Turn can also report host_places_in_use. First see the Host inspect its image:
+    // only then can preparation discover the different person and yield the placement slot.
+    const inspections = () => host.reported.filter((event) => event === 'image succeeded').length;
+    const waitForSeparatePlace = async () => {
+      const before = inspections();
+      const task = await startTask(core, workspaceId, member);
+      await expect.poll(inspections, patient).toBeGreaterThan(before);
+      await expect
+        .poll(async () => (await readTask(core, task, member)).startWait?.reason, patient)
+        .toBe('host_places_in_use');
+      return task;
+    };
+    for (let i = 0; i < 19; i += 1) await waitForSeparatePlace();
+    const join = await startTask(core, other, owner);
+    expect((await workerTurn(host, join)).place.spec.sandboxId).toBe(resident.place.spec.sandboxId);
+    expect((await endOfTask(core, host, join, owner)).status).toBe('completed');
+
+    // The same server-wide bound as workers-work-at-the-same-time.test.ts, across Workspaces.
+    const twentieth = await waitForSeparatePlace();
+    const thread = { workspaceId: other, name: 'Next', visibility: 'workspace' };
+    const threadId = ok(await core.call('thread.create', thread, owner.session)).id;
+    const next = () =>
+      core.call('task.start', { workspaceId: other, threadId, input: 'Next' }, owner.session);
+    const full = { status: 409, body: { code: 'scheduler_queue_full' } };
+    expect(await next()).toMatchObject(full);
+
+    ok(await core.call('turn.interrupt', { ...twentieth }, member.session));
+    await endOfTask(core, host, twentieth, member);
+    const due = new Date(Date.now() + 1000).toISOString();
+    const scheduled = await scheduleWork(core, workspaceId, owner, due);
+    await firstRun(core, workspaceId, owner, scheduled);
+    expect(await next()).toMatchObject(full);
+  }, 300_000);
 
   it('does not let an ineligible backlog in one Workspace block an eligible shared-Sandbox join in another Workspace', async () => {
     const { workspaceId: wsA, owner, member } = seed.team;

@@ -903,7 +903,7 @@ export function createWorkerTurnRunner(deps: {
   let pumpWaitingForCapacity = false;
   /** How many Turns wait until the one before them in their Thread gave everything back. */
   let turnsBeforeClaim = 0;
-  /** How many Turns left the queue and have not called placed() yet. */
+  /** How many placements are active in the pump, excluding Turns that yielded. */
   let placingCount = 0;
   /** How many unplaced Turns are actively claiming a free Host place (not yielded on slow prep). */
   let activePlacementSlots = 0;
@@ -928,7 +928,9 @@ export function createWorkerTurnRunner(deps: {
   }
   /** How many Turns are just being stored by somebody else, who gives them to this runner afterwards. */
   let turnsBeingAdmitted = 0;
-  const waitingTurns = () => queue.length + turnsBeforeClaim + turnsBeingAdmitted + placingCount;
+  // Yielding frees a pump slot, not a place in the server's waiting limit.
+  const waitingTurns = () =>
+    preparingBeforePlacementTurns.size + turnsBeforeClaim + turnsBeingAdmitted;
   const canWait = () => waitingTurns() < WAITING_TURN_LIMIT;
   /** Shared-Sandbox launches stopped because live sharing parity broke for their Sandbox. */
   const sharedSandboxParityEnds = new Map<string, CredentialEnd>();
