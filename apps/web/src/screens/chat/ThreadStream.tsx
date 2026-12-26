@@ -20,14 +20,16 @@ import {
   ActionButton,
   ActionGroup,
   EmptyState,
+  Icon,
   InlineAlert,
+  ItemCard,
   Skeleton,
   TurnSeparator,
   toastQueue,
 } from '../../primitives';
 import { useRunStarts } from '../run/data';
 import { openHrefForRow } from '../workspace/data';
-import { approvedCallEnd, availableApprovalEffect, endedApprovalText } from './approval-effect';
+import { approvalEndings, approvedCallEnd, availableApprovalEffect } from './approval-effect';
 import {
   decisionRequestId,
   type ThreadItem,
@@ -42,7 +44,7 @@ import { GenerativePresentationView } from './GenerativePresentationView';
 import { ItemView } from './ItemView';
 import { readStateQueryKey, ThreadReadReceipts, useThreadUnreadIds } from './ThreadReadReceipts';
 import { AlignmentHeader } from './timeline/AlignmentHeader';
-import { CatchUpDivider } from './timeline/CatchUpDivider';
+import { CatchUpDivider, EarlierMessages } from './timeline/CatchUpDivider';
 import {
   catchUpItemRefs,
   EARLIER_UNREAD_LOCATE_LIMIT,
@@ -53,7 +55,6 @@ import {
 import { selectedRunLabel, timelineCopy } from './timeline/copy';
 import { DecisionSheet } from './timeline/decision-sheet';
 import {
-  classifyRunError,
   freshnessCopy,
   isBusyStatus,
   isDeniedRead,
@@ -84,7 +85,7 @@ import { PhoneBar, PhoneSheetFrame, type TimelineSheets } from './timeline/Phone
 import { shortenProgress } from './timeline/phone';
 import { isStepItem, plainActorName, runDurationMs, taskSpecObjective } from './timeline/present';
 import { selectAgentProfile } from './timeline/profiles';
-import { RunEntry } from './timeline/RunEntry';
+import { PreviewText, RunEntry } from './timeline/RunEntry';
 import { ShortcutActionButton, ShortcutToggleButton } from './timeline/shortcut-controls';
 import { type TimelineShortcutId, timelineShortcutForEvent } from './timeline/shortcuts';
 import { projectTimeline, runSeparatorCopy } from './timeline/source';
@@ -121,6 +122,7 @@ import {
   itemAnchorHasLevel2,
   mergeDisplayedItems,
   mergeRuns,
+  type NarrativePreview,
   narrativePreviews,
   newContentExceedsScreen,
   openingInput,
@@ -133,22 +135,20 @@ import {
   timelineJump,
 } from './timeline/window';
 
-/** Seconds since a running Turn started. Zero when the timestamp cannot be read. */
-function itemBodyText(item: ThreadItem): string {
-  if ('text' in item && typeof item.text === 'string') return item.text;
-  if ('output' in item && typeof item.output === 'string') return item.output;
-  if ('content' in item && typeof item.content === 'string') return item.content;
-  if ('result' in item && typeof item.result === 'string') return item.result;
-  return '';
-}
-
-function liveItemSignature(items: readonly ThreadItem[]): string {
-  return items
-    .map((item) => {
-      const command = 'command' in item && typeof item.command === 'string' ? item.command : '';
-      return `${item.id}\u0000${item.status}\u0000${itemBodyText(item)}\u0000${command}`;
-    })
-    .join('\n');
+/** The recorded body that replaces a truncated preview. */
+function itemBodyText(item: ThreadItem, field: NarrativePreview['field']): string | null {
+  switch (field) {
+    case 'text':
+      return 'text' in item ? item.text : null;
+    case 'output':
+      return item.type === 'command-execution' ? item.output : null;
+    case 'result':
+      return item.type === 'tool-call' ? item.result : null;
+    case 'content':
+      return item.type === 'reasoning' ? item.content.join('\n') : null;
+    case 'json':
+      return JSON.stringify(item);
+  }
 }
 
 /**
@@ -188,11 +188,7 @@ function FullRunLevel2({
   threadId: string;
   turnId: string;
   enabled: boolean;
-  onItems: (
-    turnId: string,
-    items: readonly ThreadItem[],
-    policies: ReturnType<typeof policyRows>
-  ) => void;
+  onItems: (turnId: string, items: readonly TimelineItem[]) => void;
 }) {
   const level2 = useRunItemWindow({
     workspaceId,
@@ -201,19 +197,10 @@ function FullRunLevel2({
     enabled,
     placement: 'all',
   });
-  const signature = liveItemSignature(level2.completeItems);
-  const policies = policyRows(level2.data?.items);
-  const policySignature = policies
-    .map((row) => `${row.id}:${row.policy?.outcome ?? ''}:${row.policy?.capabilityCallId ?? ''}`)
-    .join('\n');
-  const itemsRef = useRef(level2.completeItems);
-  const policiesRef = useRef(policies);
-  itemsRef.current = level2.completeItems;
-  policiesRef.current = policies;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: signature is the item snapshot; the effect reads the latest items from the ref.
+  const items = level2.data?.items;
   useEffect(() => {
-    onItems(turnId, itemsRef.current, policiesRef.current);
-  }, [onItems, policySignature, signature, turnId]);
+    if (items) onItems(turnId, items);
+  }, [items, onItems, turnId]);
   return null;
 }
 
@@ -414,7 +401,7 @@ export interface ThreadStreamProps {
   /** Host for the new-updates control, outside the scrolling entries. */
   updatesHost?: HTMLElement | null;
   /**
-   * Phone chrome host above the timeline scroller.
+   * Chrome host above the timeline scroller.
    * A sticky bar inside that scroller covers the steps control once the bar grows.
    */
   chromeHost?: HTMLElement | null;
@@ -512,7 +499,8 @@ export function ThreadStream({
   const [localInspect, setLocalInspect] = useState<string | null>(null);
   const [sheetExpanded, setSheetExpanded] = useState(false);
   const phoneInspectId = phone ? (sheets?.inspectTurnId ?? localInspect) : null;
-  const lens = lensProp ?? internalLens;
+  // On a phone only the sheet shows steps. Its URL, not a stored desktop lens, owns that state.
+  const lens = phone ? 'work' : (lensProp ?? internalLens);
   const historyScope = `${workspaceId ?? ''}:${threadId}`;
   const restoredScope = useRef<string | null>(null);
   const restoredNavigation = useRef<ReturnType<typeof readTimelineHistory>>(null);
@@ -557,7 +545,13 @@ export function ThreadStream({
   const connection = useConnection();
   const queryClient = useQueryClient();
   useThreadHistoryPaint(queryClient, workspaceId, threadId);
-  const items = useThreadItems(workspaceId, threadId, false, !timelineOn, timelineOn);
+  const items = useThreadItems(
+    workspaceId,
+    threadId,
+    Boolean(pending) && !timelineOn,
+    !timelineOn,
+    timelineOn
+  );
   const coalescedOffline = useCoalescedItems(timelineOn ? undefined : items.data);
   const streamedItems = useCoalescedQueryItems<ThreadItem>(
     ['items', workspaceId ?? '', threadId],
@@ -683,35 +677,12 @@ export function ThreadStream({
     seed: level2Seed,
     seedKey: level2SeedId,
   });
-  const [fullRunItems, setFullRunItems] = useState<Record<string, readonly ThreadItem[]>>({});
-  const [fullRunPolicies, setFullRunPolicies] = useState<
-    Record<string, ReturnType<typeof policyRows>>
-  >({});
-  const acceptFullRunItems = useCallback(
-    (turnId: string, next: readonly ThreadItem[], policies: ReturnType<typeof policyRows>) => {
-      setFullRunItems((current) => {
-        if (next.length === 0 && current[turnId] === undefined) return current;
-        const previous = current[turnId];
-        if (previous && liveItemSignature(previous) === liveItemSignature(next)) return current;
-        return { ...current, [turnId]: next };
-      });
-      setFullRunPolicies((current) => {
-        const previous = current[turnId];
-        const same =
-          previous &&
-          previous.length === policies.length &&
-          previous.every(
-            (row, index) =>
-              row.id === policies[index]?.id &&
-              row.policy?.outcome === policies[index]?.policy?.outcome &&
-              row.policy?.capabilityCallId === policies[index]?.policy?.capabilityCallId
-          );
-        if (same) return current;
-        return { ...current, [turnId]: policies };
-      });
-    },
-    []
-  );
+  const [fullRunItems, setFullRunItems] = useState<Record<string, readonly TimelineItem[]>>({});
+  const acceptFullRunItems = useCallback((turnId: string, next: readonly TimelineItem[]) => {
+    setFullRunItems((current) =>
+      current[turnId] === next ? current : { ...current, [turnId]: next }
+    );
+  }, []);
   useLayoutEffect(() => {
     if (!measureOpeningActive || openingMeasured.current) return;
     if (!timelineWindow.isSuccess || !timelineWindow.data) return;
@@ -751,7 +722,28 @@ export function ThreadStream({
     openingMeasured.current = true;
     settleOpening(longer ? { kind: 'catch-up' } : { kind: 'latest' });
   });
-  const [fullText, setFullText] = useState<Record<string, string>>({});
+  const [fullText, setFullText] = useState<Record<string, string | null>>({});
+  function withFullText(preview: NarrativePreview): NarrativePreview {
+    const text = fullText[preview.id];
+    if (text === null) return { ...preview, loadFailed: true };
+    return text === undefined ? preview : { ...preview, text, truncated: false };
+  }
+  function showFullText(turnId: string, preview: NarrativePreview) {
+    if (!workspaceId || fullText[preview.id] != null) return;
+    void client.operations['thread.item-body']({
+      workspaceId,
+      threadId,
+      turnId,
+      itemId: preview.id,
+    })
+      .then(({ item }) =>
+        item.id === preview.id && item.type === preview.type
+          ? itemBodyText(item, preview.field)
+          : null
+      )
+      .catch(() => null)
+      .then((text) => setFullText((current) => ({ ...current, [preview.id]: text })));
+  }
   const scopeKey = `${workspaceId ?? ''}:${threadId}`;
   const [seenScope, setSeenScope] = useState(scopeKey);
   if (seenScope !== scopeKey) {
@@ -763,7 +755,7 @@ export function ThreadStream({
     following.current = windowAnchor.kind === 'latest';
     setFollowNew({ count: 0, decision: false });
     setFullRunItems({});
-    setFullRunPolicies({});
+    setFullText({});
     setLocalSettled(null);
     localJumped.current = false;
     openingMeasured.current = false;
@@ -941,7 +933,9 @@ export function ThreadStream({
     : [];
   const historicalFullItems =
     lens === 'full' && shownRuns
-      ? shownRuns.flatMap((run) => (run.id === level2TurnId ? [] : (fullRunItems[run.id] ?? [])))
+      ? shownRuns.flatMap((run) =>
+          run.id === level2TurnId ? [] : completeDetails(fullRunItems[run.id] ?? [])
+        )
       : [];
   const feedItems = shownRuns
     ? mergeUnique(mergeDisplayedItems(shownRuns, liveSnapshot), [
@@ -963,16 +957,26 @@ export function ThreadStream({
   const itemLocated = useRef<string | null>(null);
   const anchoredElement = useRef<HTMLElement | null>(null);
   const openedAnchor = useRef<string | null>(null);
-  const anchoredItemId =
-    focusItemId ??
-    timelineWindow.data?.anchor?.itemId ??
-    timelineWindow.data?.catchUpAnchor?.itemId ??
-    null;
+  // A read boundary sets the scroll position, not keyboard focus.
+  const requestLink =
+    windowAnchor.kind === 'approval-request' ||
+    windowAnchor.kind === 'user-input-request' ||
+    windowAnchor.kind === 'attention';
+  const anchoredItemId = requestLink
+    ? timelineWindow.isSuccess &&
+      !timelineWindow.isPlaceholderData &&
+      !timelineWindow.data.requestUnavailable &&
+      (!timelineWindow.isFetching || timelineWindow.isFetchedAfterMount)
+      ? (timelineWindow.data.anchor?.itemId ?? null)
+      : null
+    : (focusItemId ?? (windowAnchor.kind === 'item' ? windowAnchor.itemId : null));
   // biome-ignore lint/correctness/useExhaustiveDependencies: rememberExpanded is recreated each render; openedAnchor records the one expand.
   useEffect(() => {
     if (!anchoredItemId || historyLoading) return;
-    const item = feedItems.find((candidate) => candidate.id === anchoredItemId);
-    const sheetStep = Boolean(item && isStepItem(item) && lens !== 'full' && phone);
+    const item =
+      feedItems.find((candidate) => candidate.id === anchoredItemId) ??
+      anchoredWindow?.items.find((candidate) => candidate.id === anchoredItemId);
+    const sheetStep = Boolean(item && isStepItem(item) && phone);
     if (itemLocated.current === anchoredItemId) {
       const sheetNode = document.querySelector<HTMLElement>(
         `[role="dialog"] #${CSS.escape(`timeline-item-${anchoredItemId}`)}`
@@ -1031,7 +1035,16 @@ export function ThreadStream({
             )
           : null);
     }
-  }, [anchoredItemId, expandedTurnId, feedItems, historyLoading, lens, phone, stepsSheetId]);
+  }, [
+    anchoredItemId,
+    anchoredWindow,
+    expandedTurnId,
+    feedItems,
+    historyLoading,
+    lens,
+    phone,
+    stepsSheetId,
+  ]);
   const controlsReadOnly = Boolean(readOnly || !workspaceId || !connection.connected);
   const unreadIds = useThreadUnreadIds(
     workspaceId,
@@ -1376,23 +1389,26 @@ export function ThreadStream({
   }, [inspectedTurnId, panelHost, phone, phoneInspectId, portalNode]);
   const chromeRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (!phone || chromeHost || holdContent || narrativeOnly) return;
+    if (chromeHost || holdContent || narrativeOnly) return;
     const node = chromeRef.current;
     if (!node) return;
     return bindScrollPadding(node, 'top');
-  }, [chromeHost, holdContent, narrativeOnly, phone]);
+  }, [chromeHost, holdContent, narrativeOnly]);
 
   shortcutActions.current = {};
-  const scoped = orderNeedsYou(scopeNeedsYou(attention.data ?? [], [threadId])).map((row) =>
-    toNeedsYouRow(row, openHrefForRow(row), undefined, carriedQuestion(feedItems, row.itemId))
-  );
+  const endings = approvalEndings(feedItems);
+  const scoped = orderNeedsYou(scopeNeedsYou(attention.data ?? [], [threadId]))
+    .filter((row) => !row.itemId || !endings.has(row.itemId))
+    .map((row) =>
+      toNeedsYouRow(row, openHrefForRow(row), undefined, carriedQuestion(feedItems, row.itemId))
+    );
   const decisionId = sheets?.decisionId ?? localDecision;
   const decisionItems = feedItems.filter(
     (item): item is Extract<ThreadItem, { type: 'approval-request' | 'user-input-request' }> =>
       item.type === 'approval-request' || item.type === 'user-input-request'
   );
   const decisionWalk = attentionWalk(scoped, decisionItems);
-  const openDecisionItemIds = openDecisionIds(decisionItems);
+  const openDecisionItemIds = openDecisionIds(feedItems).filter((id) => !endings.has(id));
   const openEntry =
     decisionId == null
       ? null
@@ -1545,12 +1561,11 @@ export function ThreadStream({
       participant.displayName,
     ])
   );
-  const turnAuthors = new Map(
-    dashboard?.turns.map((turn) => [
-      turn.id,
-      turn.agentId ? (participantNames.get(`agent:${turn.agentId}`) ?? turn.agentId) : undefined,
-    ])
-  );
+  const turnAuthors = new Map<string, string>();
+  for (const turn of [...(shownRuns ?? []), ...(dashboard?.turns ?? [])]) {
+    const name = turn.agentId && participantNames.get(`agent:${turn.agentId}`);
+    if (name) turnAuthors.set(turn.id, name);
+  }
   const profile = selectAgentProfile({
     entryPath: dashboard?.thread?.entryPath,
     mode,
@@ -1568,7 +1583,8 @@ export function ThreadStream({
       status: turn.status,
       startedAt: turn.startedAt,
       completedAt: turn.completedAt,
-      errorMessage: turn.error?.message,
+      // The failed Turn's banner already owns its exact error.
+      errorMessage: turn.status === 'failed' ? undefined : turn.error?.message,
       reasoningEffort: turn.reasoningEffort,
     })),
     items: feedItems,
@@ -1586,7 +1602,7 @@ export function ThreadStream({
   const emphasis = planEmphasis({
     needsYou: scoped.length > 0,
     nowWaiting: nowModel.kind === 'waiting-for-you',
-    decisionIds: openDecisionIds(feedItems),
+    decisionIds: openDecisionItemIds,
   });
   const emphasized = new Set(emphasis.decisions);
   const alignment = buildAlignment({
@@ -1672,9 +1688,13 @@ export function ThreadStream({
 
   function applyLens(choice: LensName) {
     if (lensProp === undefined) {
-      setInternalLens(choice);
-      writeStoredLens(choice);
-      if (phone && choice === 'full' && latestTurnId) openSheet('steps', latestTurnId);
+      if (phone) {
+        if (choice === 'full' && latestTurnId) openSheet('steps', latestTurnId);
+        else if (stepsTurnId) closeSheet();
+      } else {
+        setInternalLens(choice);
+        writeStoredLens(choice);
+      }
     }
     onLensChange?.(choice);
   }
@@ -1753,7 +1773,7 @@ export function ThreadStream({
 
   function toggleLensFromShortcut() {
     pendingLensFocus.current = true;
-    applyLens(lens === 'work' ? 'full' : 'work');
+    applyLens((phone ? stepsSheetId : lens === 'full') ? 'work' : 'full');
     return true;
   }
 
@@ -1772,9 +1792,11 @@ export function ThreadStream({
           isQuiet
           size="sm"
           aria-keyshortcuts="Control+Shift+2"
+          aria-label={timelineCopy.shortcutLatestEntry}
+          title={phone ? timelineCopy.shortcutLatestEntry : undefined}
           onPress={jumpToLatestEntry}
         >
-          {timelineCopy.shortcutLatestEntry}
+          {phone ? <Icon name="latest" /> : timelineCopy.shortcutLatestEntry}
         </ShortcutActionButton>
       ) : null}
       {catchUpDividerAvailable() ? (
@@ -1790,16 +1812,37 @@ export function ThreadStream({
       <ShortcutActionButton
         isQuiet
         size="sm"
+        className="ml-auto"
         aria-keyshortcuts="Control+Shift+5"
+        aria-label={timelineCopy.shortcutHelpTitle}
+        title={phone ? timelineCopy.shortcutHelpTitle : undefined}
         onPress={openShortcutHelp}
       >
-        {timelineCopy.shortcutHelpTitle}
+        {phone ? <Icon name="keyboard" /> : timelineCopy.shortcutHelpTitle}
       </ShortcutActionButton>
       <TimelineShortcutHelp isOpen={shortcutHelpOpen} onOpenChange={changeShortcutHelp} />
     </>
   );
-  const chromeOutside = Boolean(phone && chromeHost);
-  const chrome = narrativeOnly ? null : (
+  const chromeOutside = Boolean(chromeHost);
+  function runPageFor(turnId: string) {
+    if (turnId === level2TurnId) return level2.data?.items;
+    return lens === 'full' ? fullRunItems[turnId] : undefined;
+  }
+  const earlier = timelineWindow.data?.earlierUnread;
+  const oldest = earlier?.oldest?.itemId;
+  const earlierOutside =
+    oldest &&
+    !groups.some((group) => group.items.some((item) => item.id === oldest)) &&
+    !timelineWindow.data?.itemWindow?.items.some((item) => item.id === oldest) &&
+    !shownRuns?.some(
+      (run) =>
+        run.narrative.some((item) => item.id === oldest) ||
+        runPageFor(run.id)?.some((item) => item.id === oldest)
+    );
+  const earlierLink = earlierOutside ? <EarlierMessages recorded={earlier} /> : null;
+  const chrome = narrativeOnly ? (
+    earlierLink
+  ) : (
     <div
       ref={chromeRef}
       className={`ok-timeline-chrome flex min-w-0 flex-col gap-2 bg-layer-1 py-2${
@@ -1828,11 +1871,11 @@ export function ThreadStream({
         </>
       ) : (
         <>
-          <AlignmentHeader model={alignment} />
-          <div className="ok-bar-slot">
-            <NowLine model={nowModel} emphasize={emphasis.now} reducedMotion={reducedMotion} />
-          </div>
-          <div className="ok-bar-slot">
+          <AlignmentHeader model={alignment} showStatus={nowModel.kind === 'hidden'} />
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 empty:hidden">
+            {nowModel.kind !== 'ended' || latestTurn?.status !== 'failed' ? (
+              <NowLine model={nowModel} emphasize={emphasis.now} reducedMotion={reducedMotion} />
+            ) : null}
             <NeedsYouBar
               rows={scoped}
               threadId={threadId}
@@ -1845,11 +1888,11 @@ export function ThreadStream({
           </div>
         </>
       )}
+      {earlierLink}
     </div>
   );
   const placedChrome =
     chromeOutside && chromeHost && chrome ? createPortal(chrome, chromeHost) : chrome;
-  const inlineLens: LensName = phone ? 'work' : lens;
 
   const lensToolbar = (
     <div className="flex flex-wrap items-center gap-2">
@@ -1966,18 +2009,19 @@ export function ThreadStream({
       onRefresh: refresh,
     };
     const item = selected.item;
-    if (!item) {
+    const ending = endings.get(item?.id ?? decisionId);
+    if (!item || ending) {
       return (
         <DecisionSheet
           key={decisionId}
           item={null}
           actor=""
-          effectText={null}
+          effect={null}
           {...navigation}
           blocking={openRow?.blocking ?? false}
           placeholder={{
             title: openRow?.title ?? 'Decision',
-            outcome: !openRow ? statusFor(decisionId) : undefined,
+            outcome: ending ?? (!openRow ? statusFor(decisionId) : undefined),
             createdAt: openRow?.createdAt,
             loading: selected.loading,
             failed: selected.failed || attention.isError,
@@ -2001,10 +2045,8 @@ export function ThreadStream({
         actor={plainActorName(authorFor(item), 'worker')}
         blocking={openRow?.blocking ?? false}
         effectSummary={control.effect?.status === 'available' ? control.effect.summary : undefined}
-        effectText={
-          item.type === 'approval-request'
-            ? (availableApprovalEffect(control.effect).effect?.text ?? null)
-            : null
+        effect={
+          item.type === 'approval-request' ? availableApprovalEffect(control.effect).effect : null
         }
         pending={control.pending}
         pendingDecision={control.action}
@@ -2025,6 +2067,9 @@ export function ThreadStream({
       'actor' in item
         ? participantNames.get(`${item.actor.kind}:${item.actor.id}`)
         : turnAuthors.get(item.turnId);
+    if (item.type === 'agent-handoff') {
+      return participantNames.get(`agent:${item.toAgentId}`);
+    }
     if (item.type === 'user-message') {
       const self = item.actor.kind === 'user' && item.actor.id === dashboard?.viewerUserId;
       const kind = self
@@ -2073,6 +2118,32 @@ export function ThreadStream({
             )
           )
         : undefined;
+    if (phone && (item.type === 'approval-request' || item.type === 'user-input-request')) {
+      const request = decisionWalk.find(
+        (entry) => entry.item?.id === item.id || entry.itemId === item.id
+      );
+      if (request && openDecisionItemIds.includes(item.id)) {
+        const title = item.type === 'approval-request' ? item.title : item.prompt;
+        return (
+          <div aria-live="polite" className="flex flex-col gap-1">
+            <span className="text-xs font-bold text-notice-fg">Needs you</span>
+            <ItemCard
+              decision
+              kind="notice"
+              title={title}
+              actions={
+                <ActionButton
+                  aria-label={`Review: ${title}`}
+                  onPress={() => openSheet('decision', request.key)}
+                >
+                  Review
+                </ActionButton>
+              }
+            />
+          </div>
+        );
+      }
+    }
     const matchedObjective =
       item.type === 'user-message'
         ? dashboard?.taskInputs?.find((entry) => entry.itemId === item.id)?.objective
@@ -2103,9 +2174,7 @@ export function ThreadStream({
               )
             : undefined
         }
-        endedApproval={
-          item.type === 'approval-request' ? endedApprovalText(feedItems, item.id) : undefined
-        }
+        endedApproval={item.type === 'approval-request' ? endings.get(item.id) : undefined}
         approvedCallEnd={
           item.type === 'approval-request'
             ? approvedCallEnd(feedItems, item.id)
@@ -2187,15 +2256,30 @@ export function ThreadStream({
       ? level2.completeItems
       : feedItems;
   const stepItems = stepSource.filter((item) => item.turnId === stepsSheetId && isStepItem(item));
-  // A phone shows its steps only in this sheet, so the sheet carries the badges of the full lens.
+  // The phone sheet owns the full view while the underlying Timeline stays in Summary.
   const sheetPolicies = new Map(
-    stepsSheetId && lens === 'full'
+    stepsSheetId
       ? [
           ...(entryByTurn.get(stepsSheetId)?.policies ?? []),
           ...(level2TurnId === stepsSheetId ? policyRows(level2.data?.items) : []),
         ].map((row) => [row.id, row.policy] as const)
       : []
   );
+  const sheetPreviews = stepsSheetId
+    ? narrativePreviews(level2.data?.items ?? []).filter((preview) => preview.placement === 'step')
+    : [];
+  function sheetPreviewRows(turnId: string, afterItemId: string | null) {
+    return sheetPreviews
+      .filter((preview) => preview.afterItemId === afterItemId)
+      .map((preview) => (
+        <li key={preview.id}>
+          <PreviewText
+            preview={withFullText(preview)}
+            onShowFullText={(selected) => showFullText(turnId, selected)}
+          />
+        </li>
+      ));
+  }
   const runOrder = new Map((windowRuns ?? []).map((run) => [run.id, run.admissionOrder]));
   for (const item of locatedUnread) {
     if (!runOrder.has(item.turnId)) runOrder.set(item.turnId, item.admissionOrder);
@@ -2339,10 +2423,25 @@ export function ThreadStream({
                   : null;
               const runningStep =
                 groupTurn?.status === 'running' ? latestRunningStep(group.items) : undefined;
-              const namedAgent = groupTurn?.agentId
-                ? participantNames.get(`agent:${groupTurn.agentId}`)
+              const timelineRun = shownRuns?.find((run) => run.id === group.turnId);
+              const agentId = groupTurn?.agentId ?? timelineRun?.agentId;
+              const actorName = plainActorName(
+                turnAuthors.get(group.turnId),
+                agentId || mode === 'task' ? 'worker' : 'agent'
+              );
+              const trigger = groupTurn?.triggerActor ?? timelineRun?.triggerActor;
+              const triggerName = trigger
+                ? plainActorName(
+                    participantNames.get(`${trigger.kind}:${trigger.id}`),
+                    trigger.kind === 'user'
+                      ? trigger.id === dashboard?.viewerUserId
+                        ? 'self'
+                        : 'person'
+                      : trigger.kind === 'automation'
+                        ? 'automation'
+                        : 'agent'
+                  )
                 : undefined;
-              const actorName = plainActorName(namedAgent, 'worker');
               const firstViewerMessage = group.items.find(
                 (item) =>
                   item.type === 'user-message' &&
@@ -2365,16 +2464,13 @@ export function ThreadStream({
                 stepWindow: [],
                 outcome: null,
               };
-              const stepPolicies =
-                group.turnId === level2TurnId
-                  ? policyRows(level2.data?.items)
-                  : (fullRunPolicies[group.turnId] ?? []);
+              const runPage = runPageFor(group.turnId);
+              const stepPolicies = policyRows(runPage);
               const policies = new Map(
                 (projectedEntry.policies ?? []).map((row) => [row.id, row] as const)
               );
               for (const row of stepPolicies) policies.set(row.id, row);
               const entry = { ...projectedEntry, policies: [...policies.values()] };
-              const timelineRun = windowRuns?.find((run) => run.id === group.turnId);
               const addressedHere =
                 addressedRunId === group.turnId &&
                 groups.findIndex((candidate) => candidate.turnId === group.turnId) === index;
@@ -2394,7 +2490,7 @@ export function ThreadStream({
                   key={group.turnId}
                   data-timeline-entry={group.turnId}
                   data-run-status={timelineRun?.status ?? groupTurn?.status}
-                  className="flex flex-col gap-4"
+                  className="flex min-w-0 flex-col gap-2"
                   ref={addressedHere ? focusedElement : undefined}
                   tabIndex={addressedHere ? -1 : undefined}
                 >
@@ -2414,7 +2510,6 @@ export function ThreadStream({
                   {placement?.turnId === group.turnId && placement.afterItemId === null ? (
                     <CatchUpDivider
                       digest={timelineWindow.data?.digest ?? null}
-                      recorded={timelineWindow.data?.earlierUnread}
                       onActivate={jumpToCatchUpDivider}
                     />
                   ) : null}
@@ -2424,16 +2519,19 @@ export function ThreadStream({
                     workspaceId={workspaceId}
                     threadId={threadId}
                     turn={groupTurn}
-                    lens={inlineLens}
+                    lens={lens}
                     expanded={phone ? false : expandedTurnId === group.turnId}
+                    anchoredItemId={anchoredItemId}
                     stepsInSheet={phone}
                     stepsSheetOpen={stepsSheetId === group.turnId}
                     onStepsToggle={(open) => rememberExpanded(open ? group.turnId : null)}
                     onOpenSteps={() => openSheet('steps', group.turnId)}
                     onOpenAllSteps={() => openSheet('steps', group.turnId)}
                     actorName={actorName}
+                    waiting={scoped.some((row) => row.turnId === group.turnId && row.blocking)}
+                    triggerName={triggerName}
                     omitTrigger={Boolean(firstViewerMessage)}
-                    durationMs={runDurationMs(groupTurn, clock)}
+                    durationMs={runDurationMs(groupTurn ?? timelineRun, clock)}
                     hiddenIds={groupedSourceIds}
                     renderItem={(item) => {
                       const node = renderTimelineItem(item);
@@ -2462,7 +2560,6 @@ export function ThreadStream({
                           {placement?.afterItemId === item.id ? (
                             <CatchUpDivider
                               digest={timelineWindow.data?.digest ?? null}
-                              recorded={timelineWindow.data?.earlierUnread}
                               onActivate={jumpToCatchUpDivider}
                             />
                           ) : null}
@@ -2511,39 +2608,17 @@ export function ThreadStream({
                     previews={displayedPreviews(
                       timelineRun?.narrative ?? [],
                       timelineRun?.plan ?? null,
-                      level2TurnId === group.turnId ? (level2.data?.items ?? []) : []
-                    ).map((preview) =>
-                      fullText[preview.id]
-                        ? {
-                            ...preview,
-                            text: fullText[preview.id] ?? preview.text,
-                            truncated: false,
-                          }
-                        : preview
-                    )}
-                    onShowFullText={(preview) => {
-                      if (!workspaceId || fullText[preview.id]) return;
-                      void client.operations['thread.item-body']({
-                        workspaceId,
-                        threadId,
-                        turnId: group.turnId,
-                        itemId: preview.id,
-                      }).then((body) => {
-                        setFullText((current) => ({
-                          ...current,
-                          [preview.id]: itemBodyText(body.item),
-                        }));
-                      });
-                    }}
+                      runPage ?? []
+                    ).map(withFullText)}
+                    onShowFullText={(preview) => showFullText(group.turnId, preview)}
                   />
-                  {groupTurn?.status === 'failed' ? (
-                    groupTurn.error?.presentation ? (
-                      <OwnerRunError presentation={groupTurn.error.presentation} />
-                    ) : (
-                      <p className="ok-meta">{classifyRunError(groupTurn.error?.code).text}</p>
-                    )
+                  {groupTurn?.status === 'failed' &&
+                  isLastGroup &&
+                  groupTurn.error?.presentation ? (
+                    <OwnerRunError presentation={groupTurn.error.presentation} />
+                  ) : historicalFailure ? (
+                    <InlineAlert message={historicalFailure} />
                   ) : null}
-                  {historicalFailure ? <InlineAlert message={historicalFailure} /> : null}
                   {windowRuns?.find((run) => run.id === group.turnId)?.restrictedReferences ||
                   windowRuns?.find((run) => run.id === group.turnId)?.interruptedBy.visibility ===
                     'restricted' ? (
@@ -2612,15 +2687,17 @@ export function ThreadStream({
                 </ActionButton>
               </li>
             ) : null}
-            {stepItems.map((item) => (
+            {sheetPreviewRows(stepsSheetId, null)}
+            {stepItems.flatMap((item) => [
               <li key={item.id} id={`timeline-item-${item.id}`} tabIndex={-1} className="ok-step">
                 {renderTimelineItem(item)}
                 <PolicyBadge
                   policy={sheetPolicies.get(item.id) ?? null}
                   workspaceId={workspaceId}
                 />
-              </li>
-            ))}
+              </li>,
+              ...sheetPreviewRows(stepsSheetId, item.id),
+            ])}
             {level2.data?.afterCursor ? (
               <li>
                 <ActionButton

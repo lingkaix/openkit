@@ -10,14 +10,19 @@ import {
   allocateEntityId,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
-  type PolicyScopeSubjectV1Schema,
+  type PolicyGroupV1,
+  type PolicyPermissionScopeSubjectV1Schema,
   PolicyWriteProposalV1Schema,
+  policySubjectMatchesPerson,
 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
+import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
-import { listUsableDeploymentAdminsOffMain } from '../auth/identity-storage.js';
+import {
+  listUsableDeploymentAdminsOffMain,
+  readCoreAuthorityOffMain,
+} from '../auth/identity-storage.js';
 import { readMcpToolSchemaSnapshotOffMain } from '../capability/gateway-storage.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import type { CoreMode } from '../config/mode.js';
@@ -61,7 +66,12 @@ import {
   preparePolicyDocument,
   validatePolicyDocument,
 } from './statements.js';
-import { canPersonChangePolicy, policyScopeContains } from './workspace-access.js';
+import {
+  buildEvaluatedRulesOrUndefined,
+  canPersonChangePolicy,
+  evaluatedRulesOfKernelDecision,
+  policyScopeContains,
+} from './workspace-access.js';
 
 /** Container kinds where each Policy right actually occurs across declared operations and routes. */
 const POLICY_OPERATION_CONTAINERS: ReadonlyMap<
@@ -117,7 +127,9 @@ function isActiveRestriction(statement: PolicyStatement): boolean {
 /** A self-targeted restriction may be strengthened, but not withdrawn or weakened by its subject. */
 function preservesRestriction(
   before: PolicyStatement,
-  after: PolicyStatement | undefined
+  after: PolicyStatement | undefined,
+  beforeGroups?: readonly PolicyGroupV1[],
+  afterGroups?: readonly PolicyGroupV1[]
 ): boolean {
   if (!after || !isActiveRestriction(after)) return false;
   const fixed = (statement: PolicyStatement) => {
@@ -138,7 +150,7 @@ function preservesRestriction(
         : value;
   return (
     policyDigest(fixed(before)) === policyDigest(fixed(after)) &&
-    policyScopeContains(after.scope, before.scope) &&
+    policyScopeContains(after.scope, before.scope, afterGroups, beforeGroups) &&
     policyDigest(before.lifetime.anchor) === policyDigest(after.lifetime.anchor) &&
     bound(after.lifetime.notAfter) >= bound(before.lifetime.notAfter) &&
     bound(after.lifetime.uses) >= bound(before.lifetime.uses)
@@ -312,7 +324,11 @@ export async function preparePolicyConfiguration(input: {
     });
   const changed = proposed.statements.find((statement) => {
     const previous = currentDocument.statements.find(({ id }) => id === statement.id);
-    return !previous || policyDigest(previous) !== policyDigest(statement);
+    return (
+      !previous ||
+      effectivePolicyStatementDigest(previous, currentDocument) !==
+        effectivePolicyStatementDigest(statement, proposed)
+    );
   });
   // Revalidation uses the exact immutable candidate's server-stamped authorship,
   // rather than making application manufacture a new statement version.
@@ -348,7 +364,9 @@ export async function preparePolicyConfiguration(input: {
       isActiveRestriction(statement) &&
       !preservesRestriction(
         statement,
-        prepared.document.statements.find((candidate) => candidate.id === statement.id)
+        prepared.document.statements.find((candidate) => candidate.id === statement.id),
+        currentDocument.groups,
+        prepared.document.groups
       )
   );
   for (const previous of priorRestrictions) {
@@ -361,8 +379,8 @@ export async function preparePolicyConfiguration(input: {
           resource.kind === 'container' && resource.container.kind === 'route-group-switch'
       );
     if (
-      previous.scope.subjects.some(
-        (subject) => subject.kind === 'human' && subject.id === input.actor.userId
+      previous.scope.subjects.some((subject) =>
+        policySubjectMatchesPerson(subject, input.actor.userId, currentDocument.groups)
       ) &&
       !removesExposureControl
     )
@@ -471,12 +489,14 @@ export async function preparePolicyConfiguration(input: {
             409
           );
         const subjectsLabel = statement.scope.subjects
-          .map((subject: z.infer<typeof PolicyScopeSubjectV1Schema>) =>
+          .map((subject: z.infer<typeof PolicyPermissionScopeSubjectV1Schema>) =>
             subject.kind === 'human'
               ? `User ${subject.id} (and work acting for them)`
-              : subject.kind === 'agent'
-                ? `Agent ${subject.id}`
-                : `Turn ${subject.turnId} in Thread ${subject.threadId}`
+              : subject.kind === 'group'
+                ? `Group ${subject.id} (and work acting for its members)`
+                : subject.kind === 'agent'
+                  ? `Agent ${subject.id}`
+                  : `Turn ${subject.turnId} in Thread ${subject.threadId}`
           )
           .join(', ');
         const message = `MCP Tool ${resource.serverId}/${resource.toolName} has not been observed in Workspace ${resource.workspaceId}; the statement applies to ${subjectsLabel} when a Tool with this exact name is exposed.`;
@@ -545,7 +565,12 @@ export async function preparePolicyConfiguration(input: {
     )
       continue;
     const previous = currentDocument.statements.find((s) => s.id === binding.id);
-    if (previous && policyDigest(previous) === policyDigest(binding)) continue;
+    if (
+      previous &&
+      effectivePolicyStatementDigest(previous, currentDocument) ===
+        effectivePolicyStatementDigest(binding, prepared.document)
+    )
+      continue;
     const content = (value: typeof binding) => {
       const { state: _state, author: _author, authoredAt: _time, ...rest } = value;
       return rest;
@@ -553,7 +578,8 @@ export async function preparePolicyConfiguration(input: {
     if (
       previous?.kind !== 'binding' ||
       previous.state !== 'shadow' ||
-      policyDigest(content(previous)) !== policyDigest(content(binding))
+      effectivePolicyStatementDigest(content(previous), currentDocument) !==
+        effectivePolicyStatementDigest(content(binding), prepared.document)
     )
       throw new RuntimeConfigFileServiceError(
         'policy_shadow_evidence_required',
@@ -571,17 +597,18 @@ export async function preparePolicyConfiguration(input: {
     const shadowEvidence =
       input.shadowEvidenceByWorkspace?.[workspaceId] ??
       (await readPolicyShadowEvidenceOffMain(input.coreDb.dataRoot, workspaceId));
+    const previousDigest = effectivePolicyStatementDigest(previous, currentDocument);
     const completed = shadowEvidence.permissionDecisions.some(
       (decision) =>
         decision.mediation?.role === 'gate' &&
         decision.mediation.binding?.id === previous.id &&
-        decision.mediation.binding.digest === policyDigest(previous) &&
+        decision.mediation.binding.digest === previousDigest &&
         shadowEvidence.auditEvents.some(
           (event) =>
             event.id === decision.auditEventId &&
             event.permissionDecisionId === decision.decisionId &&
             event.policyInvocation?.outcome === 'completed' &&
-            event.policyInvocation.binding.digest === policyDigest(previous) &&
+            event.policyInvocation.binding.digest === previousDigest &&
             event.policyInvocation.policyRevision === decision.policySnapshotId
         )
     );
@@ -613,6 +640,52 @@ export async function preparePolicyConfiguration(input: {
   }
 
   const planWarnings: { readonly code: string; readonly message: string }[] = [];
+  if ((prepared.document.groups?.length ?? 0) > 0) {
+    const groups = prepared.document.groups ?? [];
+    const memberIds = [...new Set(groups.flatMap((group) => group.members))];
+    if (memberIds.length > 0) {
+      const { authority } = await readCoreAuthorityOffMain(input.coreDb.dataRoot, {
+        dataRoot: input.coreDb.dataRoot,
+        mode: 'none',
+        extraUserIds: memberIds,
+      });
+      const inactiveOrUnknownCount = memberIds.filter(
+        (id) => !authority.users[id]?.active || authority.users[id]?.kind === null
+      ).length;
+      if (inactiveOrUnknownCount > 0) {
+        planWarnings.push({
+          code: 'policy_group_unknown_members',
+          message: `${inactiveOrUnknownCount} member ${inactiveOrUnknownCount === 1 ? 'ID' : 'IDs'} in Policy groups ${inactiveOrUnknownCount === 1 ? 'does' : 'do'} not match any active user account.`,
+        });
+      }
+    }
+    const emptyGroupIds = new Set(
+      groups.filter((group) => group.members.length === 0).map((group) => group.id)
+    );
+    if (emptyGroupIds.size > 0) {
+      const referencedEmptyGroups = new Set<string>();
+      for (const statement of prepared.document.statements) {
+        if (
+          statement.kind !== 'permission' ||
+          statement.state !== 'active' ||
+          (statement.effect !== 'prohibit' && statement.effect !== 'require_approval')
+        )
+          continue;
+        for (const subject of statement.scope.subjects) {
+          if (subject.kind === 'group' && emptyGroupIds.has(subject.id)) {
+            referencedEmptyGroups.add(subject.id);
+          }
+        }
+      }
+      if (referencedEmptyGroups.size > 0) {
+        const count = referencedEmptyGroups.size;
+        planWarnings.push({
+          code: 'policy_group_empty',
+          message: `${count} active Policy ${count === 1 ? 'group has' : 'groups have'} no members and ${count === 1 ? 'matches' : 'match'} nobody until members are added.`,
+        });
+      }
+    }
+  }
   for (const statement of prepared.document.statements) {
     if (!changedIds.has(statement.id) || !isServerUserProhibitionStatement(statement)) continue;
     for (const resource of statement.scope.resources) {
@@ -725,6 +798,7 @@ export async function recordPolicyWriteDecision(input: {
     responsibleHumanId: input.actor.userId,
   };
   const decisionId = allocateEntityId('pd');
+  const evaluatedRules = buildEvaluatedRulesOrUndefined(evaluatedRulesOfKernelDecision(kernel));
   await recordProductPermissionDecision({
     coreDb: input.coreDb,
     decisionId,
@@ -750,6 +824,7 @@ export async function recordPolicyWriteDecision(input: {
       turnId: input.turnId,
     },
     enforcementPoint: 'policy.write@decide',
+    ...(evaluatedRules !== undefined ? { evaluatedRules } : {}),
     mediation: {
       operation: 'policy.write',
       stage: 'decide',

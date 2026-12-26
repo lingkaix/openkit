@@ -10,7 +10,6 @@ import {
   UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
 import { accessTokenActor, type OpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { auditAuthenticationFromActor, resolveDelegatedBy } from './auth/audit-attribution.js';
 import type { Actor } from './auth/identity.js';
@@ -44,7 +43,7 @@ import {
   TurnStartValidationError,
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
-import { actionConditions } from './policy/action-conditions.js';
+import { actionConditionsWithDigests } from './policy/action-conditions.js';
 import { admittedPolicyWrites } from './policy/admitted-document.js';
 import { SELF_PROTECTIVE_OPERATIONS } from './policy/default-policy.js';
 import { PolicyInterception } from './policy/interception.js';
@@ -1158,7 +1157,7 @@ async function permitWorkspace(
   )
     return null;
   if (!isActionConditionRight(policyOperation)) return permission;
-  const conditions = actionConditions(
+  const conditions = actionConditionsWithDigests(
     owner,
     entry,
     workspaceId,
@@ -1166,7 +1165,7 @@ async function permitWorkspace(
     permission.worker?.people
   );
   if (
-    conditions.some(({ effect }) => effect === 'prohibit') ||
+    conditions.some(({ condition: { effect } }) => effect === 'prohibit') ||
     !(await permits(policyOperation === 'action.execute' ? 'workspace.write' : 'workspace.read'))
   )
     return null;
@@ -1183,9 +1182,9 @@ async function permitWorkspace(
         ...permission,
         approvalRequirement: {
           policyWrites: admittedPolicyWrites(owner),
-          conditions: conditions.map((condition) => ({
+          conditions: conditions.map(({ condition, digest }) => ({
             id: condition.id,
-            digest: policyDigest(condition),
+            digest,
           })),
         },
       };

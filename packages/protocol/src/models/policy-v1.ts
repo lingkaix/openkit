@@ -95,10 +95,47 @@ export const PolicyProcessSelectorV1Schema = z
     turnId: TurnIdSchema,
   })
   .strict();
+/** Maximum number of authored Policy groups in one Policy document. */
+export const POLICY_MAX_GROUPS = 256;
+/** Maximum number of User IDs inside a single Policy group. */
+export const POLICY_GROUP_MAX_MEMBERS = 1024;
+/** Maximum total memberships summed across all groups in one Policy document. */
+export const POLICY_DOCUMENT_MAX_GROUP_MEMBERSHIPS = 4096;
+/** Stable authored identifier for one Policy group inside a Policy document. */
+export const PolicyGroupIdSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,127}$/);
+/** Named group of human User IDs authored inside a Policy document for restrictions only. */
+export const PolicyGroupV1Schema = z
+  .object({
+    id: PolicyGroupIdSchema,
+    members: z.array(UserIdSchema).max(POLICY_GROUP_MAX_MEMBERS),
+  })
+  .strict()
+  .superRefine((group, context) => {
+    if (new Set(group.members).size !== group.members.length) {
+      context.addIssue({
+        code: 'custom',
+        path: ['members'],
+        message: `Policy group "${group.id}" members must be unique.`,
+      });
+    }
+  });
+/** Restrict-only subject selector naming a group defined in the same Policy document. */
+export const PolicyGroupSelectorV1Schema = z
+  .object({
+    kind: z.literal('group'),
+    id: PolicyGroupIdSchema,
+  })
+  .strict();
 /** Scope subjects include restrict-only process selectors without changing principal identity. */
 export const PolicyScopeSubjectV1Schema = z.discriminatedUnion('kind', [
   ...PolicyPrincipalV1Schema.options,
   PolicyProcessSelectorV1Schema,
+]);
+/** Permission statement scope subjects also allow restrict-only group selectors. */
+export const PolicyPermissionScopeSubjectV1Schema = z.discriminatedUnion('kind', [
+  ...PolicyPrincipalV1Schema.options,
+  PolicyProcessSelectorV1Schema,
+  PolicyGroupSelectorV1Schema,
 ]);
 /** Native resource selectors are explicit, rather than inferred from a path or operation. */
 export const PolicyResourceV1Schema = z.discriminatedUnion('kind', [
@@ -116,6 +153,14 @@ export const PolicyResourceV1Schema = z.discriminatedUnion('kind', [
 export const PolicyScopeV1Schema = z
   .object({
     subjects: z.array(PolicyScopeSubjectV1Schema).min(1),
+    actions: z.array(z.string().min(1)).min(1),
+    resources: z.array(PolicyResourceV1Schema).min(1),
+  })
+  .strict();
+/** Permission scope accepts restrict-only group subjects alongside human, agent, and process selectors. */
+export const PolicyPermissionScopeV1Schema = z
+  .object({
+    subjects: z.array(PolicyPermissionScopeSubjectV1Schema).min(1),
     actions: z.array(z.string().min(1)).min(1),
     resources: z.array(PolicyResourceV1Schema).min(1),
   })
@@ -283,6 +328,7 @@ const permissionDescription =
 export const PolicyPermissionV1Schema = z
   .object({
     ...statementFields,
+    scope: PolicyPermissionScopeV1Schema,
     kind: z.literal('permission'),
     state: z.enum(['inactive', 'active']),
     effect: z.enum(['allow', 'prohibit', 'require_approval']),
@@ -363,10 +409,98 @@ export const PolicyAgentGateOutputV1Schema = z
     rationale: z.string().min(1).max(2000),
   })
   .strict();
+function refinePolicyDocumentGroupsAndStatements(
+  document: {
+    readonly groups?: readonly z.infer<typeof PolicyGroupV1Schema>[] | undefined;
+    readonly statements: readonly (
+      | z.infer<typeof PolicyBindingV1Schema>
+      | z.infer<typeof PolicyPermissionV1Schema>
+      | z.infer<typeof PolicyDelegationV1Schema>
+      | z.infer<typeof PolicyManagedBoundaryV1Schema>
+      | z.infer<typeof PolicyAgentPrincipalV1Schema>
+    )[];
+  },
+  context: z.RefinementCtx
+): void {
+  const groupIds = new Set<string>();
+  let totalMemberships = 0;
+  for (const [index, group] of (document.groups ?? []).entries()) {
+    if (groupIds.has(group.id)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['groups', index, 'id'],
+        message: `Duplicate Policy group id "${group.id}".`,
+      });
+    }
+    groupIds.add(group.id);
+    totalMemberships += group.members.length;
+  }
+  if (totalMemberships > POLICY_DOCUMENT_MAX_GROUP_MEMBERSHIPS) {
+    context.addIssue({
+      code: 'custom',
+      path: ['groups'],
+      message: `Policy document group memberships cannot exceed ${POLICY_DOCUMENT_MAX_GROUP_MEMBERSHIPS} in total.`,
+    });
+  }
+  if (new Set(document.statements.map(({ id }) => id)).size !== document.statements.length)
+    context.addIssue({
+      code: 'custom',
+      path: ['statements'],
+      message: 'Statement selectors must be unique.',
+    });
+  const maintenanceTuples = new Set<string>();
+  for (const [index, statement] of document.statements.entries()) {
+    const allowsGroupSubject =
+      statement.kind === 'permission' &&
+      (statement.effect === 'prohibit' || statement.effect === 'require_approval');
+    const scopes =
+      statement.kind === 'binding'
+        ? [
+            { field: 'scope' as const, subjects: statement.scope.subjects },
+            { field: 'inputDisclosure' as const, subjects: statement.inputDisclosure.subjects },
+          ]
+        : [{ field: 'scope' as const, subjects: statement.scope.subjects }];
+    for (const { field, subjects } of scopes) {
+      for (const [subjectIndex, subject] of subjects.entries()) {
+        if (subject.kind !== 'group') continue;
+        if (!allowsGroupSubject) {
+          context.addIssue({
+            code: 'custom',
+            path: ['statements', index, field, 'subjects', subjectIndex],
+            message:
+              'Group subjects are only permitted in prohibit or require_approval permission statements.',
+          });
+        }
+        if (!groupIds.has(subject.id)) {
+          context.addIssue({
+            code: 'custom',
+            path: ['statements', index, field, 'subjects', subjectIndex, 'id'],
+            message: `Policy statement "${statement.id}" references unknown group "${subject.id}".`,
+          });
+        }
+      }
+    }
+    if (statement.kind !== 'permission' || statement.grant.kind !== 'worker-git-read-maintenance')
+      continue;
+    const subject = statement.scope.subjects[0];
+    const resource = statement.scope.resources[0];
+    const key = JSON.stringify([subject, resource, statement.grant.networkGrantId]);
+    if (maintenanceTuples.has(key))
+      context.addIssue({
+        code: 'custom',
+        path: ['statements', index],
+        message:
+          'Maintenance statements must have unique responsible-human, Agent and grant tuples.',
+      });
+    maintenanceTuples.add(key);
+  }
+}
+
 /** Shared authored Policy collection; resolved revision is its canonical content digest. */
 export const PolicyDocumentV1Schema = z
   .object({
     schemaVersion: z.literal(1),
+    groups: z.array(PolicyGroupV1Schema).max(POLICY_MAX_GROUPS).optional(),
     statements: z.array(
       z.union([
         PolicyBindingV1Schema,
@@ -378,30 +512,7 @@ export const PolicyDocumentV1Schema = z
     ),
   })
   .strict()
-  .superRefine((document, context) => {
-    if (new Set(document.statements.map(({ id }) => id)).size !== document.statements.length)
-      context.addIssue({
-        code: 'custom',
-        path: ['statements'],
-        message: 'Statement selectors must be unique.',
-      });
-    const maintenanceTuples = new Set<string>();
-    for (const [index, statement] of document.statements.entries()) {
-      if (statement.kind !== 'permission' || statement.grant.kind !== 'worker-git-read-maintenance')
-        continue;
-      const subject = statement.scope.subjects[0];
-      const resource = statement.scope.resources[0];
-      const key = JSON.stringify([subject, resource, statement.grant.networkGrantId]);
-      if (maintenanceTuples.has(key))
-        context.addIssue({
-          code: 'custom',
-          path: ['statements', index],
-          message:
-            'Maintenance statements must have unique responsible-human, Agent and grant tuples.',
-        });
-      maintenanceTuples.add(key);
-    }
-  });
+  .superRefine(refinePolicyDocumentGroupsAndStatements);
 /** Workspace resource access keeps its settled authored document shape. */
 export const WorkspaceResourcePolicyDocumentV1Schema = PolicyDocumentV1Schema.safeExtend({
   statements: z.array(
@@ -559,6 +670,54 @@ export const PolicyWriteOutcomeV1Schema = z
   })
   .strict();
 
+/** Maximum number of evaluated Policy rules recorded on one PermissionDecision row. */
+export const POLICY_EVALUATED_RULES_MAX_ENTRIES = 64;
+
+/** Authored Policy document that supplied one evaluated rule. */
+export const PolicyDocumentScopeV1Schema = z.enum(['server', 'workspace']);
+/** Role of one evaluated authored rule in producing a PermissionDecision. */
+export const PolicyEvaluatedRuleRoleV1Schema = z.enum(['decided', 'matched']);
+
+/** One evaluated authored Policy statement recorded on a PermissionDecision row. */
+export const PolicyEvaluatedRuleV1Schema = z
+  .object({
+    document: PolicyDocumentScopeV1Schema,
+    statementId: z.string().min(1),
+    digest: PolicyDigestV1Schema,
+    role: PolicyEvaluatedRuleRoleV1Schema,
+  })
+  .strict();
+
+/** Bounded, versioned list of authored Policy statements evaluated for one PermissionDecision. */
+export const PolicyEvaluatedRulesV1Schema = z
+  .object({
+    schemaVersion: z.literal(1),
+    entries: z.array(PolicyEvaluatedRuleV1Schema).max(POLICY_EVALUATED_RULES_MAX_ENTRIES),
+    truncated: z.boolean(),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    if (value.truncated && value.entries.length !== POLICY_EVALUATED_RULES_MAX_ENTRIES) {
+      context.addIssue({
+        code: 'custom',
+        path: ['truncated'],
+        message: `Truncated evaluated rule lists must contain exactly ${POLICY_EVALUATED_RULES_MAX_ENTRIES} entries.`,
+      });
+    }
+    const seen = new Set<string>();
+    for (const [index, entry] of value.entries.entries()) {
+      const key = JSON.stringify([entry.document, entry.statementId]);
+      if (seen.has(key)) {
+        context.addIssue({
+          code: 'custom',
+          path: ['entries', index],
+          message: 'Evaluated rule entries must be unique per document and statementId.',
+        });
+      }
+      seen.add(key);
+    }
+  });
+
 /** Shared v1 statement shapes; native owners alone decide current activation. */
 export type PolicyDocumentV1 = z.infer<typeof PolicyDocumentV1Schema>;
 /** One versioned binding from the authored Policy collection. */
@@ -570,3 +729,146 @@ export type PolicyInvocationV1 = z.infer<typeof PolicyInvocationV1Schema>;
 
 /** One accountable native agent declaration in the existing Policy owner. */
 export type PolicyAgentPrincipalV1 = z.infer<typeof PolicyAgentPrincipalV1Schema>;
+/** Named human group authored in a Policy document. */
+export type PolicyGroupV1 = z.infer<typeof PolicyGroupV1Schema>;
+/** Restrict-only group subject selector referencing a group in the same Policy document. */
+export type PolicyGroupSelectorV1 = z.infer<typeof PolicyGroupSelectorV1Schema>;
+/** One subject selector in a non-permission Policy statement scope. */
+export type PolicyScopeSubjectV1 = z.infer<typeof PolicyScopeSubjectV1Schema>;
+/** One subject selector in a permission Policy statement scope (including restrict-only groups). */
+export type PolicyPermissionScopeSubjectV1 = z.infer<typeof PolicyPermissionScopeSubjectV1Schema>;
+/** Authored Policy document scope for an evaluated rule entry. */
+export type PolicyDocumentScopeV1 = z.infer<typeof PolicyDocumentScopeV1Schema>;
+/** Role of an evaluated rule entry. */
+export type PolicyEvaluatedRuleRoleV1 = z.infer<typeof PolicyEvaluatedRuleRoleV1Schema>;
+/** One evaluated rule entry recorded on a PermissionDecision. */
+export type PolicyEvaluatedRuleV1 = z.infer<typeof PolicyEvaluatedRuleV1Schema>;
+/** Bounded evaluated rule list recorded on a PermissionDecision. */
+export type PolicyEvaluatedRulesV1 = z.infer<typeof PolicyEvaluatedRulesV1Schema>;
+
+const frozenGroupMemberSets = new WeakMap<
+  readonly PolicyGroupV1[],
+  ReadonlyMap<string, ReadonlySet<string>>
+>();
+
+/**
+ * Returns an O(1) `ReadonlySet` of members for `groupId`, caching the index only when `groups`
+ * and every group's member array are frozen so in-place mutation can never serve stale results.
+ * Fails closed when `groupId` is absent from `groups`.
+ */
+export function policyGroupMemberSet(
+  groups: readonly PolicyGroupV1[] | undefined,
+  groupId: string
+): ReadonlySet<string> {
+  if (!groups) throw new Error(`Policy statement references unknown group "${groupId}".`);
+  let index = frozenGroupMemberSets.get(groups);
+  if (!index) {
+    const built = new Map<string, ReadonlySet<string>>();
+    for (const group of groups) {
+      built.set(group.id, new Set(group.members));
+    }
+    if (
+      Object.isFrozen(groups) &&
+      groups.every((group) => Object.isFrozen(group) && Object.isFrozen(group.members))
+    ) {
+      frozenGroupMemberSets.set(groups, built);
+    }
+    index = built;
+  }
+  const members = index.get(groupId);
+  if (!members) throw new Error(`Policy statement references unknown group "${groupId}".`);
+  return members;
+}
+
+/**
+ * Single owner of Policy group membership lookup: fails closed if a statement names a group that
+ * is absent from the evaluated document.
+ */
+export function policyGroupMembers(
+  groups: readonly PolicyGroupV1[] | undefined,
+  groupId: string
+): readonly string[] {
+  const group = groups?.find((candidate) => candidate.id === groupId);
+  if (!group) throw new Error(`Policy statement references unknown group "${groupId}".`);
+  return group.members;
+}
+
+/**
+ * Single owner of human-to-subject matching across Policy evaluation, self-widening checks,
+ * lockout prevention, Tool/Action conditions, and Sandbox sharing parity.
+ */
+export function policySubjectMatchesPerson(
+  selector: PolicyPermissionScopeSubjectV1,
+  userId: string,
+  groups: readonly PolicyGroupV1[] | undefined
+): boolean {
+  if (selector.kind === 'human') return selector.id === userId;
+  if (selector.kind === 'group') return policyGroupMemberSet(groups, selector.id).has(userId);
+  return false;
+}
+
+/** Matches one Policy scope subject against an evaluated human or agent principal. */
+export function policySubjectMatchesPrincipal(
+  selector: PolicyPermissionScopeSubjectV1,
+  principal: z.infer<typeof PolicyPrincipalV1Schema>,
+  groups: readonly PolicyGroupV1[] | undefined
+): boolean {
+  if (principal.kind === 'human') return policySubjectMatchesPerson(selector, principal.id, groups);
+  return selector.kind === 'agent' && selector.id === principal.id;
+}
+
+/** Expands group selectors into concrete human subjects for scope containment checks. */
+export function expandPolicyScopeSubjects(
+  subjects: readonly PolicyPermissionScopeSubjectV1[],
+  groups: readonly PolicyGroupV1[] | undefined
+): readonly Exclude<PolicyPermissionScopeSubjectV1, PolicyGroupSelectorV1>[] {
+  const expanded: Exclude<PolicyPermissionScopeSubjectV1, PolicyGroupSelectorV1>[] = [];
+  for (const subject of subjects) {
+    if (subject.kind === 'group') {
+      for (const id of policyGroupMemberSet(groups, subject.id)) {
+        expanded.push({ kind: 'human', id });
+      }
+      continue;
+    }
+    expanded.push(subject);
+  }
+  return expanded;
+}
+
+/**
+ * Deduplicates, deterministically sorts (keeping deciding rules before matched rules), and bounds
+ * evaluated Policy rules for storage on one PermissionDecision row.
+ */
+export function buildPolicyEvaluatedRules(
+  input: readonly PolicyEvaluatedRuleV1[]
+): PolicyEvaluatedRulesV1 {
+  const byKey = new Map<string, PolicyEvaluatedRuleV1>();
+  for (const raw of input) {
+    const entry = PolicyEvaluatedRuleV1Schema.parse(raw);
+    const key = JSON.stringify([entry.document, entry.statementId]);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, entry);
+      continue;
+    }
+    if (existing.digest !== entry.digest) {
+      throw new Error(
+        `Conflicting evaluated rule digests for ${entry.document}:${entry.statementId}.`
+      );
+    }
+    if (existing.role !== 'decided' && entry.role === 'decided') {
+      byKey.set(key, entry);
+    }
+  }
+  const sorted = [...byKey.values()].sort((left, right) => {
+    if (left.role !== right.role) return left.role === 'decided' ? -1 : 1;
+    if (left.document !== right.document) return left.document < right.document ? -1 : 1;
+    return left.statementId < right.statementId ? -1 : left.statementId > right.statementId ? 1 : 0;
+  });
+  const truncated = sorted.length > POLICY_EVALUATED_RULES_MAX_ENTRIES;
+  return {
+    schemaVersion: 1,
+    entries: truncated ? sorted.slice(0, POLICY_EVALUATED_RULES_MAX_ENTRIES) : sorted,
+    truncated,
+  };
+}

@@ -31,7 +31,11 @@ import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { GOAL_COORDINATOR_AGENT_ID } from '../history/core-run-turns.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import type { CoreDb } from '../storage/db.js';
-import { isPolicyAdmissionUnavailable, readAdmittedServerPolicy } from './admitted-document.js';
+import {
+  isPolicyAdmissionUnavailable,
+  readAdmittedServerPolicy,
+  resolveAdmittedPolicySnapshot,
+} from './admitted-document.js';
 import {
   type AuthorityEvaluationTarget,
   type AuthorityFactReader,
@@ -70,6 +74,8 @@ export type WorkspaceAuthority = 'member' | 'administrator';
 export interface WorkspaceAuthorityEvaluation {
   /** Decision returned by the existing Policy adapter, before authority effect mapping. */
   readonly decision: PolicyDecision;
+  /** Exact admitted Server Policy revision evaluated with `decision`, when loaded. */
+  readonly policyRevision?: string | undefined;
   /** Current canonical facts supplied only when evaluation capture is requested. */
   readonly facts: {
     readonly workspaceId: string;
@@ -566,8 +572,15 @@ export function currentWorkspaceAuthority(
       const token = tokenId ? readTokenFromAuthority(authority, tokenId) : null;
       if (requestActor?.kind === 'token' && !token)
         throw new Error('Workspace authority evaluation lost its presented Token facts.');
+      const serverPolicy = resolveAdmittedPolicySnapshot(owner.dataRoot)?.serverPolicy;
+      const evaluatedPolicyRevision = serverPolicy?.invalidError
+        ? undefined
+        : serverPolicy?.revision;
       options.onEvaluation({
         decision,
+        ...(evaluatedPolicyRevision !== undefined
+          ? { policyRevision: evaluatedPolicyRevision }
+          : {}),
         facts: {
           workspaceId,
           operation,

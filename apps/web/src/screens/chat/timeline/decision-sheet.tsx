@@ -1,6 +1,8 @@
 import { type ReactNode, useCallback, useId, useState } from 'react';
 import { Button, InlineAlert, RadioGroup, Skeleton, TextField } from '../../../primitives';
 import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../../primitives/inline-output';
+import { ApprovalDetails } from '../ApprovalDetails';
+import type { PlainApprovalEffect } from '../approval-effect';
 import { AssistantHandoffQuestion } from '../assistant-handoff';
 import type { DecisionItem, ThreadItem } from '../data';
 import { fillCopy, timelineCopy } from './copy';
@@ -22,7 +24,7 @@ export function DecisionSheet({
   placeholder,
   actor,
   blocking,
-  effectText,
+  effect,
   inspectEffect,
   effectReason,
   effectSummary,
@@ -54,7 +56,7 @@ export function DecisionSheet({
   };
   actor: string;
   blocking: boolean;
-  effectText: string | null;
+  effect: PlainApprovalEffect | null;
   inspectEffect?: boolean;
   effectReason?: string;
   effectSummary?: string;
@@ -83,7 +85,7 @@ export function DecisionSheet({
   });
   const navigation = { inline, onOpen, blocking, more, onNext, onClose, onRefresh };
   if (!item) return <DecisionRowSheet title="Decision" {...navigation} {...placeholder} />;
-  const missing = !effectText || outputExceedsInlineOutputCap(utf8ByteLength(effectText));
+  const missing = !effect || outputExceedsInlineOutputCap(utf8ByteLength(effect.text));
   return (
     <DecisionRowSheet
       title={item.type === 'approval-request' ? item.title : item.prompt}
@@ -93,7 +95,7 @@ export function DecisionSheet({
           {form?.submit}
           {!question && !unavailable ? (
             <ApprovalActions
-              key={effectText}
+              key={effect?.text}
               sheet
               canApprove={!missing}
               pending={!!pending}
@@ -141,12 +143,12 @@ export function DecisionSheet({
       ) : null}
       {unavailable ? <p role="status">{unavailable}</p> : null}
       {form?.body}
-      {!question ? <p className="text-base font-medium text-fg">{item.title}</p> : null}
+      {!question && (missing || unavailable || effectSummary !== item.title) ? (
+        <p className="text-base font-medium text-fg">{item.title}</p>
+      ) : null}
       {!question && missing && effectReason ? <p>{effectReason}</p> : null}
       {!question && !missing && (!unavailable || inspectEffect) ? (
-        <section aria-label="Complete exact effect">
-          <p className="overflow-auto whitespace-pre-wrap break-all">{effectText}</p>
-        </section>
+        <ApprovalDetails effect={effect} />
       ) : null}
     </DecisionRowSheet>
   );
@@ -508,10 +510,8 @@ export function ApprovalActions({
   const described = (id: string, own: boolean) =>
     pending && own && pendingDecision === 'granted' ? approvingId : pending || held ? waitId : id;
   return (
-    <div className={sheet ? 'flex flex-col gap-2' : 'flex flex-col items-end gap-1'}>
+    <div className="flex min-w-0 flex-col gap-2">
       {sheet && !canApprove ? <p id={missingId}>{timelineCopy.exactEffectMissing}</p> : null}
-      <p id={approveId}>{timelineCopy.approveConsequence}</p>
-      <p id={denyId}>{timelineCopy.denyConsequence}</p>
       {pending && pendingDecision === 'granted' ? (
         <p id={approvingId} role="status">
           {timelineCopy.approving}
@@ -542,31 +542,41 @@ export function ApprovalActions({
           </Button>
         </>
       ) : (
-        <div className={sheet ? 'flex flex-col gap-2' : 'flex flex-wrap justify-end gap-2'}>
+        <div className={sheet ? 'flex flex-col gap-3' : 'flex flex-wrap items-start gap-4'}>
           {canApprove || sheet ? (
+            <div className="flex flex-col gap-1">
+              <p id={approveId} className="text-xs text-fg-muted">
+                {timelineCopy.approveConsequence}
+              </p>
+              <Button
+                size={sheet ? 'md' : 'sm'}
+                isDisabled={!canApprove || !onApprove || pending || held}
+                aria-describedby={
+                  !canApprove ? missingId : described(approveId, pendingDecision === 'granted')
+                }
+                variant={emphasizePrimary === false ? 'secondary' : 'accent'}
+                {...(emphasizePrimary ? { 'data-emphasis': 'true' } : {})}
+                onPress={() => setConfirm(true)}
+              >
+                Approve
+              </Button>
+            </div>
+          ) : null}
+          <div className="flex flex-col gap-1">
+            <p id={denyId} className="text-xs text-fg-muted">
+              {timelineCopy.denyConsequence}
+            </p>
             <Button
               size={sheet ? 'md' : 'sm'}
-              isDisabled={!canApprove || !onApprove || pending || held}
-              aria-describedby={
-                !canApprove ? missingId : described(approveId, pendingDecision === 'granted')
-              }
-              variant={emphasizePrimary === false ? 'secondary' : 'accent'}
-              {...(emphasizePrimary ? { 'data-emphasis': 'true' } : {})}
-              onPress={() => setConfirm(true)}
+              variant="secondary"
+              fillStyle="outline"
+              isDisabled={!onDeny || pending || held}
+              aria-describedby={described(denyId, pendingDecision === 'denied')}
+              onPress={onDeny}
             >
-              Approve
+              Deny
             </Button>
-          ) : null}
-          <Button
-            size={sheet ? 'md' : 'sm'}
-            variant="secondary"
-            fillStyle="outline"
-            isDisabled={!onDeny || pending || held}
-            aria-describedby={described(denyId, pendingDecision === 'denied')}
-            onPress={onDeny}
-          >
-            Deny
-          </Button>
+          </div>
           {onWithdraw ? (
             <Button
               size={sheet ? 'md' : 'sm'}

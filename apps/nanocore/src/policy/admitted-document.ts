@@ -4,7 +4,7 @@ import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { OperationError } from '../operation-error-core.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { isServerUserProhibitionStatement } from './default-policy.js';
+import { compiledPolicyDigest, compiledPolicyDocument } from './compiled-policy.js';
 import type { AuthorityDataRoot } from './operation-authorizer.js';
 import {
   listServerPermissionDecisionsOffMain,
@@ -22,7 +22,7 @@ export interface CompiledServerPolicy {
   readonly hasActiveStatements: boolean;
   /** Whether any active statement is a Server-anchored human ordinary user prohibition. */
   readonly hasUserProhibitions: boolean;
-  /** Exact raw `policy.mediation` object reference compiled into this snapshot, for O(1) identity hits. */
+  /** Exact raw `policy.mediation` object reference compiled into this snapshot, for fail-closed invalid-snapshot hits. */
   readonly rawInput?: unknown;
   /** Captured validation/parse failure so serving authorization fails closed instead of ignoring Policy. */
   readonly invalidError?: Error | undefined;
@@ -45,12 +45,10 @@ export function compileServerPolicy(input: unknown): CompiledServerPolicy {
   }
   try {
     const document = validatePolicyDocument(input);
-    const hasActiveStatements = document.statements.some(
-      (statement) => statement.state !== 'inactive'
-    );
-    const hasUserProhibitions =
-      hasActiveStatements && document.statements.some(isServerUserProhibitionStatement);
-    const revision = hasActiveStatements ? policyDigest(document) : EMPTY_POLICY_REVISION;
+    const compiled = compiledPolicyDocument(document);
+    const hasActiveStatements = compiled.hasActiveStatements;
+    const hasUserProhibitions = compiled.serverUserProhibitions.length > 0;
+    const revision = hasActiveStatements ? compiledPolicyDigest(document) : EMPTY_POLICY_REVISION;
     return {
       document,
       revision,
@@ -270,13 +268,14 @@ export function readAdmittedPolicyDocument(
   input: unknown
 ): PolicyDocumentV1 {
   const snapshot = resolveAdmittedPolicySnapshot(owner.dataRoot);
-  if (
-    snapshot?.serverPolicy &&
-    input !== undefined &&
-    input !== null &&
-    input === snapshot.serverPolicy.rawInput
-  ) {
-    return verifyCompiledPolicy(snapshot.serverPolicy, snapshot);
+  if (snapshot?.serverPolicy && input !== undefined && input !== null) {
+    // Only deep-frozen compiled documents hit the O(1) cache; mutable caller objects always re-validate.
+    if (input === snapshot.serverPolicy.document) {
+      return verifyCompiledPolicy(snapshot.serverPolicy, snapshot);
+    }
+    if (snapshot.serverPolicy.invalidError && input === snapshot.serverPolicy.rawInput) {
+      return verifyCompiledPolicy(snapshot.serverPolicy, snapshot);
+    }
   }
   let document: PolicyDocumentV1;
   try {
@@ -286,9 +285,10 @@ export function readAdmittedPolicyDocument(
       cause: error,
     });
   }
-  if (!document.statements.some((statement) => statement.state !== 'inactive')) return document;
+  const compiled = compiledPolicyDocument(document);
+  if (!compiled.hasActiveStatements) return document;
   const admitted = snapshot ?? requireSnapshot(owner);
-  if (admitted.admittedRevisions.has(policyDigest(document))) {
+  if (admitted.admittedRevisions.has(compiledPolicyDigest(document))) {
     return document;
   }
   throw unadmittedPolicyError();
@@ -321,7 +321,8 @@ export async function readAdmittedPolicyDocumentOffMain(
   const compiled = precompiledServerPolicy ?? resolveLoadedServerPolicy(dataRoot);
   let document: PolicyDocumentV1;
   let revision: string;
-  if (compiled && input !== undefined && input !== null && input === compiled.rawInput) {
+  if (compiled && input !== undefined && input !== null && input === compiled.document) {
+    // Only deep-frozen compiled documents hit the O(1) cache; mutable caller objects always re-validate.
     if (compiled.invalidError) {
       throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
         cause: compiled.invalidError,
@@ -330,6 +331,16 @@ export async function readAdmittedPolicyDocumentOffMain(
     if (!compiled.hasActiveStatements) return compiled.document;
     document = compiled.document;
     revision = compiled.revision;
+  } else if (
+    compiled &&
+    compiled.invalidError &&
+    input !== undefined &&
+    input !== null &&
+    input === compiled.rawInput
+  ) {
+    throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
+      cause: compiled.invalidError,
+    });
   } else {
     try {
       document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
@@ -338,8 +349,9 @@ export async function readAdmittedPolicyDocumentOffMain(
         cause: error,
       });
     }
-    if (!document.statements.some((statement) => statement.state !== 'inactive')) return document;
-    revision = policyDigest(document);
+    const parsed = compiledPolicyDocument(document);
+    if (!parsed.hasActiveStatements) return document;
+    revision = compiledPolicyDigest(document);
   }
   const decisions = await listServerPermissionDecisionsOffMain(dataRoot, CORE_CALLER, {
     kind: 'policy-write',

@@ -1245,10 +1245,18 @@ describe('Needs you (board 07)', () => {
         /This approval includes a scoped grant\. Review who may act, the actions, the resources, and when the grant ends\./
       )
     ).toBeInTheDocument();
-    expect(screen.getByText(/Plan content \(field "bytes"\): object/)).toBeInTheDocument();
-    expect(screen.getByText(/Field "intent": text "Ship the market report"/)).toBeInTheDocument();
-    expect(screen.getByText(/Field "subjects": array/)).toBeInTheDocument();
-    expect(screen.getByText(/Field "uses": number 1/)).toBeInTheDocument();
+    const preview = await screen.findByRole('region', { name: 'Complete exact effect' });
+    const fieldValue = (label: string) => {
+      const term = [...preview.querySelectorAll('dt')].find((node) => node.textContent === label);
+      expect(term, `missing field ${label}`).toBeTruthy();
+      const definition = term?.nextElementSibling;
+      expect(definition?.tagName).toBe('DD');
+      return definition as HTMLElement;
+    };
+    expect(fieldValue('Plan content (bytes)')).toBeTruthy();
+    expect(fieldValue('intent')).toHaveTextContent('Ship the market report');
+    expect(fieldValue('subjects')).toHaveTextContent('1 item');
+    expect(fieldValue('uses')).toHaveTextContent('1');
     expect(screen.queryByText(effectDetail)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
   });

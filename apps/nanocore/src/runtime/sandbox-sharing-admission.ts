@@ -4,9 +4,10 @@ import {
   canonicalJsonText,
   compareCodeUnits,
   type PolicyDocumentV1,
+  policySubjectMatchesPerson,
   responsibleUserIdForActor,
 } from '@openkit/protocol';
-import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
+import { effectivePolicyStatementDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
 import { resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
 import {
   type WorkspaceMembershipQuerySelector,
@@ -601,7 +602,7 @@ function resolveLiveAgentSetupLimits(
  * produce equal fingerprints; statements naming one Agent, Thread, or Turn produce distinct ones.
  */
 const statementDigestCache = new WeakMap<object, string>();
-const bindingDigestCache = new WeakMap<object, string>();
+const effectiveStatementDigestCache = new WeakMap<PolicyDocumentV1, WeakMap<object, string>>();
 
 function cachedStatementDigest(statement: object): string {
   const existing = statementDigestCache.get(statement);
@@ -611,11 +612,20 @@ function cachedStatementDigest(statement: object): string {
   return computed;
 }
 
-function cachedBindingDigest(binding: object): string {
-  const existing = bindingDigestCache.get(binding);
+/** Caches `effectivePolicyStatementDigest` per `(policy, statement)` so repeated checks stay O(1) while any group-member change on a new Policy revision immediately invalidates the digest. */
+function cachedEffectiveStatementDigest(
+  policy: PolicyDocumentV1,
+  statement: PolicyDocumentV1['statements'][number]
+): string {
+  let byStatement = effectiveStatementDigestCache.get(policy);
+  const existing = byStatement?.get(statement);
   if (existing !== undefined) return existing;
-  const computed = policyDigest(binding);
-  bindingDigestCache.set(binding, computed);
+  const computed = effectivePolicyStatementDigest(statement, policy);
+  if (!byStatement) {
+    byStatement = new WeakMap();
+    effectiveStatementDigestCache.set(policy, byStatement);
+  }
+  byStatement.set(statement, computed);
   return computed;
 }
 
@@ -667,7 +677,7 @@ function projectEffectivePolicyStatements(
       subjects.length === 0 ||
       subjects.some(
         (entry) =>
-          (entry.kind === 'human' && entry.id === subject.responsibleHumanId) ||
+          policySubjectMatchesPerson(entry, subject.responsibleHumanId, policy.groups) ||
           (entry.kind === 'agent' && entry.id === subject.agentId) ||
           (entry.kind === 'process' &&
             entry.workspaceId === subject.workspaceId &&
@@ -675,7 +685,9 @@ function projectEffectivePolicyStatements(
             entry.turnId === subject.turnId)
       );
     if (!applies) continue;
-    matched.push(`${statement.kind}:${statement.id}:${cachedStatementDigest(statement)}`);
+    matched.push(
+      `${statement.kind}:${statement.id}:${cachedEffectiveStatementDigest(policy, statement).replace(/^sha256:/, '')}`
+    );
   }
   return matched.sort(compareCodeUnits);
 }
@@ -841,6 +853,7 @@ async function projectLiveServerPolicyToolDecisions(input: {
     evaluatedInSlice += 1;
     const candidateDocument: PolicyDocumentV1 = {
       schemaVersion: 1,
+      ...(input.serverPolicy.groups ? { groups: input.serverPolicy.groups } : {}),
       statements:
         bucket && indexed.wildcardBindingStatements.length > 0
           ? [...indexed.wildcardBindingStatements, ...bucket]
@@ -887,7 +900,10 @@ async function projectLiveServerPolicyToolDecisions(input: {
       // Match worker-tools.ts: required gates survive author loss via statementAuthorApplies.
       authorCurrent: () => false,
       anchorCurrent,
-    }).map((binding) => `${binding.id}:${binding.mode}:${cachedBindingDigest(binding)}`);
+    }).map(
+      (binding) =>
+        `${binding.id}:${binding.mode}:${cachedEffectiveStatementDigest(input.serverPolicy, binding)}`
+    );
 
     if (conditions.length > 0 || bindings.length > 0) {
       decisions.push(

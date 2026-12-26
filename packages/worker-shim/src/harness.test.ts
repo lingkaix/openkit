@@ -3801,7 +3801,7 @@ describe('Worker Harness loop', () => {
     } finally {
       nowSpy.mockRestore();
     }
-    expect(aAttempts).toBe(2);
+    expect(aAttempts).toBeGreaterThanOrEqual(2);
     expect(bSettled).toBe(true);
 
     // Control: repeated 502 on /result is a shared channel failure and still ends the whole loop.

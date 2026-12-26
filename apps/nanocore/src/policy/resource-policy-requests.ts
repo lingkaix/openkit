@@ -9,6 +9,7 @@ import {
   AccessTokenIdSchema,
   AuthenticationSessionIdSchema,
   LaunchIdSchema,
+  type PolicyDocumentV1,
   responsibleUserIdForActor,
   ThreadIdSchema,
   TurnIdSchema,
@@ -273,6 +274,52 @@ function isActiveWorkspaceMemberInSnapshot(
 }
 
 /**
+ * Validates that a single-Thread resource access request neither alters any existing Workspace
+ * Policy group (compared by member set, order-insensitive, even if unused by this Thread) nor
+ * introduces a new group ID that the requested Thread's statements do not reference.
+ */
+export function validateWorkspaceResourcePolicyGroups(
+  current: PolicyDocumentV1,
+  replacement: PolicyDocumentV1 | null | undefined
+): void {
+  const replacementGroups = replacement?.groups ?? [];
+  if (replacementGroups.length === 0) return;
+  const currentById = new Map(
+    (current.groups ?? []).map((group) => [group.id, new Set(group.members)])
+  );
+  const referencedGroupIds = new Set<string>();
+  for (const statement of replacement?.statements ?? []) {
+    for (const subject of statement.scope.subjects) {
+      if (subject.kind === 'group') referencedGroupIds.add(subject.id);
+    }
+  }
+  for (const group of replacementGroups) {
+    const existingMembers = currentById.get(group.id);
+    if (existingMembers !== undefined) {
+      const incomingMembers = new Set(group.members);
+      const sameMembers =
+        existingMembers.size === incomingMembers.size &&
+        [...existingMembers].every((memberId) => incomingMembers.has(memberId));
+      if (!sameMembers) {
+        throw new PendingRequestCommandError(
+          WORKSPACE_ACCESS_DENIED.code,
+          'A Thread access request cannot modify the members of an existing Policy group.',
+          403
+        );
+      }
+      continue;
+    }
+    if (!referencedGroupIds.has(group.id)) {
+      throw new PendingRequestCommandError(
+        'invalid_request',
+        'A Thread access request can add a new Policy group only when its statements reference that group.',
+        400
+      );
+    }
+  }
+}
+
+/**
  * Rechecks current Workspace Policy administration, requester responsibility, target Thread,
  * recipient active memberships, and configuration revision off Main.
  *
@@ -335,8 +382,10 @@ export async function checkResourcePolicyCommandIntentAsync(
 
   const recipientUserIds =
     change.replacement?.statements.flatMap((statement) => {
+      if (statement.kind !== 'permission' || statement.effect !== 'allow') return [];
       const subject = workspacePolicyRecipient(statement);
-      return subject ? [subject.userId] : [];
+      if (!subject || subject.kind === 'group') return [];
+      return [subject.userId];
     }) ?? [];
 
   const policyAuthors = policyAuthorFacts({ runtimeConfig: manager }, record.workspaceId);
@@ -519,8 +568,11 @@ export async function checkResourcePolicyCommandIntentAsync(
 
       if (change.replacement) parseWorkspacePolicyDocument(record.workspaceId, change.replacement);
       for (const statement of change.replacement?.statements ?? []) {
+        // Active-member checks apply only to access-granting `allow` statements, never to
+        // restrictions (`prohibit`), which must remain able to target departed or inactive people.
+        if (statement.kind !== 'permission' || statement.effect !== 'allow') continue;
         const subject = workspacePolicyRecipient(statement);
-        if (!subject) continue;
+        if (!subject || subject.kind === 'group') continue;
         if (
           !isActiveWorkspaceMemberInSnapshot(dataRoot, record.workspaceId, subject.userId) ||
           (subject.kind === 'agent' &&
@@ -542,6 +594,12 @@ export async function checkResourcePolicyCommandIntentAsync(
           409
         );
       }
+      const liveConfig = WorkspaceConfigSchema.parse(parse(file.content));
+      const livePolicy = parseWorkspacePolicyDocument(
+        record.workspaceId,
+        liveConfig.workspace.policy?.mediation ?? EMPTY_POLICY_DOCUMENT
+      );
+      validateWorkspaceResourcePolicyGroups(livePolicy, change.replacement);
     }
   );
 }
@@ -618,6 +676,7 @@ export async function applyResourcePolicyRequest(
         claimedRequest.workspaceId,
         config.workspace.policy?.mediation ?? EMPTY_POLICY_DOCUMENT
       );
+      validateWorkspaceResourcePolicyGroups(current, change.replacement);
       const statements = current.statements.filter(
         (statement) =>
           !statement.scope.resources.some(
@@ -636,8 +695,16 @@ export async function applyResourcePolicyRequest(
           authoredAt,
         });
       }
+      const mergedGroups = new Map((current.groups ?? []).map((group) => [group.id, group]));
+      for (const group of change.replacement?.groups ?? []) {
+        if (!mergedGroups.has(group.id)) {
+          mergedGroups.set(group.id, group);
+        }
+      }
+      const nextGroups = [...mergedGroups.values()];
       const document = parseWorkspacePolicyDocument(claimedRequest.workspaceId, {
         schemaVersion: 1,
+        ...(nextGroups.length > 0 ? { groups: nextGroups } : {}),
         statements,
       });
       let content = applyEdits(

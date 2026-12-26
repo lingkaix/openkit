@@ -74,7 +74,7 @@ export function RequestDecision({
         loading: selected.loading,
         failed: selected.failed,
       }}
-      effectText={!dashboard.isError && !blocked ? (preview.effect?.text ?? null) : null}
+      effect={!dashboard.isError && !blocked ? preview.effect : null}
       inspectEffect={dashboard.isSuccess && !blocked}
       effectReason={
         preview.oversized

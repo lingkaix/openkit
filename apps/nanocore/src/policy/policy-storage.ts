@@ -1,18 +1,16 @@
-import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  type ActorRef,
   ActorRefSchema,
   ArtifactIdSchema,
   AuditAuthenticationSchema,
   AuditEventIdSchema,
   allocateEntityId,
   DelegatedBySchema,
-  deriveEntityId,
   isEntityId,
   PermissionDecisionIdSchema,
   type PolicyDecisionV1,
   PolicyDecisionV1Schema,
+  PolicyEvaluatedRulesV1Schema,
   PolicyInvocationV1Schema,
   PolicyStatementReferenceV1Schema,
   PolicyWriteOutcomeV1Schema,
@@ -38,7 +36,6 @@ import {
   type StorageWriteContext,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
-import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
   assertActorIsCaller,
   authorizeServerCaller,
@@ -68,6 +65,7 @@ export const PreparedControlPermissionDecisionSchema = z
     reasonCode: z.string().min(1),
     enforcementPoint: z.string().min(1),
     mediation: PolicyDecisionV1Schema.optional(),
+    evaluatedRules: PolicyEvaluatedRulesV1Schema.optional(),
     policyInvocation: PolicyInvocationV1Schema.optional(),
     uses: z
       .array(
@@ -109,6 +107,7 @@ interface PermissionDecisionRow {
   readonly reason_code: string;
   readonly enforcement_point: string;
   readonly mediation_json: string | null;
+  readonly evaluated_rules_json: string | null;
   readonly required_approval_kind: string | null;
   readonly approval_id: string | null;
   readonly audit_event_id: string | null;
@@ -130,6 +129,7 @@ const PERMISSION_DECISION_COLUMNS = `
   reason_code,
   enforcement_point,
   mediation_json,
+  evaluated_rules_json,
   required_approval_kind,
   approval_id,
   audit_event_id,
@@ -629,6 +629,10 @@ export function recordProductPermissionDecisionInTx(
   const createdAt = now.toISOString();
   const auditEventId = decision.auditEventId ?? allocateEntityId('aud');
   const retained = writeRetainedV1(decision);
+  const evaluatedRules =
+    decision.evaluatedRules === undefined
+      ? undefined
+      : PolicyEvaluatedRulesV1Schema.parse(decision.evaluatedRules);
   const mediation = PermissionDecisionRetainedV1Schema.parse({
     ...decision,
     ownerScope,
@@ -636,6 +640,7 @@ export function recordProductPermissionDecisionInTx(
       decision.mediation === undefined
         ? undefined
         : PolicyDecisionV1Schema.parse(decision.mediation),
+    ...(evaluatedRules === undefined ? {} : { evaluatedRules }),
     workspaceId,
     requiredApprovalKind: decision.requiredApprovalKind ?? null,
     approvalId: decision.approvalId ?? null,
@@ -741,11 +746,12 @@ export function recordProductPermissionDecisionInTx(
       reason_code,
       enforcement_point,
       mediation_json,
+      evaluated_rules_json,
       required_approval_kind,
       approval_id,
       audit_event_id,
       created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     decision.decisionId,
     retained.schemaVersion,
     ownerScope,
@@ -760,6 +766,7 @@ export function recordProductPermissionDecisionInTx(
     decision.reasonCode,
     mediation ? '' : decision.enforcementPoint,
     mediation === undefined ? null : JSON.stringify(mediation),
+    evaluatedRules === undefined ? null : JSON.stringify(evaluatedRules),
     decision.requiredApprovalKind ?? null,
     decision.approvalId ?? null,
     auditEventId,
@@ -934,6 +941,7 @@ export function recordBootPolicySelfCheckDecisionsInTx(
         resourceSummary: { id: request.target, kind: request.resourceKind },
         contextSummary: { boot: true, bootId: input.bootId, kernelTrace: facts.kernelTrace },
         enforcementPoint: 'boot.policy.self_check',
+        evaluatedRules: { schemaVersion: 1, entries: [], truncated: false },
         now: input.now ?? new Date().toISOString(),
       },
     });

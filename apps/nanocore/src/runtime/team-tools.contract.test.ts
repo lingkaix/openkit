@@ -990,7 +990,7 @@ it('mediation.md: a required gate that an administrator saved stops the Worker T
         administrator.session
       )
     ).rules;
-  const named = { statementId: 'required-echo-gate', role: 'decided' };
+  const named = { document: 'server', statementId: 'required-echo-gate', role: 'decided' };
   expect(await rulesNow()).toEqual([{ ...named, state: 'same' }]);
   // The final decision does not name the rule of the gate. It leads to the decision that does.
   const final = ofRole('final');

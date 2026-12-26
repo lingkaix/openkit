@@ -1,7 +1,7 @@
 import type { ThreadDashboardResponse } from '@openkit/app-api-schemas';
 import { Fragment, type ReactNode, type Ref, useState } from 'react';
 import { useOptionalCoreClient } from '../../../app/core-client';
-import { ActionButton } from '../../../primitives';
+import { ActionButton, Icon } from '../../../primitives';
 import { capInlineOutput, utf8ByteLength } from '../../../primitives/inline-output';
 import { type ThreadItem, useThreadDashboard } from '../data';
 import { ItemView } from '../ItemView';
@@ -36,6 +36,35 @@ function recordedPolicy(entry: TimelineEntry, itemId: string) {
 import { durationDateTime } from './time';
 import type { LensName } from './types';
 import { type NarrativePreview, offersOpenAllSteps } from './window';
+
+/** A retained preview stays at its reading position when the full body arrives. */
+export function PreviewText({
+  preview,
+  onShowFullText,
+}: {
+  preview: NarrativePreview;
+  onShowFullText?: (preview: NarrativePreview) => void;
+}) {
+  return (
+    <div
+      id={`timeline-item-${preview.id}`}
+      className="ok-prose"
+      data-preview={preview.id}
+      tabIndex={-1}
+    >
+      {capInlineOutput(
+        utf8ByteLength(preview.text),
+        <p className="whitespace-pre-wrap">{preview.text}</p>
+      )}
+      {preview.loadFailed ? <p role="alert">Couldn’t load the full text.</p> : null}
+      {preview.truncated && onShowFullText ? (
+        <ActionButton isQuiet size="sm" onPress={() => onShowFullText(preview)}>
+          {timelineCopy.showFullText}
+        </ActionButton>
+      ) : null}
+    </div>
+  );
+}
 
 function SummaryText({ summary, durationMs }: { summary: string; durationMs: number | null }) {
   if (durationMs == null || durationMs < 1000) return summary;
@@ -148,8 +177,7 @@ function ClosedDecisionFold({
 }
 
 /**
- * One run: trigger, narrative, summary, long-run plan and notes, and the step fold.
- * The step fold opens in place. A running line can still show Full for this run only.
+ * Dashboard failures are presented by the surrounding Thread, including when it has no items.
  */
 function dashboardPresents(turn: TimelineTurn | undefined): boolean {
   const error = turn?.error as { presentation?: unknown } | null | undefined;
@@ -163,6 +191,8 @@ function RunEntryBody({
   lens,
   expanded,
   actorName,
+  waiting,
+  triggerName,
   omitTrigger,
   durationMs,
   hiddenIds,
@@ -175,6 +205,7 @@ function RunEntryBody({
   onStepsToggle,
   onOpenAllSteps,
   stepsSheetOpen,
+  anchoredItemId,
   runningStatus,
   previews,
   onShowFullText,
@@ -194,6 +225,8 @@ function RunEntryBody({
   lens: LensName;
   expanded: boolean;
   actorName: string;
+  waiting?: boolean;
+  triggerName?: string;
   omitTrigger: boolean;
   durationMs: number | null;
   hiddenIds: ReadonlySet<string>;
@@ -208,6 +241,7 @@ function RunEntryBody({
   onStepsToggle?: (open: boolean) => void;
   onOpenAllSteps?: () => void;
   stepsSheetOpen?: boolean;
+  anchoredItemId?: string | null;
   runningStatus?: ReactNode;
   /** Previews in read order. They stay at the Item they follow, including when not truncated. */
   previews?: readonly NarrativePreview[];
@@ -219,18 +253,40 @@ function RunEntryBody({
   digests?: ReadonlyMap<string, string | null>;
 }) {
   const runLens: LensName = lens === 'full' || expanded ? 'full' : 'work';
-  const byId = new Map(items.map((item) => [item.id, item]));
   const notes = noteWindow(
     entry.notes.map((note) => note.itemId),
     runLens,
     entry.long
   );
-  const visibleNotes = new Set(notes.visible);
+  const foldedNotes = new Set(entry.notes.slice(0, notes.earlierCount).map((note) => note.itemId));
+  const firstFoldedNote = items.find((item) => foldedNotes.has(item.id));
   const steps = items.filter((item) => isStepItem(item));
   const groups = groupSteps(steps, digests);
   const [openGroups, setOpenGroups] = useState<ReadonlySet<string>>(new Set());
   const [showEarlierNotes, setShowEarlierNotes] = useState(false);
-  const [stepsOpen, setStepsOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const [fullCollapsed, setFullCollapsed] = useState(false);
+  const addressedPreview = previews?.find(
+    (preview) => preview.placement === 'step' && preview.id === anchoredItemId
+  );
+  const stepAnchor = addressedPreview?.id ?? steps.find((step) => step.id === anchoredItemId)?.id;
+  const [revealedAnchor, setRevealedAnchor] = useState<string>();
+  if (stepAnchor !== revealedAnchor) {
+    setRevealedAnchor(stepAnchor);
+    if (stepAnchor) {
+      setFullCollapsed(false);
+      const target = addressedPreview?.afterItemId ?? stepAnchor;
+      const group = groups.find(
+        (group) => group.items.length > 1 && group.items.some((step) => step.id === target)
+      );
+      if (group) setOpenGroups(new Set(openGroups).add(group.key));
+    }
+  }
+  const stepsOpen = stepsInSheet
+    ? Boolean(stepsSheetOpen)
+    : lens === 'full'
+      ? !fullCollapsed
+      : expanded || localOpen;
   const [changesOpen, setChangesOpen] = useState(false);
   const [showEarlierPlans, setShowEarlierPlans] = useState(false);
   const plans = items.filter((item) => item.type === 'plan');
@@ -242,7 +298,8 @@ function RunEntryBody({
   let knowledgeLineShown = false;
   const summary = summaryLine({
     actor: actorName,
-    running: turn?.status === 'running',
+    running: (turn?.status ?? entry.status) === 'running',
+    status: waiting ? undefined : (turn?.status ?? entry.status),
     durationMs,
     stats: entry.stats,
   });
@@ -343,9 +400,7 @@ function RunEntryBody({
         />
       );
     }
-    if (item.type === 'assistant-message' && entry.notes.some((note) => note.itemId === item.id)) {
-      return null;
-    }
+    if (foldedNotes.has(item.id) && !showEarlierNotes) return null;
     if (item.type === 'knowledge-injection' && !showKnowledgeRows) {
       if (knowledgeLineShown) return null;
       knowledgeLineShown = true;
@@ -375,7 +430,7 @@ function RunEntryBody({
             ? 'true'
             : undefined
         }
-        className={className}
+        className={decision.voice === 'decision' ? 'min-w-0' : className}
       >
         {(decision.voice === 'output' || decision.voice === 'derived') && (
           <span className="ok-generated-chip">{timelineCopy.generatedChip}</span>
@@ -385,29 +440,17 @@ function RunEntryBody({
     );
   }
 
-  function previewNodes(placement: NarrativePreview['placement'], afterItemId: string | null) {
+  function stepPreviews(afterItemId: string | null) {
     return (previews ?? [])
-      .filter((preview) => preview.placement === placement && preview.afterItemId === afterItemId)
+      .filter((preview) => preview.placement === 'step' && preview.afterItemId === afterItemId)
       .map((preview) => (
-        <div key={preview.id} className="ok-prose" data-preview={preview.id} tabIndex={-1}>
-          {capInlineOutput(utf8ByteLength(preview.text), <p>{preview.text}</p>)}
-          {preview.truncated && onShowFullText ? (
-            <ActionButton isQuiet size="sm" onPress={() => onShowFullText(preview)}>
-              {timelineCopy.showFullText}
-            </ActionButton>
-          ) : null}
-        </div>
+        <PreviewText key={preview.id} preview={preview} onShowFullText={onShowFullText} />
       ));
   }
 
   const factsScope = workspaceId && threadId ? { workspaceId, threadId } : workspaceOf(items);
-  return (
-    <article data-voice="fact" data-entry="run" className="ok-run flex flex-col gap-2">
-      {!omitTrigger && turn ? (
-        <p data-voice="fact" className="ok-voice-fact ok-meta">
-          {timelineCopy['run-trigger']} · {actorName}
-        </p>
-      ) : null}
+  const plan = (
+    <>
       {turn?.status === 'pending' && runLens !== 'full' ? (
         <RunEnvironment
           turnId={entry.turnId}
@@ -417,13 +460,6 @@ function RunEntryBody({
         />
       ) : null}
       {runningStatus}
-      {previewNodes('narrative', null)}
-      {items.map((item) => (
-        <Fragment key={item.id}>
-          {row(item)}
-          {previewNodes('narrative', item.id)}
-        </Fragment>
-      ))}
       {showChecklist && latestPlan?.type === 'plan' ? (
         <ul data-voice="claim" className="ok-voice-claim ok-prose" aria-label={timelineCopy.plan}>
           {latestPlan.steps.map((step) => (
@@ -464,143 +500,138 @@ function RunEntryBody({
           ) : null}
         </div>
       ) : null}
-      {notes.visible.map((id) => {
-        const item = byId.get(id);
-        if (!item) return null;
-        return (
-          <div key={id} data-voice="claim" className="ok-voice-claim ok-prose">
-            {renderItem(item, 'ok-prose')}
-          </div>
-        );
-      })}
-      {notes.earlierCount > 0 ? (
-        <div data-fold-depth="1">
-          <ActionButton
-            isQuiet
-            size="sm"
-            aria-expanded={showEarlierNotes}
-            onPress={() => setShowEarlierNotes((open) => !open)}
-          >
-            {fillCopy(timelineCopy.earlierNotes, { count: notes.earlierCount })}
-          </ActionButton>
-          {showEarlierNotes
-            ? entry.notes
-                .map((note) => note.itemId)
-                .filter((id) => !visibleNotes.has(id))
-                .map((id) => {
-                  const item = byId.get(id);
-                  if (!item) return null;
-                  return (
-                    <div key={id} data-fold-depth="2" data-voice="claim" className="ok-prose">
-                      {renderItem(item, 'ok-prose')}
-                    </div>
-                  );
-                })
-            : null}
-        </div>
-      ) : null}
-      {turn ? (
-        <p data-voice="fact" className="ok-voice-fact ok-meta">
-          <SummaryText summary={summary} durationMs={durationMs} />
-          <span aria-hidden="true"> · </span>
-          <span>{timelineCopy.countedFromRecords}</span>
-        </p>
-      ) : null}
-      {entry.errorPresentation && !dashboardPresents(turn) ? (
-        <OwnerRunError presentation={entry.errorPresentation} />
-      ) : entry.outcome && !entry.errorPresentation && turn?.status !== 'failed' ? (
-        <p data-voice="fact" data-invariant="true" className="ok-voice-fact ok-outcome">
-          {capInlineOutput(utf8ByteLength(entry.outcome.text), entry.outcome.text)}
-        </p>
-      ) : null}
-      {steps.length > 0 || entry.stats.stepCount > 0 ? (
-        <div data-fold-depth="1">
-          <ActionButton
-            isQuiet
-            size="sm"
-            data-fold-control="true"
-            aria-expanded={stepsInSheet ? Boolean(stepsSheetOpen) : runLens === 'full' || stepsOpen}
-            onPress={() => {
-              if (stepsInSheet) {
-                onOpenSteps?.();
-                return;
-              }
-              const open = expanded || stepsOpen;
-              setStepsOpen(!open);
-              onStepsToggle?.(!open);
-            }}
-          >
-            {stepsFoldLabel(entry.stats.stepCount, entry.stats.failedStepCount)}
-          </ActionButton>
-          {offersOpenAllSteps(entry.stats.stepCount) ? (
-            <ActionButton isQuiet size="sm" onPress={onOpenAllSteps}>
-              {timelineCopy.openAllSteps}
+    </>
+  );
+  const leadingSteps = stepPreviews(null);
+  const hasSteps = steps.length > 0 || entry.stats.stepCount > 0 || leadingSteps.length > 0;
+  const work = (
+    <>
+      <div data-fold-depth="1" className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+        {hasSteps ? (
+          <>
+            <ActionButton
+              isQuiet
+              size="sm"
+              data-fold-control="true"
+              aria-expanded={stepsOpen}
+              onPress={() => {
+                if (stepsInSheet) {
+                  onOpenSteps?.();
+                  return;
+                }
+                if (lens === 'full') setFullCollapsed(stepsOpen);
+                else if (onStepsToggle) onStepsToggle(!stepsOpen);
+                else setLocalOpen(!stepsOpen);
+              }}
+            >
+              <Icon name={stepsOpen ? 'chevron-down' : 'chevron-right'} size="sm" />
+              {stepsFoldLabel(entry.stats.stepCount, entry.stats.failedStepCount)}
             </ActionButton>
-          ) : null}
-          {!stepsInSheet && (runLens === 'full' || stepsOpen) ? (
-            <ul data-fold-depth="2" className="mt-2 flex flex-col gap-2">
-              {groups.map((group) =>
-                group.items.length > 1 ? (
-                  <li key={group.key} data-step-members={group.digest ?? group.key}>
-                    <ActionButton
-                      isQuiet
-                      size="sm"
-                      aria-expanded={openGroups.has(group.key)}
-                      onPress={() =>
-                        setOpenGroups((current) => {
-                          const next = new Set(current);
-                          if (next.has(group.key)) next.delete(group.key);
-                          else next.add(group.key);
-                          return next;
-                        })
-                      }
-                    >
-                      {group.label}
-                    </ActionButton>
-                    {openGroups.has(group.key)
-                      ? group.items.map((item) => (
-                          <div
-                            key={item.id}
-                            id={`timeline-item-${item.id}`}
-                            tabIndex={-1}
-                            data-voice="process"
-                            data-step-member={item.id}
-                            className="ok-step"
-                          >
-                            {renderItem(item, 'ok-step')}
-                            {runLens === 'full' && item.type === 'tool-call' ? (
-                              <PolicyBadge
-                                policy={recordedPolicy(entry, item.id)}
-                                workspaceId={factsScope?.workspaceId ?? null}
-                              />
-                            ) : null}
-                            {previewNodes('step', item.id)}
-                          </div>
-                        ))
-                      : null}
-                  </li>
-                ) : (
-                  <li
-                    key={group.key}
-                    id={`timeline-item-${group.items[0]!.id}`}
-                    tabIndex={-1}
-                    data-voice="process"
-                    className="ok-step"
-                  >
-                    {renderItem(group.items[0]!, 'ok-step')}
-                    {runLens === 'full' && group.items[0]!.type === 'tool-call' ? (
-                      <PolicyBadge
-                        policy={recordedPolicy(entry, group.items[0]!.id)}
-                        workspaceId={factsScope?.workspaceId ?? null}
-                      />
-                    ) : null}
-                    {previewNodes('step', group.items[0]!.id)}
-                  </li>
-                )
-              )}
-            </ul>
-          ) : null}
-        </div>
+            {offersOpenAllSteps(entry.stats.stepCount) ? (
+              <ActionButton isQuiet size="sm" onPress={onOpenAllSteps}>
+                {timelineCopy.openAllSteps}
+              </ActionButton>
+            ) : null}
+          </>
+        ) : null}
+        {turn || entry.status ? (
+          <p data-voice="fact" className="ok-voice-fact ok-meta min-w-0">
+            <SummaryText summary={summary} durationMs={durationMs} />
+            <span className="sr-only"> {timelineCopy.countedFromRecords}</span>
+          </p>
+        ) : null}
+        {factsScope && (entry.stats.fileCount > 0 || (entry.stats.collectedFileCount ?? 0) > 0) ? (
+          <ActionButton
+            isQuiet
+            size="sm"
+            aria-expanded={changesOpen}
+            onPress={() => setChangesOpen((open) => !open)}
+          >
+            {runFilesLabel(entry.stats)}
+          </ActionButton>
+        ) : null}
+        <ActionButton
+          ref={inspectRef}
+          className="ml-auto"
+          isQuiet
+          size="sm"
+          aria-expanded={inspected}
+          onPress={onInspect}
+        >
+          {timelineCopy.inspectRun}
+        </ActionButton>
+      </div>
+      {factsScope && changesOpen ? (
+        <TurnChangesPanel
+          workspaceId={factsScope.workspaceId}
+          threadId={factsScope.threadId}
+          turnId={entry.turnId}
+          hideWhenEmpty={false}
+        />
+      ) : null}
+      {hasSteps && !stepsInSheet && stepsOpen ? (
+        <ul data-fold-depth="2" className="mt-2 flex flex-col gap-2">
+          {leadingSteps.length ? <li>{leadingSteps}</li> : null}
+          {groups.map((group) =>
+            group.items.length > 1 ? (
+              <li key={group.key} data-step-members={group.digest ?? group.key}>
+                <ActionButton
+                  isQuiet
+                  size="sm"
+                  aria-expanded={openGroups.has(group.key)}
+                  onPress={() =>
+                    setOpenGroups((current) => {
+                      const next = new Set(current);
+                      if (next.has(group.key)) next.delete(group.key);
+                      else next.add(group.key);
+                      return next;
+                    })
+                  }
+                >
+                  {group.label}
+                </ActionButton>
+                {openGroups.has(group.key)
+                  ? group.items.map((item) => (
+                      <div
+                        key={item.id}
+                        id={`timeline-item-${item.id}`}
+                        tabIndex={-1}
+                        data-voice="process"
+                        data-step-member={item.id}
+                        className="ok-step"
+                      >
+                        {renderItem(item, 'ok-step')}
+                        {runLens === 'full' && item.type === 'tool-call' ? (
+                          <PolicyBadge
+                            policy={recordedPolicy(entry, item.id)}
+                            workspaceId={factsScope?.workspaceId ?? null}
+                          />
+                        ) : null}
+                        {stepPreviews(item.id)}
+                      </div>
+                    ))
+                  : null}
+              </li>
+            ) : (
+              <li
+                key={group.key}
+                id={`timeline-item-${group.items[0]!.id}`}
+                tabIndex={-1}
+                data-voice="process"
+                className="ok-step"
+              >
+                {renderItem(group.items[0]!, 'ok-step')}
+                {runLens === 'full' && group.items[0]!.type === 'tool-call' ? (
+                  <PolicyBadge
+                    policy={recordedPolicy(entry, group.items[0]!.id)}
+                    workspaceId={factsScope?.workspaceId ?? null}
+                  />
+                ) : null}
+                {stepPreviews(group.items[0]!.id)}
+              </li>
+            )
+          )}
+        </ul>
       ) : null}
       {runLens === 'full' ? (
         <RunEnvironment
@@ -612,34 +643,58 @@ function RunEntryBody({
           facts="standing"
         />
       ) : null}
-      <div className="flex flex-wrap items-center gap-2">
-        <ActionButton
-          ref={inspectRef}
-          isQuiet
-          size="sm"
-          aria-expanded={inspected}
-          onPress={onInspect}
-        >
-          {timelineCopy.inspectRun}
-        </ActionButton>
-        {factsScope && (entry.stats.fileCount > 0 || (entry.stats.collectedFileCount ?? 0) > 0) ? (
-          <ActionButton
-            isQuiet
-            size="sm"
-            aria-expanded={changesOpen}
-            onPress={() => setChangesOpen((open) => !open)}
-          >
-            {runFilesLabel(entry.stats)}
-          </ActionButton>
-        ) : null}
-      </div>
-      {factsScope && changesOpen ? (
-        <TurnChangesPanel
-          workspaceId={factsScope.workspaceId}
-          threadId={factsScope.threadId}
-          turnId={entry.turnId}
-          hideWhenEmpty={false}
-        />
+      {plan}
+    </>
+  );
+  const narrativePreviews = previews?.filter((preview) => preview.placement === 'narrative') ?? [];
+  const narrative = [
+    ...narrativePreviews.filter((preview) => !preview.afterItemId),
+    ...items.flatMap((item) => [
+      item,
+      ...narrativePreviews.filter((preview) => preview.afterItemId === item.id),
+    ]),
+  ];
+  const request = narrative.find((item) => item.type === 'user-message');
+  return (
+    <article data-voice="fact" data-entry="run" className="ok-run flex min-w-0 flex-col gap-2">
+      {!omitTrigger && triggerName ? (
+        <details data-voice="fact" className="ok-voice-fact ok-meta">
+          <summary className="cursor-pointer">
+            {timelineCopy['run-trigger']} · {actorName}
+          </summary>
+          <p>Started by {triggerName}</p>
+        </details>
+      ) : null}
+      {!request ? work : null}
+      {narrative.map((item) => (
+        <Fragment key={item.id}>
+          {item === firstFoldedNote ? (
+            <div data-fold-depth="1">
+              <ActionButton
+                isQuiet
+                size="sm"
+                aria-expanded={showEarlierNotes}
+                onPress={() => setShowEarlierNotes((open) => !open)}
+              >
+                <Icon name={showEarlierNotes ? 'chevron-down' : 'chevron-right'} size="sm" />
+                {fillCopy(timelineCopy.earlierNotes, { count: notes.earlierCount })}
+              </ActionButton>
+            </div>
+          ) : null}
+          {'afterItemId' in item ? (
+            <PreviewText preview={item} onShowFullText={onShowFullText} />
+          ) : (
+            row(item)
+          )}
+          {item === request ? work : null}
+        </Fragment>
+      ))}
+      {entry.errorPresentation && !dashboardPresents(turn) ? (
+        <OwnerRunError presentation={entry.errorPresentation} />
+      ) : entry.outcome && !entry.errorPresentation && turn?.status !== 'failed' ? (
+        <p data-voice="fact" data-invariant="true" className="ok-voice-fact ok-outcome">
+          {capInlineOutput(utf8ByteLength(entry.outcome.text), entry.outcome.text)}
+        </p>
       ) : null}
     </article>
   );

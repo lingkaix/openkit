@@ -13,7 +13,8 @@ export const WorkspacePolicyResourceSchema = z
 /** Current recipient binding used by portable import admission, never a retained grant grammar. */
 export type WorkspacePolicySubject =
   | { readonly kind: 'user'; readonly userId: string }
-  | { readonly kind: 'agent'; readonly userId: string; readonly agentId: string };
+  | { readonly kind: 'agent'; readonly userId: string; readonly agentId: string }
+  | { readonly kind: 'group'; readonly groupId: string };
 
 /** Native Workspace constraints on the shared grammar; parsing supplies no current author authority. */
 export const WorkspacePolicyDocumentSchema = PolicyDocumentV1Schema.superRefine((document, ctx) => {
@@ -57,11 +58,17 @@ export const WorkspacePolicyDocumentSchema = PolicyDocumentV1Schema.superRefine(
         boundaries.add(key);
       }
     } else {
+      const subject = statement.scope.subjects[0];
+      const validSubject =
+        statement.scope.subjects.length === 1 &&
+        (subject?.kind === 'human' ||
+          (subject?.kind === 'group' &&
+            statement.effect === 'prohibit' &&
+            statement.grant.kind === 'ordinary'));
       if (
         !['ordinary', 'agent-process'].includes(statement.grant.kind) ||
         (statement.state === 'active' && !['allow', 'prohibit'].includes(statement.effect)) ||
-        statement.scope.subjects.length !== 1 ||
-        statement.scope.subjects[0]?.kind !== 'human' ||
+        !validSubject ||
         statement.scope.actions.some((action) => !ProductOperationSchema.safeParse(action).success)
       )
         invalid();
@@ -77,18 +84,48 @@ export const WorkspacePolicyDocumentSchema = PolicyDocumentV1Schema.superRefine(
       });
 });
 
-/** Validates the activated Workspace subset without introducing another authored grammar. */
+const validatedWorkspacePolicies = new WeakMap<
+  object,
+  { readonly workspaceId: string; readonly document: PolicyDocumentV1 }
+>();
+
+function deepFreezeWorkspacePolicy<T>(value: T): T {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  if (Array.isArray(value)) {
+    for (const item of value) deepFreezeWorkspacePolicy(item);
+  } else {
+    for (const entry of Object.values(value as Record<string, unknown>)) {
+      deepFreezeWorkspacePolicy(entry);
+    }
+  }
+  return value;
+}
+
+/**
+ * Validates the activated Workspace subset without introducing another authored grammar.
+ *
+ * Deep-freezes validated outputs and caches them per frozen document identity + `workspaceId` so
+ * repeated reads of an unchanged Workspace Policy revision do not re-run Zod validation, while
+ * mutable caller inputs or different Workspace IDs always validate fresh and fail closed.
+ */
 export function parseWorkspacePolicyDocument(
   workspaceId: string,
   value: unknown
 ): PolicyDocumentV1 {
+  if (value !== null && typeof value === 'object') {
+    const cached = validatedWorkspacePolicies.get(value);
+    if (cached && cached.workspaceId === workspaceId) return cached.document;
+  }
   const document = WorkspacePolicyDocumentSchema.parse(value);
   for (const statement of document.statements) {
     const anchor = statement.lifetime.anchor;
     if (anchor.owner.kind !== 'workspace' || anchor.owner.workspaceId !== workspaceId)
       throw new Error('Workspace Policy belongs to a different owner.');
   }
-  return document;
+  const frozen = deepFreezeWorkspacePolicy(document);
+  validatedWorkspacePolicies.set(frozen, { workspaceId, document: frozen });
+  return frozen;
 }
 
 /** Projects the exact permission recipient for native membership and portable binding checks. */
@@ -97,6 +134,12 @@ export function workspacePolicyRecipient(
 ): WorkspacePolicySubject | null {
   if (statement.kind !== 'permission') return null;
   const principal = statement.scope.subjects[0];
+  if (
+    principal?.kind === 'group' &&
+    statement.effect === 'prohibit' &&
+    statement.grant.kind === 'ordinary'
+  )
+    return { kind: 'group', groupId: principal.id };
   if (principal?.kind !== 'human')
     throw new Error('Workspace Policy recipient must be human-rooted.');
   if (statement.grant.kind === 'ordinary') return { kind: 'user', userId: principal.id };

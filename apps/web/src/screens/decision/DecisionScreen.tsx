@@ -50,6 +50,11 @@ const REASONS: Record<string, string> = {
 
 type Rule = NonNullable<Decision['rules']>[number];
 
+const RULE_DOCUMENTS: Record<NonNullable<Rule['document']>, string> = {
+  server: 'Server Policy',
+  workspace: 'Workspace Policy',
+};
+
 const RULE_ROLES: Record<Rule['role'], string> = {
   decided: 'This rule decided.',
   consumed: 'This rule did not decide. One of its uses was spent.',
@@ -185,20 +190,34 @@ function Facts({ workspaceId, decision }: { workspaceId: string; decision: Decis
               ) : rules.length === 0 ? (
                 'No rule of the Policy took part.'
               ) : (
-                <ul className="flex flex-col gap-3">
-                  {rules.map((rule) => (
-                    <li key={rule.statementId}>
-                      <p>{rule.statementId}</p>
-                      <p className="text-xs text-fg-muted">
-                        {RULE_ROLES[rule.role]}
-                        {rule.role === 'decided' && rule.spentUse
-                          ? ' One of its uses was spent.'
-                          : ''}
-                      </p>
-                      <p className="text-xs text-fg-muted">{RULE_STATES[rule.state]}</p>
-                    </li>
-                  ))}
-                </ul>
+                <div className="flex flex-col gap-3">
+                  {decision.rulesTruncated ? (
+                    <p className="text-xs text-fg-muted">
+                      The recorded rule list was shortened; the rules that decided were kept first.
+                    </p>
+                  ) : null}
+                  <ul className="flex flex-col gap-3">
+                    {rules.map((rule) => (
+                      <li key={`${rule.document ?? 'legacy'}:${rule.statementId}`}>
+                        <p>
+                          {rule.statementId}
+                          {rule.document ? (
+                            <span className="ml-2 text-xs text-fg-muted">
+                              {RULE_DOCUMENTS[rule.document]}
+                            </span>
+                          ) : null}
+                        </p>
+                        <p className="text-xs text-fg-muted">
+                          {RULE_ROLES[rule.role]}
+                          {rule.role === 'decided' && rule.spentUse
+                            ? ' One of its uses was spent.'
+                            : ''}
+                        </p>
+                        <p className="text-xs text-fg-muted">{RULE_STATES[rule.state]}</p>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               )}
             </Fact>
           )}

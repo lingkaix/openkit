@@ -501,8 +501,8 @@ describe('TB-REVIEW-5 independent behavior oracle', () => {
     });
     // Source admission: a count is a disclosure; this current read proves zero.
     expect(
-      screen.queryByRole('button', { name: '7 earlier unread ›' }),
-      'A refused other Thread must not supply the divider count'
+      screen.queryByRole('link', { name: 'Earlier new messages · Load' }),
+      'A refused other Thread must not supply the earlier-unread link'
     ).not.toBeInTheDocument();
   });
 
@@ -601,13 +601,13 @@ describe('TB-REVIEW-5 independent behavior oracle', () => {
     // Catch-up contract: absence, like null, supplies neither count nor oldest.
     expect
       .soft(
-        screen.queryByRole('button', { name: /earlier unread/i }),
+        screen.queryByRole('link', { name: 'Earlier new messages · Load' }),
         'An absent server result cannot expose a client-count jump'
       )
       .not.toBeInTheDocument();
     expect(
       screen.queryByText('Earlier unread is not in this window.'),
-      'An absent result must keep the honest fallback'
-    ).toBeVisible();
+      'An absent result shows no fallback label'
+    ).not.toBeInTheDocument();
   });
 });

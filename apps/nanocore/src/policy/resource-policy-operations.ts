@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
+import { parseWorkspacePolicyDocument, WorkspaceConfigSchema } from '@openkit/config-schema';
 import {
   allocateEntityId,
   isSealedTurnTerminal,
   responsibleUserIdForActor,
 } from '@openkit/protocol';
+import { parse } from 'jsonc-parser';
 import type { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
@@ -34,7 +36,9 @@ import {
   type ResourcePolicyRequestDependencies,
   ResourcePolicyRequestIntentSchema,
   raiseResourcePolicyRequest,
+  validateWorkspaceResourcePolicyGroups,
 } from './resource-policy-requests.js';
+import { EMPTY_POLICY_DOCUMENT } from './statements.js';
 
 /** Minimal dependencies for Workspace resource Policy request, review check, and confirmed apply. */
 export interface ResourcePolicyOperationDependencies {
@@ -220,6 +224,14 @@ export function createResourcePolicyOperationImplementations(
           ...input.change,
           expectedRevision: file.file.revision,
         });
+        if (change.replacement?.groups?.length) {
+          const currentConfig = WorkspaceConfigSchema.parse(parse(file.content));
+          const currentPolicy = parseWorkspacePolicyDocument(
+            input.workspaceId,
+            currentConfig.workspace.policy?.mediation ?? EMPTY_POLICY_DOCUMENT
+          );
+          validateWorkspaceResourcePolicyGroups(currentPolicy, change.replacement);
+        }
 
         const historyScope = workspaceHistory(dataRoot, input.workspaceId, historyCaller);
         const now = new Date().toISOString();

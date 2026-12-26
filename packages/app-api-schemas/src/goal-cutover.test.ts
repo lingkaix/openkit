@@ -59,3 +59,19 @@ it.each(['read', 'propose', 'knowledge-candidate'])(
     expect(GoalDomainProposalSchema.safeParse(input).success).toBe(false);
   }
 );
+
+it('rejects Policy group selectors in standalone Goal domain proposals (sprint-access 4.2)', () => {
+  const owner = { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' };
+  const withGroup = {
+    id: 'domain',
+    scope: {
+      subjects: [{ kind: 'group', id: 'contractors' }],
+      actions: ['workspace.read'],
+      resources: [
+        { kind: 'container', container: { owner, kind: 'workspace', id: owner.workspaceId } },
+      ],
+    },
+    lifetime: { anchor: { owner, kind: 'goal', id: 'goal' } },
+  };
+  expect(GoalDomainProposalSchema.safeParse(withGroup).success).toBe(false);
+});

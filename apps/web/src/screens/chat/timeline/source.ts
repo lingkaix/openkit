@@ -12,6 +12,7 @@ import type { EntryKind } from './registry';
  */
 export interface TimelineEntry {
   turnId: string;
+  status?: TimelineRunEntry['status'];
   header: { copyKey: 'run-trigger' } | null;
   narrative: { kind: EntryKind; itemId: string }[];
   notes: { kind: 'assistant-message-earlier'; itemId: string }[];

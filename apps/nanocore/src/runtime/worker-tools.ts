@@ -11,10 +11,16 @@ import {
   allocateEntityId,
   canonicalJsonText,
   deriveEntityId,
+  type PolicyEvaluatedRulesV1,
+  type PolicyEvaluatedRuleV1,
   PolicySubjectV1Schema,
   responsibleUserIdForActor,
 } from '@openkit/protocol';
-import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
+import {
+  effectivePolicyStatementDigest,
+  policyDigest,
+  sha256CanonicalJson,
+} from '@openkit/protocol/digest';
 import { bodyLimit } from 'hono/body-limit';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -69,6 +75,10 @@ import {
   type TurnDecisionSubject,
   turnDecisionSubject,
 } from '../policy/worker-lineage-authorizer.js';
+import {
+  buildEvaluatedRulesOrUndefined,
+  evaluatedRulesOfKernelDecision,
+} from '../policy/workspace-access.js';
 import { requireRouteOn } from '../route-exposure.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
@@ -171,7 +181,10 @@ interface ToolCall {
 }
 
 /** What a check before a call decided: what the call can use, or how it ends without an effect. */
-type Checked<T> = { readonly policyRevision: string } & (
+type Checked<T> = {
+  readonly policyRevision: string;
+  readonly evaluatedRules: PolicyEvaluatedRulesV1 | undefined;
+} & (
   | {
       readonly refusal: CallEnd;
       /** True when Policy or the person's authority refused. Other ends are of the call. */
@@ -392,23 +405,59 @@ export function createWorkerTools(
         resource: { kind: 'mcp-tool', workspaceId, serverId, toolName },
         humanKernel: kernel,
       }).kernel.effect === 'allow';
+    const matchedStatementsOf = (serverId: string) => (toolName: string) =>
+      selectHumanToolConditions({
+        document,
+        proposal: {
+          workspaceId,
+          serverId,
+          toolName,
+          subject: decisionSubject.subject,
+          restrictingPrincipals: decisionSubject.restrictingPrincipals,
+        },
+      });
     return {
       policyRevision: policyDigest(document),
       conditionsOf:
         (serverId: string) =>
         (toolName: string): readonly ToolCondition[] => {
-          const conditions = selectHumanToolConditions({
-            document,
-            proposal: {
-              workspaceId,
-              serverId,
-              toolName,
-              subject: decisionSubject.subject,
-              restrictingPrincipals: decisionSubject.restrictingPrincipals,
-            },
-          }).map(({ effect }) => effect);
+          const conditions = matchedStatementsOf(serverId)(toolName).map(({ effect }) => effect);
           return isInTask(serverId, toolName) ? conditions : [...conditions, 'prohibit'];
         },
+      evaluatedRulesOf: (
+        serverId: string,
+        toolName: string,
+        outcome: 'allow' | 'deny' | 'require_approval' | 'other_deny'
+      ): PolicyEvaluatedRulesV1 | undefined => {
+        const kernelRules = evaluatedRulesOfKernelDecision(kernel);
+        if (kernelRules === undefined) return undefined;
+        const entries: PolicyEvaluatedRuleV1[] = [];
+        for (const entry of kernelRules) {
+          entries.push({
+            ...entry,
+            role:
+              entry.role === 'decided' &&
+              ((outcome === 'allow' && kernel.effect !== 'allow') ||
+                (outcome === 'deny' && kernel.effect !== 'deny') ||
+                outcome === 'require_approval' ||
+                outcome === 'other_deny')
+                ? 'matched'
+                : entry.role,
+          });
+        }
+        for (const statement of matchedStatementsOf(serverId)(toolName)) {
+          const decidedByStatement =
+            (statement.effect === 'prohibit' && outcome === 'deny') ||
+            (statement.effect === 'require_approval' && outcome === 'require_approval');
+          entries.push({
+            document: 'server',
+            statementId: statement.id,
+            digest: effectivePolicyStatementDigest(statement, document),
+            role: decidedByStatement ? 'decided' : 'matched',
+          });
+        }
+        return buildEvaluatedRulesOrUndefined(entries);
+      },
     };
   }
 
@@ -428,9 +477,15 @@ export function createWorkerTools(
     readonly recorded: boolean;
     readonly refusal: CallEnd | null;
     readonly policyRevision: string;
+    readonly evaluatedRules: PolicyEvaluatedRulesV1 | undefined;
   }> {
     if (server.needsRunningTurn)
-      return { recorded: false, refusal: null, policyRevision: 'unknown' };
+      return {
+        recorded: false,
+        refusal: null,
+        policyRevision: 'unknown',
+        evaluatedRules: undefined,
+      };
     const worker = await authorize();
     const { workspaceId, threadId, turnId } = environment.scope;
     const document = await readAdmittedPolicyDocumentOffMain(
@@ -460,7 +515,8 @@ export function createWorkerTools(
       anchorCurrent,
     });
     const policyRevision = policyDigest(document);
-    if (bindings.length === 0) return { recorded: false, refusal: null, policyRevision };
+    if (bindings.length === 0)
+      return { recorded: false, refusal: null, policyRevision, evaluatedRules: undefined };
     const refused = ended(
       'denied',
       'mcp_call_denied',
@@ -470,6 +526,7 @@ export function createWorkerTools(
       const decision = await interception.decide({
         workspaceDb: { scope: 'workspace', dataRoot, workspaceId },
         document,
+        documentScope: 'server',
         proposal,
         ...(environment.scope.delegatedBy === undefined
           ? {}
@@ -498,11 +555,28 @@ export function createWorkerTools(
           runtimeConfig.current().openKitConfig.policy?.mediation
         )
       );
-      if (current !== policyRevision || signal.aborted || decision.result !== 'allow')
-        return { recorded: true, refusal: refused, policyRevision: current };
-      return { recorded: true, refusal: null, policyRevision };
+      if (current !== policyRevision || signal.aborted)
+        return {
+          recorded: true,
+          refusal: refused,
+          policyRevision: current,
+          evaluatedRules: undefined,
+        };
+      if (decision.result !== 'allow')
+        return {
+          recorded: true,
+          refusal: refused,
+          policyRevision,
+          evaluatedRules: decision.evaluatedRules,
+        };
+      return {
+        recorded: true,
+        refusal: null,
+        policyRevision,
+        evaluatedRules: decision.evaluatedRules,
+      };
     } catch {
-      return { recorded: false, refusal: refused, policyRevision };
+      return { recorded: false, refusal: refused, policyRevision, evaluatedRules: undefined };
     }
   }
 
@@ -629,7 +703,6 @@ export function createWorkerTools(
       };
     };
     const decidedRefusal = Symbol('decided');
-    const decidedRevision = Symbol('decidedRevision');
     const refuseByDecision = (error: unknown): never => {
       if (error && typeof error === 'object')
         Object.defineProperty(error, decidedRefusal, { value: true });
@@ -637,10 +710,6 @@ export function createWorkerTools(
     };
     const isDecisionRefusal = (error: unknown) =>
       Boolean(error && typeof error === 'object' && decidedRefusal in error);
-    const revisionOfDecision = (error: unknown, fallback: string) =>
-      error && typeof error === 'object' && decidedRevision in error
-        ? String((error as Record<symbol, unknown>)[decidedRevision])
-        : fallback;
     const turnMayBeOver = Boolean(approval && server.worksAfterTurn?.(toolName));
     const use: ToolUse = {
       signal,
@@ -656,7 +725,14 @@ export function createWorkerTools(
                 'The Policy of this Tool changed before the call was sent, so nothing was sent.',
                 409
               );
-              Object.defineProperty(error, decidedRevision, { value: limits.policyRevision });
+              attachDecisionEvidence(error, {
+                policyRevision: limits.policyRevision,
+                evaluatedRules: limits.evaluatedRulesOf(
+                  server.id,
+                  toolName,
+                  conditions.includes('prohibit') ? 'deny' : 'require_approval'
+                ),
+              });
               throw error;
             }
           };
@@ -680,8 +756,9 @@ export function createWorkerTools(
                 'A required gate did not allow this Tool call.',
                 409
               );
-              Object.defineProperty(error, decidedRevision, {
-                value: gate.policyRevision,
+              attachDecisionEvidence(error, {
+                policyRevision: gate.policyRevision,
+                evaluatedRules: gate.evaluatedRules,
               });
               throw error;
             }
@@ -694,7 +771,10 @@ export function createWorkerTools(
                   'The Policy of this Tool changed before the call was sent, so nothing was sent.',
                   409
                 );
-                Object.defineProperty(error, decidedRevision, { value: limits.policyRevision });
+                attachDecisionEvidence(error, {
+                  policyRevision: limits.policyRevision,
+                  evaluatedRules: limits.evaluatedRulesOf(server.id, toolName, 'other_deny'),
+                });
                 throw error;
               }
             }
@@ -722,17 +802,47 @@ export function createWorkerTools(
         const conditions = limits.conditionsOf(server.id)(toolName);
         if (server.refusal) {
           const { code, message } = server.refusal;
-          return { policyRevision, refusal: ended('denied', code, message), decided: false };
+          return {
+            policyRevision,
+            evaluatedRules: limits.evaluatedRulesOf(server.id, toolName, 'allow'),
+            refusal: ended('denied', code, message),
+            decided: false,
+          };
         }
         // Policy hides a Tool that it prohibits, so a call of it is answered like that of an unknown one.
         if (!server.supplies(toolName) || conditions.includes('prohibit')) {
           const refusal = ended('denied', 'tool_unavailable', 'This Tool is not available.');
-          return { policyRevision, refusal, decided: true };
+          return {
+            policyRevision,
+            evaluatedRules: limits.evaluatedRulesOf(
+              server.id,
+              toolName,
+              conditions.includes('prohibit') ? 'deny' : 'other_deny'
+            ),
+            refusal,
+            decided: true,
+          };
         }
         createSecretCheck(ports.secretsOf(turnId))(Buffer.from(textsIn(input).join('\n')));
-        return { policyRevision, worker, needsApproval: conditions.length > 0 };
+        const needsApproval = conditions.length > 0;
+        return {
+          policyRevision,
+          evaluatedRules: limits.evaluatedRulesOf(
+            server.id,
+            toolName,
+            needsApproval && !approval ? 'require_approval' : 'allow'
+          ),
+          worker,
+          needsApproval,
+        };
       } catch (error) {
-        return { policyRevision, refusal: endFor(error), decided: true };
+        const evidence = decisionEvidenceOf(error);
+        return {
+          policyRevision: evidence ? evidence.policyRevision : policyRevision,
+          evaluatedRules: evidence?.evaluatedRules,
+          refusal: endFor(error),
+          decided: true,
+        };
       }
     };
     /** Checks everything. A running Turn that uses a server first makes Core read its definitions. */
@@ -746,6 +856,7 @@ export function createWorkerTools(
         if (!tool) {
           return {
             policyRevision: again.policyRevision,
+            evaluatedRules: again.evaluatedRules,
             refusal: approval
               ? leftSupply()
               : ended('denied', 'tool_unavailable', 'This Tool is not available now.'),
@@ -754,6 +865,7 @@ export function createWorkerTools(
         }
         return {
           policyRevision: again.policyRevision,
+          evaluatedRules: again.evaluatedRules,
           worker: again.worker,
           needsApproval: again.needsApproval,
           call: tool.check(again.worker, input),
@@ -761,10 +873,14 @@ export function createWorkerTools(
         };
       } catch (error) {
         const again = await admit();
+        if (again.refusal) return again;
+        const decided = isDecisionRefusal(error);
+        const evidence = decided ? decisionEvidenceOf(error) : undefined;
         return {
-          policyRevision: again.policyRevision,
-          refusal: again.refusal ?? endFor(error),
-          decided: again.refusal ? again.decided : isDecisionRefusal(error),
+          policyRevision: decided ? (evidence?.policyRevision ?? 'unknown') : again.policyRevision,
+          evaluatedRules: decided ? evidence?.evaluatedRules : again.evaluatedRules,
+          refusal: endFor(error),
+          decided,
         };
       }
     };
@@ -793,7 +909,7 @@ export function createWorkerTools(
           };
     /** The decision about an approved call, under the identity that its approval gives it. */
     const decisionOf = (
-      { policyRevision, refusal }: Checked<unknown>,
+      { policyRevision, evaluatedRules, refusal }: Checked<unknown>,
       { requestId, responsibleUserId }: NonNullable<typeof approval>,
       isFirst: boolean
     ): PreparedControlPermissionDecision => ({
@@ -817,13 +933,14 @@ export function createWorkerTools(
         ...(refusal ? { upstreamContacted: false, refusalReason: refusal.code } : {}),
       },
       enforcementPoint: 'approval.respond',
+      ...(evaluatedRules !== undefined ? { evaluatedRules } : {}),
       policyEngineVersion: APPROVED_CALL_ENGINE,
       policySnapshotId: policyRevision,
       now: new Date().toISOString(),
     });
     /** What Policy decided about a call to a server of the team, without arguments or a secret. */
     const decidedOf = (
-      { policyRevision, refusal }: Checked<unknown>,
+      { policyRevision, evaluatedRules, refusal }: Checked<unknown>,
       isFirst: boolean
     ): PreparedControlPermissionDecision => ({
       decisionId: isFirst ? serverCallDecisionId(id) : allocateEntityId('pd'),
@@ -844,6 +961,7 @@ export function createWorkerTools(
           : {}),
       },
       enforcementPoint: 'worker.tool-call',
+      ...(evaluatedRules !== undefined ? { evaluatedRules } : {}),
       policyEngineVersion: APPROVED_CALL_ENGINE,
       policySnapshotId: policyRevision,
       now: new Date().toISOString(),
@@ -873,14 +991,21 @@ export function createWorkerTools(
       gateRecorded = gate.recorded;
       gateRevision = gate.policyRevision;
       if (gate.refusal)
-        first = { policyRevision: gate.policyRevision, refusal: gate.refusal, decided: true };
+        first = {
+          policyRevision: gate.policyRevision,
+          evaluatedRules: gate.evaluatedRules,
+          refusal: gate.refusal,
+          decided: true,
+        };
     }
     const waitsForPerson = !first.refusal && first.needsApproval;
     const startDecision = approval
       ? decisionOf(first, approval, true)
       : recordsTeamDecision && !waitsForPerson && !gateRecorded
         ? decidedOf(
-            first.refusal && !first.decided ? { policyRevision: first.policyRevision } : first,
+            first.refusal && !first.decided
+              ? { policyRevision: first.policyRevision, evaluatedRules: first.evaluatedRules }
+              : first,
             true
           )
         : undefined;
@@ -952,7 +1077,12 @@ export function createWorkerTools(
             if (approval)
               await storeLater(
                 decisionOf(
-                  { policyRevision: gate.policyRevision, refusal: gate.refusal, decided: true },
+                  {
+                    policyRevision: gate.policyRevision,
+                    evaluatedRules: gate.evaluatedRules,
+                    refusal: gate.refusal,
+                    decided: true,
+                  },
                   approval,
                   false
                 )
@@ -960,7 +1090,12 @@ export function createWorkerTools(
             else if (recordsTeamDecision && startDecision?.result === 'allow')
               await storeLater(
                 decidedOf(
-                  { policyRevision: gate.policyRevision, refusal: gate.refusal, decided: true },
+                  {
+                    policyRevision: gate.policyRevision,
+                    evaluatedRules: gate.evaluatedRules,
+                    refusal: gate.refusal,
+                    decided: true,
+                  },
                   false
                 )
               );
@@ -973,6 +1108,7 @@ export function createWorkerTools(
               decidedOf(
                 {
                   policyRevision: now.policyRevision,
+                  evaluatedRules: now.evaluatedRules,
                   refusal: ended(
                     'denied',
                     'approval_required',
@@ -1018,17 +1154,24 @@ export function createWorkerTools(
           return end;
         } catch (error) {
           used = !isWithoutContact(error, server);
-          if (recordsTeamDecision && isDecisionRefusal(error) && startDecision?.result === 'allow')
+          if (
+            recordsTeamDecision &&
+            isDecisionRefusal(error) &&
+            startDecision?.result === 'allow'
+          ) {
+            const evidence = decisionEvidenceOf(error);
             await storeLater(
               decidedOf(
                 {
-                  policyRevision: revisionOfDecision(error, now.policyRevision),
+                  policyRevision: evidence?.policyRevision ?? 'unknown',
+                  evaluatedRules: evidence?.evaluatedRules,
                   refusal: endFor(error),
                   decided: true,
                 },
                 false
               )
             );
+          }
           throw error;
         }
       }));
@@ -1357,6 +1500,23 @@ const unknownOutcome = () =>
 const leftSupply = () =>
   ended('denied', 'tool-left-supply', 'This Tool is not available any more.');
 
+const decisionEvidenceSymbol = Symbol('decisionEvidence');
+
+/** Immutable Policy revision and evaluated rules captured together from one evaluation. */
+interface DecisionEvidence {
+  readonly policyRevision: string;
+  readonly evaluatedRules: PolicyEvaluatedRulesV1 | undefined;
+}
+
+const attachDecisionEvidence = (error: object, evidence: DecisionEvidence): void => {
+  Object.defineProperty(error, decisionEvidenceSymbol, { value: evidence });
+};
+
+const decisionEvidenceOf = (error: unknown): DecisionEvidence | undefined =>
+  error && typeof error === 'object' && decisionEvidenceSymbol in error
+    ? ((error as Record<symbol, unknown>)[decisionEvidenceSymbol] as DecisionEvidence)
+    : undefined;
+
 /** Reads the current authority of the person of a Worker, and keeps the decision that gave it. */
 async function callingWorker(
   environment: AgentEnvironmentPackage,
@@ -1364,14 +1524,23 @@ async function callingWorker(
   read: (options: WorkspaceAuthorityOptions) => Promise<WorkspaceAuthority | null>
 ): Promise<CallingWorker & { readonly kernel: PolicyDecision }> {
   let kernel: PolicyDecision | undefined;
+  let policyRevision: string | undefined;
   const authority = await read({
-    onEvaluation: ({ decision }) => {
+    onEvaluation: ({ decision, policyRevision: evaluatedRevision }) => {
       kernel = decision;
+      policyRevision = evaluatedRevision;
     },
   });
   if (!userId || !authority || !kernel) {
     const { code, message, status } = WORKSPACE_ACCESS_DENIED;
-    throw new OperationError(code, message, status);
+    const error = new OperationError(code, message, status);
+    if (kernel) {
+      attachDecisionEvidence(error, {
+        policyRevision: policyRevision ?? 'unknown',
+        evaluatedRules: buildEvaluatedRulesOrUndefined(evaluatedRulesOfKernelDecision(kernel)),
+      });
+    }
+    throw error;
   }
   const isDeploymentAdministrator = authority === 'administrator';
   return {

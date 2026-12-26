@@ -37,3 +37,18 @@ export function askMainLoopProbe(
     });
   });
 }
+
+const line = (name: string, seen: MainLoopProbeReport) =>
+  `${name} samples=${seen.samples} raw_p99=${seen.p99Ms.toFixed(3)}ms raw_p99.9=${seen.p999Ms.toFixed(3)}ms raw_max=${seen.maxMs.toFixed(3)}ms lateness_p99=${seen.latenessP99Ms.toFixed(3)}ms lateness_p99.9=${seen.latenessP999Ms.toFixed(3)}ms lateness_max=${seen.latenessMaxMs.toFixed(3)}ms longest_hold_ms=${seen.longestHoldMs.toFixed(3)} over1ms=${seen.over1Ms} causes=${seen.causes.map((cause) => `${cause.kind}:${cause.durationMs}`).join(',') || 'none'}`;
+
+/** The empty process shows the machine load. The budget applies to Core alone. */
+export function formatMainLoopReport(
+  seen: MainLoopProbeReport,
+  floor: MainLoopProbeReport
+): string {
+  const misses = [
+    seen.latenessP99Ms > 5 ? 'lateness p99 over 5 ms budget' : '',
+    seen.latenessP999Ms > 10 ? 'lateness p99.9 over 10 ms budget' : '',
+  ].filter(Boolean);
+  return `budget_lateness=5/10ms ${line('core', seen)} ${line('empty', floor)} miss=${misses.join('; ') || 'none'}`;
+}
