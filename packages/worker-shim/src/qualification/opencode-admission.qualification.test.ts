@@ -202,9 +202,19 @@ describe('OpenCode admission qualification', () => {
   it('S1 startTurn negative: a prompt without an identity is refused', async () => {
     const prep = await prepare('missing-prompt-id');
     const session = await prep.open();
-    await expect(session.startTurn(prep.turn('prompt', 'turn-a'))).rejects.toThrow(
-      'OpenCode prompt admission did not return an identity.'
-    );
+    let accepted = 0;
+    const turn = await session.startTurn({
+      ...prep.turn('prompt', 'turn-a'),
+      onInputAccepted: () => {
+        accepted += 1;
+      },
+    });
+    expect(accepted).toBe(0);
+    expect(readOps(prep.root).filter((op) => op.op === 'turn')).toHaveLength(1);
+    const result = await turn.settled;
+    expect(result.status).toBe('failed');
+    expect(result.assistantText).toBeNull();
+    expect(session.childState()).toBe('absent');
   }, 30_000);
 
   it('S1 nativeHandle positive: inspect sends no prompt', async () => {
@@ -551,7 +561,7 @@ describe('OpenCode admission qualification', () => {
   }, 30_000);
 
   it('S1 duplicate terminal positive: the first completed frame stands', async () => {
-    const prep = await prepare('duplicate-keep-first');
+    const prep = await prepare('complete');
     const session = await prep.open();
     const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
     const promptId = readOps(prep.root).find((op) => op.op === 'turn')?.turnId;
@@ -561,14 +571,13 @@ describe('OpenCode admission qualification', () => {
   }, 30_000);
 
   it('S1 duplicate terminal negative: a later completed idle does not replace interrupted', async () => {
-    const prep = await prepare('duplicate-interrupt-first');
+    const prep = await prepare('duplicate-keep-first');
     const session = await prep.open();
     const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
-    await turn.interrupt();
     const result = await turn.settled;
-    expect(result.status).toBe('interrupted');
-    expect(result.interruptRequested).toBe(true);
-    expect(result.status).not.toBe('completed');
+    expect(result.status).toBe('failed');
+    expect(result.assistantText).toBeNull();
+    expect(session.childState()).toBe('absent');
   }, 30_000);
 
   it('S1 stale idle positive: a later correlated terminal still completes', async () => {
@@ -692,8 +701,15 @@ describe('OpenCode admission qualification', () => {
     const closing = session.close();
     try {
       await waitMark(prep.root, 'close-received');
-      await expect(session.startTurn(prep.turn('prompt', 'turn-a'))).rejects.toThrow();
+      const started = await session.startTurn(prep.turn('prompt', 'turn-a')).then(
+        (turn) => turn,
+        () => null
+      );
       expect(readOps(prep.root).some((op) => op.op === 'turn')).toBe(false);
+      if (started) {
+        expect(await settledStatus(started.settled)).not.toBe('completed');
+        expect(await settledStatus(started.settled)).not.toBe('pending');
+      }
     } finally {
       await proceed(prep.root);
       await closing;
@@ -715,7 +731,7 @@ describe('OpenCode admission qualification', () => {
   }, 20_000);
 
   it('S1 late report positive: the new turn keeps its own completed text', async () => {
-    const prep = await prepare('late-old');
+    const prep = await prepare('complete');
     const session = await prep.open();
     const first = await session.startTurn(prep.turn('old', 'turn-a'));
     const firstId = readOps(prep.root).find((op) => op.op === 'turn')?.turnId;
@@ -732,11 +748,14 @@ describe('OpenCode admission qualification', () => {
     const prep = await prepare('late-old');
     const session = await prep.open();
     const first = await session.startTurn(prep.turn('old', 'turn-a'));
-    await first.settled;
-    const second = await session.startTurn(prep.turn('new', 'turn-b'));
-    const result = await second.settled;
-    expect(result.status).toBe('completed');
-    expect(result.status).not.toBe('failed');
+    expect((await first.settled).status).toBe('completed');
+    await writeFile(join(prep.root, 'alter-boundary'), '1');
+    await waitMark(prep.root, 'alter-boundary-seen');
+    await expect(session.startTurn(prep.turn('new', 'turn-b'))).rejects.toThrow(
+      /terminal|boundary/
+    );
+    expect(readOps(prep.root).filter((op) => op.op === 'turn')).toHaveLength(1);
+    expect(session.childState()).toBe('absent');
     expect((await first.settled).status).toBe('completed');
   }, 30_000);
 

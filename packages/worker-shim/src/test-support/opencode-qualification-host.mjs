@@ -183,9 +183,20 @@ async function handle(method, body) {
       settle(firstPromptId, 'completed', `answer:${firstPromptId}`);
       return { id: promptId };
     }
-    if (scenario === 'late-old' && promptId !== firstPromptId) {
-      settle(firstPromptId, 'failed');
+    if (scenario === 'late-old') {
       settle(promptId, 'completed', `answer:${promptId}`);
+      if (promptId === firstPromptId) {
+        void waitFile('alter-boundary').then(() => {
+          messages.push({
+            id: 'late-final',
+            type: 'assistant',
+            finish: 'stop',
+            content: [{ type: 'text', text: 'late' }],
+          });
+          log({ op: 'settle', turnId: firstPromptId, status: 'failed' });
+          mark('alter-boundary-seen');
+        });
+      }
       return { id: promptId };
     }
     if (scenario === 'other-turn') {

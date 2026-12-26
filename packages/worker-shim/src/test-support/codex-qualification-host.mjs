@@ -206,9 +206,12 @@ async function onRequest(msg) {
       completeTurn(firstTurnId, `answer:${firstTurnId}`);
       return;
     }
-    if (scenario === 'late-old' && turnId !== firstTurnId) {
-      settleTurn(firstTurnId, 'failed');
+    if (scenario === 'late-old' && turnId === firstTurnId) {
       completeTurn(turnId, `answer:${turnId}`);
+      void waitFile('late-report').then(() => {
+        settleTurn(firstTurnId, 'failed');
+        mark('late-report-seen');
+      });
       return;
     }
     if (scenario === 'other-turn') {
@@ -262,55 +265,23 @@ async function onRequest(msg) {
       return;
     }
     if (scenario === 'duplicate-interrupt-first') {
-      log({ op: 'settle', turnId, status: 'interrupted' });
-      log({ op: 'settle', turnId, status: 'completed' });
-      send({
-        method: 'turn/completed',
-        params: { threadId, turnId, turn: { id: turnId, status: 'interrupted', items: [] } },
-      });
-      send({
-        method: 'turn/completed',
-        params: {
-          threadId,
-          turnId,
-          turn: {
-            id: turnId,
-            status: 'completed',
-            items: [{ type: 'agentMessage', text: `answer:${turnId}` }],
-          },
-        },
-      });
+      await waitFile('turn-accepted');
+      settleTurn(turnId, 'interrupted');
+      completeTurn(turnId, `answer:${turnId}`);
       return;
     }
     if (scenario === 'duplicate-keep-first') {
       await waitFile('turn-accepted');
-      log({ op: 'settle', turnId, status: 'completed' });
-      log({ op: 'settle', turnId, status: 'failed' });
-      send({
-        method: 'turn/completed',
-        params: {
-          threadId,
-          turnId,
-          turn: {
-            id: turnId,
-            status: 'completed',
-            items: [{ type: 'agentMessage', text: `answer:${turnId}` }],
-          },
-        },
-      });
-      send({
-        method: 'turn/completed',
-        params: { threadId, turnId, turn: { id: turnId, status: 'failed', items: [] } },
-      });
+      completeTurn(turnId, `answer:${turnId}`);
+      completeTurn(turnId, `answer:${turnId}`);
       return;
     }
     if (scenario === 'freeze-completed') {
       await waitFile('turn-accepted');
       completeTurn(turnId, `answer:${turnId}`);
-      log({ op: 'settle', turnId, status: 'interrupted' });
-      send({
-        method: 'turn/completed',
-        params: { threadId, turnId, turn: { id: turnId, status: 'interrupted', items: [] } },
+      void waitFile('later-interrupt').then(() => {
+        settleTurn(turnId, 'interrupted');
+        mark('later-interrupt-seen');
       });
       return;
     }

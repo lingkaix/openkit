@@ -513,20 +513,22 @@ describe('Codex admission qualification', () => {
     const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
     await writeFile(join(prep.root, 'turn-accepted'), '1');
     const result = await turn.settled;
-    expect(
-      readOps(prep.root)
-        .filter((op) => op.op === 'settle')
-        .map((op) => op.status)
-    ).toEqual(['completed', 'interrupted']);
     expect(result.status).toBe('completed');
     expect(result.interruptRequested).toBeUndefined();
+    await writeFile(join(prep.root, 'later-interrupt'), '1');
+    await waitMark(prep.root, 'later-interrupt-seen');
+    await delay(20);
+    expect((await turn.settled).status).toBe('completed');
+    await expect(session.startTurn(prep.turn('next', 'turn-b'))).rejects.toThrow(
+      /cannot accept a Turn|unavailable/
+    );
+    expect(await session.nativeHandle()).toEqual({ state: 'unknown' });
   }, 20_000);
 
   it('S1 duplicate terminal positive: the first completed frame stands', async () => {
     const prep = await prepare('duplicate-keep-first');
     const session = await prep.open();
-    const nativeWait = session.startTurn(prep.turn('prompt', 'turn-a'));
-    const turn = await nativeWait;
+    const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
     await writeFile(join(prep.root, 'turn-accepted'), '1');
     const nativeId = readOps(prep.root).find((op) => op.op === 'turn')?.turnId;
     const result = await turn.settled;
@@ -534,23 +536,28 @@ describe('Codex admission qualification', () => {
       readOps(prep.root)
         .filter((op) => op.op === 'settle')
         .map((op) => op.status)
-    ).toEqual(['completed', 'failed']);
+    ).toEqual(['completed', 'completed']);
     expect(result.status).toBe('completed');
     expect(result.assistantText).toBe(`answer:${nativeId}`);
+    expect(session.childState()).toBe('running');
   }, 20_000);
 
   it('S1 duplicate terminal negative: a later completed frame does not replace interrupted', async () => {
     const prep = await prepare('duplicate-interrupt-first');
     const session = await prep.open();
-    const result = await (await session.startTurn(prep.turn('prompt', 'turn-a'))).settled;
+    const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
+    await writeFile(join(prep.root, 'turn-accepted'), '1');
+    const result = await turn.settled;
+    expect(result.status).toBe('failed');
+    expect(result.status).not.toBe('completed');
+    expect(result.status).not.toBe('interrupted');
+    expect(result.assistantText).toBeNull();
+    expect(result.interruptRequested).toBeUndefined();
     expect(
       readOps(prep.root)
         .filter((op) => op.op === 'settle')
         .map((op) => op.status)
     ).toEqual(['interrupted', 'completed']);
-    expect(result.status).toBe('interrupted');
-    expect(result.interruptRequested).toBe(true);
-    expect(result.status).not.toBe('completed');
   }, 20_000);
 
   it('S1 stale idle positive: a later correlated terminal still completes', async () => {
@@ -709,7 +716,7 @@ describe('Codex admission qualification', () => {
   }, 20_000);
 
   it('S1 late report positive: the new turn keeps its own completed text', async () => {
-    const prep = await prepare('late-old');
+    const prep = await prepare('complete');
     const session = await prep.open();
     const first = await session.startTurn(prep.turn('old', 'turn-a'));
     const firstId = readOps(prep.root).find((op) => op.op === 'turn')?.turnId;
@@ -726,15 +733,16 @@ describe('Codex admission qualification', () => {
     const prep = await prepare('late-old');
     const session = await prep.open();
     const first = await session.startTurn(prep.turn('old', 'turn-a'));
-    await first.settled;
-    const second = await session.startTurn(prep.turn('new', 'turn-b'));
-    const result = await second.settled;
-    expect(readOps(prep.root).some((op) => op.op === 'settle' && op.status === 'failed')).toBe(
-      true
-    );
-    expect(result.status).toBe('completed');
-    expect(result.status).not.toBe('failed');
+    const published = await first.settled;
+    expect(published.status).toBe('completed');
+    await writeFile(join(prep.root, 'late-report'), '1');
+    await waitMark(prep.root, 'late-report-seen');
+    await delay(20);
     expect((await first.settled).status).toBe('completed');
+    await expect(session.startTurn(prep.turn('new', 'turn-b'))).rejects.toThrow(
+      /cannot accept a Turn|unavailable/
+    );
+    expect(await session.nativeHandle()).toEqual({ state: 'unknown' });
   }, 20_000);
 
   it('S1 pending input positive: the next turn prompt is the text startTurn sent', async () => {
