@@ -238,7 +238,7 @@ Each Agent Manifest declares one reusable Worker Agent and its Harness configura
 
 `runtime.image` is either a published image reference or a bounded build declaration. `runtime.binaries` declares available executable paths. `models.preferredLogicalModelId` is the Agent default, while `allowedLogicalModelIds` is either a non-empty list or `all`. Profiles may refine instructions, model preference and admission, Skills, and MCP entries. Sandbox configuration declares backend requirements, credential declarations, filesystem grants, and network grants.
 
-Sandbox network grants reach public addresses only. The Sandbox supervisor resolves a granted hostname on each connection and refuses the connection if any resolved address is private, loopback, link-local, shared (CGNAT) or otherwise not public. The program in the Sandbox then gets HTTP 403 with `ssrf_denied`. A grant that was stored before this rule and names a non-public host stays readable, but a Worker of that Agent does not start until you remove the grant or name a public host.
+Sandbox network grants reach public addresses only. The Sandbox supervisor resolves a granted hostname on each connection and refuses the connection if any resolved address is private, loopback, link-local, shared (CGNAT) or otherwise not public. The Sandbox proxy then refuses the connection (HTTP 403), and a name that resolves only to non-public addresses behaves as unresolvable. A grant that was stored before this rule and names a non-public host stays readable, but a Worker of that Agent does not start until you remove the grant or name a public host.
 
 ### Verify An npm Grant Update
 
