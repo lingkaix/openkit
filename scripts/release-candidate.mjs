@@ -55,6 +55,12 @@ export function validateCandidate(record, { repository, sha, tag, inputs, proof,
       digestPattern.test(record.digest ?? ''),
     'image identity'
   );
+  validatePlatforms(record, { repository, sha, tag, image });
+  return record;
+}
+
+/** Index promotion and App builds both require every catalog platform's exact smoke result. */
+function validatePlatforms(record, { repository, sha, tag, image }) {
   requireFact(
     Array.isArray(record.platforms) &&
       record.platforms.length === image.platforms.length &&
@@ -67,7 +73,6 @@ export function validateCandidate(record, { repository, sha, tag, inputs, proof,
     const entry = matches[0];
     validatePlatform(entry, { repository, sha, tag, image });
   }
-  return record;
 }
 
 /** Name the Worker image that an App carries, from the index record of the same source and run attempt. */
@@ -83,10 +88,18 @@ export function workerImageOf(record, { repository, sha, tag, runId, attempt }) 
   );
   requireFact(
     digestPattern.test(record.digest ?? '') &&
-      record.platforms?.length > 0 &&
+      Array.isArray(record.platforms) &&
+      record.platforms.length > 0 &&
       record.platforms.every((p) => digestPattern.test(p.digest ?? '')),
     'Worker index digests'
   );
+  const image = catalog().find((entry) => entry.id === record.id);
+  requireFact(
+    image &&
+      record.image === `ghcr.io/${repository.split('/')[0].toLowerCase()}/${image.repository}`,
+    'Worker index repository'
+  );
+  validatePlatforms(record, { repository, sha, tag, image });
   return {
     reference: `${record.image}@${record.digest}`,
     platforms: record.platforms.map(({ platform, digest }) => ({ platform, digest })),
