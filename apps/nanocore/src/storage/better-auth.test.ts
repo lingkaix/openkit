@@ -681,4 +681,303 @@ describe('createBetterAuth', () => {
       await shutdownAllCoreStorageClients();
     }
   });
+
+  it('keeps steady traffic below the stated interval rate available and recovers bursts on fixed windows with a simulated clock', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-better-auth-window-'));
+    const coreDb = openCoreDb(dataRoot);
+    const startMs = Date.parse('2026-12-26T15:00:00.000Z');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(startMs);
+    try {
+      applyMigrations(coreDb);
+      const baseURL = 'http://127.0.0.1:3000';
+      const auth = createBetterAuth(coreDb, {
+        mode: 'server',
+        env: {
+          BETTER_AUTH_SECRET: randomBytes(32).toString('hex'),
+          BETTER_AUTH_URL: baseURL,
+        },
+        openKitConfig: {
+          auth: { signup: { enabled: false }, trustedProxyHops: 1 },
+        },
+      });
+      const sendFrom = (
+        source: string,
+        path: string,
+        method: 'GET' | 'POST',
+        body?: Record<string, unknown>
+      ) =>
+        auth.handler(
+          new Request(`${baseURL}${path}`, {
+            method,
+            headers: {
+              'x-forwarded-for': source,
+              ...(body ? { 'content-type': 'application/json' } : {}),
+            },
+            ...(body ? { body: JSON.stringify(body) } : {}),
+          }),
+          '127.0.0.1'
+        );
+
+      // 1. Steady /get-session traffic: 1 req/s for 310s stays well under 300/10s and never hits 429.
+      for (let sec = 0; sec < 310; sec += 1) {
+        vi.setSystemTime(startMs + sec * 1_000);
+        const res = await sendFrom('198.51.100.81', '/api/auth/get-session', 'GET');
+        expect(res.status, `steady get-session at ${sec}s`).toBe(200);
+      }
+
+      // 2. Steady /registration/complete, /sign-up/email, and /sign-in/email traffic: 1 req/min for 55m stays under 50/15m.
+      for (let min = 0; min < 55; min += 1) {
+        vi.setSystemTime(startMs + min * 60_000);
+        const reg = await sendFrom('198.51.100.82', '/api/auth/registration/complete', 'POST', {
+          code: 'C'.repeat(43),
+          name: 'Steady',
+          password: 'short',
+        });
+        expect(reg.status, `steady registration at ${min}m`).not.toBe(429);
+        const signUp = await sendFrom('198.51.100.83', '/api/auth/sign-up/email', 'POST', {
+          email: `steady-${min}@example.invalid`,
+          name: 'Steady',
+          password: 'short',
+        });
+        expect(signUp.status, `steady sign-up at ${min}m`).not.toBe(429);
+        const signIn = await sendFrom('198.51.100.86', '/api/auth/sign-in/email', 'POST', {
+          email: `steady-${min}@example.invalid`,
+          password: 'wrong-steady-password',
+        });
+        expect(signIn.status, `steady sign-in at ${min}m`).not.toBe(429);
+      }
+
+      // 3. Burst on /get-session refuses at 301 within 10s and recovers right at 10s elapsed.
+      const burstStart = startMs + 10 * 3_600_000;
+      vi.setSystemTime(burstStart);
+      for (let i = 1; i <= 300; i += 1) {
+        const res = await sendFrom('198.51.100.84', '/api/auth/get-session', 'GET');
+        expect(res.status, `burst get-session ${i}`).toBe(200);
+      }
+      const sessionLimited = await sendFrom('198.51.100.84', '/api/auth/get-session', 'GET');
+      expect(sessionLimited.status).toBe(429);
+      expect(Number(sessionLimited.headers.get('retry-after'))).toBe(10);
+
+      vi.setSystemTime(burstStart + 9_000);
+      const stillLimited = await sendFrom('198.51.100.84', '/api/auth/get-session', 'GET');
+      expect(stillLimited.status).toBe(429);
+      expect(Number(stillLimited.headers.get('retry-after'))).toBe(1);
+
+      vi.setSystemTime(burstStart + 10_000);
+      const recoveredSession = await sendFrom('198.51.100.84', '/api/auth/get-session', 'GET');
+      expect(recoveredSession.status).toBe(200);
+
+      // 4. Burst on /registration/complete refuses at 51 within 15m and recovers right at 15m elapsed.
+      vi.setSystemTime(burstStart);
+      for (let i = 1; i <= 50; i += 1) {
+        const res = await sendFrom('198.51.100.85', '/api/auth/registration/complete', 'POST', {
+          code: 'C'.repeat(43),
+          name: 'Burst',
+          password: 'short',
+        });
+        expect(res.status, `burst registration ${i}`).not.toBe(429);
+      }
+      const regLimited = await sendFrom(
+        '198.51.100.85',
+        '/api/auth/registration/complete',
+        'POST',
+        {
+          code: 'C'.repeat(43),
+          name: 'Burst',
+          password: 'short',
+        }
+      );
+      expect(regLimited.status).toBe(429);
+      expect(Number(regLimited.headers.get('retry-after'))).toBe(900);
+
+      vi.setSystemTime(burstStart + 899_000);
+      const regStillLimited = await sendFrom(
+        '198.51.100.85',
+        '/api/auth/registration/complete',
+        'POST',
+        {
+          code: 'C'.repeat(43),
+          name: 'Burst',
+          password: 'short',
+        }
+      );
+      expect(regStillLimited.status).toBe(429);
+      expect(Number(regStillLimited.headers.get('retry-after'))).toBe(1);
+
+      vi.setSystemTime(burstStart + 900_000);
+      const regRecovered = await sendFrom(
+        '198.51.100.85',
+        '/api/auth/registration/complete',
+        'POST',
+        {
+          code: 'C'.repeat(43),
+          name: 'Burst',
+          password: 'short',
+        }
+      );
+      expect(regRecovered.status).not.toBe(429);
+    } finally {
+      vi.useRealTimers();
+      coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('serves fresh sources when a route table is full, keeps over-limit sources blocked, isolates session checks from floods on other routes, and preserves the per-account password-change limit', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-better-auth-pool-'));
+    const coreDb = openCoreDb(dataRoot);
+    try {
+      applyMigrations(coreDb);
+      const issue = (await ensureServerBootstrapTokenForStartup(coreDb))!;
+      const owner = await consumeServerBootstrapToken(coreDb, {
+        token: issue.token,
+        ownerUserId: allocateEntityId('usr'),
+        displayName: 'Pool Owner',
+        email: 'pool-owner@example.test',
+        password: 'pool-owner-password-2026',
+        tokenExpiresAt: '2999-01-01T00:00:00.000Z',
+      });
+      expect(owner.status).toBe('consumed');
+
+      const baseURL = 'http://127.0.0.1:3000';
+      const auth = createBetterAuth(coreDb, {
+        mode: 'server',
+        env: {
+          BETTER_AUTH_SECRET: randomBytes(32).toString('hex'),
+          BETTER_AUTH_URL: baseURL,
+        },
+        openKitConfig: {
+          auth: { signup: { enabled: false }, trustedProxyHops: 1 },
+        },
+        maxRouteEntries: 4,
+      });
+      const sendFrom = (
+        source: string,
+        path: string,
+        method: 'GET' | 'POST',
+        body?: Record<string, unknown>,
+        cookie?: string
+      ) =>
+        auth.handler(
+          new Request(`${baseURL}${path}`, {
+            method,
+            headers: {
+              'x-forwarded-for': source,
+              ...(body ? { 'content-type': 'application/json' } : {}),
+              ...(cookie ? { cookie } : {}),
+            },
+            ...(body ? { body: JSON.stringify(body) } : {}),
+          }),
+          '127.0.0.1'
+        );
+
+      // Sign in the owner to obtain a verified session cookie.
+      const signedIn = await sendFrom('198.51.100.1', '/api/auth/sign-in/email', 'POST', {
+        email: 'pool-owner@example.test',
+        password: 'pool-owner-password-2026',
+      });
+      expect(signedIn.status).toBe(200);
+      const sessionCookie = signedIn.headers
+        .getSetCookie()
+        .map((part) => part.split(';')[0])
+        .join('; ');
+
+      // 1. Saturate one source on /sign-up/email (50/15m), then flood past maxRouteEntries (4) with
+      // distinct IPv6 sources: the over-limit source stays blocked while new sources are served.
+      const saturatedSource = '2001:db8::1';
+      for (let i = 1; i <= 50; i += 1) {
+        const res = await sendFrom(saturatedSource, '/api/auth/sign-up/email', 'POST', {
+          email: `sat-${i}@example.invalid`,
+          name: 'Saturated',
+          password: 'short',
+        });
+        expect(res.status).not.toBe(429);
+      }
+      expect(
+        (
+          await sendFrom(saturatedSource, '/api/auth/sign-up/email', 'POST', {
+            email: 'sat-51@example.invalid',
+            name: 'Saturated',
+            password: 'short',
+          })
+        ).status
+      ).toBe(429);
+
+      for (let i = 2; i <= 15; i += 1) {
+        const flood = await sendFrom(
+          `2001:db8::${i.toString(16)}`,
+          '/api/auth/sign-up/email',
+          'POST',
+          {
+            email: `flood-${i}@example.invalid`,
+            name: 'Flood',
+            password: 'short',
+          }
+        );
+        expect(flood.status, `fresh source ${i} should be served despite small table`).not.toBe(
+          429
+        );
+      }
+      // Saturated source cannot free itself via its own requests or other-source flood entries.
+      expect(
+        (
+          await sendFrom(saturatedSource, '/api/auth/sign-up/email', 'POST', {
+            email: 'sat-after-flood@example.invalid',
+            name: 'Saturated',
+            password: 'short',
+          })
+        ).status
+      ).toBe(429);
+
+      // 2. Flooding /sign-up/email and unknown routes does not block /get-session for fresh or active sources.
+      for (let i = 1; i <= 12; i += 1) {
+        await sendFrom(`2001:db8:1::${i.toString(16)}`, `/api/auth/unknown-route-${i}`, 'GET');
+      }
+      for (let i = 1; i <= 8; i += 1) {
+        const sessionRes = await sendFrom(
+          `2001:db8:2::${i.toString(16)}`,
+          '/api/auth/get-session',
+          'GET',
+          undefined,
+          sessionCookie
+        );
+        expect(sessionRes.status, `session check from fresh source ${i}`).toBe(200);
+      }
+
+      // 3. Even when /change-password's source table (maxRouteEntries = 4) rolls over across 11
+      // distinct sources, the per-account 10/15m limit still refuses the 11th attempt.
+      for (let attempt = 1; attempt <= 10; attempt += 1) {
+        const res = await sendFrom(
+          `2001:db8:3::${attempt.toString(16)}`,
+          '/api/auth/change-password',
+          'POST',
+          {
+            currentPassword: 'wrong-pool-password',
+            newPassword: 'fresh-pool-password-2026',
+            revokeOtherSessions: false,
+          },
+          sessionCookie
+        );
+        expect(res.status, `account attempt ${attempt} should reach password check`).toBe(400);
+      }
+      const eleventh = await sendFrom(
+        '2001:db8:3::b',
+        '/api/auth/change-password',
+        'POST',
+        {
+          currentPassword: 'pool-owner-password-2026',
+          newPassword: 'fresh-pool-password-2026',
+          revokeOtherSessions: false,
+        },
+        sessionCookie
+      );
+      expect(eleventh.status).toBe(429);
+    } finally {
+      coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
 });

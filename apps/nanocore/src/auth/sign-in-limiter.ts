@@ -8,6 +8,9 @@ export const SIGN_IN_WINDOW_MS = 15 * 60 * 1000;
 /** Header supplied exclusively by the transport-aware auth facade. */
 export const SIGN_IN_SOURCE_HEADER = 'x-openkit-auth-source';
 
+/** Authentication operation bucket tracked by the process-local limiter. */
+export type AuthAttemptKind = 'sign-in' | 'change-password';
+
 /** Canonicalizes one literal peer without accepting a Host, port, list or arbitrary header text. */
 function address(value: string | undefined): string | null {
   if (!value || value.includes('%') || !isIP(value)) return null;
@@ -40,11 +43,59 @@ export function signInSource(
 }
 
 type Bucket = { startedAt: number; attempts: number; failures: number; published: boolean };
+type KindBuckets = { accounts: Map<string, Bucket>; sources: Map<string, Bucket> };
+type RoutePoolName =
+  | 'get-session'
+  | 'sign-in'
+  | 'change-password'
+  | 'sign-up'
+  | 'registration-complete'
+  | 'other';
+type RouteBucket = { startedAt: number; expiresAt: number; count: number; max: number };
 
-/** Complements the SDK's source limiter with per-account admission and native threshold Audit, without durable counters. */
-export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
-  const accounts = new Map<string, Bucket>();
-  const sources = new Map<string, Bucket>();
+/** Fixed-window route storage contract consumed by Better Auth's rate limiter. */
+export interface AuthRouteRateLimitStorage {
+  consume(
+    key: string,
+    rule: { readonly window: number; readonly max: number }
+  ): Promise<{ allowed: boolean; retryAfter: number | null }>;
+}
+
+/** Optional limiter bounds for testing saturation and eviction behaviour. */
+export interface SignInLimiterOptions {
+  /** Maximum tracked source entries per route pool (defaults to 10,000). */
+  readonly maxRouteEntries?: number | undefined;
+}
+
+function routePoolForKey(key: string): RoutePoolName {
+  const sep = key.indexOf('|');
+  const path = sep >= 0 ? key.slice(sep + 1) : '';
+  if (path === '/get-session') return 'get-session';
+  if (path === '/change-password') return 'change-password';
+  if (path === '/registration/complete') return 'registration-complete';
+  if (path === '/sign-in' || path.startsWith('/sign-in/')) return 'sign-in';
+  if (path === '/sign-up' || path.startsWith('/sign-up/')) return 'sign-up';
+  return 'other';
+}
+
+/** Complements the SDK's source limiter with fixed-window route storage, per-account admission, and native threshold Audit. */
+export function createSignInLimiter(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  options: SignInLimiterOptions = {}
+) {
+  const maxRouteEntries = Math.max(1, Math.floor(options.maxRouteEntries ?? 10_000));
+  const kinds: Record<AuthAttemptKind, KindBuckets> = {
+    'sign-in': { accounts: new Map(), sources: new Map() },
+    'change-password': { accounts: new Map(), sources: new Map() },
+  };
+  const routePools: Record<RoutePoolName, Map<string, RouteBucket>> = {
+    'get-session': new Map(),
+    'sign-in': new Map(),
+    'change-password': new Map(),
+    'sign-up': new Map(),
+    'registration-complete': new Map(),
+    other: new Map(),
+  };
   const bucket = (entries: Map<string, Bucket>, key: string): Bucket | null => {
     const now = Date.now();
     const current = entries.get(key);
@@ -60,7 +111,54 @@ export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
     entries.set(key, next);
     return next;
   };
+  const routeStorage: AuthRouteRateLimitStorage = {
+    /** Fixed-window counter per route pool; never refuses a fresh source when full and keeps over-limit sources blocked across floods. */
+    async consume(key, rule) {
+      const now = Date.now();
+      const windowSeconds = Math.max(1, Math.ceil(rule.window));
+      const windowMs = windowSeconds * 1000;
+      const pool = routePools[routePoolForKey(key)];
+      const current = pool.get(key);
+      if (current && now >= current.startedAt && now - current.startedAt < windowMs) {
+        if (current.count >= rule.max) {
+          return {
+            allowed: false,
+            retryAfter: Math.max(1, Math.ceil((current.startedAt + windowMs - now) / 1000)),
+          };
+        }
+        current.count++;
+        current.max = rule.max;
+        current.expiresAt = Math.max(current.expiresAt, current.startedAt + windowMs);
+        return { allowed: true, retryAfter: null };
+      }
+      if (current) pool.delete(key);
+      if (rule.max <= 0) {
+        return { allowed: false, retryAfter: windowSeconds };
+      }
+      if (pool.size >= maxRouteEntries) {
+        let firstLive: string | undefined;
+        for (const [id, entry] of pool) {
+          if (now < entry.startedAt || now >= entry.expiresAt) {
+            pool.delete(id);
+            if (pool.size < maxRouteEntries) break;
+            continue;
+          }
+          if (firstLive === undefined) firstLive = id;
+          if (entry.count < entry.max) {
+            pool.delete(id);
+            break;
+          }
+        }
+        if (pool.size >= maxRouteEntries && firstLive !== undefined) {
+          pool.delete(firstLive);
+        }
+      }
+      pool.set(key, { startedAt: now, expiresAt: now + windowMs, count: 1, max: rule.max });
+      return { allowed: true, retryAfter: null };
+    },
+  };
   return {
+    routeStorage,
     /** Does not keep account identifiers or passwords in limiter state. */
     async account(request: Request): Promise<string | null> {
       try {
@@ -83,10 +181,14 @@ export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
         return null;
       }
     },
+    /** Hashes a verified canonical user id so limiter state keeps no raw account identifiers. */
+    userKey(userId: string): string {
+      return createHash('sha256').update(userId).digest('hex');
+    },
     /** Reserves an attempt synchronously, so concurrent requests cannot exceed the account allowance. */
-    admit(account: string | null): number | null {
+    admit(account: string | null, kind: AuthAttemptKind = 'sign-in'): number | null {
       if (!account) return null;
-      const entry = bucket(accounts, account);
+      const entry = bucket(kinds[kind].accounts, account);
       if (!entry) return SIGN_IN_WINDOW_MS / 1000;
       if (entry.attempts >= 10)
         return Math.max(1, Math.ceil((entry.startedAt + SIGN_IN_WINDOW_MS - Date.now()) / 1000));
@@ -94,10 +196,15 @@ export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
       return null;
     },
     /** Emits one original event at each account/source crossing, including concurrent failures. */
-    async failure(account: string | null, source: string | null): Promise<void> {
+    async failure(
+      account: string | null,
+      source: string | null,
+      kind: AuthAttemptKind = 'sign-in'
+    ): Promise<void> {
+      const store = kinds[kind];
       for (const [keyKind, entry, threshold] of [
-        ['account', account ? bucket(accounts, account) : null, 10],
-        ['source', bucket(sources, source ?? 'unknown'), 50],
+        ['account', account ? bucket(store.accounts, account) : null, 10],
+        ['source', bucket(store.sources, source ?? 'unknown'), 50],
       ] as const) {
         if (!entry) continue;
         entry.failures = Math.min(threshold, entry.failures + 1);
@@ -110,7 +217,7 @@ export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
             outcome: 'failed',
             severity: 'warning',
             summary: JSON.stringify({
-              kind: 'sign-in',
+              kind,
               keyKind,
               window: SIGN_IN_WINDOW_MS,
               count: threshold,
@@ -118,7 +225,11 @@ export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
           });
         } catch {
           // Never turn refused credentials into admission or repost an uncertain Audit.
-          console.error('Sign-in failure threshold Audit unavailable.');
+          console.error(
+            kind === 'change-password'
+              ? 'Password-change failure threshold Audit unavailable.'
+              : 'Sign-in failure threshold Audit unavailable.'
+          );
         }
       }
     },

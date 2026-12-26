@@ -10,7 +10,7 @@ This directory finds out who calls, and whether that caller may do what they ask
 - A Token arrives only over an encrypted connection or from a real loopback peer. The socket decides, not the URL or the Host header.
 - Core stores only the hash of a Token and reads the record again for each request, so a withdrawal counts at once.
 - Every authentication failure has the same answer.
-- `better-auth.ts` needs a `BETTER_AUTH_SECRET` of at least 32 characters in server mode. It accepts the browser origins `server.publicBaseUrl` and `server.cors.origins`; `BETTER_AUTH_URL` replaces the first one for authentication only. Sign-up works only with `auth.signup.enabled: true`, and not before the first setup. `sign-in-limiter.ts` counts failed sign-ins; it trusts forwarded addresses only for the number of proxies that is configured.
+- `better-auth.ts` needs a `BETTER_AUTH_SECRET` of at least 32 characters in server mode. It accepts the browser origins `server.publicBaseUrl` and `server.cors.origins`; `BETTER_AUTH_URL` replaces the first one for authentication only. Sign-up works only with `auth.signup.enabled: true`, and not before the first setup. `better-auth.ts` and `sign-in-limiter.ts` enforce source and per-account rate limits across authentication routes regardless of `NODE_ENV`; `auth.trustedProxyHops` sets how many rightmost proxy hops are trusted as the client source, and zero uses the socket peer.
 - A new session of a person is stored only after their personal Workspace exists.
 
 ## What a Token may do
