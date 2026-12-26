@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   CHANNEL_PROTOCOL_VERSION,
   CHANNEL_TEXT_LIMIT,
@@ -132,6 +133,11 @@ export class Sessions {
     if (current.report?.report === report && current.report.digest === proof) return undefined;
     if (current.report?.state === 'stopped' || report <= (current.report?.report ?? 0))
       return conflict('report');
+    if (params.state === 'ready') {
+      if (!params.account.id)
+        return { code: -32602, message: 'Invalid params', data: { field: 'account.id' } };
+      this.bindAccount(current, params.account.id, now);
+    }
     if (state === 'stopped') {
       const error = recordResult(this.files, current, params, now);
       if (error) return error;
@@ -139,6 +145,25 @@ export class Sessions {
     this.files.append({ session, report, state, digest: proof, at: timestamp(now) });
     if (state === 'stopped') this.closeUnreported(current, now);
     return undefined;
+  }
+
+  /** Invalidate the old ends before recording ready. A repeat after an interrupted write is safe. */
+  private bindAccount(session: Session, account: string, now: number) {
+    const config = this.files.configuration;
+    const id = session.start.connection;
+    const connection = config.connections.find((c) => c.id === id);
+    if (!connection) throw new Error('Channel session has no connection');
+    if (connection.account === account) return;
+    this.closeUnreported(session, now);
+    this.files.configure({
+      ...config,
+      connections: config.connections.map((c) => (c.id === id ? { ...c, account } : c)),
+      channels: config.channels.map((c) =>
+        c.connection === id
+          ? { ...c, binding: randomUUID(), outside: null, state: 'waiting', since: timestamp(now) }
+          : c
+      ),
+    });
   }
 
   poll(connection: string, params: Params<'next'>, now: number): Session | ChannelError {

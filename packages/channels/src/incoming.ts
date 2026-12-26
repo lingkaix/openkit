@@ -22,7 +22,7 @@ type Submission = {
 };
 const later: ChannelError = { code: -32004, message: 'later', data: { retryAfterSeconds: 1 } };
 const conflict: ChannelError = { code: -32005, message: 'id_conflict', data: { field: 'id' } };
-const completed: Record<string, never> = {};
+const completed: { code?: never } = {};
 
 /** Only the short-lived reply is in memory. All sends, including these replies, need a claim. */
 export type FixedReply = {

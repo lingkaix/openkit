@@ -1,0 +1,197 @@
+// openkit-test-platform: posix
+
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CHANNEL_PROTOCOL_VERSION, type ChannelRequest } from '@openkit/protocol/channel';
+import { expect, it, vi } from 'vitest';
+import { Confirmations } from './confirmation.js';
+import { ChannelFiles } from './files.js';
+import { Incoming } from './incoming.js';
+import { programRequest } from './program-endpoint.js';
+import { parseProgramRequest } from './program-request.js';
+import type { Channel, Connection } from './records.js';
+import { Sessions } from './sessions.js';
+
+const now = Date.parse('2026-12-26T08:00:00Z');
+const time = new Date(now).toISOString();
+const previous = { place: 'room', sender: 'sender' };
+const initial: Channel = {
+  id: 'one',
+  binding: 'old',
+  connection: 'bot',
+  owner: 'person',
+  outside: previous,
+  inside: { kind: 'agent', workspace: 'space', thread: 'thread', target: 'agent' },
+  since: time,
+  state: 'open',
+};
+const bot: Connection = {
+  id: 'bot',
+  program: 'own',
+  name: 'Chat',
+  owner: { kind: 'server' },
+  settings: {},
+  account: 'first',
+  by: 'admin',
+  enabled: true,
+  held: null,
+};
+const start = (session: string, replaces: string | null = null) =>
+  ({
+    protocolVersion: CHANNEL_PROTOCOL_VERSION,
+    session,
+    replaces,
+    program: { name: 'test', version: '1' },
+    capabilities: { input: true, textLimit: 2000 },
+  }) as const;
+const ready = (session: string, id: string, report = 1) =>
+  ({
+    session,
+    report,
+    state: 'ready',
+    account: { id, name: 'same label' },
+  }) as const;
+const poll = (session: string) => ({ session, after: 0, outcome: null }) as const;
+const message = (session: string) => ({
+  session,
+  id: 'message',
+  ...previous,
+  text: 'do work',
+  time,
+});
+
+function setup(connection = bot) {
+  const directory = mkdtempSync(join(tmpdir(), 'channel-endpoint-'));
+  const files = new ChannelFiles(directory, now);
+  files.configure({
+    ...files.configuration,
+    connections: [connection, { ...bot, id: 'other' }],
+    channels: [
+      initial,
+      { ...initial, id: 'two', owner: 'other-user', state: 'paused' },
+      { ...initial, id: 'three', state: 'waiting', outside: null },
+      { ...initial, id: 'four', connection: 'other' },
+    ],
+  });
+  const sessions = new Sessions(files, now);
+  const proofs = new Confirmations();
+  const submit = vi.fn().mockResolvedValue({ started: 'turn' });
+  const incoming = new Incoming(files, proofs, async () => 1, submit);
+  const next = vi.fn().mockResolvedValue(null);
+  const call = (request: Pick<ChannelRequest, 'method' | 'params'>) => {
+    const parsed = parseProgramRequest(
+      Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, ...request })),
+      now
+    );
+    if ('error' in parsed) throw new Error('Invalid test request');
+    return programRequest('bot', parsed, now, { files, sessions, incoming, next });
+  };
+  return { directory, files, sessions, submit, proofs, next, call };
+}
+
+it('blocks input and polling in each new session until ready for the same account', async () => {
+  const { files, call, submit, next } = setup();
+  const previousSession = randomUUID();
+  const session = randomUUID();
+  await call({ method: 'initialize', params: start(previousSession) });
+  await call({ method: 'status', params: ready(previousSession, 'first') });
+  await call({ method: 'initialize', params: start(session, previousSession) });
+  expect(await call({ method: 'message', params: message(session) })).toMatchObject({
+    error: { code: -32004 },
+  });
+  expect(await call({ method: 'next', params: poll(session) })).toMatchObject({
+    result: { send: null },
+  });
+  expect(files.history.inputs.size).toBe(0);
+  expect(submit).not.toHaveBeenCalled();
+  expect(next).not.toHaveBeenCalled();
+  expect(await call({ method: 'status', params: ready(previousSession, 'other') })).toMatchObject({
+    error: { code: -32001 },
+  });
+  expect(await call({ method: 'status', params: ready(session, 'first') })).toMatchObject({
+    result: {},
+  });
+  expect(files.configuration.channels[0]).toEqual(initial);
+  await call({ method: 'message', params: message(session) });
+  await call({ method: 'next', params: poll(session) });
+  expect(submit).toHaveBeenCalledOnce();
+  expect(next).toHaveBeenCalledOnce();
+});
+
+it('changes every binding of that connection before acknowledging a new account and survives restart', async () => {
+  const { directory, call, files, submit, proofs, sessions } = setup();
+  const session = randomUUID();
+  const pending = files.configuration.channels[2]!;
+  const code = proofs.issue(pending, now);
+  if (!code) throw new Error('Missing incoming confirmation');
+  expect(proofs.receive('bot', previous, code, now)).toBe(true);
+  await call({ method: 'initialize', params: start(session) });
+  await call({ method: 'status', params: ready(session, 'first') });
+  expect(await call({ method: 'status', params: ready(session, 'changed') })).toMatchObject({
+    error: { code: -32005 },
+  });
+  expect(files.configuration.connections[0]?.account).toBe('first');
+  sessions.claim('bot', session, 'item', initial, now);
+  const report = ready(session, 'changed', 2);
+  expect(await call({ method: 'status', params: report })).toMatchObject({ result: {} });
+  const restarted = new ChannelFiles(directory, now);
+  expect(restarted.configuration.connections[0]?.account).toBe('changed');
+  expect(restarted.history.last.get('bot')?.open).toBeUndefined();
+  expect(restarted.history.attempts.get('item')?.[0]?.result?.state).toBe('unknown');
+  const affected = restarted.configuration.channels.filter((c) => c.connection === 'bot');
+  expect(affected).toHaveLength(3);
+  for (const channel of affected) {
+    expect(channel).toMatchObject({ state: 'waiting', outside: null });
+    expect(channel.binding).not.toBe('old');
+    expect(proofs.confirm(channel, channel.owner, previous, now)).toBeNull();
+  }
+  expect(restarted.configuration.channels[3]).toEqual({
+    ...initial,
+    id: 'four',
+    connection: 'other',
+  });
+  await call({ method: 'status', params: report });
+  expect(files.configuration).toEqual(restarted.configuration);
+  await call({ method: 'message', params: message(session) });
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it('holds a poll across an account change without releasing the old destination', async () => {
+  const { call, next } = setup();
+  const session = randomUUID();
+  await call({ method: 'initialize', params: start(session) });
+  await call({ method: 'status', params: ready(session, 'first') });
+  const wait = Promise.withResolvers<{ number: number; place: string; text: string; link: null }>();
+  next.mockReturnValueOnce(wait.promise);
+  const answer = call({ method: 'next', params: poll(session) });
+  expect(next).toHaveBeenCalledOnce();
+  await call({ method: 'status', params: ready(session, 'different', 2) });
+  wait.resolve({ number: 1, place: 'old', text: 'before change', link: null });
+  expect(await answer).toMatchObject({ result: { send: null } });
+});
+
+it('requires an official program to report an account even on its first session', async () => {
+  const { call, next, submit } = setup({ ...bot, program: 'official', account: null });
+  const session = randomUUID();
+  await call({ method: 'initialize', params: start(session) });
+  expect(await call({ method: 'message', params: message(session) })).toMatchObject({
+    error: { code: -32004 },
+  });
+  expect(await call({ method: 'next', params: poll(session) })).toMatchObject({
+    result: { send: null },
+  });
+  expect(submit).not.toHaveBeenCalled();
+  expect(next).not.toHaveBeenCalled();
+});
+
+it('does not require status from an independent connection that never named an account', async () => {
+  const { call, next, submit } = setup({ ...bot, account: null });
+  const session = randomUUID();
+  await call({ method: 'initialize', params: start(session) });
+  await call({ method: 'message', params: message(session) });
+  await call({ method: 'next', params: poll(session) });
+  expect(submit).toHaveBeenCalledOnce();
+  expect(next).toHaveBeenCalledOnce();
+});
