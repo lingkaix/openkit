@@ -27,12 +27,12 @@ Engineering Doctrine D-P6, D-P11 and D-P13; `AGENTS.md` P-12, P-30 and V-9; `doc
 
 ## Choice
 
-`scripts/check-named-core-tests.mjs` reads every Core anchor. When the enforcer names a test file, the file must exist and every quoted case name after that path must be an `it` or `test` call title in that file, including `it.each`. The checker parses the file with `typescript6`, as `scripts/validate-test-governance.mjs` does. A comment, a string, or another call is not a title. A template title keeps its source spelling, including `${...}`. A miss fails `pnpm check:repo`. The Core lines that named gone cases now name the cases that prove those promises today.
+`scripts/check-named-core-tests.mjs` reads every Core anchor. When the enforcer names a test file, the file must exist and every quoted case name after that path must be the title of a direct `it` or `test` call, including `it.each` and `test.each`. The checker parses the file with `typescript6`, as `scripts/validate-test-governance.mjs` does. A comment, a string, a `describe` group, or another call is not a title. A template title keeps its source spelling, including `${...}`. A miss fails `pnpm check:repo`. The Core lines that named gone cases now name the cases that prove those promises today.
 
 ## Premises
 
 1. The miss is real: on `9ba828fb17`, thirteen named cases in Core documents are gone, including the six lines named in the unit.
-2. A case title is the first argument of an `it` or `test` call, including `it.each`. A literal title is its string value. A template title is its source spelling. Comments and other source text are not titles.
+2. A case title is the first argument of a direct `it` or `test` call, including `it.each` and `test.each`. A literal title is its string value. A template title is its source spelling. Comments, `describe` groups and other source text are not titles.
 3. An enforcer of `review` or of a contract member ID names no test case and is not this check.
 
 ## Effects
@@ -42,4 +42,4 @@ Engineering Doctrine D-P6, D-P11 and D-P13; `AGENTS.md` P-12, P-30 and V-9; `doc
 
 ## Reasoning
 
-The enforcer is a trace tag. A tag that names a case that is gone cannot decide the promise. Checking the file alone would have stayed green on this miss. The check failed on the thirteen gone names before the Core lines were repaired, which is the historical miss that P-30 asks for. A text scan of the file would also stay green when the named case is only in a comment or a string, so the checker reads the parsed call titles.
+The enforcer is a trace tag. A tag that names a case that is gone cannot decide the promise. Checking the file alone would have stayed green on this miss. The check failed on the thirteen gone names before the Core lines were repaired, which is the historical miss that P-30 asks for. A text scan of the file would also stay green when the named case is only in a comment or a string, so the checker reads the parsed call titles. A `describe` group title is not a case, so only a direct `it` or `test` call counts.

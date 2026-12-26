@@ -73,6 +73,20 @@ test('a commented-out case does not count as a named test', () => {
   );
 });
 
+test('a describe group title does not count as a named test', () => {
+  const result = check({
+    'docs/core/storage.md':
+      '- A store MUST stay. (`A-STO-1`; tier 1; enforced by: `apps/web/e2e/names-routes-search.spec.ts` case "old routes redirect", review)\n',
+    'apps/web/e2e/names-routes-search.spec.ts':
+      "test.describe('old routes redirect', () => {\n  test('/chat/:w/:t opens the Thread route as a Chat', async () => {});\n});\n",
+  });
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stderr,
+    /missing test case apps\/web\/e2e\/names-routes-search\.spec\.ts "old routes redirect"/
+  );
+});
+
 test('namedTests reads quoted cases after each test path', () => {
   assert.deepEqual(
     namedTests(
@@ -110,7 +124,7 @@ test('testTitles reads it, test and it.each', () => {
 
 test('testTitles ignores comments, strings and non-test calls', () => {
   const titles = testTitles(
-    "// it('retired', () => {});\nconst note = \"it('retired', () => {})\";\n/yes/.test('retired');\n"
+    "// it('retired', () => {});\nconst note = \"it('retired', () => {})\";\n/yes/.test('retired');\ntest.describe('old routes redirect', () => {});\n"
   );
   assert.deepEqual([...titles], []);
 });

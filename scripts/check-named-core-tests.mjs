@@ -21,25 +21,9 @@ const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 
 const scriptPath = fileURLToPath(import.meta.url);
 
-/** @param {string} path Test file path. */
-function scriptKind(path) {
-  if (path.endsWith('.tsx')) return ts.ScriptKind.TSX;
-  if (path.endsWith('.jsx')) return ts.ScriptKind.JSX;
-  if (path.endsWith('.ts') || path.endsWith('.mts') || path.endsWith('.cts')) {
-    return ts.ScriptKind.TS;
-  }
-  return ts.ScriptKind.JS;
-}
-
-/** True when `expr` is `it`, `test`, or a modifier such as `it.skip`, but not `it.each`. */
+/** True when `expr` is the identifier `it` or `test`. */
 function isTestCallee(expr) {
-  if (ts.isIdentifier(expr) && (expr.text === 'it' || expr.text === 'test')) return true;
-  return (
-    ts.isPropertyAccessExpression(expr) &&
-    ts.isIdentifier(expr.expression) &&
-    (expr.expression.text === 'it' || expr.expression.text === 'test') &&
-    expr.name.text !== 'each'
-  );
+  return ts.isIdentifier(expr) && (expr.text === 'it' || expr.text === 'test');
 }
 
 /** True when `expr` is `it.each` or `test.each`. */
@@ -79,11 +63,11 @@ function titleSpelling(node, source) {
  * Collects the titles of `it` and `test` calls, including `it.each`.
  *
  * @param {string} text Test file source.
- * @param {string} [path] File path, used only to choose the parser kind.
+ * @param {string} [path] File path; `createSourceFile` infers the parser kind from it.
  */
 export function testTitles(text, path = 'file.ts') {
   const titles = new Set();
-  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
   const visit = (node) => {
     if (
       ts.isCallExpression(node) &&
