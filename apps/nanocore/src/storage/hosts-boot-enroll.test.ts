@@ -115,7 +115,7 @@ describe('Core prepares the NanoHost extension database at boot', () => {
 
     const enrolled = await running.call(
       'nanohost.enroll',
-      { targetSlot: 'A', expiresAt },
+      { hostId: 'stand-in-host', targetSlot: 'A', expiresAt },
       admin.session
     );
     expect(enrolled.status).toBe(201);
@@ -132,7 +132,7 @@ describe('Core prepares the NanoHost extension database at boot', () => {
     const adminAfterRestart = await openSession(restarted, 'administrator');
     const duplicate = await restarted.call(
       'nanohost.enroll',
-      { targetSlot: 'B', expiresAt },
+      { hostId: 'stand-in-host', targetSlot: 'B', expiresAt },
       adminAfterRestart.session
     );
     expect(duplicate.status).toBe(409);
@@ -155,7 +155,7 @@ describe('Core prepares the NanoHost extension database at boot', () => {
     const adminAfterLoss = await openSession(afterLoss, 'administrator');
     const refused = await afterLoss.call(
       'nanohost.enroll',
-      { targetSlot: 'B', expiresAt },
+      { hostId: 'stand-in-host', targetSlot: 'B', expiresAt },
       adminAfterLoss.session
     );
     expect(refused.status).toBe(503);
@@ -187,7 +187,7 @@ describe('Core prepares the NanoHost extension database at boot', () => {
       const admin = await openSession(restarted, 'administrator');
       const enroll = await restarted.call(
         'nanohost.enroll',
-        { targetSlot: 'A', expiresAt },
+        { hostId: 'stand-in-host', targetSlot: 'A', expiresAt },
         admin.session
       );
       expect(enroll.status, `restart ${attempt} enroll`).toBe(503);
@@ -218,7 +218,7 @@ describe('Core prepares the NanoHost extension database at boot', () => {
     const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
     const enroll = await degraded.call(
       'nanohost.enroll',
-      { targetSlot: 'A', expiresAt },
+      { hostId: 'stand-in-host', targetSlot: 'A', expiresAt },
       admin.session
     );
     expect(enroll.status).toBe(503);
@@ -240,7 +240,13 @@ describe('Core prepares the NanoHost extension database at boot', () => {
     const running = await startCore({ dataRoot, mode: 'server' });
     const admin = await openSession(running, 'administrator');
     const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
-    ok(await running.call('nanohost.enroll', { targetSlot: 'A', expiresAt }, admin.session));
+    ok(
+      await running.call(
+        'nanohost.enroll',
+        { hostId: 'stand-in-host', targetSlot: 'A', expiresAt },
+        admin.session
+      )
+    );
 
     const secret = (await readFile(join(slots, 'A.token'), 'utf8')).trim();
     const client = connect(`http://127.0.0.1:${port}`);

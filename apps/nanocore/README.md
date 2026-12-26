@@ -30,7 +30,7 @@ The [module map](../../docs/core/module-map.md) lists the modules, their respons
 | `/api/auth/*` | Browser sign-in and sign-out in server mode |
 | `GET /api/workspaces/<id>/threads/<id>/events` | The past and live events of one Turn (`turnId` is required) as server-sent events |
 | `POST /mcp` | Outside agents that a person connected with a Token |
-| `/v1/models`, `/v1/chat/completions`, `/v1/responses` | The OpenAI-compatible model Gateway |
+| `/v1/models`, `/v1/chat/completions`, `/v1/responses` | The OpenAI-compatible [model Gateway](src/llm/README.md) |
 | `/api/meta`, `/health` | Protocol version and process health, without authentication |
 
 People and tools use one HTTP/1.1 listener. A configured NanoHost gets a separate HTTP/2 listener at `nanohost.bind`, and only that listener serves `/api/nanohost/transport/*` and the private routes of Workers. A reverse proxy must expose only the first one.
@@ -86,7 +86,7 @@ pnpm --filter @openkit/nanocore run test:e2e
 
 ### Main Thread Latency
 
-The required latency job of CI runs `node scripts/ci-l0-l2.mjs --latency`, which measures how late a timer fires on the main thread of a started Core (`src/contract/main-loop-stays-free.test.ts`). The NanoCore main-loop budget is lateness `p99 <= 5 ms` and `p99.9 <= 10 ms`, where lateness is the measured timer gap minus the 1 ms scheduled timer interval. The job prints the raw numbers and the lateness against that 5/10 ms lateness budget, names any miss in plain words, and fails only when it selects no case or the probe took no sample; a miss is recorded as a finding that gets a repair row. An empty Node process on the same machine is printed beside the result and is not subtracted.
+The required latency job of CI runs `node scripts/ci-l0-l2.mjs --latency`, which measures how late a timer fires on the main thread of a started Core (`src/contract/main-loop-stays-free.test.ts`). It measures a notebook edit and export, a long Assistant conversation, many Tool calls, large Tool results, and ordinary requests under a large Policy separately. The Assistant uses a local model stub so that each request goes through capture without a provider account. The NanoCore main-loop budget is lateness `p99 <= 5 ms` and `p99.9 <= 10 ms`, where lateness is the measured timer gap minus the 1 ms scheduled timer interval. The job prints the raw numbers, the lateness against that budget and the longest callback in milliseconds for each load. It names any miss in plain words and fails only when it selects no case or the probe took no sample. Each miss is recorded as a finding that gets a repair row. An empty Node process on the same machine is printed beside the result and is not subtracted.
 
 In a running server, `src/main-loop-observer.ts` logs callbacks and gaps that hold the main thread for more than 100 ms, with the operation that ran. Such a line shows what ran during the gap, not why it was slow. The log holds no arguments and no content.
 

@@ -72,7 +72,7 @@ function readWhile(end: () => unknown) {
         async () => {
           end();
           found += 1;
-          return [{ kind: 'workspace', id: workspaceId, title: 'Written afterwards' }];
+          return { items: [{ kind: 'workspace', id: workspaceId, title: 'Written afterwards' }] };
         },
       ]),
       'thread.list': () => {

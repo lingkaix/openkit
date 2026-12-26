@@ -1,4 +1,4 @@
-import type { Item, Thread } from '@openkit/protocol';
+import { compareCodeUnits, type Item, type Thread } from '@openkit/protocol';
 import { type ContentOwner, contentMount } from '../storage/content-body.js';
 import {
   defineOwnerStorageOperations,
@@ -22,8 +22,10 @@ import {
   type HistoryEntry,
   historyIntegrityError,
   type ItemPage,
+  listPrivateConversationRows,
   listThreadFamilyRows,
   listThreadRows,
+  listThreadSegmentChainRows,
   listTurnEvents,
   listTurnItems,
   listTurnRows,
@@ -246,6 +248,19 @@ export interface MetadataPage<T, TNext> {
   readonly next: TNext | null;
 }
 
+/** The oldest visible private conversation root (or visible segment if roots are closed) and its visible segment chain. */
+export interface PrivateConversationChain {
+  readonly initial: Thread;
+  readonly segments: readonly Thread[];
+}
+
+function oldestThread(threads: readonly Thread[]): Thread | undefined {
+  return [...threads].sort((left, right) => {
+    const chronological = Date.parse(left.createdAt) - Date.parse(right.createdAt);
+    return chronological || compareCodeUnits(left.id, right.id);
+  })[0];
+}
+
 /** History reads. Each one authorizes its caller and applies Thread visibility in its own transaction. */
 export const historyReadOperations = defineOwnerStorageOperations('History', {
   threadGet: {
@@ -293,6 +308,39 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
       { owner, threadIds }: HistoryRequest & { readonly threadIds: readonly string[] }
     ): readonly ThreadAudience[] =>
       readAudiences(ctx.tx, owner, listThreadFamilyRows(ctx.tx, owner, threadIds)),
+  },
+  threadPrivateConversation: {
+    ...shared,
+    families: ['workspace'] as const,
+    op: 'history.thread.private-conversation',
+    validateInput: (payload: unknown) => ({
+      ...parseHistoryRequest(payload),
+      userId: requireText(payload, 'userId'),
+    }),
+    validateOutput: (value: unknown) => value as PrivateConversationChain | null,
+    handler: (
+      ctx: StorageReadContext,
+      input: HistoryRequest & { readonly userId: string }
+    ): PrivateConversationChain | null => {
+      if (
+        input.caller.kind === 'user' &&
+        !input.caller.isDeploymentAdministrator &&
+        input.caller.userId !== input.userId
+      ) {
+        return null;
+      }
+      const visible = listPrivateConversationRows(ctx.tx, input.owner, input.userId)
+        .map((row) => row.thread)
+        .filter((thread) => mayReadThreadRecord(thread, input.caller));
+      if (visible.length === 0) return null;
+      const initial =
+        oldestThread(visible.filter((thread) => !thread.segment)) ?? oldestThread(visible);
+      if (!initial) return null;
+      const segments = listThreadSegmentChainRows(ctx.tx, input.owner, [initial.id])
+        .map((row) => row.thread)
+        .filter((thread) => mayReadThreadRecord(thread, input.caller));
+      return { initial, segments };
+    },
   },
   threadList: {
     ...shared,

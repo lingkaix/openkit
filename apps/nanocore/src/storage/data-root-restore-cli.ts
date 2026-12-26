@@ -7,7 +7,12 @@ import {
   dataRootLockPath,
   releaseReplacedDataRootLock,
 } from '../bootstrap/lock.js';
-import { assertDataRootRestoreRecoveryClear, restoreDataRootBackup } from './data-root-restore.js';
+import {
+  assertDataRootRestoreRecoveryClear,
+  hasExistingDataRootContent,
+  type ReplacedDataRootInfo,
+  restoreDataRootBackup,
+} from './data-root-restore.js';
 
 /** Parsed arguments for the stopped-server data-root restore CLI. */
 export interface DataRootRestoreCliArgs {
@@ -35,6 +40,8 @@ export interface DataRootRestoreCliSummary {
   notice: string;
   /** True after the target data root replacement completed. */
   restored: true;
+  /** Kept copy of the replaced Data Root when one existed; null when restoring onto an empty target. */
+  replacedDataRoot: ReplacedDataRootInfo | null;
 }
 
 /** Parses stopped-server data-root restore CLI arguments. */
@@ -54,6 +61,7 @@ export async function runDataRootRestoreCli(
 ): Promise<DataRootRestoreCliSummary> {
   const args = parseDataRootRestoreArgs(argv);
   assertDataRootRestoreRecoveryClear(args.dataRoot);
+  const replaceExistingTarget = hasExistingDataRootContent(args.dataRoot);
   const lockPath = dataRootLockPath(args.dataRoot);
   ensureCanonicalDirectory(dirname(lockPath), 0o777, 'retry-creation');
   let lock: ReturnType<typeof acquireDataRootLock>;
@@ -69,7 +77,11 @@ export async function runDataRootRestoreCli(
   }
 
   try {
-    const restored = await restoreDataRootBackup({ ...args, targetLock: lock });
+    const restored = await restoreDataRootBackup({
+      ...args,
+      targetLock: lock,
+      replaceExistingTarget,
+    });
     const backupCreatedAt = restored.manifest.backupCompletedAt ?? restored.manifest.createdAt;
     const summary: DataRootRestoreCliSummary = {
       backupId: restored.manifest.id,
@@ -79,6 +91,7 @@ export async function runDataRootRestoreCli(
       checkedFiles: restored.checkedFiles,
       notice: `Restored backup from ${backupCreatedAt}. Every forget and mask made after this backup was lost and must be made again.`,
       restored: true,
+      replacedDataRoot: restored.replacedDataRoot,
     };
 
     write(`${JSON.stringify(summary, null, 2)}\n`);

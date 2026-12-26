@@ -1,4 +1,5 @@
 import { type CoreObjectName, type LifecycleEdgeId, LifecycleGateError } from '@openkit/protocol';
+import { toolCallNeedsRunningTurn } from '../runtime/built-in-tool-servers.js';
 import type { StorageReadTx } from './control-store.js';
 import {
   type DeclarativeLifecycleBinding,
@@ -650,9 +651,17 @@ const gateMayBeApproved: EdgeGuard<'Gate'> = ({ tx, current, at }) => {
     current.raising_turn_id,
     current.thread_id
   );
-  return parent && DECIDABLE_TURN_STATES.has(parent.status)
-    ? null
-    : 'a Turn that did not fail and was not stopped';
+  if (!parent || !DECIDABLE_TURN_STATES.has(parent.status)) {
+    return 'a Turn that did not fail and was not stopped';
+  }
+  if (
+    parent.status === 'Completed' &&
+    current.kind === 'approval' &&
+    toolCallNeedsRunningTurn(current.server_id, current.tool_name)
+  ) {
+    return 'a Turn that is still running';
+  }
+  return null;
 };
 
 const itemMayComplete: EdgeGuard<'Item'> = ({ tx, current }) => {

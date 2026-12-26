@@ -124,6 +124,7 @@ export const ControlNanoHostTransportInputSchema = z.discriminatedUnion('kind', 
       kind: z.literal('decommission-audit'),
       identityId: z.string(),
       deploymentId: z.string(),
+      decommissionedAt: z.string(),
       actorUserId: z.string(),
       newlyRevokedCount: z.number().int().nonnegative(),
       retainedTokenCount: z.number().int().nonnegative(),
@@ -165,6 +166,8 @@ export const ControlNanoHostTransportResultSchema = z.discriminatedUnion('kind',
   z
     .object({
       kind: z.literal('decommission'),
+      identityId: z.string(),
+      decommissionedAt: z.string(),
       records: z.array(NanoHostTransportTokenRecordSchema),
     })
     .strict(),
@@ -231,4 +234,12 @@ export const NANOHOST_TRANSPORT_ADMIN_REFUSAL = {
   code: 'deployment_admin_required',
   message: 'Current deployment administrator authority is required.',
   status: 403,
+} as const;
+
+/** Public refusal when an administrator Host operation names another Host than Core's configuration. */
+export const NANOHOST_HOST_MISMATCH_REFUSAL = {
+  code: 'nanohost_host_mismatch',
+  message:
+    'This request names another NanoHost than the one that Core is configured for, so nothing was changed. Compare it with the Host status or, before the first connection, with nanohost.identityId in the server configuration, then send the request for that Host.',
+  status: 409,
 } as const;

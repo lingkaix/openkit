@@ -1,5 +1,13 @@
 // openkit-test-platform: posix
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hashOpenKitTreeEntries } from '@openkit/config-schema';
@@ -84,10 +92,101 @@ describe('complete installed Skill verification', () => {
         writeFileSync(join(f.targetPath, 'message.txt'), 'Changed.');
       if (changed === 'empty directory') rmSync(join(f.targetPath, 'empty'), { recursive: true });
       if (changed === 'executable flag') chmodSync(join(f.targetPath, 'run.sh'), 0o600);
-      await expect(
-        initializeSessionWorkspace(f.packagePath, join(f.root, 'session'), f.identity)
-      ).rejects.toThrow('Installed Skill tree does not match its admitted digest.');
+      const failure = await initializeSessionWorkspace(
+        f.packagePath,
+        join(f.root, 'session'),
+        f.identity
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain(
+        'Installed Skill tree does not match its admitted digest.'
+      );
+      expect((failure as { skillSupply?: unknown }).skillSupply).toEqual({
+        entry: 'selected-skill',
+        problem: 'digest_mismatch',
+      });
       expect(existsSync(f.workSlot)).toBe(false);
     }
   );
+
+  it('refuses a missing SKILL.md and names the Skill before workspace setup', async () => {
+    const f = skillFixture();
+    rmSync(join(f.targetPath, 'SKILL.md'));
+    const failure = await initializeSessionWorkspace(
+      f.packagePath,
+      join(f.root, 'session'),
+      f.identity
+    ).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain('selected-skill');
+    expect((failure as { skillSupply?: unknown }).skillSupply).toEqual({
+      entry: 'selected-skill',
+      problem: 'missing_skill_file',
+    });
+    expect(existsSync(f.workSlot)).toBe(false);
+  });
+
+  it.each([
+    [
+      'unsupported materialization',
+      [
+        {
+          id: 'bad-skill',
+          materialization: { kind: 'remote-url', targetPath: 'https://example.invalid' },
+        },
+      ],
+      { entry: 'bad-skill', problem: 'unsupported_entry' },
+      'bad-skill',
+    ],
+    [
+      'malformed entry without materialization',
+      [{ id: 'broken-skill' }],
+      { entry: 'broken-skill', problem: 'unsupported_entry' },
+      'broken-skill',
+    ],
+    [
+      'non-array supply list',
+      'not-a-list',
+      { entry: null, problem: 'invalid_supply_list' },
+      'Skill supply list is invalid',
+    ],
+  ] as const)(
+    'refuses %s instead of dropping it silently before workspace setup',
+    async (_label, skills, expectedRefusal, expectedText) => {
+      const f = skillFixture();
+      const raw = JSON.parse(readFileSync(f.packagePath, 'utf8')) as Record<string, unknown>;
+      raw.supply = { skills };
+      writeFileSync(f.packagePath, JSON.stringify(raw));
+      const failure = await initializeSessionWorkspace(
+        f.packagePath,
+        join(f.root, 'session'),
+        f.identity
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain(expectedText);
+      expect((failure as { skillSupply?: unknown }).skillSupply).toEqual(expectedRefusal);
+      expect(existsSync(f.workSlot)).toBe(false);
+    }
+  );
+
+  it('refuses duplicate Skill entries before workspace setup', async () => {
+    const f = skillFixture();
+    const raw = JSON.parse(readFileSync(f.packagePath, 'utf8')) as {
+      supply: { skills: unknown[] };
+    };
+    raw.supply.skills.push(raw.supply.skills[0]);
+    writeFileSync(f.packagePath, JSON.stringify(raw));
+    const failure = await initializeSessionWorkspace(
+      f.packagePath,
+      join(f.root, 'session'),
+      f.identity
+    ).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain('selected-skill');
+    expect((failure as { skillSupply?: unknown }).skillSupply).toEqual({
+      entry: 'selected-skill',
+      problem: 'unsupported_entry',
+    });
+    expect(existsSync(f.workSlot)).toBe(false);
+  });
 });

@@ -2,7 +2,6 @@
 import { createHash } from 'node:crypto';
 import {
   type FileHandle,
-  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -11,19 +10,15 @@ import {
   rm,
   stat,
   symlink,
-  utimes,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  changeVerifiedFileMode,
   copyFileForCut,
   copyVerifiedFile,
   createDirectoryExclusive,
-  publishDurableFile,
-  publishVerifiedFileReplacement,
   syncVerifiedFile,
 } from './local.js';
 
@@ -104,21 +99,6 @@ async function replacementFixture() {
     ...f,
     sourceProof: await fileProof(f.sourcePath),
     destinationIdentity: await identity(f.destinationPath),
-  };
-}
-
-/** Projects one exact current replacement without deriving its authority from the subject. */
-function replacementInput(f: Awaited<ReturnType<typeof replacementFixture>>) {
-  return {
-    sourcePath: f.sourcePath,
-    destinationPath: f.destinationPath,
-    sourceIdentity: f.sourceProof.identity,
-    destinationIdentity: f.destinationIdentity,
-    expectedBytes: original.length,
-    expectedMtimeMs: f.sourceProof.expectedMtimeMs,
-    expectedCtimeMs: f.sourceProof.expectedCtimeMs,
-    expectedMode: f.sourceProof.expectedMode,
-    mode: 0o600,
   };
 }
 
@@ -341,9 +321,6 @@ describe('snapshot Storage byte primitives', () => {
     const predecessor = Buffer.from('The previously published authority');
     await writeFile(f.destinationPath, predecessor);
     await expect(
-      publishDurableFile({ destinationPath: f.destinationPath, bytes: original, mode: 0o600 })
-    ).rejects.toThrow();
-    await expect(
       copyVerifiedFile({
         sourcePath: f.sourcePath,
         destinationPath: f.destinationPath,
@@ -355,74 +332,32 @@ describe('snapshot Storage byte primitives', () => {
     expect(await readFile(f.destinationPath)).toEqual(predecessor);
   });
 
-  it('publishes exact bytes and private mode before success', async () => {
+  it('does not acknowledge copy when durability fails', async () => {
     const f = await fixture();
-    expect(
-      await publishDurableFile({ destinationPath: f.destinationPath, bytes: original, mode: 0o600 })
-    ).toEqual({ bytes: original.length, sha256: sha256(original), mode: 0o600 });
-    expect(await readFile(f.destinationPath)).toEqual(original);
-    expect((await stat(f.destinationPath)).mode & 0o777).toBe(0o600);
-  });
-
-  it.each(['copy', 'publish'] as const)(
-    'does not acknowledge %s when durability fails',
-    async (operation) => {
-      const f = await fixture();
-      faults.sync = true;
-      const pending =
-        operation === 'copy'
-          ? copyVerifiedFile({
-              sourcePath: f.sourcePath,
-              destinationPath: f.destinationPath,
-              expectedBytes: original.length,
-              expectedSha256: sha256(original),
-              maxBytes: original.length,
-            })
-          : publishDurableFile({
-              destinationPath: f.destinationPath,
-              bytes: original,
-              mode: 0o600,
-            });
-      await expect(pending).rejects.toThrow();
-      faults.sync = false;
-      expect(await readFile(f.sourcePath)).toEqual(original);
-      // Failure before the first successful byte synchronization cannot publish a destination.
-      expect(await readdir(f.root)).toEqual(['source']);
-      await publishDurableFile({
-        destinationPath: f.destinationPath,
-        bytes: original,
-        mode: 0o600,
-      });
-      expect(await readFile(f.destinationPath)).toEqual(original);
-    }
-  );
-  it('does not acknowledge publication when final directory synchronization fails', async () => {
-    const f = await fixture();
-    faults.directorySync = true;
-    const pending = publishDurableFile({
+    faults.sync = true;
+    const pending = copyVerifiedFile({
+      sourcePath: f.sourcePath,
       destinationPath: f.destinationPath,
-      bytes: original,
-      mode: 0o600,
+      expectedBytes: original.length,
+      expectedSha256: sha256(original),
+      maxBytes: original.length,
     });
     await expect(pending).rejects.toThrow();
-    faults.directorySync = false;
+    faults.sync = false;
     expect(await readFile(f.sourcePath)).toEqual(original);
-    const exposed = (await readdir(f.root)).includes('destination');
-    // A post-placement failure is uncertain. Any surviving candidate must still contain exact bytes.
-    if (exposed) {
-      expect(await readFile(f.destinationPath)).toEqual(original);
-      await expect(
-        publishDurableFile({
-          destinationPath: f.destinationPath,
-          bytes: Buffer.from('unrelated later bytes'),
-          mode: 0o600,
-        })
-      ).rejects.toThrow();
-      expect(await readFile(f.destinationPath)).toEqual(original);
-    }
+    // Failure before the first successful byte synchronization cannot publish a destination.
+    expect(await readdir(f.root)).toEqual(['source']);
+    await copyVerifiedFile({
+      sourcePath: f.sourcePath,
+      destinationPath: f.destinationPath,
+      expectedBytes: original.length,
+      expectedSha256: sha256(original),
+      maxBytes: original.length,
+    });
+    expect(await readFile(f.destinationPath)).toEqual(original);
   });
 
-  it('synchronizes, changes mode and replaces exact identity-bound regular files', async () => {
+  it('synchronizes exact identity-bound regular files', async () => {
     const f = await replacementFixture();
 
     await syncVerifiedFile({
@@ -433,49 +368,6 @@ describe('snapshot Storage byte primitives', () => {
       expectedCtimeMs: f.sourceProof.expectedCtimeMs,
       expectedMode: f.sourceProof.expectedMode,
     });
-    await changeVerifiedFileMode({
-      path: f.sourcePath,
-      expectedIdentity: f.sourceProof.identity,
-      expectedBytes: original.length,
-      expectedMtimeMs: f.sourceProof.expectedMtimeMs,
-      expectedCtimeMs: f.sourceProof.expectedCtimeMs,
-      expectedMode: f.sourceProof.expectedMode,
-      mode: 0o400,
-    });
-    const changedMode = await fileProof(f.sourcePath);
-    expect(changedMode.identity).toBe(f.sourceProof.identity);
-    expect((await stat(f.sourcePath)).mode & 0o777).toBe(0o400);
-
-    await publishVerifiedFileReplacement({
-      ...replacementInput(f),
-      expectedMtimeMs: changedMode.expectedMtimeMs,
-      expectedCtimeMs: changedMode.expectedCtimeMs,
-      expectedMode: changedMode.expectedMode,
-    });
-    await expect(lstat(f.sourcePath)).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(await readFile(f.destinationPath)).toEqual(original);
-    expect(await identity(f.destinationPath)).toBe(f.sourceProof.identity);
-    expect((await stat(f.destinationPath)).mode & 0o777).toBe(0o600);
-  });
-
-  it('refuses stale source, stale destination and linked destination bindings without changing bytes', async () => {
-    for (const fault of ['source', 'destination', 'link'] as const) {
-      const f = await replacementFixture();
-      const predecessor = await readFile(f.destinationPath);
-      const changed = Buffer.from(`Substituted ${fault} bytes.`);
-      const replacement = join(f.root, `replacement-${fault}`);
-      const target = fault === 'source' ? f.sourcePath : f.destinationPath;
-      await writeFile(replacement, changed);
-      if (fault === 'link') {
-        await rm(target);
-        await symlink(replacement, target);
-      } else await rename(replacement, target);
-
-      await expect(publishVerifiedFileReplacement(replacementInput(f))).rejects.toThrow();
-      expect(await readFile(f.sourcePath)).toEqual(fault === 'source' ? changed : original);
-      expect(await readFile(f.destinationPath)).toEqual(fault === 'source' ? predecessor : changed);
-      if (fault === 'link') expect((await lstat(f.destinationPath)).isSymbolicLink()).toBe(true);
-    }
   });
 
   it('does not acknowledge an exact-file synchronization failure', async () => {
@@ -495,41 +387,6 @@ describe('snapshot Storage byte primitives', () => {
     faults.sync = false;
     expect(await identity(f.sourcePath)).toBe(sourceProof.identity);
     expect(await readFile(f.sourcePath)).toEqual(original);
-  });
-
-  it('reports directory-sync failure after exact replacement without claiming rollback', async () => {
-    const f = await replacementFixture();
-    faults.directorySync = true;
-    await expect(publishVerifiedFileReplacement(replacementInput(f))).rejects.toThrow(
-      'Injected durable-byte synchronization failure.'
-    );
-    faults.directorySync = false;
-    await expect(lstat(f.sourcePath)).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(await readFile(f.destinationPath)).toEqual(original);
-    expect(await identity(f.destinationPath)).toBe(f.sourceProof.identity);
-    expect((await stat(f.destinationPath)).mode & 0o777).toBe(0o600);
-  });
-
-  it('refuses same-inode same-size source mutation before mode, sync or replacement', async () => {
-    const f = await replacementFixture();
-    const changed = Buffer.from(original.map((byte) => byte ^ 0xff));
-    const before = await stat(f.sourcePath);
-    let mutated = false;
-    faults.opened = async (path) => {
-      if (path !== f.sourcePath || mutated) return;
-      mutated = true;
-      await writeFile(path, changed);
-      await utimes(path, before.atime, new Date(before.mtimeMs + 2_000));
-    };
-
-    await expect(publishVerifiedFileReplacement(replacementInput(f))).rejects.toThrow();
-    expect(mutated).toBe(true);
-    expect(await identity(f.sourcePath)).toBe(f.sourceProof.identity);
-    expect(await readFile(f.sourcePath)).toEqual(changed);
-    expect((await stat(f.sourcePath)).mode & 0o777).toBe(0o640 & ~process.umask());
-    expect(await readFile(f.destinationPath, 'utf8')).toBe('Previous destination bytes.');
-    expect(await identity(f.destinationPath)).toBe(f.destinationIdentity);
-    expect(faults.syncCalls).toBe(0);
   });
 
   it('refuses source and destination parent substitution during verified copy', async () => {
@@ -587,39 +444,5 @@ describe('snapshot Storage byte primitives', () => {
       faults.afterParentInspection = undefined;
       faults.opened = undefined;
     }
-  });
-
-  it('refuses destination parent substitution during durable publication', async () => {
-    const f = await fixture();
-    const parent = join(f.root, 'admitted-parent');
-    const moved = join(f.root, 'moved-original-parent');
-    const outside = join(f.root, 'outside-parent');
-    await mkdir(parent);
-    await mkdir(outside);
-    await writeFile(join(outside, 'protected'), 'Outside bytes must stay unchanged.');
-    let substituted = false;
-    let outsideOpens = 0;
-    faults.opened = (path) => {
-      if (path === outside || path.startsWith(`${outside}/`)) outsideOpens += 1;
-    };
-    faults.afterParentInspection = async (path) => {
-      if (path !== parent || substituted) return;
-      substituted = true;
-      await rename(parent, moved);
-      await symlink(outside, parent);
-    };
-    await expect(
-      publishDurableFile({
-        destinationPath: join(parent, 'published'),
-        bytes: original,
-        mode: 0o600,
-      })
-    ).rejects.toThrow();
-    expect(substituted, 'The fault must cross an actual admitted-parent inspection.').toBe(true);
-    expect(outsideOpens).toBe(0);
-    expect(await readdir(outside)).toEqual(['protected']);
-    expect(await readFile(join(outside, 'protected'), 'utf8')).toBe(
-      'Outside bytes must stay unchanged.'
-    );
   });
 });

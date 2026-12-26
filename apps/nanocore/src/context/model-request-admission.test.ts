@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { admitModelRequest } from './model-request-admission.js';
+import {
+  admitModelRequest,
+  modelOutputReserveTokens,
+  SHARED_WINDOW_OUTPUT_HEADROOM_TOKENS,
+} from './model-request-admission.js';
 
 describe('complete text request estimate', () => {
   it('adds the image allowance only at admitted Native Responses positions without changing image bytes or other text', () => {
@@ -100,5 +104,38 @@ describe('complete text request estimate', () => {
     expect(() =>
       admitModelRequest({ payload: {}, contextWindowTokens: undefined, outputReserveTokens: 1000 })
     ).toThrow(/physical context bounds/);
+  });
+
+  it('treats model output limits equal to or larger than context as a ceiling with bounded headroom while keeping explicit caller reserves in full', () => {
+    expect(modelOutputReserveTokens(500_000, 500_000)).toBe(SHARED_WINDOW_OUTPUT_HEADROOM_TOKENS);
+    expect(modelOutputReserveTokens(500_000, 600_000)).toBe(SHARED_WINDOW_OUTPUT_HEADROOM_TOKENS);
+    expect(modelOutputReserveTokens(128_000, 16_000)).toBe(16_000);
+    expect(modelOutputReserveTokens(128_000, undefined)).toBeUndefined();
+
+    // Shared-ceiling model admits normal input with bounded headroom and refuses context-filling input.
+    const reserve = modelOutputReserveTokens(500_000, 500_000)!;
+    expect(() =>
+      admitModelRequest({
+        payload: { input: 'normal prompt' },
+        contextWindowTokens: 500_000,
+        outputReserveTokens: reserve,
+      })
+    ).not.toThrow();
+    expect(() =>
+      admitModelRequest({
+        payload: { input: 'x'.repeat(1_500_000) },
+        contextWindowTokens: 500_000,
+        outputReserveTokens: reserve,
+      })
+    ).toThrow(/complete request estimate/);
+
+    // An explicit caller request for 500,000 output tokens stays reserved in full and is refused.
+    expect(() =>
+      admitModelRequest({
+        payload: { input: 'short prompt' },
+        contextWindowTokens: 500_000,
+        outputReserveTokens: 500_000,
+      })
+    ).toThrow(/complete request estimate/);
   });
 });

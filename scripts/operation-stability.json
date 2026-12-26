@@ -141,7 +141,7 @@
     "app.search": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1d949144f18e02acc30c08663cd93eb9c67a92c91ae5fb5d92e52ed5fbee07e4"
+      "digest": "sha256:2dfc36d33c7bee3bf9b2bf9de22e1c7b7d35a718dbb25053c2292b7f07008efa"
     },
     "approval.respond": {
       "stability": "settled",
@@ -956,7 +956,7 @@
     "nanohost.enroll": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1a8c3ff78dfc7015e1685201d3b9e9f9d056ce2e78e453fce2dd48fcef3479b7"
+      "digest": "sha256:1f2d8c038baab0601b85f98d2f6b614c8eee4cdc46d22f8e9028c07dc1da1ba8"
     },
     "nanohost.fence": {
       "stability": "release-coupled",
@@ -1236,7 +1236,7 @@
     "thread.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:6a42532521d6dea8dc6070ba7c521a36b3cc18385a6843a797068fc8e444553f"
+      "digest": "sha256:e6b41ec2a2738282746db7c67518a1953df91af9c1f0d88eeeae35a8a5ac19d6"
     },
     "thread.item-body": {
       "stability": "release-coupled",

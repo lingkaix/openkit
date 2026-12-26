@@ -41,6 +41,8 @@ export interface ItemViewProps {
   approvalRequestTitle?: string;
   /** Matching authoritative outcome closes an approval request. */
   resolvedApproval?: Extract<ThreadItem, { type: 'approval-decision' }>;
+  /** Published ending summary when an undecided request ended on a later run. */
+  endedApproval?: string;
   /** What Core recorded about the end of the approved call, once it has an end. */
   approvedCallEnd?: string;
   /** Explanation for unavailable approval controls. */
@@ -231,6 +233,7 @@ export function ItemView({
   canDeny = true,
   approvalRequestTitle,
   resolvedApproval,
+  endedApproval,
   approvedCallEnd,
   approvalUnavailableReason,
   approvalEffect,
@@ -401,6 +404,7 @@ export function ItemView({
             actions={
               readOnly ||
               resolvedApproval ||
+              endedApproval ||
               approvalUnavailableReason ||
               !onApprovalDecision ? undefined : (
                 <ApprovalActions
@@ -439,10 +443,13 @@ export function ItemView({
                 {resolvedApproval.decision === 'granted' ? 'Approved' : 'Denied'}.{' '}
                 {approvedCallEnd ?? 'This approval is closed.'}
               </p>
+            ) : endedApproval ? (
+              <p>{endedApproval}</p>
             ) : approvalUnavailableReason || readOnly ? (
               <p>{approvalUnavailableReason ?? 'Approval actions are unavailable in this view.'}</p>
             ) : null}
             {!resolvedApproval &&
+              !endedApproval &&
               !readOnly &&
               !approvalUnavailableReason &&
               (approvalEffect?.status === 'available' && plainEffect && !approvalEffectOversized ? (
@@ -473,12 +480,12 @@ export function ItemView({
             {approvalPending && pendingDecision !== 'granted' ? (
               <p role="status">{timelineCopy.waitForDecision}</p>
             ) : null}
-            {onRefreshRequest && !resolvedApproval ? (
+            {onRefreshRequest && !resolvedApproval && !endedApproval ? (
               <Button variant="secondary" onPress={onRefreshRequest}>
                 Refresh
               </Button>
             ) : null}
-            {approvalError && !resolvedApproval && !approvalUnavailableReason ? (
+            {approvalError && !resolvedApproval && !endedApproval && !approvalUnavailableReason ? (
               <InlineAlert
                 message="Couldn't submit this decision. Check the request before retrying."
                 onRetry={readOnly || approvalUnavailableReason ? undefined : onRetryApproval}

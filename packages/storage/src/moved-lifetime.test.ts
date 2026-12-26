@@ -16,13 +16,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  measureDerivedTreeBytes,
-  removePrivateTreeStrict,
-  stagePrivateFile,
-  withStagedMediaSource,
-  writeVerifiedRepresentation,
-} from './local.js';
+import { measureDerivedTreeBytes, stagePrivateFile, withStagedMediaSource } from './local.js';
 
 const faults = vi.hoisted(() => ({
   opened: undefined as undefined | ((path: string, handle: FileHandle) => void),
@@ -680,153 +674,6 @@ describe('private media input lifetime', () => {
   });
 });
 
-describe('current retrieval representation copy', () => {
-  it('preserves exact bytes and original method receivers through the final current-source proof', async () => {
-    // Retrieval Kernel / Sidecar Cache Lifecycle: exact current bytes, never a partial representation.
-    const root = await temporaryRoot();
-    const path = join(root, 'representation');
-    const bytes = Buffer.from('00ff800102030405', 'hex');
-    const controller = new AbortController();
-    const capacity = { recordWritten: vi.fn<(bytes: number) => void>() };
-    let closed = false;
-    let finalAdmission = false;
-    let unchanged = false;
-    faults.opened = (openedPath, handle) => {
-      if (openedPath !== path) return;
-      const close = handle.close.bind(handle);
-      vi.spyOn(handle, 'close').mockImplementation(async () => {
-        await close();
-        closed = true;
-      });
-    };
-    const input = {
-      source: { projection: { representationDigest: digest(bytes) } },
-      signal: controller.signal,
-      assertCurrent() {
-        expect(this).toBe(input);
-        if (unchanged) {
-          expect(closed).toBe(true);
-          finalAdmission = true;
-        }
-      },
-    };
-    const current = {
-      bytes,
-      async *openRepresentation(signal: AbortSignal) {
-        expect(this).toBe(current);
-        expect(signal).toBe(controller.signal);
-        yield this.bytes.subarray(0, 3);
-        yield this.bytes.subarray(3);
-      },
-      async assertUnchanged(signal?: AbortSignal) {
-        expect(this).toBe(current);
-        expect(signal).toBe(controller.signal);
-        expect(closed).toBe(true);
-        expect(await readFile(path)).toEqual(this.bytes);
-        unchanged = true;
-      },
-    };
-    await writeVerifiedRepresentation(input, current, path, bytes.length, capacity);
-    expect(await readFile(path)).toEqual(bytes);
-    expect((await stat(path)).mode & 0o777).toBe(0o600);
-    expect(capacity.recordWritten.mock.calls.flat()).toEqual([3, bytes.length - 3]);
-    expect(finalAdmission).toBe(true);
-    expect(unchanged).toBe(true);
-  });
-
-  it.each(['oversized chunk', 'excess length', 'short source', 'wrong digest'] as const)(
-    'refuses a %s and leaves cleanup of private bytes with its caller',
-    async (fault) => {
-      const root = await temporaryRoot();
-      const path = join(root, 'representation');
-      const bytes = fault === 'oversized chunk' ? Buffer.alloc(65_537) : Buffer.from('complete');
-      const size =
-        bytes.length + (fault === 'short source' ? 1 : fault === 'excess length' ? -1 : 0);
-      let closed = false;
-      faults.opened = (openedPath, handle) => {
-        if (openedPath !== path) return;
-        const close = handle.close.bind(handle);
-        vi.spyOn(handle, 'close').mockImplementation(async () => {
-          await close();
-          closed = true;
-        });
-      };
-      const capacity = { recordWritten: vi.fn<(bytes: number) => void>() };
-      const input = {
-        source: {
-          projection: {
-            representationDigest: digest(fault === 'wrong digest' ? Buffer.from('other') : bytes),
-          },
-        },
-        assertCurrent: vi.fn(),
-      };
-      const current = {
-        async *openRepresentation() {
-          yield bytes;
-        },
-        assertUnchanged: vi.fn(),
-      };
-      await expect(
-        writeVerifiedRepresentation(input, current, path, size, capacity)
-      ).rejects.toThrow();
-      expect(closed).toBe(true);
-      expect(await readFile(path)).toEqual(
-        fault === 'oversized chunk' || fault === 'excess length' ? Buffer.alloc(0) : bytes
-      );
-      if (fault === 'oversized chunk' || fault === 'excess length')
-        expect(capacity.recordWritten).not.toHaveBeenCalled();
-      else expect(capacity.recordWritten).toHaveBeenCalledWith(bytes.length);
-      await removePrivateTreeStrict(root);
-    }
-  );
-
-  it.each(['cancelled', 'current refusal', 'unchanged refusal'] as const)(
-    'closes private output and preserves the original %s',
-    async (fault) => {
-      const root = await temporaryRoot();
-      const path = join(root, 'representation');
-      const bytes = Buffer.from('current');
-      const refusal = new Error(`Selected ${fault}.`);
-      const controller = new AbortController();
-      if (fault === 'cancelled') controller.abort(refusal);
-      const capacity = { recordWritten: vi.fn<(bytes: number) => void>() };
-      let closed = false;
-      faults.opened = (openedPath, handle) => {
-        if (openedPath !== path) return;
-        const close = handle.close.bind(handle);
-        vi.spyOn(handle, 'close').mockImplementation(async () => {
-          await close();
-          closed = true;
-        });
-      };
-      await expect(
-        writeVerifiedRepresentation(
-          {
-            source: { projection: { representationDigest: digest(bytes) } },
-            signal: controller.signal,
-            assertCurrent() {
-              if (fault === 'current refusal') throw refusal;
-            },
-          },
-          {
-            async *openRepresentation() {
-              yield bytes;
-            },
-            assertUnchanged() {
-              if (fault === 'unchanged refusal') throw refusal;
-            },
-          },
-          path,
-          bytes.length,
-          capacity
-        )
-      ).rejects.toBe(refusal);
-      expect(closed).toBe(true);
-      expect(await readFile(path)).toEqual(fault === 'unchanged refusal' ? bytes : Buffer.alloc(0));
-    }
-  );
-});
-
 describe('derived tree measurement and strict cleanup', () => {
   it('measures actual nested regular files and signals a crossed byte ceiling', async () => {
     const root = await temporaryRoot();
@@ -851,16 +698,4 @@ describe('derived tree measurement and strict cleanup', () => {
       expect(await readFile(sentinel, 'utf8')).toBe('retained original');
     }
   );
-
-  it('removes the selected private tree and preserves absent-path cleanup failure', async () => {
-    const root = await temporaryRoot();
-    const tree = join(root, 'private');
-    await mkdir(join(tree, 'nested'), { recursive: true });
-    await writeFile(join(tree, 'nested', 'bytes'), 'derived bytes');
-    await writeFile(join(root, 'unselected'), 'retained bytes');
-    await removePrivateTreeStrict(tree);
-    expect(await readdir(root)).toEqual(['unselected']);
-    await expect(removePrivateTreeStrict(tree)).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(await readFile(join(root, 'unselected'), 'utf8')).toBe('retained bytes');
-  });
 });

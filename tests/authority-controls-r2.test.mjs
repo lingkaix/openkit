@@ -52,11 +52,14 @@ test('public envelope excludes linked rule files from the truth registry', (t) =
 test('only an actual authority home clears an explicit claim', (t) => {
   const { root, write } = withFixture(t);
   write('docs/core/storage.md', '# Storage\n\nCore keeps admitted bytes.');
-  write('docs/core/truth-index.md', '# Generated index');
+  write('docs/core/truth-index.json', '{}');
   write('packages/protocol/README.md', '# Reference guide');
   write('apps/valid/README.md', 'Core MUST keep admitted bytes (`docs/core/storage.md`).');
   write('apps/missing/README.md', 'Core MUST keep admitted bytes (`docs/core/missing.md`).');
-  write('apps/generated/README.md', 'Core MUST keep admitted bytes (`docs/core/truth-index.md`).');
+  write(
+    'apps/generated/README.md',
+    'Core MUST keep admitted bytes (`docs/core/truth-index.json`).'
+  );
   write(
     'apps/reference/README.md',
     'Core MUST keep admitted bytes (`packages/protocol/README.md`).'

@@ -1,9 +1,15 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, startCore, stopCores } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  readLiveFile,
+  startCore,
+  stopCores,
+  walkLiveTree,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -177,12 +183,9 @@ async function restoreAfter(
 
 /** Whether Core stores this text anywhere under its Data Root. */
 async function isStored(core: Core, text: string): Promise<boolean> {
-  const names = await readdir(core.dataRoot, { recursive: true, withFileTypes: true });
-  const files = names.filter((entry) => entry.isFile());
-  const contents = await Promise.all(
-    files.map(({ parentPath, name }) => readFile(join(parentPath, name)))
-  );
-  return contents.some((content) => content.includes(text));
+  const files = (await walkLiveTree(core.dataRoot)).filter((entry) => entry.kind === 'file');
+  const contents = await Promise.all(files.map(({ path }) => readLiveFile(path)));
+  return contents.some((content) => content?.includes(text));
 }
 
 it.each([

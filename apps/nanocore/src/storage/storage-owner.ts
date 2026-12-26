@@ -2,14 +2,7 @@ import { canonicalIdentifierName } from '@openkit/protocol';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 
 /** Server-side owners with a typed handle for the v0.2.0 cutover. */
-export type StorageOwner =
-  | 'control-kernel'
-  | 'server-work'
-  | 'server-knowledge'
-  | 'communication'
-  | 'security-trigger'
-  | 'nanohost'
-  | 'openai-agents';
+export type StorageOwner = 'control-kernel' | 'server-knowledge' | 'nanohost';
 
 /** A2 reports the reason dependent work must refuse on this owner. */
 export type StorageUnavailable<Owner extends StorageOwner | 'user'> = {

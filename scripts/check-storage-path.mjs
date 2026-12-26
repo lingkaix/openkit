@@ -12,19 +12,31 @@
  *
  * `--update` records lower counts and never higher ones.
  */
-import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 
+const defaultRoot = resolve(import.meta.dirname, '..');
 const { values: options } = parseArgs({
   options: {
-    root: { type: 'string', default: join(import.meta.dirname, '..') },
+    root: { type: 'string', default: defaultRoot },
     baseline: { type: 'string', default: join(import.meta.dirname, 'storage-path-baseline.json') },
     update: { type: 'boolean', default: false },
     create: { type: 'boolean', default: false },
+    'check-owners': { type: 'boolean', default: false },
   },
 });
 const source = join(options.root, 'apps/nanocore/src');
+const sourceRoot = resolve(source);
+
+function isRegularFileUnder(baseDir, rel) {
+  if (typeof rel !== 'string' || rel.trim().length === 0 || rel.includes('\\')) return false;
+  const target = resolve(baseDir, rel);
+  if (!target.startsWith(`${baseDir}${sep}`)) return false;
+  const canonical = relative(baseDir, target).split(sep).join('/');
+  if (rel !== canonical) return false;
+  return existsSync(target) && statSync(target).isFile();
+}
 
 /** What each rule finds, and the only files that may do it. */
 const RULES = {
@@ -148,6 +160,32 @@ if (options.create) {
   writeFileSync(options.baseline, sorted(found));
 }
 const baseline = JSON.parse(readFileSync(options.baseline, 'utf8'));
+let missingPaths = 0;
+if (options['check-owners'] || resolve(options.root) === defaultRoot) {
+  const seenOwners = new Set();
+  for (const [rule, { owners }] of Object.entries(RULES)) {
+    for (const owner of owners) {
+      const key = `${rule}\0${owner}`;
+      if (seenOwners.has(key)) continue;
+      seenOwners.add(key);
+      if (!isRegularFileUnder(sourceRoot, owner)) {
+        missingPaths += 1;
+        console.error(`apps/nanocore/src/${owner}: missing owner path for ${rule}`);
+      }
+    }
+  }
+}
+if (!options.update && !options.create) {
+  for (const file of Object.keys(baseline).sort()) {
+    if (file.startsWith('table ')) continue;
+    if (!isRegularFileUnder(sourceRoot, file)) {
+      missingPaths += 1;
+      console.error(
+        `apps/nanocore/src/${file}: baseline path does not exist (run --update if removed, or update moved path)`
+      );
+    }
+  }
+}
 let grown = 0;
 for (const [file, rules] of Object.entries(found)) {
   for (const [rule, count] of Object.entries(rules)) {
@@ -160,7 +198,8 @@ for (const [file, rules] of Object.entries(found)) {
     );
   }
 }
-if (options.update && grown === 0) writeFileSync(options.baseline, sorted(found));
+if (options.update && grown === 0 && missingPaths === 0)
+  writeFileSync(options.baseline, sorted(found));
 
 const total = (counts) =>
   Object.values(counts).reduce(
@@ -170,4 +209,4 @@ const total = (counts) =>
 console.log(
   `storage path: ${grown} grown, ${total(found)} left in ${Object.keys(found).length} files (baseline ${total(baseline)})`
 );
-process.exitCode = grown === 0 ? 0 : 1;
+process.exitCode = grown === 0 && missingPaths === 0 ? 0 : 1;

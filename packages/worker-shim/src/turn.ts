@@ -12,6 +12,8 @@ import {
   CaptureCoverageBindingSchema,
   canonicalNativeEnvironment,
   GitFailureExplanationSchema,
+  type HarnessSkillSupplyRefusal,
+  HarnessSkillSupplyRefusalSchema,
   NativeEnvironmentRecordSchema,
   WorkerCanonicalTerminalEventDataSchema,
   type WorkerLineage,
@@ -110,6 +112,10 @@ export interface ResidentTurnOptions {
   readonly onStartupFailure?: ((failure: WorkerStartupFailure) => void) | undefined;
   /** Called after the native Turn settled, the loopback drained, and output was published. */
   readonly onTurnBarrier?: (() => void) | undefined;
+  /** Runs bounded disposable input cleanup before terminal status publication when native stop is proved. */
+  readonly beforeFinalStatus?: (() => Promise<void>) | undefined;
+  /** Marks the exact transition into final-status publication after local input cleanup has settled. */
+  readonly onFinalStatusStarting?: (() => void) | undefined;
   /** Checks the exact materialized input and current Shim admission at the adapter boundary. */
   readonly beforeNativeInput?: ((input: string) => void) | undefined;
   /** Receives the verified first native reply from the original adapter call. */
@@ -483,7 +489,12 @@ async function runResidentTurnImplementation(
           status: 'interrupted',
           stopReason: 'aborted',
         },
-        timeline
+        timeline,
+        undefined,
+        undefined,
+        undefined,
+        options.beforeFinalStatus,
+        options.onFinalStatusStarting
       );
       await terminalPublication;
       return { status: 'interrupted' };
@@ -737,7 +748,9 @@ async function runResidentTurnImplementation(
       timeline,
       controlAbortController.signal,
       stopHeartbeats,
-      interrupted ? cancelledLiveOutput : undefined
+      interrupted ? cancelledLiveOutput : undefined,
+      options.beforeFinalStatus,
+      options.onFinalStatusStarting
     );
     // Publication joins heartbeat failure itself; an orderly schedule stop is not a race loser.
     await terminalPublication;
@@ -762,7 +775,9 @@ async function runResidentTurnImplementation(
         timeline,
         controlAbortController.signal,
         stopHeartbeats,
-        cancelledLiveOutput
+        cancelledLiveOutput,
+        options.beforeFinalStatus,
+        options.onFinalStatusStarting
       );
       await terminalPublication;
       return { status: 'interrupted' };
@@ -776,6 +791,8 @@ async function runResidentTurnImplementation(
       const heartbeatDetail = isClosingControlRefusal(failure)
         ? controlSession?.[workerHeartbeatFailureDetail]()
         : null;
+      const canCleanBeforeFinal =
+        settlementStopProved && !(error instanceof NativeSettlementUnknownError);
       terminalPublication = writeAndReportTerminalOutcome(
         writer,
         workerControlReady && !controlAbortController.signal.aborted ? controlSession : null,
@@ -792,7 +809,10 @@ async function runResidentTurnImplementation(
         },
         timeline,
         controlAbortController.signal,
-        stopHeartbeats
+        stopHeartbeats,
+        undefined,
+        canCleanBeforeFinal ? options.beforeFinalStatus : undefined,
+        canCleanBeforeFinal ? options.onFinalStatusStarting : undefined
       );
       // Failure to publish cannot replace the deciding native, Integration, or control failure.
       await terminalPublication.catch(() => undefined);
@@ -1054,7 +1074,9 @@ async function writeAndReportTerminalOutcome(
   timeline: TurnTimeline,
   signal?: AbortSignal,
   stopHeartbeats?: () => Promise<void>,
-  cancellationReason?: Error
+  cancellationReason?: Error,
+  beforeFinalStatus?: () => Promise<void>,
+  onFinalStatusStarting?: () => void
 ): Promise<void> {
   const cancellationFinal =
     cancellationReason !== undefined &&
@@ -1106,6 +1128,8 @@ async function writeAndReportTerminalOutcome(
   signal?.throwIfAborted();
   const terminalData = WorkerCanonicalTerminalEventDataSchema.parse(record.event.data);
 
+  await beforeFinalStatus?.();
+  onFinalStatusStarting?.();
   await client.recordFinalStatus({ ...terminalData, sequence: record.sequence }, signal);
 }
 
@@ -1445,29 +1469,99 @@ async function materializeSkillSupply(skill: RuntimeSkillSupply): Promise<void> 
   try {
     await access(skillMarkdown);
   } catch {
-    throw new Error(`Skill tree is missing SKILL.md at ${skill.materialization.targetPath}`);
+    throw skillSupplyError(
+      'missing_skill_file',
+      skill.id,
+      `Skill ${skill.id} is missing SKILL.md at ${skill.materialization.targetPath}`
+    );
+  }
+  let actualDigest: string;
+  try {
+    actualDigest = digestOpenKitTree(skill.materialization.targetPath).digest;
+  } catch {
+    throw skillSupplyError(
+      'digest_mismatch',
+      skill.id,
+      `Skill ${skill.id}: Installed Skill tree does not match its admitted digest.`
+    );
   }
   if (
     skill.digestFormat !== OPENKIT_TREE_DIGEST_FORMAT ||
     !isRecord(skill.integrity) ||
-    digestOpenKitTree(skill.materialization.targetPath).digest !== skill.integrity.sha256
+    actualDigest !== skill.integrity.sha256
   ) {
-    throw new Error('Installed Skill tree does not match its admitted digest.');
+    throw skillSupplyError(
+      'digest_mismatch',
+      skill.id,
+      `Skill ${skill.id}: Installed Skill tree does not match its admitted digest.`
+    );
   }
 }
 
 /**
- * Resolves well-formed Skill supply records from untrusted package data.
+ * Resolves Skill supply records from package data and fails closed on any damaged or unsupported entry.
  *
  * @param value Candidate supply array.
  * @returns Skill supply records that declare a worker-local materialization target.
  */
 function resolveSkillSupply(value: unknown): RuntimeSkillSupply[] {
-  if (!Array.isArray(value)) {
+  if (value === undefined) {
     return [];
   }
+  if (!Array.isArray(value)) {
+    throw skillSupplyError(
+      'invalid_supply_list',
+      null,
+      'Worker package Skill supply list is invalid.'
+    );
+  }
 
-  return value.filter(isRuntimeSkillSupply);
+  const resolved: RuntimeSkillSupply[] = [];
+  const seen = new Set<string>();
+  for (const [index, entry] of value.entries()) {
+    const rawId = isRecord(entry) && typeof entry.id === 'string' ? entry.id.trim() : null;
+    const safeEntry = safeSkillSupplyEntry(rawId);
+    const label = safeEntry ?? `#${index + 1}`;
+    if (
+      !isRuntimeSkillSupply(entry) ||
+      !rawId ||
+      entry.materialization.targetPath.trim().length === 0
+    ) {
+      throw skillSupplyError(
+        'unsupported_entry',
+        safeEntry,
+        `Skill ${label} cannot be placed: unsupported or malformed supply entry.`
+      );
+    }
+    if (seen.has(entry.id)) {
+      throw skillSupplyError(
+        'unsupported_entry',
+        safeEntry,
+        `Skill ${label} cannot be placed: duplicate supply entry.`
+      );
+    }
+    seen.add(entry.id);
+    resolved.push(entry);
+  }
+  return resolved;
+}
+
+/** Projects a Skill identifier into the closed wire grammar, or null when it is not a safe identifier. */
+function safeSkillSupplyEntry(id: string | null): string | null {
+  if (!id) return null;
+  const parsed = HarnessSkillSupplyRefusalSchema.shape.entry.safeParse(id);
+  return parsed.success ? parsed.data : null;
+}
+
+/** Creates an Error carrying the closed value-free Skill supply refusal metadata. */
+function skillSupplyError(
+  problem: HarnessSkillSupplyRefusal['problem'],
+  id: string | null,
+  message: string
+): Error {
+  return Object.assign(new Error(message), {
+    skillSupply: { entry: safeSkillSupplyEntry(id), problem } satisfies HarnessSkillSupplyRefusal,
+  });
 }
 
 /**

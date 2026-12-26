@@ -20,10 +20,16 @@ import type {
 } from '../knowledge/okf.js';
 import type { SubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
+import type {
+  MatchedExcerptMessage,
+  MatchedToolMessage,
+} from '../runtime/history-message-search.js';
+import type { FileBackedEntry } from '../runtime/history-records.js';
 import type { WorkSources } from '../runtime/source-lineage-read.js';
 import type { ReadTranscriptInput } from '../runtime/worker-transcript-reading.js';
 import type { VaultStep } from '../vault/vault-steps.js';
 import type { WorkspaceClosureCoreRecords } from '../workspace-deletion-evidence.js';
+import type { ContentOwner } from './content-body.js';
 import type { SealDataRootBackupInput } from './data-root-backup.js';
 import type { CaptureDataRootInput } from './data-root-capture.js';
 import type {
@@ -598,6 +604,31 @@ export type FileWorkerRequest =
       readonly id: number;
       readonly kind: 'subscription-account';
       readonly step: SubscriptionAccountStep;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'match-history-items';
+      readonly dataRoot: string;
+      readonly owner: ContentOwner;
+      readonly query: string;
+      readonly entries: readonly FileBackedEntry[];
+      readonly projection: 'excerpt' | 'tool';
+      readonly excludeTurnId?: string | undefined;
+      readonly maxTextBytes?: number | undefined;
+      readonly limit?: number | undefined;
+    };
+
+/** One file-backed message matched and projected inside the file worker. */
+export type FileWorkerMatchedHistoryItem =
+  | {
+      readonly index: number;
+      readonly kind: 'excerpt';
+      readonly match: MatchedExcerptMessage;
+    }
+  | {
+      readonly index: number;
+      readonly kind: 'tool';
+      readonly match: MatchedToolMessage;
     };
 
 /** Where one export of a Workspace is, whether or not it has its place yet. */

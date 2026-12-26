@@ -4,7 +4,7 @@ import {
   readSourcesOpenToEveryMember,
   type WorkSources,
 } from '../runtime/source-lineage-read.js';
-import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
+import { getThreadAudience, type WorkspaceHistoryScope } from '../runtime/work-history.js';
 import { fileWorkerReadNotebookOrigins } from '../storage/file-worker-client.js';
 import type { NotebookComparison, NotebookIdentity } from './notebook-origins.js';
 
@@ -45,6 +45,22 @@ async function areOpen(
         text.turnIds.every((id) => turnIds.has(id)) &&
         text.itemIds.every((id) => itemIds.has(id)))
   );
+}
+
+/**
+ * Single audience decision for whether Server Knowledge may enter an answer or overview for a
+ * Workspace query context. Server Knowledge requires deployment administrator authority and never
+ * enters a shared Workspace Thread whose readers can include non-administrators.
+ */
+export async function mayReadServerKnowledgeForThread(
+  scope: WorkspaceHistoryScope,
+  outputThreadId: string | null
+): Promise<boolean> {
+  if (scope.caller.kind !== 'core' && !scope.caller.isDeploymentAdministrator) return false;
+  if (outputThreadId === null) return true;
+  const audience = await getThreadAudience(scope, outputThreadId);
+  if (!audience || audience.thread.visibility !== 'private') return false;
+  return scope.caller.kind === 'core' || audience.thread.privateOwnerUserId === scope.caller.userId;
 }
 
 /**

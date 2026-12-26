@@ -50,3 +50,23 @@ test('a known second writer passes, and its entry goes away with it', () => {
   assert.equal(repaired.status, 0, repaired.stderr);
   assert.deepEqual(repaired.baseline, {});
 });
+
+test('a missing owner path fails when owner paths are verified', () => {
+  const result = check({ 'auth/a.ts': 'export const ok = 1;\n' }, {}, '--check-owners');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /missing owner path for native-database/);
+});
+
+test('a baseline file path that does not exist fails, and --update removes it', () => {
+  const stale = { 'storage/moved-away.ts': { 'native-database': 1 } };
+  const files = { 'auth/a.ts': 'export const ok = 1;\n' };
+  const red = check(files, stale);
+  assert.equal(red.status, 1);
+  assert.match(
+    red.stderr,
+    /apps\/nanocore\/src\/storage\/moved-away\.ts: baseline path does not exist/
+  );
+  const updated = check(files, stale, '--update');
+  assert.equal(updated.status, 0, updated.stderr);
+  assert.deepEqual(updated.baseline, {});
+});

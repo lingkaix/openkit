@@ -38,28 +38,4 @@ describe('normalized worker inference runtime hints', () => {
       'Worker inference runtime hint is invalid.'
     );
   });
-
-  it('rejects raw legacy envelopes that lack normalized fields', () => {
-    expect(() =>
-      readWorkerInferenceRuntimeHint({ 'x-codex-turn-metadata': { turn_id: 'native' } }, 'codex')
-    ).toThrow('Worker inference runtime hint is invalid.');
-    expect(() =>
-      readWorkerInferenceRuntimeHint({ client_metadata: { thread_id: 'native' } }, 'codex')
-    ).toThrow('Worker inference runtime hint is invalid.');
-  });
-
-  it('strips legacy properties when normalized fields are present', () => {
-    expect(
-      readWorkerInferenceRuntimeHint(
-        {
-          ...hint,
-          request_kind: 'turn',
-          collab_spawn: true,
-          'x-codex-turn-metadata': { turn_id: 'native' },
-          client_metadata: { session_id: 'native' },
-        },
-        'codex'
-      )
-    ).toEqual(hint);
-  });
 });

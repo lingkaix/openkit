@@ -148,7 +148,11 @@ export type HostNativeHandle =
 export type HostResponse =
   | { readonly id: number; readonly ok: true; readonly result: Record<string, unknown> }
   | {
-      readonly error: { readonly code: HostErrorCode; readonly message: string };
+      readonly error: {
+        readonly code: HostErrorCode;
+        readonly message: string;
+        readonly skillIndex?: number;
+      };
       readonly id: number | null;
       readonly ok: false;
     };

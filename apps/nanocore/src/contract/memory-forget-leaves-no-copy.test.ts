@@ -1,6 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -10,8 +9,10 @@ import {
   disposeCores,
   ok,
   type Person,
+  readLiveFile,
   seedTeam,
   startCore,
+  walkLiveTree,
 } from '../test-support/core-process.js';
 import { page } from '../test-support/workspace-content.js';
 
@@ -56,10 +57,10 @@ afterAll(disposeCores);
 async function copiesOf(workspaceId: string, words: string): Promise<string[]> {
   const found: string[] = [];
   const root = join(core.dataRoot, 'workspaces', workspaceId);
-  for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
-    if (!entry.isFile()) continue;
-    const path = join(entry.parentPath, entry.name);
-    if ((await readFile(path, 'latin1')).includes(words)) found.push(path.slice(root.length + 1));
+  for (const entry of await walkLiveTree(root)) {
+    if (entry.kind !== 'file') continue;
+    if ((await readLiveFile(entry.path, 'latin1'))?.includes(words))
+      found.push(entry.path.slice(root.length + 1));
   }
   const { exportId } = ok(
     await core.call('workspace.export', { workspaceId }, team.administrator.session)

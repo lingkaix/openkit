@@ -112,6 +112,7 @@ export { LogicalModelRoutesExhaustedError } from './gateway-execution.js';
 
 import { parseUsage, publicGatewayUsage } from './gateway-usage.js';
 import {
+  collectEmptyShippedReasons,
   type LogicalModelSupply,
   type ResolvedLogicalModel,
   resolveEffectiveModelMetadata,
@@ -1376,6 +1377,19 @@ function asWorkerInferenceError(error: unknown): Response {
   }
 
   if (error instanceof WorkerControlGatewayError) {
+    if (error.status === 503) {
+      return Response.json(
+        {
+          error: {
+            code: 'worker_inference_unavailable',
+            message:
+              'OpenKit could not check the access of this Worker right now. Try the request again.',
+            type: 'service_unavailable',
+          },
+        },
+        { status: 503 }
+      );
+    }
     return Response.json(
       {
         error: {
@@ -2600,6 +2614,11 @@ export function registerWorkerInferenceRoutes({
                 await execution.assertAuthority?.();
                 await assertAuthority(rawSignal);
               };
+              // The limits that this Turn started with, else those of the present contract.
+              const contractContext =
+                route.modelParameters?.contextWindow ?? logicalModel.contract?.context;
+              const contractOutput =
+                route.modelParameters?.maxOutputTokens ?? logicalModel.contract?.output;
               const dispatchContext: LLMGatewayDispatchContext = {
                 openkitGatewayDispatch: 'worker_inference',
                 capture: captureForCall(durableCall, corr, attempt),
@@ -2617,6 +2636,11 @@ export function registerWorkerInferenceRoutes({
                 },
                 ...(subscriptionModels ? { models: subscriptionModels } : {}),
                 transport: {
+                  ...(contractOutput != null &&
+                  contractContext != null &&
+                  contractOutput < contractContext
+                    ? { contractOutputTokens: contractOutput }
+                    : {}),
                   finalRequestAdmission: async (final) => {
                     try {
                       admitModelRequest({
@@ -2624,8 +2648,7 @@ export function registerWorkerInferenceRoutes({
                         continuity: final.codexTurnState,
                         contextWindowTokens: Math.min(
                           final.contextWindowTokens,
-                          route.modelParameters?.contextWindow ?? Infinity,
-                          logicalModel.contract?.context ?? Infinity
+                          contractContext ?? Infinity
                         ),
                         outputReserveTokens: final.outputReserveTokens,
                       });
@@ -3221,8 +3244,14 @@ export async function dispatchLogicalModel<T>(input: {
     }
   };
 
+  const emptyShippedReasons = collectEmptyShippedReasons(
+    input.logicalModel,
+    input.isLogicalModelAllowed
+  );
   return executeGatewayPlan({
     logicalModelId: input.logicalModel.id,
+    emptyUnavailableDetail:
+      emptyShippedReasons.length > 0 ? emptyShippedReasons.join(' ') : undefined,
     selections: async (execution) => {
       const assertSelectionWindow = async (selections: readonly GatewaySelection[]) => {
         execution.signal.throwIfAborted();

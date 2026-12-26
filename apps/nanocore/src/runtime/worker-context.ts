@@ -397,7 +397,7 @@ export async function readerOf(
     threadId
   );
   return withWorkerWorkspaceMembership(
-    { dataRoot },
+    owner,
     {
       ...person,
       ...authors,
@@ -406,7 +406,7 @@ export async function readerOf(
     async () => {
       const userId = responsibleUserIdForActor(triggerActor);
       const has = currentSchedulerAdmissionWorkspaceAuthority(
-        { dataRoot },
+        owner,
         authority,
         'thread.read',
         true

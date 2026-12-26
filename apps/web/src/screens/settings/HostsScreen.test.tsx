@@ -154,18 +154,24 @@ describe('What an administrator sees of the Hosts', () => {
     expect(operations['nanohost.fence-read']).not.toHaveBeenCalled();
   });
 
-  it('enrolls the first Host, and says which one it was and what is still to do', async () => {
+  it('enrolls the first Host after the administrator types its configured name, and says what is still to do', async () => {
     const operations = show({
       tokens: [],
       'nanohost.enroll': vi.fn(async () => ({ identityId: 'host-1', targetSlot: 'A' })),
     });
     expect(await screen.findByText('No Host is enrolled')).toBeInTheDocument();
     await press('Enroll a Host');
+    const dialog = screen.getByRole('dialog', { name: 'Enroll the Host?' });
+    const nameInput = within(dialog).getByRole('textbox', { name: 'Name of the Host' });
+    expect(nameInput).toHaveValue('');
+    expect(within(dialog).getByRole('button', { name: 'Enroll the Host' })).toBeDisabled();
+    await userEvent.type(nameInput, 'host-1');
     await press('Enroll the Host');
     expect(await screen.findByText(/^NanoCore enrolled host-1/)).toHaveTextContent(
       'Start openkit-nanohost.service on its machine.'
     );
     expect(operations['nanohost.enroll']).toHaveBeenCalledExactlyOnceWith({
+      hostId: 'host-1',
       targetSlot: 'A',
       expiresAt: expect.any(String),
     });
@@ -299,6 +305,7 @@ describe('The Tokens of the configured Host', () => {
       'start openkit-nanohost.service on its machine'
     );
     const [input] = operations['nanohost.token-issue']!.mock.calls[0]!;
+    expect(input.hostId).toBe('host-1');
     expect(input.targetSlot).toBe('B');
     expect(Math.round((Date.parse(input.expiresAt) - Date.now()) / DAY_MS)).toBe(90);
     expect(operations['credential.list']).toHaveBeenCalledTimes(2);
@@ -370,7 +377,7 @@ describe('The Tokens of the configured Host', () => {
     expect(screen.queryByRole('button', { name: 'Keep the old Token' })).not.toBeInTheDocument();
   });
 
-  it('reads the Tokens again after a sign-out that failed half way, and does not offer to send it again', async () => {
+  it('reads the Tokens again after a sign-out that failed half way, and lets the administrator send sign-out again to finish', async () => {
     const ended = token(1, { status: 'revoked', revokedAt: inDays(0) });
     const list = (record: NanoHostTransportTokenRecord) => ({
       canManageServerCredentials: true,
@@ -381,15 +388,46 @@ describe('The Tokens of the configured Host', () => {
         .fn()
         .mockResolvedValueOnce(list(token(1)))
         .mockResolvedValue(list(ended)),
-      'nanohost.decommission': vi.fn().mockRejectedValue(new ApiCallError(500, 'failed')),
+      'nanohost.decommission': vi
+        .fn()
+        .mockRejectedValueOnce(new ApiCallError(500, 'failed'))
+        .mockResolvedValueOnce({
+          identityId: 'host-1',
+          revokedTokenCount: 1,
+          status: 'decommissioned',
+        }),
     });
     await press('Sign out');
     await press('Sign the Host out');
     expect(
-      await screen.findByText(/^Nobody can say yet whether NanoCore did this/)
-    ).toHaveTextContent('its credential files can still be there');
+      await screen.findByText(/^Nobody can say yet whether NanoCore finished signing this Host out/)
+    ).toHaveTextContent('Send sign-out again');
     expect(await screen.findByText(/^Ended .* never used$/)).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /again$/ })?.textContent).toBe('Read again');
-    expect(operations['nanohost.decommission']).toHaveBeenCalledTimes(1);
+    await press('Send sign-out again');
+    expect(await screen.findByText(/^This Host is signed out\./)).toHaveTextContent(
+      'NanoCore ended 1 Token and cleared both credential files.'
+    );
+    expect(operations['nanohost.decommission']).toHaveBeenCalledTimes(2);
+    expect(operations['nanohost.decommission']).toHaveBeenNthCalledWith(1, { hostId: 'host-1' });
+    expect(operations['nanohost.decommission']).toHaveBeenNthCalledWith(2, { hostId: 'host-1' });
+  });
+
+  it('treats nanohost_host_mismatch as a refusal and offers no retry button for that card', async () => {
+    const mismatchMessage =
+      'This request names another NanoHost than the one that Core is configured for, so nothing was changed. Compare it with the Host status or, before the first connection, with nanohost.identityId in the server configuration, then send the request for that Host.';
+    const operations = show({
+      'nanohost.decommission': vi
+        .fn()
+        .mockRejectedValue(
+          new ApiCallError(409, mismatchMessage, { code: 'nanohost_host_mismatch' })
+        ),
+    });
+    await press('Sign out');
+    await press('Sign the Host out');
+    expect(await screen.findByText(mismatchMessage)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Send sign-out again' })).not.toBeInTheDocument();
+    expect(operations['nanohost.decommission']).toHaveBeenCalledExactlyOnceWith({
+      hostId: 'host-1',
+    });
   });
 });
