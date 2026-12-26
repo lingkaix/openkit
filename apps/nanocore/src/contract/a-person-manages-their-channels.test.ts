@@ -480,6 +480,13 @@ describe('a change that was not finished', () => {
       const reply = await core.call('channel.list', {}, member.session);
       expect(reply.status).toBe(503);
       expect(reply.body.message).toContain('Channels are not available');
+      // A-COM-43: an unreadable configuration does not tell the program that its key ended.
+      const program = await core.send('/api/channels/program', {
+        headers: { authorization: `Bearer ${own.key}` },
+        body: '{',
+      });
+      expect(program.status).toBe(503);
+      await program.body?.cancel();
       ok(await core.call('thread.create', { workspaceId, name: 'Work' }, member.session));
       expect(core.output()).not.toContain(place);
     }

@@ -6,6 +6,7 @@ import {
   type Core,
   copyRoot,
   disposeCores,
+  neverInReplies,
   ok,
   openSession,
   type Person,
@@ -43,6 +44,7 @@ interface Deployment {
   readonly host: OutsideHost;
   readonly owner: Person;
   readonly token: string;
+  readonly programKey: string;
   readonly task: WorkerTask;
   readonly worker: WorkerTurn;
 }
@@ -52,7 +54,7 @@ interface Answer {
   readonly refusal: string;
 }
 
-const GROUPS = ['llm-gateway', 'thread', 'mcp', 'worker-mcp'];
+const GROUPS = ['llm-gateway', 'thread', 'mcp', 'worker-mcp', 'channel'];
 const QUESTION = { model: 'smart', messages: [{ role: 'user', content: 'Which harbor?' }] };
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -76,6 +78,15 @@ beforeAll(async () => {
     scope: 'workspace',
     workspaceIds: [workspaceId],
   });
+  const { key: programKey } = ok(
+    await before.call(
+      'channel.connection-add',
+      { name: 'Test', owner: { kind: 'user', id: owner.userId }, program: 'own', settings: {} },
+      owner.session
+    )
+  );
+  if (!programKey) throw new Error('Expected a key for the connection');
+  neverInReplies(programKey, 'the key of a program');
   const thread = { workspaceId, name: 'Work', visibility: 'workspace' };
   const { id: threadId } = ok(await before.call('thread.create', thread, owner.session));
   await before.stop();
@@ -86,7 +97,7 @@ beforeAll(async () => {
     });
     host.worker = (turn) => turn.start();
     const task = await startTask(core, workspaceId, owner, threadId);
-    return { core, host, owner, token, task, worker: await workerTurn(host, task) };
+    return { core, host, owner, token, programKey, task, worker: await workerTurn(host, task) };
   };
   [open, closed] = await Promise.all([deploymentWithout(), deploymentWithout(...GROUPS)]);
 });
@@ -122,6 +133,16 @@ const fromWorker = ({ status, text }: { status: number; text: string }): Answer 
 
 /** How somebody uses each entry that an administrator can turn off, and the words of its refusal. */
 const ENTRIES = {
+  'POST /api/channels/program': [
+    async ({ core, programKey }) =>
+      readAnswer(
+        await core.send('/api/channels/program', {
+          headers: { ...json, authorization: `Bearer ${programKey}` },
+          body: '{',
+        })
+      ),
+    'route_group_unavailable',
+  ],
   'GET /v1/models': [ask('/v1/models'), 'gateway_disabled'],
   'POST /v1/chat/completions': [ask('/v1/chat/completions', QUESTION), 'gateway_disabled'],
   'POST /v1/responses': [
@@ -220,6 +241,30 @@ const ENTRIES = {
 } satisfies Record<SwitchableRoute, readonly [(from: Deployment) => Promise<Answer>, string]>;
 
 describe('an entry that an administrator can turn off', () => {
+  it('accepts only the connection key before reading a program request (A-COM-43)', async () => {
+    const { core, owner, programKey, token } = open;
+    const path = '/api/channels/program';
+    const request = { headers: json, body: '{' };
+    for (const caller of [
+      {},
+      owner.session,
+      { authorization: `Bearer ${token}` },
+      { authorization: `Bearer ${programKey}x` },
+    ]) {
+      const reply = await core.send(path, request, caller);
+      expect(reply.status).toBe(401);
+      await reply.body?.cancel();
+    }
+    const bearer = { authorization: `Bearer ${programKey}` };
+    const answer = await core.request(path, request, bearer);
+    expect(answer.status).toBe(200);
+    expect(answer.body).toMatchObject({ id: null, error: { code: -32700 } });
+    const large = await core.request(path, { ...request, body: 'é'.repeat(32_769) }, bearer);
+    expect(large.status).toBe(200);
+    expect(large.body).toMatchObject({ id: null, error: { code: -32600 } });
+    expect((await core.call('channel.list', {}, bearer)).status).toBe(401);
+  });
+
   it.each(Object.entries(ENTRIES))(
     '%s serves while it is on, and refuses everybody while it is off',
     async (_, [use, code]) => {

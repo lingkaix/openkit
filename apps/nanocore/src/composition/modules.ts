@@ -9,6 +9,7 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createAgentsModule } from './agents.js';
 import { createAppUpdateModule } from './app-update.js';
 import { createAssistantModule } from './assistant.js';
+import { createChannelsModule } from './channel-program.js';
 import { createConfigModule } from './config.js';
 import { createConversationsModule } from './conversations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -124,6 +125,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     execution,
     createLightAppsModule(services, actions),
     createConfigModule(services),
+    createChannelsModule(services),
     appUpdate,
     createDiagnosticsModule(services, gateway, hosts, appUpdate),
     createEvaluationModule(services),
