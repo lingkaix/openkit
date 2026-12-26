@@ -19,13 +19,13 @@ import { afterAll, describe, expect, it } from 'vitest';
 import {
   configuredCorePorts,
   disposeCores,
-  freePort,
   ok,
   openSession,
   setUpAdministrator,
   startCore,
   startEmptyDeployment,
 } from '../test-support/core-process.js';
+import { reserveHostPort } from '../test-support/host-port.js';
 import { serverStoragePath } from './fs-layout.js';
 
 afterAll(disposeCores);
@@ -46,7 +46,7 @@ function damageTablePage(path: string, table: string): void {
 async function writeNanoHostConfig(
   dataRoot: string
 ): Promise<{ readonly port: number; readonly slots: string }> {
-  const port = await freePort(await configuredCorePorts(dataRoot));
+  const port = await reserveHostPort(await configuredCorePorts(dataRoot));
   const slots = join(dirname(dataRoot), 'host-credentials');
   await mkdir(slots, { recursive: true });
   const { deploymentId } = JSON.parse(

@@ -20,6 +20,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { reportEnvironment, reportOfProcess, testBuildDirectory } from './coverage-reports.js';
+import { releaseHostPorts } from './host-port.js';
 
 /** Vitest is present for NanoCore cases. Browser e2e loads this helper without the Vitest runner. */
 const vitest = await import('vitest')
@@ -303,6 +304,7 @@ export async function disposeCores(): Promise<void> {
   try {
     await stopCores();
   } finally {
+    releaseHostPorts();
     await Promise.all([...roots].map((root) => rm(root, { recursive: true, force: true })));
     roots.clear();
   }
