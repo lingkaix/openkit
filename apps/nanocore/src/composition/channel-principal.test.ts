@@ -56,6 +56,17 @@ function token(id: string, route: Channel = channel): OpenKitAccessTokenRecord {
 const first = token('first');
 
 describe('Channel principal selection before admission', () => {
+  it('keeps the registered principal_ref_json.channel.ends digest for both confirmed ends', () => {
+    // Literal V1 values computed independently from sorted compact JSON, not by the issuer.
+    expect(channelBinding(channel, connection).ends).toBe(
+      'sha256:d2861c550cb1104d691473dd09633b413deaa0f6aa95540225f6e027fcc3650e'
+    );
+    const inbox: Channel = { ...channel, inside: { kind: 'inbox', workspaces: null } };
+    expect(channelBinding(inbox, connection).ends).toBe(
+      'sha256:15ad5a8404ed307d40ef1f265bbb84e582c79ab0b55df7fc0d16c7bad6e4ae82'
+    );
+  });
+
   it('uses the confirmed ends, not the label or a coincidental owner and scope', () => {
     expect(channelActor(channel, { ...connection, name: 'renamed' }, at, [first], now)).toEqual({
       kind: 'token',
