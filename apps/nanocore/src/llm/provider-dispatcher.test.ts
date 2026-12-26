@@ -508,17 +508,20 @@ describe('LLMGatewayProviderDispatcher pi-ai routing', () => {
   ])(
     'replays the exact pinned Codex compaction request at real Gateway admission: $declarations codex=$codex',
     async ({ declarations, codex }) => {
-      const request = JSON.parse(
+      const rawRequest = JSON.parse(
         readFileSync(new URL('./codex-compaction-request.json', import.meta.url), 'utf8')
       ) as OpenAICompatibleResponsesRequest;
-      if (declarations === 'absent') request.input = (request.input as unknown[]).slice(1);
+      const request: OpenAICompatibleResponsesRequest =
+        declarations === 'absent'
+          ? { ...rawRequest, input: (rawRequest.input as unknown[]).slice(1) }
+          : rawRequest;
       const stock = codex ? openaiCodexProvider() : openaiProvider();
       const models = createModels();
       models.setProvider(stock);
       const template = models
         .getModels()
         .find((model) => model.api === (codex ? 'openai-codex-responses' : 'openai-responses'))!;
-      models.setProvider({ ...stock, models: [{ ...template, id: request.model }] });
+      models.setProvider({ ...stock, getModels: () => [{ ...template, id: request.model }] });
       const client = new PiAiGatewayClient({ models });
       const dispatcher = new LLMGatewayProviderDispatcher({ piAiClient: client });
       const provider = piProviderConfig({
@@ -812,7 +815,7 @@ describe('LLMGatewayProviderDispatcher pi-ai routing', () => {
        * @param request Responses request.
        * @returns OpenAI-compatible Responses payload.
        */
-      public async createResponses(
+      public override async createResponses(
         _provider: ResolvedLLMProviderConfig,
         request: OpenAICompatibleResponsesRequest
       ): Promise<OpenAICompatibleResponsesResponse> {
@@ -1164,7 +1167,11 @@ describe('LLMGatewayProviderDispatcher Codex chat bridge admission', () => {
       models: [{ id: 'gpt-5.6-sol' }],
     });
     const pairModels = createModels();
-    pairModels.setProvider({ ...faux.provider, baseUrl: openaiCodexProvider().baseUrl });
+    const codexBaseUrl = openaiCodexProvider().baseUrl;
+    pairModels.setProvider({
+      ...faux.provider,
+      ...(codexBaseUrl !== undefined ? { baseUrl: codexBaseUrl } : {}),
+    });
     faux.setResponses([fauxAssistantMessage('Codex admitted.')]);
     return { faux, pairModels };
   }
@@ -1456,7 +1463,9 @@ describe('Responses-native Chat function round trip', () => {
             },
             { onUsage }
           ),
-          (state) => states.push(state)
+          (state) => {
+            states.push(state);
+          }
         );
       },
     });

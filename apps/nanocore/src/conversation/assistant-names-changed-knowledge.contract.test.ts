@@ -257,6 +257,7 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
       return {
         change: () => maskPage('lantern'),
         pages: [{ ...lantern, state: 'withdrawn' }],
+        overviewWithdrawn: true,
       };
     },
     'the conversation that the page rests on was closed': async () => {
@@ -272,6 +273,7 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
       return {
         change: () => restrictThread(core, workspaceId, owner, { target: source, readers: [] }),
         pages: [{ ...lantern, state: 'withdrawn' }],
+        overviewWithdrawn: true,
       };
     },
     'the person forgot the page of their Memory': async () => {
@@ -293,6 +295,7 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
       return {
         change,
         pages: [{ ...gone, pageId }],
+        overviewWithdrawn: true,
       };
     },
     'the page has another text': async () => {
@@ -323,7 +326,11 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
   };
 
   it.each(Object.entries(cases))('%s', async (_name, arrange) => {
-    const { change, pages } = await arrange();
+    const { change, pages, overviewWithdrawn } = (await arrange()) as {
+      change: () => Promise<unknown>;
+      pages: { notebook: string; pageId: string; state: string }[];
+      overviewWithdrawn?: boolean;
+    };
     const before = await say('Say it again.', 'As I said.');
     expect(toldOf(before.seen)).toBeNull();
     await change();
@@ -337,8 +344,17 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
     });
     expect(ok(next.response).turn.status).toBe('completed');
     expect(next.seen).toContain(ANSWER);
+    // An intervening Turn also saw the page in its per-Turn navigation overview, so masking,
+    // forgetting, or closing marks both answers withdrawn, while edits and ordinary deletion mark
+    // only the answer that read the page directly.
+    const expectedNextAnswers = overviewWithdrawn
+      ? [
+          { answerBeginsWith: 'As I said.', pages },
+          { answerBeginsWith: ANSWER, pages },
+        ]
+      : [{ answerBeginsWith: ANSWER, pages }];
     expect(toldOf(next.seen)).toMatchObject({
-      answers: [{ answerBeginsWith: ANSWER, pages }],
+      answers: expectedNextAnswers,
       isComplete: true,
     });
     const answer = { text: ANSWER, knowledge: { pages } };
@@ -351,7 +367,7 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
     const later = await say('Go on.', 'Done.');
     expect(toldOf(later.seen).answers).toMatchObject([
       { answerBeginsWith: 'I look again.', pages },
-      { answerBeginsWith: ANSWER, pages },
+      ...expectedNextAnswers,
     ]);
     expect(await publishedWith(MARKER)).toHaveLength(1);
   });
@@ -873,6 +889,10 @@ it('tells the model when a Server Knowledge page behind an earlier Turn changed 
   const afterMask = await askAdmin('And after masking?', 'Noted.');
   expect(toldOf(afterMask.seen)).toMatchObject({
     answers: [
+      {
+        answerBeginsWith: 'Checking again.',
+        pages: [{ notebook: 'server', pageId: 'server-lantern', state: 'withdrawn' }],
+      },
       {
         answerBeginsWith: ANSWER,
         pages: [{ notebook: 'server', pageId: 'server-lantern', state: 'withdrawn' }],

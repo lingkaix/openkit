@@ -74,7 +74,10 @@ async function listDecommissionAudits(core: Core, session: { readonly cookie?: s
   );
 }
 
-async function listNanoHostTokens(core: Core, session: { readonly cookie?: string }) {
+async function listNanoHostTokens(
+  core: Core,
+  session: { readonly cookie?: string }
+): Promise<Record<string, unknown>[]> {
   const { items } = ok(await core.call('credential.list', {}, session));
   return items
     .filter((item: { readonly kind: string }) => item.kind === 'nanohost-transport')

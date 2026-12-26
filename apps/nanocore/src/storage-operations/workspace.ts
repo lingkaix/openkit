@@ -907,7 +907,7 @@ function projectWorkspaceInTx(
             compareCodeUnits(right.updatedAt, left.updatedAt) || compareCodeUnits(left.id, right.id)
         );
 
-        const turnRows = [];
+        const turnRows: ReturnType<typeof listTurnRows> = [];
         let afterOrder = -1;
         for (;;) {
           const page = listTurnRows(tx, owner, thread.id, afterOrder, 128);

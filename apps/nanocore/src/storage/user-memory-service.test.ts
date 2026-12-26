@@ -76,8 +76,10 @@ function makeUserContext(
     actor,
     actorRef,
     caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+    modelRole: null,
+    scope: { kind: 'server' },
     delivery,
-    requestId: randomUUID(),
+    publicRequestId: randomUUID(),
     signal: new AbortController().signal,
   };
 }

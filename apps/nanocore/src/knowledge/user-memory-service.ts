@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  type HumanAttentionRow,
   KNOWLEDGE_NOTEBOOK_DIFF_TEXT_LIMIT_BYTES,
   MEMORY_OPERATION_DEFINITIONS,
   MemoryNotebookReviewSchema,
@@ -11,13 +12,17 @@ import {
 import {
   type ActorRef,
   compareCodeUnits,
+  ItemIdSchema,
   KnowledgeContentReferenceSchema,
   type KnowledgeNotebookAdmission,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { STORAGE_LIMITS } from '@openkit/storage';
 import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
+import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
+import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
   type AdmittedOperationContext,
@@ -30,6 +35,7 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
+import { readOpenSources } from '../runtime/source-lineage-read.js';
 import { findPrivateConversationHead, workspaceHistory } from '../runtime/work-history.js';
 import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
@@ -105,6 +111,11 @@ import {
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
 } from './okf.js';
+import type { SourceRegistrationContext } from './pending-tells.js';
+import {
+  buildProposalAttentionRows,
+  isExternalNotebookStoreDamaged,
+} from './proposal-attention.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
 import {
   decodeSourcePointer,
@@ -216,9 +227,12 @@ function memoryPageFactsFromParsed(path: string, content: string, document: OkfD
   const sources = extractOkfSourceReferences(document);
   if (
     !sources ||
-    sources.some(
-      (reference) => !resolveRegisteredKnowledgeSourceReference(reference, new Map()).targetId
-    )
+    sources.some((reference) => {
+      if (reference.startsWith('item:')) {
+        return !ItemIdSchema.safeParse(reference.slice('item:'.length)).success;
+      }
+      return !resolveRegisteredKnowledgeSourceReference(reference, new Map()).targetId;
+    })
   ) {
     return null;
   }
@@ -441,17 +455,84 @@ const admitUserPageSources = (
   pointers: ReadonlyMap<string, SourcePointer>
 ) => admitMemoryPageSources(files, digestsOf(pointers));
 
+/**
+ * Resolves which `item:<id>` citations mentioned in Memory candidate pages or commit references
+ * belong to a readable personal-Workspace conversation of `userId`.
+ */
+async function resolveAllowedUserMemoryItemIdsAsync(
+  dataRoot: string,
+  userId: string,
+  caller: StorageCaller,
+  candidateFiles: Readonly<Record<string, string>>,
+  extraReferences: readonly string[] = [],
+  signal?: AbortSignal
+): Promise<readonly string[]> {
+  const itemIds = new Set<string>();
+  const pattern = /\bitem:(it_[A-Za-z0-9_-]+)/g;
+  for (const [path, content] of Object.entries(candidateFiles)) {
+    if (path.startsWith('@sources/')) continue;
+    for (const match of content.matchAll(pattern)) {
+      if (match[1]) itemIds.add(match[1]);
+    }
+  }
+  for (const ref of extraReferences) {
+    if (ref.startsWith('item:')) itemIds.add(ref.slice('item:'.length));
+  }
+  if (itemIds.size === 0) return [];
+  const personalWorkspaceId =
+    resolveWorkspaceAuthoritySnapshot(dataRoot)?.users[userId]?.personalWorkspaceId ??
+    (
+      await readCoreAuthorityOffMain(dataRoot, {
+        dataRoot,
+        mode: 'none',
+        extraUserIds: [userId],
+      })
+    ).authority.users[userId]?.personalWorkspaceId;
+  if (!personalWorkspaceId) return [];
+  const open = await readOpenSources(
+    { ...workspaceHistory(dataRoot, personalWorkspaceId, caller), signal },
+    null,
+    { threadIds: [], turnIds: [], itemIds: [...itemIds] }
+  );
+  return open.itemIds;
+}
+
 /** Checks all pages of a candidate in the file worker. @throws NotebookError when one is not valid. */
 async function validateMemoryCandidate(input: {
+  readonly dataRoot: string;
   readonly userId: string;
+  readonly caller: StorageCaller;
   readonly loaded: { readonly knowledgeBaseId: string; readonly scopeSchemaText: string };
   readonly baseFiles: Readonly<Record<string, string>>;
   readonly candidateFiles: Readonly<Record<string, string>>;
   readonly pointers: ReadonlyMap<string, SourcePointer>;
+  readonly allowedItemIds?: readonly string[] | undefined;
   readonly suppressedPageIds?: readonly string[] | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<FileWorkerNotebookValidation> {
-  const { userId, loaded, baseFiles, candidateFiles, pointers, suppressedPageIds, signal } = input;
+  const {
+    dataRoot,
+    userId,
+    caller,
+    loaded,
+    baseFiles,
+    candidateFiles,
+    pointers,
+    suppressedPageIds,
+    signal,
+  } = input;
+  const allowedItemIds =
+    input.allowedItemIds ??
+    (await resolveAllowedUserMemoryItemIdsAsync(
+      dataRoot,
+      userId,
+      caller,
+      Object.fromEntries(
+        Object.entries(candidateFiles).filter(([path, content]) => baseFiles[path] !== content)
+      ),
+      [],
+      signal
+    ));
   const validation = await fileWorkerValidateMemoryCandidate(
     {
       userId,
@@ -460,6 +541,7 @@ async function validateMemoryCandidate(input: {
       candidateFiles,
       scopeSchemaText: loaded.scopeSchemaText,
       sourceDigests: digestsOf(pointers),
+      ...(allowedItemIds.length > 0 ? { allowedItemIds } : {}),
       ...(suppressedPageIds?.length ? { suppressedPageIds } : {}),
     },
     signal
@@ -471,7 +553,9 @@ async function validateMemoryCandidate(input: {
         ? 'review_required'
         : 'invalid_request',
       undefined,
-      validation.errors.map(({ code }) => code)
+      validation.errors.flatMap(({ code, target }) =>
+        code === 'source_not_available' && target ? [code, target] : [code]
+      )
     );
   }
   return validation;
@@ -593,7 +677,7 @@ function isProtectedMemoryPage(
  * Loads an initialized User Memory scope asynchronously (without ever creating one).
  * Returns `null` when User Memory has never been initialized; throws `recovery_required` if lost.
  */
-async function loadExistingUserMemoryAsync(
+export async function loadExistingUserMemoryAsync(
   dataRoot: string,
   userId: string,
   caller: StorageCaller,
@@ -1038,13 +1122,29 @@ async function validateUserProposalCandidateAsync(input: {
   const availableDigests = new Map<string, string | null>(
     [...pointers.values()].map(({ source }) => [source.id, source.contentDigest])
   );
+  const changedPages = filesAt(candidateFiles, changedPaths);
+  const allowedItemIds = await resolveAllowedUserMemoryItemIdsAsync(
+    dataRoot,
+    userId,
+    caller,
+    changedPages,
+    sourceReferences,
+    signal
+  );
+  const allowedItemSet = new Set(allowedItemIds);
   for (const reference of sourceReferences) {
+    if (reference.startsWith('item:')) {
+      const itemId = reference.slice('item:'.length);
+      if (!ItemIdSchema.safeParse(itemId).success || !allowedItemSet.has(itemId)) {
+        throw new NotebookError('invalid_request', undefined, ['source_not_available', reference]);
+      }
+      continue;
+    }
     const resolved = resolveRegisteredKnowledgeSourceReference(reference, availableDigests);
     if (!resolved.targetId || !resolved.resolved || !pointers.has(resolved.targetId)) {
       throw new NotebookError('invalid_request');
     }
   }
-  const changedPages = filesAt(candidateFiles, changedPaths);
   if (citesForgottenSourceFromSuppressions(activeSuppressions, changedPages, pointers)) {
     throw new NotebookError('invalid_request', undefined, ['source_not_available']);
   }
@@ -1058,11 +1158,14 @@ async function validateUserProposalCandidateAsync(input: {
     ...new Set([...activeSuppressions.suppressedPageIds, ...(extraSuppressedPageIds ?? [])]),
   ];
   await validateMemoryCandidate({
+    dataRoot,
     userId,
+    caller,
     loaded,
     baseFiles,
     candidateFiles,
     pointers,
+    allowedItemIds,
     suppressedPageIds,
     signal,
   });
@@ -1105,6 +1208,7 @@ function projectUserProposalDecisionResponse(
  * Audit, and 7-day receipt in one off-Main `user.sqlite` transaction, then syncs the Proposal ref.
  */
 export async function draftUserMemoryProposalAsync(input: {
+  readonly recheckAdmission?: AdmittedOperationContext['recheckAdmission'];
   readonly dataRoot: string;
   readonly userId: string;
   readonly caller: StorageCaller;
@@ -1298,6 +1402,7 @@ export async function draftUserMemoryProposalAsync(input: {
     });
     await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), signal);
 
+    await input.recheckAdmission?.();
     const committed = await getCoreStorageClient(dataRoot).write(
       target,
       userNotebookStorageOperations.ops.draftProposal,
@@ -1516,7 +1621,9 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
       throw new NotebookError('invalid_request', undefined, ['source_not_available']);
     }
     const validation = await validateMemoryCandidate({
+      dataRoot,
       userId,
+      caller: context.caller,
       loaded,
       baseFiles: headFiles,
       candidateFiles,
@@ -1552,7 +1659,6 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
     });
     await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), context.signal);
     await input.beforeCommit?.();
-    delegation?.assertCurrent();
 
     const resource = `knowledge-notebook:${candidateRevision}`;
     const admission: KnowledgeNotebookAdmission = {
@@ -1587,6 +1693,8 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
       })
     );
 
+    if (delegation) await context.recheckAdmission?.();
+    delegation?.assertCurrent();
     const committed = await getCoreStorageClient(dataRoot).write(
       target,
       publish,
@@ -1681,6 +1789,7 @@ export async function proposeMaintainedMemory(
   });
   const { proposalId, versionNumber, candidateRevision } = await draftUserMemoryProposalAsync({
     ...edit,
+    recheckAdmission: context.recheckAdmission,
     dataRoot,
     caller,
     producer,
@@ -2252,7 +2361,9 @@ export function createUserMemoryOperationImplementations(dependencies: {
             { actor: producer, previousContent: null }
           );
           await validateMemoryCandidate({
+            dataRoot,
             userId,
+            caller: context.caller,
             loaded: { knowledgeBaseId, scopeSchemaText },
             baseFiles: { 'index.md': DEFAULT_NOTEBOOK_INDEX },
             candidateFiles: { 'index.md': DEFAULT_NOTEBOOK_INDEX, [path]: normalized },
@@ -2404,7 +2515,8 @@ export function createUserMemoryOperationImplementations(dependencies: {
       }
     },
 
-    'memory.source.register': async (input, context) => {
+    'memory.source.register': async (input, context: SourceRegistrationContext) => {
+      const { busyTell } = context;
       try {
         const userId = requireSelfUserId(context);
         const ownerScope = { kind: 'user' as const, userId };
@@ -2415,12 +2527,13 @@ export function createUserMemoryOperationImplementations(dependencies: {
         const contentDigest = sha256Digest(rawBytes);
         const sourceId = deriveKnowledgeSourceId(`user:${userId}`, input.requestId);
         const semanticInput: Record<string, unknown> = {
+          ...(busyTell && { busyTell }),
           kind: input.kind,
           title: input.title,
           contentDigest,
         };
 
-        return await withUserMemoryGate(dataRoot, userId, async (gateAdmission) => {
+        const capture = async (gateAdmission: UserMemoryWriteAdmission) => {
           const memoryRoot = userMemoryRoot(dataRoot, userId);
           const dirExists = await pathExists(memoryRoot, context.signal);
           if (!dirExists) {
@@ -2541,6 +2654,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
             updatedAt: now,
           };
           const pointerContent = serializeSourcePointer({
+            ...(busyTell && { summary: JSON.stringify(busyTell.references) }),
             ownerScope,
             knowledgeBaseId: loaded.knowledgeBaseId,
             scopeSchemaText: loaded.scopeSchemaText,
@@ -2552,7 +2666,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
               sourceKind: 'document',
               uri: null,
               capturedAt: now,
-              captureChannel: 'knowledge.source.register',
+              captureChannel: busyTell?.command ?? 'knowledge.source.register',
               originatingThreadId: null,
               originatingTurnId: null,
               originatingFileId: null,
@@ -2569,11 +2683,13 @@ export function createUserMemoryOperationImplementations(dependencies: {
               inputDigest,
             },
             sourceReferences: [],
-            externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
-              loaded.notebook,
-              loaded.notebookRevision,
-              { actorRef: producer, ingress: context.ingress }
-            ),
+            externallyInfluenced:
+              context.toldFromInfluencedTurn ||
+              (await resolveInheritedNotebookInfluenceAsync(
+                loaded.notebook,
+                loaded.notebookRevision,
+                { actorRef: producer, ingress: context.ingress }
+              )),
           };
           const candidateRevision = await loaded.notebook.prepareSourcePointersAsync({
             baseRevision: loaded.notebookRevision,
@@ -2611,6 +2727,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
                 requestId: input.requestId,
                 actor: producer,
                 ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+                ...(context.authentication ? { authentication: context.authentication } : {}),
                 category: 'knowledge',
                 action,
                 resource,
@@ -2655,7 +2772,10 @@ export function createUserMemoryOperationImplementations(dependencies: {
           return MEMORY_OPERATION_DEFINITIONS['memory.source.register'].outputSchema.parse({
             source: { ...sourceMetadata, ownerScope, kind: 'document' },
           });
-        });
+        };
+        return await (busyTell
+          ? capture({ userId })
+          : withUserMemoryGate(dataRoot, userId, capture));
       } catch (error) {
         mapMemoryError(error);
       }
@@ -3440,7 +3560,9 @@ export async function forgetUserMemoryPageDirectAsync(
             ]),
           ];
           await validateMemoryCandidate({
+            dataRoot,
             userId,
+            caller: context.caller,
             loaded,
             baseFiles: headFiles,
             candidateFiles,
@@ -3486,4 +3608,52 @@ export async function forgetUserMemoryPageDirectAsync(
   } catch (error) {
     mapMemoryError(error);
   }
+}
+
+/**
+ * Projects pending and deferred User Memory Proposals of the calling person into unified Human
+ * Attention rows for their personal Workspace without ever creating `user.sqlite`.
+ */
+export async function listUserMemoryAttentionRowsAsync(
+  dataRoot: string,
+  workspaceId: string,
+  context: AdmittedOperationContext
+): Promise<HumanAttentionRow[]> {
+  if (context.caller.kind !== 'user') return [];
+  const userId = context.caller.userId;
+  if (!(await pathExists(userDbPath(dataRoot, userId), context.signal))) return [];
+  let listed: NotebookReadOutput;
+  try {
+    listed = await getCoreStorageClient(dataRoot).read(
+      userTarget(dataRoot, userId),
+      userNotebookStorageOperations.ops.read,
+      { userId, caller: context.caller, includeProposals: true },
+      { signal: context.signal }
+    );
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.code === 'not-open') return [];
+    if (isExternalNotebookStoreDamaged(error)) {
+      logRedactedErrorCause('user_memory_unavailable_for_attention', error, { workspaceId });
+      return [];
+    }
+    throw error;
+  }
+  if (!listed.head) return [];
+  const notebook = new KnowledgeNotebook({
+    repositoryPath: userNotebookRepoPath(dataRoot, userId),
+    selectedRevision: listed.head.notebookCommit,
+  });
+  return buildProposalAttentionRows({
+    ownerScope: { kind: 'user', userId },
+    workspaceId,
+    idPrefix: 'memory-proposal',
+    label: 'Memory',
+    suppressionKind: 'user',
+    notebook,
+    knowledgeBaseId: listed.head.knowledgeBaseId,
+    proposals: listed.proposals,
+    damagedProposalIds: listed.damagedProposalIds,
+    suppressions: listed.suppressions,
+    maySeeDamaged: async () => true,
+  });
 }

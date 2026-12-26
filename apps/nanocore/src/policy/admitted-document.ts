@@ -315,18 +315,32 @@ export function readAdmittedServerPolicy(owner: AuthorityDataRoot): PolicyDocume
 /** Async off-Main version of `readAdmittedPolicyDocument` for serving paths without a bound snapshot. */
 export async function readAdmittedPolicyDocumentOffMain(
   dataRoot: string,
-  input: unknown
+  input: unknown,
+  precompiledServerPolicy?: CompiledServerPolicy | undefined
 ): Promise<PolicyDocumentV1> {
+  const compiled = precompiledServerPolicy ?? resolveLoadedServerPolicy(dataRoot);
   let document: PolicyDocumentV1;
-  try {
-    document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
-  } catch (error) {
-    throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
-      cause: error,
-    });
+  let revision: string;
+  if (compiled && input !== undefined && input !== null && input === compiled.rawInput) {
+    if (compiled.invalidError) {
+      throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
+        cause: compiled.invalidError,
+      });
+    }
+    if (!compiled.hasActiveStatements) return compiled.document;
+    document = compiled.document;
+    revision = compiled.revision;
+  } else {
+    try {
+      document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
+    } catch (error) {
+      throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
+        cause: error,
+      });
+    }
+    if (!document.statements.some((statement) => statement.state !== 'inactive')) return document;
+    revision = policyDigest(document);
   }
-  if (!document.statements.some((statement) => statement.state !== 'inactive')) return document;
-  const revision = policyDigest(document);
   const decisions = await listServerPermissionDecisionsOffMain(dataRoot, CORE_CALLER, {
     kind: 'policy-write',
     policyRevision: revision,

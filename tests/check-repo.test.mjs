@@ -15,7 +15,7 @@ test('package.json check:repo delegates to scripts/check-repo.mjs with a valid d
     'bash scripts/test-env.sh any node scripts/check-repo.mjs'
   );
   assert.doesNotThrow(() => validateCheckGraph(REPO_CHECKS));
-  assert.equal(REPO_CHECKS.length, 25);
+  assert.equal(REPO_CHECKS.length, 26);
 });
 
 test('two planted faults both run and both appear in the failed list', () => {

@@ -55,6 +55,7 @@ function open({
         summary: 'Update notes',
         source: {
           workspaceId: WS,
+          ownerScope: { kind: 'workspace', workspaceId: WS },
           type: 'knowledge',
           knowledgeProposalId: 'draft',
           versionNumber: 1,
