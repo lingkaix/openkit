@@ -19,7 +19,7 @@ export const ConnectionSchema = z.strictObject({
   account: id.nullable(),
   keyHash: digest.optional(),
   by: id,
-  /** The stay of `by` in the Workspace that owns the connection. Another owner has none. */
+  /** The stay of `by` in the Workspace that owns the connection. Without it Core refuses such a connection. */
   membership: id.optional(),
   enabled: z.boolean(),
   held: z.string().nullable(),

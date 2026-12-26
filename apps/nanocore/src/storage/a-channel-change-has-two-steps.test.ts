@@ -201,6 +201,20 @@ it('gives the new key to a member who still has the right after a change of the 
   expect(calls.indexOf('connection-go')).toBeGreaterThan(calls.indexOf('connection-key'));
 });
 
+it('makes no key for a member whose stay in the Workspace cannot be proved', async () => {
+  const { manage, invoke } = setup(shared());
+  fixture.workspace.prepare("UPDATE workspace_members SET membership_id = ''").run();
+  const { owner } = shared();
+  const added = { name: 'Bridge', owner, program: 'own', settings: {} };
+  for (const refused of [
+    invoke('channel.connection-update', { id, change: { kind: 'key' } }, as),
+    invoke('channel.connection-add', added, as),
+  ])
+    await expect(refused).rejects.toMatchObject({ status: 400, message: /made no key/u });
+  const calls = manage.mock.calls.map(([op]) => op);
+  expect(calls.filter((op) => op.startsWith('connection-'))).toEqual([]);
+});
+
 it('answers a list with the rights that hold after everything was read', async () => {
   const { invoke, during, withdraw } = setup(shared());
   const { workspaceId } = fixture;

@@ -53,6 +53,8 @@ const REFUSED = 'This Workspace does not allow Channels.';
 const NO_ACCESS = 'You have no access to the Workspace of this Channel now.';
 const NEEDS_KEY =
   'This connection needs a new key. The member who received the last one has left the Workspace, or a restore could not confirm their membership. A present member who may change the Workspace must make the new key.';
+const NO_STAY =
+  'OpenKit cannot confirm your membership in this Workspace, so it made no key. Nothing has changed.';
 
 /** What the extension did not do, in words for the person. Only a real conflict asks for a new look. */
 const REFUSALS: Record<Refusal['refused'], [status: 400 | 404 | 409, message: string]> = {
@@ -311,10 +313,10 @@ export function createChannelManagementModule(
       keyHolder(owner: Owner): Pick<Connection, 'by' | 'membership'> {
         if (!mayHoldKey(owner)) throw denied();
         if (owner.kind !== 'workspace') return { by: userId };
-        return {
-          by: userId,
-          membership: currentMembershipId(admission, owner.id, userId) ?? undefined,
-        };
+        const membership = currentMembershipId(admission, owner.id, userId);
+        // Such a key could never work, so nothing is stored and an earlier key stays as it is.
+        if (!membership) throw invalid(NO_STAY);
+        return { by: userId, membership };
       },
 
       /** A connection of somebody else does not exist for this person. */

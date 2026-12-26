@@ -27,7 +27,7 @@ Engineering Doctrine D-P4, D-P6 and D-P15; A-COM-40.
 
 ## Choice
 
-Each stay of a person in a Workspace has its own identity. The connection keeps the identity of the stay for which its key was given. Core refuses the connection when the value is missing, unknown or different. A new key from a present member, who can be the same person after their return, stores a new value.
+Each stay of a person in a Workspace has its own identity. The connection keeps the identity of the stay for which its key was given. Core refuses the connection when the value is missing, unknown or different. A new key from a present member, who can be the same person after their return, stores a new value. If Core cannot prove the present stay of this member, it makes no key and the earlier one stays as it is.
 
 ## Premises
 

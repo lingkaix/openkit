@@ -234,17 +234,28 @@ it('shows a key once, stores its hash, and a new key ends the session of the old
   const { connections } = await manage('configuration', null);
   expect(connections[0]).not.toHaveProperty('keyHash');
 
-  const successor = { by: 'successor', membership: 'stay' };
-  const replaced = await changed('connection-key', { id: connection, ...successor });
+  const replaced = await changed('connection-key', { id: connection, by: 'successor' });
   if ('refused' in replaced) throw new Error(replaced.refused);
   expect(replaced.key).not.toBe(key);
   expect(isRunning(connection)).toBe(false);
   expect(connectionOf(connection)).toMatchObject({
-    ...successor,
+    by: 'successor',
     keyHash: `sha256:${sha256Hex(replaced.key)}`,
   });
-  // Core compares the stay of the person who got the key with the present one.
-  expect((await manage('configuration', null)).connections[0]).toMatchObject(successor);
+});
+
+it('keeps the stay for which a member got the key of a Workspace connection', async () => {
+  const { manage, changed, connectionOf } = setup();
+  const input = {
+    ...{ name: 'Bridge', program: 'own', by: 'member' },
+    owner: { kind: 'workspace', id: 'space' } as const,
+  };
+  const { connection: id } = await manage('connection-add', { ...input, membership: 'first' });
+  expect(connectionOf(id)).toMatchObject({ by: 'member', membership: 'first' });
+  const next = { by: 'successor', membership: 'second' };
+  await changed('connection-key', { id, ...next });
+  // Core compares this value with the present stay.
+  expect((await manage('configuration', null)).connections).toMatchObject([next]);
 });
 
 it('changes no connection whose program still runs', async () => {
