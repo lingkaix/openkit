@@ -2616,7 +2616,12 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             workspaceRootsJson: existingAdmission.workspaceRootsJson,
           };
         }
-        if (input.triggerActor.kind === 'automation' && existingAdmission.status === 'queued') {
+        if (
+          (input.triggerActor.kind === 'automation' && existingAdmission.status === 'queued') ||
+          (existingAdmission.status === 'admitted' &&
+            selected.effectiveAttempt === null &&
+            selected.hasBusyRefusals)
+        ) {
           const conflictingLive = ctx.readTx.get(
             `SELECT 1
              FROM scheduler_execution_attempts

@@ -254,6 +254,7 @@ export function selectEffectiveAttemptForTurnInTx(
   readonly originalAttempt: StoredExecutionAttemptSelectionRow | null;
   readonly effectiveAttempt: StoredExecutionAttemptSelectionRow | null;
   readonly nonBusyAttempts: readonly StoredExecutionAttemptSelectionRow[];
+  readonly hasBusyRefusals: boolean;
 } {
   const all = coreTx.all<StoredExecutionAttemptSelectionRow>(
     `SELECT attempt_id AS attemptId,
@@ -280,6 +281,7 @@ export function selectEffectiveAttemptForTurnInTx(
     originalAttempt: nonBusy[0] ?? null,
     effectiveAttempt: nonBusy.at(-1) ?? null,
     nonBusyAttempts: nonBusy,
+    hasBusyRefusals: all.length > 0 && nonBusy.length === 0,
   };
 }
 

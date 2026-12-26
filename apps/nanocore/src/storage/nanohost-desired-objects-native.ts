@@ -23,6 +23,7 @@ import {
   type DesiredObjectRecordState,
   type DesiredStepOutcome,
   decideDesiredObjectTransition,
+  sandboxDesiredObjectHeadroomError,
 } from './desired-object-decide.js';
 import {
   type CallerSettlementMeta,
@@ -1395,6 +1396,59 @@ export function readNanoHostLastSync(
     seq: parsed.lastSync.seq,
     digest: parsed.lastSync.digest,
   };
+}
+
+/**
+ * Evaluates Sandbox desired-object headroom inside the storage worker without copying full
+ * desired-object specs onto the Main thread. Refuses invalid stored rows fail-closed.
+ */
+export function checkNanoHostSandboxHeadroom(
+  readTx: StorageReadTx,
+  targetId: string,
+  allocatingSandboxIds: readonly string[]
+): { readonly hasHeadroom: boolean; readonly reason: string | null } {
+  const rows = readTx.all<{
+    readonly objectId: string;
+    readonly kind: string;
+    readonly want: string;
+  }>(
+    `SELECT object_id AS objectId, kind, want
+     FROM host_desired_objects
+     WHERE target_id = ? AND forgotten_at IS NULL`,
+    targetId
+  );
+  const desiredIds = new Set<string>();
+  const activeSummary: {
+    readonly kind: 'image' | 'sandbox' | 'storage' | 'transfer';
+    readonly want: 'run' | 'absent' | 'forget';
+  }[] = [];
+  for (const row of rows) {
+    if (
+      row.kind !== 'image' &&
+      row.kind !== 'sandbox' &&
+      row.kind !== 'storage' &&
+      row.kind !== 'transfer'
+    ) {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Desired object ${row.objectId} has invalid kind ${String(row.kind)}.`
+      );
+    }
+    if (row.want !== 'run' && row.want !== 'absent' && row.want !== 'forget') {
+      throw new NanoHostDesiredObjectsRefusal(
+        'nanohost_object_protocol_fault',
+        `Desired object ${row.objectId} has invalid want ${String(row.want)}.`
+      );
+    }
+    desiredIds.add(row.objectId);
+    activeSummary.push({ kind: row.kind, want: row.want });
+  }
+  let unAdmittedAllocating = 0;
+  for (const sandboxId of allocatingSandboxIds) {
+    if (!desiredIds.has(sandboxId)) unAdmittedAllocating += 1;
+  }
+  const reason = sandboxDesiredObjectHeadroomError(activeSummary, unAdmittedAllocating);
+  return { hasHeadroom: reason === null, reason };
 }
 
 /** Reads the durable active desired set for one target from `core.sqlite`. */

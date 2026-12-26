@@ -14,6 +14,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { OperationError } from '../operation-error.js';
+import { ControlStoreBusyError } from '../storage/control-store-config.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { listOpenExecutionSandboxesOffMain } from '../storage/execution-turn-storage-ops.js';
@@ -40,6 +42,7 @@ import {
 import { workerInputId } from './turn-command-operations.js';
 import { getTurnMetadata, workspaceHistory } from './work-history.js';
 import { createThread, createTurn, recordTurn } from './work-history-writes.js';
+import { createWorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
 import {
   type BrokerWorkerFinalStatus,
   createWorkerHarnessBroker,
@@ -51,6 +54,33 @@ import {
 } from './worker-storage-binding-records.js';
 import { createWorkerTurnRunner } from './worker-turn-runner.js';
 import { EMPTY_DIRECTORY } from './workspace-collect-wire.js';
+
+const headroomHook = vi.hoisted(() => ({
+  headroomCalls: 0,
+  fullSetCalls: 0,
+  beforeHeadroomRead: null as null | (() => void),
+}));
+
+vi.mock('../storage/nanohost-desired-objects-storage-ops.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../storage/nanohost-desired-objects-storage-ops.js')>();
+  return {
+    ...actual,
+    readNanoHostDesiredSetOffMain: async (
+      ...args: Parameters<typeof actual.readNanoHostDesiredSetOffMain>
+    ) => {
+      headroomHook.fullSetCalls += 1;
+      return actual.readNanoHostDesiredSetOffMain(...args);
+    },
+    checkNanoHostSandboxHeadroomOffMain: async (
+      ...args: Parameters<typeof actual.checkNanoHostSandboxHeadroomOffMain>
+    ) => {
+      headroomHook.headroomCalls += 1;
+      headroomHook.beforeHeadroomRead?.();
+      return actual.checkNanoHostSandboxHeadroomOffMain(...args);
+    },
+  };
+});
 
 const STORE_ID = '0'.repeat(64);
 const LAYOUT: WorkerStorageLayout = {
@@ -91,6 +121,11 @@ interface StartedTurn {
 
 async function setupCapacityAndPressureRunner(options: {
   readonly slotCount: number;
+  readonly useRealInspectImage?: boolean;
+  readonly onBeforeRunImage?: (input: {
+    readonly operation: string;
+    readonly seedRemovingObjects: (count: number) => Promise<string[]>;
+  }) => Promise<void>;
   readonly onBeforeStartSandbox?: (input: {
     readonly spec: HostSandboxObjectSpec;
     readonly seedRemovingObjects: (count: number) => Promise<string[]>;
@@ -403,6 +438,43 @@ async function setupCapacityAndPressureRunner(options: {
 
   const wrappedExchange: NanoHostObjectExchange = {
     ...exchange,
+    runImageObject: async (req) => {
+      if (options.onBeforeRunImage) {
+        await options.onBeforeRunImage({ operation: req.operation, seedRemovingObjects });
+      }
+      const promise = exchange.runImageObject(req);
+      void (async () => {
+        for (let i = 0; i < 100; i += 1) {
+          const rec = await exchange.readImageObjectStatus(req.objectId, pinnedReady.targetId);
+          if (rec) {
+            await syncAll();
+            const result =
+              req.operation === 'image.acquire'
+                ? { digest: imageEnv.defaults!.imageDigest }
+                : {
+                    digest: imageEnv.defaults!.imageDigest,
+                    releaseIdentity: null,
+                    environmentDefaults: {
+                      defaultsDigest: imageEnv.defaults!.defaultsDigest,
+                      values: imageEnv.defaults!.values,
+                    },
+                    platform: LAYOUT.platform,
+                    storageLayout: LAYOUT,
+                  };
+            await syncObject({
+              id: req.objectId,
+              kind: 'image',
+              phase: 'succeeded',
+              attempt: 1,
+              result,
+            });
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      })().catch(() => {});
+      return promise;
+    },
     startSandboxObject: async (req) => {
       if (options.onBeforeStartSandbox) {
         await options.onBeforeStartSandbox({ spec: req.spec, seedRemovingObjects });
@@ -510,6 +582,10 @@ async function setupCapacityAndPressureRunner(options: {
     },
   };
 
+  const realRuntimeEffects = createWorkerEnvironmentRuntimeEffects({
+    objectExchange: wrappedExchange,
+  });
+
   const runner = createWorkerTurnRunner({
     dataRoot,
     hosts: {
@@ -520,18 +596,20 @@ async function setupCapacityAndPressureRunner(options: {
     } as unknown as HostsCoreModule,
     gateway,
     runtimeConfig,
-    runtimeEffects: {
-      inspectImage: async () => ({
-        imageDigest: imageEnv.defaults!.imageDigest,
-        layout: LAYOUT,
-        layoutDigest: workerStorageLayoutDigest(LAYOUT),
-        environmentDefaults: {
-          defaultsDigest: imageEnv.defaults!.defaultsDigest,
-          values: imageEnv.defaults!.values,
+    runtimeEffects: options.useRealInspectImage
+      ? realRuntimeEffects
+      : {
+          inspectImage: async () => ({
+            imageDigest: imageEnv.defaults!.imageDigest,
+            layout: LAYOUT,
+            layoutDigest: workerStorageLayoutDigest(LAYOUT),
+            environmentDefaults: {
+              defaultsDigest: imageEnv.defaults!.defaultsDigest,
+              values: imageEnv.defaults!.values,
+            },
+          }),
+          inspectStorage: vi.fn(),
         },
-      }),
-      inspectStorage: vi.fn(),
-    },
     broker,
     vault: {} as never,
     shutdown: shutdown.signal,
@@ -715,6 +793,21 @@ async function setupCapacityAndPressureRunner(options: {
     expect(afterSecond.records.length).toBeLessThanOrEqual(beforeCount - objectIds.length);
   }
 
+  /** Omits any settled (`want = 'forget'`) image objects from the Host inventory so Core deletes them. */
+  async function forgetSettledImages(): Promise<number> {
+    const current = await readNanoHostDesiredSetOffMain(dataRoot, pinnedReady.targetId);
+    const settledImageIds = current.records
+      .filter((row) => row.kind === 'image' && row.want === 'forget')
+      .map((row) => row.objectId);
+    for (const id of settledImageIds) {
+      hostStatuses.delete(id);
+    }
+    if (settledImageIds.length > 0) {
+      await syncAll();
+    }
+    return settledImageIds.length;
+  }
+
   return {
     dataRoot,
     targetId: target.targetId,
@@ -728,6 +821,7 @@ async function setupCapacityAndPressureRunner(options: {
     waitForStart,
     seedRemovingObjects,
     forgetObjects,
+    forgetSettledImages,
     syncAll,
     syncObject,
     close: async () => {
@@ -913,8 +1007,195 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
       }
     }
 
-    // (c) Refused admission due to nanohost_object_set_bound_exceeded reports not-enqueued so
-    // cleanup releases the Sandbox place immediately with zero Host stop calls and no reconcile wait.
+    // (c) Late refusal due to nanohost_object_set_bound_exceeded reports not-enqueued so cleanup
+    // releases the Sandbox place immediately with zero Host stop calls, returns the Turn to wait
+    // under host_places_in_use (NOT failed), and starts automatically after objects are forgotten.
+    {
+      let injected = false;
+      let removing: string[] = [];
+      let startError: unknown;
+      const ctx = await setupCapacityAndPressureRunner({
+        slotCount: 2,
+        onBeforeStartSandbox: async ({ seedRemovingObjects }) => {
+          if (injected) return;
+          injected = true;
+          // Fill the desired-object set right after slot wait so admitSandboxObject hits the bound.
+          removing = await seedRemovingObjects(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS);
+        },
+        onStartSandboxError: (error) => {
+          startError = error;
+        },
+      });
+      try {
+        const turn = await ctx.enqueueTurn('Refused admission releases place and waits (c)');
+        await expect
+          .poll(() => startError !== undefined, { timeout: 15_000, interval: 50 })
+          .toBe(true);
+        expect(startError).toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+        expect((startError as Error).cause).toBeInstanceOf(NanoHostObjectExchangeError);
+        expect(((startError as Error).cause as NanoHostObjectExchangeError).code).toBe(
+          'nanohost_object_set_bound_exceeded'
+        );
+        expect(ctx.stopCalls).toHaveLength(0);
+        await expect
+          .poll(async () => (await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).length, {
+            timeout: 5_000,
+            interval: 50,
+          })
+          .toBe(0);
+        await expect
+          .poll(() => ctx.runner.turnExecution.startWait(turn.turnId)?.reason ?? null, {
+            timeout: 5_000,
+            interval: 50,
+          })
+          .toBe('host_places_in_use');
+        expect((await getTurnMetadata(ctx.scope, turn.turnId))?.status).not.toBe('failed');
+
+        // Forget enough removing objects -> Turn wakes up automatically, starts, and completes!
+        await ctx.forgetObjects(removing.slice(0, 8));
+        const started = await ctx.waitForStart(turn.turnId);
+        started.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+        expect(ctx.stopCalls).toHaveLength(1);
+      } finally {
+        await ctx.close();
+      }
+    }
+  }, 120_000);
+
+  it('waits and completes when real image.acquire and image.inspect objects momentarily exceed 256 alongside 252 removing objects, starts immediately at 250, and waits when inspectImage itself hits the bound', async () => {
+    // Control (250 removing objects + real inspectImage): starts immediately without hitting the bound.
+    {
+      let startError: unknown;
+      const ctx = await setupCapacityAndPressureRunner({
+        slotCount: 4,
+        useRealInspectImage: true,
+        onStartSandboxError: (error) => {
+          startError = error;
+        },
+      });
+      try {
+        await ctx.seedRemovingObjects(
+          NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS - NANOHOST_OBJECTS_PER_SANDBOX_BUDGET - 2
+        );
+        const turn = await ctx.enqueueTurn('Real inspectImage with 250 removing objects');
+        const started = await ctx.waitForStart(turn.turnId);
+        expect(startError).toBeUndefined();
+        started.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+      } finally {
+        await ctx.close();
+      }
+    }
+
+    // Part 1: 252 removing objects + real worker-environment-runtime-effects inspectImage.
+    // image.acquire and image.inspect settle to want='forget' (254 total), causing the first
+    // admitSandboxObject to hit 254 + 4 > 256. The Turn releases its place with 0 stop calls,
+    // waits under host_places_in_use, and completes once the Host omits the settled image objects
+    // (even while all 252 removing objects remain!).
+    {
+      let startError: unknown;
+      const ctx = await setupCapacityAndPressureRunner({
+        slotCount: 4,
+        useRealInspectImage: true,
+        onStartSandboxError: (error) => {
+          startError = error;
+        },
+      });
+      try {
+        await ctx.seedRemovingObjects(
+          NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS - NANOHOST_OBJECTS_PER_SANDBOX_BUDGET
+        );
+        const turn = await ctx.enqueueTurn('Real inspectImage with 252 removing objects');
+        await expect
+          .poll(() => startError !== undefined, { timeout: 15_000, interval: 50 })
+          .toBe(true);
+        expect(startError).toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+        expect(((startError as Error).cause as NanoHostObjectExchangeError).code).toBe(
+          'nanohost_object_set_bound_exceeded'
+        );
+        expect(ctx.stopCalls).toHaveLength(0);
+        await expect
+          .poll(async () => (await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).length, {
+            timeout: 5_000,
+            interval: 50,
+          })
+          .toBe(0);
+        await expect
+          .poll(() => ctx.runner.turnExecution.startWait(turn.turnId)?.reason ?? null, {
+            timeout: 5_000,
+            interval: 50,
+          })
+          .toBe('host_places_in_use');
+        expect((await getTurnMetadata(ctx.scope, turn.turnId))?.status).not.toBe('failed');
+
+        // Omit only the settled image.acquire / image.inspect objects -> count drops back to 252
+        // and the Turn starts and completes without touching the 252 removing objects!
+        expect(await ctx.forgetSettledImages()).toBeGreaterThanOrEqual(1);
+        const started = await ctx.waitForStart(turn.turnId);
+        started.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+      } finally {
+        await ctx.close();
+      }
+    }
+
+    // Part 2: inspectImage itself hits nanohost_object_set_bound_exceeded (set filled between slot
+    // check and image admission) -> waits with host_places_in_use, then starts once forgotten.
+    {
+      let injected = false;
+      let removing: string[] = [];
+      const ctx = await setupCapacityAndPressureRunner({
+        slotCount: 4,
+        useRealInspectImage: true,
+        onBeforeRunImage: async ({ seedRemovingObjects }) => {
+          if (injected) return;
+          injected = true;
+          removing = await seedRemovingObjects(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS);
+        },
+      });
+      try {
+        const turn = await ctx.enqueueTurn('inspectImage hits 256 bound then recovers');
+        await expect
+          .poll(() => ctx.runner.turnExecution.startWait(turn.turnId)?.reason ?? null, {
+            timeout: 10_000,
+            interval: 50,
+          })
+          .toBe('host_places_in_use');
+        expect((await getTurnMetadata(ctx.scope, turn.turnId))?.status).not.toBe('failed');
+
+        await ctx.forgetObjects(removing.slice(0, 12));
+        const started = await ctx.waitForStart(turn.turnId);
+        started.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+      } finally {
+        await ctx.close();
+      }
+    }
+  }, 120_000);
+
+  it('ends promptly on stop during the second wait without tight-loop polling, waits on transient storage refusal, and fails cleanly when the desired-object set is unreadable', async () => {
+    // Subcase 1: Stop/cancel during the second wait ends the Turn immediately; retry pauses cleanly.
     {
       let injected = false;
       let startError: unknown;
@@ -923,7 +1204,6 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
         onBeforeStartSandbox: async ({ seedRemovingObjects }) => {
           if (injected) return;
           injected = true;
-          // Fill the desired-object set right after slot wait so admitSandboxObject hits the bound.
           await seedRemovingObjects(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS);
         },
         onStartSandboxError: (error) => {
@@ -931,23 +1211,90 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
         },
       });
       try {
-        const turn = await ctx.enqueueTurn('Refused admission releases place immediately (c)');
+        const turn = await ctx.enqueueTurn('Stop during second wait');
         await expect
-          .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
-            timeout: 15_000,
+          .poll(() => startError !== undefined, { timeout: 15_000, interval: 50 })
+          .toBe(true);
+        await expect
+          .poll(() => ctx.runner.turnExecution.startWait(turn.turnId)?.reason ?? null, {
+            timeout: 5_000,
             interval: 50,
           })
-          .toBe('failed');
-        expect(startError).toBeInstanceOf(NanoHostEffectNotEnqueuedError);
-        expect((startError as Error).cause).toBeInstanceOf(NanoHostObjectExchangeError);
-        expect(((startError as Error).cause as NanoHostObjectExchangeError).code).toBe(
-          'nanohost_object_set_bound_exceeded'
-        );
+          .toBe('host_places_in_use');
+
+        const callsBefore = headroomHook.headroomCalls;
+        const fullSetBefore = headroomHook.fullSetCalls;
+        await new Promise((r) => setTimeout(r, 450));
+        const callsDuringWait = headroomHook.headroomCalls - callsBefore;
+        // Must count in the storage worker (zero full-set copies during wait) and pause between checks
+        // (100 ms interval -> bounded checks in 450 ms, never a tight loop).
+        expect(headroomHook.fullSetCalls - fullSetBefore).toBe(0);
+        expect(callsDuringWait).toBeGreaterThanOrEqual(1);
+        expect(callsDuringWait).toBeLessThan(20);
+
+        const stopStartedAt = Date.now();
+        await ctx.runner.turnExecution.stop({
+          workspaceId: seed.team.workspaceId,
+          threadId: turn.threadId,
+          turnId: turn.turnId,
+        });
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
+            timeout: 3_000,
+            interval: 25,
+          })
+          .toMatch(/^(cancelled|interrupted)$/);
+        expect(Date.now() - stopStartedAt).toBeLessThan(3_000);
         expect(ctx.stopCalls).toHaveLength(0);
         expect(await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).toHaveLength(0);
       } finally {
         await ctx.close();
       }
     }
-  }, 120_000);
+
+    // Subcase 2: Transient ControlStoreBusyError waits then succeeds; non-transient error fails Turn.
+    {
+      const ctx = await setupCapacityAndPressureRunner({ slotCount: 2 });
+      try {
+        let busyInjected = 0;
+        headroomHook.beforeHeadroomRead = () => {
+          if (busyInjected < 2) {
+            busyInjected += 1;
+            throw new ControlStoreBusyError();
+          }
+        };
+        const turnBusy = await ctx.enqueueTurn('Transient headroom busy recovers');
+        const startedBusy = await ctx.waitForStart(turnBusy.turnId);
+        expect(busyInjected).toBe(2);
+        startedBusy.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turnBusy.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+
+        headroomHook.beforeHeadroomRead = () => {
+          throw new OperationError(
+            'nanohost_object_protocol_fault',
+            'Desired-object set is damaged and unreadable.',
+            409
+          );
+        };
+        const turnBroken = await ctx.enqueueTurn('Unreadable desired-object set fails Turn');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turnBroken.turnId))?.status, {
+            timeout: 5_000,
+            interval: 50,
+          })
+          .toBe('failed');
+        const meta = await getTurnMetadata(ctx.scope, turnBroken.turnId);
+        expect(meta?.error?.code).toBe('nanohost_object_protocol_fault');
+        expect(ctx.runner.turnExecution.startWait(turnBroken.turnId)).toBeNull();
+      } finally {
+        headroomHook.beforeHeadroomRead = null;
+        await ctx.close();
+      }
+    }
+  }, 90_000);
 });

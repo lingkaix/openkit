@@ -38,7 +38,6 @@ import {
   remainingTimeMs,
   scheduleMonotonicTimer,
 } from '../storage/core-write-time.js';
-import { sandboxDesiredObjectHeadroomError } from '../storage/desired-object-decide.js';
 import {
   type CollectedWorker,
   claimWorkerTurnOffMain,
@@ -56,7 +55,7 @@ import {
   type WorkerTurnClaimResult,
 } from '../storage/execution-turn-storage-ops.js';
 import {
-  readNanoHostDesiredSetOffMain,
+  checkNanoHostSandboxHeadroomOffMain,
   readWorkerImageEnvironmentOffMain,
   withdrawClosedSandboxDesiredObjectsOffMain,
 } from '../storage/nanohost-desired-objects-storage-ops.js';
@@ -100,7 +99,10 @@ import {
   NanoHostEffectNotEnqueuedError,
 } from './nanohost-effect-identity.js';
 import { readNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
-import { NanoHostObjectExchangeError } from './nanohost-object-exchange.js';
+import {
+  isDesiredObjectSetBoundExceededError,
+  NanoHostObjectExchangeError,
+} from './nanohost-object-exchange.js';
 import {
   createTurnSandbox,
   deriveTurnSandboxCreate,
@@ -1574,27 +1576,32 @@ export function createWorkerTurnRunner(deps: {
         const onTarget = openSandboxes.filter((row) => row.runtimeTargetId === readiness.targetId);
         let blockedByObjectHeadroom = false;
         if (onTarget.length < slotCount) {
-          const desiredSet = await readNanoHostDesiredSetOffMain(dataRoot, readiness.targetId, {
-            signal,
-          }).catch(() => null);
-          const desiredIds = new Set(desiredSet?.records.map((row) => row.objectId) ?? []);
-          const unAdmittedAllocating = onTarget.filter(
-            (row) => row.lifecycleState === 'Allocating' && !desiredIds.has(row.sandboxRuntimeId)
-          ).length;
-          const headroomError =
-            desiredSet === null
-              ? 'desired_set_unavailable'
-              : sandboxDesiredObjectHeadroomError(desiredSet.records, unAdmittedAllocating);
-          if (headroomError === null) {
-            return {
-              targetId: readiness.targetId,
-              deploymentId: readiness.deploymentId,
-              physicalEpoch: readiness.physicalEpoch,
-              receiptStoreId: readiness.receiptStoreId,
-              slotCount,
-            };
+          const allocatingSandboxIds = onTarget
+            .filter((row) => row.lifecycleState === 'Allocating')
+            .map((row) => row.sandboxRuntimeId);
+          try {
+            const headroom = await checkNanoHostSandboxHeadroomOffMain(
+              dataRoot,
+              { targetId: readiness.targetId, allocatingSandboxIds },
+              { signal }
+            );
+            if (headroom.hasHeadroom) {
+              return {
+                targetId: readiness.targetId,
+                deploymentId: readiness.deploymentId,
+                physicalEpoch: readiness.physicalEpoch,
+                receiptStoreId: readiness.receiptStoreId,
+                slotCount,
+              };
+            }
+            blockedByObjectHeadroom = true;
+          } catch (error) {
+            if (signal.aborted) throw error;
+            // Only a temporary storage refusal keeps waiting; a damaged or unreadable desired-object
+            // set ends the wait with its own error instead of hiding behind host_places_in_use.
+            if (!refusalOf(error)) throw error;
+            blockedByObjectHeadroom = true;
           }
-          blockedByObjectHeadroom = true;
         }
         noteStartWait(turnId, 'host_places_in_use');
         // Only a Turn that found no place asks a Sandbox to end without its files.
@@ -1637,13 +1644,33 @@ export function createWorkerTurnRunner(deps: {
     };
   }
 
+  type CachedImageInspection = {
+    readonly targetId: string;
+    readonly physicalEpoch: string;
+    readonly imageDigest: string;
+    readonly result: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>;
+  };
+
+  type ExecuteJobOutcome =
+    | undefined
+    | {
+        readonly kind: 'retry-object-capacity';
+        readonly previousSandboxRuntimeId: string;
+        readonly reopenAttempt: boolean;
+        readonly inspected: CachedImageInspection | null;
+      };
+
   /**
    * Does the work of one Turn, from its place on the Host to its end.
    *
    * @param placed Called when the reservation of its Sandbox is stored. From then on the Turn needs
    * nothing that the next one waits for.
    */
-  async function executeJob(job: QueuedWorkerJob, placed: () => void): Promise<void> {
+  async function executeJob(
+    job: QueuedWorkerJob,
+    placed: () => void,
+    cachedInspection: CachedImageInspection | null = null
+  ): Promise<ExecuteJobOutcome> {
     const { turn, start, workerInput, claim, storedTurn } = job;
     const { workspaceId, threadId, turnId } = turn;
     const { attemptId, launchId, packageSnapshotId } = claim;
@@ -1972,7 +1999,27 @@ export function createWorkerTurnRunner(deps: {
         return;
       }
       if (await closeIfTurnAlreadyEnded()) return;
-      throw error;
+      job.queueWait.finish('failure');
+      logRedactedErrorCause('worker_host_capacity_read_failed', error, {
+        workspaceId,
+        turnId,
+        attemptId,
+      });
+      await updateWorkerAttemptOffMain(dataRoot, {
+        kind: 'close',
+        attemptId,
+        terminalCause: 'host_capacity_unavailable',
+      }).catch(() => {});
+      await safeEndTurn(workspaceId, turnId, {
+        outcome: 'failed',
+        completedAt: new Date().toISOString(),
+        error: {
+          code: error instanceof OperationError ? error.code : 'worker_storage_unavailable',
+          message: errorMessageOf(error, 'Host desired-object capacity could not be read.'),
+        },
+        requestId: start.requestId,
+      });
+      return;
     }
 
     // 3a. Recheck durable Turn status right after obtaining a slot (never open Sandbox for cancelled Turn).
@@ -1985,37 +2032,57 @@ export function createWorkerTurnRunner(deps: {
     job.queueWait.finish('success');
 
     // 4. Inspect image on the live Host to verify digest/defaults and obtain exact storageLayout.
+    // Reuse a confirmed inspection from an earlier capacity-wait retry on the exact same physical Epoch
+    // so retrying after settled image objects are forgotten does not re-create image objects at 252.
     let inspected: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>;
-    try {
-      inspected = await runtimeEffects.inspectImage({
-        authorize: async () => !shutdown.aborted,
-        imageDigest,
-        requestId: createNanoHostEffectRequest(
-          { backendSessionId: allocateEntityId('sbxi'), packageSnapshotId },
+    if (
+      cachedInspection !== null &&
+      cachedInspection.targetId === slot.targetId &&
+      cachedInspection.physicalEpoch === slot.physicalEpoch &&
+      cachedInspection.imageDigest === imageDigest
+    ) {
+      inspected = cachedInspection.result;
+    } else {
+      try {
+        inspected = await runtimeEffects.inspectImage({
+          authorize: async () => !shutdown.aborted,
+          imageDigest,
+          requestId: createNanoHostEffectRequest(
+            { backendSessionId: allocateEntityId('sbxi'), packageSnapshotId },
+            attemptId,
+            'image.inspect',
+            { imageDigest }
+          ).requestId,
+          signal: untilStopped,
+        });
+      } catch (error) {
+        if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
+        if (isDesiredObjectSetBoundExceededError(error)) {
+          noteStartWait(turnId, 'host_places_in_use');
+          return {
+            kind: 'retry-object-capacity',
+            previousSandboxRuntimeId: incarnationId,
+            reopenAttempt: false,
+            inspected: null,
+          };
+        }
+        logRedactedErrorCause('worker_image_inspect_failed', error, { workspaceId, turnId });
+        await updateWorkerAttemptOffMain(dataRoot, {
+          kind: 'close',
           attemptId,
-          'image.inspect',
-          { imageDigest }
-        ).requestId,
-        signal: untilStopped,
-      });
-    } catch (error) {
-      if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
-      logRedactedErrorCause('worker_image_inspect_failed', error, { workspaceId, turnId });
-      await updateWorkerAttemptOffMain(dataRoot, {
-        kind: 'close',
-        attemptId,
-        terminalCause: 'image_inspect_failed',
-      }).catch(() => {});
-      await safeEndTurn(workspaceId, turnId, {
-        outcome: 'failed',
-        completedAt: new Date().toISOString(),
-        error: {
-          code: 'worker_image_unavailable',
-          message: errorMessageOf(error, 'Worker image inspection failed.'),
-        },
-        requestId: start.requestId,
-      });
-      return;
+          terminalCause: 'image_inspect_failed',
+        }).catch(() => {});
+        await safeEndTurn(workspaceId, turnId, {
+          outcome: 'failed',
+          completedAt: new Date().toISOString(),
+          error: {
+            code: 'worker_image_unavailable',
+            message: errorMessageOf(error, 'Worker image inspection failed.'),
+          },
+          requestId: start.requestId,
+        });
+        return;
+      }
     }
 
     if (
@@ -2363,6 +2430,25 @@ export function createWorkerTurnRunner(deps: {
     } catch (error) {
       if (shutdown.aborted) return;
       if (await closeIfTurnAlreadyEnded()) return;
+      if (isDesiredObjectSetBoundExceededError(error)) {
+        noteStartWait(turnId, 'host_places_in_use');
+        await updateWorkerAttemptOffMain(
+          dataRoot,
+          { kind: 'close', attemptId, terminalCause: 'backend-busy' },
+          shutdown
+        ).catch(() => {});
+        return {
+          kind: 'retry-object-capacity',
+          previousSandboxRuntimeId: incarnationId,
+          reopenAttempt: true,
+          inspected: {
+            targetId: slot.targetId,
+            physicalEpoch: slot.physicalEpoch,
+            imageDigest,
+            result: inspected,
+          },
+        };
+      }
       logRedactedErrorCause('worker_storage_not_reserved', error, { workspaceId, turnId });
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
@@ -2393,6 +2479,7 @@ export function createWorkerTurnRunner(deps: {
       | 'cleaned' = 'none';
 
     let sandboxCreateAdmitted = false;
+    let retryAfterObjectCapacityWait = false;
     /** True only after the Host proved this Sandbox was created, so the ending may name its package. */
     let sandboxPlaced = false;
     let sessionOpened = false;
@@ -2591,7 +2678,17 @@ export function createWorkerTurnRunner(deps: {
             })
           );
         } catch (error) {
-          if (error instanceof NanoHostEffectNotEnqueuedError) sandboxCreateAdmitted = false;
+          if (error instanceof NanoHostEffectNotEnqueuedError) {
+            sandboxCreateAdmitted = false;
+            if (
+              isDesiredObjectSetBoundExceededError(error) &&
+              !shutdown.aborted &&
+              !interruptRequested.has(turnId)
+            ) {
+              retryAfterObjectCapacityWait = true;
+              noteStartWait(turnId, 'host_places_in_use');
+            }
+          }
           throw error;
         }
 
@@ -3683,7 +3780,9 @@ export function createWorkerTurnRunner(deps: {
           {
             kind: 'close',
             attemptId,
-            terminalCause: finalError?.code ?? finalOutcome,
+            terminalCause: retryAfterObjectCapacityWait
+              ? 'backend-busy'
+              : (finalError?.code ?? finalOutcome),
           },
           shutdown
         );
@@ -3721,6 +3820,31 @@ export function createWorkerTurnRunner(deps: {
       } finally {
         broker.unregisterHarness(sandboxBindingRef);
       }
+    }
+
+    // If Sandbox admission was refused solely because the Host desired-object set filled up after
+    // slot selection, and cleanup released the unadmitted place cleanly, return to the capacity wait
+    // instead of failing the Turn.
+    if (
+      retryAfterObjectCapacityWait &&
+      !cleanupNeedsReconcile &&
+      !shutdown.aborted &&
+      !interruptRequested.has(turnId) &&
+      !(await isTurnClosed())
+    ) {
+      endRun(turnId);
+      runDone.resolve();
+      return {
+        kind: 'retry-object-capacity',
+        previousSandboxRuntimeId: incarnationId,
+        reopenAttempt: true,
+        inspected: {
+          targetId: slot.targetId,
+          physicalEpoch: slot.physicalEpoch,
+          imageDigest,
+          result: inspected,
+        },
+      };
     }
 
     // 16. Publish final Turn ending in History (after Sandbox/Volume release when clean).
@@ -3769,7 +3893,97 @@ export function createWorkerTurnRunner(deps: {
     try {
       await holdThread(
         turn,
-        queueWait.runInDispatchContext(() => executeJob(job, placed))
+        queueWait.runInDispatchContext(async () => {
+          let currentJob = job;
+          let notifyPlaced = placed;
+          let cachedInspection: CachedImageInspection | null = null;
+          for (;;) {
+            const outcome = await executeJob(currentJob, notifyPlaced, cachedInspection);
+            if (!outcome || outcome.kind !== 'retry-object-capacity') {
+              return;
+            }
+            if (outcome.reopenAttempt) {
+              // Prior attempt already closed cleanly as not_accepted + backend-busy (NULL operation_id).
+              // Claim a fresh open attempt immediately so a Core restart during the wait keeps ownership.
+              const freshClaim = await claimWorkerTurnOffMain(
+                dataRoot,
+                {
+                  backendId: 'openshell',
+                  requestId: currentJob.start.requestId,
+                  workspaceId: turn.workspaceId,
+                  threadId: turn.threadId,
+                  turnId: turn.turnId,
+                  inputId: currentJob.workerInput.itemId,
+                  inputDigest: sha256HexText(currentJob.workerInput.text),
+                  triggerActor: currentJob.storedTurn.triggerActor,
+                  requestedAgentId: currentJob.storedTurn.agentId ?? 'agent_codex_host',
+                  profileRef: currentJob.storedTurn.agentProfileId ?? null,
+                  modelId: currentJob.start.modelId,
+                  reasoningEffort: currentJob.storedTurn.reasoningEffort ?? null,
+                  workerStorageChoice: currentJob.start.storageChoice,
+                  workspaceRoots: JSON.parse(currentJob.claim.workspaceRootsJson) as Parameters<
+                    typeof claimWorkerTurnOffMain
+                  >[1]['workspaceRoots'],
+                  credentialRef: currentJob.start.credential,
+                  serverAdminTokenId: currentJob.start.serverAdminTokenId,
+                  othersWaiting: null,
+                },
+                shutdown
+              );
+              if (freshClaim.status !== 'claimed') {
+                if (shutdown.aborted) return;
+                await safeEndTurn(turn.workspaceId, turn.turnId, {
+                  outcome: 'failed',
+                  completedAt: new Date().toISOString(),
+                  error: {
+                    code: 'worker_execution_failed',
+                    message:
+                      'Worker Turn could not re-enter placement after Host object capacity filled.',
+                  },
+                  requestId: currentJob.start.requestId,
+                });
+                return;
+              }
+              currentJob = { ...currentJob, claim: freshClaim };
+              notifyPlaced = () => {};
+            }
+            cachedInspection = outcome.inspected;
+            // Pause before re-entering placement so retries never spin in a tight loop,
+            // while still ending immediately on stop, cancel, or shutdown.
+            const retryController = new AbortController();
+            sandboxOfJob.set(turn.turnId, {
+              sandboxRuntimeId: outcome.previousSandboxRuntimeId,
+              launchId: currentJob.claim.launchId,
+              placement: retryController,
+            });
+            const retrySignal = AbortSignal.any([shutdown, retryController.signal]);
+            noteStartWait(turn.turnId, 'host_places_in_use');
+            try {
+              await delay(SLOT_POLL_INTERVAL_MS, retrySignal);
+            } catch {
+              // Aborted by stop or shutdown; handled right below.
+            } finally {
+              sandboxOfJob.delete(turn.turnId);
+            }
+            if (shutdown.aborted) return;
+            if (interruptRequested.has(turn.turnId)) {
+              interruptRequested.delete(turn.turnId);
+              await updateWorkerAttemptOffMain(dataRoot, {
+                kind: 'close',
+                attemptId: currentJob.claim.attemptId,
+                terminalCause: 'interrupted_before_launch',
+                admissionStatus: 'cancelled',
+              }).catch(() => {});
+              await safeEndTurn(turn.workspaceId, turn.turnId, {
+                outcome: 'cancelled',
+                completedAt: new Date().toISOString(),
+                error: { code: 'turn_interrupted', message: 'Turn was cancelled before launch.' },
+                requestId: currentJob.start.requestId,
+              });
+              return;
+            }
+          }
+        })
       );
     } catch (error) {
       queueWait.finish(shutdown.aborted ? 'unknown' : 'failure');

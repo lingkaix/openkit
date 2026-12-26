@@ -39,6 +39,7 @@ import {
 } from './nanohost-desired-objects-codecs.js';
 import {
   applyNanoHostDesiredObjectsMutation,
+  checkNanoHostSandboxHeadroom,
   type DesiredObjectFacts,
   type HostDesiredSyncObligationHooks,
   readHostNativeHandoffOutboxRow,
@@ -824,6 +825,47 @@ export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations
     },
   },
 
+  checkSandboxHeadroom: {
+    kind: 'read',
+    op: 'hosts.desired-objects.sandbox-headroom',
+    families: ['core'],
+    validateInput: (
+      payload: unknown
+    ): { readonly targetId: string; readonly allocatingSandboxIds: readonly string[] } => {
+      const parsed = z
+        .strictObject({
+          targetId: z.string().min(1),
+          allocatingSandboxIds: z.array(z.string().min(1)),
+        })
+        .safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.desired-objects.sandbox-headroom',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown) =>
+      value as { readonly hasHeadroom: boolean; readonly reason: string | null },
+    handler: (
+      ctx,
+      input: { readonly targetId: string; readonly allocatingSandboxIds: readonly string[] }
+    ) => {
+      try {
+        return checkNanoHostSandboxHeadroom(ctx.tx, input.targetId, input.allocatingSandboxIds);
+      } catch (error) {
+        mapDesiredObjectsRefusal(error, 'hosts.desired-objects.sandbox-headroom');
+      }
+    },
+  },
+
   getLastSync: {
     kind: 'read',
     op: 'hosts.desired-objects.last-sync',
@@ -1454,6 +1496,20 @@ export async function readNanoHostDesiredObjectOffMain(
     coreTarget(dataRoot),
     hostsDesiredObjectsStorageOps.getDesiredObject,
     { targetId, objectId },
+    options
+  );
+}
+
+/** Evaluates whether one more Sandbox fits inside the Host desired-object bound off-Main. */
+export async function checkNanoHostSandboxHeadroomOffMain(
+  dataRoot: string,
+  input: { readonly targetId: string; readonly allocatingSandboxIds: readonly string[] },
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<{ readonly hasHeadroom: boolean; readonly reason: string | null }> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    hostsDesiredObjectsStorageOps.checkSandboxHeadroom,
+    input,
     options
   );
 }

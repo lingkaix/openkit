@@ -608,6 +608,25 @@ export interface CreateNanoHostObjectExchangeInput {
   readonly now?: () => string;
 }
 
+/** Returns true when an error or its cause chain is a desired-object 256-bound refusal. */
+export function isDesiredObjectSetBoundExceededError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current !== null && current !== undefined; depth += 1) {
+    if (
+      (current instanceof NanoHostObjectExchangeError || current instanceof OperationError) &&
+      current.code === 'nanohost_object_set_bound_exceeded'
+    ) {
+      return true;
+    }
+    if (current instanceof Error && 'cause' in current) {
+      current = current.cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
 /** Authoritative Core-side NanoHost object exchange engine (R2, R3, R4, R11). */
 export interface NanoHostObjectExchange {
   /** Handles POST /api/nanohost/transport/objects/exchange on the authoritative H2 session. */
@@ -2648,7 +2667,11 @@ export function createNanoHostObjectExchange(
         }
       );
     } catch (error) {
-      if (isProvedNotCommittedStorageError(error)) {
+      if (
+        isProvedNotCommittedStorageError(error) ||
+        (error instanceof NanoHostObjectExchangeError &&
+          error.code === 'nanohost_object_set_bound_exceeded')
+      ) {
         throw new NanoHostEffectNotEnqueuedError(
           request.operation,
           request.objectId,
@@ -3672,24 +3695,41 @@ export function createNanoHostObjectExchange(
     const metaPayload: Record<string, unknown> | null = admission?.writerHold
       ? { writerHold: admission.writerHold }
       : null;
-    const revision = await upsertDesiredObject(
-      targetId,
-      {
-        id: frozen.objectId,
-        kind: 'storage',
-        want: 'run',
-        spec,
-      },
-      metaPayload,
-      undefined,
-      undefined,
-      {
-        readiness: entry.readiness,
-        readinessFrozen: true,
-        deadline: entry.deadline,
-        signal: entry.signal,
+    let revision: number;
+    try {
+      revision = await upsertDesiredObject(
+        targetId,
+        {
+          id: frozen.objectId,
+          kind: 'storage',
+          want: 'run',
+          spec,
+        },
+        metaPayload,
+        undefined,
+        undefined,
+        {
+          readiness: entry.readiness,
+          readinessFrozen: true,
+          deadline: entry.deadline,
+          signal: entry.signal,
+        }
+      );
+    } catch (error) {
+      if (
+        isProvedNotCommittedStorageError(error) ||
+        (error instanceof NanoHostObjectExchangeError &&
+          error.code === 'nanohost_object_set_bound_exceeded')
+      ) {
+        throw new NanoHostEffectNotEnqueuedError(
+          frozen.operation,
+          frozen.objectId,
+          (error as NanoHostObjectExchangeError).message,
+          { cause: error }
+        );
       }
-    );
+      throw error;
+    }
     const record = await readDesiredObject(targetId, frozen.objectId, entry.signal);
     return {
       targetId,
