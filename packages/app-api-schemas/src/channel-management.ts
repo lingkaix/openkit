@@ -21,7 +21,11 @@ const inside = z.discriminatedUnion('kind', [
   }),
 ]);
 const outside = z.strictObject({ place: id, sender: id });
-const settings = z.record(z.string(), z.json());
+// No program currently declares a public setting. A credential is never a setting.
+const settings = z.strictObject(
+  {},
+  { error: 'Connection settings must be empty. Do not enter credentials here.' }
+);
 const connection = z.strictObject({
   id,
   name: id,
@@ -121,6 +125,7 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
     ...boundary,
     credentials: signedIn,
     returnsOneTimeSecret: true,
+    inputSensitivity: 'secret stdin',
     description: 'Add a connection and show the key once for an outside program.',
     inputSchema: z.strictObject({ name: id, owner, program: id, settings }),
     outputSchema: configured,
@@ -129,6 +134,7 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
     ...boundary,
     credentials: signedIn,
     returnsOneTimeSecret: true,
+    inputSensitivity: 'secret stdin',
     description:
       'Change connection settings, declare an account change or replace the program key.',
     inputSchema: z.strictObject({

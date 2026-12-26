@@ -3,7 +3,7 @@
 This directory decides whether a subject may do something now, and records that decision. The rules of the evaluation are in `@openkit/policy-kernel`; this directory gives it the current facts.
 
 - `workspace-access.ts` turns memberships, Tokens, delegations and Policy into the graph that the kernel evaluates, and lists what a member may do.
-- `default-policy.ts` checks the entry class before a person can open, confirm or update a Channel or add or change a connection. An unchanged retry and removal still require the normal owner checks.
+- `default-policy.ts` checks the entry class before a person can open, confirm or update a Channel or add or change a connection. Only a non-model caller may remove a connection, which closes all Channels on it. Removal and an unchanged retry still require the normal owner checks.
 - `interception.ts` runs a decision that people can narrow with rules and approvals. A narrowing step can refuse or ask for a person; the kernel decides last, and only it can allow. The code can also ask a reviewing Agent, but no production code supplies one.
 - `statements.ts` defines the operations and limits that a Policy statement can name. The route groups `worker-control` and `nanohost` have no switch: Core ends and recovers work through them, so a change that adds such a switch is refused, and a stored one has no effect. `configuration.ts` prepares a change of the Policy and records who made it. `admitted-document.ts` proves that the Policy in the file is one that a person was admitted to write.
 - `action-conditions.ts` holds the human conditions on Actions. `resource-policy-*.ts` handle a request for access to a Workspace resource, its Review and its application.

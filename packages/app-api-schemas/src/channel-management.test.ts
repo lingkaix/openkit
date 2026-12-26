@@ -38,6 +38,25 @@ it('uses one switch for management and never exposes an issuer, binding or crede
   );
 });
 
+it('rejects credentials in ordinary settings before both connection writes', () => {
+  const add = operations['channel.connection-add'].inputSchema;
+  const update = operations['channel.connection-update'].inputSchema;
+  const details = { name: 'bot', settings: {} };
+  const initial = { ...details, owner: { kind: 'server' }, program: 'discord' };
+  const change = { ...details, kind: 'settings', enabled: true };
+  expect(add.safeParse(initial).success).toBe(true);
+  expect(update.safeParse({ id: 'one', change }).success).toBe(true);
+  for (const settings of [{ token: 'not-a-credential' }, { nested: { value: 'private' } }]) {
+    for (const result of [
+      add.safeParse({ ...initial, settings }),
+      update.safeParse({ id: 'one', change: { ...change, settings } }),
+    ]) {
+      expect(result.success).toBe(false);
+      expect(result.error?.issues[0]?.message).toContain('Connection settings');
+    }
+  }
+});
+
 it('does not let a caller assert the owner or the binding of a confirmed Channel', () => {
   const confirm = operations['channel.confirm'].inputSchema;
   const input = { id: 'channel', answer: { place: 'chat', sender: 'person' } };

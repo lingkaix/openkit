@@ -16,7 +16,7 @@
 - `src/*-operations.ts`: one table for each family of operations.
 - `src/operation-definitions.ts`: combines the tables into `OPERATION_DEFINITIONS`, and names the HTTP path and the MCP tool of each operation. It fails at load time when an id is duplicated or does not match its metadata in `@openkit/protocol/operations`.
 - The other files in `src/` hold the payload schemas of each family. `src/memory.ts` holds the operations on a user's own Memory.
-- `src/channel-management.ts` defines Channel and connection settings. These are App calls, not the methods a program uses to deliver messages. Only responses that start confirmation or configure a connection can include a one-time code or key.
+- `src/channel-management.ts` defines Channel and connection settings. These are App calls, not the methods a program uses to deliver messages. Only responses that start confirmation or configure a connection can include a one-time code or key. Connection writes take standard input in the CLI. The public settings object is empty; it cannot carry credentials.
 - `src/index.ts` is the only entry point.
 
 One family is exported but not part of the running API: the product integrity checks in `src/integrity-operations.ts`.

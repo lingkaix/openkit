@@ -23733,12 +23733,8 @@
           },
           "settings": {
             "type": "object",
-            "propertyNames": {
-              "type": "string"
-            },
-            "additionalProperties": {
-              "$ref": "#/$defs/__schema0"
-            }
+            "properties": {},
+            "additionalProperties": false
           }
         },
         "required": [
@@ -23747,40 +23743,7 @@
           "program",
           "settings"
         ],
-        "additionalProperties": false,
-        "$defs": {
-          "__schema0": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "number"
-              },
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              },
-              {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/__schema0"
-                }
-              },
-              {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {
-                  "$ref": "#/$defs/__schema0"
-                }
-              }
-            ]
-          }
-        }
+        "additionalProperties": false
       },
       "channel.connection-add.output": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -23940,12 +23903,8 @@
                   },
                   "settings": {
                     "type": "object",
-                    "propertyNames": {
-                      "type": "string"
-                    },
-                    "additionalProperties": {
-                      "$ref": "#/$defs/__schema0"
-                    }
+                    "properties": {},
+                    "additionalProperties": false
                   },
                   "enabled": {
                     "type": "boolean"
@@ -23992,40 +23951,7 @@
           "id",
           "change"
         ],
-        "additionalProperties": false,
-        "$defs": {
-          "__schema0": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "number"
-              },
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              },
-              {
-                "type": "array",
-                "items": {
-                  "$ref": "#/$defs/__schema0"
-                }
-              },
-              {
-                "type": "object",
-                "propertyNames": {
-                  "type": "string"
-                },
-                "additionalProperties": {
-                  "$ref": "#/$defs/__schema0"
-                }
-              }
-            ]
-          }
-        }
+        "additionalProperties": false
       },
       "channel.connection-update.output": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -199076,5 +199002,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:e1700b6c9b4782db0ee7334b6baec750e6686e51389ec7cfc7c39775f0fd9621"
+  "x-openkit-source-digest": "sha256:863f850e2eb02c0fc9c4565ef8870c9778e94c7f7a96bef857f0fafd85875e4d"
 }

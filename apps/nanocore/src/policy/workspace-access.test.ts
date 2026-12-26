@@ -882,6 +882,21 @@ function registerServerAccessTests() {
       ).toEqual([['decision', true]]);
     });
 
+    it('refuses model-driven connection removal even for an administrator Token', () => {
+      const base = {
+        operationId: 'channel.connection-remove' as const,
+        policyOperation: OPERATION_DEFINITIONS['channel.connection-remove'].policyOperation,
+        input: {},
+        delegated: true,
+        principal: 'user:admin',
+        actor: { kind: 'token' as const, tokenScope: 'server-admin' as const },
+      };
+      for (const modelRole of ['worker', 'coordinator', 'other'] as const) {
+        expect(entryClasses({ ...base, modelRole })).toEqual([['connection-removal', false]]);
+      }
+      expect(entryClasses({ ...base, modelRole: null })).toEqual([['connection-removal', true]]);
+    });
+
     it('keeps workspace.backup-remove closed to model callers while allowing non-model administrators', () => {
       const base = {
         operationId: 'workspace.backup-remove' as const,

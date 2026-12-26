@@ -359,6 +359,7 @@ const ENTRY_CLASS_RULES = [
     ],
     ['human']
   ),
+  entryClassRule('connection-removal', ['channel.connection-remove'], ['non-model']),
   entryClassRule(
     'workspace-lifecycle-model',
     ['workspace.archive', 'workspace.delete', 'workspace.backup-remove'],
@@ -439,7 +440,6 @@ const UNRESTRICTED_MUTATING_OPERATION_IDS = [
   'catalog.skill-candidate-submit',
   'catalog.skill-candidate-withdraw',
   'channel.close',
-  'channel.connection-remove',
   'channel.connection-retry',
   'composer.transcribe',
   'conversation.submit',
