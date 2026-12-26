@@ -16,17 +16,22 @@ import {
 import {
   type ActorRef,
   AgentIdSchema,
+  buildPolicyEvaluatedRules,
   canonicalIdentifierName,
   type PolicyBindingV1,
   type PolicyDelegationV1Schema,
+  type PolicyDocumentScopeV1,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
+  type PolicyEvaluatedRuleRoleV1,
+  type PolicyEvaluatedRulesV1,
+  type PolicyEvaluatedRuleV1,
   PolicyPermissionV1Schema,
   PolicyResourceV1Schema,
   PolicySubjectV1Schema,
   UserIdSchema,
 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
+import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import { OPERATION_METADATA } from '@openkit/protocol/operations';
 import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import type { z } from 'zod';
@@ -41,6 +46,8 @@ import {
   userTokenBaselineOperations,
   WORKSPACE_MEMBER_OPERATIONS,
 } from './default-policy.js';
+
+const SERVER_PROHIBITION = 'server-prohibit:';
 
 /**
  * The allowances that Core makes itself from the role or the credential of a person. No Policy
@@ -78,6 +85,104 @@ export function policyStatementOfKernelMatch(
   }
   // Each prohibition that Core names itself has a colon in its name.
   return { statementId: match.includes(':') ? null : match };
+}
+
+interface IndexedKernelRule {
+  readonly document: PolicyDocumentScopeV1;
+  readonly statement: PolicyDocumentV1['statements'][number];
+  readonly sourceDocument: PolicyDocumentV1;
+}
+
+interface LazyKernelEvaluatedRule extends IndexedKernelRule {
+  readonly role: PolicyEvaluatedRuleRoleV1;
+}
+
+interface KernelRuleIndex {
+  readonly associations: WeakMap<object, IndexedKernelRule[]>;
+  readonly prohibitions: WeakMap<object, IndexedKernelRule[]>;
+}
+
+const KERNEL_DIAGNOSTIC_CODES = new Set(['invalid-policy', 'missing-operation', 'invalid-request']);
+
+const kernelEvaluatedRules = new WeakMap<PolicyDecision, readonly LazyKernelEvaluatedRule[]>();
+
+/**
+ * Returns the authored Policy statements that contributed to one Kernel decision, computing
+ * statement digests lazily only when a caller actually records the decision.
+ *
+ * Returns `undefined` when `decision` was not produced by `evaluatePolicyKernel` (or depended on an
+ * unregistered sub-decision) so callers store `NULL` instead of falsely claiming `[]`.
+ */
+export function evaluatedRulesOfKernelDecision(
+  decision: PolicyDecision
+): readonly PolicyEvaluatedRuleV1[] | undefined {
+  const recorded = kernelEvaluatedRules.get(decision);
+  if (recorded === undefined) return undefined;
+  return recorded.map((rule) => ({
+    document: rule.document,
+    statementId: rule.statement.id,
+    digest: effectivePolicyStatementDigest(rule.statement, rule.sourceDocument),
+    role: rule.role,
+  }));
+}
+
+/**
+ * Builds bounded `PolicyEvaluatedRulesV1` for storage, returning `undefined` (`NULL`) when `entries`
+ * is absent or contains conflicting digests for the same `(document, statementId)` (for example
+ * when Policy changed mid-evaluation) so a refusal record is never lost.
+ */
+export function buildEvaluatedRulesOrUndefined(
+  entries: readonly PolicyEvaluatedRuleV1[] | undefined
+): PolicyEvaluatedRulesV1 | undefined {
+  if (entries === undefined) return undefined;
+  const digests = new Map<string, string>();
+  for (const entry of entries) {
+    const key = JSON.stringify([entry.document, entry.statementId]);
+    const existing = digests.get(key);
+    if (existing !== undefined && existing !== entry.digest) {
+      return undefined;
+    }
+    digests.set(key, entry.digest);
+  }
+  return buildPolicyEvaluatedRules(entries);
+}
+
+function indexKernelRule(
+  bucket: WeakMap<object, IndexedKernelRule[]>,
+  entry: object,
+  rule: IndexedKernelRule
+): void {
+  const existing = bucket.get(entry);
+  if (!existing) {
+    bucket.set(entry, [rule]);
+    return;
+  }
+  if (
+    !existing.some(
+      (item) =>
+        item.document === rule.document &&
+        item.statement === rule.statement &&
+        item.sourceDocument === rule.sourceDocument
+    )
+  ) {
+    existing.push(rule);
+  }
+}
+
+function propagateKernelRules(
+  source: PolicyDecision,
+  combinedEffect: PolicyDecision['effect'],
+  into: LazyKernelEvaluatedRule[]
+): boolean {
+  const rules = kernelEvaluatedRules.get(source);
+  if (rules === undefined) return false;
+  for (const rule of rules) {
+    into.push({
+      ...rule,
+      role: rule.role === 'decided' && source.effect !== combinedEffect ? 'matched' : rule.role,
+    });
+  }
+  return true;
 }
 
 export { WORKSPACE_MEMBER_OPERATIONS };
@@ -455,8 +560,97 @@ export function evaluatePolicyKernel(
       }
 ): PolicyDecision {
   if ('goal' in input && input.goal.humanKernel.effect === 'deny') return input.goal.humanKernel;
-  const { policy, request } = compilePolicyGraph(input);
-  return evaluateAccess(policy, request);
+  const { policy, request, ruleIndex } = compilePolicyGraphInternal(input);
+  // Assign unique slot IDs per association/prohibition object during evaluation so two authored
+  // statements with colliding external IDs (e.g. a Workspace statement named `server-prohibit:x`)
+  // can never be conflated; restore exact external IDs on the returned decision trace/reasons.
+  const slottedPolicy: PolicyState = {
+    ...policy,
+    associations: policy.associations.map((entry, index) => ({ ...entry, id: String(index) })),
+    ...(policy.prohibitions
+      ? {
+          prohibitions: policy.prohibitions.map((entry, index) => ({
+            ...entry,
+            id: String(index),
+          })),
+        }
+      : {}),
+  };
+  const rawDecision = evaluateAccess(slottedPolicy, request!);
+  const externalAssociationId = (slot: string): string => {
+    const index = Number(slot);
+    return Number.isInteger(index) && index >= 0 && index < policy.associations.length
+      ? policy.associations[index]!.id
+      : slot;
+  };
+  const externalProhibitionId = (slot: string): string => {
+    const index = Number(slot);
+    return policy.prohibitions &&
+      Number.isInteger(index) &&
+      index >= 0 &&
+      index < policy.prohibitions.length
+      ? policy.prohibitions[index]!.id
+      : slot;
+  };
+  const decision: PolicyDecision = {
+    effect: rawDecision.effect,
+    reasons: rawDecision.reasons.map((reason) =>
+      reason.code === 'restriction'
+        ? { ...reason, prohibitionId: externalProhibitionId(reason.prohibitionId) }
+        : reason.code === 'association-grant'
+          ? { ...reason, associationId: externalAssociationId(reason.associationId) }
+          : reason
+    ),
+    trace: {
+      ...rawDecision.trace,
+      matchedAssociations: rawDecision.trace.matchedAssociations.map(externalAssociationId),
+      matchedProhibitions: rawDecision.trace.matchedProhibitions.map(externalProhibitionId),
+    },
+  };
+  const isDiagnostic = rawDecision.reasons.some((reason) =>
+    KERNEL_DIAGNOSTIC_CODES.has(reason.code)
+  );
+  const evaluated: LazyKernelEvaluatedRule[] = [];
+  if (!isDiagnostic) {
+    for (const slot of rawDecision.trace.matchedProhibitions) {
+      const entry = policy.prohibitions?.[Number(slot)];
+      for (const rule of (entry ? ruleIndex.prohibitions.get(entry) : undefined) ?? []) {
+        evaluated.push({
+          ...rule,
+          role: decision.effect === 'deny' ? 'decided' : 'matched',
+        });
+      }
+    }
+    for (const slot of rawDecision.trace.matchedAssociations) {
+      const entry = policy.associations[Number(slot)];
+      for (const rule of (entry ? ruleIndex.associations.get(entry) : undefined) ?? []) {
+        evaluated.push({
+          ...rule,
+          role: decision.effect === 'allow' ? 'decided' : 'matched',
+        });
+      }
+    }
+  }
+  let complete = !isDiagnostic;
+  if ('goal' in input) {
+    if (!propagateKernelRules(input.goal.humanKernel, decision.effect, evaluated)) {
+      complete = false;
+    }
+  }
+  if ('issuerChain' in input) {
+    if (!propagateKernelRules(input.userKernel, decision.effect, evaluated)) {
+      complete = false;
+    }
+    for (const issuer of input.issuerChain ?? []) {
+      if (!propagateKernelRules(issuer.kernel, decision.effect, evaluated)) {
+        complete = false;
+      }
+    }
+  }
+  if (complete) {
+    kernelEvaluatedRules.set(decision, evaluated);
+  }
+  return decision;
 }
 
 /** The Kernel's one reading of Thread-container scope: active statements naming each Thread, in order. */
@@ -508,13 +702,33 @@ export function compilePolicyGraph(
   principal?: (ActorRef & { readonly kind: 'integration' }) | null;
   onBehalfOfUserId?: string | null;
 } {
+  const { ruleIndex: _ruleIndex, ...compiled } = compilePolicyGraphInternal(input);
+  return compiled;
+}
+
+function compilePolicyGraphInternal(
+  input: Parameters<typeof evaluatePolicyKernel>[0] | ExposureGraphFacts
+): {
+  policy: PolicyState;
+  request?: AccessRequest;
+  principal?: (ActorRef & { readonly kind: 'integration' }) | null;
+  onBehalfOfUserId?: string | null;
+  ruleIndex: KernelRuleIndex;
+} {
+  const ruleIndex: KernelRuleIndex = {
+    associations: new WeakMap(),
+    prohibitions: new WeakMap(),
+  };
   if ('ceilings' in input)
-    return requiredClasses(
-      input.principal,
-      input.operation,
-      PRODUCT_OPERATION_ACCESS_RIGHTS[input.operation],
-      input.ceilings
-    );
+    return {
+      ...requiredClasses(
+        input.principal,
+        input.operation,
+        PRODUCT_OPERATION_ACCESS_RIGHTS[input.operation],
+        input.ceilings
+      ),
+      ruleIndex,
+    };
   if ('thread' in input) {
     const facts = input.thread;
 
@@ -626,6 +840,7 @@ export function compilePolicyGraph(
           statement.kind === 'permission' && statement.effect === 'allow'
             ? [
                 {
+                  statement,
                   subject: workspacePolicyRecipient(statement)!,
                   operations: statement.scope.actions,
                 },
@@ -636,6 +851,7 @@ export function compilePolicyGraph(
           statement.kind === 'permission' && statement.effect === 'prohibit'
             ? [
                 {
+                  statement,
                   subject: workspacePolicyRecipient(statement)!,
                   operations: expandRestrictedOperations(statement.scope.actions),
                 },
@@ -661,12 +877,13 @@ export function compilePolicyGraph(
       const associations = [...policy.associations];
       for (const [index, grant] of managed.grants.entries()) {
         const attribute = `ua:resource-allocation${suffix}:${index}`;
+        const associationId = `assoc:resource-allocation${suffix}:${index}`;
         elements.push({ id: attribute, kind: 'userAttribute' });
         assignments.push({ child: attribute, parent: resourceClass });
         if (matchesThreadPolicySubject(grant.subject, facts.actor))
           assignments.push({ child: user, parent: attribute });
-        associations.push({
-          id: `assoc:resource-allocation${suffix}:${index}`,
+        const association = {
+          id: associationId,
           userAttribute: attribute,
           targetAttribute: resourceObjects,
           accessRights: grant.operations.map(
@@ -675,6 +892,12 @@ export function compilePolicyGraph(
                 operation as keyof typeof PRODUCT_OPERATION_ACCESS_RIGHTS
               ]
           ),
+        };
+        associations.push(association);
+        indexKernelRule(ruleIndex.associations, association, {
+          document: 'workspace',
+          statement: grant.statement,
+          sourceDocument: document,
         });
       }
       policy.elements = elements;
@@ -689,24 +912,29 @@ export function compilePolicyGraph(
             prohibition.subject.userId === facts.actor.userId;
           if (!restrictUser && !matchesThreadPolicySubject(prohibition.subject, facts.actor))
             return [];
-          return [
-            {
-              id: `prohibition:resource${suffix}:${index}`,
-              kind: restrictUser ? ('user' as const) : ('process' as const),
-              subject: restrictUser
-                ? user
-                : facts.actor.kind === 'agent'
-                  ? facts.actor.processId
-                  : user,
-              accessRights: prohibition.operations.map(
-                (operation) =>
-                  PRODUCT_OPERATION_ACCESS_RIGHTS[
-                    operation as keyof typeof PRODUCT_OPERATION_ACCESS_RIGHTS
-                  ]
-              ),
-              range: { type: 'disjunctive' as const, include: [resourceObjects] },
-            },
-          ];
+          const prohibitionId = `prohibition:resource${suffix}:${index}`;
+          const entry = {
+            id: prohibitionId,
+            kind: restrictUser ? ('user' as const) : ('process' as const),
+            subject: restrictUser
+              ? user
+              : facts.actor.kind === 'agent'
+                ? facts.actor.processId
+                : user,
+            accessRights: prohibition.operations.map(
+              (operation) =>
+                PRODUCT_OPERATION_ACCESS_RIGHTS[
+                  operation as keyof typeof PRODUCT_OPERATION_ACCESS_RIGHTS
+                ]
+            ),
+            range: { type: 'disjunctive' as const, include: [resourceObjects] },
+          };
+          indexKernelRule(ruleIndex.prohibitions, entry, {
+            document: 'workspace',
+            statement: prohibition.statement,
+            sourceDocument: document,
+          });
+          return [entry];
         }),
       ];
     }
@@ -728,6 +956,7 @@ export function compilePolicyGraph(
         target,
         operation: facts.operation,
       },
+      ruleIndex,
     };
   }
   if ('exposure' in input) {
@@ -740,6 +969,34 @@ export function compilePolicyGraph(
     // Resource availability has no requester (for example a signed Discord PING).
     // Its unbound UA is an actual-requester join point, never an implicit wildcard.
     // This parameterized class supplies no Actor, access request or allow association.
+    const prohibitions = document.statements
+      .filter(
+        (statement) =>
+          statement.kind === 'permission' &&
+          statement.state === 'active' &&
+          statement.effect === 'prohibit' &&
+          statement.scope.resources.some(
+            (resource) =>
+              resource.kind === 'container' &&
+              resource.container.kind === 'route-group-switch' &&
+              resource.container.id === group
+          )
+      )
+      .map((statement) => {
+        const entry = {
+          id: statement.id,
+          kind: 'userAttribute' as const,
+          subject,
+          accessRights: Object.values(PRODUCT_OPERATION_ACCESS_RIGHTS),
+          range: { type: 'disjunctive' as const, include: [objects] },
+        };
+        indexKernelRule(ruleIndex.prohibitions, entry, {
+          document: 'server',
+          statement,
+          sourceDocument: document,
+        });
+        return entry;
+      });
     return {
       policy: {
         elements: [
@@ -755,27 +1012,9 @@ export function compilePolicyGraph(
         ],
         associations: [],
         operations: [],
-        prohibitions: document.statements
-          .filter(
-            (statement) =>
-              statement.kind === 'permission' &&
-              statement.state === 'active' &&
-              statement.effect === 'prohibit' &&
-              statement.scope.resources.some(
-                (resource) =>
-                  resource.kind === 'container' &&
-                  resource.container.kind === 'route-group-switch' &&
-                  resource.container.id === group
-              )
-          )
-          .map((statement) => ({
-            id: statement.id,
-            kind: 'userAttribute' as const,
-            subject,
-            accessRights: Object.values(PRODUCT_OPERATION_ACCESS_RIGHTS),
-            range: { type: 'disjunctive' as const, include: [objects] },
-          })),
+        prohibitions,
       },
+      ruleIndex,
     };
   }
   if ('goal' in input) {
@@ -867,6 +1106,7 @@ export function compilePolicyGraph(
         user,
         ...(goal.process ? { process: goal.process } : {}),
       },
+      ruleIndex,
     };
   }
   if ('issuerChain' in input) {
@@ -930,6 +1170,7 @@ export function compilePolicyGraph(
       ...requiredClasses(user, input.operation, right, facts, matchingOwner),
       principal: binding?.principal ?? null,
       onBehalfOfUserId: matchingOwner ? binding!.principalOwnerUserId : null,
+      ruleIndex,
     };
   }
   const primary = 'facts' in input ? input : null;
@@ -1208,34 +1449,42 @@ export function compilePolicyGraph(
           primary.target.membership !== null));
     // Template authorship is not a wildcard requester. The original primary/credential classes
     // still authorize this exact requester. No autonomous association without trusted trigger facts.
-    const enabled =
-      resolved &&
-      (context.shipped ||
-        context.document.statements.some(
-          (statement) =>
-            statement.kind === 'permission' &&
-            statement.state === 'active' &&
-            statement.effect === 'allow' &&
-            statementAuthorApplies(statement, context.authorCurrent) &&
-            (statement.lifetime.notAfter === undefined ||
-              Date.parse(statement.lifetime.notAfter) > context.now) &&
-            statement.scope.resources.some(
-              (resource) =>
-                resource.kind === 'container' &&
-                resource.container.kind === 'context-preset' &&
-                resource.container.id === context.preset
-            )
-        ));
-    if (enabled)
-      policy.associations = [
-        ...policy.associations,
-        {
-          id: `assoc:context:${context.preset}`,
-          userAttribute: subject,
-          targetAttribute: contextObjects,
-          accessRights: [right(input.operation)],
-        },
-      ];
+    const matchedContextStatements =
+      resolved && !context.shipped
+        ? context.document.statements.filter(
+            (statement) =>
+              statement.kind === 'permission' &&
+              statement.state === 'active' &&
+              statement.effect === 'allow' &&
+              statementAuthorApplies(statement, context.authorCurrent) &&
+              (statement.lifetime.notAfter === undefined ||
+                Date.parse(statement.lifetime.notAfter) > context.now) &&
+              statement.scope.resources.some(
+                (resource) =>
+                  resource.kind === 'container' &&
+                  resource.container.kind === 'context-preset' &&
+                  resource.container.id === context.preset
+              )
+          )
+        : [];
+    const enabled = resolved && (context.shipped || matchedContextStatements.length > 0);
+    if (enabled) {
+      const associationId = `assoc:context:${context.preset}`;
+      const contextAssociation = {
+        id: associationId,
+        userAttribute: subject,
+        targetAttribute: contextObjects,
+        accessRights: [right(input.operation)],
+      };
+      policy.associations = [...policy.associations, contextAssociation];
+      for (const statement of matchedContextStatements) {
+        indexKernelRule(ruleIndex.associations, contextAssociation, {
+          document: 'server',
+          statement,
+          sourceDocument: context.document,
+        });
+      }
+    }
   }
 
   // Canonical resource attributes let the Kernel, not string-prefix matching, apply containment.
@@ -1390,68 +1639,81 @@ export function compilePolicyGraph(
       grant.repositoryPaths.includes(facts.repositoryPath) &&
       facts.binaries.length > 0 &&
       facts.binaries.every((binary) => grant.binaries.includes(binary));
-    if (allowed)
-      policy.associations = [
-        {
-          id: statement.id,
-          userAttribute: subject,
-          targetAttribute: objects,
-          accessRights: [right(input.operation)],
-        },
-      ];
+    if (allowed) {
+      const maintenanceAssociation = {
+        id: statement.id,
+        userAttribute: subject,
+        targetAttribute: objects,
+        accessRights: [right(input.operation)],
+      };
+      policy.associations = [maintenanceAssociation];
+      if (parsed.success) {
+        indexKernelRule(ruleIndex.associations, maintenanceAssociation, {
+          document: 'server',
+          statement,
+          sourceDocument: parsed.data,
+        });
+      }
+    }
   }
-  for (const statement of input.policy?.document.statements ?? []) {
-    if (
-      statement.kind !== 'permission' ||
-      statement.state !== 'active' ||
-      statement.effect !== 'prohibit'
-    )
-      continue;
-    const lifetime = statement.lifetime;
-    if (
-      lifetime.anchor.kind !== 'quarantine' &&
-      (statement.author.kind !== 'human' ||
-        !statementAuthorApplies(statement, input.policy!.authorCurrent) ||
-        !input.policy!.anchorCurrent(lifetime.anchor) ||
-        (lifetime.notAfter !== undefined && Date.parse(lifetime.notAfter) <= input.policy!.now))
-    )
-      continue;
-    const responsibleHumanId = primary
-      ? primary.facts.userId
-      : 'subject' in input && 'responsibleHumanId' in input.subject
-        ? input.subject.responsibleHumanId
-        : undefined;
-    for (const selector of statement.scope.subjects) {
-      const selectedProcess =
-        selector.kind === 'process' &&
-        process !== null &&
-        selector.workspaceId === process.workspaceId &&
-        selector.threadId === process.threadId &&
-        selector.turnId === process.turnId;
-      const selectedHumanForAgent =
-        principal.kind === 'agent' &&
-        responsibleHumanId !== undefined &&
-        selector.kind === 'human' &&
-        selector.id === responsibleHumanId;
+  if (input.policy) {
+    const policyDocumentScope = input.policy.documentScope;
+    for (const statement of input.policy.document.statements) {
       if (
-        !selectedProcess &&
-        !selectedHumanForAgent &&
-        canonicalIdentifierName(selector) !== canonicalIdentifierName(principal)
+        statement.kind !== 'permission' ||
+        statement.state !== 'active' ||
+        statement.effect !== 'prohibit'
       )
         continue;
-      policy.prohibitions = [
-        ...(policy.prohibitions ?? []),
-        {
+      const lifetime = statement.lifetime;
+      if (
+        lifetime.anchor.kind !== 'quarantine' &&
+        (statement.author.kind !== 'human' ||
+          !statementAuthorApplies(statement, input.policy.authorCurrent) ||
+          !input.policy.anchorCurrent(lifetime.anchor) ||
+          (lifetime.notAfter !== undefined && Date.parse(lifetime.notAfter) <= input.policy.now))
+      )
+        continue;
+      const responsibleHumanId = primary
+        ? primary.facts.userId
+        : 'subject' in input && 'responsibleHumanId' in input.subject
+          ? input.subject.responsibleHumanId
+          : undefined;
+      for (const selector of statement.scope.subjects) {
+        const selectedProcess =
+          selector.kind === 'process' &&
+          process !== null &&
+          selector.workspaceId === process.workspaceId &&
+          selector.threadId === process.threadId &&
+          selector.turnId === process.turnId;
+        const selectedHumanForAgent =
+          principal.kind === 'agent' &&
+          responsibleHumanId !== undefined &&
+          selector.kind === 'human' &&
+          selector.id === responsibleHumanId;
+        if (
+          !selectedProcess &&
+          !selectedHumanForAgent &&
+          canonicalIdentifierName(selector) !== canonicalIdentifierName(principal)
+        )
+          continue;
+        const prohibitionEntry = {
           id: statement.id,
-          kind: selectedProcess ? 'process' : 'user',
+          kind: selectedProcess ? ('process' as const) : ('user' as const),
           subject: selectedProcess ? processId! : user,
           accessRights: expandRestrictedOperations(statement.scope.actions).map(right),
           range: {
-            type: 'disjunctive',
+            type: 'disjunctive' as const,
             include: statement.scope.resources.map(resourceAttribute),
           },
-        },
-      ];
+        };
+        indexKernelRule(ruleIndex.prohibitions, prohibitionEntry, {
+          document: policyDocumentScope,
+          statement,
+          sourceDocument: input.policy.document,
+        });
+        policy.prohibitions = [...(policy.prohibitions ?? []), prohibitionEntry];
+      }
     }
   }
   for (const statement of primary?.serverPolicy?.document.statements ?? []) {
@@ -1464,19 +1726,23 @@ export function compilePolicyGraph(
       )
     )
       continue;
-    policy.prohibitions = [
-      ...(policy.prohibitions ?? []),
-      {
-        id: `server-prohibit:${statement.id}`,
-        kind: 'user',
-        subject: user,
-        accessRights: expandRestrictedOperations(statement.scope.actions).map(right),
-        range: {
-          type: 'disjunctive',
-          include: statement.scope.resources.map(resourceAttribute),
-        },
+    const prohibitionId = `${SERVER_PROHIBITION}${statement.id}`;
+    const serverProhibitionEntry = {
+      id: prohibitionId,
+      kind: 'user' as const,
+      subject: user,
+      accessRights: expandRestrictedOperations(statement.scope.actions).map(right),
+      range: {
+        type: 'disjunctive' as const,
+        include: statement.scope.resources.map(resourceAttribute),
       },
-    ];
+    };
+    indexKernelRule(ruleIndex.prohibitions, serverProhibitionEntry, {
+      document: 'server',
+      statement,
+      sourceDocument: primary!.serverPolicy!.document,
+    });
+    policy.prohibitions = [...(policy.prohibitions ?? []), serverProhibitionEntry];
   }
   return {
     policy,
@@ -1486,6 +1752,7 @@ export function compilePolicyGraph(
       operation: input.operation,
       ...(processId ? { process: processId } : {}),
     },
+    ruleIndex,
   };
 }
 
@@ -1539,6 +1806,8 @@ export interface ProductPolicyInput {
   /** Already admitted Policy and exact current subject, supplied by the native fact owner. */
   readonly policy?: {
     readonly document: PolicyDocumentV1;
+    /** Authored Policy document that supplied `document`. */
+    readonly documentScope: PolicyDocumentScopeV1;
     readonly subject: z.infer<typeof PolicySubjectV1Schema>;
     readonly now: number;
     readonly authorCurrent: (userId: string) => boolean;

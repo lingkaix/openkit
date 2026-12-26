@@ -50,6 +50,8 @@ import {
   recordBootPolicySelfCheckDecisions,
   recordProductPermissionDecision,
 } from '../policy/permission-decisions.js';
+import { policyCopy } from '../policy/policy-copy.js';
+import { readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
   type SchedulerAdmissionAuthorityRecord,
@@ -57,9 +59,9 @@ import {
 } from '../policy/worker-lineage-authorizer.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
-import { bindWorkspaceSqlite, openCoreDb, type UserDb } from './db.js';
+import { bindWorkspaceSqlite, openCoreDb, openUserDb, openWorkspaceDb, type UserDb } from './db.js';
 import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { applyMigrations, applyNativeScopeMigrations } from './migrate.js';
+import { applyMigrations, applyNativeScopeMigrations, applyScopedMigrations } from './migrate.js';
 
 const roots: string[] = [];
 const handles: Database.Database[] = [];
@@ -1522,5 +1524,65 @@ describe('Policy Tier 1 storage contracts', () => {
         statementRef
       )
     ).toBe(1);
+  });
+
+  it('enforces evaluated_rules_json SQL CHECK in core, workspace, and user databases, keeps legacy NULL rows readable, and fails closed on damaged JSON in copy verification', () => {
+    const { dataRoot, coreDb, workspaceId, ownerUserId } = setupCoreWithUserAndWorkspace(
+      'openkit-pol-eval-rules-check-'
+    );
+    const wsDb = openWorkspaceDb(dataRoot, workspaceId);
+    const userDb = openUserDb(dataRoot, ownerUserId);
+    applyScopedMigrations(wsDb);
+    applyScopedMigrations(userDb);
+    const insertSql = `INSERT INTO permission_decisions (
+      decision_id, schema_version, owner_scope, workspace_id, policy_engine_version,
+      policy_snapshot_id, subject_summary_json, action, resource_summary_json,
+      context_summary_json, result, reason_code, enforcement_point, mediation_json,
+      evaluated_rules_json, required_approval_kind, approval_id, audit_event_id, created_at
+    ) VALUES (?, 1, ?, ?, 'fixture:v1', 'snap', '{}', 'tool.use', '{}', '{}', 'allow', 'granted', 'test', NULL, ?, NULL, NULL, NULL, '2026-12-26T00:00:00.000Z')`;
+    try {
+      for (const [db, scope, wsId] of [
+        [coreDb.sqlite, 'server', null],
+        [wsDb.sqlite, 'workspace', workspaceId],
+        [userDb.sqlite, 'user', null],
+      ] as const) {
+        expect(() =>
+          db
+            .prepare(insertSql)
+            .run('pd_00000000-0000-7000-8000-000000000101', scope, wsId, 'not-json')
+        ).toThrow();
+        expect(() =>
+          db.prepare(insertSql).run('pd_00000000-0000-7000-8000-000000000102', scope, wsId, '[]')
+        ).toThrow();
+        const legacyId = 'pd_00000000-0000-7000-8000-000000000103';
+        db.prepare(insertSql).run(legacyId, scope, wsId, null);
+        const legacyRow = db
+          .prepare('SELECT * FROM permission_decisions WHERE decision_id = ?')
+          .get(legacyId);
+        expect(readPermissionDecisionRowV1(legacyRow).evaluatedRules).toBeUndefined();
+      }
+
+      const damagedId = 'pd_00000000-0000-7000-8000-000000000199';
+      wsDb.sqlite
+        .prepare(insertSql)
+        .run(
+          damagedId,
+          'workspace',
+          workspaceId,
+          JSON.stringify({ schemaVersion: 1, entries: [], truncated: true })
+        );
+      const damagedRows = wsDb.sqlite
+        .prepare('SELECT * FROM permission_decisions WHERE decision_id = ?')
+        .all(damagedId) as Record<string, unknown>[];
+      expect(() => readPermissionDecisionRowV1(damagedRows[0])).toThrow();
+      expect(() =>
+        policyCopy[0]!.verify({
+          rows: (table: string) => (table === 'permission_decisions' ? damagedRows : []),
+        } as unknown as Parameters<NonNullable<(typeof policyCopy)[0]['verify']>>[0])
+      ).toThrow();
+    } finally {
+      wsDb.sqlite.close();
+      userDb.sqlite.close();
+    }
   });
 });

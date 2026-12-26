@@ -1,16 +1,20 @@
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
   allocateEntityId,
+  buildPolicyEvaluatedRules,
   type DelegatedBy,
   type PolicyApprovalBindingV1Schema,
   type PolicyBindingV1,
   type PolicyDecisionV1,
+  type PolicyDocumentScopeV1,
   type PolicyDocumentV1,
+  type PolicyEvaluatedRulesV1,
+  type PolicyEvaluatedRuleV1,
   type PolicyInvocationV1,
   type PolicyPermissionV1Schema,
   type Thread,
 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
+import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { recordUserAuditEvent, recordWorkspaceAuditEvent } from '../audit-events.js';
 import { resolveDelegatedBy } from '../auth/audit-attribution.js';
@@ -44,7 +48,11 @@ import {
   validatePolicyDocument,
 } from './statements.js';
 import type { GoalTaskAccessResult } from './workspace-access.js';
-import { compilePolicyGraph } from './workspace-access.js';
+import {
+  buildEvaluatedRulesOrUndefined,
+  compilePolicyGraph,
+  evaluatedRulesOfKernelDecision,
+} from './workspace-access.js';
 
 type PermissionDecisionResult = RecordProductPermissionDecisionInput['result'];
 
@@ -67,6 +75,8 @@ export interface DeterministicPolicyParticipant {
 /** Current owner facts and existing durable owner used by the I16 pilot. */
 interface InterceptionFacts {
   readonly document: PolicyDocumentV1;
+  /** Authored Policy document that supplied `document`. */
+  readonly documentScope: PolicyDocumentScopeV1;
   readonly proposal: PolicyProposal;
   readonly authorizationRevision: string;
   /** Current conditions selected by the operation's existing resource owner. */
@@ -120,6 +130,8 @@ export interface InterceptionDecision {
   readonly proposalDigest: string;
   readonly policyRevision: string;
   readonly authorizationRevision: string;
+  /** Evaluated rule digests recorded on this decision, or absent when not provably complete. */
+  readonly evaluatedRules?: PolicyEvaluatedRulesV1 | undefined;
   /** Present only for the current Goal Task association gap, never a human/participant refusal. */
   readonly escalation?: GoalTaskAccessResult['escalation'];
 }
@@ -263,6 +275,11 @@ export class PolicyInterception {
     const advice: unknown[] = [];
     const results: PermissionDecisionResult[] = [];
     const used: PolicyBindingV1[] = [];
+    const evaluatedGates: {
+      readonly binding: PolicyBindingV1;
+      readonly effectiveResult: PermissionDecisionResult;
+      readonly shadow: boolean;
+    }[] = [];
     const humanApproved =
       input.humanApproval &&
       input.humanApproval.binding.proposalDigest === proposalDigest &&
@@ -277,6 +294,7 @@ export class PolicyInterception {
       invocations,
       results,
       used,
+      evaluatedGates,
       policyRevision,
       proposalDigest,
       humanApproved,
@@ -286,7 +304,8 @@ export class PolicyInterception {
   /** Runs the supported pilot modes and retains evidence before releasing a result. */
   async decide(input: InterceptionInput): Promise<InterceptionDecision> {
     const prepared = this.prepareDecision(input);
-    const { bindings, advice, invocations, results, used, humanApproved } = prepared;
+    const { bindings, advice, invocations, results, used, evaluatedGates, humanApproved } =
+      prepared;
     const { policyRevision, proposalDigest } = prepared;
     for (const binding of bindings.filter((value) => value.mode === 'gate')) {
       if (binding.lifetime.uses !== undefined) {
@@ -309,13 +328,17 @@ export class PolicyInterception {
       }
       const evaluated = await this.invoke(input, binding, advice, policyRevision, proposalDigest);
       invocations.push(evaluated.reference);
-      if (binding.state === 'shadow') continue;
-      used.push(binding);
-      results.push(
+      if (binding.state === 'shadow') {
+        evaluatedGates.push({ binding, effectiveResult: evaluated.result, shadow: true });
+        continue;
+      }
+      const effectiveResult =
         evaluated.result === 'require_escalation' && humanApproved
           ? 'not_applicable'
-          : evaluated.result
-      );
+          : evaluated.result;
+      used.push(binding);
+      evaluatedGates.push({ binding, effectiveResult, shadow: false });
+      results.push(effectiveResult);
     }
     const preparedDecision = this.prepareFinalDecision(input, prepared);
     await recordProductPermissionDecision(preparedDecision.record);
@@ -330,7 +353,16 @@ export class PolicyInterception {
     readonly record: RecordProductPermissionDecisionInput<UserScope>;
     readonly decision: InterceptionDecision;
   } {
-    const { results, used, advice, policyRevision, proposalDigest, invocations } = prepared;
+    const {
+      results,
+      used,
+      evaluatedGates,
+      advice,
+      policyRevision,
+      proposalDigest,
+      invocations,
+      humanApproved,
+    } = prepared;
     let current = false;
     try {
       current = input.stillCurrent();
@@ -417,6 +449,55 @@ export class PolicyInterception {
             ).values(),
           ]
         : [];
+    const kernelRules = kernel ? evaluatedRulesOfKernelDecision(kernel) : undefined;
+    let evaluatedRules: PolicyEvaluatedRulesV1 | undefined;
+    if (current && result !== 'error' && kernel && kernelRules !== undefined) {
+      const evaluatedRuleEntries: PolicyEvaluatedRuleV1[] = [];
+      for (const entry of kernelRules) {
+        evaluatedRuleEntries.push({
+          ...entry,
+          role: entry.role === 'decided' && kernel.effect !== result ? 'matched' : entry.role,
+        });
+      }
+      for (const gate of evaluatedGates) {
+        evaluatedRuleEntries.push({
+          document: input.documentScope,
+          statementId: gate.binding.id,
+          digest: effectivePolicyStatementDigest(gate.binding, input.document),
+          role:
+            !gate.shadow && result !== 'allow' && gate.effectiveResult === result
+              ? 'decided'
+              : 'matched',
+        });
+      }
+      for (const condition of input.permissions ?? []) {
+        const decidedByCondition =
+          (condition.effect === 'prohibit' && result === 'deny') ||
+          (condition.effect === 'require_approval' &&
+            !humanApproved &&
+            result === 'require_approval');
+        evaluatedRuleEntries.push({
+          document: input.documentScope,
+          statementId: condition.id,
+          digest: effectivePolicyStatementDigest(condition, input.document),
+          role: decidedByCondition ? 'decided' : 'matched',
+        });
+      }
+      for (const { statement } of input.authorizationUses ?? []) {
+        const currentStatement = input.document.statements.find(
+          (value) => value.id === statement.id
+        );
+        if (currentStatement) {
+          evaluatedRuleEntries.push({
+            document: input.documentScope,
+            statementId: currentStatement.id,
+            digest: effectivePolicyStatementDigest(currentStatement, input.document),
+            role: 'matched',
+          });
+        }
+      }
+      evaluatedRules = buildEvaluatedRulesOrUndefined(evaluatedRuleEntries);
+    }
     const finalInput = decisionInput(input, policyRevision);
     const record: RecordProductPermissionDecisionInput<UserScope> = {
       ...finalInput,
@@ -444,6 +525,7 @@ export class PolicyInterception {
             : result === 'allow'
               ? 'granted'
               : 'evaluation_error',
+      ...(evaluatedRules !== undefined ? { evaluatedRules } : {}),
       mediation: {
         operation: input.proposal.operation,
         stage: 'decide',
@@ -471,6 +553,7 @@ export class PolicyInterception {
         proposalDigest,
         policyRevision,
         authorizationRevision: input.authorizationRevision,
+        ...(evaluatedRules !== undefined ? { evaluatedRules } : {}),
         ...(result === 'require_escalation' && escalation ? { escalation } : {}),
       },
     };
@@ -685,6 +768,14 @@ export class PolicyInterception {
                 ? 'require_approval'
                 : 'granted',
         policyInvocation: invocation,
+        evaluatedRules: buildPolicyEvaluatedRules([
+          {
+            document: input.documentScope,
+            statementId: binding.id,
+            digest: effectivePolicyStatementDigest(binding, input.document),
+            role: 'decided',
+          },
+        ]),
         mediation: {
           operation: binding.operation,
           stage: binding.stage,

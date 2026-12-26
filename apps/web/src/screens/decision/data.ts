@@ -30,7 +30,13 @@ export interface Decision {
   /** Decisions of the checks that ran before this one. */
   earlierDecisionIds: readonly string[];
   /** Absent for a reader who may not administer Policy, null when the record cannot name its rules. */
-  rules?: readonly (Pick<Rule, 'statementId' | 'role' | 'state'> & { spentUse: boolean })[] | null;
+  rules?:
+    | readonly (Pick<Rule, 'document' | 'statementId' | 'role' | 'state'> & {
+        spentUse: boolean;
+      })[]
+    | null;
+  /** Whether the recorded rule list hit the storage cap; absent on legacy records and for non-administrators. */
+  rulesTruncated?: boolean;
 }
 
 function objectOf(value: unknown): Readonly<Record<string, unknown>> {
@@ -47,7 +53,11 @@ function partyOf(value: unknown): Party | null {
 }
 
 /** Takes the fields that a person may see from a record. The rest of the record is never copied. */
-export function projectDecision({ permissionDecision, rules }: DecisionResponse): Decision {
+export function projectDecision({
+  permissionDecision,
+  rules,
+  rulesTruncated,
+}: DecisionResponse): Decision {
   const subject = objectOf(permissionDecision.subjectSummary);
   const context = objectOf(permissionDecision.contextSummary);
   const process = { ...objectOf(context.process), ...objectOf(subject.process) };
@@ -77,13 +87,15 @@ export function projectDecision({ permissionDecision, rules }: DecisionResponse)
       ? {}
       : {
           rules:
-            rules?.map(({ statementId, role, state }) => ({
+            rules?.map(({ document, statementId, role, state }) => ({
+              ...(document === undefined ? {} : { document }),
               statementId: projectSafeValue(statementId) as string,
               role,
               state,
               spentUse: spent.has(statementId),
             })) ?? null,
         }),
+    ...(rulesTruncated === undefined ? {} : { rulesTruncated }),
   };
 }
 

@@ -61,7 +61,12 @@ import {
   preparePolicyDocument,
   validatePolicyDocument,
 } from './statements.js';
-import { canPersonChangePolicy, policyScopeContains } from './workspace-access.js';
+import {
+  buildEvaluatedRulesOrUndefined,
+  canPersonChangePolicy,
+  evaluatedRulesOfKernelDecision,
+  policyScopeContains,
+} from './workspace-access.js';
 
 /** Container kinds where each Policy right actually occurs across declared operations and routes. */
 const POLICY_OPERATION_CONTAINERS: ReadonlyMap<
@@ -725,6 +730,7 @@ export async function recordPolicyWriteDecision(input: {
     responsibleHumanId: input.actor.userId,
   };
   const decisionId = allocateEntityId('pd');
+  const evaluatedRules = buildEvaluatedRulesOrUndefined(evaluatedRulesOfKernelDecision(kernel));
   await recordProductPermissionDecision({
     coreDb: input.coreDb,
     decisionId,
@@ -750,6 +756,7 @@ export async function recordPolicyWriteDecision(input: {
       turnId: input.turnId,
     },
     enforcementPoint: 'policy.write@decide',
+    ...(evaluatedRules !== undefined ? { evaluatedRules } : {}),
     mediation: {
       operation: 'policy.write',
       stage: 'decide',

@@ -1,7 +1,13 @@
-import { PermissionDecisionIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { parseWorkspacePolicyDocument } from '@openkit/config-schema';
+import {
+  PermissionDecisionIdSchema,
+  type PolicyDocumentV1,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { decodeContinuation, encodeContinuation } from '../evidence-paging.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
@@ -17,6 +23,7 @@ import {
 } from '../policy/permission-decisions.js';
 import { createResourcePolicyOperationImplementations } from '../policy/resource-policy-operations.js';
 import { checkResourcePolicyCommandIntentAsync } from '../policy/resource-policy-requests.js';
+import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
@@ -100,11 +107,13 @@ export function createPolicyModule({ dataRoot, runtimeConfig }: CoreServices): C
               ...(input.limit !== undefined ? { limit: input.limit } : {}),
             }
           );
-          const permissionDecisions = decisions.map((decision) => ({
-            ...decision,
-            ownerScope: 'workspace' as const,
-            workspaceId,
-          }));
+          const permissionDecisions = decisions.map(
+            ({ evaluatedRules: _evaluatedRules, ...decision }) => ({
+              ...decision,
+              ownerScope: 'workspace' as const,
+              workspaceId,
+            })
+          );
           const last = permissionDecisions.at(-1);
           return {
             workspaceId,
@@ -133,8 +142,9 @@ export function createPolicyModule({ dataRoot, runtimeConfig }: CoreServices): C
           );
           if (!decision)
             throw new OperationError('not_found', 'The permission decision was not found.', 404);
+          const { evaluatedRules: _evaluatedRules, ...publicDecision } = decision;
           const permissionDecision = {
-            ...decision,
+            ...publicDecision,
             ownerScope: 'workspace' as const,
             workspaceId,
           };
@@ -142,19 +152,34 @@ export function createPolicyModule({ dataRoot, runtimeConfig }: CoreServices): C
           // administrator credential gets the comparison with the present Policy.
           if (caller.kind !== 'user' || !caller.isDeploymentAdministrator)
             return { workspaceId, permissionDecision };
+          const snapshot = runtimeConfig.current();
+          const server = await readAdmittedPolicyDocumentOffMain(
+            dataRoot,
+            snapshot.openKitConfig.policy?.mediation
+          ).catch((error: unknown) => {
+            if (isPolicyAdmissionUnavailable(error)) return null;
+            throw error;
+          });
+          const configuredWorkspace = findWorkspaceConfig(snapshot, workspaceId)?.config.workspace
+            .policy?.mediation;
+          let workspace: PolicyDocumentV1 | null;
+          if (configuredWorkspace === undefined) {
+            workspace = EMPTY_POLICY_DOCUMENT;
+          } else {
+            try {
+              workspace = parseWorkspacePolicyDocument(workspaceId, configuredWorkspace);
+            } catch {
+              workspace = null;
+            }
+          }
+          const compared = comparePermissionDecisionRules(decision, { server, workspace });
           return {
             workspaceId,
             permissionDecision,
-            rules: comparePermissionDecisionRules(
-              decision,
-              await readAdmittedPolicyDocumentOffMain(
-                dataRoot,
-                runtimeConfig.current().openKitConfig.policy?.mediation
-              ).catch((error: unknown) => {
-                if (isPolicyAdmissionUnavailable(error)) return null;
-                throw error;
-              })
-            ),
+            rules: compared.rules,
+            ...(compared.rulesTruncated === undefined
+              ? {}
+              : { rulesTruncated: compared.rulesTruncated }),
           };
         } catch (error) {
           policyReadFailure(error);
@@ -171,11 +196,13 @@ export function createPolicyModule({ dataRoot, runtimeConfig }: CoreServices): C
               ...(input.limit !== undefined ? { limit: input.limit } : {}),
             }
           );
-          const permissionDecisions = decisions.map((decision) => ({
-            ...decision,
-            ownerScope: 'server' as const,
-            workspaceId: null,
-          }));
+          const permissionDecisions = decisions.map(
+            ({ evaluatedRules: _evaluatedRules, ...decision }) => ({
+              ...decision,
+              ownerScope: 'server' as const,
+              workspaceId: null,
+            })
+          );
           const last = permissionDecisions.at(-1);
           return {
             permissionDecisions,

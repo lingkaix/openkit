@@ -7,6 +7,7 @@ import {
   compareCodeUnits,
   type PolicyAgentPrincipalV1,
   type PolicyBindingV1,
+  type PolicyDocumentScopeV1,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
   type PolicyPermissionV1Schema,
@@ -1000,6 +1001,7 @@ export function selectPolicyBindings(input: {
 /** Resolves the current accountable agent and its explicit domain through the existing Kernel. */
 export function readPolicyAgentPrincipal(input: {
   document: PolicyDocumentV1;
+  documentScope: PolicyDocumentScopeV1;
   participant: PolicyBindingV1['participant'];
   proposal: Pick<PolicyProposal, 'subject' | 'workspaceId' | 'resource'>;
   /** Semantic operation supplied by its native metadata/effect owner. */
@@ -1051,6 +1053,7 @@ export function readPolicyAgentPrincipal(input: {
       domain: { id: current.id, scope: current.scope },
       policy: {
         document: input.document,
+        documentScope: input.documentScope,
         now: input.now,
         authorCurrent: input.authorCurrent,
         anchorCurrent: input.anchorCurrent,

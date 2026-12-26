@@ -6,6 +6,8 @@ import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.j
 import { isCurrentServerPolicyAuthor } from '../policy/operation-authorizer.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import {
+  buildEvaluatedRulesOrUndefined,
+  evaluatedRulesOfKernelDecision,
   evaluatePolicyKernel,
   type WorkerGitReadMaintenanceFacts,
 } from '../policy/workspace-access.js';
@@ -62,6 +64,7 @@ async function evaluate({ dataRoot, runtimeConfig }: Services, repair: Delegated
     maintenance: { document, facts: { ...facts, now }, authorCurrent },
     policy: {
       document,
+      documentScope: 'server',
       now: now.getTime(),
       authorCurrent,
       anchorCurrent: ({ id, kind, owner }) =>
@@ -98,6 +101,7 @@ export async function admitDelegatedRepair(services: Services, repair: Delegated
   const { body, candidate, facts, requestId, threadId, turnId, userId } = repair;
   const { decision, document, now, snapshot } = await evaluate(services, repair);
   const decisionId = allocateEntityId('pd');
+  const evaluatedRules = buildEvaluatedRulesOrUndefined(evaluatedRulesOfKernelDecision(decision));
   await recordProductPermissionDecision({
     coreDb: { dataRoot: services.dataRoot },
     decisionId,
@@ -130,6 +134,7 @@ export async function admitDelegatedRepair(services: Services, repair: Delegated
     result: decision.effect,
     reasonCode: decision.reasons[0]?.code ?? 'unknown',
     enforcementPoint: OPERATION,
+    ...(evaluatedRules !== undefined ? { evaluatedRules } : {}),
     auditActor: { kind: 'user', id: userId },
     now,
   });

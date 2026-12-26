@@ -559,6 +559,54 @@ export const PolicyWriteOutcomeV1Schema = z
   })
   .strict();
 
+/** Maximum number of evaluated Policy rules recorded on one PermissionDecision row. */
+export const POLICY_EVALUATED_RULES_MAX_ENTRIES = 64;
+
+/** Authored Policy document that supplied one evaluated rule. */
+export const PolicyDocumentScopeV1Schema = z.enum(['server', 'workspace']);
+/** Role of one evaluated authored rule in producing a PermissionDecision. */
+export const PolicyEvaluatedRuleRoleV1Schema = z.enum(['decided', 'matched']);
+
+/** One evaluated authored Policy statement recorded on a PermissionDecision row. */
+export const PolicyEvaluatedRuleV1Schema = z
+  .object({
+    document: PolicyDocumentScopeV1Schema,
+    statementId: z.string().min(1),
+    digest: PolicyDigestV1Schema,
+    role: PolicyEvaluatedRuleRoleV1Schema,
+  })
+  .strict();
+
+/** Bounded, versioned list of authored Policy statements evaluated for one PermissionDecision. */
+export const PolicyEvaluatedRulesV1Schema = z
+  .object({
+    schemaVersion: z.literal(1),
+    entries: z.array(PolicyEvaluatedRuleV1Schema).max(POLICY_EVALUATED_RULES_MAX_ENTRIES),
+    truncated: z.boolean(),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    if (value.truncated && value.entries.length !== POLICY_EVALUATED_RULES_MAX_ENTRIES) {
+      context.addIssue({
+        code: 'custom',
+        path: ['truncated'],
+        message: `Truncated evaluated rule lists must contain exactly ${POLICY_EVALUATED_RULES_MAX_ENTRIES} entries.`,
+      });
+    }
+    const seen = new Set<string>();
+    for (const [index, entry] of value.entries.entries()) {
+      const key = JSON.stringify([entry.document, entry.statementId]);
+      if (seen.has(key)) {
+        context.addIssue({
+          code: 'custom',
+          path: ['entries', index],
+          message: 'Evaluated rule entries must be unique per document and statementId.',
+        });
+      }
+      seen.add(key);
+    }
+  });
+
 /** Shared v1 statement shapes; native owners alone decide current activation. */
 export type PolicyDocumentV1 = z.infer<typeof PolicyDocumentV1Schema>;
 /** One versioned binding from the authored Policy collection. */
@@ -570,3 +618,49 @@ export type PolicyInvocationV1 = z.infer<typeof PolicyInvocationV1Schema>;
 
 /** One accountable native agent declaration in the existing Policy owner. */
 export type PolicyAgentPrincipalV1 = z.infer<typeof PolicyAgentPrincipalV1Schema>;
+/** Authored Policy document scope for an evaluated rule entry. */
+export type PolicyDocumentScopeV1 = z.infer<typeof PolicyDocumentScopeV1Schema>;
+/** Role of an evaluated rule entry. */
+export type PolicyEvaluatedRuleRoleV1 = z.infer<typeof PolicyEvaluatedRuleRoleV1Schema>;
+/** One evaluated rule entry recorded on a PermissionDecision. */
+export type PolicyEvaluatedRuleV1 = z.infer<typeof PolicyEvaluatedRuleV1Schema>;
+/** Bounded evaluated rule list recorded on a PermissionDecision. */
+export type PolicyEvaluatedRulesV1 = z.infer<typeof PolicyEvaluatedRulesV1Schema>;
+
+/**
+ * Deduplicates, deterministically sorts (keeping deciding rules before matched rules), and bounds
+ * evaluated Policy rules for storage on one PermissionDecision row.
+ */
+export function buildPolicyEvaluatedRules(
+  input: readonly PolicyEvaluatedRuleV1[]
+): PolicyEvaluatedRulesV1 {
+  const byKey = new Map<string, PolicyEvaluatedRuleV1>();
+  for (const raw of input) {
+    const entry = PolicyEvaluatedRuleV1Schema.parse(raw);
+    const key = JSON.stringify([entry.document, entry.statementId]);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, entry);
+      continue;
+    }
+    if (existing.digest !== entry.digest) {
+      throw new Error(
+        `Conflicting evaluated rule digests for ${entry.document}:${entry.statementId}.`
+      );
+    }
+    if (existing.role !== 'decided' && entry.role === 'decided') {
+      byKey.set(key, entry);
+    }
+  }
+  const sorted = [...byKey.values()].sort((left, right) => {
+    if (left.role !== right.role) return left.role === 'decided' ? -1 : 1;
+    if (left.document !== right.document) return left.document < right.document ? -1 : 1;
+    return left.statementId < right.statementId ? -1 : left.statementId > right.statementId ? 1 : 0;
+  });
+  const truncated = sorted.length > POLICY_EVALUATED_RULES_MAX_ENTRIES;
+  return {
+    schemaVersion: 1,
+    entries: truncated ? sorted.slice(0, POLICY_EVALUATED_RULES_MAX_ENTRIES) : sorted,
+    truncated,
+  };
+}

@@ -43,6 +43,8 @@ export const WorkspacePermissionDecisionSchema = z
 /** How a Policy statement that a decision named compares with the admitted Policy of this moment. */
 export const PermissionDecisionRuleSchema = z
   .object({
+    /** Which Policy document supplied the statement; absent on legacy records without `evaluatedRules`. */
+    document: z.enum(['server', 'workspace']).optional(),
     statementId: z.string().min(1),
     /**
      * `decided` gave the result and may also have spent a use, `consumed` only spent one, and `matched` applied while
@@ -69,6 +71,12 @@ export const ReadWorkspacePermissionDecisionResponseSchema = z
      * Policy.
      */
     rules: z.array(PermissionDecisionRuleSchema).nullable().optional(),
+    /**
+     * Whether the recorded rule list hit the storage cap (`true`) or is complete (`false`).
+     * Absent on legacy rows without recorded evaluated rules and for readers who may not administer
+     * Policy.
+     */
+    rulesTruncated: z.boolean().optional(),
   })
   .strict();
 

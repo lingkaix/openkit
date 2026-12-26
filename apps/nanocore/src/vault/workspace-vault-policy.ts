@@ -3,6 +3,7 @@ import {
   type DelegatedBy,
   POLICY_OPERATION_REFERENCE_INPUT_V1,
   type PolicyBindingV1,
+  type PolicyDocumentScopeV1,
   type PolicyDocumentV1,
   PolicySubjectV1Schema,
 } from '@openkit/protocol';
@@ -60,6 +61,7 @@ interface WorkspaceVaultEffect<T> {
 /** Admitted Workspace Policy context available to `WorkspaceVaultCaller.decideRight`. */
 export interface WorkspaceVaultPolicyContext {
   readonly document: PolicyDocumentV1;
+  readonly documentScope: PolicyDocumentScopeV1;
   readonly authorCurrent: (id: string) => boolean;
   readonly anchorCurrent: (anchor: PolicyBindingV1['lifetime']['anchor']) => boolean;
   readonly now: number;
@@ -132,19 +134,28 @@ export async function decideWorkspaceVaultEffect<T>(
   if (!coreDb || !policyInterception || (!readRuntimePolicy && !runtimeConfigManager))
     throw new OperationError(effect.unavailable.code, effect.unavailable.message, 503);
   const { userId, decideRight } = caller;
-  const readPolicy = () => {
+  const readPolicy = (): {
+    readonly document: PolicyDocumentV1;
+    readonly documentScope: PolicyDocumentScopeV1;
+  } => {
     const configured =
       runtimeConfigManager &&
       findWorkspaceConfig(runtimeConfigManager.current(), workspaceId)?.config.workspace.policy
         ?.mediation;
     if (configured?.statements.length)
-      return readCurrentWorkspacePolicy({ coreDb, workspaceId, policy: configured });
+      return {
+        document: readCurrentWorkspacePolicy({ coreDb, workspaceId, policy: configured }),
+        documentScope: 'workspace',
+      };
     const runtimePolicy =
       readRuntimePolicy?.() ?? runtimeConfigManager?.current().openKitConfig.policy?.mediation;
-    return readAdmittedPolicyDocument(coreDb, runtimePolicy);
+    return {
+      document: readAdmittedPolicyDocument(coreDb, runtimePolicy),
+      documentScope: 'server',
+    };
   };
   await caller.recheck?.();
-  const document = readPolicy();
+  const { document, documentScope } = readPolicy();
   const policyRevision = policyDigest(document);
   const authorizationRevision = policyDigest(await readFacts());
   const userCurrent = (id: string) => isCanonicalUserActive(coreDb, id);
@@ -155,7 +166,7 @@ export async function decideWorkspaceVaultEffect<T>(
     anchor.owner.workspaceId === workspaceId &&
     userCurrent(userId);
   const evaluateRight = () =>
-    decideRight({ document, authorCurrent, anchorCurrent, now: Date.now() });
+    decideRight({ document, documentScope, authorCurrent, anchorCurrent, now: Date.now() });
   const initialDecision = evaluateRight();
   const initialKernel = 'kernel' in initialDecision ? initialDecision.kernel : initialDecision;
   if (initialKernel.effect !== 'allow') throw denied();
@@ -184,10 +195,13 @@ export async function decideWorkspaceVaultEffect<T>(
       : {}),
   };
   const stillCurrent = () =>
-    !caller.signal?.aborted && policyDigest(readPolicy()) === policyRevision && userCurrent(userId);
+    !caller.signal?.aborted &&
+    policyDigest(readPolicy().document) === policyRevision &&
+    userCurrent(userId);
   const input: InterceptionInput = {
     workspaceDb: { scope: 'workspace', dataRoot: coreDb.dataRoot, workspaceId },
     document,
+    documentScope,
     proposal,
     authorizationRevision,
     resourceSummary: references,

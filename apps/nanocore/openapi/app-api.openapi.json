@@ -165644,6 +165644,13 @@
                 "items": {
                   "type": "object",
                   "properties": {
+                    "document": {
+                      "type": "string",
+                      "enum": [
+                        "server",
+                        "workspace"
+                      ]
+                    },
                     "statementId": {
                       "type": "string",
                       "minLength": 1
@@ -165679,6 +165686,9 @@
                 "type": "null"
               }
             ]
+          },
+          "rulesTruncated": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -200923,5 +200933,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:bbd7a7b614e7d1b07ac1a57f97645f72810930f6079e4d68fcb430a319a07f8b"
+  "x-openkit-source-digest": "sha256:a4fa7681cb1cf301faf9b03fca6f9671e3b27ec8626d36b6492749154ec577e2"
 }
