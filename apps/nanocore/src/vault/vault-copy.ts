@@ -6,7 +6,12 @@ import {
   type VaultReferenceRow,
   type VaultUseRow,
 } from '../storage/vault-native-codecs.js';
-import { projected, type WorkspaceRecords } from '../storage/workspace-copy.js';
+import {
+  projected,
+  type WorkspaceRecords,
+  type WorkspaceRestore,
+} from '../storage/workspace-copy.js';
+import { carryOverOpenStopWishesInTx } from './vault-storage.js';
 
 /** The columns of a grant that say who could use which secret for what. */
 const EXPORTED_GRANT = `grant_id, issuance, vault_reference_id, reference_scope, reference_owner_id,
@@ -14,11 +19,21 @@ const EXPORTED_GRANT = `grant_id, issuance, vault_reference_id, reference_scope,
   allowed_injection_paths, lifetime, policy_decision_id, approval_id, status, created_at, expires_at,
   schema_version`;
 
+/**
+ * Carries over open emergency stop wishes from the live Workspace database into a restored
+ * generation so a restore from an older backup never forgets an unproved holder stop.
+ */
+function keepOpenStopWishes({ copy, replaced }: WorkspaceRestore): void {
+  if (!replaced?.isReadable(vault.name)) return;
+  carryOverOpenStopWishesInTx(copy.tx, replaced.tx);
+}
+
 /** Which secrets the Workspace had and who used them. A copy never holds a secret. */
 const vault: WorkspaceRecords = {
   name: 'Vault history',
   tables: ['vault_references', 'vault_grants', 'vault_use_records'],
   paths: [],
+  restore: keepOpenStopWishes,
   verify: (copy) => {
     for (const row of copy.rows<VaultReferenceRow>('vault_references')) mapVaultReferenceRow(row);
     for (const row of copy.rows<VaultGrantRow>(

@@ -274,7 +274,9 @@ class AuditedVaultUse implements VaultUseAuditedBackend {
             vaultGrantId: this.input.grantId ?? null,
             workspaceId: isWorkspaceDb(this.input.db)
               ? (this.input.workspaceId ?? this.input.db.workspaceId)
-              : (this.input.consumerWorkspaceId ?? null),
+              : this.input.ownerScope === 'workspace'
+                ? (this.input.workspaceId ?? null)
+                : (this.input.consumerWorkspaceId ?? null),
             now: new Date(usedAt),
           })
         : undefined;

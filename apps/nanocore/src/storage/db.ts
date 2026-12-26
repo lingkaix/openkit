@@ -578,8 +578,18 @@ export function openWorkspaceDb(dataRoot: string, workspaceId: string): Workspac
 }
 
 /** Opens an existing Workspace database after the current boot already verified its layout. */
-export function openBootVerifiedWorkspaceDb(dataRoot: string, workspaceId: string): WorkspaceDb {
-  assertSelectedWorkspaceWritable(dataRoot, workspaceId);
+export function openBootVerifiedWorkspaceDb(
+  dataRoot: string,
+  workspaceId: string,
+  options?: { readonly allowNonActiveForBootMigration?: boolean | undefined }
+): WorkspaceDb {
+  const selected = readWorkspaceLifecycleAtRoot(dataRoot, workspaceId);
+  const allowedNonActive =
+    options?.allowNonActiveForBootMigration === true &&
+    (selected?.state === 'archiving' || selected?.state === 'archived');
+  if (!allowedNonActive) {
+    assertSelectedWorkspaceWritable(dataRoot, workspaceId);
+  }
   assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
   const sqlite = openOwnedSqlite(workspaceDbPath(dataRoot, workspaceId), 'workspace', {
     fileMustExist: true,

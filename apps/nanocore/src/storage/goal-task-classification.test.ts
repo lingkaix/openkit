@@ -177,6 +177,12 @@ function fixture(bindings: PolicyDocumentV1['statements'] = []) {
   coreDb.sqlite.close();
   const workspaceDb = openWorkspaceDb(root, workspaceId, { generation: 1 });
   applyScopedMigrations(workspaceDb);
+  workspaceDb.sqlite
+    .prepare(
+      `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
+       VALUES (?, 1, 1, '{"kind":"general"}')`
+    )
+    .run(workspaceId);
   workspaceDb.sqlite.close();
   cleanup.push(async () => {
     await shutdownAllCoreStorageClients();

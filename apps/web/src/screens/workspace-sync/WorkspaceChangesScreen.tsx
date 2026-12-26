@@ -407,21 +407,6 @@ function WorkspaceSyncSections({
         </SummaryRegion>
 
         <SummaryRegion
-          label="Backend handles"
-          emptyTitle="No backend handles"
-          emptyHint="Redacted backend workspace handles will appear here."
-        >
-          {data.handles.map((handle) => (
-            <ListRow key={handle.id}>
-              <p className="min-w-0 flex-1 text-sm text-fg">{handle.backendKind}</p>
-              <StatusLight tone={statusTone(handle.cleanupStatus)}>
-                {workspaceSyncStatusLabel(handle.cleanupStatus)}
-              </StatusLight>
-            </ListRow>
-          ))}
-        </SummaryRegion>
-
-        <SummaryRegion
           label="Worker outputs"
           emptyTitle="No worker outputs"
           emptyHint="Collected worker output manifests will appear here."

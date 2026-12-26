@@ -3,7 +3,9 @@ import { lstatSync, readdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { compareCodeUnits } from '@openkit/protocol';
 import { syncCanonicalDirectory } from '@openkit/storage';
+import { isBackupInspectionEnvironmentError } from './data-root-backup.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
+import { PORTABLE_WORKSPACE_DB_RELATIVE_PATH, readWorkspaceCopyDatabase } from './migrate.js';
 import { ensureDirectoriesTrackingCreated, removeTree } from './stored-trees.js';
 import {
   lostWorkerFilesOf,
@@ -97,4 +99,52 @@ export function listWorkspaceBackups({
     (a, b) => compareCodeUnits(b.createdAt, a.createdAt) || compareCodeUnits(b.backupId, a.backupId)
   );
   return { backups, unreadable };
+}
+
+/** Non-secret backup posture summary for one Workspace. */
+export interface WorkspaceBackupPostureSummary {
+  /** Newest admitted backup timestamp for this Workspace, or null when none is admitted. */
+  readonly latestBackupAt: string | null;
+  /** Unreadable or unadmitted backups newer than `latestBackupAt`, or all when none is admitted. */
+  readonly unreadableNewerCount: number;
+}
+
+/**
+ * Inspects one Workspace's backups newest-first using the same seal and database-baseline rules
+ * as restore, stopping at the first admitted backup. Only unreadable backups newer than that one
+ * are counted; host environment errors propagate so posture reports `backup_state_unknown`.
+ */
+export async function inspectWorkspaceBackupPosture(
+  dataRoot: string,
+  workspaceId: string
+): Promise<WorkspaceBackupPostureSummary> {
+  const { backups, unreadable } = listWorkspaceBackups({ dataRoot, workspaceId });
+  let latestBackupAt: string | null = null;
+  let unreadableNewerCount = 0;
+  for (const backup of backups) {
+    const dbPath = join(
+      workspaceBackupDir(dataRoot, workspaceId, backup.backupId),
+      PORTABLE_WORKSPACE_DB_RELATIVE_PATH
+    );
+    try {
+      await readWorkspaceCopyDatabase(dbPath, async () => undefined);
+      latestBackupAt = backup.createdAt;
+      break;
+    } catch (error) {
+      if (isBackupInspectionEnvironmentError(error)) throw error;
+      unreadableNewerCount += 1;
+    }
+  }
+  const admittedMs = latestBackupAt === null ? null : Date.parse(latestBackupAt);
+  for (const backupId of unreadable) {
+    if (admittedMs === null || !Number.isFinite(admittedMs)) {
+      unreadableNewerCount += 1;
+      continue;
+    }
+    const stat = lstatSync(workspaceBackupDir(dataRoot, workspaceId, backupId), {
+      throwIfNoEntry: false,
+    });
+    if (stat && stat.mtimeMs > admittedMs) unreadableNewerCount += 1;
+  }
+  return { latestBackupAt, unreadableNewerCount };
 }

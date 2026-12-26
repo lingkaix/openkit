@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import { index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 import type { VaultReferenceBackendKind } from './vault-references.js';
@@ -52,6 +53,8 @@ export const vaultUseRecords = sqliteTable(
     auditEventId: text('audit_event_id'),
     /** ISO timestamp when use was attempted. */
     usedAt: text('used_at').notNull(),
+    /** ISO timestamp when emergency withdrawal requested stopping this holder; cleared once stop is proved. */
+    stopRequestedAt: text('stop_requested_at'),
   },
   (table) => [
     index('vault_use_records_owner_idx').on(table.ownerScope, table.workspaceId, table.outcome),
@@ -62,5 +65,8 @@ export const vaultUseRecords = sqliteTable(
     ),
     index('vault_use_records_resolution_idx').on(table.grantId, table.planId, table.receiptId),
     index('vault_use_records_actor_idx').on(table.launchId, table.capabilityCallId),
+    index('vault_use_records_open_stop_wish_idx')
+      .on(table.launchId)
+      .where(sql`${table.stopRequestedAt} IS NOT NULL`),
   ]
 );

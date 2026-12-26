@@ -11,7 +11,7 @@ import { toastQueue } from '../../../primitives/Toast';
 import { useWorkspaceStore } from '../../workspace-store';
 import { TimelineToasts } from './TimelineToasts';
 import { claimCrossTabToast, clearCrossTabToastClaims } from './toast-broadcast';
-import { resetToastPolicy } from './toast-policy';
+import { getToastSession, resetToastPolicy } from './toast-policy';
 
 function toastMessage(entry: (typeof toastQueue.visibleToasts)[number] | undefined): string {
   const content = entry?.content;
@@ -25,6 +25,61 @@ const THREAD_A = 'th_00000000-0000-70a0-9cde-4561f64881c6';
 const THREAD_B = 'th_00000000-0000-70a0-9cde-4561f64881c7';
 const TURN_1 = 'tu_00000000-0000-7da3-a7fc-80982f9b215e';
 const TURN_2 = 'tu_00000000-0000-7da3-a7fc-80982f9b215f';
+
+function blockedRowFor(turnId: string, title = 'Run failed'): AttentionListRow {
+  const queueEntryId = `queue-${turnId}`;
+  return {
+    id: `scheduler-admission:${queueEntryId}`,
+    workspaceId: WORKSPACE_ID,
+    kind: 'blocked_turn',
+    threadId: THREAD_B,
+    turnId,
+    title,
+    summary: 'Worker could not continue.',
+    severity: 'blocked',
+    blocking: false,
+    createdAt: '2026-12-24T00:00:01.000Z',
+    ageSeconds: 1,
+    origin: {
+      startedBy: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+      startedAt: '2026-12-24T00:00:00.000Z',
+      viewerStartedRun: true,
+      viewerCausedHandoff: false,
+      viewerWaitsOn: true,
+    },
+    source: {
+      type: 'scheduler_admission',
+      queueEntryId,
+      status: 'denied',
+      requestedAgentId: 'worker',
+      workspaceId: WORKSPACE_ID,
+      threadId: THREAD_B,
+      turnId,
+    },
+    actions: [{ kind: 'open_thread', label: 'Open', method: 'GET' }],
+  };
+}
+
+function closingAttempt(disposition: 'accepted' | 'unknown'): AttentionListRow {
+  const attemptId = 'attempt_00000000-0000-7000-8000-000000000009';
+  return {
+    ...blockedRowFor(TURN_1),
+    id: `execution-attempt:${attemptId}`,
+    title: 'Worker attempt needs recovery review',
+    summary: `Execution attempt is closing with ${disposition} acceptance.`,
+    severity: 'risk',
+    source: {
+      type: 'execution_attempt',
+      attemptId,
+      backendId: 'nanohost',
+      phase: 'closing',
+      disposition,
+      workspaceId: WORKSPACE_ID,
+      threadId: THREAD_B,
+      turnId: TURN_1,
+    },
+  };
+}
 
 function createStreamChannel() {
   const values: TurnOutcomeStreamEvent[] = [];
@@ -272,22 +327,119 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
     });
   });
 
+  it.each([
+    { disposition: 'accepted', outcome: 'failed', notify: false, retain: true },
+    { disposition: 'accepted', outcome: 'failed', notify: false, retain: false },
+    { disposition: 'accepted', outcome: 'completed', notify: false, retain: true },
+    { disposition: 'accepted', outcome: 'completed', notify: true, retain: true },
+    { disposition: 'unknown', outcome: 'failed', notify: false, retain: true },
+  ] as const)(
+    'leaves the outcome to the stream after a closing attempt: $disposition, $outcome, notify=$notify, row retained=$retain',
+    async ({ disposition, outcome, notify, retain }) => {
+      writeNotifyOnCompletion(notify);
+      const stream = createStreamChannel();
+      let rows: AttentionListRow[] = [];
+      const mounted = mountToasts(stream, undefined, { attentionRows: () => rows });
+      await waitFor(() => expect(getToastSession().priming).toBe(false));
+      await act(async () => {
+        stream.push({ type: 'primed', cursor: 30 });
+      });
+      const attempt = closingAttempt(disposition);
+      const id = attempt.id;
+      rows = [attempt];
+      await act(async () => {
+        await mounted.queryClient.invalidateQueries();
+      });
+      await waitFor(() => expect(getToastSession().seen.has(id)).toBe(true));
+      const recovery =
+        disposition === 'unknown'
+          ? [expect.stringContaining('Worker attempt needs recovery review · Release checklist')]
+          : [];
+      expect.soft(toastQueue.visibleToasts.map(toastMessage)).toEqual(recovery);
+      if (!retain) {
+        rows = [];
+        await act(async () => {
+          await mounted.queryClient.invalidateQueries();
+        });
+      }
+      const title = outcome === 'failed' ? 'Run failed' : 'Run finished';
+      await act(async () => {
+        stream.push({
+          type: 'turn-outcome',
+          cursor: 31,
+          workspaceId: WORKSPACE_ID,
+          threadId: THREAD_B,
+          threadName: 'Release checklist',
+          turnId: TURN_1,
+          outcome,
+          status: outcome,
+          title,
+          summary: null,
+          completedAt: '2026-12-24T00:00:02.000Z',
+          viewerWaitsOn: true,
+        });
+      });
+      const expected =
+        outcome === 'failed' || notify
+          ? [expect.stringContaining(`${title} · Release checklist`)]
+          : [];
+      expect(toastQueue.visibleToasts.map(toastMessage)).toEqual(expect.arrayContaining(expected));
+      expect(toastQueue.visibleToasts).toHaveLength(recovery.length + expected.length);
+    }
+  );
+
+  it('notifies once when acceptance becomes unknown on the same closing attempt', async () => {
+    let rows = [closingAttempt('accepted')];
+    const mounted = mountToasts(createStreamChannel(), undefined, { attentionRows: () => rows });
+    await waitFor(() => expect(getToastSession().seen.has(rows[0]!.id)).toBe(true));
+    expect(toastQueue.visibleToasts).toHaveLength(0);
+    rows = [closingAttempt('unknown')];
+    await act(async () => {
+      await mounted.queryClient.invalidateQueries();
+    });
+    await waitFor(() =>
+      expect(toastMessage(toastQueue.visibleToasts[0])).toContain(
+        'Worker attempt needs recovery review'
+      )
+    );
+    await act(async () => {
+      await mounted.queryClient.invalidateQueries();
+    });
+    expect(toastQueue.visibleToasts).toHaveLength(1);
+  });
+
+  it.each([
+    ['recovery', closingAttempt('unknown')],
+    ['failure', blockedRowFor(TURN_1)],
+  ] as const)(
+    'removes a visible %s notice on navigation denial with the row retained',
+    async (_, row) => {
+      let rows: AttentionListRow[] = [];
+      const mounted = mountToasts(createStreamChannel(), undefined, { attentionRows: () => rows });
+      await waitFor(() => expect(getToastSession().priming).toBe(false));
+      rows = [row];
+      await act(async () => {
+        await mounted.queryClient.invalidateQueries();
+      });
+      await waitFor(() =>
+        expect(toastMessage(toastQueue.visibleToasts[0])).toContain(
+          `${row.title} · Release checklist`
+        )
+      );
+      mounted.conversationNavigation.mockRejectedValue(new ApiCallError(403, 'denied'));
+      await act(async () => {
+        await mounted.queryClient.invalidateQueries();
+      });
+      await waitFor(() => expect(toastQueue.visibleToasts).toHaveLength(0));
+    }
+  );
+
   it('deduplicates one failed Turn across stream and attention.list in BOTH arrival orders and honors viewerWaitsOn', async () => {
-    const blockedRowFor = (
+    const agentFailure = (
       turnId: string,
       opts: { viewerStartedRun: boolean; viewerWaitsOn: boolean }
     ): AttentionListRow => ({
-      id: `blocked:${turnId}`,
-      workspaceId: WORKSPACE_ID,
-      kind: 'blocked_turn',
-      threadId: THREAD_B,
-      turnId,
-      title: 'Run failed',
-      summary: 'Worker could not continue.',
-      severity: 'blocked',
-      blocking: false,
-      createdAt: '2026-12-24T00:00:01.000Z',
-      ageSeconds: 1,
+      ...blockedRowFor(turnId),
       origin: {
         startedBy: {
           kind: 'agent',
@@ -299,17 +451,6 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
         viewerCausedHandoff: false,
         viewerWaitsOn: opts.viewerWaitsOn,
       },
-      source: {
-        type: 'execution_attempt',
-        attemptId: `att_${turnId}`,
-        backendId: 'openshell',
-        phase: 'closed',
-        disposition: 'unknown',
-        workspaceId: WORKSPACE_ID,
-        threadId: THREAD_B,
-        turnId,
-      },
-      actions: [],
     });
 
     // Order A: stream event arrives FIRST, then attention.list returns blocked_turn for the SAME Turn.
@@ -351,7 +492,7 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
     await act(async () => {
       toastQueue.clear();
     });
-    currentAttention = [blockedRowFor(TURN_1, { viewerStartedRun: true, viewerWaitsOn: true })];
+    currentAttention = [agentFailure(TURN_1, { viewerStartedRun: true, viewerWaitsOn: true })];
     await act(async () => {
       await mountedA.queryClient.invalidateQueries();
     });
@@ -380,7 +521,7 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
     });
 
     // Deliver attention row AFTER initial priming.
-    currentAttention = [blockedRowFor(TURN_2, { viewerStartedRun: false, viewerWaitsOn: true })];
+    currentAttention = [agentFailure(TURN_2, { viewerStartedRun: false, viewerWaitsOn: true })];
     await act(async () => {
       await mountedB.queryClient.invalidateQueries();
     });
@@ -415,38 +556,6 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
   });
 
   it('shows exactly one toast on return when a failure arrives while unfocused or behind a dialog, in both arrival orders', async () => {
-    const blockedRowFor = (turnId: string): AttentionListRow => ({
-      id: `blocked:${turnId}`,
-      workspaceId: WORKSPACE_ID,
-      kind: 'blocked_turn',
-      threadId: THREAD_B,
-      turnId,
-      title: 'Run failed',
-      summary: 'Worker could not continue.',
-      severity: 'blocked',
-      blocking: false,
-      createdAt: '2026-12-24T00:00:01.000Z',
-      ageSeconds: 1,
-      origin: {
-        startedBy: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
-        startedAt: '2026-12-24T00:00:00.000Z',
-        viewerStartedRun: true,
-        viewerCausedHandoff: false,
-        viewerWaitsOn: true,
-      },
-      source: {
-        type: 'execution_attempt',
-        attemptId: `att_${turnId}`,
-        backendId: 'openshell',
-        phase: 'closed',
-        disposition: 'unknown',
-        workspaceId: WORKSPACE_ID,
-        threadId: THREAD_B,
-        turnId,
-      },
-      actions: [],
-    });
-
     // Case 1: Unfocused -> stream arrives first -> attention row arrives -> window regains focus.
     const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
     let currentAttention: AttentionListRow[] = [];
@@ -674,38 +783,6 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
   });
 
   it('enforces one cross-tab claim per failed Turn across both attention and stream, claiming only when a tab can show it', async () => {
-    const blockedRowFor = (turnId: string): AttentionListRow => ({
-      id: `blocked:${turnId}`,
-      workspaceId: WORKSPACE_ID,
-      kind: 'blocked_turn',
-      threadId: THREAD_B,
-      turnId,
-      title: 'Run failed',
-      summary: 'Worker could not continue.',
-      severity: 'blocked',
-      blocking: false,
-      createdAt: '2026-12-24T00:00:01.000Z',
-      ageSeconds: 1,
-      origin: {
-        startedBy: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
-        startedAt: '2026-12-24T00:00:00.000Z',
-        viewerStartedRun: true,
-        viewerCausedHandoff: false,
-        viewerWaitsOn: true,
-      },
-      source: {
-        type: 'execution_attempt',
-        attemptId: `att_${turnId}`,
-        backendId: 'openshell',
-        phase: 'closed',
-        disposition: 'unknown',
-        workspaceId: WORKSPACE_ID,
-        threadId: THREAD_B,
-        turnId,
-      },
-      actions: [],
-    });
-
     // Probe 1: Another tab already claimed TURN_1 -> neither stream nor attention toasts here.
     expect(claimCrossTabToast(`turn-failure:${TURN_1}`)).toBe(true);
     let currentAttention: AttentionListRow[] = [];
@@ -792,38 +869,6 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
   });
 
   it('does not swallow a live failure present in the first attention read and does not toast pre-existing failures when a stream event arrives first', async () => {
-    const blockedRowFor = (turnId: string, title: string): AttentionListRow => ({
-      id: `blocked:${turnId}`,
-      workspaceId: WORKSPACE_ID,
-      kind: 'blocked_turn',
-      threadId: THREAD_B,
-      turnId,
-      title,
-      summary: 'Worker could not continue.',
-      severity: 'blocked',
-      blocking: false,
-      createdAt: '2026-12-24T00:00:01.000Z',
-      ageSeconds: 1,
-      origin: {
-        startedBy: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
-        startedAt: '2026-12-24T00:00:00.000Z',
-        viewerStartedRun: true,
-        viewerCausedHandoff: false,
-        viewerWaitsOn: true,
-      },
-      source: {
-        type: 'execution_attempt',
-        attemptId: `att_${turnId}`,
-        backendId: 'openshell',
-        phase: 'closed',
-        disposition: 'unknown',
-        workspaceId: WORKSPACE_ID,
-        threadId: THREAD_B,
-        turnId,
-      },
-      actions: [],
-    });
-
     // (a) Live stream failure TURN_1 arrives alongside a first attention read that already holds
     // both live TURN_1 and pre-existing TURN_2 -> TURN_1 MUST toast once, pre-existing TURN_2 stays silent.
     let resolveFirstAttention!: (rows: AttentionListRow[]) => void;

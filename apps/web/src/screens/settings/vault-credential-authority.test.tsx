@@ -1,3 +1,4 @@
+import { GRANT_VALUE_HANDOUT_DISCLOSURE } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { render, screen, waitFor, within } from '@testing-library/react';
@@ -195,7 +196,7 @@ describe('Vault credential authority', () => {
     await user.click(screen.getByRole('button', { name: 'Create grant' }));
     const dialog = within(await screen.findByRole('dialog'));
     expect(dialog.getByText(/Reviewer/)).toBeInTheDocument();
-    expect(dialog.getByText(/Worker processes/)).toBeInTheDocument();
+    expect(dialog.getByText(GRANT_VALUE_HANDOUT_DISCLOSURE)).toBeInTheDocument();
     expect(create).not.toHaveBeenCalled();
     await user.click(dialog.getByRole('button', { name: 'Confirm' }));
     await waitFor(() =>

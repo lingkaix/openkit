@@ -10,69 +10,134 @@ import {
   describeNamedAction,
 } from './action-calls.js';
 import { describeAction } from './action-descriptions.js';
+import {
+  findPinnedConnectorAction,
+  findPinnedMcpAction,
+  listExternalActionSummaries,
+} from './external-actions.js';
 import { currentLightAppActions, lightAppAccess } from './generative-kernel/commands.js';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
 
-/**
- * Reads Actions for who may call them, and returns null for everybody else.
- *
- * An App can export another Action while Core reads. So the right to call is asked for again after the
- * read, and nothing is told that was read after this right ended.
- */
-async function forWhoMayCall<T>(
-  context: AdmittedOperationContext,
-  read: () => Promise<T>
-): Promise<T | null> {
-  if (!context.mayCallActions) return null;
-  const found = await read();
-  await context.recheckAdmission?.();
-  return context.mayCallActions ? found : null;
+function effectAllowed(context: AdmittedOperationContext, effect: 'read' | 'write'): boolean {
+  return effect === 'read' ? context.mayReadActions === true : context.mayCallActions === true;
+}
+
+function summaryMatchesTerm(
+  summary: OperationOutput<'action.search'>['items'][number],
+  term: string
+): boolean {
+  if (!term) return true;
+  const haystacks =
+    summary.key.origin === 'mcp'
+      ? [summary.key.toolName, summary.key.serverId, summary.purpose]
+      : summary.key.origin === 'connector'
+        ? [summary.key.actionId, summary.key.entryId, summary.purpose]
+        : [summary.key.actionId, summary.purpose];
+  return haystacks.some((text) => text.toLowerCase().includes(term));
 }
 
 /**
  * Finds, describes and runs the Actions of a Workspace.
  *
- * An Action is found only by who may call it now. `action.read` has no implementation: an App exports
- * changes only, so nothing could be read.
+ * Every Action is visible only to a caller admitted for its effect now; admission is rechecked
+ * after reading so revoked rights cannot disclose newly read Actions.
  */
 export function createActionOperations(
   dataRoot: string,
   calls: ActionCalls
-): Omit<FamilyImplementations<typeof ACTION_OPERATION_DEFINITIONS>, 'action.read'> {
+): FamilyImplementations<typeof ACTION_OPERATION_DEFINITIONS> {
   async function search(
     { workspaceId, query, limit }: OperationInput<'action.search'>,
     context: AdmittedOperationContext
-  ) {
+  ): Promise<OperationOutput<'action.search'>['items']> {
+    if (!context.mayReadActions && !context.mayCallActions) return [];
     const term = query.trim().toLowerCase();
-    const items: OperationOutput<'action.search'>['items'] = [];
-    for await (const actions of currentLightAppActions(
-      lightAppAccess(dataRoot, workspaceId, context)
-    ))
-      for (const action of actions) {
-        const description = describeAction(action);
-        if (!description) continue;
-        const { input: _input, output: _output, ...summary } = description;
-        if (
-          ![summary.key.actionId, summary.purpose].some((text) => text.toLowerCase().includes(term))
-        )
-          continue;
-        items.push(summary);
-        if (items.length === limit) return items;
+    const collected: OperationOutput<'action.search'>['items'] = [];
+
+    if (context.mayCallActions) {
+      for await (const actions of currentLightAppActions(
+        lightAppAccess(dataRoot, workspaceId, context)
+      )) {
+        for (const action of actions) {
+          const description = describeAction(action);
+          if (!description) continue;
+          const { input: _input, output: _output, ...summary } = description;
+          if (!summaryMatchesTerm(summary, term)) continue;
+          collected.push(summary);
+          if (collected.length >= limit) break;
+        }
+        if (collected.length >= limit) break;
       }
-    return items;
+    }
+
+    if (collected.length < limit) {
+      const external = await listExternalActionSummaries(
+        calls.externalRuntime,
+        workspaceId,
+        context
+      );
+      for (const summary of external) {
+        if (!summaryMatchesTerm(summary, term)) continue;
+        collected.push(summary);
+        if (collected.length >= limit) break;
+      }
+    }
+
+    await context.recheckAdmission?.();
+    return collected.filter((summary) => effectAllowed(context, summary.effect)).slice(0, limit);
+  }
+
+  async function describe(
+    input: OperationInput<'action.describe'>,
+    context: AdmittedOperationContext
+  ): Promise<OperationOutput<'action.describe'>> {
+    if (input.key.origin === 'app') {
+      if (!context.mayCallActions) throw actionNotFound();
+      const found = await describeNamedAction(dataRoot, input, context).catch(asUnknownAction);
+      await context.recheckAdmission?.();
+      if (!context.mayCallActions) throw actionNotFound();
+      return found;
+    }
+    if (input.key.origin === 'mcp') {
+      if (!context.mayReadActions && !context.mayCallActions) throw actionNotFound();
+      const resolved = await findPinnedMcpAction(
+        calls.externalRuntime,
+        {
+          workspaceId: input.workspaceId,
+          key: input.key,
+          version: input.version,
+          bindingRevision: input.bindingRevision,
+        },
+        context
+      );
+      if (!resolved || !effectAllowed(context, resolved.tool.effect)) throw actionNotFound();
+      await context.recheckAdmission?.();
+      if (!effectAllowed(context, resolved.tool.effect)) throw actionNotFound();
+      return resolved.description;
+    }
+    if (!context.mayReadActions) throw actionNotFound();
+    const resolved = await findPinnedConnectorAction(
+      calls.externalRuntime,
+      {
+        workspaceId: input.workspaceId,
+        key: input.key,
+        version: input.version,
+        bindingRevision: input.bindingRevision,
+      },
+      context
+    );
+    if (!resolved) throw actionNotFound();
+    await context.recheckAdmission?.();
+    if (!context.mayReadActions) throw actionNotFound();
+    return resolved.description;
   }
 
   return {
     'action.search': async (input, context) => ({
-      items: (await forWhoMayCall(context, () => search(input, context))) ?? [],
+      items: await search(input, context),
     }),
-    'action.describe': async (input, context) => {
-      const found = await forWhoMayCall(context, () =>
-        describeNamedAction(dataRoot, input, context)
-      ).catch(asUnknownAction);
-      if (!found) throw actionNotFound();
-      return found;
-    },
+    'action.describe': async (input, context) => await describe(input, context),
+    'action.read': calls.read,
     'action.call': calls.call,
   };
 }

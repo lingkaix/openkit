@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { McpBindingMutationResponse } from '@openkit/app-api-schemas';
 import {
   type CatalogProducer,
   type CatalogTargetKey,
@@ -10,11 +11,15 @@ import {
   digestOpenKitTree,
   EMPTY_RESOURCE_CATALOG,
   hashOpenKitTreeEntries,
+  isKnownMcpPersonActionEffect,
   type LightAppDefinitionVersionRecord,
   type McpBindingRecord,
   type McpConfigVersionRecord,
   McpHttpDeclarationSchema,
+  type McpPersonActionEffect,
+  type McpPersonActionsReader,
   type McpValidatedDeclaration,
+  mcpCatalogContainsRawSecret,
   type OpenKitTreeEntry,
   type PluginInstallationRecord,
   type PluginVersionRecord,
@@ -49,6 +54,7 @@ import {
   materializeSnapshot,
   removeCanonicalTreeSync,
 } from '@openkit/storage';
+import { Ajv2020 } from 'ajv/dist/2020.js';
 import { ZodError, z } from 'zod';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import { ensureWorkspaceLayout, resolveDataRootPath } from '../storage/fs-layout.js';
@@ -1618,10 +1624,86 @@ export function createMcpConfig(input: {
   return { catalog, version };
 }
 
+/** Projects a binding's open person Actions into the redacted update response summary. */
+export function projectMcpPersonActionsSummary(
+  personActions: McpPersonActionsReader | undefined,
+  preserved: boolean
+): McpBindingMutationResponse['personActions'] {
+  if (!personActions) return undefined;
+  return {
+    preserved,
+    tools: personActions.tools
+      .filter((tool): tool is typeof tool & { readonly effect: McpPersonActionEffect } =>
+        isKnownMcpPersonActionEffect(tool.effect)
+      )
+      .map(({ name, effect }) => ({ name, effect })),
+    credentialSlots: personActions.credentialBindings.map(({ slot }) => slot),
+  };
+}
+
+/** Validates write-time personActions invariants against allowedTools, credential slots, HTTP endpoint, and JSON Schema. */
+function validateMcpPersonActionsWrite(
+  binding: McpBindingRecord,
+  version: McpConfigVersionRecord | undefined
+): void {
+  const personActions = binding.personActions;
+  if (!personActions) return;
+  if (!version || version.declaration.kind !== 'http') {
+    throw new CatalogInputError('Person Actions require an active HTTP MCP server declaration.');
+  }
+  const allowed = new Set(binding.allowedTools);
+  const ajv = new Ajv2020({ allErrors: false, strict: false });
+  for (const tool of personActions.tools) {
+    if (!isKnownMcpPersonActionEffect(tool.effect)) continue;
+    if (!allowed.has(tool.name)) {
+      throw new CatalogInputError(
+        `Person Action tool ${tool.name} must also be listed in allowedTools.`
+      );
+    }
+    if (mcpCatalogContainsRawSecret(tool)) {
+      throw new CatalogInputError('Person Action definitions must not contain raw secrets.');
+    }
+    try {
+      const { $schema: _dialect, ...rules } = tool.definition.inputSchema;
+      ajv.compile(rules);
+    } catch (cause) {
+      throw new CatalogInputError(`Person Action tool ${tool.name} has an invalid inputSchema.`, {
+        cause,
+      });
+    }
+  }
+  if (personActions.credentialBindings.length > 0) {
+    const endpoint = new URL(version.declaration.endpoint);
+    if (
+      endpoint.protocol === 'http:' &&
+      !['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname)
+    ) {
+      throw new CatalogInputError('Credential-bearing remote MCP endpoints must use HTTPS.');
+    }
+  }
+  if (binding.credentialBindings.length > 0) {
+    const workerSlots = binding.credentialBindings
+      .map(({ slot }) => slot)
+      .toSorted(compareCodeUnits);
+    const personSlots = personActions.credentialBindings
+      .map(({ slot }) => slot)
+      .toSorted(compareCodeUnits);
+    if (
+      workerSlots.length !== personSlots.length ||
+      workerSlots.some((slot, index) => slot !== personSlots[index])
+    ) {
+      throw new CatalogInputError(
+        'Person Action credentialBindings must match every credential slot of this MCP server.'
+      );
+    }
+  }
+}
+
 /** Validates MCP binding update preconditions without creating data directories or publishing. */
 export function inspectMcpBindingUpdate(input: {
-  readonly binding: Omit<McpBindingRecord, 'entryId' | 'packageDataKey'> & {
+  readonly binding: Omit<McpBindingRecord, 'entryId' | 'packageDataKey' | 'personActions'> & {
     readonly packageDataKey?: string;
+    readonly personActions?: McpBindingRecord['personActions'] | null | undefined;
   };
   readonly dataRoot: string;
   readonly entryId: string;
@@ -1632,6 +1714,7 @@ export function inspectMcpBindingUpdate(input: {
   readonly existing: McpBindingRecord | undefined;
   readonly nextBinding: McpBindingRecord;
   readonly packageDataKey: string;
+  readonly downgradedWriteTools: readonly string[];
 } {
   const current = readResourceCatalog(input.dataRoot, input.owner);
   const existing = current.mcp.bindings.find((item) => item.entryId === input.entryId);
@@ -1646,13 +1729,24 @@ export function inspectMcpBindingUpdate(input: {
   }
   const packageDataKey =
     existing?.packageDataKey ?? mcpDataKey(current, input.owner, input.entryId);
+  const { personActions: requestedPersonActions, ...bindingRest } = input.binding;
+  const resolvedPersonActions =
+    requestedPersonActions === null
+      ? undefined
+      : requestedPersonActions === undefined
+        ? existing?.personActions
+        : requestedPersonActions;
   const nextBinding: McpBindingRecord = {
     ...existing,
-    ...input.binding,
+    ...bindingRest,
     entryId: input.entryId,
     packageDataKey,
     revision: (existing?.revision ?? 0) + 1,
+    ...(resolvedPersonActions === undefined ? {} : { personActions: resolvedPersonActions }),
   };
+  if (resolvedPersonActions === undefined) {
+    delete nextBinding.personActions;
+  }
   const currentDigest = current.mcp.entries.find(
     (entry) => entry.id === input.entryId
   )?.currentVersionDigest;
@@ -1667,13 +1761,21 @@ export function inspectMcpBindingUpdate(input: {
       throw new McpBindingValidationError(parsed.error);
     }
   }
-  return { current, existing, nextBinding, packageDataKey };
+  validateMcpPersonActionsWrite(nextBinding, version);
+  const previousEffects = new Map(
+    (existing?.personActions?.tools ?? []).map((tool) => [tool.name, tool.effect])
+  );
+  const downgradedWriteTools = (nextBinding.personActions?.tools ?? [])
+    .filter((tool) => previousEffects.get(tool.name) === 'write' && tool.effect === 'read')
+    .map((tool) => tool.name);
+  return { current, existing, nextBinding, packageDataKey, downgradedWriteTools };
 }
 
 /** Validates one MCP binding against its current transport before compare-and-set publication. */
 export function updateMcpBinding(input: {
-  readonly binding: Omit<McpBindingRecord, 'entryId' | 'packageDataKey'> & {
+  readonly binding: Omit<McpBindingRecord, 'entryId' | 'packageDataKey' | 'personActions'> & {
     readonly packageDataKey?: string;
+    readonly personActions?: McpBindingRecord['personActions'] | null | undefined;
   };
   readonly dataRoot: string;
   readonly entryId: string;
@@ -1749,11 +1851,32 @@ export function selectMcpVersion(input: {
   readonly publicationAuditAdmissionId?: string | undefined;
 }): ResourceCatalogDocument {
   const current = inspectMcpVersionSelect(input);
+  const entry = current.mcp.entries.find((item) => item.id === input.entryId);
+  const previousVersion = current.mcp.versions.find(
+    (item) => item.entryId === input.entryId && item.digest === entry?.currentVersionDigest
+  );
+  const nextVersion = current.mcp.versions.find(
+    (item) => item.entryId === input.entryId && item.digest === input.digest
+  );
+  const endpointChanged =
+    previousVersion?.declaration.kind === 'http' &&
+    nextVersion?.declaration.kind === 'http' &&
+    previousVersion.declaration.endpoint !== nextVersion.declaration.endpoint;
+  const bindings = endpointChanged
+    ? current.mcp.bindings.map((binding) => {
+        if (binding.entryId !== input.entryId || binding.personActions === undefined) {
+          return binding;
+        }
+        const { personActions: _cleared, ...rest } = binding;
+        return { ...rest, revision: binding.revision + 1 };
+      })
+    : current.mcp.bindings;
   return publishResourceCatalog({
     catalog: {
       ...current,
       mcp: {
         ...current.mcp,
+        bindings,
         entries: current.mcp.entries.map((item) =>
           item.id === input.entryId ? { ...item, currentVersionDigest: input.digest } : item
         ),
