@@ -1,9 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { findPrivateAssistantTimelineAsync } from '../knowledge/user-memory-service.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import {
+  SELECT_PRIVATE_CONVERSATION_THREADS,
+  SELECT_THREAD_SEGMENT_CHAIN,
+} from '../runtime/history-records.js';
+import { openThread } from '../runtime/thread-commands.js';
 import {
   getActiveTurn,
   getItem,
@@ -18,6 +25,7 @@ import {
 import { type ContentOwner, contentMount, inlineContentBody } from './content-body.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { DEFAULT_THREAD_SEGMENTATION } from './thread-segmentation.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 const MEMBER = user('usr_00000000-0000-7000-8000-000000000001');
@@ -290,4 +298,276 @@ it('reads server-owned Threads from the Core database for administrators and Cor
   await expect(getThread(serverHistory(dataRoot, MEMBER), id)).rejects.toMatchObject({
     code: 'forbidden',
   });
+});
+
+function addPrivateSegment(extra: Record<string, unknown>, id = allocateEntityId('th')): string {
+  const record = {
+    schemaVersion: 1,
+    id,
+    owner: OWNER,
+    name: 'Private Assistant',
+    preview: 'Private Assistant',
+    status: 'active',
+    entryPath: 'conversation',
+    threadSource: 'conversation',
+    visibility: 'private',
+    privateOwnerUserId: MEMBER.userId,
+    segment: 0,
+    segmentation: DEFAULT_THREAD_SEGMENTATION,
+    createdAt: TIME,
+    updatedAt: TIME,
+    ...extra,
+  };
+  workspace
+    .prepare(
+      `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
+       VALUES (?, ?, 'active', 1, 1, ?)`
+    )
+    .run(id, WORKSPACE_ID, JSON.stringify(record));
+  return id;
+}
+
+it('finds the private Assistant Timeline head without reading unrelated Threads or Task/Goal children below it', async () => {
+  const seg0 = addPrivateSegment({ segment: 0, createdAt: '2026-12-22T00:00:00.000Z' });
+  const seg1 = addPrivateSegment({
+    segment: 1,
+    parentThreadId: seg0,
+    createdAt: '2026-12-22T00:01:00.000Z',
+  });
+  const seg2 = addPrivateSegment({
+    segment: 2,
+    parentThreadId: seg1,
+    createdAt: '2026-12-22T00:02:00.000Z',
+  });
+
+  // Damaged unrelated Thread AND damaged Task/Goal Threads directly below and nested below the conversation.
+  const unrelatedDamaged = addThread({ visibility: 'workspace', entryPath: 'conversation' });
+  const childTaskDamaged = addThread({
+    visibility: 'workspace',
+    entryPath: 'conversation',
+    threadSource: 'worker',
+    segment: 0,
+    segmentation: DEFAULT_THREAD_SEGMENTATION,
+    parentThreadId: seg0,
+  });
+  const childGoalDamaged = addThread({
+    visibility: 'workspace',
+    entryPath: 'conversation',
+    parentThreadId: seg2,
+  });
+  const nestedGoalTaskDamaged = addThread({
+    visibility: 'workspace',
+    entryPath: 'conversation',
+    threadSource: 'worker',
+    parentThreadId: childGoalDamaged,
+  });
+  for (const damagedId of [
+    unrelatedDamaged,
+    childTaskDamaged,
+    childGoalDamaged,
+    nestedGoalTaskDamaged,
+  ]) {
+    workspace
+      .prepare(
+        `UPDATE control_threads SET record_json = json_set(record_json, '$.schemaVersion', 99) WHERE id = ?`
+      )
+      .run(damagedId);
+  }
+
+  const found = await findPrivateAssistantTimelineAsync(
+    dataRoot,
+    WORKSPACE_ID,
+    MEMBER.userId,
+    MEMBER
+  );
+  expect(found?.id).toBe(seg2);
+
+  const opened = await openThread(as(MEMBER), {
+    actor: { kind: 'user', id: MEMBER.userId },
+    authentication: null,
+    userId: MEMBER.userId,
+    name: 'Private Assistant',
+    visibility: 'private',
+    requestId: randomUUID(),
+  });
+  expect(opened.id).toBe(seg2);
+});
+
+it('never creates a second private conversation when Policy restricts the existing one', async () => {
+  const seg0 = addPrivateSegment({ segment: 0, createdAt: '2026-12-22T00:00:00.000Z' });
+  const seg1 = addPrivateSegment({
+    segment: 1,
+    parentThreadId: seg0,
+    createdAt: '2026-12-22T00:01:00.000Z',
+  });
+  const seg2 = addPrivateSegment({
+    segment: 2,
+    parentThreadId: seg1,
+    createdAt: '2026-12-22T00:02:00.000Z',
+  });
+  const countPrivate = () =>
+    Number(
+      workspace
+        .prepare(
+          `SELECT COUNT(*) FROM control_threads
+           WHERE json_extract(record_json, '$.entryPath') = 'conversation'
+             AND json_extract(record_json, '$.visibility') = 'private'
+             AND json_extract(record_json, '$.privateOwnerUserId') = ?`
+        )
+        .pluck()
+        .get(MEMBER.userId)
+    );
+
+  // Case A: Segment 0 (and its direct child seg1) is closed while seg2 is visible — both callers find seg2 and create nothing.
+  const partialCaller: StorageCaller = {
+    ...MEMBER,
+    closed: { threadIds: [seg0], restrictedThreadIds: [seg0], workspaceIds: [] },
+  };
+  expect(
+    (await findPrivateAssistantTimelineAsync(dataRoot, WORKSPACE_ID, MEMBER.userId, partialCaller))
+      ?.id
+  ).toBe(seg2);
+  const openedVisible = await openThread(as(partialCaller), {
+    actor: { kind: 'user', id: MEMBER.userId },
+    authentication: null,
+    userId: MEMBER.userId,
+    name: 'Private Assistant',
+    visibility: 'private',
+    requestId: randomUUID(),
+  });
+  expect(openedVisible.id).toBe(seg2);
+  expect(countPrivate()).toBe(3);
+
+  // Case B: All segments of the non-deterministic-ID conversation are closed — lookup returns undefined and openThread refuses without creating a second conversation.
+  const allClosedCaller: StorageCaller = {
+    ...MEMBER,
+    closed: {
+      threadIds: [seg0, seg1, seg2],
+      restrictedThreadIds: [seg0, seg1, seg2],
+      workspaceIds: [],
+    },
+  };
+  expect(
+    await findPrivateAssistantTimelineAsync(dataRoot, WORKSPACE_ID, MEMBER.userId, allClosedCaller)
+  ).toBeUndefined();
+  await expect(
+    openThread(as(allClosedCaller), {
+      actor: { kind: 'user', id: MEMBER.userId },
+      authentication: null,
+      userId: MEMBER.userId,
+      name: 'Private Assistant',
+      visibility: 'private',
+      requestId: randomUUID(),
+    })
+  ).rejects.toMatchObject({ code: 'not_found' });
+  expect(countPrivate()).toBe(3);
+});
+
+it('keeps private Timeline visibility, oldest-root tie-breaking, and segment contradiction refusals', async () => {
+  const newer = addPrivateSegment(
+    { segment: 0, createdAt: '2026-12-22T00:05:00.000Z' },
+    'th_00000000-0000-7000-8000-000000000001'
+  );
+  const olderB = addPrivateSegment(
+    { segment: 0, createdAt: '2026-12-22T00:00:00.000Z' },
+    'th_00000000-0000-7000-8000-000000000003'
+  );
+  const olderA = addPrivateSegment(
+    { segment: 0, createdAt: '2026-12-22T00:00:00.000Z' },
+    'th_00000000-0000-7000-8000-000000000002'
+  );
+  const seg1 = addPrivateSegment({
+    segment: 1,
+    parentThreadId: olderA,
+    createdAt: '2026-12-22T00:01:00.000Z',
+  });
+  expect(newer).toBeDefined();
+  expect(olderB).toBeDefined();
+
+  // Ordering: oldest createdAt with code-unit id tie-break wins and follows segment chain.
+  expect(
+    (await findPrivateAssistantTimelineAsync(dataRoot, WORKSPACE_ID, MEMBER.userId, MEMBER))?.id
+  ).toBe(seg1);
+  // Visibility: another member sees nothing; outsider is denied; administrator and Core see the head.
+  expect(
+    await findPrivateAssistantTimelineAsync(dataRoot, WORKSPACE_ID, MEMBER.userId, OTHER_MEMBER)
+  ).toBeUndefined();
+  await expect(
+    findPrivateAssistantTimelineAsync(dataRoot, WORKSPACE_ID, MEMBER.userId, OUTSIDER)
+  ).rejects.toMatchObject({ code: 'workspace_access_denied' });
+  expect(
+    (await findPrivateAssistantTimelineAsync(dataRoot, WORKSPACE_ID, MEMBER.userId, ADMINISTRATOR))
+      ?.id
+  ).toBe(seg1);
+  expect(
+    (await findPrivateAssistantTimelineAsync(dataRoot, WORKSPACE_ID, MEMBER.userId, CORE_CALLER))
+      ?.id
+  ).toBe(seg1);
+
+  // Contradiction 1: two segment successors at segment 1 -> recovery_required.
+  const fork = addPrivateSegment({
+    segment: 1,
+    parentThreadId: olderA,
+    createdAt: '2026-12-22T00:02:00.000Z',
+  });
+  await expect(
+    findPrivateAssistantTimelineAsync(dataRoot, WORKSPACE_ID, MEMBER.userId, MEMBER)
+  ).rejects.toThrow('recovery_required');
+  workspace.prepare('DELETE FROM control_threads WHERE id = ?').run(fork);
+
+  // Contradiction 2: segment ordinal gap (1 -> 3) -> recovery_required.
+  const gap = addPrivateSegment({
+    segment: 3,
+    parentThreadId: seg1,
+    createdAt: '2026-12-22T00:03:00.000Z',
+  });
+  await expect(
+    findPrivateAssistantTimelineAsync(dataRoot, WORKSPACE_ID, MEMBER.userId, MEMBER)
+  ).rejects.toThrow('recovery_required');
+  workspace.prepare('DELETE FROM control_threads WHERE id = ?').run(gap);
+
+  // Contradiction 3: segment child with another audience (workspace visibility) -> recovery_required.
+  const wrongAudience = addPrivateSegment({
+    segment: 2,
+    parentThreadId: seg1,
+    visibility: 'workspace',
+    privateOwnerUserId: undefined,
+    createdAt: '2026-12-22T00:03:00.000Z',
+  });
+  await expect(
+    findPrivateAssistantTimelineAsync(dataRoot, WORKSPACE_ID, MEMBER.userId, MEMBER)
+  ).rejects.toThrow('recovery_required');
+  workspace.prepare('DELETE FROM control_threads WHERE id = ?').run(wrongAudience);
+
+  // Contradiction 4: cyclic segment edge (olderA <-> seg1, both segment > 0) -> recovery_required.
+  workspace.prepare('DELETE FROM control_threads WHERE id IN (?, ?)').run(newer, olderB);
+  const olderARecord = JSON.parse(
+    String(
+      workspace.prepare('SELECT record_json FROM control_threads WHERE id = ?').pluck().get(olderA)
+    )
+  ) as Record<string, unknown>;
+  workspace
+    .prepare('UPDATE control_threads SET record_json = ? WHERE id = ?')
+    .run(JSON.stringify({ ...olderARecord, segment: 2, parentThreadId: seg1 }), olderA);
+  await expect(
+    findPrivateAssistantTimelineAsync(dataRoot, WORKSPACE_ID, MEMBER.userId, MEMBER)
+  ).rejects.toThrow('recovery_required');
+});
+
+it('uses both partial control_threads indexes in the query plans for private conversation lookup and segment walk', () => {
+  const rootPlan = workspace
+    .prepare(`EXPLAIN QUERY PLAN ${SELECT_PRIVATE_CONVERSATION_THREADS}`)
+    .all(MEMBER.userId)
+    .map((row) => String((row as { detail?: unknown }).detail ?? ''))
+    .join('\n');
+  expect(rootPlan).toContain('control_threads_private_conversation_idx');
+  expect(rootPlan).not.toMatch(/\bSCAN control_threads\b/u);
+
+  const chainPlan = workspace
+    .prepare(`EXPLAIN QUERY PLAN ${SELECT_THREAD_SEGMENT_CHAIN}`)
+    .all(JSON.stringify([allocateEntityId('th')]))
+    .map((row) => String((row as { detail?: unknown }).detail ?? ''))
+    .join('\n');
+  expect(chainPlan).toContain('control_threads_parent_segment_idx');
+  expect(chainPlan).not.toMatch(/\bSCAN (?:child|control_threads)\b/u);
 });
