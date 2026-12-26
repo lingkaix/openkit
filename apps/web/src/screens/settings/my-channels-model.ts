@@ -37,6 +37,7 @@ export type ChannelOneTimeSecret =
       readonly channelId: string;
       readonly connectionId: string;
       readonly connectionName: string;
+      readonly channelSince: string;
       readonly value: string;
       readonly issuedAfterListSeq: number;
     };
@@ -63,6 +64,7 @@ export type OutsideEndDisplay =
       readonly sender: string;
       readonly place: string;
       readonly identifiable: boolean;
+      readonly unidentifiableReason: 'redacted' | 'whitespace' | null;
     };
 
 /** Plain-language status projection for a Channel or connection. */
@@ -88,9 +90,31 @@ export function formatChannelTime(iso: string): string {
   return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 }
 
+function findCollidingLabelIds<T>(
+  items: readonly T[],
+  getId: (item: T) => string,
+  labels: ReadonlyMap<string, string>
+): Set<string> {
+  const groups = new Map<string, string[]>();
+  for (const item of items) {
+    const id = getId(item);
+    const norm = (labels.get(id) ?? '').trim().toLowerCase();
+    const bucket = groups.get(norm);
+    if (bucket) bucket.push(id);
+    else groups.set(norm, [id]);
+  }
+  const collidingIds = new Set<string>();
+  for (const ids of groups.values()) {
+    if (ids.length > 1) {
+      for (const id of ids) collidingIds.add(id);
+    }
+  }
+  return collidingIds;
+}
+
 /**
  * Resolves a set of final displayed labels guaranteed to be pairwise distinct
- * (case-insensitively) across all provided items, even under crafted name collisions
+ * (case-insensitively) across all provided items, even under arbitrary adversarial name chains
  * or shared trailing ID suffixes.
  */
 export function resolveDistinctLabels<T>(
@@ -107,33 +131,26 @@ export function resolveDistinctLabels<T>(
     stageById.set(id, 0);
   }
 
-  for (let pass = 0; pass < 6; pass += 1) {
-    const groups = new Map<string, string[]>();
-    for (const item of items) {
-      const id = getId(item);
-      const norm = (labels.get(id) ?? '').trim().toLowerCase();
-      const bucket = groups.get(norm);
-      if (bucket) bucket.push(id);
-      else groups.set(norm, [id]);
-    }
-    const collidingIds = new Set<string>();
-    for (const ids of groups.values()) {
-      if (ids.length > 1) {
-        for (const id of ids) collidingIds.add(id);
-      }
-    }
-    if (collidingIds.size === 0) break;
+  for (let pass = 0; pass < 4; pass += 1) {
+    const collidingIds = findCollidingLabelIds(items, getId, labels);
+    if (collidingIds.size === 0) return labels;
 
     for (const item of items) {
       const id = getId(item);
       if (!collidingIds.has(id)) continue;
       const nextStage = (stageById.get(id) ?? 0) + 1;
       stageById.set(id, nextStage);
-      if (nextStage <= 3) {
-        labels.set(id, formatQualified(item, nextStage));
-      } else {
-        labels.set(id, `${formatBase(item)} · ${id}`);
-      }
+      labels.set(id, formatQualified(item, Math.min(nextStage, 3)));
+    }
+  }
+
+  // If an adversarial multi-hop chain still collides after friendly passes, assign a
+  // strictly injective unique prefix to every item so no two choices can ever share a label.
+  if (findCollidingLabelIds(items, getId, labels).size > 0) {
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index]!;
+      const id = getId(item);
+      labels.set(id, `#${index + 1} (${id}): ${formatBase(item)}`);
     }
   }
   return labels;
@@ -217,6 +234,8 @@ export function formatConnectionDirection(input: boolean | null): string {
 
 /**
  * Describes the OpenKit destination of a Channel in plain, distinguishable words.
+ * Preserves the exact count and quoted boundaries of scoped Workspaces so multiple Workspaces
+ * never look like one Workspace containing commas or named "All your Workspaces".
  * Part A supports inbox destinations only and performs no Thread reads.
  */
 export function formatInsideTarget(
@@ -227,17 +246,45 @@ export function formatInsideTarget(
     if (!inside.workspaces || inside.workspaces.length === 0) {
       return 'Inbox · All your Workspaces';
     }
-    const names = inside.workspaces.map((id) => workspaceLabelFor(id, workspaceLabels));
-    return `Inbox · ${names.join(', ')}`;
+    const count = inside.workspaces.length;
+    const names = inside.workspaces.map((id) =>
+      JSON.stringify(workspaceLabelFor(id, workspaceLabels))
+    );
+    return `Inbox · ${count} ${count === 1 ? 'Workspace' : 'Workspaces'}: ${names.join(', ')}`;
   }
   return `Agent · ${workspaceLabelFor(inside.workspace, workspaceLabels)}`;
+}
+
+/**
+ * True when a string contains leading/trailing whitespace, repeated spaces, control characters,
+ * or non-ASCII/zero-width/BiDi whitespace that HTML text collapses or hides from visual inspection.
+ */
+function hasUnfaithfulWhitespace(raw: string): boolean {
+  if (raw !== raw.trim()) return true;
+  if (raw.includes('  ')) return true;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (
+      code <= 0x1f ||
+      (code >= 0x7f && code <= 0xa0) ||
+      code === 0x1680 ||
+      (code >= 0x2000 && code <= 0x200f) ||
+      (code >= 0x2028 && code <= 0x202f) ||
+      (code >= 0x205f && code <= 0x206f) ||
+      code === 0x3000 ||
+      code === 0xfeff
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * Projects a Channel's outside end safely.
  * Send-only destinations (`place === sender`) are displayed once as a single destination;
  * two-way channels always keep sender and place as two separate fields and mark the pair
- * unidentifiable whenever secret redaction altered either value.
+ * unidentifiable whenever secret redaction or unfaithful whitespace prevents faithful display.
  */
 export function inspectOutsideEnd(
   outside: ChannelRecord['outside'],
@@ -249,9 +296,16 @@ export function inspectOutsideEnd(
   if (negotiatedInput === false && outside.place === outside.sender) {
     return { kind: 'destination', destination: redactedPlace };
   }
+  const redacted = redactedSender !== outside.sender || redactedPlace !== outside.place;
+  const unfaithfulWhitespace =
+    hasUnfaithfulWhitespace(outside.sender) || hasUnfaithfulWhitespace(outside.place);
+  const unidentifiableReason: 'redacted' | 'whitespace' | null = redacted
+    ? 'redacted'
+    : unfaithfulWhitespace
+      ? 'whitespace'
+      : null;
   const identifiable =
-    redactedSender === outside.sender &&
-    redactedPlace === outside.place &&
+    unidentifiableReason === null &&
     redactedSender.trim().length > 0 &&
     redactedPlace.trim().length > 0;
   return {
@@ -259,6 +313,7 @@ export function inspectOutsideEnd(
     sender: redactedSender,
     place: redactedPlace,
     identifiable,
+    unidentifiableReason,
   };
 }
 
@@ -296,7 +351,12 @@ export function isOneTimeSecretStillValid(
     return Boolean(conn && conn.canManage);
   }
   const ch = inventory.channels.find((item) => item.id === secret.channelId);
-  if (!ch || ch.state !== 'waiting' || ch.connection !== secret.connectionId) {
+  if (
+    !ch ||
+    ch.state !== 'waiting' ||
+    ch.connection !== secret.connectionId ||
+    ch.since !== secret.channelSince
+  ) {
     return false;
   }
   return inventory.connections.some((item) => item.id === secret.connectionId);

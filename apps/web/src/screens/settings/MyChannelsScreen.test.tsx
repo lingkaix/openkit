@@ -17,6 +17,7 @@ import {
   type ChannelInventory,
   type ChannelProgramRecord,
   type ChannelRecord,
+  formatInsideTarget,
 } from './my-channels-model';
 
 const USER_ID = allocateEntityId('usr');
@@ -1211,6 +1212,345 @@ describe('My channels screen (Part A inbox)', () => {
     });
     expect(view.queryClient.getQueryCache().findAll({ queryKey: accountChannelsKey })).toHaveLength(
       0
+    );
+  });
+
+  it('retains earlier unknown outcomes when a second uncertain action fails and keeps Close usable (R4 Finding 1)', async () => {
+    const user = userEvent.setup();
+    const waitingNoCandidate: ChannelRecord = {
+      id: 'ch_wait_r4_1',
+      connection: OWN_CONNECTION.id,
+      inside: { kind: 'inbox', workspaces: null },
+      outside: null,
+      state: 'waiting',
+      since: NOW_ISO,
+      expiresAt: null,
+      problem: null,
+    };
+    const addMock = vi.fn().mockRejectedValue(new ApiCallError(500, 'Add timeout'));
+    const rotateMock = vi.fn().mockRejectedValue(new ApiCallError(500, 'Rotate timeout'));
+    const updateMock = vi.fn().mockRejectedValue(new ApiCallError(500, 'Code timeout'));
+    const listMock = vi.fn().mockResolvedValue({
+      channels: [waitingNoCandidate],
+      connections: [OWN_CONNECTION],
+      connectionOwners: [{ kind: 'user', id: USER_ID }],
+      programs: PROGRAMS,
+    });
+    const client = makeClient({
+      overrides: {
+        'channel.list': listMock,
+        'channel.connection-add': addMock,
+        'channel.connection-update': rotateMock,
+        'channel.update': updateMock,
+      },
+    });
+    renderScreen(client);
+
+    // 1. Add returns 500 -> Cancel.
+    await screen.findByRole('button', { name: 'Request new code' });
+    await user.click(screen.getByRole('button', { name: 'Add connection' }));
+    const addDialog = await screen.findByRole('dialog', { name: 'Add connection' });
+    await user.type(within(addDialog).getByLabelText('Name'), 'First bridge');
+    await user.click(within(addDialog).getByRole('button', { name: 'Add connection' }));
+    expect(within(addDialog).getByRole('button', { name: 'Add connection' })).toBeDisabled();
+    await user.click(within(addDialog).getByRole('button', { name: 'Cancel' }));
+
+    // 2. Replace key returns 500 -> Cancel.
+    await user.click(screen.getByRole('button', { name: 'Connection actions for Signal bridge' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Replace key' }));
+    const rotateDialog = await screen.findByRole('dialog', { name: 'Replace connection key?' });
+    await user.click(within(rotateDialog).getByRole('button', { name: 'Replace key' }));
+    expect(within(rotateDialog).getByRole('button', { name: 'Replace key' })).toBeDisabled();
+    await user.click(within(rotateDialog).getByRole('button', { name: 'Cancel' }));
+
+    // 3. Request new code returns 500 -> Request new code becomes disabled too.
+    await user.click(screen.getByRole('button', { name: 'Request new code' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Request new code' })).toBeDisabled()
+    );
+
+    // 4. Reopen Add: MUST STILL be disabled (not erased by Replace key or Request new code).
+    await user.click(screen.getByRole('button', { name: 'Add connection' }));
+    const reopenedAdd = await screen.findByRole('dialog', { name: 'Add connection' });
+    await user.type(within(reopenedAdd).getByLabelText('Name'), 'First bridge');
+    expect(within(reopenedAdd).getByRole('button', { name: 'Add connection' })).toBeDisabled();
+    expect(addMock).toHaveBeenCalledTimes(1);
+    await user.click(within(reopenedAdd).getByRole('button', { name: 'Cancel' }));
+
+    // 5. Safe Close channel stays usable even with pending uncertain checks.
+    await user.click(screen.getByRole('button', { name: 'More actions for Signal bridge' }));
+    expect(await screen.findByRole('menuitem', { name: 'Close channel' })).toBeEnabled();
+    await user.keyboard('{Escape}');
+
+    // 6. One successful Check current list clears all pending restrictions.
+    await user.click(screen.getByRole('button', { name: 'Check current list' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Request new code' })).toBeEnabled()
+    );
+  });
+
+  it('dismisses a one-time code when a newer list replaces the challenge since timestamp and ignores late superseded replies (R4 Finding 2)', async () => {
+    const user = userEvent.setup();
+    const T1 = '2026-12-26T08:00:00.000Z';
+    const T2 = '2026-12-26T08:05:00.000Z';
+    const T3 = '2026-12-26T08:10:00.000Z';
+    const waitingChannel: ChannelRecord = {
+      id: 'ch_wait_r4_2',
+      connection: OWN_CONNECTION.id,
+      inside: { kind: 'inbox', workspaces: null },
+      outside: null,
+      state: 'waiting',
+      since: T1,
+      expiresAt: null,
+      problem: null,
+    };
+    let currentInventory: ChannelInventory = {
+      channels: [waitingChannel],
+      connections: [OWN_CONNECTION],
+      connectionOwners: [{ kind: 'user', id: USER_ID }],
+      programs: PROGRAMS,
+    };
+    const heldSecondCode = deferred<{ channel: ChannelRecord; code: string }>();
+    const updateMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        channel: { ...waitingChannel, since: T1 },
+        code: ONE_TIME_CODE,
+      })
+      .mockImplementationOnce(() => heldSecondCode.promise);
+
+    const client = makeClient({
+      overrides: {
+        'channel.list': vi.fn(async () => ({
+          ...currentInventory,
+          channels: [...currentInventory.channels],
+          connections: [...currentInventory.connections],
+        })),
+        'channel.update': updateMock,
+      },
+    });
+    const { queryClient } = renderScreen(client);
+
+    // Request code -> shows code; first list with same since=T1 keeps disclosure open.
+    await user.click(await screen.findByRole('button', { name: 'Request new code' }));
+    expect(
+      await screen.findByRole('dialog', { name: 'Send this confirmation code now' })
+    ).toBeVisible();
+
+    // Second list with same connection, waiting, outside=null, but newer since=T2 -> dismisses & wipes old code.
+    currentInventory = {
+      ...currentInventory,
+      channels: [{ ...waitingChannel, since: T2 }],
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('dialog', { name: 'Send this confirmation code now' })
+      ).not.toBeInTheDocument()
+    );
+    expect(document.body.textContent).not.toContain(ONE_TIME_CODE);
+
+    // Late Request new code reply returning since=T2 after list already moved to since=T3 -> ignored.
+    await user.click(screen.getByRole('button', { name: 'Request new code' }));
+    await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(2));
+
+    currentInventory = {
+      ...currentInventory,
+      channels: [{ ...waitingChannel, since: T3 }],
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
+    });
+    await act(async () => {
+      heldSecondCode.resolve({
+        channel: { ...waitingChannel, since: T2 },
+        code: 'okc_FAKE_superseded_code_999',
+      });
+      await Promise.resolve();
+    });
+    expect(
+      screen.queryByRole('dialog', { name: 'Send this confirmation code now' })
+    ).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain('okc_FAKE_superseded_code_999');
+  });
+
+  it('stops Change outside end when the Channel moves to another connection while the dialog is open until a fresh choice is made (R4 Finding 3)', async () => {
+    const user = userEvent.setup();
+    const connA: ChannelConnectionRecord = {
+      ...OWN_CONNECTION,
+      id: 'conn_move_a',
+      name: 'Conn A',
+    };
+    const connB: ChannelConnectionRecord = {
+      ...OWN_CONNECTION,
+      id: 'conn_move_b',
+      name: 'Conn B',
+    };
+    const waitingOnA: ChannelRecord = {
+      id: 'ch_move_r4_3',
+      connection: connA.id,
+      inside: { kind: 'inbox', workspaces: null },
+      outside: null,
+      state: 'waiting',
+      since: NOW_ISO,
+      expiresAt: null,
+      problem: null,
+    };
+    let currentInventory: ChannelInventory = {
+      channels: [waitingOnA],
+      connections: [connA, connB],
+      connectionOwners: [{ kind: 'user', id: USER_ID }],
+      programs: PROGRAMS,
+    };
+    const updateMock = vi
+      .fn()
+      .mockResolvedValue({ channel: { ...waitingOnA, connection: connB.id }, code: ONE_TIME_CODE });
+
+    const client = makeClient({
+      overrides: {
+        'channel.list': vi.fn(async () => ({
+          ...currentInventory,
+          channels: [...currentInventory.channels],
+          connections: [...currentInventory.connections],
+        })),
+        'channel.update': updateMock,
+      },
+    });
+    const { queryClient } = renderScreen(client);
+
+    // Open Change outside end while Channel is on Conn A (both Conn A and Conn B ready).
+    await user.click(await screen.findByRole('button', { name: 'More actions for Conn A' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Change outside end' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Change outside end' });
+    expect(within(dialog).getByRole('button', { name: 'Start confirmation' })).toBeEnabled();
+
+    // Fresh list shows the same Channel moved to Conn B -> Start confirmation MUST disable and require a fresh choice.
+    currentInventory = {
+      ...currentInventory,
+      channels: [{ ...waitingOnA, connection: connB.id }],
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: accountChannelsKey });
+    });
+    expect(
+      await within(dialog).findByText(/moved to another connection while this window was open/i)
+    ).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: 'Start confirmation' })).toBeDisabled();
+    expect(updateMock).not.toHaveBeenCalled();
+
+    // Making an explicit fresh choice re-enables Start confirmation and submits the chosen connection.
+    await selectPickerOption(user, dialog, 'Connection', /Conn B/);
+    expect(within(dialog).getByRole('button', { name: 'Start confirmation' })).toBeEnabled();
+    await user.click(within(dialog).getByRole('button', { name: 'Start confirmation' }));
+    await waitFor(() =>
+      expect(updateMock).toHaveBeenCalledWith({
+        id: waitingOnA.id,
+        change: { kind: 'outside', connection: connB.id },
+      })
+    );
+  });
+
+  it('produces distinct labels for an 8-item adversarial Workspace chain and preserves inbox Workspace count and boundaries (R4 Finding 4)', () => {
+    // 8-Workspace chain matching REVIEW's exact construction: One, One, One (<s0>), One (<s0>) (<s2>), ...
+    const ids = Array.from(
+      { length: 8 },
+      (_, idx) => `ws_00000000-0000-7000-8000-00000000000${idx}`
+    );
+    const adversarial: { id: string; name: string }[] = [
+      { id: ids[0]!, name: 'One' },
+      { id: ids[1]!, name: 'One' },
+    ];
+    let prevDisplay = `One (${ids[0]!.slice(-6)})`;
+    adversarial.push({ id: ids[2]!, name: prevDisplay });
+    for (let i = 3; i < 8; i += 1) {
+      prevDisplay = `${prevDisplay} (${ids[i - 1]!.slice(-6)})`;
+      adversarial.push({ id: ids[i]!, name: prevDisplay });
+    }
+    const labels = buildWorkspaceLabels(adversarial);
+    expect(new Set(labels.values()).size).toBe(8);
+
+    // Distinct inbox descriptions for unscoped vs "All your Workspaces" and "One"+"Two" vs "One, Two".
+    const wsAll = 'ws_00000000-0000-7000-8000-0000000000a1';
+    const wsOne = 'ws_00000000-0000-7000-8000-0000000000a2';
+    const wsTwo = 'ws_00000000-0000-7000-8000-0000000000a3';
+    const wsComma = 'ws_00000000-0000-7000-8000-0000000000a4';
+    const boundaryLabels = buildWorkspaceLabels([
+      { id: wsAll, name: 'All your Workspaces' },
+      { id: wsOne, name: 'One' },
+      { id: wsTwo, name: 'Two' },
+      { id: wsComma, name: 'One, Two' },
+    ]);
+    const unscopedText = formatInsideTarget({ kind: 'inbox', workspaces: null }, boundaryLabels);
+    const singleNamedAllText = formatInsideTarget(
+      { kind: 'inbox', workspaces: [wsAll] },
+      boundaryLabels
+    );
+    const pairText = formatInsideTarget(
+      { kind: 'inbox', workspaces: [wsOne, wsTwo] },
+      boundaryLabels
+    );
+    const singleCommaText = formatInsideTarget(
+      { kind: 'inbox', workspaces: [wsComma] },
+      boundaryLabels
+    );
+    expect(singleNamedAllText).not.toBe(unscopedText);
+    expect(pairText).not.toBe(singleCommaText);
+    expect(singleNamedAllText).toContain('1 Workspace');
+    expect(pairText).toContain('2 Workspaces');
+    expect(singleCommaText).toContain('1 Workspace');
+  });
+
+  it('withholds incoming confirmation when sender or place contains significant whitespace while keeping exact pair submission for identifiable senders (R4 Finding 5)', async () => {
+    const user = userEvent.setup();
+    const paddedSenderChannel: ChannelRecord = {
+      id: 'ch_ws_padded',
+      connection: OWN_CONNECTION.id,
+      inside: { kind: 'inbox', workspaces: null },
+      outside: { sender: ' alex ', place: 'dm:42' },
+      state: 'waiting',
+      since: NOW_ISO,
+      expiresAt: null,
+      problem: null,
+    };
+    const normalChannel: ChannelRecord = {
+      id: 'ch_ws_clean',
+      connection: OWN_CONNECTION.id,
+      inside: { kind: 'inbox', workspaces: null },
+      outside: { sender: 'alex', place: 'dm:42' },
+      state: 'waiting',
+      since: NOW_ISO,
+      expiresAt: null,
+      problem: null,
+    };
+    const confirmMock = vi.fn().mockResolvedValue({ ...normalChannel, state: 'open' });
+    const client = makeClient({
+      inventory: {
+        channels: [paddedSenderChannel, normalChannel],
+        connections: [OWN_CONNECTION],
+        connectionOwners: [{ kind: 'user', id: USER_ID }],
+        programs: PROGRAMS,
+      },
+      overrides: {
+        'channel.confirm': confirmMock,
+      },
+    });
+    renderScreen(client);
+
+    // Only the clean identifiable pair offers Confirm account; padded ' alex ' is withheld with explicit guidance.
+    expect(
+      await screen.findByText(/leading, trailing, repeated, or hidden whitespace/i)
+    ).toBeVisible();
+    const confirmButtons = screen.getAllByRole('button', { name: 'Confirm account' });
+    expect(confirmButtons).toHaveLength(1);
+
+    await user.click(confirmButtons[0]!);
+    await waitFor(() =>
+      expect(confirmMock).toHaveBeenCalledWith({
+        id: 'ch_ws_clean',
+        answer: { place: 'dm:42', sender: 'alex' },
+      })
     );
   });
 });

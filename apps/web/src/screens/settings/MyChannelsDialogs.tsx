@@ -117,7 +117,12 @@ export type ChannelDialogState =
       readonly channelId: string;
       readonly openedConnectionId: string;
     }
-  | { readonly kind: 'change-outside'; readonly channelId: string };
+  | {
+      readonly kind: 'change-outside';
+      readonly channelId: string;
+      readonly openedConnectionId: string;
+      readonly openedInsideKey: string;
+    };
 
 function isConnectionCompatibleForOutside(
   connection: ChannelConnectionRecord,
@@ -186,7 +191,8 @@ export function ChannelFormDialog({
   readonly onSubmitOutside: (
     channelId: string,
     connection: string,
-    place?: string
+    place?: string,
+    explicitChoice?: boolean
   ) => Promise<void>;
 }) {
   const showsOutside = mode.kind === 'open' || mode.kind === 'change-outside';
@@ -216,6 +222,7 @@ export function ChannelFormDialog({
           : '';
 
   const [connectionId, setConnectionId] = useState<string>(initialConnectionId);
+  const [userSelectedConnection, setUserSelectedConnection] = useState<boolean>(false);
   const [place, setPlace] = useState<string>('');
   const [inboxAllWorkspaces, setInboxAllWorkspaces] = useState<boolean>(
     liveChannel?.inside.kind === 'inbox' ? liveChannel.inside.workspaces === null : true
@@ -235,6 +242,17 @@ export function ChannelFormDialog({
     mode.kind === 'change-inside' &&
     liveChannel !== null &&
     liveChannel.connection !== mode.openedConnectionId;
+  const outsideConnectionMoved =
+    mode.kind === 'change-outside' &&
+    liveChannel !== null &&
+    liveChannel.connection !== mode.openedConnectionId;
+  const outsideInsideChanged =
+    mode.kind === 'change-outside' &&
+    liveChannel !== null &&
+    JSON.stringify(liveChannel.inside) !== mode.openedInsideKey;
+  const outsideRequiresFreshChoice = outsideConnectionMoved && !userSelectedConnection;
+
+  const effectiveConnectionId = outsideRequiresFreshChoice ? '' : connectionId;
 
   // Inside edits always stay bound to the Channel's actual connection, even if disabled.
   const selectedConnection =
@@ -242,12 +260,12 @@ export function ChannelFormDialog({
       ? liveChannel
         ? connections.find((item) => item.id === liveChannel.connection)
         : undefined
-      : connections.find((item) => item.id === connectionId);
+      : connections.find((item) => item.id === effectiveConnectionId);
 
   const selectedConnectionNoLongerReady =
     showsOutside &&
-    connectionId.length > 0 &&
-    !selectableConnections.some((item) => item.id === connectionId);
+    effectiveConnectionId.length > 0 &&
+    !selectableConnections.some((item) => item.id === effectiveConnectionId);
 
   const isSendOnlyConnection = selectedConnection?.input === false;
   const workspaceScopedConnectionId =
@@ -280,6 +298,7 @@ export function ChannelFormDialog({
 
   function handleConnectionSelect(nextId: string) {
     setConnectionId(nextId);
+    setUserSelectedConnection(nextId.length > 0);
     const nextConn = connections.find((item) => item.id === nextId);
     if (!nextConn) return;
     if (mode.kind === 'open' && nextConn.owner.kind === 'workspace') {
@@ -313,8 +332,10 @@ export function ChannelFormDialog({
   const trimmedPlace = place.trim();
   const outsideReady =
     !showsOutside ||
-    (connectionId.length > 0 &&
-      selectableConnections.some((item) => item.id === connectionId) &&
+    (!outsideInsideChanged &&
+      !outsideRequiresFreshChoice &&
+      effectiveConnectionId.length > 0 &&
+      selectableConnections.some((item) => item.id === effectiveConnectionId) &&
       (!isSendOnlyConnection || trimmedPlace.length > 0));
   const builtInside = showsInside ? buildInside() : null;
   const insideReady = !showsInside || (!insideConnectionMoved && builtInside !== null);
@@ -325,7 +346,7 @@ export function ChannelFormDialog({
     if (!canSubmit) return;
     if (mode.kind === 'open' && builtInside) {
       await onSubmitOpen({
-        connection: connectionId,
+        connection: effectiveConnectionId,
         inside: builtInside,
         ...(isSendOnlyConnection ? { place: trimmedPlace } : {}),
       });
@@ -338,8 +359,9 @@ export function ChannelFormDialog({
     if (mode.kind === 'change-outside' && liveChannel) {
       await onSubmitOutside(
         liveChannel.id,
-        connectionId,
-        isSendOnlyConnection ? trimmedPlace : undefined
+        effectiveConnectionId,
+        isSendOnlyConnection ? trimmedPlace : undefined,
+        userSelectedConnection
       );
     }
   }
@@ -388,7 +410,19 @@ export function ChannelFormDialog({
           />
         ) : null}
 
-        {!channelGone && showsOutside ? (
+        {outsideInsideChanged ? (
+          <InlineAlert
+            variant="notice"
+            message="This channel's destination changed while this window was open. Close this window and review the updated channel before changing its outside end."
+          />
+        ) : outsideRequiresFreshChoice ? (
+          <InlineAlert
+            variant="notice"
+            message="This channel moved to another connection while this window was open. Choose a connection below before starting confirmation."
+          />
+        ) : null}
+
+        {!channelGone && !outsideInsideChanged && showsOutside ? (
           selectableConnections.length === 0 ? (
             <InlineAlert
               variant="notice"
@@ -410,14 +444,14 @@ export function ChannelFormDialog({
                   label: connectionPickerLabels.get(item.id) ?? item.name,
                 }))}
                 selectedKey={
-                  selectableConnections.some((item) => item.id === connectionId)
-                    ? connectionId
+                  selectableConnections.some((item) => item.id === effectiveConnectionId)
+                    ? effectiveConnectionId
                     : null
                 }
                 onSelectionChange={(key) => handleConnectionSelect(String(key ?? ''))}
                 isDisabled={busy || disconnected || Boolean(pendingCheckError)}
               />
-              {connectionId && !selectedConnectionNoLongerReady && isSendOnlyConnection ? (
+              {effectiveConnectionId && !selectedConnectionNoLongerReady && isSendOnlyConnection ? (
                 <TextField
                   label="Destination address"
                   value={place}
@@ -426,7 +460,7 @@ export function ChannelFormDialog({
                   description="OpenKit will start a confirmation for this destination. Once the code arrives there, enter it within 10 minutes."
                   isDisabled={busy || disconnected || Boolean(pendingCheckError)}
                 />
-              ) : connectionId && !selectedConnectionNoLongerReady ? (
+              ) : effectiveConnectionId && !selectedConnectionNoLongerReady ? (
                 <p className="text-xs text-fg-muted">
                   OpenKit will show a one-time confirmation code valid for 10 minutes (cleared if
                   the server restarts) for you to send from your outside place.
@@ -1030,11 +1064,31 @@ export function ConfirmDangerDialog({
                 <>
                   <div>
                     <dt className="font-bold text-fg">Outside sender</dt>
-                    <dd className="break-words">{outsideDisplay.sender}</dd>
+                    <dd
+                      className={
+                        outsideDisplay.unidentifiableReason === 'whitespace'
+                          ? 'break-words font-mono whitespace-pre-wrap'
+                          : 'break-words'
+                      }
+                    >
+                      {outsideDisplay.unidentifiableReason === 'whitespace'
+                        ? JSON.stringify(outsideDisplay.sender)
+                        : outsideDisplay.sender}
+                    </dd>
                   </div>
                   <div>
                     <dt className="font-bold text-fg">Outside place</dt>
-                    <dd className="break-words">{outsideDisplay.place}</dd>
+                    <dd
+                      className={
+                        outsideDisplay.unidentifiableReason === 'whitespace'
+                          ? 'break-words font-mono whitespace-pre-wrap'
+                          : 'break-words'
+                      }
+                    >
+                      {outsideDisplay.unidentifiableReason === 'whitespace'
+                        ? JSON.stringify(outsideDisplay.place)
+                        : outsideDisplay.place}
+                    </dd>
                   </div>
                 </>
               ) : (
