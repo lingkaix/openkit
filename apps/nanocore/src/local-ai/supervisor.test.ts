@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { postAudioTranscription } from '../llm/audio-transcription.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
 import { speechArtifacts } from './catalog.js';
@@ -43,7 +43,7 @@ describe('local speech supervisor', () => {
     let fetched = false;
     let spawned = false;
     const supervisor = create({
-      lookupFfmpeg: () => false,
+      lookupFfmpeg: async () => 'missing',
       fetchImpl: async () => {
         fetched = true;
         return new Response(null, { status: 500 });
@@ -59,6 +59,25 @@ describe('local speech supervisor', () => {
     expect(fetched).toBe(false);
     expect(spawned).toBe(false);
     expect(speech(supervisor).phase).toBe('ffmpeg_missing');
+  });
+
+  it('checks ffmpeg again on enable after installation without restarting Core', async () => {
+    const lookupFfmpeg = vi
+      .fn<() => Promise<'missing' | 'available'>>()
+      .mockResolvedValueOnce('missing')
+      .mockResolvedValue('available');
+    const supervisor = create({
+      seed: true,
+      lookupFfmpeg,
+      spawnSpeech: () => readyChild(4100),
+    });
+    const enable = () => supervisor.enable({ backendId: 'sherpa-onnx-asr', acceptLicense: true });
+    expect(speech(supervisor).phase).toBe('disabled');
+    await expect(enable()).rejects.toMatchObject({ code: 'ffmpeg_missing' });
+    await enable();
+    expect(speech(supervisor).phase).toBe('ready');
+    expect(speech(supervisor).message).toBeUndefined();
+    expect(lookupFfmpeg).toHaveBeenCalledTimes(2);
   });
 
   it('reaches ready from an injected worker, then stops restarting after three exits', async () => {
@@ -325,7 +344,7 @@ function create(
   }
   const supervisor = new LocalAiSupervisor({
     dataRoot,
-    lookupFfmpeg: () => true,
+    lookupFfmpeg: async () => 'available',
     fetchImpl: async (input) => {
       const url = String(input);
       if (url.endsWith('/health')) return new Response('ok');

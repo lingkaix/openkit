@@ -1,6 +1,7 @@
-import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { getPriority, setPriority } from 'node:os';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { scheduler } from 'node:timers/promises';
@@ -59,10 +60,12 @@ export type SpawnLlamaServer = (input: {
   readonly libraryDir: string;
 }) => SpeechWorkerProcess;
 
+type FfmpegCheck = 'available' | 'missing' | 'failed';
+
 /** Construction input. Only dataRoot is required in production. */
 export interface LocalAiSupervisorOptions {
   readonly dataRoot: string;
-  readonly lookupFfmpeg?: () => boolean;
+  readonly lookupFfmpeg?: () => Promise<FfmpegCheck>;
   readonly spawnSpeech?: SpawnSpeechWorker;
   readonly spawnLlama?: SpawnLlamaServer;
   readonly fetchImpl?: typeof fetch;
@@ -97,7 +100,7 @@ export function activeLocalAiSupervisor(): LocalAiSupervisor | undefined {
 /** Supervises local backends. Speech is the only process this phase starts. */
 export class LocalAiSupervisor {
   private readonly dataRoot: string;
-  private readonly lookupFfmpeg: () => boolean;
+  private readonly lookupFfmpeg: () => Promise<FfmpegCheck>;
   private readonly spawnSpeech: SpawnSpeechWorker;
   private readonly spawnLlama: SpawnLlamaServer;
   private readonly fetchImpl: typeof fetch;
@@ -243,9 +246,11 @@ export class LocalAiSupervisor {
     if (this.closed) return;
     const runtime = this.backends.get('sherpa-onnx-asr');
     if (!runtime?.enabled) return;
-    if (!this.lookupFfmpeg()) {
-      runtime.phase = 'ffmpeg_missing';
-      runtime.message = 'ffmpeg is not on PATH.';
+    const generation = runtime.generation;
+    const check = await this.lookupFfmpeg();
+    if (this.closed || runtime.generation !== generation || !runtime.enabled) return;
+    if (check !== 'available') {
+      ffmpegFailure(runtime, check);
       return;
     }
     const artifacts = speechArtifacts();
@@ -254,7 +259,6 @@ export class LocalAiSupervisor {
       runtime.message = 'This platform has no pinned speech runtime.';
       return;
     }
-    const generation = runtime.generation;
     this.ensureHealthTimer();
     try {
       await this.downloadMissing(runtime, artifacts, generation, 'sherpa-onnx-asr');
@@ -291,11 +295,11 @@ export class LocalAiSupervisor {
         409
       );
     }
-    if (!this.lookupFfmpeg()) {
-      runtime.phase = 'ffmpeg_missing';
-      runtime.message = 'ffmpeg is not on PATH.';
-      throw new OperationError('ffmpeg_missing', 'ffmpeg is not on PATH.', 409);
-    }
+    const observed = runtime.generation;
+    const check = await this.lookupFfmpeg();
+    if (this.closed || runtime.generation !== observed) return this.status();
+    if (check !== 'available') throw ffmpegFailure(runtime, check);
+    runtime.message = undefined;
     const threads = input.threads ?? runtime.threads;
     if (
       runtime.enabled &&
@@ -307,7 +311,6 @@ export class LocalAiSupervisor {
     ) {
       return this.status();
     }
-    const observed = runtime.generation;
     runtime.baseUrl = null;
     await killChild(runtime);
     if (this.closed || runtime.generation !== observed) return this.status();
@@ -829,14 +832,6 @@ export class LocalAiSupervisor {
 
   private backendStatus(backendId: LocalBackendId): LocalAiBackendStatus {
     const runtime = this.runtime(backendId);
-    let phase = runtime.phase;
-    if (
-      backendId === 'sherpa-onnx-asr' &&
-      !this.lookupFfmpeg() &&
-      (phase === 'disabled' || phase === 'not_downloaded')
-    ) {
-      phase = 'ffmpeg_missing';
-    }
     const downloadBytes =
       backendId === 'sherpa-onnx-asr'
         ? speechDownloadBytes()
@@ -847,7 +842,7 @@ export class LocalAiSupervisor {
       backendId,
       enabled: runtime.enabled,
       selectedModelId: runtime.selectedModelId,
-      phase,
+      phase: runtime.phase,
       bytesReceived: runtime.bytesReceived,
       bytesTotal: runtime.bytesTotal,
       ...(backendId === 'sherpa-onnx-asr' ? { license: speechLicenseText() } : {}),
@@ -898,9 +893,39 @@ function runtimeFromState(state: LocalAiState, backendId: LocalBackendId): Backe
   };
 }
 
-function ffmpegOnPath(): boolean {
-  const result = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' });
-  return result.status === 0;
+function ffmpegOnPath(): Promise<FfmpegCheck> {
+  return new Promise((resolve) => {
+    execFile('ffmpeg', ['-version'], { timeout: 15_000, killSignal: 'SIGKILL' }, (error) =>
+      resolve(!error ? 'available' : error.code === 'ENOENT' ? 'missing' : 'failed')
+    );
+  });
+}
+
+function ffmpegFailure(runtime: BackendRuntime, check: 'missing' | 'failed'): OperationError {
+  const missing = check === 'missing';
+  runtime.phase = missing ? 'ffmpeg_missing' : 'error';
+  runtime.message = missing ? 'ffmpeg is not on PATH.' : 'The ffmpeg check failed.';
+  return new OperationError(
+    missing ? 'ffmpeg_missing' : 'local_ai_failed',
+    runtime.message,
+    missing ? 409 : 502
+  );
+}
+
+function spawnBackend(
+  command: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv
+): ChildProcess {
+  const child = spawn(command, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  if (child.pid !== undefined) {
+    try {
+      setPriority(child.pid, Math.min(19, getPriority(child.pid) + 10));
+    } catch {
+      // Lower priority is best effort, as the child may already have exited.
+    }
+  }
+  return child;
 }
 
 function spawnSpeechWorker(input: {
@@ -932,14 +957,7 @@ function spawnSpeechWorker(input: {
       ? ['--experimental-strip-types']
       : [];
   const nodeArgs = [...process.execArgv, ...typeStrip, worker];
-  const nice = spawnSync('nice', ['-n', '10', 'true'], { stdio: 'ignore' });
-  if (nice.status === 0) {
-    return spawn('nice', ['-n', '10', process.execPath, ...nodeArgs], {
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-  }
-  return spawn(process.execPath, nodeArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  return spawnBackend(process.execPath, nodeArgs, env);
 }
 
 function spawnLlamaServer(input: {
@@ -953,14 +971,7 @@ function spawnLlamaServer(input: {
     TMPDIR: process.env.TMPDIR ?? '',
     LD_LIBRARY_PATH: input.libraryDir,
   };
-  const nice = spawnSync('nice', ['-n', '10', 'true'], { stdio: 'ignore' });
-  if (nice.status === 0) {
-    return spawn('nice', ['-n', '10', input.binary, ...input.args], {
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-  }
-  return spawn(input.binary, [...input.args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  return spawnBackend(input.binary, input.args, env);
 }
 
 function findLlamaServer(directory: string): string {
