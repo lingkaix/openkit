@@ -1,15 +1,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
-import { channelList } from './channel-list.js';
+import { channelList, keyIdOf } from './channel-list.js';
 import type { Confirmations } from './confirmation.js';
 import type { ChannelFiles } from './files.js';
-import {
-  type Channel,
-  type Configuration,
-  type Connection,
-  sinceNow,
-  waitAgain,
-} from './records.js';
+import { type Channel, type Connection, sinceNow, waitAgain } from './records.js';
 import type { Sessions } from './sessions.js';
 
 type Inside = Channel['inside'];
@@ -44,8 +38,11 @@ type Prepared = { current: Channel; next: Channel; connection: Connection };
 export interface ManagementCalls {
   configuration: {
     input: null;
-    /** Without the hashes of the program keys. */
-    output: Pick<Configuration, 'connections' | 'channels'>;
+    /** Each connection names its present program key, without the hash of the key. */
+    output: {
+      connections: (Omit<Connection, 'keyHash'> & { keyId: string | null })[];
+      channels: Channel[];
+    };
   };
   /** What the records and the programs say at this moment. Core decides what the caller sees of it. */
   list: { input: { user: string }; output: ReturnType<typeof channelList> };
@@ -90,6 +87,8 @@ export interface ManagementCalls {
     input: Pick<Connection, 'id' | 'by' | 'membership'>;
     output: { key: string } | Refusal;
   };
+  /** Ends exactly the named key. The connection and its Channels stay, and wait for a new key. */
+  'connection-key-end': { input: { id: string; keyId: string }; output: true | Refusal };
   'connection-retry': { input: { id: string }; output: true | Refusal };
   'connection-remove': { input: { id: string }; output: true | Refusal };
 }
@@ -220,7 +219,10 @@ function change(
 
 const commands: Commands = {
   configuration: ({ files }) => ({
-    connections: files.configuration.connections.map(withoutKey),
+    connections: files.configuration.connections.map((connection) => ({
+      ...withoutKey(connection),
+      keyId: keyIdOf(connection),
+    })),
     channels: files.configuration.channels,
   }),
   list: ({ files, confirmations, sessions, observe, now }, { user }) =>
@@ -384,6 +386,12 @@ const commands: Commands = {
       membership,
     }));
     return changed === true ? { key } : changed;
+  },
+  'connection-key-end': (context, { id, keyId }) => {
+    const connection = connectionOf(context, id);
+    if (connection?.program !== 'own') return refuse('not-found');
+    // An answer can be lost. A repeat succeeds, and it never ends the key that came after.
+    return keyIdOf(connection) !== keyId || change(context, id, withoutKey);
   },
   'connection-retry': (context, { id }) => {
     const connection = connectionOf(context, id);

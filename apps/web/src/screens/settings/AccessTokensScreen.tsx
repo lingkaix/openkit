@@ -66,6 +66,15 @@ type Selection =
       forMcpClient: boolean;
     };
 type Issued = { token: string; expiresAt: string; cutoff?: string | null };
+type ExtensionKey = Extract<InboundCredentialRecord, { kind: 'extension-key' }>;
+/** What happened to the key that this person last tried to end. */
+type KeyResult = { userId: string; name: string; isEnded: boolean };
+
+/** The end of the identifier tells keys with the same name apart. */
+const keyName = ({ name, id }: ExtensionKey, all: readonly InboundCredentialRecord[]) =>
+  all.some((item) => item.kind === 'extension-key' && item.name === name && item.id !== id)
+    ? `${name}, ID ${id.slice(-8)}`
+    : name;
 
 function FollowingAccess({ other = false }: { other?: boolean }) {
   if (other)
@@ -154,6 +163,9 @@ export function AccessTokensScreen() {
   const { inventory, current } = useAccountCredentials(true);
   const identity = useAccountIdentity();
   const caller = identity.isSuccess && !identity.isFetching ? identity.data : undefined;
+  // The list can lose the key, or fail to load, just after the attempt. The result stays here.
+  const [keyResult, setKeyResult] = useState<KeyResult>();
+  const shownResult = keyResult?.userId === identity.data?.userId ? keyResult : undefined;
   return (
     <Page>
       <PageHeader
@@ -161,6 +173,16 @@ export function AccessTokensScreen() {
         title="Credentials"
         subtitle="Manage access for clients and other connections."
       />
+      {shownResult?.isEnded === true ? (
+        <p role="status" className="break-words">
+          Key ended: {shownResult.name}.
+        </p>
+      ) : null}
+      {shownResult?.isEnded === false ? (
+        <InlineAlert
+          message={`Couldn't confirm that this key was ended: ${shownResult.name}. Its program may still use it. Try again.`}
+        />
+      ) : null}
       {inventory.isError ? (
         isAccessDenied(inventory.error) ? (
           <EmptyState
@@ -187,6 +209,8 @@ export function AccessTokensScreen() {
           other={inventory.data.items.filter(
             (item) => item.kind !== 'auth-session' && item.kind !== 'access-token'
           )}
+          isIncomplete={inventory.data.extensionKeysUnavailable === true}
+          onKeyResult={setKeyResult}
           admin={inventory.data.canManageServerCredentials}
           canDelegate={current?.canManageOperationsDelegation === true}
           blocked={!current}
@@ -202,6 +226,8 @@ function Credentials({
   caller,
   tokens: inventoryTokens,
   other,
+  isIncomplete,
+  onKeyResult,
   admin,
   canDelegate,
   blocked,
@@ -209,6 +235,8 @@ function Credentials({
   caller: ReturnType<typeof useAccountIdentity>['data'];
   tokens: Token[];
   other: Exclude<InboundCredentialRecord, { kind: 'auth-session' | 'access-token' }>[];
+  isIncomplete: boolean;
+  onKeyResult: (result: KeyResult) => void;
   admin: boolean;
   canDelegate: boolean;
   blocked: boolean;
@@ -292,6 +320,11 @@ function Credentials({
     onSuccess: () => setCreating(false),
     onSettled: refresh,
   });
+  // A key can be ended only after the person is verified, so the result has its person.
+  const reportKey = (item: InboundCredentialRecord, isEnded: boolean) => {
+    if (caller && item.kind === 'extension-key')
+      onKeyResult({ userId: caller.userId, name: keyName(item, other), isEnded });
+  };
   const revoke = useMutation({
     retry: false,
     mutationFn: async ({ kind, id }: InboundCredentialRecord) => {
@@ -303,6 +336,11 @@ function Credentials({
         throw new Error("Couldn't confirm the change.");
       }
     },
+    onSuccess: (_result, item) => {
+      setReviewId(null);
+      reportKey(item, true);
+    },
+    onError: (_error, item) => reportKey(item, false),
     onSettled: refresh,
   });
   const busy = blocked || connection.failed || write.isPending || revoke.isPending;
@@ -570,23 +608,26 @@ function Credentials({
           </Card>
         );
       })}
-      {other.length > 0 && !(admin && lookupOwner) ? (
+      {(other.length > 0 || isIncomplete) && !(admin && lookupOwner) ? (
         <section className="flex flex-col gap-3" aria-label="Other connections">
           <h2 className="font-heading text-lg font-bold">Other connections</h2>
-          {revoke.isSuccess ? (
+          {revoke.isSuccess && revoke.variables.kind !== 'extension-key' ? (
             <p role="status">
               {revoke.data.status === 'ending' ? 'Connection is ending.' : 'Connection revoked.'}
             </p>
           ) : null}
+          {isIncomplete ? (
+            <InlineAlert message="The keys of external programs can't be read now, so they are missing here. Everything else is complete." />
+          ) : null}
           <LongList
-            summary={() => <p>Review running work and host connections.</p>}
+            summary={() => <p>Review running work, host connections and program keys.</p>}
             records={(filter) =>
               other
                 .filter((item) =>
                   matchesLoadedRow(filter, {
                     outcome: credentialStatus(item),
-                    title: item.kind,
-                    at: credentialIssuedAt(item),
+                    title: item.kind === 'extension-key' ? keyName(item, other) : item.kind,
+                    at: credentialTime(item),
                   })
                 )
                 .map((item) => {
@@ -605,11 +646,23 @@ function Credentials({
                         onRevoke={() => revoke.mutate(item)}
                       />
                     );
+                  if (item.kind === 'extension-key')
+                    return (
+                      <ExtensionKeyRow
+                        key={item.id}
+                        name={keyName(item, other)}
+                        lastUsedAt={item.lastUsedAt}
+                        reviewing={reviewing}
+                        busy={busy || !caller}
+                        onReview={review}
+                        onRevoke={() => revoke.mutate(item)}
+                      />
+                    );
                   const unique =
                     other.filter(
                       (candidate) =>
-                        candidate.kind === item.kind &&
-                        localTime(credentialIssuedAt(candidate)) === localTime(item.issuedAt)
+                        candidate.kind === 'worker-run' &&
+                        localTime(candidate.issuedAt) === localTime(item.issuedAt)
                     ).length === 1;
                   return (
                     <ListRow key={item.id} className="flex-wrap">
@@ -803,6 +856,64 @@ function NanoHostTokenRow({
   );
 }
 
+/** A key that lets a person's own program reach OpenKit. */
+function ExtensionKeyRow({
+  name,
+  lastUsedAt,
+  reviewing,
+  busy,
+  onReview,
+  onRevoke,
+}: {
+  name: string;
+  lastUsedAt: string | null;
+  reviewing: boolean;
+  busy: boolean;
+  onReview: () => void;
+  onRevoke: () => void;
+}) {
+  return (
+    <ListRow className="flex-wrap">
+      <div className="min-w-0 flex-1 basis-full sm:basis-auto">
+        <p className="break-words text-sm font-bold text-fg-strong">Program key · {name}</p>
+        <p className="text-xs text-fg-muted">
+          {lastUsedAt
+            ? `Last used ${localTime(lastUsedAt)}`
+            : 'Not used since the server or the connection last changed'}
+        </p>
+        {reviewing ? (
+          <p className="break-words">
+            End this key: {name}? Its program stops at once. The connection stays and waits for a
+            new key.
+          </p>
+        ) : null}
+      </div>
+      <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={busy}
+          onPress={onReview}
+          aria-label={`${reviewing ? 'Keep key' : 'Review ending'}: ${name}`}
+        >
+          {reviewing ? 'Keep key' : 'Review ending'}
+        </Button>
+        {reviewing ? (
+          <ActionButton
+            size="sm"
+            isQuiet
+            isDisabled={busy}
+            onPress={onRevoke}
+            aria-label={`End key: ${name}`}
+          >
+            End key
+          </ActionButton>
+        ) : null}
+      </div>
+    </ListRow>
+  );
+}
+
 function isAccessDenied(error: unknown): boolean {
   return error instanceof ApiCallError && (error.status === 401 || error.status === 403);
 }
@@ -812,7 +923,8 @@ function credentialStatus(item: InboundCredentialRecord): string {
   return 'record' in item ? item.record.status : 'status' in item ? item.status : 'active';
 }
 
-/** Uses each original owner's issued timestamp for the common list. */
-function credentialIssuedAt(item: InboundCredentialRecord): string {
+/** The time by which the common list filters. A program key has no time of issue. */
+function credentialTime(item: InboundCredentialRecord): string | undefined {
+  if (item.kind === 'extension-key') return item.lastUsedAt ?? undefined;
   return 'record' in item ? item.record.issuedAt : item.issuedAt;
 }

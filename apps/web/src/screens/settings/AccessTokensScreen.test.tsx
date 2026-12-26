@@ -287,6 +287,111 @@ describe('Access tokens administration', () => {
     );
   });
 
+  describe('the keys of programs', () => {
+    const key = (id: string, name = 'Bridge') => ({
+      id: `${id.repeat(8)}-0000-4000-8000-000000000000.${id.repeat(32)}`,
+      ...{ kind: 'extension-key', name, lastUsedAt: null },
+    });
+    const list = (items: object[], more: object = {}) => ({
+      ...{ canManageServerCredentials: false, items, ...more },
+    });
+    const run = {
+      ...{ kind: 'worker-run', id: 'trn_1', workspaceId: 'ws', threadId: 'thr', turnId: 'trn_1' },
+      ...{ launchId: 'launch', status: 'open', issuedAt: TIMESTAMP, expiresAt: null },
+    };
+
+    it('tells the keys of two connections with the same name apart, and ends the one that was reviewed', async () => {
+      const user = userEvent.setup();
+      const client = makeClient({
+        'credential.list': vi
+          .fn()
+          .mockResolvedValue(list([key('a'), key('b'), key('c', 'Printer')])),
+      });
+      renderScreen(client);
+      await user.click(await screen.findByRole('button', { name: 'Records' }));
+      expect(screen.getByText('Program key · Bridge, ID aaaaaaaa')).toBeVisible();
+      expect(screen.getByText('Program key · Printer')).toBeVisible();
+      await user.click(screen.getByRole('button', { name: 'Review ending: Bridge, ID bbbbbbbb' }));
+      expect(screen.getByText(/End this key: Bridge, ID bbbbbbbb\?/u)).toBeVisible();
+      expect(client.operations['credential.revoke']).not.toHaveBeenCalled();
+      await user.click(screen.getByRole('button', { name: 'End key: Bridge, ID bbbbbbbb' }));
+      await waitFor(() =>
+        expect(client.operations['credential.revoke']).toHaveBeenCalledExactlyOnceWith({
+          kind: 'extension-key',
+          id: key('b').id,
+        })
+      );
+    });
+
+    it('offers the end of a key only after the person is verified', async () => {
+      const user = userEvent.setup();
+      const verified = Promise.withResolvers<void>();
+      const client = makeClient({
+        'caller.read': (async () => {
+          await verified.promise;
+          return { userId: RECORD.ownerUserId, credential: { kind: 'local' } };
+        }) as never,
+        'credential.list': vi.fn().mockResolvedValue(list([key('a')])),
+      });
+      renderScreen(client);
+      await user.click(await screen.findByRole('button', { name: 'Records' }));
+      expect(screen.getByRole('button', { name: /^Review ending/u })).toBeDisabled();
+      verified.resolve();
+      // The page starts again for the verified person.
+      await waitFor(() => expect(screen.queryByRole('button', { name: /^Review/u })).toBeNull());
+      await user.click(screen.getByRole('button', { name: 'Records' }));
+      expect(screen.getByRole('button', { name: /^Review ending/u })).toBeEnabled();
+    });
+
+    async function endOnly(after: () => Promise<unknown>, revoke: () => Promise<unknown>) {
+      const user = userEvent.setup();
+      const client = makeClient({
+        'credential.list': vi
+          .fn()
+          .mockResolvedValueOnce(list([key('a'), run]))
+          .mockImplementation(after),
+        'credential.revoke': vi.fn(revoke) as never,
+      });
+      renderScreen(client);
+      await user.click(await screen.findByRole('button', { name: 'Records' }));
+      await user.click(screen.getByRole('button', { name: /^Review ending/u }));
+      await user.click(screen.getByRole('button', { name: /^End key/u }));
+    }
+    const unanswered = () => Promise.reject(new ApiCallError('unconfirmed', 503, 'unconfirmed'));
+
+    it('keeps the warning about an uncertain end when the keys are missing afterwards', async () => {
+      await endOnly(async () => list([run], { extensionKeysUnavailable: true }), unanswered);
+      expect(await screen.findByText(/keys of external programs can't be read/u)).toBeVisible();
+      expect(screen.getByText(/Couldn't confirm that this key was ended: Bridge\./u)).toBeVisible();
+      expect(screen.getByText('Worker run')).toBeVisible();
+    });
+
+    it('keeps the warning when the whole list cannot be read afterwards', async () => {
+      await endOnly(() => Promise.reject(new Error('offline')), unanswered);
+      expect(await screen.findByText("Couldn't load access tokens.")).toBeVisible();
+      expect(screen.getByText(/Its program may still use it/u)).toBeVisible();
+    });
+
+    it('says that the key was ended also when nothing else is left', async () => {
+      await endOnly(
+        async () => list([]),
+        async () => ({ status: 'revoked' })
+      );
+      await waitFor(() => expect(screen.queryByText('Other connections')).toBeNull());
+      expect(screen.getByRole('status')).toHaveTextContent('Key ended: Bridge.');
+    });
+  });
+
+  it('says that program keys are missing when they could not be read', async () => {
+    const client = makeClient({
+      'credential.list': vi.fn().mockResolvedValue({
+        ...{ canManageServerCredentials: false, items: [], extensionKeysUnavailable: true },
+      }),
+    });
+    renderScreen(client);
+    expect(await screen.findByText(/keys of external programs can't be read/u)).toBeVisible();
+  });
+
   it('keeps a NanoHost transport token when review is cancelled', async () => {
     const user = userEvent.setup();
     const client = makeClient({

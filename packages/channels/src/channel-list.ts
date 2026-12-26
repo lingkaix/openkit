@@ -1,5 +1,6 @@
+import { sha256Hex } from '@openkit/protocol/digest';
 import type { Confirmations } from './confirmation.js';
-import type { Configuration } from './records.js';
+import type { Configuration, Connection } from './records.js';
 import type { Sessions } from './sessions.js';
 
 interface ListContext {
@@ -7,6 +8,10 @@ interface ListContext {
   sessions: Pick<Sessions, 'availability'>;
   observe(connection: string): { problem: string | null; lastRequestAt: string | null };
 }
+
+/** Names one issued key outside the extension. It opens nothing, and nobody can get the hash from it. */
+export const keyIdOf = ({ keyHash }: Connection) =>
+  keyHash === undefined ? null : sha256Hex(`openkit.channels.key-id:${keyHash}`).slice(0, 32);
 
 /**
  * The Channels of one person and the connections that can be open to them. Core reads this before it
@@ -35,7 +40,9 @@ export function channelList(
     const { ready, input } = sessions.availability(connection, now);
     const { problem, lastRequestAt } = observe(id);
     const seen = { account, problem: held ?? problem, lastRequestAt };
-    return [{ id, name, program, owner, enabled, ready, input, ...seen }];
+    return [
+      { id, name, program, owner, enabled, ready, input, keyId: keyIdOf(connection), ...seen },
+    ];
   });
   return { channels, connections };
 }

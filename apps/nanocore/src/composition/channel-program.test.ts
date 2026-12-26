@@ -27,7 +27,8 @@ beforeEach(async () => {
   vi.spyOn(exposure, 'isRouteOn').mockResolvedValue(true);
   vi.spyOn(management, 'createChannelManagementModule').mockImplementation((_services, send) => {
     manage = send;
-    return { owner: 'Channels', allowed, reconcile: async () => {} };
+    const keys = { read: async () => async () => [], end: async () => {} };
+    return { owner: 'Channels', allowed, reconcile: async () => {}, keys };
   });
   const dataRoot = mkdtempSync(join(tmpdir(), 'program-address-'));
   const shutdown = new AbortController().signal;

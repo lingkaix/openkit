@@ -232,6 +232,8 @@ it('shows a key once, stores its hash, and a new key ends the session of the old
   expect(connectionOf(connection)?.keyHash).toBe(`sha256:${sha256Hex(key ?? '')}`);
   const { connections } = await manage('configuration', null);
   expect(connections[0]).not.toHaveProperty('keyHash');
+  const hash = sha256Hex(key ?? '');
+  expect(hash).not.toContain(connections[0]!.keyId);
 
   const replaced = await changed('connection-key', { id: connection, by: 'successor' });
   if ('refused' in replaced) throw new Error(replaced.refused);
@@ -241,6 +243,33 @@ it('shows a key once, stores its hash, and a new key ends the session of the old
     by: 'successor',
     keyHash: `sha256:${sha256Hex(replaced.key)}`,
   });
+});
+
+it('ends a key with its session and keeps the connection for a new key', async () => {
+  const { manage, changed, connect, open, connectionOf, isRunning, files, sessions } = setup();
+  const { connection: id } = await connect();
+  const channel = await open(id, person);
+  const keyId = async () => (await manage('configuration', null)).connections[0]!.keyId;
+  const first = { id, keyId: (await keyId())! };
+  expect(await manage('connection-key-end', first)).toEqual({ refused: 'changed' });
+  expect(isRunning(id)).toBe(true);
+
+  // The program waits for a text that never comes.
+  const session = files.history.last.get(id)!.start.session;
+  const waiting = sessions.waitForOffer(session, () => new Promise(() => undefined));
+  expect(await changed('connection-key-end', first)).toBe(true);
+  expect(await waiting).toBeNull();
+  expect(connectionOf(id)).not.toHaveProperty('keyHash');
+  expect(isRunning(id)).toBe(false);
+  expect(await keyId()).toBeNull();
+  // The answer can be lost, so a repeat succeeds, and it never ends the key that came after.
+  expect(await manage('connection-key-end', first)).toBe(true);
+  await changed('connection-key', { id, by: owner });
+  const second = await keyId();
+  expect(second).not.toBe(first.keyId);
+  expect(await changed('connection-key-end', first)).toBe(true);
+  expect(await keyId()).toBe(second);
+  expect((await manage('configuration', null)).channels).toMatchObject([{ id: channel }]);
 });
 
 it('keeps the stay for which a member got the key of a Workspace connection', async () => {

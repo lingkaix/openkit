@@ -11,6 +11,11 @@ import { z } from 'zod';
 import { OpenKitAccessTokenRecordSchema } from './auth.js';
 import { NanoHostTransportTokenRecordSchema } from './nanohost.js';
 
+/** Names one issued key of an extension. It is not the key, and a later key has another name. */
+const ExtensionKeyIdSchema = z
+  .string()
+  .regex(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[0-9a-f]{32}$/u);
+
 /** One redacted projection over the original inbound credential owners. */
 export const InboundCredentialRecordSchema = z.discriminatedUnion('kind', [
   z
@@ -58,24 +63,43 @@ export const InboundCredentialRecordSchema = z.discriminatedUnion('kind', [
       record: NanoHostTransportTokenRecordSchema,
     })
     .strict(),
+  z
+    .object({
+      kind: z.literal('extension-key'),
+      id: ExtensionKeyIdSchema,
+      name: z.string().min(1),
+      lastUsedAt: z
+        .string()
+        .datetime()
+        .nullable()
+        .describe(
+          'Null if the key was not used since the server started or the connection changed.'
+        ),
+    })
+    .strict(),
 ]);
 
 /** A selector identifies one original owner; it never carries credential material. */
 export const RevokeInboundCredentialRequestSchema = z
   .object({
-    kind: z.enum(['access-token', 'auth-session', 'worker-run', 'nanohost-transport']),
+    kind: z.enum([
+      'access-token',
+      'auth-session',
+      'worker-run',
+      'nanohost-transport',
+      'extension-key',
+    ]),
     id: z.string().min(1).max(256),
   })
   .strict()
   .superRefine((value, context) => {
-    const schema =
-      value.kind === 'access-token'
-        ? AccessTokenIdSchema
-        : value.kind === 'auth-session'
-          ? AuthenticationSessionIdSchema
-          : value.kind === 'worker-run'
-            ? TurnIdSchema
-            : NanoHostTransportTokenIdSchema;
+    const schema = {
+      'access-token': AccessTokenIdSchema,
+      'auth-session': AuthenticationSessionIdSchema,
+      'worker-run': TurnIdSchema,
+      'nanohost-transport': NanoHostTransportTokenIdSchema,
+      'extension-key': ExtensionKeyIdSchema,
+    }[value.kind];
     if (!schema.safeParse(value.id).success)
       context.addIssue({
         code: 'custom',
@@ -84,12 +108,16 @@ export const RevokeInboundCredentialRequestSchema = z
       });
   });
 
-/** Complete redacted inventory; run rows contain no sandbox route credential or hash. */
+/** Redacted inventory. Only keys of an extension can be missing, and the answer then says so. Run rows contain no sandbox route credential or hash. */
 export const ListInboundCredentialsResponseSchema = z
   .object({
     items: z.array(InboundCredentialRecordSchema),
     canManageServerCredentials: z.boolean(),
     canManageOperationsDelegation: z.boolean().optional(),
+    extensionKeysUnavailable: z
+      .literal(true)
+      .optional()
+      .describe('The extension did not answer, so its keys are missing from this list.'),
   })
   .strict();
 

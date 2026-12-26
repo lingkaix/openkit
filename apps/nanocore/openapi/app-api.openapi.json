@@ -21236,7 +21236,7 @@
         "tags": [
           "credential"
         ],
-        "summary": "List owned inbound credentials and administrator-visible transport credentials.",
+        "summary": "List owned inbound credentials, keys of external programs that the caller manages, and administrator-visible transport credentials.",
         "security": [
           {
             "bearerAuth": []
@@ -21257,7 +21257,7 @@
         },
         "responses": {
           "200": {
-            "description": "List owned inbound credentials and administrator-visible transport credentials.",
+            "description": "List owned inbound credentials, keys of external programs that the caller manages, and administrator-visible transport credentials.",
             "content": {
               "application/json": {
                 "schema": {
@@ -21286,7 +21286,7 @@
         "tags": [
           "credential"
         ],
-        "summary": "Revoke an owned inbound credential or end its original Worker run.",
+        "summary": "Revoke an owned inbound credential, end the key of an external program, or end an original Worker run.",
         "security": [
           {
             "bearerAuth": []
@@ -21307,7 +21307,7 @@
         },
         "responses": {
           "200": {
-            "description": "Revoke an owned inbound credential or end its original Worker run.",
+            "description": "Revoke an owned inbound credential, end the key of an external program, or end an original Worker run.",
             "content": {
               "application/json": {
                 "schema": {
@@ -199466,6 +199466,43 @@
                     "record"
                   ],
                   "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "extension-key"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\.[0-9a-f]{32}$"
+                    },
+                    "name": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "lastUsedAt": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Null if the key was not used since the server started or the connection changed."
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "name",
+                    "lastUsedAt"
+                  ],
+                  "additionalProperties": false
                 }
               ]
             }
@@ -199475,6 +199512,11 @@
           },
           "canManageOperationsDelegation": {
             "type": "boolean"
+          },
+          "extensionKeysUnavailable": {
+            "description": "The extension did not answer, so its keys are missing from this list.",
+            "type": "boolean",
+            "const": true
           }
         },
         "required": [
@@ -199493,7 +199535,8 @@
               "access-token",
               "auth-session",
               "worker-run",
-              "nanohost-transport"
+              "nanohost-transport",
+              "extension-key"
             ]
           },
           "id": {
@@ -202501,5 +202544,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:7a1fa0f6004c22339d4ba48ace38d50eafb86c64b70d74a675c5ff167f3f85bd"
+  "x-openkit-source-digest": "sha256:ce0b83ff8471feac03e13ad5e4d95e65d004987e5cccb606e0e2e845243a3853"
 }

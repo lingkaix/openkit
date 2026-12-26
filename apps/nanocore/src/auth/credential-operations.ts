@@ -12,6 +12,7 @@ import {
   responsibleUserIdForActor,
   type TurnStatus,
 } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { CoreMode } from '../config/mode.js';
 import type { NanoHostTransportSessionAuthority } from '../hosts/nanohost-transport-session.js';
 import type { NanoHostTransportTokenRecord } from '../hosts/nanohost-transport-token-store.js';
@@ -104,6 +105,26 @@ export interface WorkerRunTurnPort {
   }): Promise<{ readonly status: TurnStatus } | null>;
 }
 
+/** How long the list waits for an extension before it shows every other credential without its keys. */
+const EXTENSION_KEYS_LIMIT_MS = 5_000;
+
+/** The owner of keys that let external programs reach OpenKit through an extension. */
+export interface ExtensionKeys {
+  /**
+   * Reads the keys, and gives the function that decides which of them this person can manage at the
+   * moment of its call. A caller that sees a key cannot always end it: `credential.revoke` has its
+   * own rule of entry.
+   */
+  read(
+    context: AdmittedOperationContext
+  ): Promise<() => Promise<{ id: string; name: string; lastUsedAt: string | null }[]>>;
+  /**
+   * Ends exactly this key, its session and a waiting request. A key that has ended already stays so,
+   * and a later key of the same connection goes on.
+   */
+  end(id: string, context: AdmittedOperationContext): Promise<void>;
+}
+
 /** Existing owners supplied by App assembly. */
 export interface InboundCredentialOwners {
   readonly coreDb: Pick<CoreDb, 'dataRoot'> | undefined;
@@ -137,6 +158,7 @@ export function createCredentialOperationImplementations(
       tokenId: string,
       context: AdmittedOperationContext
     ) => Promise<void>;
+    readonly extensionKeys?: ExtensionKeys;
   }
 ) {
   const { coreDb, mode } = owners;
@@ -171,6 +193,25 @@ export function createCredentialOperationImplementations(
     return owned;
   };
 
+  /** A-IDN-12: without the extension a person must still see and end every other credential. */
+  const readExtensionKeys = async (context: AdmittedOperationContext) => {
+    if (!owners.extensionKeys) return async () => [];
+    const failed = (cause: unknown) => {
+      logRedactedErrorCause('extension_keys_unavailable', cause);
+      return null;
+    };
+    const limit = Promise.withResolvers<null>();
+    const timer = setTimeout(() => limit.resolve(null), EXTENSION_KEYS_LIMIT_MS);
+    const decide = await Promise.race([
+      owners.extensionKeys.read(context).catch(failed),
+      limit.promise,
+    ]);
+    clearTimeout(timer);
+    context.signal?.throwIfAborted();
+    await context.recheckAdmission?.();
+    return decide && (() => decide().catch(failed));
+  };
+
   const readOptionalServerPolicy = (db: ReturnType<typeof storage>) => {
     try {
       return { policy: readAdmittedServerPolicy(db), unavailable: false as const };
@@ -186,6 +227,7 @@ export function createCredentialOperationImplementations(
     'credential.list': async (_input, context) => {
       const actor = publicOperationActor(context);
       const db = storage();
+      const decideExtensionKeys = await readExtensionKeys(context);
       const { policy: serverPolicy, unavailable: serverPolicyUnavailable } =
         readOptionalServerPolicy(db);
       const initialSnapshot = await readCredentialSnapshotOffMain(db.dataRoot, {
@@ -270,7 +312,15 @@ export function createCredentialOperationImplementations(
           items.push({ kind: 'nanohost-transport', id: record.tokenId, record });
         }
       }
-      return { items, canManageServerCredentials: administrator, canManageOperationsDelegation };
+      // Every other read is done, so a right that ended meanwhile hides its key.
+      const extensionKeys = decideExtensionKeys && (await decideExtensionKeys());
+      for (const key of extensionKeys ?? []) items.push({ kind: 'extension-key', ...key });
+      return {
+        items,
+        canManageServerCredentials: administrator,
+        canManageOperationsDelegation,
+        ...(extensionKeys ? {} : { extensionKeysUnavailable: true as const }),
+      };
     },
 
     'credential.revoke': async (input, context) => {
@@ -341,6 +391,21 @@ export function createCredentialOperationImplementations(
             );
           }
           await owners.revokeNanoHostTransportToken(input.id, context);
+          return { status: 'revoked' as const };
+        }
+        case 'extension-key': {
+          if (!owners.extensionKeys) throw missing();
+          try {
+            await owners.extensionKeys.end(input.id, context);
+          } catch (error) {
+            if (error instanceof OperationError && error.status < 500) throw error;
+            throw new OperationError(
+              'extension_key_end_unconfirmed',
+              'OpenKit could not confirm that this key was ended, so its program may still use it. Try again.',
+              503,
+              { cause: error }
+            );
+          }
           return { status: 'revoked' as const };
         }
         case 'worker-run': {

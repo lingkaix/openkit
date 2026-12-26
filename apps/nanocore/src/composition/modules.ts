@@ -65,6 +65,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     () => [...steerDeliveries.keys()],
     execution.turnExecution.startWait
   );
+  const channels = createChannelsModule(services);
   const owners: readonly CoreModule[] = [
     createIdentityModule(services, {
       workerControlGateway: execution.workerControlGateway,
@@ -111,6 +112,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
           tokenId,
           context
         ),
+      extensionKeys: channels.keys,
     }),
     createWorkspaceModule(services),
     createPolicyModule(services),
@@ -125,7 +127,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     execution,
     createLightAppsModule(services, actions),
     createConfigModule(services),
-    createChannelsModule(services),
+    channels,
     appUpdate,
     createDiagnosticsModule(services, gateway, hosts, appUpdate),
     createEvaluationModule(services),

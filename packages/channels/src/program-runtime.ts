@@ -37,10 +37,7 @@ export class ProgramRuntime {
   readonly manage: Manage = (op, input) => {
     const { files, sessions } = this.services;
     // The old key stays blocked from the start of the wait until Core has stored or refused the change.
-    const go = (id: string) => {
-      this.stopping.delete(id);
-      this.observations.delete(id);
-    };
+    const go = (id: string) => void this.stopping.delete(id);
     return runManagement(
       {
         files,
@@ -64,6 +61,8 @@ export class ProgramRuntime {
             });
             sessions.end(id, Date.now());
             await this.official.close(id);
+            // What this program did says nothing about a key or an account that comes after it.
+            this.observations.delete(id);
           } catch (error) {
             go(id);
             throw error;

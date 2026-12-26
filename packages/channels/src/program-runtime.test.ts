@@ -79,6 +79,26 @@ it('blocks a takeover with the old key during a change, but accepts the outstand
   expect(await runtime.request(changed.key, takeover)).toHaveProperty('result');
 });
 
+it('shows no use of a new key, also before its program may start', async () => {
+  const { id, key, session, runtime } = await openSend();
+  const outcome = { result: 'sent', text: null };
+  await runtime.request(key, frame('next', { session, after: 1, outcome }));
+  const shown = async () => {
+    const { connections } = await runtime.manage('list', { user: 'person' });
+    const { keyId, lastRequestAt } = connections[0]!;
+    return { keyId, lastRequestAt };
+  };
+  const first = await shown();
+  expect(first.lastRequestAt).not.toBeNull();
+  await runtime.manage('connection-stop', { id });
+  await runtime.manage('connection-key', { id, by: 'admin' });
+  const second = await shown();
+  expect(second.keyId).not.toBe(first.keyId);
+  expect(second.lastRequestAt).toBeNull();
+  await runtime.manage('connection-go', { id });
+  expect(await shown()).toEqual(second);
+});
+
 it('answers a pending poll when a key is replaced without waiting for discovery', async () => {
   const { id, key, session, runtime, next } = await openSend();
   const blocked = Promise.withResolvers<null>();
