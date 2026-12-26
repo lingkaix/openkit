@@ -550,7 +550,7 @@ function harnessFixture(
   ): HarnessSessionOpenBody => {
     if (extra.initialPackage !== false && !existsSync(packagePath(launchId)))
       writePackage(launchId, 'initial', {
-        threadId: extra.threadId,
+        ...(extra.threadId === undefined ? {} : { threadId: extra.threadId }),
         runtimeEnvNames: Object.keys(extra.runtimeEnvironment ?? {}),
       });
     return {
@@ -853,7 +853,10 @@ function workerLifetimeFixture(fixture = harnessFixture(), incarnationId = 'fixt
     };
     authorizations.set(name, {
       worker,
-      body: fixture.openBody(launchId, { resume, threadId }),
+      body: fixture.openBody(launchId, {
+        resume,
+        ...(threadId === undefined ? {} : { threadId }),
+      }),
     });
     return worker;
   };
@@ -868,7 +871,9 @@ function workerLifetimeFixture(fixture = harnessFixture(), incarnationId = 'fixt
       ...fixture.startBody(worker.launchId, turnId),
       ...(threadId ? { threadId } : {}),
     };
-    if (options.materialize !== false) fixture.writePackage(worker.launchId, turnId, { threadId });
+    if (options.materialize !== false) {
+      fixture.writePackage(worker.launchId, turnId, threadId === undefined ? {} : { threadId });
+    }
     const work = {
       operationId: name,
       workerId: worker.workerId,
@@ -8277,7 +8282,11 @@ describe('N4b immediate exceptional settlement', () => {
 /** Mutable JSON fixture at the shim's untrusted package boundary. */
 interface RouteProbePackage {
   llm: {
-    routes: Array<Record<string, unknown> & { endpoint: Record<string, unknown> }>;
+    routes: [
+      Record<string, unknown> & { endpoint: Record<string, unknown> },
+      Record<string, unknown> & { endpoint: Record<string, unknown> },
+      ...Array<Record<string, unknown> & { endpoint: Record<string, unknown> }>,
+    ];
     mode: string;
   };
 }

@@ -68,6 +68,12 @@ const history = {
     ],
   },
 };
+const sessionMetaFrame = frames[0];
+const userFrame = frames[2];
+const assistantFrame = frames[3];
+if (sessionMetaFrame === undefined || userFrame === undefined || assistantFrame === undefined) {
+  throw new Error('Codex close fixture is missing a required frame');
+}
 const roots: string[] = [];
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -93,12 +99,12 @@ describe('Codex retaining close context proof', () => {
     };
     const barrier = { thread: { ...history.thread, turns: [turn] } };
     const retained = [
-      frames[0],
+      sessionMetaFrame,
       { type: 'turn_context', payload: { turn_id: aborted.id } },
       {
-        ...frames[2],
+        ...userFrame,
         payload: {
-          ...frames[2]!.payload,
+          ...userFrame.payload,
           internal_chat_message_metadata_passthrough: {
             turn_id: aborted.id,
             content_item_kinds: ['user.text'],
@@ -151,11 +157,18 @@ describe('Codex retaining close context proof', () => {
           aborted
         )
       ).toThrow();
+      const duplicate = retained[index];
+      if (duplicate === undefined) throw new Error(`retained fixture has no frame ${index}`);
       expect(() =>
-        requireCodexCloseHistory(barrier, encode([...retained, retained[index]]), THREAD, aborted)
+        requireCodexCloseHistory(barrier, encode([...retained, duplicate]), THREAD, aborted)
       ).toThrow();
     }
-    const lateMarker = [...retained.slice(0, 3), retained[4], retained[3]];
+    const lateAbort = retained[4];
+    const lateMarkerFrame = retained[3];
+    if (lateAbort === undefined || lateMarkerFrame === undefined) {
+      throw new Error('retained fixture is missing the abort marker');
+    }
+    const lateMarker = [...retained.slice(0, 3), lateAbort, lateMarkerFrame];
     expect(() => requireCodexCloseHistory(barrier, encode(lateMarker), THREAD, aborted)).toThrow();
     const foreignMarker = retained.map((frame, index) =>
       index === 3
@@ -223,7 +236,7 @@ describe('Codex retaining close context proof', () => {
         },
       },
     };
-    const retained = [frames[0], environment, ...prefix, ...frames.slice(1)].map(
+    const retained = [sessionMetaFrame, environment, ...prefix, ...frames.slice(1)].map(
       (frame, ordinal) => ({
         ...frame,
         ordinal,
@@ -355,12 +368,12 @@ describe('Codex retaining close context proof', () => {
     let bytes = encode();
     if (mode === 'legacy')
       bytes = encode([
-        { ...frames[0], payload: { ...frames[0].payload, history_mode: 'legacy' } },
+        { ...sessionMetaFrame, payload: { ...sessionMetaFrame.payload, history_mode: 'legacy' } },
         ...frames.slice(1),
       ]);
     if (mode === 'torn') bytes = bytes.subarray(0, bytes.length - 1);
     if (mode === 'malformed') bytes = Buffer.concat([bytes, Buffer.from('broken\n')]);
-    if (mode === 'missing-prefix') bytes = encode([frames[0], frames[3]]);
+    if (mode === 'missing-prefix') bytes = encode([sessionMetaFrame, assistantFrame]);
     if (mode === 'invalid-utf8') bytes = Buffer.concat([bytes, Buffer.from([0xff, 0x0a])]);
     if (mode === 'unsupported-frame' || mode === 'compacted' || mode === 'orphaned-checkpoint')
       bytes = encode([

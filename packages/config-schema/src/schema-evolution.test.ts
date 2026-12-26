@@ -153,11 +153,15 @@ describe('schema evolution record envelope', () => {
     );
     const table = spec.slice(spec.indexOf('| Feature |'), spec.indexOf('## Extension Namespaces'));
     const specFeatures = [...table.matchAll(/^\| `([^`]+)` \| (active|withdrawn) \| (.+) \|$/gm)]
-      .map((match) => ({
-        id: match[1],
-        status: match[2],
-        description: match[3],
-      }))
+      .map((match) => {
+        const id = match[1];
+        const status = match[2];
+        const description = match[3];
+        if (id === undefined || status === undefined || description === undefined) {
+          throw new Error('Contract Evolution feature table row is incomplete');
+        }
+        return { id, status, description };
+      })
       .sort((left, right) => left.id.localeCompare(right.id));
 
     expect(specFeatures).toEqual(listRequiredFeatureDefinitions());

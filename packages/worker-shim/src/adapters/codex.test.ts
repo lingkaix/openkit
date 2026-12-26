@@ -5531,7 +5531,7 @@ async function mcpServer(
       response.end();
       return;
     }
-    recorded.method = message.method;
+    if (message.method !== undefined) recorded.method = message.method;
     if (message.id == null) {
       response.writeHead(202);
       response.end();

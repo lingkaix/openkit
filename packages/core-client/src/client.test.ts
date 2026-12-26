@@ -4542,7 +4542,9 @@ describe('createCoreClient', () => {
       ['runtimeCacheLineageRef', 'native_cache_0190'],
     ] as const) {
       const payload = capabilityUsageResponse();
-      payload.capabilityCalls[0] = { ...payload.capabilityCalls[0], [field]: value };
+      const call = payload.capabilityCalls[0];
+      if (call === undefined) throw new Error('capability usage fixture has no call');
+      payload.capabilityCalls[0] = { ...call, [field]: value };
       const { client } = createFakeClient({
         'POST /api/app/operations/usage.read': { body: payload },
       });
