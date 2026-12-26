@@ -6,7 +6,8 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
+import { deriveKnowledgeSourceId } from '../knowledge/knowledge-records.js';
+import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
   type Caller,
   type Core,
@@ -25,8 +26,7 @@ import {
 } from '../test-support/model-provider-stub.js';
 import { issueToken } from '../test-support/outside-agent.js';
 import { page } from '../test-support/workspace-content.js';
-import { deriveKnowledgeSourceId } from './knowledge-records.js';
-import { KnowledgeNotebook } from './notebook.js';
+import { workspaceGenerationPath } from './fs-layout.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let seed: string;

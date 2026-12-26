@@ -387,7 +387,7 @@ it('still learns human messages from failed Turns and defers running Turns until
   const threadEnded = await createSharedConversation('Ended turn thread');
 
   // 1. Submit a human message whose Turn fails with a provider error (HTTP 502 while storing the Failed Turn).
-  provider.answer = () => ({ status: 500, body: { error: { message: 'Temporary outage' } } });
+  provider.answer = () => ({ status: 500, message: 'Temporary outage' });
   const failedReply = await core.call(
     'conversation.submit',
     {
@@ -409,7 +409,7 @@ it('still learns human messages from failed Turns and defers running Turns until
   const failedTurnId = failedItems.find((item) => item.type === 'user-message')!.turnId;
 
   // 2. Start a held (running) conversation Turn in threadRunning, then an ended Turn in threadEnded.
-  let releaseRunningTurn: (() => void) | null = null;
+  const releaseRunningTurn = Promise.withResolvers<void>();
   let heldOnce = false;
   const heldStarted = new Promise<void>((resolve) => {
     provider.answer = (request) => {
@@ -417,10 +417,9 @@ it('still learns human messages from failed Turns and defers running Turns until
       if (text.includes('Still running message') && !heldOnce) {
         heldOnce = true;
         resolve();
-        return new Promise((done) => {
-          releaseRunningTurn = () =>
-            done(answerKnowledgeQuestion(request, 'Finished running turn.'));
-        });
+        return releaseRunningTurn.promise.then(() =>
+          answerKnowledgeQuestion(request, 'Finished running turn.')
+        );
       }
       return answerKnowledgeQuestion(request, 'Quick answer.');
     };
@@ -469,8 +468,7 @@ it('still learns human messages from failed Turns and defers running Turns until
     expect(seenFirst).toEqual([failedTurnId, endedTurn.turnId]);
 
     // 4. Release the running Turn so it completes, then run maintenance again -> learns the deferred Turn!
-    releaseRunningTurn!();
-    releaseRunningTurn = null;
+    releaseRunningTurn.resolve();
     ok(await runningPromise);
     const runningItems = ok(
       await core.call(
@@ -500,7 +498,7 @@ it('still learns human messages from failed Turns and defers running Turns until
     );
     expect(seenSecond).toEqual([runningTurnId]);
   } finally {
-    releaseRunningTurn?.();
+    releaseRunningTurn.resolve();
     await runningPromise.catch(() => undefined);
   }
 });
@@ -511,7 +509,7 @@ it('ignores provider outages for poison-pill counts, isolates and skips a failin
   const healthy = await postHumanMessage(team.workspaceId, thread, 'HEALTHY_NEIGHBOR_MESSAGE');
 
   // 3 provider outages (HTTP 500) must NEVER skip poison.
-  provider.answer = () => ({ status: 500, body: { error: { message: 'Provider down' } } });
+  provider.answer = () => ({ status: 500, message: 'Provider down' });
   for (let i = 0; i < 3; i += 1) {
     const failed = ok(
       await core.call(
@@ -608,7 +606,7 @@ const finishLearning = () =>
 it('a setting refused for four runs loses no messages when the model recovers', async () => {
   const { workspaceId } = team;
   const thread = await createSharedConversation('Temporary model problem');
-  const ids = [];
+  const ids: string[] = [];
   for (let i = 0; i < 4; i++)
     ids.push((await postHumanMessage(workspaceId, thread, `Booking ${i}`)).turnId);
   provider.answer = () => ({ status: 400, message: 'Setting not supported.' });
@@ -627,7 +625,7 @@ it('a setting refused for four runs loses no messages when the model recovers', 
 it('keeps the whole batch when the same failure also affects the neighbouring statement (A-KNW-14)', async () => {
   const { workspaceId, owner } = team;
   const threadId = await createSharedConversation('Runs without a hand-in');
-  const ids = [];
+  const ids: string[] = [];
   for (const text of ['East dock.', 'West dock.', 'South dock.']) {
     ids.push(
       ok(await core.call('thread.message-append', { workspaceId, threadId, text }, owner.session))
@@ -812,7 +810,7 @@ it('counts only shared statements, says at least for a cut count, and resumes be
   const append = async (id: string, text: string) =>
     ok(await core.call('thread.message-append', { workspaceId, threadId: id, text }, owner.session))
       .turnId as string;
-  const ids = [];
+  const ids: string[] = [];
   for (let i = 0; i < 130; i++) {
     if (i === 24) await append(privateId, 'Private ticket.');
     ids.push(await append(threadId, `Ticket ${i}`));

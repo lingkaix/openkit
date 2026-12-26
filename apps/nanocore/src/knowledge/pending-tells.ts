@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { KnowledgeTellRequestSchema } from '@openkit/app-api-schemas';
 import {
+  compareCodeUnits,
   type KernelAuditEvent,
   type KnowledgeOwnerScope,
   responsibleUserIdForActor,
@@ -35,7 +36,7 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import type { NotebookPages } from './notebook-pages.js';
 import { parseScopeKnowledgeSchema } from './okf.js';
 import { loadReadOnly } from './server-knowledge-service.js';
-import { decodeSourcePointer } from './source-pointers.js';
+import { decodeSourcePointer, type SourcePointer } from './source-pointers.js';
 import { loadExistingUserMemoryAsync } from './user-memory-service.js';
 import { loadNotebookForHead, readHeadOffMain } from './workspace-knowledge-service.js';
 
@@ -146,7 +147,7 @@ export async function waitingTells(
   if (!ids || ids.length) {
     const pointers = await notebook.readSourcePointersAsync(revision, ids ?? undefined);
     const parsedSchema = parseScopeKnowledgeSchema(scopeSchemaText);
-    const items = [];
+    const items: SourcePointer[] = [];
     let read = 0;
     for (const [id, content] of Object.entries(pointers)) {
       if (++read % 8 === 0) await setImmediate(undefined, { signal: history.signal });
@@ -160,7 +161,7 @@ export async function waitingTells(
       });
       if (pointer.fields.captureChannel === tellCommand(owner)) items.push(pointer);
     }
-    if (!ids) items.sort((a, b) => a.source.capturedAt.localeCompare(b.source.capturedAt));
+    if (!ids) items.sort((a, b) => compareCodeUnits(a.source.capturedAt, b.source.capturedAt));
     for (let i = 0; i < items.length; i += MAX_PENDING_TELL_SOURCES) {
       const page = items.slice(i, i + MAX_PENDING_TELL_SOURCES);
       const events = await readTellEvents(
@@ -260,7 +261,11 @@ export async function readFollowUp(
   { sources }: FollowUp,
   signal: AbortSignal
 ) {
-  const given = [];
+  const given: Array<{
+    id: string;
+    contentDigest: string;
+    information: { reference: string; content: string; references: string[] };
+  }> = [];
   for (const { id } of sources) {
     const pointer = notebook.sources.get(id);
     if (!pointer)
