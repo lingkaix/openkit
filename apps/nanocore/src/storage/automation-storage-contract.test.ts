@@ -1339,7 +1339,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
         shutdown: {} as unknown as CoreServices['shutdown'],
         invoke: async () => undefined,
       } as unknown as CoreServices,
-      { objectExchange: {} as never } as never,
+      { objectExchange: {} as never, readCurrentReadiness: () => null } as never,
       {
         dispatcher: {} as never,
         providerCredentialConfigured: () => false,

@@ -63,7 +63,8 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
       isActionApproval(approval) ? actions.runApproved(approval) : execution.capturedCall(approval),
     admission,
     () => [...steerDeliveries.keys()],
-    execution.turnExecution.startWait
+    execution.turnExecution.startWait,
+    execution.readTurnSandboxDrain
   );
   const owners: readonly CoreModule[] = [
     createIdentityModule(services, {

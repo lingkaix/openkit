@@ -2372,7 +2372,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         {
           dataRoot: fixture.dataRoot,
         } as unknown as CoreServices,
-        { objectExchange: undefined } as never,
+        { objectExchange: undefined, readCurrentReadiness: () => null } as never,
         {} as never
       );
       expect(await execModule.readers?.recoveryCheckpoint?.(fixture.workspaceId, turnId)).toEqual({

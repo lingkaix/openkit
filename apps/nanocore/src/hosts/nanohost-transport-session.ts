@@ -148,6 +148,12 @@ export interface NanoHostTransportSessionAuthority {
    * @param identityId Configured NanoHost identity id.
    */
   fenceAuthoritative(identityId: string): void;
+
+  /**
+   * Monotonic timestamp (`performance.now()`) when the most recent authoritative Host connection
+   * disconnected or was fenced, or `null` when no authoritative connection has closed in this process.
+   */
+  lastDisconnectedAtMs?(): number | null;
 }
 
 /** Mutable record for one identity and connection generation. */
@@ -233,6 +239,7 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
     record.role = 'fenced';
     if (authoritativeByIdentity.get(record.identityId) === record.connectionGeneration) {
       authoritativeByIdentity.delete(record.identityId);
+      extensions.noteAuthoritativeDisconnected();
     }
     const authoritativeGeneration = authoritativeByIdentity.get(record.identityId) ?? null;
     const originalOccurrenceKey = revokeRecordSynchronously(record, authoritativeGeneration);
@@ -372,6 +379,7 @@ export function createNanoHostTransportSessionAuthority(): NanoHostTransportSess
         record.role = 'fenced';
       }
       authoritativeByIdentity.delete(identityId);
+      extensions.noteAuthoritativeDisconnected();
       if (record !== undefined) {
         revokeRecordSynchronously(record, null);
       }

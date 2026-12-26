@@ -7,6 +7,7 @@ import {
   COMPLETED,
   completeTurn,
   endOfTask,
+  eventually,
   firstRun,
   type OutsideHost,
   oneWorkerPerSandbox,
@@ -19,6 +20,7 @@ import {
   type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { placementOrder, placementProbe } from '../test-support/placement-probe.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -88,18 +90,21 @@ describe('a Host with room for two Workers', () => {
     await atWork(second);
     const [third, fourth] = [await give(), await give()];
     await startOfAWorker();
-    expect(startedOn(host)).toEqual([first.turnId, second.turnId]);
+    // Both places were free. The Host can report these two starts in either order.
+    const initial = startedOn(host);
+    expect(initial.toSorted()).toEqual([first.turnId, second.turnId].sort());
 
     letEnd(second);
     await atWork(third);
     expect(await status(first)).toBe('running');
     await startOfAWorker();
-    expect(startedOn(host)).toEqual([first.turnId, second.turnId, third.turnId]);
+    expect(startedOn(host)).toEqual([...initial, third.turnId]);
     for (const task of [first, third]) letEnd(task);
     await atWork(fourth);
     letEnd(fourth);
     for (const task of [first, second, third, fourth])
       expect(await end(task)).toMatchObject({ status: 'completed', error: null });
+    expect(startedOn(host)).toEqual([...initial, third.turnId, fourth.turnId]);
     expect(host.failure).toBeUndefined();
   });
 
@@ -108,6 +113,8 @@ describe('a Host with room for two Workers', () => {
     const [first, second] = [await give(), await give()];
     await atWork(first);
     await atWork(second);
+    const initial = startedOn(host);
+    expect(initial.toSorted()).toEqual([first.turnId, second.turnId].sort());
     const waiting = await give();
     const last = await give();
     await stop(waiting);
@@ -119,7 +126,7 @@ describe('a Host with room for two Workers', () => {
     for (const task of [first, last]) letEnd(task);
     for (const task of [first, last])
       expect(await end(task)).toMatchObject({ status: 'completed', error: null });
-    expect(startedOn(host)).toEqual([first.turnId, second.turnId, last.turnId]);
+    expect(startedOn(host)).toEqual([...initial, last.turnId]);
   });
 
   it('runs what waited, two at a time, after Core was away', async () => {
@@ -138,36 +145,87 @@ describe('a Host with room for two Workers', () => {
       });
     expect(startedOn(host).sort()).toEqual(tasks.map(({ turnId }) => turnId).sort());
   });
-  it('starts the oldest work first after Core was away, whichever Workspace it is in', async () => {
-    const { core, host, atWork, letEnd } = await openTwoPlaces();
+  it('starts the oldest waiting Turn of each Workspace before younger ones after Core was away', async () => {
+    const places = await openTwoPlaces();
+    const { core, host } = places;
     const { workspaceId, owner } = seed.team;
     const other = ok(await core.call('workspace.create', { name: 'Other' }, owner.session)).id;
     await host.disconnect();
-    const tasks: WorkerTask[] = [];
-    for (const place of [workspaceId, other, workspaceId, other])
-      tasks.push(await startTask(core, place, owner));
-    await core.stop();
-    const next: Core = await startCore({
-      ...{ dataRoot: core.dataRoot, mode: 'server', identified: true },
-    });
-    await host.connect();
-    const [first, second, third, fourth] = tasks as [
-      WorkerTask,
-      WorkerTask,
-      WorkerTask,
-      WorkerTask,
-    ];
-    await atWork(first);
-    await atWork(second);
-    expect(startedOn(host)).toEqual([first.turnId, second.turnId]);
-    for (const task of [first, second]) letEnd(task);
-    await atWork(third);
-    await atWork(fourth);
-    for (const task of [third, fourth]) letEnd(task);
-    for (const task of tasks)
-      expect(await endOfTask(next, host, task, owner)).toMatchObject({ status: 'completed' });
-    expect(startedOn(host)).toEqual(tasks.map(({ turnId }) => turnId));
+    const a1 = await startTask(core, workspaceId, owner);
+    const b1 = await startTask(core, other, owner);
+    const a2 = await startTask(core, workspaceId, owner);
+    const b2 = await startTask(core, other, owner);
+    const { picked, firstTwo } = await runAfterRestart(places, [a1, b1, a2, b2]);
+    expect(picked.slice(0, 2)).toEqual([a1.turnId, b1.turnId]);
+    expect(picked.slice(2).sort()).toEqual([a2.turnId, b2.turnId].sort());
+    if (firstTwo.includes(a2.turnId)) expect(firstTwo).toContain(a1.turnId);
+    if (firstTwo.includes(b2.turnId)) expect(firstTwo).toContain(b1.turnId);
   });
+
+  it('lets Workspaces take turns after Core restarts and gives both places to ready Turns', async () => {
+    const places = await openTwoPlaces();
+    const { core, host } = places;
+    const { workspaceId, owner } = seed.team;
+    const other = ok(await core.call('workspace.create', { name: 'Other' }, owner.session)).id;
+    await host.disconnect();
+    const eldest = await startTask(core, workspaceId, owner);
+    const middle = await startTask(core, workspaceId, owner);
+    const youngest = await startTask(core, other, owner);
+    const { picked, firstTwo } = await runAfterRestart(places, [eldest, middle, youngest]);
+    expect(firstTwo).toContain(eldest.turnId);
+    expect(picked, 'First live history.goal.task.scope reads').toEqual([
+      eldest.turnId,
+      youngest.turnId,
+      middle.turnId,
+    ]);
+  });
+
+  async function runAfterRestart(
+    { core, host, atWork, letEnd }: Awaited<ReturnType<typeof openTwoPlaces>>,
+    tasks: WorkerTask[]
+  ) {
+    await core.stop();
+    const next = await startCore({
+      dataRoot: core.dataRoot,
+      mode: 'server',
+      identified: true,
+      ...placementProbe,
+    });
+    await expect
+      .poll(() => placementOrder(next.output()).picked.sort(), {
+        message: 'Expected all offline history.goal.task.scope reads before reconnect',
+      })
+      .toEqual(tasks.map(({ turnId }) => turnId).sort());
+    const beforeConnect = next.output().length;
+    await host.connect();
+    const firstTwo = await eventually(
+      'two Workers at work together',
+      async () => (host.turns.length >= 2 ? startedOn(host) : undefined),
+      host
+    );
+    expect(firstTwo).toHaveLength(2);
+    const remaining = tasks.filter((task) => !firstTwo.includes(task.turnId));
+    expect(remaining).toHaveLength(tasks.length - 2);
+    for (const task of tasks) if (firstTwo.includes(task.turnId)) letEnd(task);
+    for (const task of remaining) await atWork(task);
+    for (const task of remaining) letEnd(task);
+    for (const task of tasks)
+      expect(await endOfTask(next, host, task, seed.team.owner)).toMatchObject({
+        status: 'completed',
+      });
+    await host.disconnect();
+    await next.stop();
+
+    // Selection rotates by Workspace, but a Turn still preparing cannot hold a place for itself.
+    const { picked, ready } = placementOrder(next.output().slice(beforeConnect));
+    const rest = remaining.map(({ turnId }) => turnId).sort();
+    expect(picked, 'Missing live history.goal.task.scope read').toHaveLength(tasks.length);
+    expect(ready, 'Missing execution.worker-checkpoint.begin reply').toHaveLength(tasks.length);
+    expect(firstTwo.toSorted()).toEqual(ready.slice(0, 2).sort());
+    expect(ready.slice(2).sort()).toEqual(rest);
+    expect(startedOn(host).slice(2).sort()).toEqual(rest);
+    return { picked, firstTwo };
+  }
 
   it('lets 20 Turns wait, and refuses more until one of them has started', async () => {
     const { core, give, atWork, letEnd, status } = await openTwoPlaces();

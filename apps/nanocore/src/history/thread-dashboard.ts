@@ -3,6 +3,7 @@ import {
   THREAD_DASHBOARD_MAX_BYTES,
   THREAD_TIMELINE_LIMITS,
   THREAD_TIMELINE_PLACEMENT,
+  type TurnSandboxDrain,
   type TurnStartWait,
   threadDashboardBytes,
 } from '@openkit/app-api-schemas';
@@ -20,6 +21,7 @@ import {
 import { readArtifact } from '../files/artifacts.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import type { LiveTurnSandboxDrainInput } from '../runtime/execution-turn-storage-ops.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { projectProductTurn } from '../turns/turn-error-presentation.js';
@@ -50,6 +52,11 @@ export interface ThreadDashboardPorts extends Pick<CoreServices, 'dataRoot' | 'r
   readonly mayApprove: (context: AdmittedOperationContext, gate: GateRecord) => Promise<boolean>;
   /** Live wait state while a pending Turn waits to start on an execution Host; nothing is stored. */
   readonly startWait: (turnId: string) => TurnStartWait | null;
+  /** Shared live Sandbox draining reader (A-SBX-34); skips storage when the Turn has no Sandbox. */
+  readonly sandboxDrain: (
+    input: LiveTurnSandboxDrainInput,
+    signal?: AbortSignal
+  ) => Promise<TurnSandboxDrain | null>;
 }
 
 const MAX_ATTENTION = 8;
@@ -58,7 +65,7 @@ const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 /** Answers what a person needs at a glance beside a Thread: its run, its outputs and its decisions. */
 export function createThreadDashboard(ports: ThreadDashboardPorts) {
-  const { dataRoot, runtimeConfig, attention, may, mayApprove, startWait } = ports;
+  const { dataRoot, runtimeConfig, attention, may, mayApprove, startWait, sandboxDrain } = ports;
 
   return async (
     { workspaceId, threadId }: { readonly workspaceId: string; readonly threadId: string },
@@ -112,6 +119,16 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
     const step = run?.step ?? null;
     const liveStartWait =
       turn && turn.status === 'pending' && !turn.completedAt ? startWait(turn.id) : null;
+    const liveSandboxDrain = await sandboxDrain(
+      {
+        workspaceId,
+        threadId,
+        turn,
+        isWorkerTurn: run?.isWorkerTurn ?? false,
+        startWait: liveStartWait,
+      },
+      signal
+    );
 
     return withinLimit({
       serverTime: new Date().toISOString(),
@@ -157,6 +174,7 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
         lastEventAt: run?.lastEventAt ?? null,
         stepsReportedLive: step ? true : null,
         ...(liveStartWait ? { startWait: liveStartWait } : {}),
+        ...(liveSandboxDrain ? { sandboxDrain: liveSandboxDrain } : {}),
       },
       latestPlan: stored.latestPlan,
       attention: {

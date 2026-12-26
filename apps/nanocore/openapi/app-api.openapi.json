@@ -78895,6 +78895,31 @@
                   "since"
                 ],
                 "additionalProperties": false
+              },
+              "sandboxDrain": {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "draining"
+                  },
+                  "cutoffAt": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "state",
+                  "cutoffAt"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
@@ -100048,6 +100073,31 @@
             "required": [
               "reason",
               "since"
+            ],
+            "additionalProperties": false
+          },
+          "sandboxDrain": {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "draining"
+              },
+              "cutoffAt": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "state",
+              "cutoffAt"
             ],
             "additionalProperties": false
           },
@@ -201035,5 +201085,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:9eb5c95171b186d3d23da7deb208f63597992a70e6125b3085fbfc2d3d73ed31"
+  "x-openkit-source-digest": "sha256:94558b0d984e7a75fe16d1fe55336ac568d395ce2c96ee18c26625d339542370"
 }

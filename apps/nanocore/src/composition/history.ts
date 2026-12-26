@@ -1,4 +1,4 @@
-import type { TurnStartWait } from '@openkit/app-api-schemas';
+import type { TurnSandboxDrain, TurnStartWait } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
@@ -30,6 +30,7 @@ import {
   authorizeWorkspace,
   isCurrentDeploymentAdministrator,
 } from '../policy/operation-authorizer.js';
+import type { LiveTurnSandboxDrainInput } from '../runtime/execution-turn-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
@@ -56,7 +57,11 @@ export function createHistoryModule(
   capturedCall: CapturedCall,
   turnAdmission: TurnAdmission,
   itemsOnTheirWay: () => readonly string[],
-  startWait: (turnId: string) => TurnStartWait | null
+  startWait: (turnId: string) => TurnStartWait | null,
+  sandboxDrain: (
+    input: LiveTurnSandboxDrainInput,
+    signal?: AbortSignal
+  ) => Promise<TurnSandboxDrain | null>
 ): CoreModule & { readonly attention: AttentionSource } {
   const { admission, dataRoot, fileAdmission } = services;
   const mayReadReference: ReferenceAudience = (item, { workspaceId, caller }) =>
@@ -164,6 +169,7 @@ export function createHistoryModule(
         mayApprove: (context, gate) =>
           passesCommandIntentCheck(() => checkCommandIntent(gate, publicOperationActor(context))),
         startWait,
+        sandboxDrain,
       }),
       ...createTurnOperations(dataRoot, readTurnExecutionFacts),
       ...createPendingRequestOperationImplementations({

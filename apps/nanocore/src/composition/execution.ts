@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { TurnSandboxDrain } from '@openkit/app-api-schemas';
 import { isSealedTurnTerminal, responsibleUserIdForActor } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
@@ -50,7 +51,9 @@ import { createExecutionAttentionSource } from '../runtime/execution-attention.j
 import {
   findAdmissionOfWorkerRequestOffMain,
   findWorkerAdmissionForInferenceOffMain,
+  type LiveTurnSandboxDrainInput,
   listOpenExecutionSandboxesOffMain,
+  readLiveTurnSandboxDrainOffMain,
 } from '../runtime/execution-turn-storage-ops.js';
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
 import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
@@ -113,6 +116,10 @@ export interface ExecutionCoreModule extends CoreModule {
   /** Runs a call of a Worker that a person approved. */
   readonly capturedCall: CapturedCall;
   readonly readTurnFacts: ReadTurnExecutionFacts;
+  readonly readTurnSandboxDrain: (
+    input: LiveTurnSandboxDrainInput,
+    signal?: AbortSignal
+  ) => Promise<TurnSandboxDrain | null>;
   /** Runs admitted Worker Turns. */
   readonly turnExecution: TurnExecution;
   /** The control channel of live Worker runs: their credential coordinates and session snapshots. */
@@ -917,7 +924,21 @@ export function createExecutionModule(
     });
   };
 
-  const readTurnFacts: ReadTurnExecutionFacts = async (input, context) => {
+  const readTurnSandboxDrain = (input: LiveTurnSandboxDrainInput, signal?: AbortSignal) =>
+    readLiveTurnSandboxDrainOffMain(
+      dataRoot,
+      {
+        ...input,
+        preparingBeforePlacement:
+          input.preparingBeforePlacement ??
+          Boolean(
+            input.turn && turnRunner.turnExecution.isPreparingBeforePlacement?.(input.turn.id)
+          ),
+      },
+      signal
+    );
+
+  const readTurnFacts: ReadTurnExecutionFacts = async (input, context, found) => {
     const [contextPackageDigest, prepared] = await Promise.all([
       readTakenContext(
         {
@@ -939,10 +960,25 @@ export function createExecutionModule(
     ]);
     const startWait = turnRunner.turnExecution.startWait(input.turnId);
     const endedAt = turnRunner.turnExecution.endedAt(input.turnId);
+    const liveTurn = prepared?.turn ?? found ?? null;
+    const sandboxDrain = await readTurnSandboxDrain(
+      {
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        turn: liveTurn,
+        isWorkerTurn: Boolean(liveTurn?.agentId) && liveTurn?.internalExecution === undefined,
+        startWait:
+          startWait && liveTurn && !liveTurn.completedAt && liveTurn.status === 'pending'
+            ? startWait
+            : null,
+      },
+      context.signal
+    );
     return {
       contextPackageDigest,
       ...(prepared ? { prepared } : {}),
       ...(startWait ? { startWait } : {}),
+      ...(sandboxDrain ? { sandboxDrain } : {}),
       ...(endedAt ? { resultStorage: { state: 'waiting' as const, endedAt } } : {}),
     };
   };
@@ -968,6 +1004,7 @@ export function createExecutionModule(
     },
     automationStore,
     readTurnFacts,
+    readTurnSandboxDrain,
     capturedCall: workerTools.capturedCall,
     turnExecution: turnRunner.turnExecution,
     workerControlGateway: workerHarnessBroker.gateway,

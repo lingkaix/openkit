@@ -27,7 +27,7 @@ import { ApprovalEffectPreviewSchema } from './pending-request.js';
 import { TaskModeContextRefSchema } from './task-mode.js';
 import { ProductThreadSchema } from './thread-projection.js';
 import { type TimelineItem, TimelineItemSchema } from './thread-timeline.js';
-import { TurnStartWaitSchema } from './turn-operations.js';
+import { TurnSandboxDrainSchema, TurnStartWaitSchema } from './turn-operations.js';
 
 /** Current status for a thread workbench, including the idle no-turn state. */
 export const ActiveTurnStatusSchema = z.union([TurnStatusSchema, z.literal('idle')]);
@@ -280,6 +280,11 @@ export const ThreadDashboardResponseSchema = z
         stepsReportedLive: z.boolean().nullable(),
         /** Live wait state while the current Turn waits to start on an execution Host; nothing is stored. */
         startWait: TurnStartWaitSchema.optional(),
+        /**
+         * Live draining notice while the current Turn is bound to a draining Sandbox; nothing is
+         * stored. `cutoffAt` is `null` when Core is draining the Sandbox and has no recorded cutoff.
+         */
+        sandboxDrain: TurnSandboxDrainSchema.optional(),
       })
       .optional(),
     latestPlan: DashboardPlanSchema.nullable().optional(),

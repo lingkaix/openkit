@@ -23,12 +23,14 @@ export interface TurnExecutionFacts {
     readonly preparation: NonNullable<OperationOutput<'turn.read'>['preparation']>;
   };
   readonly startWait?: OperationOutput<'turn.read'>['startWait'];
+  readonly sandboxDrain?: OperationOutput<'turn.read'>['sandboxDrain'];
   readonly resultStorage?: OperationOutput<'turn.read'>['resultStorage'];
 }
 
 export type ReadTurnExecutionFacts = (
   input: OperationInput<'turn.read'>,
-  context: AdmittedOperationContext
+  context: AdmittedOperationContext,
+  found?: Turn
 ) => Promise<TurnExecutionFacts>;
 
 type TurnFamily = Pick<
@@ -67,10 +69,8 @@ export function createTurnOperations(
       const found = await foundRecord(getTurn(scope, input.turnId));
       if (found.threadId !== input.threadId)
         throw new OperationError('not_found', `Turn not found: ${input.turnId}`, 404);
-      const { contextPackageDigest, prepared, startWait, resultStorage } = await readExecutionFacts(
-        input,
-        context
-      );
+      const { contextPackageDigest, prepared, startWait, sandboxDrain, resultStorage } =
+        await readExecutionFacts(input, context, found);
       // The Turn can end after the first read. The one that belongs to the preparation is the answer.
       const turn = prepared?.turn ?? found;
       const childActivity =
@@ -81,6 +81,7 @@ export function createTurnOperations(
         contextPackageDigest,
         ...(prepared ? { preparation: prepared.preparation } : {}),
         ...(startWait && !turn.completedAt && turn.status === 'pending' ? { startWait } : {}),
+        ...(sandboxDrain && !turn.completedAt ? { sandboxDrain } : {}),
         ...(resultStorage && !turn.completedAt ? { resultStorage } : {}),
       };
     },

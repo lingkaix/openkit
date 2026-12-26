@@ -39,6 +39,13 @@ export const SYSTEM_WORKER_CLOCK: WorkerClock = {
 
 /** Shared lifecycle defaults; adapter-specific limits stay in their owners until adoption. */
 export const LIFECYCLE_DEFAULTS = {
+  /**
+   * Minimum monotonic wait in milliseconds after an empty (`204`) Harness poll, with at most one
+   * early poll per completed command (commands that finish before the next poll coalesce into one
+   * early wake; subsequent empty polls with no newly completed command wait the full minimum).
+   * Replaces the exception-free empty-poll cadence in `legacy:docs/specs/20260703-worker_control_protocol.md`;
+   * see `docs/decisions/20261226-worker_shim_poll_cadence_on_command_completion.md`.
+   */
   harnessPollMinimumMs: 250,
   /** Experience default: loaded-host startup missed the former 8s listen ceiling, and the controlled slow-listen regression takes 8.25s. The former listen/session/MCP windows total 24s plus 4s cleanup; 60s leaves loading and preparation margin. */
   nativeOpenMs: 60_000,

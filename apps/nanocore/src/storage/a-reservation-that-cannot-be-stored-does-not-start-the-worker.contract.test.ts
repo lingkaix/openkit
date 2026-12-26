@@ -6,11 +6,14 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import {
   endOfTask,
   type OutsideHost,
+  openBeforeTheHost,
   openWorkers,
+  readTask,
   seedWorkers,
   startTask,
   type WorkerSeed,
   type WorkerTask,
+  workerTurn,
 } from '../test-support/outside-host.js';
 import { serverStoragePath } from './fs-layout.js';
 
@@ -104,6 +107,47 @@ describe('a reservation that cannot be stored', () => {
 
     await host.disconnect();
     await core.stop();
+  }, 120_000);
+
+  it('counts the Turn waiting for a separate place after storage refuses its join', async () => {
+    const { workspaceId, owner, member } = seed.team;
+    const { core, host } = await openBeforeTheHost(seed);
+    host.capacity = 1;
+    host.worker = (turn) => turn.start();
+    await host.connect();
+    await workerTurn(host, await startTask(core, workspaceId, owner));
+
+    // The same person can join the resident. Without the write, the Turn needs a new Sandbox.
+    const nanohost = serverStoragePath(core.dataRoot, 'nanohost');
+    const inspections = () => host.reported.filter((event) => event === 'image succeeded').length;
+    const before = inspections();
+    affect(
+      nanohost,
+      `CREATE TRIGGER refuse_join BEFORE INSERT ON sandbox_participants
+       BEGIN SELECT RAISE(ABORT, 'no space'); END`
+    );
+    try {
+      const fallback = await startTask(core, workspaceId, owner);
+      await expect.poll(inspections, { timeout: 30_000 }).toBeGreaterThan(before);
+      await expect
+        .poll(async () => (await readTask(core, fallback, owner)).startWait?.reason, {
+          timeout: 30_000,
+        })
+        .toBe('host_places_in_use');
+    } finally {
+      affect(nanohost, 'DROP TRIGGER refuse_join');
+    }
+
+    // The other person cannot share. The fallback leaves 19 of the server's 20 places to wait.
+    for (let i = 0; i < 19; i += 1) await startTask(core, workspaceId, member);
+    const thread = { workspaceId, name: 'Next', visibility: 'workspace' };
+    const threadId = ok(await core.call('thread.create', thread, owner.session)).id;
+    const next = await core.call(
+      'task.start',
+      { workspaceId, threadId, input: 'Next' },
+      owner.session
+    );
+    expect(next).toMatchObject({ status: 409, body: { code: 'scheduler_queue_full' } });
   }, 120_000);
 
   it('reuses the storage of the Thread when a later reservation cannot be stored', async () => {
