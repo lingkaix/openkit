@@ -47,7 +47,7 @@ The Workspace product row is authoritative for Workspace metadata. The kernel re
 
 ### Database Owners
 
-The Control Kernel uses `server/db/core.sqlite` for identity and revocation, kernel Audit, Policy and Vault control facts, scheduling, executions and deciding receipts. Server work uses `server/services/server-work/state.sqlite` for its product history, Calls, Usage and evidence. Communication uses `server/services/communication/state.sqlite` for bindings, disclosures, attention and delivery. The security trigger uses `server/services/security-trigger/state.sqlite`. Stateful extensions each use `server/extensions/<id>/state.sqlite`, with flat IDs such as `nanohost`, `openai-agents` and `discord`. User, Workspace and App databases remain in their own directories.
+The Control Kernel uses `server/db/core.sqlite` for identity and revocation, kernel Audit, Policy and Vault control facts, scheduling, executions and deciding receipts. Server Knowledge uses `server/knowledge/knowledge.sqlite`. The NanoHost extension uses `server/extensions/nanohost/state.sqlite`. The Channel extension stores its state under `server/extensions/channels/`. User, Workspace and App databases remain in their own directories.
 
 Each owner validates its file and journal. An unavailable service or extension blocks its dependent routes. Kernel sign-in and Token revocation can still work when kernel authority is usable. Distinguish disabled, missing, unsupported, corrupt, full and migration-failed status. Preserve the expected file and report the exact owner and check. Serving opens existing authority. Creation requires fresh provisioning, explicit first enable or authorized rebuild. See [Backup And Restore](nanocore-operations.en.md#backup-and-restore) for currentness checks and paired cutover recovery.
 
@@ -470,24 +470,6 @@ The outer key is exactly the profile's `vendor`, or its `id` when `vendor` is ab
 Precedence is vendored snapshot → extension catalog → profile `modelMetadata`, leaf by leaf. Explicit `false`, zero costs and empty modality arrays override inherited values; omitted leaves inherit, and arrays replace. Costs are optional USD-per-million-token hints, not invoices. `family` is optional; a logical model without a known family can have only one route. The schema refuses invalid limits and negative costs, and ignores an unknown field with a warning. An unused catalog entry does not expose a model, grant credentials, or add a route.
 
 Invalid composed configuration leaves the last-known-good runtime snapshot active. Correct it and validate again; stale revisions require rereading before writing. Removing a profile overlay restores extension inheritance; removing an extension restores snapshot inheritance after validation and reload. If removal leaves a listed model without known context, fix its declaration or remove its Provider/Gateway references before applying. No models.dev snapshot bytes are edited by these steps.
-
-## Configure Discord
-
-The optional `channels.discord` object in `config/server.jsonc` selects the first channel. Set `applicationId` to the Discord application identity and `publicKey` to its 64-character hexadecimal interaction verification key. Both are public identity values. The object rejects unknown authority fields. Validate the identity and bot reference together and run `runtime.reload` to apply them to new interactions and sends. Existing deliveries keep their admitted transport. Changing a launch environment value still requires relaunch.
-
-Set the Discord interaction endpoint to `/api/channels/discord/interactions` on the deployment's public HTTPS origin. The endpoint verifies the signature over the original body, application identity, and timestamp. Ordinary OpenKit bearer authentication does not replace Discord signature verification.
-
-Obtain a source checkout at the deployed release's exact revision. From its repository root, use the Node runtime pinned in `.mise.toml` to print the release-authored `/openkit` command body:
-
-```bash
-node --input-type=module -e 'import { DISCORD_OPENKIT_COMMAND } from "./apps/nanocore/src/channels/discord-command.ts"; console.log(JSON.stringify(DISCORD_OPENKIT_COMMAND, null, 2));'
-```
-
-This offline command reads the existing `DISCORD_OPENKIT_COMMAND` descriptor from the channel adapter. It makes no network request, registers no command, and sends no message. Register the printed command body for bot direct messages only.
-
-Every configured Discord adapter requires an HTTPS `server.publicBaseUrl` for authenticated App link-back. For attention sending, also configure `channels.discord.botTokenRef`. This field accepts an `env:` reference to an operator-held variable. Supply the credential through the deployment environment. Never put its value in configuration, command arguments, logs, or evidence. An absent send credential does not prevent fake-backed verification, account pairing, or signed request responses. The bot account and a specifically authorized real send are needed for real delivery proof.
-
-Discord source references, account bindings, pairing digests, disclosures, inbound event receipts, and send attempts live in the Core database. Inbound receipts retain the signed external actor and each admitted response's Core actor and exact request source before dispatch. Rebinding does not relabel earlier responses. Missing historical attribution stays unknown. These facts do not prove a response was accepted or executed. Full deployment backup retains them. Ordinary portable Workspace import is removed and does not restore account control or replay external effects. Restart preserves incomplete sends and response dispatch as unknown. Inspect Core outcomes before any new request or explicit no-send retry.
 
 ## Governed Policy Changes
 

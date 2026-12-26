@@ -158,8 +158,6 @@ export type CoreWriteOperationName =
   | 'capability'
   | 'checkpoint'
   | 'close'
-  | 'communication-kernel'
-  | 'communication-owner'
   | 'core-journal'
   | 'core-sharing'
   | 'evaluation-candidate'
@@ -244,7 +242,6 @@ export interface CoreWriteOpenCommand {
   readonly physicalScope?: unknown;
   readonly serverOwner?: ServerOwnerDescriptor;
   readonly migrateServerOwner?: true;
-  readonly communicationExpiryPolicy?: SharedArrayBuffer;
   readonly dataRoot?: string;
   readonly contentMount?: unknown;
   readonly workspaceOpeningIdentity?: string;

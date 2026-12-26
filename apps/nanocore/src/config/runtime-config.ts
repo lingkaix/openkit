@@ -707,8 +707,6 @@ export function createRuntimeConfigManager(
         throw new Error('appUpdate: SSH identity or known hosts file is unavailable.', { cause });
       }
     }
-    if (next.channels?.discord && !next.server?.publicBaseUrl?.startsWith('https://'))
-      throw new Error('channels.discord requires an active HTTPS App origin.');
   }
 
   /** The unlock source of a candidate when it is another one than the installed one. */

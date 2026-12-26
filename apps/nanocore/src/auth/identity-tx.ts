@@ -89,7 +89,7 @@ interface OpenKitAccessTokenRow {
   predecessor_token_id: string | null;
   rotated_grace_expires_at: string | null;
   last_used_at: string | null;
-  last_used_channel: string | null;
+  last_used_entry: string | null;
   last_used_source: string | null;
 }
 
@@ -170,7 +170,7 @@ function readOpenKitAccessTokenRow(row: OpenKitAccessTokenRow): OpenKitAccessTok
       expiresAt: row.expires_at,
       issuedAt: row.issued_at,
       lastUsedAt: row.last_used_at,
-      lastUsedChannel: row.last_used_channel,
+      lastUsedEntry: row.last_used_entry,
       lastUsedSource: row.last_used_source,
       ownerUserId: row.owner_user_id,
       issuerRef: parseIssuerRef(row.issuer_ref_json),
@@ -592,7 +592,7 @@ export function verifyAndRecordOpenKitAccessTokenUseInTx(
     if (!readTokenLineage(txAuthorityReader(tx), record, now)) return null;
     tx.run(
       `UPDATE openkit_access_tokens
-       SET last_used_at = ?, last_used_channel = ?, last_used_source = ?
+       SET last_used_at = ?, last_used_entry = ?, last_used_source = ?
        WHERE token_id = ?`,
       now.toISOString(),
       input.channel ?? null,

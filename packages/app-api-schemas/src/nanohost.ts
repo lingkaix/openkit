@@ -70,7 +70,7 @@ export const NanoHostTransportTokenRecordSchema = z
     rotationOverlapExpiresAt: z.string().datetime().nullable(),
     responsibleServerAdminActorId: z.string().min(1),
     lastUsedAt: z.string().datetime().nullable(),
-    lastUsedChannel: z.string().min(1).nullable(),
+    lastUsedEntry: z.string().min(1).nullable(),
     lastUsedSource: z.string().min(1).nullable(),
   })
   .strict()

@@ -17,10 +17,6 @@
     "channel.connection-update": "release-coupled",
     "channel.connection-retry": "release-coupled",
     "channel.connection-remove": "release-coupled",
-    "channel.discord.status": "release-coupled",
-    "channel.discord.pair": "release-coupled",
-    "notification.list": "release-coupled",
-    "notification.send": "release-coupled",
     "runtime.agent-environment-read": "release-coupled",
     "runtime.agent-environment-update": "release-coupled",
     "runtime.reload": "settled",
@@ -1031,206 +1027,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/channel.connection-remove.output"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Protocol error envelope.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/app/operations/channel.discord.status": {
-      "post": {
-        "operationId": "channel.discord.status",
-        "x-openkit-stability": "release-coupled",
-        "tags": [
-          "channel"
-        ],
-        "summary": "Read your Discord binding and deployment availability.",
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "sessionCookie": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/channel.discord.status.input"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Read your Discord binding and deployment availability.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/channel.discord.status.output"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Protocol error envelope.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/app/operations/channel.discord.pair": {
-      "post": {
-        "operationId": "channel.discord.pair",
-        "x-openkit-stability": "release-coupled",
-        "tags": [
-          "channel"
-        ],
-        "summary": "Start a short-lived one-use Discord account pairing challenge.",
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "sessionCookie": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/channel.discord.pair.input"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Start a short-lived one-use Discord account pairing challenge.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/channel.discord.pair.output"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Protocol error envelope.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/app/operations/notification.list": {
-      "post": {
-        "operationId": "notification.list",
-        "x-openkit-stability": "release-coupled",
-        "tags": [
-          "notification"
-        ],
-        "summary": "List your currently authorized Pending Request delivery observations.",
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "sessionCookie": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/notification.list.input"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "List your currently authorized Pending Request delivery observations.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/notification.list.output"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Protocol error envelope.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/app/operations/notification.send": {
-      "post": {
-        "operationId": "notification.send",
-        "x-openkit-stability": "release-coupled",
-        "tags": [
-          "notification"
-        ],
-        "summary": "Send one attention link, or explicitly retry a proved no-send attempt using its exact identity.",
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "sessionCookie": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/notification.send.input"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Send one attention link, or explicitly retry a proved no-send attempt using its exact identity.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/notification.send.output"
                 }
               }
             }
@@ -24459,479 +24255,6 @@
         ],
         "additionalProperties": false
       },
-      "channel.discord.status.input": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {},
-        "additionalProperties": false
-      },
-      "channel.discord.status.output": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "configured": {
-            "type": "boolean"
-          },
-          "sendingAvailable": {
-            "type": "boolean"
-          },
-          "binding": {
-            "anyOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "discordUserId": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "pairedAt": {
-                    "type": "integer",
-                    "minimum": -9007199254740991,
-                    "maximum": 9007199254740991
-                  }
-                },
-                "required": [
-                  "discordUserId",
-                  "pairedAt"
-                ],
-                "additionalProperties": false
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "configured",
-          "sendingAvailable",
-          "binding"
-        ],
-        "additionalProperties": false
-      },
-      "channel.discord.pair.input": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {},
-        "additionalProperties": false
-      },
-      "channel.discord.pair.output": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "challenge": {
-            "type": "string",
-            "minLength": 1
-          },
-          "expiresAt": {
-            "type": "integer",
-            "minimum": -9007199254740991,
-            "maximum": 9007199254740991
-          }
-        },
-        "required": [
-          "challenge",
-          "expiresAt"
-        ],
-        "additionalProperties": false
-      },
-      "notification.list.input": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "limit": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 100
-          },
-          "cursor": {
-            "type": "string",
-            "minLength": 1
-          }
-        },
-        "additionalProperties": false
-      },
-      "notification.list.output": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "items": {
-            "maxItems": 100,
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "id": {
-                  "type": "string",
-                  "format": "uuid",
-                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                },
-                "appPath": {
-                  "type": "string",
-                  "format": "starts_with",
-                  "pattern": "^\\/.*"
-                },
-                "source": {
-                  "type": "object",
-                  "properties": {
-                    "workspaceId": {
-                      "type": "string",
-                      "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                    },
-                    "threadId": {
-                      "type": "string",
-                      "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                    },
-                    "requestId": {
-                      "anyOf": [
-                        {
-                          "type": "string",
-                          "minLength": 1
-                        },
-                        {
-                          "type": "string",
-                          "minLength": 1
-                        }
-                      ]
-                    },
-                    "kind": {
-                      "type": "string",
-                      "enum": [
-                        "approval-request",
-                        "user-input-request",
-                        "security-notice"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "workspaceId",
-                    "threadId",
-                    "requestId",
-                    "kind"
-                  ],
-                  "additionalProperties": false
-                },
-                "recipientUserId": {
-                  "type": "string",
-                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                },
-                "channel": {
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "enum": [
-                        "discord",
-                        "email"
-                      ]
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "status": {
-                  "type": "string",
-                  "enum": [
-                    "queued",
-                    "sending",
-                    "sent",
-                    "failed-no-send",
-                    "delivery-unknown"
-                  ]
-                },
-                "createdAt": {
-                  "type": "string",
-                  "format": "date-time",
-                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                },
-                "attempt": {
-                  "anyOf": [
-                    {
-                      "type": "object",
-                      "properties": {
-                        "id": {
-                          "type": "integer",
-                          "exclusiveMinimum": 0,
-                          "maximum": 9007199254740991
-                        },
-                        "status": {
-                          "type": "string",
-                          "enum": [
-                            "sending",
-                            "sent",
-                            "failed-no-send",
-                            "delivery-unknown"
-                          ]
-                        },
-                        "failureCode": {
-                          "anyOf": [
-                            {
-                              "type": "string",
-                              "enum": [
-                                "authority-unavailable",
-                                "transport-refused",
-                                "transport-unknown",
-                                "restart"
-                              ]
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
-                        },
-                        "startedAt": {
-                          "type": "string",
-                          "format": "date-time",
-                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                        },
-                        "finishedAt": {
-                          "anyOf": [
-                            {
-                              "type": "string",
-                              "format": "date-time",
-                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
-                        }
-                      },
-                      "required": [
-                        "id",
-                        "status",
-                        "failureCode",
-                        "startedAt",
-                        "finishedAt"
-                      ],
-                      "additionalProperties": false
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                }
-              },
-              "required": [
-                "id",
-                "appPath",
-                "source",
-                "recipientUserId",
-                "channel",
-                "status",
-                "createdAt",
-                "attempt"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "nextCursor": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "additionalProperties": false
-      },
-      "notification.send.input": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "deliveryId": {
-            "type": "string",
-            "format": "uuid",
-            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-          },
-          "expectedAttemptId": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "exclusiveMinimum": 0,
-                "maximum": 9007199254740991
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "deliveryId",
-          "expectedAttemptId"
-        ],
-        "additionalProperties": false
-      },
-      "notification.send.output": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string",
-            "format": "uuid",
-            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-          },
-          "appPath": {
-            "type": "string",
-            "format": "starts_with",
-            "pattern": "^\\/.*"
-          },
-          "source": {
-            "type": "object",
-            "properties": {
-              "workspaceId": {
-                "type": "string",
-                "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-              },
-              "threadId": {
-                "type": "string",
-                "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-              },
-              "requestId": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  {
-                    "type": "string",
-                    "minLength": 1
-                  }
-                ]
-              },
-              "kind": {
-                "type": "string",
-                "enum": [
-                  "approval-request",
-                  "user-input-request",
-                  "security-notice"
-                ]
-              }
-            },
-            "required": [
-              "workspaceId",
-              "threadId",
-              "requestId",
-              "kind"
-            ],
-            "additionalProperties": false
-          },
-          "recipientUserId": {
-            "type": "string",
-            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-          },
-          "channel": {
-            "anyOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "discord",
-                  "email"
-                ]
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "status": {
-            "type": "string",
-            "enum": [
-              "queued",
-              "sending",
-              "sent",
-              "failed-no-send",
-              "delivery-unknown"
-            ]
-          },
-          "createdAt": {
-            "type": "string",
-            "format": "date-time",
-            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-          },
-          "attempt": {
-            "anyOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "integer",
-                    "exclusiveMinimum": 0,
-                    "maximum": 9007199254740991
-                  },
-                  "status": {
-                    "type": "string",
-                    "enum": [
-                      "sending",
-                      "sent",
-                      "failed-no-send",
-                      "delivery-unknown"
-                    ]
-                  },
-                  "failureCode": {
-                    "anyOf": [
-                      {
-                        "type": "string",
-                        "enum": [
-                          "authority-unavailable",
-                          "transport-refused",
-                          "transport-unknown",
-                          "restart"
-                        ]
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "startedAt": {
-                    "type": "string",
-                    "format": "date-time",
-                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                  },
-                  "finishedAt": {
-                    "anyOf": [
-                      {
-                        "type": "string",
-                        "format": "date-time",
-                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  }
-                },
-                "required": [
-                  "id",
-                  "status",
-                  "failureCode",
-                  "startedAt",
-                  "finishedAt"
-                ],
-                "additionalProperties": false
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "id",
-          "appPath",
-          "source",
-          "recipientUserId",
-          "channel",
-          "status",
-          "createdAt",
-          "attempt"
-        ],
-        "additionalProperties": false
-      },
       "runtime.agent-environment-read.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -45727,10 +45050,6 @@
             ],
             "additionalProperties": false
           },
-          "channels": {
-            "type": "string",
-            "const": "off"
-          },
           "createdAt": {
             "type": "string",
             "minLength": 1
@@ -45883,10 +45202,6 @@
             ],
             "additionalProperties": false
           },
-          "channels": {
-            "type": "string",
-            "const": "off"
-          },
           "createdAt": {
             "type": "string",
             "minLength": 1
@@ -46001,13 +45316,6 @@
               "personal"
             ]
           },
-          "channels": {
-            "type": "string",
-            "enum": [
-              "on",
-              "off"
-            ]
-          },
           "workspaceId": {
             "type": "string",
             "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
@@ -46110,10 +45418,6 @@
               "manifestDigest"
             ],
             "additionalProperties": false
-          },
-          "channels": {
-            "type": "string",
-            "const": "off"
           },
           "createdAt": {
             "type": "string",
@@ -46618,10 +45922,6 @@
                   "manifestDigest"
                 ],
                 "additionalProperties": false
-              },
-              "channels": {
-                "type": "string",
-                "const": "off"
               },
               "createdAt": {
                 "type": "string",
@@ -47188,10 +46488,6 @@
                         "manifestDigest"
                       ],
                       "additionalProperties": false
-                    },
-                    "channels": {
-                      "type": "string",
-                      "const": "off"
                     },
                     "createdAt": {
                       "type": "string",
@@ -57197,10 +56493,6 @@
                       "manifestDigest"
                     ],
                     "additionalProperties": false
-                  },
-                  "channels": {
-                    "type": "string",
-                    "const": "off"
                   },
                   "createdAt": {
                     "type": "string",
@@ -191557,7 +190849,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -191594,7 +190886,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -191840,7 +191132,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -191877,7 +191169,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -192051,7 +191343,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -192088,7 +191380,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -192190,7 +191482,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -192227,7 +191519,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -192357,7 +191649,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -192394,7 +191686,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -192496,7 +191788,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -192533,7 +191825,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -197291,7 +196583,7 @@
                     }
                   ]
                 },
-                "lastUsedChannel": {
+                "lastUsedEntry": {
                   "anyOf": [
                     {
                       "type": "string",
@@ -197326,7 +196618,7 @@
                 "predecessorTokenId",
                 "rotatedGraceExpiresAt",
                 "lastUsedAt",
-                "lastUsedChannel",
+                "lastUsedEntry",
                 "lastUsedSource"
               ],
               "additionalProperties": false
@@ -197463,7 +196755,7 @@
                     }
                   ]
                 },
-                "lastUsedChannel": {
+                "lastUsedEntry": {
                   "anyOf": [
                     {
                       "type": "string",
@@ -197498,7 +196790,7 @@
                 "predecessorTokenId",
                 "rotatedGraceExpiresAt",
                 "lastUsedAt",
-                "lastUsedChannel",
+                "lastUsedEntry",
                 "lastUsedSource"
               ],
               "additionalProperties": false
@@ -197703,7 +196995,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -197738,7 +197030,7 @@
               "predecessorTokenId",
               "rotatedGraceExpiresAt",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -197908,7 +197200,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -197943,7 +197235,7 @@
               "predecessorTokenId",
               "rotatedGraceExpiresAt",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -198041,7 +197333,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -198076,7 +197368,7 @@
               "predecessorTokenId",
               "rotatedGraceExpiresAt",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -198239,7 +197531,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -198274,7 +197566,7 @@
               "predecessorTokenId",
               "rotatedGraceExpiresAt",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -198404,7 +197696,7 @@
                             }
                           ]
                         },
-                        "lastUsedChannel": {
+                        "lastUsedEntry": {
                           "anyOf": [
                             {
                               "type": "string",
@@ -198439,7 +197731,7 @@
                         "predecessorTokenId",
                         "rotatedGraceExpiresAt",
                         "lastUsedAt",
-                        "lastUsedChannel",
+                        "lastUsedEntry",
                         "lastUsedSource"
                       ],
                       "additionalProperties": false
@@ -198523,31 +197815,6 @@
                     "expiresAt",
                     "status",
                     "current"
-                  ],
-                  "additionalProperties": false
-                },
-                {
-                  "type": "object",
-                  "properties": {
-                    "kind": {
-                      "type": "string",
-                      "const": "discord-pairing"
-                    },
-                    "id": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "issuedAt": {
-                      "type": "string",
-                      "format": "date-time",
-                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                    }
-                  },
-                  "required": [
-                    "kind",
-                    "id",
-                    "issuedAt"
                   ],
                   "additionalProperties": false
                 },
@@ -198724,7 +197991,7 @@
                             }
                           ]
                         },
-                        "lastUsedChannel": {
+                        "lastUsedEntry": {
                           "anyOf": [
                             {
                               "type": "string",
@@ -198761,7 +198028,7 @@
                         "rotationOverlapExpiresAt",
                         "responsibleServerAdminActorId",
                         "lastUsedAt",
-                        "lastUsedChannel",
+                        "lastUsedEntry",
                         "lastUsedSource"
                       ],
                       "additionalProperties": false
@@ -198799,7 +198066,6 @@
             "enum": [
               "access-token",
               "auth-session",
-              "discord-pairing",
               "worker-run",
               "nanohost-transport"
             ]
@@ -200513,10 +199779,6 @@
                     ],
                     "additionalProperties": false
                   },
-                  "channels": {
-                    "type": "string",
-                    "const": "off"
-                  },
                   "createdAt": {
                     "type": "string",
                     "minLength": 1
@@ -201612,5 +200874,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:2d07b534ee56054b4bd559c21bd478098f0ba2127a8f1f67139e04534c01aa9c"
+  "x-openkit-source-digest": "sha256:b8fa8c3e41ebc6af58768c6b4200d7c7f34a8eca188845be7248f0bf0278e108"
 }

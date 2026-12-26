@@ -22,6 +22,20 @@
       "when": 1798350000000,
       "tag": "0002_vault_use_stop_requested_at",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1798390000000,
+      "tag": "0003_drop_discord_and_notifications",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798390001000,
+      "tag": "0004_rename_last_used_entry",
+      "breakpoints": true
     }
   ]
 }

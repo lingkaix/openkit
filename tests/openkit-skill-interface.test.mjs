@@ -687,7 +687,6 @@ test('one catalog covers the checked App API and public Core projection', async 
       'artifact.import',
       'artifact.version-file-commit',
       'bootstrap.consume',
-      'channel.discord.pair',
       'knowledge.package.export',
       'knowledge.package.import',
       'provider-subscription.login-import',
@@ -733,7 +732,6 @@ test('one catalog covers the checked App API and public Core projection', async 
   assert.deepEqual(new Set([...coreMappings, ...coreExclusions]), new Set(coreMethods));
 
   assert.deepEqual(operationExclusions.map(({ source, name }) => `${source}:${name}`).sort(), [
-    'app-api:channel.discord.pair',
     'app-api:knowledge.package.export',
     'app-api:knowledge.package.import',
     'core-projection:meta',
@@ -1306,7 +1304,7 @@ test('bundled my admin-token calls preserve typed transport and canonical auth d
         predecessorTokenId: null,
         rotatedGraceExpiresAt: null,
         lastUsedAt: null,
-        lastUsedChannel: null,
+        lastUsedEntry: null,
         lastUsedSource: null,
       },
     ],
@@ -3181,7 +3179,7 @@ for (const platform of ['darwin', 'linux']) {
       predecessorTokenId: null,
       rotatedGraceExpiresAt: null,
       lastUsedAt: null,
-      lastUsedChannel: null,
+      lastUsedEntry: null,
       lastUsedSource: null,
     };
     const store = createDefaultOpenKitCredentialStore({
@@ -3308,7 +3306,7 @@ for (const platform of ['darwin', 'linux']) {
       predecessorTokenId: null,
       rotatedGraceExpiresAt: null,
       lastUsedAt: null,
-      lastUsedChannel: null,
+      lastUsedEntry: null,
       lastUsedSource: null,
     };
     const response = { record, token: ['okt', 'bootstrap', 'return', 'canary'].join('_') };
@@ -3392,7 +3390,7 @@ test('bundled token delivery reports preflight and post-issuance storage failure
     predecessorTokenId: null,
     rotatedGraceExpiresAt: null,
     lastUsedAt: null,
-    lastUsedChannel: null,
+    lastUsedEntry: null,
     lastUsedSource: null,
   };
   const response = { token: 'okt_fake_one_time', record };

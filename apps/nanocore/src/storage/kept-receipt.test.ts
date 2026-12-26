@@ -50,7 +50,7 @@ function receive(payload: Delivery) {
       },
       receipt: {
         mode: 'required' as const,
-        commandName: 'channel.inbound',
+        commandName: 'relay-pairing-audit',
         ttlMs: null,
         keyFromInput: ({ eventId, digest }: Delivery) => ({
           requestId: eventId,
@@ -192,7 +192,7 @@ it('lets no other command keep facts in its receipt', () => {
         },
         receipt: {
           mode: 'required' as const,
-          commandName: 'channel.inbound',
+          commandName: 'relay-pairing-audit',
           keyFromInput: ({ eventId, digest }: Delivery) => ({
             requestId: eventId,
             scope: {},

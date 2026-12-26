@@ -24,7 +24,11 @@ import {
 } from '@openkit/protocol/operations';
 import type { z } from 'zod';
 import { statementAuthorApplies } from './default-policy.js';
-import { evaluatePolicyKernel, policyScopeContains } from './workspace-access.js';
+import {
+  evaluatePolicyKernel,
+  policyScopeContains,
+  RETIRED_SWITCH_ALIASES,
+} from './workspace-access.js';
 
 /** Release-authored bounds are part of the fixed reviewed template, never operator configuration. */
 export const SECURITY_CONTAINMENT_LIMITS = Object.freeze({
@@ -204,6 +208,16 @@ export function groupWithoutSwitch(
     : null;
 }
 
+/** The retired switch group that a statement names and the successor group it still closes, or null. */
+export function retiredSwitchGroup(
+  statement: PolicyDocumentV1['statements'][number]
+): { readonly group: string; readonly closes: string } | null {
+  const control = serverControl(statement);
+  if (control?.kind !== 'route-group-switch') return null;
+  const closes = RETIRED_SWITCH_ALIASES[control.id];
+  return closes ? { group: control.id, closes } : null;
+}
+
 /** Reserved Server controls activate fixed narrowing templates, never a requesting Agent grant. */
 function serverControl(statement: PolicyDocumentV1['statements'][number]): {
   kind: 'route-group-switch' | 'context-preset';
@@ -257,6 +271,7 @@ function serverControl(statement: PolicyDocumentV1['statements'][number]): {
       throw new Error('Context preset is unavailable.');
   } else if (
     !GROUPS_WITHOUT_SWITCH.has(id) &&
+    !Object.hasOwn(RETIRED_SWITCH_ALIASES, id) &&
     ![...Object.values(OPERATION_METADATA), ...Object.values(NON_API_EXPOSURE_METADATA)].some(
       (descriptor) =>
         descriptor.exposure.kind === 'switchable' &&

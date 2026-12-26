@@ -147,7 +147,6 @@ administration/mcp-discovery-preview.ts 5ec5e8559136642f | Preview cleanup prese
 catalog/skill-ecosystem-source.ts 8cf2a66a23e71d78 8cf2a66a23e71d78 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
 catalog/skill-local-source.ts 8cf2a66a23e71d78 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
 catalog/skill-source.ts 8cf2a66a23e71d78 8cf2a66a23e71d78 8cf2a66a23e71d78 8cf2a66a23e71d78 | Skill intake maps source failures to its existing invalid or unavailable input result without carrying private source data.
-channels/discord-interaction.ts 0573154cab01fa3a | Discord verification returns one rejection for invalid interaction input.
 config/knowledge-base.ts 4b824f2377fc989d 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
 context/bounded-source-view.ts e57b0380d99d1e32 | The bounded decoder classifies malformed text without exposing the source bytes.
 context/pdf-text-layer.ts 20505bb98ea25afb 24af0228823c6ade 50b5bed85bee9abe 7e0015f1da06c79d | The document processor exposes closed dependency and cleanup classifications across the processing boundary.

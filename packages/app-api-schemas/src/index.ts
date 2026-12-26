@@ -16,7 +16,6 @@ export * from './capability-usage.js';
 export * from './cascade.js';
 export { CATALOG_OPERATION_DEFINITIONS } from './catalog-operations.js';
 export { CHANNEL_MANAGEMENT_OPERATIONS } from './channel-management.js';
-export * from './channels.js';
 export * from './chat-mode.js';
 export * from './dashboard.js';
 export * from './data-root-admin-operations.js';

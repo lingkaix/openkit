@@ -533,7 +533,7 @@ describe('what is recorded', () => {
 
     const { items: tokens } = ok(await shared.call('credential.list', {}, member.session));
     expect(tokens.find(({ id }: { id: string }) => id === tokenId)).toMatchObject({
-      record: { lastUsedChannel: 'remote-mcp' },
+      record: { lastUsedEntry: 'remote-mcp' },
     });
   });
 
