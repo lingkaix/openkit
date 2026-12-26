@@ -9,10 +9,10 @@ import {
   disposeCores,
   ok,
   readLiveFile,
-  seedTeam,
   startCore,
   walkLiveTree,
 } from '../test-support/core-process.js';
+import { copyTeam } from '../test-support/stopped-team.js';
 import { contentDigest } from '../test-support/workspace-content.js';
 
 afterAll(disposeCores);
@@ -51,7 +51,7 @@ async function workspaceDatabase(root: string): Promise<Database.Database> {
 
 /** One deployment whose Workspace has an Artifact that people edit, with its first version. */
 async function editors() {
-  const { dataRoot, workspaceId, owner, administrator } = await seedTeam();
+  const { dataRoot, workspaceId, owner, administrator } = await copyTeam();
   const start = (root = dataRoot) =>
     startCore({ dataRoot: root, mode: 'server', identified: true });
   let core = await start();

@@ -2,7 +2,8 @@
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
-import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { copyTeam } from '../test-support/stopped-team.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 
 afterAll(disposeCores);
@@ -20,7 +21,7 @@ function slow(database: Database.Database, table: string): () => void {
 
 it('says that the storage is busy when a read or a write took too long, and answers the next one', async () => {
   // A-FLT-82: the owner did not do it, and the cause ends with no action.
-  const team = await seedTeam();
+  const team = await copyTeam();
   const { workspaceId, owner, dataRoot } = team;
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const list = () => core.call('material.list', { workspaceId }, owner.session);
@@ -55,7 +56,7 @@ it('says that the storage is busy when a read or a write took too long, and answ
 
 it('says that the storage is busy when it cannot read who is asking', async () => {
   // A-FLT-82
-  const { workspaceId, owner, dataRoot } = await seedTeam();
+  const { workspaceId, owner, dataRoot } = await copyTeam();
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const read = () => core.call('workspace.dashboard', { workspaceId }, owner.session);
   ok(await read());

@@ -17,10 +17,10 @@ import {
   ok,
   openSession,
   PASSWORD,
-  seedTeam,
   startCore,
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
+import { copyTeam } from '../test-support/stopped-team.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 
 const DAY_MS = 86_400_000;
@@ -100,7 +100,7 @@ async function createSelfSignedTlsPair(dir: string, days: number) {
 
 /** Prepares a well-run server Data Root that reaches overall `ok` once backed up. */
 async function seedHealthyServerRoot() {
-  const team = await seedTeam();
+  const team = await copyTeam();
   await updateServerJsonc(team.dataRoot, (config) => ({
     ...config,
     server: {
@@ -226,7 +226,7 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
   });
 
   it('Case 3: reports listener, sign-up, TLS expiry, and single listener restart findings', async () => {
-    const team = await seedTeam();
+    const team = await copyTeam();
     const nanoHostPort = await freePort();
     const tlsDir = await mkdtemp(join(tmpdir(), 'openkit-posture-tls-'));
     const tls = await createSelfSignedTlsPair(tlsDir, 10);

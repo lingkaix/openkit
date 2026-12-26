@@ -4,20 +4,15 @@ import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
-import {
-  disposeCores,
-  joinWorkspace,
-  ok,
-  seedTeam,
-  startCore,
-} from '../test-support/core-process.js';
+import { disposeCores, joinWorkspace, ok, startCore } from '../test-support/core-process.js';
+import { copyTeam } from '../test-support/stopped-team.js';
 import { openCoreDb } from './db.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 
 afterAll(disposeCores);
 
 it('W4/W5 and W6 require public request identity and replay only for the current authority', async () => {
-  const { dataRoot, workspaceId, owner, member } = await seedTeam();
+  const { dataRoot, workspaceId, owner, member } = await copyTeam();
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   for (const operation of ['workspace.archive', 'workspace.unarchive']) {
     const reply = await core.request(
@@ -63,7 +58,7 @@ it('W4/W5 and W6 require public request identity and replay only for the current
 }, 60000);
 
 it('Deleted discloses only the initiating person’s archive outcome', async () => {
-  const { owner, administrator, workspaceId, dataRoot, member } = await seedTeam();
+  const { owner, administrator, workspaceId, dataRoot, member } = await copyTeam();
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const requestId = randomUUID();
   const input = { workspaceId, deleteAfter: true };
@@ -103,7 +98,7 @@ it('Deleted discloses only the initiating person’s archive outcome', async () 
 }, 60000);
 
 it('pending deletion is visible to the current owner and administrator, never to a former owner or another member', async () => {
-  const { dataRoot, workspaceId, owner, member, administrator, outsider } = await seedTeam();
+  const { dataRoot, workspaceId, owner, member, administrator, outsider } = await copyTeam();
   const file = workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
   const hold = new Database(file);
   const id = `evb_${randomUUID()}`;

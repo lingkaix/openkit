@@ -4,7 +4,8 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { copyTeam } from '../test-support/stopped-team.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 
 function writeConfiguredProviderAndAgentTree(
@@ -153,7 +154,7 @@ describe('Diagnostics contract (legacy:docs/specs/20260704-nanocore_bootstrap_re
   });
 
   it('serves diagnostics.app and diagnostics.setup for administrators over HTTP and refuses non-administrators', async () => {
-    const team = await seedTeam();
+    const team = await copyTeam();
     const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
     try {
       const { administrator, member } = team;
@@ -211,7 +212,7 @@ describe('Diagnostics contract (legacy:docs/specs/20260704-nanocore_bootstrap_re
   });
 
   it('projects configured Vault-backed and subscription models and a referencing Agent over HTTP across diagnostics.app and diagnostics.setup', async () => {
-    const team = await seedTeam();
+    const team = await copyTeam();
     await placeVaultKey(team.dataRoot);
     const vaultRefId = allocateEntityId('vault');
     writeConfiguredProviderAndAgentTree(team.dataRoot, {
