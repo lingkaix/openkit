@@ -42,12 +42,15 @@ import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage
 import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
 import {
   computeSandboxCompatibilityKeyV2,
+  evaluateCreatorSharingEnvelope,
   evaluateSandboxSharingAdmission,
   evaluateSharedSandboxCallParity,
+  isRestrictedPlacement,
   type OpenSharingWorkerContext,
   type SandboxStaticManifest,
   SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
   SHARED_SANDBOX_EXPOSURE_VERSION,
+  SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE,
   type SharingWorkerContext,
   type StoredOpenParticipantRef,
 } from '../runtime/sandbox-sharing-admission.js';
@@ -595,7 +598,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: f.makeOpenSandbox(residentA),
       sandboxManifest: f.manifest,
       openResidents: [residentA],
-      disposedResidualPackages: new Map(),
     });
     expect(decision.decision).toBe('admit');
     if (decision.decision === 'admit') {
@@ -626,7 +628,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: f.makeOpenSandbox(sessResA),
       sandboxManifest: f.manifest,
       openResidents: [sessResA],
-      disposedResidualPackages: new Map(),
     });
     expect(sessDecision.decision).toBe('admit');
     if (sessDecision.decision === 'admit') {
@@ -668,7 +669,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(tokenResident),
         sandboxManifest: f.manifest,
         openResidents: [tokenResident],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'person-or-credential-mismatch' });
 
@@ -680,7 +680,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(tokenResident),
         sandboxManifest: f.manifest,
         openResidents: [tokenResident],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'person-or-credential-mismatch' });
 
@@ -706,7 +705,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(adminSess),
         sandboxManifest: f.manifest,
         openResidents: [adminSess],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'person-or-credential-mismatch' });
   });
@@ -775,7 +773,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: f.makeOpenSandbox(workerA),
       sandboxManifest: f.manifest,
       openResidents: [workerA],
-      disposedResidualPackages: new Map(),
     });
     expect(joinDecision).toMatchObject({
       decision: 'separate-sandbox',
@@ -859,7 +856,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: f.makeOpenSandbox(workerA),
       sandboxManifest: f.manifest,
       openResidents: [workerA],
-      disposedResidualPackages: new Map(),
     });
     expect(gateDecision).toMatchObject({
       decision: 'separate-sandbox',
@@ -906,7 +902,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(workerA),
         sandboxManifest: f.manifest,
         openResidents: [workerA],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'live-reach-mismatch' });
 
@@ -1151,7 +1146,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: f.makeOpenSandbox(goalWorker),
       sandboxManifest: f.manifest,
       openResidents: [goalWorker],
-      disposedResidualPackages: new Map(),
     });
     expect(decision).toMatchObject({
       decision: 'separate-sandbox',
@@ -1263,7 +1257,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(workerA),
         sandboxManifest: f.manifest,
         openResidents: [workerA],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'live-reach-mismatch' });
 
@@ -1349,12 +1342,11 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(workerA),
         sandboxManifest: f.manifest,
         openResidents: [workerA],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'live-reach-mismatch' });
   });
 
-  it('refuses sharing in both directions when a Vault grant belongs to Agent A only, and catches silent clock expiry with no DB write (416e6323 point 2 & Q2)', async () => {
+  it('isolates value-bearing secret declarations (file, env, credential program, unknown) in both directions, allows SSH agent sharing with equal access, and catches silent clock expiry', async () => {
     const f = await setupSharingFixture();
     const owner = {
       dataRoot: f.fixture.dataRoot,
@@ -1367,136 +1359,242 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       workspaceId: f.fixture.workspaceId,
       referenceId: refId,
       secretKind: 'api-key',
-      displayName: 'Agent A Secret',
+      displayName: 'Workspace Secret',
       backendKind: 'encrypted-file',
       backendLocator: `encrypted-file://workspace/${f.fixture.workspaceId}/vault/${refId}`,
     });
     const ref = createdRef.reference;
-    const grantId = allocateEntityId('grant');
-    const grantExpiry = '2099-01-01T10:30:00.000Z';
-    await createVaultGrantOffMain(f.fixture.dataRoot, {
-      ownerScope: 'workspace',
-      workspaceId: f.fixture.workspaceId,
-      grantId,
-      vaultReferenceId: ref.referenceId,
-      allowedInjectionPaths: ['runtime-env'],
-      targetAgentId: 'agent-a',
-      lifetime: 'workspace',
-      subjectSummary: 'Agent A grant',
-      expiresAt: grantExpiry,
-    });
-
-    const workerA = f.makeWorker({
-      threadId: f.threadA,
-      agentId: 'agent-a',
-      runtimeKind: 'codex',
-      declarations: [
-        {
-          id: 'secret_a',
-          requirementId: 'secret_a',
-          vaultGrantId: grantId,
-          visibility: 'runtime-env',
-          targetEnvVarName: 'SECRET_A',
-        },
-      ],
-    });
-    const workerB = f.makeWorker({
+    const plainWorker = f.makeWorker({
       threadId: f.threadB,
       agentId: 'agent-b',
       runtimeKind: 'pi',
     });
 
-    // Direction 1: A resident, B joining -> separate Sandbox.
-    expect(
-      await evaluateSandboxSharingAdmission({
-        owner,
-        candidate: workerB,
-        candidateManifest: f.manifest,
-        sandbox: f.makeOpenSandbox(workerA),
-        sandboxManifest: f.manifest,
-        openResidents: [workerA],
-        disposedResidualPackages: new Map(),
-        nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
-      })
-    ).toMatchObject({ decision: 'separate-sandbox', reason: 'live-reach-mismatch' });
+    // 1. All three value-bearing kinds (runtime-file, runtime-env, runtime-token) get their own
+    //    Sandbox in BOTH directions AND return null from evaluateCreatorSharingEnvelope (A-VLT-21).
+    const valueDeclarations: readonly {
+      readonly label: string;
+      readonly injectionPath: 'runtime-file' | 'runtime-env' | 'runtime-token';
+      readonly declaration: AgentEnvironmentPackage['credentials']['declarations'][number];
+    }[] = [
+      {
+        label: 'runtime-file',
+        injectionPath: 'runtime-file',
+        declaration: {
+          id: 'secret_file',
+          requirementId: 'secret_file',
+          vaultGrantId: allocateEntityId('grant'),
+          visibility: 'runtime-file',
+          targetPath: '/sandbox/secret.txt',
+        },
+      },
+      {
+        label: 'runtime-env',
+        injectionPath: 'runtime-env',
+        declaration: {
+          id: 'secret_env',
+          requirementId: 'secret_env',
+          vaultGrantId: allocateEntityId('grant'),
+          visibility: 'runtime-env',
+          targetEnvVarName: 'SECRET_ENV',
+        },
+      },
+      {
+        label: 'runtime-token',
+        injectionPath: 'runtime-token',
+        declaration: {
+          id: 'secret_helper',
+          requirementId: 'secret_helper',
+          vaultGrantId: allocateEntityId('grant'),
+          visibility: 'runtime-token',
+          consumer: 'credential-helper',
+          helper: { protocol: 'git', scheme: 'https', host: 'git.example.test' },
+        },
+      },
+    ];
 
-    // Direction 2: B resident, A joining -> separate Sandbox.
-    expect(
-      await evaluateSandboxSharingAdmission({
-        owner,
-        candidate: workerA,
-        candidateManifest: f.manifest,
-        sandbox: f.makeOpenSandbox(workerB),
-        sandboxManifest: f.manifest,
-        openResidents: [workerB],
-        disposedResidualPackages: new Map(),
-        nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
-      })
-    ).toMatchObject({ decision: 'separate-sandbox', reason: 'live-reach-mismatch' });
+    for (const entry of valueDeclarations) {
+      await createVaultGrantOffMain(f.fixture.dataRoot, {
+        ownerScope: 'workspace',
+        workspaceId: f.fixture.workspaceId,
+        grantId: entry.declaration.vaultGrantId,
+        vaultReferenceId: ref.referenceId,
+        allowedInjectionPaths: [entry.injectionPath],
+        targetAgentId: null,
+        lifetime: 'workspace',
+        subjectSummary: `Value secret (${entry.label})`,
+        expiresAt: '2099-01-01T10:30:00.000Z',
+      });
+      const secretWorker = f.makeWorker({
+        threadId: f.threadA,
+        agentId: 'agent-a',
+        runtimeKind: 'codex',
+        declarations: [entry.declaration],
+      });
+      expect(isRestrictedPlacement(secretWorker.environmentPackage!)).toBe(true);
+      expect(
+        await evaluateCreatorSharingEnvelope({
+          owner,
+          creator: secretWorker,
+          nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
+        })
+      ).toBeNull();
+      // Direction 1: secretWorker resident, plainWorker joining -> separate Sandbox.
+      expect(
+        await evaluateSandboxSharingAdmission({
+          owner,
+          candidate: plainWorker,
+          candidateManifest: f.manifest,
+          sandbox: f.makeOpenSandbox(secretWorker),
+          sandboxManifest: f.manifest,
+          openResidents: [secretWorker],
+          nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
+        })
+      ).toMatchObject({ decision: 'separate-sandbox', reason: 'restricted-placement' });
+      // Direction 2: plainWorker resident, secretWorker joining -> separate Sandbox.
+      expect(
+        await evaluateSandboxSharingAdmission({
+          owner,
+          candidate: secretWorker,
+          candidateManifest: f.manifest,
+          sandbox: f.makeOpenSandbox(plainWorker),
+          sandboxManifest: f.manifest,
+          openResidents: [plainWorker],
+          nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
+        })
+      ).toMatchObject({ decision: 'separate-sandbox', reason: 'restricted-placement' });
+    }
 
-    // Silent clock expiry on a shared Sandbox (shared grant expires with ZERO DB writes!):
-    const sharedGrantId = allocateEntityId('grant');
+    // Closed rule: any unknown future injection visibility fails closed as restricted-placement.
+    const unknownVisibilityPackage = {
+      ...plainWorker.environmentPackage!,
+      credentials: {
+        declarations: [
+          {
+            id: 'future_secret',
+            requirementId: 'future_secret',
+            vaultGrantId: allocateEntityId('grant'),
+            visibility: 'future-direct-path',
+          } as unknown as AgentEnvironmentPackage['credentials']['declarations'][number],
+        ],
+      },
+    };
+    expect(isRestrictedPlacement(unknownVisibilityPackage)).toBe(true);
+
+    // 2. SSH agent (`external-handle`) MAY share when neighbours have equal grant access, and
+    //    still refuses sharing when an SSH grant is targeted to Agent A only.
+    const sharedSshGrantId = allocateEntityId('grant');
     await createVaultGrantOffMain(f.fixture.dataRoot, {
       ownerScope: 'workspace',
       workspaceId: f.fixture.workspaceId,
-      grantId: sharedGrantId,
+      grantId: sharedSshGrantId,
       vaultReferenceId: ref.referenceId,
-      allowedInjectionPaths: ['runtime-env'],
+      allowedInjectionPaths: ['external-handle'],
       targetAgentId: null,
       lifetime: 'workspace',
-      subjectSummary: 'Shared grant',
-      expiresAt: grantExpiry,
+      subjectSummary: 'Shared SSH agent key',
+      expiresAt: '2099-01-01T10:30:00.000Z',
     });
-    const sharedA = f.makeWorker({
+    const sshA = f.makeWorker({
       threadId: f.threadA,
       agentId: 'agent-shared-1',
       runtimeKind: 'codex',
       declarations: [
         {
-          id: 'shared_secret',
-          requirementId: 'shared_secret',
-          vaultGrantId: sharedGrantId,
-          visibility: 'runtime-env',
-          targetEnvVarName: 'SHARED_SECRET',
+          id: 'ssh_key',
+          requirementId: 'ssh_key',
+          vaultGrantId: sharedSshGrantId,
+          visibility: 'external-handle',
+          consumer: 'ssh-agent',
         },
       ],
     });
-    const sharedB = f.makeWorker({
+    const sshB = f.makeWorker({
       threadId: f.threadB,
       agentId: 'agent-shared-2',
       runtimeKind: 'pi',
       declarations: [
         {
-          id: 'shared_secret',
-          requirementId: 'shared_secret',
-          vaultGrantId: sharedGrantId,
-          visibility: 'runtime-env',
-          targetEnvVarName: 'SHARED_SECRET',
+          id: 'ssh_key',
+          requirementId: 'ssh_key',
+          vaultGrantId: sharedSshGrantId,
+          visibility: 'external-handle',
+          consumer: 'ssh-agent',
         },
       ],
     });
+    expect(isRestrictedPlacement(sshA.environmentPackage!)).toBe(false);
+    expect(
+      await evaluateSandboxSharingAdmission({
+        owner,
+        candidate: sshB,
+        candidateManifest: f.manifest,
+        sandbox: f.makeOpenSandbox(sshA),
+        sandboxManifest: f.manifest,
+        openResidents: [sshA],
+        nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
+      })
+    ).toMatchObject({ decision: 'admit', exposureVersion: '2' });
+
+    const agentOnlySshGrantId = allocateEntityId('grant');
+    await createVaultGrantOffMain(f.fixture.dataRoot, {
+      ownerScope: 'workspace',
+      workspaceId: f.fixture.workspaceId,
+      grantId: agentOnlySshGrantId,
+      vaultReferenceId: ref.referenceId,
+      allowedInjectionPaths: ['external-handle'],
+      targetAgentId: 'agent-a',
+      lifetime: 'workspace',
+      subjectSummary: 'Agent A only SSH key',
+      expiresAt: '2099-01-01T10:30:00.000Z',
+    });
+    const restrictedSshA = f.makeWorker({
+      threadId: f.threadA,
+      agentId: 'agent-a',
+      runtimeKind: 'codex',
+      declarations: [
+        {
+          id: 'ssh_a',
+          requirementId: 'ssh_a',
+          vaultGrantId: agentOnlySshGrantId,
+          visibility: 'external-handle',
+          consumer: 'ssh-agent',
+        },
+      ],
+    });
+    expect(
+      await evaluateSandboxSharingAdmission({
+        owner,
+        candidate: plainWorker,
+        candidateManifest: f.manifest,
+        sandbox: f.makeOpenSandbox(restrictedSshA),
+        sandboxManifest: f.manifest,
+        openResidents: [restrictedSshA],
+        nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
+      })
+    ).toMatchObject({ decision: 'separate-sandbox', reason: 'live-reach-mismatch' });
+
+    // 3. Silent clock expiry on a shared Token (with ZERO DB writes) is caught via turnDecisionSubject!
     const storedPair = {
       fenced: false,
-      openParticipants: [storedRefOf(sharedA), storedRefOf(sharedB)],
+      openParticipants: [storedRefOf(sshA), storedRefOf(sshB)],
     };
-
     expect(
       await evaluateSharedSandboxCallParity({
         owner,
         sandboxRuntimeId: 'sbx_shared_1',
         storedState: storedPair,
-        openWorkers: [sharedA, sharedB],
+        openWorkers: [sshA, sshB],
         nowMs: Date.parse('2099-01-01T10:20:00.000Z'),
       })
     ).toEqual({ allowed: true, fastPath: false });
-
     expect(
       await evaluateSharedSandboxCallParity({
         owner,
         sandboxRuntimeId: 'sbx_shared_1',
         storedState: storedPair,
-        openWorkers: [sharedA, sharedB],
-        nowMs: Date.parse('2099-01-01T10:31:00.000Z'),
+        openWorkers: [sshA, sshB],
+        nowMs: Date.parse('2100-01-01T00:00:00.000Z'),
       })
     ).toEqual({
       allowed: false,
@@ -1505,6 +1603,9 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       reason: 'candidate-authority-invalid',
       neighbourMessage: SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
     });
+    expect(SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE).toBe(
+      'OpenKit could not check the access of the Workers in this shared Sandbox right now. This call did nothing. Try it again.'
+    );
   });
 
   it('gives automation Turns an own Sandbox, enforces authoritative stored participants, requires disposedResidualPackages, and fails closed on unreadable Workspace Policy (416e6323 #5-#8)', async () => {
@@ -1544,7 +1645,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: f.makeOpenSandbox(residentA),
       sandboxManifest: f.manifest,
       openResidents: [residentA],
-      disposedResidualPackages: new Map(),
     });
     expect(autoDecision).toEqual({
       decision: 'separate-sandbox',
@@ -1562,7 +1662,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: twoStoredSandbox,
         sandboxManifest: f.manifest,
         openResidents: [residentA],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'stored-participants-mismatch' });
 
@@ -1584,7 +1683,8 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       reason: 'stored-participants-mismatch',
     });
 
-    // #7: Disposed participant whose residual package is absent from required `disposedResidualPackages` -> own Sandbox!
+    // Disposed participant's Thread audience (`disposedAudiences`) still applies: when the ended
+    // Worker's Thread is visible to the joiner it admits; when that Thread is unreadable it refuses.
     const withDisposed = f.makeOpenSandbox(residentA, {
       participants: [
         ...f.makeOpenSandbox(residentA).participants,
@@ -1617,7 +1717,41 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: withDisposed,
         sandboxManifest: f.manifest,
         openResidents: [residentA],
-        disposedResidualPackages: new Map(),
+      })
+    ).toMatchObject({ decision: 'admit' });
+
+    const withMissingDisposedThread = f.makeOpenSandbox(residentA, {
+      participants: [
+        ...f.makeOpenSandbox(residentA).participants,
+        {
+          participantId: 'sp_disposed_missing_thread',
+          state: 'disposed',
+          workspaceId: f.fixture.workspaceId,
+          dbGeneration: 1,
+          threadId: allocateEntityId('th'),
+          turnId: allocateEntityId('tu'),
+          attemptId: allocateEntityId('attempt'),
+          launchId: allocateEntityId('launch'),
+          agentId: 'agent-a',
+          principalId: f.userId,
+          sharingGroup: SHARING_GROUP_TOKEN,
+          exposureDigest: EXPOSURE_DIGEST,
+          exposureVersion: SHARED_SANDBOX_EXPOSURE_VERSION,
+          workSlotRef: 'slot_disposed_missing',
+          harnessInstanceId: 'h_disposed_missing',
+          harnessHandleId: 'hnd_disposed_missing',
+          closeDeadlineAt: BASE_TIME,
+        },
+      ],
+    });
+    expect(
+      await evaluateSandboxSharingAdmission({
+        owner,
+        candidate: residentB,
+        candidateManifest: f.manifest,
+        sandbox: withMissingDisposedThread,
+        sandboxManifest: f.manifest,
+        openResidents: [residentA],
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'missing-required-fact' });
 
@@ -1652,7 +1786,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
           sandbox: f.makeOpenSandbox(residentA),
           sandboxManifest: f.manifest,
           openResidents: [residentA],
-          disposedResidualPackages: new Map(),
         })
       ).toMatchObject({ decision: 'separate-sandbox', reason: 'missing-required-fact' });
       expect(
@@ -1945,7 +2078,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         }),
         sandboxManifest: f.manifest,
         openResidents: [workerA],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'sandbox-legacy-incompatible' });
 
@@ -1958,7 +2090,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(workerA),
         sandboxManifest: f.manifest,
         openResidents: [missingResident],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'missing-required-fact' });
 
@@ -1977,7 +2108,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(workerA),
         sandboxManifest: f.manifest,
         openResidents: [workerA],
-        disposedResidualPackages: new Map(),
       })
     ).toEqual({
       decision: 'separate-sandbox',
@@ -2323,7 +2453,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: makeRealSandbox(codex),
       sandboxManifest: codex.staticManifest,
       openResidents: [codex.worker],
-      disposedResidualPackages: new Map(),
     });
     expect(codexAndPi).toMatchObject({ decision: 'admit', exposureVersion: '2' });
 
@@ -2334,7 +2463,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: makeRealSandbox(codex),
       sandboxManifest: codex.staticManifest,
       openResidents: [codex.worker],
-      disposedResidualPackages: new Map(),
     });
     expect(codexAndOpencode).toMatchObject({ decision: 'admit', exposureVersion: '2' });
 
@@ -2345,7 +2473,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: makeRealSandbox(pi),
       sandboxManifest: pi.staticManifest,
       openResidents: [pi.worker],
-      disposedResidualPackages: new Map(),
     });
     expect(piAndOpencode).toMatchObject({ decision: 'admit', exposureVersion: '2' });
 
@@ -2396,7 +2523,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: makeRealSandbox(codex),
       sandboxManifest: codex.staticManifest,
       openResidents: [codex.worker],
-      disposedResidualPackages: new Map(),
     });
     expect(fileSecretDecision).toMatchObject({
       decision: 'separate-sandbox',

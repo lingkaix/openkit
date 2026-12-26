@@ -78,7 +78,7 @@ Run `src/runtime/worker-context.contract.test.ts` after a change here.
 
 ## Boundaries
 
-- `sandbox-sharing-admission.ts` owns live shared-Sandbox admission and call-time sharing parity: same person, exact same credential (same Token or same User + admin Token session; sessions and Tokens never share), same live reach across tools, models, network, directories, Policy, and Vault grants, bidirectional own-Thread read and write access, durable token fencing (`sbx-fence:` / `sbx-drain:`) after parity loss or credential withdrawal, and a single `resolveTurnSharingSubject` swap point for `gh-908`.
+- `sandbox-sharing-admission.ts` owns live shared-Sandbox admission and call-time sharing parity: same person, exact same credential (same Token, same User + admin Token session, or local user via `turnDecisionSubject`; sessions and Tokens never share), closed value-secret placement isolation via `handsOutSecretValue` (only `external-handle` SSH agent and `gateway-only` may share), same live reach across tools, models, network, directories, Policy, and Vault grants, bidirectional own-Thread read and write access, and durable token fencing (`sbx-fence:` / `sbx-drain:`) after parity loss.
 
 - `../scheduler-records.ts` owns checked admission, exact replay and FIFO selection. `../storage/execution-turn-storage-ops.ts` owns current execution-attempt transitions and terminal facts; neither reads NanoHost proof.
 

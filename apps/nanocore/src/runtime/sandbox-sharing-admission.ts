@@ -1,3 +1,4 @@
+import { handsOutSecretValue } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage, WorkerCredentialFileBinding } from '@openkit/config-schema';
 import {
   canonicalJsonText,
@@ -17,13 +18,15 @@ import {
 } from '../auth/workspace-membership-worker-read.js';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { OperationError } from '../operation-error.js';
 import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
 import { selectHumanToolConditions, selectPolicyBindings } from '../policy/statements.js';
 import {
   currentSchedulerAdmissionWorkspaceAuthority,
-  peopleBehindSchedulerAdmission,
   type SchedulerAdmissionAuthorityRecord,
   selectorForSchedulerAdmission,
+  type TurnDecisionSubject,
+  turnDecisionSubject,
 } from '../policy/worker-lineage-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -65,6 +68,13 @@ export const SHARED_SANDBOX_EXPOSURE_VERSION = '2' as const;
  */
 export const SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE =
   'The shared environment was stopped because access for another Turn in it changed. Start the work again.' as const;
+
+/**
+ * Truthful 503 message returned when shared-Sandbox access parity cannot be checked right now
+ * before a mediated Worker call executes any effect (S-8 approved).
+ */
+export const SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE =
+  'OpenKit could not check the access of the Workers in this shared Sandbox right now. This call did nothing. Try it again.' as const;
 
 const TOOL_SERVER_OPERATIONS: readonly ToolServerOperation[] = ['mcp.list-tools', 'mcp.call-tool'];
 const BUILT_IN_TOOL_PROBES: readonly {
@@ -110,8 +120,11 @@ export interface TurnSharingSubject {
       }
     | {
         readonly kind: 'session';
-        readonly sessionId: string | null;
+        readonly sessionId: string;
         readonly serverAdminTokenId: string | null;
+      }
+    | {
+        readonly kind: 'local';
       };
   readonly sharingGroupKey: string;
   readonly workspaceRole: string;
@@ -170,8 +183,7 @@ export type SharingDenialReason =
   | 'missing-required-fact'
   | 'person-or-credential-mismatch'
   | 'live-reach-mismatch'
-  | 'own-thread-access-mismatch'
-  | 'disposed-residual-exposure-denied';
+  | 'own-thread-access-mismatch';
 
 /**
  * Result of evaluating whether a Candidate Turn may join an existing open Sandbox.
@@ -253,50 +265,64 @@ export function sameSandboxStaticManifest(
 
 /**
  * Resolves the live decision subject and initiating credential for one Turn inside an already
- * loaded off-Main `withWorkerWorkspaceMembership` authority snapshot.
- *
- * Single `gh-908` swap point: when `turnDecisionSubject` lands in
- * `apps/nanocore/src/policy/worker-lineage-authorizer.ts`, replace only this function.
+ * loaded off-Main `withWorkerWorkspaceMembership` authority snapshot, delegating identity and
+ * credential verification to `turnDecisionSubject` (`gh-908`).
  */
-export function resolveTurnSharingSubject(
-  owner: { readonly dataRoot: string },
+function deriveTurnSharingSubject(
+  owner: SharingEvaluationOwner,
   admission: SchedulerAdmissionAuthorityRecord,
   agentId: string,
   nowMs = Date.now()
-): TurnSharingSubject | null {
+):
+  | { readonly ok: true; readonly subject: TurnSharingSubject }
+  | { readonly ok: false; readonly missingFact: boolean } {
+  let decisionSubject: TurnDecisionSubject | null;
+  try {
+    decisionSubject = turnDecisionSubject(owner, admission, agentId, {
+      goalTask: false,
+      isAgentCurrent: (id) =>
+        Boolean(owner.runtimeConfig.current().agentManifests?.some((entry) => entry.id === id)),
+      now: new Date(nowMs),
+    });
+  } catch (error) {
+    if (error instanceof OperationError && error.status === 503) {
+      return { ok: false, missingFact: true };
+    }
+    throw error;
+  }
+  if (!decisionSubject || decisionSubject.credential.kind === 'none') {
+    return { ok: false, missingFact: false };
+  }
+
   const turnAuthority = currentSchedulerAdmissionWorkspaceAuthority(
     owner,
     admission,
     'turn.run',
     true
   );
-  if (!turnAuthority) return null;
+  if (!turnAuthority) return { ok: false, missingFact: false };
   const authority = currentSchedulerAdmissionWorkspaceAuthority(
     owner,
     admission,
     'runtime.launch',
     true
   );
-  if (!authority) return null;
-  const responsibleHumanId = responsibleUserIdForActor(admission.triggerActor);
-  if (!responsibleHumanId) return null;
-  const peopleBehind = [...new Set(peopleBehindSchedulerAdmission(owner, admission))].sort(
-    compareCodeUnits
-  );
-  if (peopleBehind.length === 0) return null;
-  if (admission.credentialRef?.kind === 'token') {
-    const token = readTokenFromAuthoritySnapshot(owner, admission.credentialRef.id);
-    const expiresMs = token ? Date.parse(token.expiresAt) : Number.NaN;
-    if (
-      !token ||
-      token.ownerUserId !== responsibleHumanId ||
-      token.status !== 'active' ||
-      token.revokedAt !== null ||
-      token.runSubject !== null ||
-      !Number.isFinite(expiresMs) ||
-      expiresMs <= nowMs
-    ) {
-      return null;
+  if (!authority) return { ok: false, missingFact: false };
+
+  const responsibleHumanId = decisionSubject.responsibleHumanId;
+  const peopleBehind = [
+    ...new Set(
+      decisionSubject.restrictingPrincipals
+        .filter((principal) => principal.kind === 'human')
+        .map((principal) => principal.id)
+    ),
+  ].sort(compareCodeUnits);
+  if (peopleBehind.length === 0) return { ok: false, missingFact: false };
+
+  if (decisionSubject.credential.kind === 'token') {
+    const token = readTokenFromAuthoritySnapshot(owner, decisionSubject.credential.tokenId);
+    if (!token || token.runSubject !== null) {
+      return { ok: false, missingFact: false };
     }
     const sharingGroupKey = `sharing-v1:token:${sha256CanonicalJson({
       v: 1,
@@ -306,67 +332,81 @@ export function resolveTurnSharingSubject(
       tokenId: token.tokenId,
     })}`;
     return {
+      ok: true,
+      subject: {
+        responsibleHumanId,
+        peopleBehind,
+        agentId,
+        credential: { kind: 'token', tokenId: token.tokenId },
+        sharingGroupKey,
+        workspaceRole: authority,
+        isAdministrator: isCurrentDeploymentAdministrator(owner, {
+          kind: 'token',
+          userId: responsibleHumanId,
+          tokenId: token.tokenId,
+          tokenScope: token.scope,
+          tokenWorkspaceIds: token.workspaceIds,
+        }),
+      },
+    };
+  }
+
+  if (decisionSubject.credential.kind === 'session') {
+    const { sessionId, adminTokenId } = decisionSubject.credential;
+    const sharingGroupKey = `sharing-v1:session:${sha256CanonicalJson({
+      v: 1,
+      kind: 'session',
+      userId: responsibleHumanId,
+      peopleBehind,
+      serverAdminTokenId: adminTokenId,
+    })}`;
+    return {
+      ok: true,
+      subject: {
+        responsibleHumanId,
+        peopleBehind,
+        agentId,
+        credential: {
+          kind: 'session',
+          sessionId,
+          serverAdminTokenId: adminTokenId,
+        },
+        sharingGroupKey,
+        workspaceRole: authority,
+        isAdministrator: isCurrentDeploymentAdministrator(owner, {
+          kind: 'session',
+          userId: responsibleHumanId,
+          sessionId,
+          ...(adminTokenId ? { adminTokenId } : {}),
+        }),
+      },
+    };
+  }
+
+  const sharingGroupKey = `sharing-v1:local:${sha256CanonicalJson({
+    v: 1,
+    kind: 'local',
+    userId: responsibleHumanId,
+    peopleBehind,
+  })}`;
+  return {
+    ok: true,
+    subject: {
       responsibleHumanId,
       peopleBehind,
       agentId,
-      credential: { kind: 'token', tokenId: token.tokenId },
+      credential: { kind: 'local' },
       sharingGroupKey,
       workspaceRole: authority,
       isAdministrator: isCurrentDeploymentAdministrator(owner, {
-        kind: 'token',
+        kind: 'session',
         userId: responsibleHumanId,
-        tokenId: token.tokenId,
-        tokenScope: token.scope,
-        tokenWorkspaceIds: token.workspaceIds,
       }),
-    };
-  }
-  if (admission.triggerActor.kind !== 'user') return null;
-  if (admission.serverAdminTokenId !== null) {
-    const adminToken = readTokenFromAuthoritySnapshot(owner, admission.serverAdminTokenId);
-    const expiresMs = adminToken ? Date.parse(adminToken.expiresAt) : Number.NaN;
-    if (
-      !adminToken ||
-      adminToken.ownerUserId !== responsibleHumanId ||
-      adminToken.scope !== 'server-admin' ||
-      adminToken.status !== 'active' ||
-      adminToken.revokedAt !== null ||
-      adminToken.runSubject !== null ||
-      !Number.isFinite(expiresMs) ||
-      expiresMs <= nowMs
-    ) {
-      return null;
-    }
-  }
-  const sessionId = admission.credentialRef?.kind === 'session' ? admission.credentialRef.id : null;
-  const sharingGroupKey = `sharing-v1:session:${sha256CanonicalJson({
-    v: 1,
-    kind: 'session',
-    userId: responsibleHumanId,
-    peopleBehind,
-    serverAdminTokenId: admission.serverAdminTokenId,
-  })}`;
-  return {
-    responsibleHumanId,
-    peopleBehind,
-    agentId,
-    credential: {
-      kind: 'session',
-      sessionId,
-      serverAdminTokenId: admission.serverAdminTokenId,
     },
-    sharingGroupKey,
-    workspaceRole: authority,
-    isAdministrator: isCurrentDeploymentAdministrator(owner, {
-      kind: 'session',
-      userId: responsibleHumanId,
-      ...(sessionId ? { sessionId } : {}),
-      ...(admission.serverAdminTokenId ? { adminTokenId: admission.serverAdminTokenId } : {}),
-    }),
   };
 }
 
-/** Compares person, people behind the Token, and exact credential (same Token, or same User + admin Token session). */
+/** Compares person, people behind the Token, and exact credential (same Token, same User + admin Token session, or local user). */
 export function sameTurnSharingCredential(
   left: TurnSharingSubject,
   right: TurnSharingSubject
@@ -382,6 +422,9 @@ export function sameTurnSharingCredential(
   }
   if (left.credential.kind === 'session' && right.credential.kind === 'session') {
     return left.credential.serverAdminTokenId === right.credential.serverAdminTokenId;
+  }
+  if (left.credential.kind === 'local' && right.credential.kind === 'local') {
+    return true;
   }
   return false;
 }
@@ -889,18 +932,20 @@ function workerGoalKey(worker: Pick<SharingWorkerContext, 'threadId' | 'turnId'>
   return `${worker.threadId}\0${worker.turnId}`;
 }
 
-function isRestrictedPlacement(aep: AgentEnvironmentPackage): boolean {
-  // Harness login tokens (`llm.mode === 'harness'`) and create-time file-mounted secrets
-  // (`visibility === 'runtime-file'`, keyed to creator planId and targeted by vault.binding-replace)
-  // always use their own Sandbox. `runtime.session.reuse === 'never'` governs post-end warm reuse
-  // (set on every real package by `worker-package.ts`), not concurrent same-person sharing.
+/**
+ * Closed placement rule (A-VLT-21): harness-login mode (`llm.mode === 'harness'`) and any secret
+ * declaration whose injection path hands out a secret value (`runtime-file`, `runtime-env`,
+ * `runtime-token`, or any unknown/future path) always require an isolated Sandbox in both directions.
+ * Only `gateway-only` and `external-handle` (`ssh-agent`) declarations may share.
+ */
+export function isRestrictedPlacement(aep: AgentEnvironmentPackage): boolean {
   if (aep.llm.mode === 'harness') return true;
-  if (
-    aep.credentials.declarations.some((declaration) => declaration.visibility === 'runtime-file')
-  ) {
-    return true;
-  }
-  return false;
+  return aep.credentials.declarations.some(
+    (declaration) =>
+      handsOutSecretValue(declaration.visibility) ||
+      (declaration.visibility === 'external-handle' &&
+        (!('consumer' in declaration) || declaration.consumer !== 'ssh-agent'))
+  );
 }
 
 function canonicalSuppliedMcpServers(aep: AgentEnvironmentPackage) {
@@ -1012,10 +1057,13 @@ async function evaluateWorkerReachInSnapshot(input: {
   if (isRestrictedPlacement(aep)) {
     return { ok: false, reason: 'restricted-placement', isAuthorityLoss: false };
   }
-  const subject = resolveTurnSharingSubject(owner, admission, worker.agentId, nowMs);
-  if (!subject) {
-    return { ok: false, reason: 'candidate-authority-invalid', isAuthorityLoss: true };
+  const subjectResult = deriveTurnSharingSubject(owner, admission, worker.agentId, nowMs);
+  if (!subjectResult.ok) {
+    return subjectResult.missingFact
+      ? { ok: false, reason: 'missing-required-fact', isAuthorityLoss: false }
+      : { ok: false, reason: 'candidate-authority-invalid', isAuthorityLoss: true };
   }
+  const subject = subjectResult.subject;
   const ownThreadAudience = context.audiencesByThread.get(worker.threadId);
   if (!ownThreadAudience) {
     return { ok: false, reason: 'missing-required-fact', isAuthorityLoss: false };
@@ -1061,33 +1109,6 @@ async function evaluateWorkerReachInSnapshot(input: {
     'vault.use',
     agent
   );
-
-  // Verify every declared secret of this Worker is still currently authorized and unexpired.
-  for (const decl of aep.credentials.declarations) {
-    if (!mayUseVault) {
-      return { ok: false, reason: 'candidate-authority-invalid', isAuthorityLoss: true };
-    }
-    const grant = context.workspaceGrants.find((g) => g.grantId === decl.vaultGrantId);
-    const reference = grant
-      ? context.workspaceReferencesById.get(grant.vaultReferenceId)
-      : undefined;
-    if (
-      !grant ||
-      reference?.status !== 'active' ||
-      !isGrantUsableAt(
-        grant,
-        {
-          agentId: worker.agentId,
-          launchId: worker.launchId,
-          injectionPath: decl.visibility,
-          capabilityId: null,
-        },
-        nowMs
-      )
-    ) {
-      return { ok: false, reason: 'candidate-authority-invalid', isAuthorityLoss: true };
-    }
-  }
 
   // Full live Workspace Vault grant reach across both general and per-operation MCP capabilities.
   const capabilityChecks: readonly (string | null)[] = [null, ...TOOL_SERVER_OPERATIONS];
@@ -1255,13 +1276,7 @@ async function evaluateWorkerReachInSnapshot(input: {
 function checkBidirectionalThreadsAndReach(
   owner: SharingEvaluationOwner,
   workers: readonly EvaluatedWorkerReach[],
-  disposedAudiences: readonly ThreadAudience[],
-  disposedResidualDeclarations: readonly {
-    readonly vaultGrantId: string;
-    readonly visibility: VaultGrantRecord['allowedInjectionPaths'][number];
-  }[],
-  context: SharedEvaluationContext,
-  nowMs: number
+  disposedAudiences: readonly ThreadAudience[]
 ): SharingDenialReason | null {
   const first = workers[0]!;
   for (const current of workers.slice(1)) {
@@ -1310,37 +1325,6 @@ function checkBidirectionalThreadsAndReach(
         )
       ) {
         return 'own-thread-access-mismatch';
-      }
-    }
-    for (const residual of disposedResidualDeclarations) {
-      const mayVault = mayUseThread(
-        owner,
-        actorWorker.entry,
-        actorWorker.worker.workspaceId,
-        actorWorker.ownThreadAudience,
-        'vault.use',
-        agent
-      );
-      const grant = context.workspaceGrants.find((g) => g.grantId === residual.vaultGrantId);
-      const reference = grant
-        ? context.workspaceReferencesById.get(grant.vaultReferenceId)
-        : undefined;
-      if (
-        !mayVault ||
-        !grant ||
-        reference?.status !== 'active' ||
-        !isGrantUsableAt(
-          grant,
-          {
-            agentId: actorWorker.worker.agentId,
-            launchId: actorWorker.worker.launchId,
-            injectionPath: residual.visibility,
-            capabilityId: null,
-          },
-          nowMs
-        )
-      ) {
-        return 'disposed-residual-exposure-denied';
       }
     }
   }
@@ -1446,10 +1430,6 @@ async function evaluateWorkerSetParity(input: {
   readonly workspaceId: string;
   readonly workers: readonly SharingWorkerContext[];
   readonly disposedThreadIds: readonly string[];
-  readonly disposedResidualDeclarations: readonly {
-    readonly vaultGrantId: string;
-    readonly visibility: VaultGrantRecord['allowedInjectionPaths'][number];
-  }[];
   readonly nowMs: number;
 }): Promise<
   | { readonly ok: true; readonly evaluated: readonly EvaluatedWorkerReach[] }
@@ -1459,8 +1439,7 @@ async function evaluateWorkerSetParity(input: {
       readonly firstSubject: TurnSharingSubject | null;
     }
 > {
-  const { owner, workspaceId, workers, disposedThreadIds, disposedResidualDeclarations, nowMs } =
-    input;
+  const { owner, workspaceId, workers, disposedThreadIds, nowMs } = input;
   if (
     workers.length === 0 ||
     workers.some(
@@ -1585,14 +1564,7 @@ async function evaluateWorkerSetParity(input: {
         disposedAudiences.push(audience);
       }
 
-      const mismatch = checkBidirectionalThreadsAndReach(
-        owner,
-        evaluated,
-        disposedAudiences,
-        disposedResidualDeclarations,
-        context,
-        nowMs
-      );
+      const mismatch = checkBidirectionalThreadsAndReach(owner, evaluated, disposedAudiences);
       if (mismatch) {
         return { ok: false, reason: mismatch, firstSubject };
       }
@@ -1623,7 +1595,6 @@ export async function evaluateCreatorSharingEnvelope(input: {
     workspaceId: input.creator.workspaceId,
     workers: [input.creator],
     disposedThreadIds: [],
-    disposedResidualDeclarations: [],
     nowMs: input.nowMs ?? Date.now(),
   });
   if (!result.ok) return null;
@@ -1662,8 +1633,6 @@ export async function evaluateSandboxSharingAdmission(input: {
   >;
   readonly sandboxManifest: SandboxStaticManifest | null;
   readonly openResidents: readonly OpenSharingWorkerContext[];
-  /** Required residual packages keyed by disposed participantId; any missing entry gives an own Sandbox. */
-  readonly disposedResidualPackages: ReadonlyMap<string, AgentEnvironmentPackage>;
   readonly nowMs?: number | undefined;
 }): Promise<SandboxSharingAdmissionDecision> {
   const { owner, candidate, candidateManifest, sandbox, sandboxManifest, openResidents } = input;
@@ -1714,29 +1683,12 @@ export async function evaluateSandboxSharingAdmission(input: {
   const disposedParticipants: readonly SandboxParticipantSummary[] = sandbox.participants.filter(
     (p) => p.state === 'disposed'
   );
-  const disposedResidualDeclarations: {
-    readonly vaultGrantId: string;
-    readonly visibility: VaultGrantRecord['allowedInjectionPaths'][number];
-  }[] = [];
-  for (const disposed of disposedParticipants) {
-    const pkg = input.disposedResidualPackages.get(disposed.participantId);
-    if (!pkg) {
-      return separate('missing-required-fact');
-    }
-    for (const decl of pkg.credentials.declarations) {
-      disposedResidualDeclarations.push({
-        vaultGrantId: decl.vaultGrantId,
-        visibility: decl.visibility,
-      });
-    }
-  }
 
   const result = await evaluateWorkerSetParity({
     owner,
     workspaceId: candidate.workspaceId,
     workers: [candidate, ...openResidents],
     disposedThreadIds: disposedParticipants.map((p) => p.threadId),
-    disposedResidualDeclarations,
     nowMs,
   });
   if (!result.ok) {
@@ -1827,7 +1779,6 @@ export async function evaluateSharedSandboxCallParity(input: {
     workspaceId,
     workers: openWorkers,
     disposedThreadIds: [],
-    disposedResidualDeclarations: [],
     nowMs,
   });
   if (!result.ok) {

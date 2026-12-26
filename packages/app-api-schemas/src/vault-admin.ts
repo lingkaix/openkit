@@ -14,6 +14,17 @@ import { WorkspaceVaultGrantSchema } from './vault-injection.js';
 /** Vault admin backend kinds exposed through the App API. */
 export const VaultAdminBackendKindSchema = z.enum(['encrypted-file']);
 
+/**
+ * Closed predicate deciding whether a Vault injection path hands out a secret value into a Sandbox.
+ *
+ * Returns `false` only for `'gateway-only'` (held in Core's Gateway) and `'external-handle'`
+ * (Core's mediated SSH agent, which never hands out the key). Returns `true` for `'runtime-file'`,
+ * `'runtime-env'`, `'runtime-token'`, and any future or unknown path (fail closed, A-VLT-21).
+ */
+export function handsOutSecretValue(path: string): boolean {
+  return path !== 'gateway-only' && path !== 'external-handle';
+}
+
 /** Vault admin backend health states exposed through the App API. */
 export const VaultAdminHealthStateSchema = z.enum(['available', 'locked', 'unavailable']);
 
