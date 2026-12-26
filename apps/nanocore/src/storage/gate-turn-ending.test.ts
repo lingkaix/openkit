@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import {
@@ -8,6 +9,7 @@ import {
   type GateRecord,
   gateStorageOperations,
   respondGate,
+  settleEndedTurnGates,
   withdrawGate,
 } from '../runtime/gate.js';
 import { getTurn, getTurnEvents, workspaceHistory } from '../runtime/work-history.js';
@@ -82,7 +84,17 @@ function turnRow() {
 }
 
 async function approval(
-  options: { blocking?: boolean; expiresAt?: string; responsibleUserId?: string } = {}
+  options: {
+    blocking?: boolean;
+    expiresAt?: string;
+    responsibleUserId?: string;
+    call?: {
+      readonly serverId: string;
+      readonly toolName: string;
+      readonly canonicalArgumentsJson: string;
+      readonly argumentsDigest: string;
+    };
+  } = {}
 ) {
   return createGate(fixture.dataRoot, await target(), {
     requestId: allocateEntityId('ar'),
@@ -420,4 +432,103 @@ it('closes the stream of a Turn that expiry or withdrawal ends', async () => {
     event: 'turn.completed',
     data: { stopReason: 'error' },
   });
+});
+
+function capturedCall(serverId: string, toolName: string) {
+  const canonicalArgumentsJson = '{"x":1}';
+  return {
+    serverId,
+    toolName,
+    canonicalArgumentsJson,
+    argumentsDigest: sha256CanonicalJson({ x: 1 }),
+  };
+}
+
+it('A-POL-106: ends open Turn-bound built-in Tool approvals on normal Turn completion while keeping surviving requests open', async () => {
+  const workTool = await approval({
+    blocking: false,
+    call: capturedCall('openkit-work', 'work_artifact_submit'),
+  });
+  const genTool = await approval({
+    blocking: false,
+    call: capturedCall('openkit-generative', 'kernel_apps_create'),
+  });
+  const actionTool = await approval({
+    blocking: false,
+    call: capturedCall('openkit-generative', 'action_call'),
+  });
+  const teamTool = await approval({
+    blocking: false,
+    call: capturedCall('team-tool', 'echo'),
+  });
+  const plain = await approval({ blocking: false });
+
+  await endTurn(history(), turnId, { outcome: 'completed', limit: 'length' });
+
+  expect(storedEndings()).toEqual(
+    expect.arrayContaining([
+      {
+        id: workTool.requestId,
+        state: 'ended',
+        event: 'turn_ended',
+        actor: 'system:turn-ending',
+      },
+      {
+        id: genTool.requestId,
+        state: 'ended',
+        event: 'turn_ended',
+        actor: 'system:turn-ending',
+      },
+      { id: actionTool.requestId, state: 'pending', event: null, actor: null },
+      { id: teamTool.requestId, state: 'pending', event: null, actor: null },
+      { id: plain.requestId, state: 'pending', event: null, actor: null },
+    ])
+  );
+});
+
+it('A-POL-106, A-PRT-72: settles lingering Turn-bound approvals on already-ended Turns at boot and refuses approving them beforehand', async () => {
+  const workTool = await approval({
+    blocking: false,
+    call: capturedCall('openkit-work', 'work_artifact_submit'),
+  });
+  const actionTool = await approval({
+    blocking: false,
+    call: capturedCall('openkit-generative', 'action_call'),
+  });
+
+  // Simulate a retained database whose Turn completed before this check existed.
+  fixture.workspace
+    .prepare(`UPDATE control_turns SET status = 'Completed' WHERE id = ?`)
+    .run(turnId);
+
+  // Defense-in-depth: even before boot settlement runs, approving the Turn-bound request is refused.
+  await expect(
+    respondGate(fixture.dataRoot, await target(), {
+      approvalRequestId: workTool.requestId,
+      workspaceId: fixture.workspaceId,
+      threadId,
+      turnId,
+      decision: 'granted',
+      actorId: USER_ID,
+      actorAuthority: AUTHORITY,
+      requestId: allocateEntityId('cap'),
+      expectedUpdatedAt: workTool.updatedAt,
+      expectedGeneration: 1,
+      expectedTurnRevision: turnRow().revision,
+    })
+  ).rejects.toMatchObject({ code: 'pending_request_parent_invalid' });
+
+  await settleEndedTurnGates(fixture.dataRoot);
+
+  expect(storedEndings()).toEqual(
+    expect.arrayContaining([
+      {
+        id: workTool.requestId,
+        state: 'ended',
+        event: 'turn_ended',
+        actor: 'system:turn-ending',
+      },
+      { id: actionTool.requestId, state: 'pending', event: null, actor: null },
+    ])
+  );
 });

@@ -203,6 +203,25 @@ export function listThreadRows(
     .map((row) => decodeThreadRow(owner, row));
 }
 
+/** Reads one page of the owner's Threads in primary-key rowid order without sorting. */
+export function listThreadRowsAfterRowid(
+  tx: StorageReadTx,
+  owner: ContentOwner,
+  afterRowid: number,
+  limit: number
+): (ThreadRow & { readonly rowid: number })[] {
+  const rows = tx.all<StoredThreadColumns & { readonly rowid: number }>(
+    `SELECT rowid, id, workspace_id, status, schema_version, revision, record_json
+     FROM control_threads
+     WHERE rowid > ?
+     ORDER BY rowid ASC
+     LIMIT ?`,
+    afterRowid,
+    limit
+  );
+  return rows.map((row) => ({ ...decodeThreadRow(owner, row), rowid: row.rowid }));
+}
+
 const SELECT_TURN = `SELECT id, thread_id, status, schema_version, revision, record_json, admission_order
   FROM control_turns`;
 
@@ -396,13 +415,19 @@ export function readItemEntry(
   readonly entry: HistoryEntry<Item>;
   readonly turnId: string;
   readonly threadId: string;
+  readonly contentBytes: number;
 } | null {
   const row = tx.get<StoredEntryColumns>(
     `${SELECT_ENTRY} WHERE e.kind = 'item' AND e.id = ? AND e.is_current = 1`,
     itemId
   );
   return row
-    ? { entry: decodeItemEntry(owner, row), turnId: row.turn_id, threadId: row.thread_id }
+    ? {
+        entry: decodeItemEntry(owner, row),
+        turnId: row.turn_id,
+        threadId: row.thread_id,
+        contentBytes: Buffer.byteLength(row.content_json, 'utf8'),
+      }
     : null;
 }
 

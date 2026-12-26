@@ -35524,6 +35524,9 @@
               ],
               "additionalProperties": false
             }
+          },
+          "truncated": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -86071,6 +86074,17 @@
                         "withdrawn",
                         "invalidated"
                       ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "invalidatingEvent": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
                     },
                     {
                       "type": "null"
@@ -196846,5 +196860,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:5726dea781117038019e3b0df5666096b1985f94cb7397cb1336a025540cd7fa"
+  "x-openkit-source-digest": "sha256:dad8991a0c4ae33f4b0f72ad6f4fbd50519d6f0892cd8d276a9ee85ca698ba73"
 }

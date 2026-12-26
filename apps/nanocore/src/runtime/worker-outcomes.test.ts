@@ -403,3 +403,48 @@ it('A-PRT-70: an archived Thread keeps no outcome open', async () => {
   });
   expect(await deliveryOf(gate)).toBe('closed-out');
 });
+
+it('A-POL-106: a request that ended with its Turn does not start a new Worker Turn by itself, and a later user Turn carries it', async () => {
+  const raisingTurnId = await write('Submit report', AGENT, USER);
+  await start(raisingTurnId);
+  const gate = await createGate(fixture.dataRoot, await target(), {
+    requestId: allocateEntityId('ar'),
+    workspaceId: fixture.workspaceId,
+    threadId,
+    raisingTurnId,
+    requestItemId: allocateEntityId('it'),
+    kind: 'approval',
+    requesterKind: 'worker',
+    agentId: AGENT,
+    responsibleUserId: USER,
+    expectedGeneration: 1,
+    expectedTurnRevision: STARTED_TURN_REVISION,
+    policyVersionId: 'pol_v1',
+    approval: { kind: 'permission', title: 'Submit report', description: 'Submit report' },
+    call: {
+      serverId: 'openkit-work',
+      toolName: 'work_artifact_submit',
+      canonicalArgumentsJson: '{}',
+      argumentsDigest: sha256Hex('{}'),
+    },
+    blocking: false,
+  });
+  await end(raisingTurnId, 'completed');
+
+  expect(await waiting()).toBeNull();
+  expect(await startForOutcomes()).toBeNull();
+
+  const followUp = await write('Try again');
+  const input = await inputOf(followUp);
+  expect(input).toContain(gate.requestId);
+  expect(input).toContain('Its Turn ended before it was answered.');
+  expect((await getTurn(core(), followUp)).items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        type: 'status',
+        title: 'Request ended',
+        causationId: gate.requestItemId,
+      }),
+    ])
+  );
+});

@@ -4,6 +4,7 @@ import {
   operationToolName,
 } from '@openkit/app-api-schemas';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { CoreServices } from '../composition/core-module.js';
@@ -20,10 +21,9 @@ import { KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
 import { knowledgeWorkOperations } from '../runtime/knowledge-work-operations.js';
 import { getTurnMetadata, type WorkspaceHistoryScope } from '../runtime/work-history.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
+import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { fileWorkerExists } from '../storage/file-worker-client.js';
-import { serverKnowledgeRoot } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { assertAnswerLength } from './knowledge-answer.js';
 import { givenPagesOf, recordGivenPages } from './knowledge-given.js';
@@ -34,6 +34,7 @@ import {
   KNOWLEDGE_MANAGER,
   KNOWLEDGE_MANAGER_LIMITS,
   openReading,
+  type PageRead,
   shown,
 } from './knowledge-reading.js';
 import {
@@ -44,8 +45,10 @@ import {
   type WorkspaceKnowledgeAsker,
 } from './knowledge-retrieval.js';
 import { admitMemoryUse, readMemoryPages } from './memory-pages.js';
+import { mayReadServerKnowledgeForThread } from './notebook-audience.js';
 import { type NotebookPage, type NotebookPages, readNotebookPages } from './notebook-pages.js';
 import { resolveRegisteredKnowledgeSourceReference } from './okf.js';
+import { findServerNotebookPages } from './server-knowledge-service.js';
 
 /*
  * Questions that the Knowledge Manager answers with a model.
@@ -88,15 +91,14 @@ async function answersQuestion(
   );
 }
 
-/** Lets a model read for one question and hand in its answer. */
+/** Lets a model read for one question and hand in its answer across one or more notebooks. */
 function openQuestion(
   asker: WorkspaceKnowledgeAsker,
-  notebook: NotebookPages,
+  notebooks: readonly NotebookPages[],
   question: string,
   maxPages: number
 ) {
-  const { pageScopeId, revision, sources, ownerRoot } = notebook;
-  const reading = openReading(asker, notebook, maxPages);
+  const reading = openReading(asker, notebooks, maxPages);
   let result: z.output<typeof handIn> | null = null;
   const finish = agentTool(
     'knowledge.result',
@@ -112,9 +114,16 @@ function openQuestion(
       if (citationIds.length === 0 && !uncertainty)
         return guidance('An answer without a citation must state its uncertainty.');
       for (const id of citationIds) {
-        const page = reading.pageRead(id)?.page;
-        if (!page) return guidance('Cite only pages that you have read, by their exact pageId.');
-        if (!(await answersQuestion(asker.scope.dataRoot, ownerRoot, question, page)))
+        const read = reading.pageRead(id);
+        if (!read) return guidance('Cite only pages that you have read, by their exact pageId.');
+        if (
+          !(await answersQuestion(
+            asker.scope.dataRoot,
+            read.notebook.ownerRoot,
+            question,
+            read.page
+          ))
+        )
           return guidance(
             'A cited page must contain two different terms of the question, or its only term in the title. Read better evidence, or hand in an answer without citations that states its uncertainty.'
           );
@@ -127,38 +136,41 @@ function openQuestion(
     ...reading,
     tools: [...reading.tools, finish],
     result: () => result,
-    cited: (ids: readonly string[]) =>
-      [...new Set(ids)].flatMap((id) => reading.pageRead(id)?.page ?? []),
-    cite: ({ id, contentDigest, sourceReferences }: NotebookPage): Citation => ({
-      reference: formatReferenceUri({ scopeId: pageScopeId, objectId: id }, contentDigest),
-      revision,
+    cited: (ids: readonly string[]): readonly PageRead[] =>
+      [...new Set(ids)].flatMap((id) => {
+        const read = reading.pageRead(id);
+        return read ? [read] : [];
+      }),
+    cite: ({ page: { id, contentDigest, sourceReferences }, notebook }: PageRead): Citation => ({
+      reference: formatReferenceUri({ scopeId: notebook.pageScopeId, objectId: id }, contentDigest),
+      revision: notebook.revision,
       contentDigest,
       sourceReferences: sourceReferences.map((reference) => {
         const { targetId } = resolveRegisteredKnowledgeSourceReference(reference, new Map());
-        const source = targetId ? sources.get(targetId)?.source : undefined;
+        const source = targetId ? notebook.sources.get(targetId)?.source : undefined;
         return source ? `source:${source.id}@${source.contentDigest}` : reference;
       }),
     }),
   };
 }
 
-/** The notebook that a question goes to. */
+/** The notebooks that a question goes to, plus any authorized source that could not be read. */
 interface QuestionNotebook {
   /** How the Turn of the question is named. */
   readonly name: string;
   readonly read: (
     scope: WorkspaceHistoryScope,
     outputThreadId: string | null
-  ) => Promise<NotebookPages>;
-  /** Other notebooks that exist and that this answer cannot use. */
-  readonly unavailableSources: (signal: AbortSignal) => Promise<readonly string[]>;
+  ) => Promise<{
+    readonly notebooks: readonly NotebookPages[];
+    readonly unavailableSources: readonly string[];
+  }>;
 }
 
-/** An answer with the pages behind it. */
+/** An answer with the pages and owning notebooks behind it. */
 interface Answered {
   readonly response: Answer;
-  readonly notebook: NotebookPages;
-  readonly pages: readonly NotebookPage[];
+  readonly cited: readonly PageRead[];
 }
 
 /** The whole answer as text, for a person who reads the Thread of the question. */
@@ -181,11 +193,26 @@ export function createKnowledgeQuestionOperations(
 
   const workspaceNotebook: QuestionNotebook = {
     name: 'Knowledge question',
-    read: readNotebookPages,
-    unavailableSources: async (signal) =>
-      (await fileWorkerExists(`${serverKnowledgeRoot(dataRoot)}/notebook.git`, signal))
-        ? ['server']
-        : [],
+    read: async (scope, outputThreadId) => {
+      const workspace = await readNotebookPages(scope, outputThreadId);
+      const notebooks: NotebookPages[] = [workspace];
+      const unavailableSources: string[] = [];
+      if (await mayReadServerKnowledgeForThread(scope, outputThreadId)) {
+        try {
+          const server = await findServerNotebookPages({
+            dataRoot: scope.dataRoot,
+            caller: scope.caller,
+            signal: scope.signal,
+          });
+          if (server) notebooks.push(server);
+        } catch (error) {
+          scope.signal?.throwIfAborted();
+          logRedactedErrorCause('server_knowledge_unavailable_for_question', error);
+          unavailableSources.push('server');
+        }
+      }
+      return { notebooks, unavailableSources };
+    },
   };
 
   async function ask(
@@ -240,13 +267,22 @@ export function createKnowledgeQuestionOperations(
         work: direct.work ?? { threadId, turnId },
         toModel: true,
       };
-      const notebook = await asked.read(asker.scope, direct.work?.threadId ?? null);
-      await receiveNotebookInfluence(asker.scope, turnId, notebook);
-      const reading = openQuestion(asker, notebook, question, maxPages);
-      const { overview } = notebook;
-      if (overview && reading.overview.length > 0)
-        await recordGivenPages(asker, question, givenPagesOf(notebook, [overview]));
-      const unavailableSources = await asked.unavailableSources(run.signal);
+      const { notebooks, unavailableSources } = await asked.read(
+        asker.scope,
+        direct.work?.threadId ?? null
+      );
+      const influenced = notebooks.some((entry) => contextIsExternallyInfluenced(entry.metadata));
+      await receiveNotebookInfluence(asker.scope, turnId, {
+        metadata: { externallyInfluenced: influenced },
+      });
+      const reading = openQuestion(asker, notebooks, question, maxPages);
+      const shownOverviewIds = new Set(reading.overview.map((entry) => entry.pageId));
+      const givenOverviews = notebooks.flatMap((entry) =>
+        entry.overview && shownOverviewIds.has(reading.idOfPage(entry, entry.overview))
+          ? givenPagesOf(entry, [entry.overview])
+          : []
+      );
+      if (givenOverviews.length > 0) await recordGivenPages(asker, question, givenOverviews);
       const outcome = await answerWithModel(services, gateway, run, {
         name: KNOWLEDGE_MANAGER,
         actorRef,
@@ -294,13 +330,15 @@ export function createKnowledgeQuestionOperations(
         if (!(error instanceof OperationError)) throw error;
         return refused(error.code, error.message);
       }
-      await receiveNotebookInfluence(asker.scope, direct.work?.turnId, notebook);
-      const pages = reading.cited(result.citationIds);
+      await receiveNotebookInfluence(asker.scope, direct.work?.turnId, {
+        metadata: { externallyInfluenced: influenced },
+      });
+      const cited = reading.cited(result.citationIds);
       const response = {
         threadId,
         turnId,
         answer: redactInternalAgentText(result.answer),
-        citations: pages.map(reading.cite),
+        citations: cited.map(reading.cite),
         uncertainty: result.uncertainty && redactInternalAgentText(result.uncertainty),
       };
       try {
@@ -308,7 +346,7 @@ export function createKnowledgeQuestionOperations(
       } catch (error) {
         return refused('knowledge_query_failed', (error as Error).message);
       }
-      answered = { response, notebook, pages };
+      answered = { response, cited };
       return { ...outcome, text: spoken(response) };
     }
 
@@ -338,8 +376,10 @@ export function createKnowledgeQuestionOperations(
       const { response } = await ask(
         {
           name: 'Memory question',
-          read: ({ signal }) => readMemoryPages({ ...memory, signal }),
-          unavailableSources: async () => [],
+          read: async ({ signal }) => ({
+            notebooks: [await readMemoryPages({ ...memory, signal })],
+            unavailableSources: [],
+          }),
         },
         workspaceId,
         question,
@@ -349,7 +389,7 @@ export function createKnowledgeQuestionOperations(
       return response;
     },
     'knowledge.answer': async ({ workspaceId, query, limit }, context) => {
-      const { response, notebook, pages } = await ask(
+      const { response, cited } = await ask(
         workspaceNotebook,
         workspaceId,
         query,
@@ -363,9 +403,9 @@ export function createKnowledgeQuestionOperations(
         workspaceId,
         caller: knowledgeAsker(dataRoot, deploymentId, workspaceId, context).caller,
         query,
-        outcome: pages.length > 0 ? 'answered' : 'insufficient-evidence',
+        outcome: cited.length > 0 ? 'answered' : 'insufficient-evidence',
         answer: response.answer,
-        citations: pages.map((page) => {
+        citations: cited.map(({ page, notebook }) => {
           const title = pageTitle(page);
           const excerpt = (page.document?.body ?? '').trim().slice(0, EXCERPT) || title;
           return {
@@ -381,7 +421,7 @@ export function createKnowledgeQuestionOperations(
               return source
                 ? [
                     {
-                      ownerScope: { kind: 'workspace' as const, workspaceId },
+                      ownerScope: notebook.ownerScope,
                       sourceId: source.id,
                       contentDigest: source.contentDigest,
                     },

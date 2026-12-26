@@ -2863,8 +2863,10 @@ export function createWorkerTurnRunner(deps: {
           'unknown'
         );
         if (sessionOpen.disposition !== 'succeeded') {
-          // What is wrong in the configuration of the person says nothing about the earlier conversation.
-          throw place.resume && !sessionOpen.body.nativeConfiguration
+          // What is wrong in the configuration of the person or the Skill supply says nothing about the earlier conversation.
+          throw place.resume &&
+            !sessionOpen.body.nativeConfiguration &&
+            !sessionOpen.body.skillSupply
             ? new WorkerStartRefusedError(
                 'recovery_required',
                 'The Worker could not open the earlier conversation of this Thread. Try again, or start a new Task.',

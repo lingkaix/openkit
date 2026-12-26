@@ -347,6 +347,35 @@ describe('the Skills of a Worker', () => {
     expect(error.message).toContain(SKILL);
     expect(host.turns).toEqual([]);
   });
+
+  it('leaves a Skill behind at the next start when the Agent setup no longer names it', async () => {
+    const { core: firstCore, host, task, turn } = await workerWith({ agent: usesSkill });
+    const { workspaceId, owner } = seed.team;
+    const { dataRoot } = firstCore;
+    expect(placedSkill(turn)).toMatchObject({ digest: later, source: 'current' });
+    expect((await endOfTask(firstCore, host, task, owner)).status).toBe('completed');
+    await host.disconnect();
+    await firstCore.stop();
+
+    await edit(join(dataRoot, 'config', AGENT_FILE), (agent) => {
+      agent.skills = [];
+    });
+    const nextCore = await startCore({ dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    const followUp = await workerTurn(
+      host,
+      await startTask(nextCore, workspaceId, owner, task.threadId)
+    );
+    expect(followUp.package.supply.skills).toEqual([]);
+    expect(
+      [...followUp.place.files.keys()].filter((name) => name.startsWith('worker-supply/'))
+    ).toEqual([]);
+    const fresh = await workerTurn(host, await startTask(nextCore, workspaceId, owner));
+    expect(fresh.package.supply.skills).toEqual([]);
+    expect(
+      [...fresh.place.files.keys()].filter((name) => name.startsWith('worker-supply/'))
+    ).toEqual([]);
+  });
 });
 
 describe('the record of the work of a Worker', () => {

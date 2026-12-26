@@ -165,4 +165,20 @@ describe('current search observations', () => {
       'true'
     );
   });
+
+  it('shows a plain truncation notice only when app.search reports truncated results', async () => {
+    const truncatedNotice = 'Not all matches are shown. Narrow your search to see the others.';
+    const untruncated = searchHarness(vi.fn().mockResolvedValue(RESPONSE));
+    const first = untruncated.mount();
+    await untruncated.submit();
+    await screen.findByRole('menuitem', { name: 'Private plan' });
+    expect(screen.queryByText(truncatedNotice)).not.toBeInTheDocument();
+    first.unmount();
+
+    const truncated = searchHarness(vi.fn().mockResolvedValue({ ...RESPONSE, truncated: true }));
+    truncated.mount();
+    await truncated.submit();
+    await screen.findByRole('menuitem', { name: 'Private plan' });
+    expect(await screen.findByText(truncatedNotice)).toBeInTheDocument();
+  });
 });

@@ -5,6 +5,8 @@ import {
   type ActorRef,
   allocateEntityId,
   canonicalJsonText,
+  compareCodeUnits,
+  formatReferenceUri,
   type RetrievalTraceReference,
   RetrievalTraceReferenceSchema,
 } from '@openkit/protocol';
@@ -334,7 +336,8 @@ type Selection = Pick<KnowledgeRetrievalResponse, 'selected' | 'excluded' | 'nex
 async function selectPages(
   asker: KnowledgeAsker,
   given: RetrieveKnowledgeRequest,
-  pinned: NotebookPages
+  pinned: NotebookPages,
+  options?: { readonly recordInfluence?: boolean }
 ): Promise<Selection> {
   const { scope, actor, work, toModel } = asker;
   const { pageScopeId, revision } = pinned;
@@ -423,7 +426,8 @@ async function selectPages(
 
   await asker.assertCurrent();
   assertPagesUnchanged(await pinned.refresh(), known);
-  if (chosen.length > 0 && toModel) await receiveNotebookInfluence(scope, work?.turnId, pinned);
+  if (chosen.length > 0 && toModel && options?.recordInfluence !== false)
+    await receiveNotebookInfluence(scope, work?.turnId, pinned);
   const last = selected.at(-1);
   return {
     selected: chosen,
@@ -436,20 +440,107 @@ async function selectPages(
   };
 }
 
+/** One selected page paired with the notebook it came from, ready for model delivery. */
+export interface ModelSelectedPage {
+  readonly notebook: NotebookPages;
+  readonly pageId: string;
+  readonly item: Selection['selected'][number];
+}
+
+/** Combined selection across one or more notebooks for a model, recorded strictly after trimming. */
+export interface ModelSearchResult {
+  readonly selected: readonly ModelSelectedPage[];
+  readonly excluded: readonly Selection['excluded'][number][];
+  readonly more: boolean;
+}
+
 /**
- * Selects pages for the model of a run.
+ * Selects pages across one or more notebooks for the model of a run, sorts and trims to the
+ * requested limit, and only then records the kept pages for each notebook before returning them.
  *
  * A Workspace keeps a record of each selection for its work. For work of the server, the captured
  * observations of the Turn hold what its Tools returned.
  */
-export const searchForModel = (
+export async function searchForModel(
   asker: KnowledgeAsker,
-  request: RetrieveKnowledgeRequest,
-  notebook: NotebookPages
-): Promise<Selection> =>
-  isInWorkspace(asker)
-    ? retrieveKnowledge(asker, request, notebook)
-    : selectPages(asker, request, notebook);
+  given: RetrieveKnowledgeRequest,
+  notebooks: readonly NotebookPages[]
+): Promise<ModelSearchResult> {
+  const request = RetrieveKnowledgeRequestSchema.parse(given);
+  if (request.sourceScope === 'server') {
+    throw invalid('This operation searches the admitted notebooks. It has no other source.');
+  }
+  const perNotebook: Array<{
+    readonly notebook: NotebookPages;
+    readonly selection: Selection;
+  }> = [];
+  const mergedSelected: Array<{
+    readonly notebook: NotebookPages;
+    readonly pageId: string;
+    readonly item: Selection['selected'][number];
+  }> = [];
+  const mergedExcluded: Array<Selection['excluded'][number]> = [];
+  let more = false;
+
+  for (const notebook of notebooks) {
+    const selection = await selectPages(asker, request, notebook, { recordInfluence: false });
+    perNotebook.push({ notebook, selection });
+    if (selection.nextCursor !== null) more = true;
+    for (const item of selection.selected) {
+      mergedSelected.push({
+        notebook,
+        pageId: formatReferenceUri({
+          scopeId: notebook.pageScopeId,
+          objectId: item.reference.objectId,
+        }),
+        item,
+      });
+    }
+    mergedExcluded.push(...selection.excluded);
+  }
+
+  mergedSelected.sort(
+    (left, right) =>
+      right.item.score - left.item.score || compareCodeUnits(left.pageId, right.pageId)
+  );
+  if (mergedSelected.length > request.limit) more = true;
+  const kept = mergedSelected.slice(0, request.limit);
+
+  const keptByScope = new Map<string, Selection['selected'][number][]>();
+  for (const entry of kept) {
+    const list = keptByScope.get(entry.notebook.pageScopeId) ?? [];
+    list.push(entry.item);
+    keptByScope.set(entry.notebook.pageScopeId, list);
+  }
+
+  for (const { notebook, selection } of perNotebook) {
+    const keptForNotebook = keptByScope.get(notebook.pageScopeId) ?? [];
+    if (keptForNotebook.length > 0 && asker.toModel) {
+      await receiveNotebookInfluence(asker.scope, asker.work?.turnId, notebook);
+    }
+    if (isInWorkspace(asker) && asker.work) {
+      const facts = {
+        ...selectionFacts(
+          asker,
+          {
+            ownerKind: notebook.ownerScope.kind,
+            pageScopeId: notebook.pageScopeId,
+            revision: notebook.revision,
+          },
+          request
+        ),
+        excluded: selection.excluded,
+      };
+      await keepTrace(asker.scope, {
+        ...facts,
+        traceId: allocateEntityId('krt'),
+        selected: keptForNotebook.map(({ score: _score, ...page }) => page),
+      });
+    }
+  }
+
+  return { selected: kept, excluded: mergedExcluded, more };
+}
 
 /** Reads the notebook that a request in a Workspace names, or null for an unused Server notebook. */
 async function requestedNotebook(

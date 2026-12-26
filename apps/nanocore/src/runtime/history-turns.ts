@@ -377,9 +377,9 @@ export function endTurnEffects(
           endsIn: ['Incomplete'],
         })
       ),
-    // A request that does not block outlives the completed Turn that raised it (`A-PRT-65`).
-    ...(reader.owner.kind === 'workspace' && end !== 'Completed'
-      ? pendingGateEffects(reader.tx, turnId)
+    // A request that can outlive a completed Turn stays open (`A-PRT-65`); Turn-bound approvals end (`A-POL-106`).
+    ...(reader.owner.kind === 'workspace'
+      ? pendingGateEffects(reader.tx, turnId, { completed: end === 'Completed' })
       : []),
   ];
 }
@@ -448,9 +448,10 @@ export function endTurn(
   if (edgeId === 'T9' && open.length > 0) refuseHistoryConflict('open-items');
   if (edgeId === 'T11' && open.some(isOpenEffect)) refuseHistoryConflict('effect-running');
   for (const item of open) sealInterruptedItem(writer, item);
-  if (writer.owner.kind === 'workspace' && edgeId !== 'T9') {
+  if (writer.owner.kind === 'workspace') {
     endPendingGatesOfTurn(writer.tx, {
       turnId,
+      completed: edgeId === 'T9',
       reason: 'cancelled',
       endingActor: { kind: 'system', id: 'system:turn-ending' },
       now: writer.now,

@@ -13,7 +13,9 @@ export function searchWorkspaceName(dataRoot: string): SearchSource {
       { dataRoot, caller, projection: { workspaceId, mode: 'list' } },
       { signal }
     );
-    if (found.kind !== 'ready' || !containsQuery(found.metadata.name, query)) return [];
-    return [{ kind: 'workspace', id: workspaceId, title: found.metadata.name }];
+    if (found.kind !== 'ready' || !containsQuery(found.metadata.name, query)) {
+      return { items: [] };
+    }
+    return { items: [{ kind: 'workspace', id: workspaceId, title: found.metadata.name }] };
   };
 }

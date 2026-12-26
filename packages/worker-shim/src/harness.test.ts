@@ -39,6 +39,7 @@ import { fileURLToPath } from 'node:url';
 import {
   type AgentEnvironmentCredentialDeclaration,
   AgentEnvironmentPackageSchema,
+  hashOpenKitTreeEntries,
 } from '@openkit/config-schema';
 import { allocateEntityId, isRecord } from '@openkit/protocol';
 
@@ -584,6 +585,7 @@ function harnessFixture(
       runtimeEnvNames?: readonly string[];
       nativeLogMaxBytes?: number;
       mcpIds?: readonly string[];
+      skills?: unknown;
       threadId?: string;
     } = {}
   ) => {
@@ -690,7 +692,10 @@ function harnessFixture(
             : {}),
         },
         snapshotId: `package-${turnId}`,
-        supply: { mcpServers: (extra.mcpIds ?? ['echo']).map((id) => ({ id })) },
+        supply: {
+          mcpServers: (extra.mcpIds ?? ['echo']).map((id) => ({ id })),
+          ...(extra.skills === undefined ? {} : { skills: extra.skills }),
+        },
       })
     );
   };
@@ -6903,6 +6908,157 @@ describe('Worker Harness resident AgentSessions', () => {
     },
     60_000
   );
+
+  it('refuses damaged or unsupported Skill supply and names the Skill before native work', async () => {
+    const f = harnessFixture();
+    const badLaunch = 'launch_00000000-0000-75b0-a387-3019b80ed701';
+    f.writePackage(badLaunch, 'initial', {
+      skills: [
+        {
+          id: 'house-rules',
+          materialization: { kind: 'remote-url', targetPath: 'https://example.invalid/skill' },
+        },
+      ],
+    });
+    const unsupported = await f.open(badLaunch);
+    expect(unsupported).toMatchObject({
+      disposition: 'refused',
+      body: {
+        reasonCode: 'dependency_failed',
+        skillSupply: { entry: 'house-rules', problem: 'unsupported_entry' },
+      },
+    });
+    expect(f.fake.residents).toHaveLength(0);
+
+    const loadFailLaunch = 'launch_00000000-0000-75b0-a387-3019b80ed702';
+    const turnId = 'tu_00000000-0000-7e49-8268-e35715b55702';
+    const skillDir = join(f.sandboxRoot, 'sessions', loadFailLaunch, 'supply', 'inputs', 'bad-pi');
+    mkdirSync(skillDir, { recursive: true });
+    const markdown = Buffer.from('---\nname: bad-pi\n---\nMissing description.\n');
+    writeFileSync(join(skillDir, 'SKILL.md'), markdown, { mode: 0o600 });
+    const digest = hashOpenKitTreeEntries([{ path: 'SKILL.md', kind: 1, content: markdown }]);
+    const skillEntry = {
+      id: 'bad-pi',
+      digestFormat: 'openkit-tree-v1',
+      integrity: { sha256: digest },
+      materialization: { kind: 'filesystem-copy', targetPath: skillDir },
+    };
+    f.writePackage(loadFailLaunch, turnId, { skills: [skillEntry] });
+    expect(await f.open(loadFailLaunch)).toMatchObject({ disposition: 'succeeded' });
+    f.fake.script.push({
+      kind: 'reject',
+      error: Object.assign(new Error('Pi host could not load Skill bad-pi.'), {
+        skillSupply: { entry: 'bad-pi', problem: 'runtime_load_failed' },
+      }),
+    });
+    const refusedTurn = await f.send('turn.start', f.startBody(loadFailLaunch, turnId));
+    expect(refusedTurn).toMatchObject({
+      disposition: 'refused',
+      body: {
+        reasonCode: 'dependency_failed',
+        skillSupply: { entry: 'bad-pi', problem: 'runtime_load_failed' },
+      },
+    });
+    await f.send('session.close', f.selector(loadFailLaunch));
+  });
+
+  it('removes a Worker Skill supply on Sandbox reuse without touching a sibling Worker or person files', async () => {
+    const f = harnessFixture();
+    const threadA = 'th_00000000-0000-730e-88b8-d76794f39a10';
+    const threadB = 'th_00000000-0000-730e-88b8-d76794f39a20';
+    const launchA1 = 'launch_00000000-0000-75b0-a387-3019b80ed711';
+    const launchA2 = 'launch_00000000-0000-75b0-a387-3019b80ed712';
+    const launchB = 'launch_00000000-0000-75b0-a387-3019b80ed721';
+    const turnA1 = 'tu_00000000-0000-7e49-8268-e35715b55711';
+    const turnA2 = 'tu_00000000-0000-7e49-8268-e35715b55712';
+    const turnB = 'tu_00000000-0000-7e49-8268-e35715b55721';
+
+    const makeSkill = (launchId: string, id: string, rule: string) => {
+      const targetPath = join(f.sandboxRoot, 'sessions', launchId, 'supply', 'inputs', id);
+      mkdirSync(targetPath, { recursive: true });
+      const markdown = Buffer.from(`---\nname: ${id}\ndescription: ${rule}\n---\n${rule}\n`);
+      writeFileSync(join(targetPath, 'SKILL.md'), markdown, { mode: 0o600 });
+      return {
+        targetPath,
+        entry: {
+          id,
+          digestFormat: 'openkit-tree-v1',
+          integrity: {
+            sha256: hashOpenKitTreeEntries([{ path: 'SKILL.md', kind: 1, content: markdown }]),
+          },
+          materialization: { kind: 'filesystem-copy', targetPath },
+        },
+      };
+    };
+
+    const skillA = makeSkill(launchA1, 'skill-a', 'Worker A rule');
+    const skillB = makeSkill(launchB, 'skill-b', 'Worker B rule');
+    const personFile = join(f.sandboxRoot, 'worktrees', launchA1, 'person-notes.txt');
+    mkdirSync(join(f.sandboxRoot, 'worktrees', launchA1), { recursive: true });
+    writeFileSync(personFile, 'Keep this file intact.');
+    const nativePersonalSkill = join(
+      f.nativeRoot,
+      threadA,
+      ADAPTER,
+      'native',
+      'skills',
+      'personal',
+      'SKILL.md'
+    );
+    mkdirSync(join(f.nativeRoot, threadA, ADAPTER, 'native', 'skills', 'personal'), {
+      recursive: true,
+    });
+    writeFileSync(nativePersonalSkill, 'Personal native skill.');
+
+    f.writePackage(launchA1, turnA1, { threadId: threadA, skills: [skillA.entry] });
+    f.writePackage(launchB, turnB, { threadId: threadB, skills: [skillB.entry] });
+    expect(await f.open(launchA1, { threadId: threadA })).toMatchObject({
+      disposition: 'succeeded',
+    });
+    expect(await f.open(launchB, { threadId: threadB })).toMatchObject({
+      disposition: 'succeeded',
+    });
+    f.fake.script.push({ kind: 'hold' }, { kind: 'complete' });
+    expect(
+      await f.send('turn.start', { ...f.startBody(launchB, turnB), threadId: threadB })
+    ).toMatchObject({ disposition: 'succeeded' });
+    expect(
+      await f.send('turn.start', { ...f.startBody(launchA1, turnA1), threadId: threadA })
+    ).toMatchObject({ disposition: 'succeeded' });
+    await vi.waitFor(() =>
+      expect(f.integration.finalStatuses.some((entry) => entry.lineage.turnId === turnA1)).toBe(
+        true
+      )
+    );
+    expect(await f.send('session.close', f.selector(launchA1))).toMatchObject({
+      disposition: 'succeeded',
+    });
+
+    // Worker A's removed Skill is gone on reuse, while sibling Worker B and the person's files stay untouched.
+    expect(existsSync(skillA.targetPath)).toBe(false);
+    expect(readFileSync(join(skillB.targetPath, 'SKILL.md'), 'utf8')).toContain('Worker B rule');
+    expect(readFileSync(personFile, 'utf8')).toBe('Keep this file intact.');
+    expect(readFileSync(nativePersonalSkill, 'utf8')).toBe('Personal native skill.');
+
+    f.writePackage(launchA2, turnA2, { threadId: threadA, skills: [] });
+    expect(await f.open(launchA2, { threadId: threadA })).toMatchObject({
+      disposition: 'succeeded',
+    });
+    expect(
+      await f.send('turn.start', { ...f.startBody(launchA2, turnA2), threadId: threadA })
+    ).toMatchObject({ disposition: 'succeeded' });
+    expect(f.fake.residents.at(-1)?.turns.at(-1)?.skillTargetPaths).toEqual([]);
+    expect(readFileSync(join(skillB.targetPath, 'SKILL.md'), 'utf8')).toContain('Worker B rule');
+    expect(readFileSync(personFile, 'utf8')).toBe('Keep this file intact.');
+    expect(readFileSync(nativePersonalSkill, 'utf8')).toBe('Personal native skill.');
+
+    f.fake.residents[1]?.finish();
+    await vi.waitFor(() =>
+      expect(f.integration.finalStatuses.some((entry) => entry.lineage.turnId === turnB)).toBe(true)
+    );
+    await f.send('session.close', f.selector(launchB));
+    await f.send('session.close', f.selector(launchA2));
+  });
 
   it('keeps a pending binding non-reusable after a refused first native Turn', async () => {
     const f = harnessFixture();
