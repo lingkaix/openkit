@@ -90,7 +90,7 @@ import {
 } from './aep-snapshot-store.js';
 import type { TurnEnding } from './history-turns.js';
 import { settleHostFencesOffMain } from './host-fence-storage.js';
-import { whyLaunchIsRefused } from './launch-permission.js';
+import { checkLaunchPermission, type LaunchRefusal } from './launch-permission.js';
 import {
   createNanoHostEffectRequest,
   deriveNanoHostSandboxDeleteRequestId,
@@ -211,6 +211,8 @@ function createDeferred<T>(): {
 
 const DEFAULT_SUPPORTED_FEATURES = ['turn.steer'] as const;
 const SLOT_POLL_INTERVAL_MS = 100;
+const LAUNCH_AUTHORITY_RETRY_INTERVAL_MS = 1_000;
+const LAUNCH_AUTHORITY_RETRY_BUDGET_MS = 30_000;
 const HOST_END_TEXT = { replaced: 'The Host restarted', lost: 'The Host was lost' } as const;
 const RECONCILE_RETRY_MS = 200;
 const SESSION_CLOSE_TIMEOUT_MS = 3_000;
@@ -478,6 +480,10 @@ export function createWorkerTurnRunner(deps: {
   readonly broker: WorkerHarnessBroker;
   readonly vault: CoreServices['vault'];
   readonly automationStore?: AutomationStore | undefined;
+  readonly launchAuthorityRetry?: {
+    readonly intervalMs?: number | undefined;
+    readonly budgetMs?: number | undefined;
+  };
   readonly shutdown: AbortSignal;
 }): WorkerTurnRunner {
   const {
@@ -489,8 +495,13 @@ export function createWorkerTurnRunner(deps: {
     broker,
     vault,
     automationStore,
+    launchAuthorityRetry,
     shutdown,
   } = deps;
+  const launchAuthorityRetryIntervalMs =
+    launchAuthorityRetry?.intervalMs ?? LAUNCH_AUTHORITY_RETRY_INTERVAL_MS;
+  const launchAuthorityRetryBudgetMs =
+    launchAuthorityRetry?.budgetMs ?? LAUNCH_AUTHORITY_RETRY_BUDGET_MS;
   const workerFiles = createWorkerFiles(dataRoot, COLLECT_MS);
 
   const queue: QueuedWorkerJob[] = [];
@@ -1685,22 +1696,79 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
-    const whyRefused = () =>
-      whyLaunchIsRefused(
-        { dataRoot, automationStore, runtimeConfig },
+    const readLaunchPermission = () =>
+      checkLaunchPermission(
+        { dataRoot, runtimeConfig, automationStore },
         {
           ...{ turn, storedTurn, start },
           queueEntryId: job.automationQueueEntryId ?? claim.queueEntryId,
         }
       );
+
+    /**
+     * Checks current launch authority. Facts that cannot be read keep the Turn waiting and are
+     * retried until they recover, the Turn is stopped, or the retry bound expires.
+     */
+    async function awaitLaunchPermission(
+      signal: AbortSignal
+    ): Promise<
+      | { readonly kind: 'allowed' }
+      | { readonly kind: 'refused'; readonly refusal: LaunchRefusal }
+      | { readonly kind: 'unavailable' }
+      | { readonly kind: 'stopped' }
+    > {
+      const deadline = deadlineFromTimeoutMs(launchAuthorityRetryBudgetMs);
+      for (;;) {
+        const result = await readLaunchPermission();
+        if (shutdown.aborted || signal.aborted) return { kind: 'stopped' };
+        if (result.kind !== 'unavailable') return result;
+        if (await hasTurnEnded()) return { kind: 'stopped' };
+        const leftMs = remainingTimeMs(deadline);
+        if (leftMs <= 0) {
+          logRedactedErrorCause('worker_launch_authority_unavailable', result.cause, {
+            workspaceId,
+            threadId,
+            turnId,
+          });
+          return { kind: 'unavailable' };
+        }
+        await delay(Math.min(launchAuthorityRetryIntervalMs, leftMs), signal);
+        if (shutdown.aborted || signal.aborted) return { kind: 'stopped' };
+        if (await hasTurnEnded()) return { kind: 'stopped' };
+      }
+    }
+
     /** Ends a job that holds nothing yet, when what admitted its Turn does not allow it any more. */
     async function closeIfRefused(): Promise<boolean> {
-      const refusal = await whyRefused();
+      const permission = await awaitLaunchPermission(untilStopped);
       if (shutdown.aborted) {
         job.queueWait.finish('unknown');
         return true;
       }
-      if (!refusal) return false;
+      if (permission.kind === 'stopped') {
+        if (await closeIfTurnAlreadyEnded()) return true;
+        job.queueWait.finish('cancelled');
+        return true;
+      }
+      if (permission.kind === 'allowed') return false;
+      if (permission.kind === 'unavailable') {
+        job.queueWait.finish('failure');
+        await updateWorkerAttemptOffMain(dataRoot, {
+          kind: 'close',
+          attemptId,
+          terminalCause: 'authority_unavailable',
+        }).catch(() => {});
+        await safeEndTurn(workspaceId, turnId, {
+          outcome: 'failed',
+          completedAt: new Date().toISOString(),
+          error: {
+            code: 'operation_unavailable',
+            message: 'Core could not verify current access for this Turn. Try again.',
+          },
+          requestId: start.requestId,
+        });
+        return true;
+      }
       job.queueWait.finish('rejected');
       // Preserve an accepted Automation occurrence's 'admitted' reservation so automation.history
       // retains the acceptance and terminal failed Turn link rather than projecting pending (9f9083994 A2).
@@ -1715,10 +1783,35 @@ export function createWorkerTurnRunner(deps: {
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
-        error: refusal,
+        error: permission.refusal,
         requestId: start.requestId,
       });
       return true;
+    }
+
+    /** Throws a clean refusal or unavailability error once the job holds a Sandbox reservation. */
+    async function requireLaunchAllowed(): Promise<void> {
+      const permission = await awaitLaunchPermission(placementController.signal);
+      if (permission.kind === 'allowed') return;
+      if (permission.kind === 'stopped') {
+        if (shutdown.aborted) return;
+        if (await hasTurnEnded()) {
+          throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
+        }
+        throw new OperationError(
+          'worker_deadline_exceeded',
+          'Worker startup did not complete within its placement budget.',
+          409
+        );
+      }
+      if (permission.kind === 'unavailable') {
+        throw new OperationError(
+          'operation_unavailable',
+          'Core could not verify current access for this Turn. Try again.',
+          503
+        );
+      }
+      throw new OperationError(permission.refusal.code, permission.refusal.message, 403);
     }
 
     // 1. Wait for the end of a pause, then recheck what admitted the Turn before claiming Host resources.
@@ -2130,6 +2223,7 @@ export function createWorkerTurnRunner(deps: {
     }
 
     if (await closeIfTurnAlreadyEnded()) return;
+    if (await closeIfRefused()) return;
 
     // 5. Begin checkpoint + reserve Volume and Sandbox(Allocating) atomically in nanohost.sqlite.
     await beginWorkerCheckpointOffMain(dataRoot, {
@@ -2404,6 +2498,7 @@ export function createWorkerTurnRunner(deps: {
       // the job holds a reservation, so a stop takes the way of every other end, which gives it back.
       if (await hasTurnEnded())
         throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
+      await requireLaunchAllowed();
 
       // Durably record backend materialization BEFORE any Host Sandbox effect (A1: never swallow).
       await mutateWorkerBackendSessionOffMain(dataRoot, {
@@ -2588,6 +2683,7 @@ export function createWorkerTurnRunner(deps: {
         }
 
         // 9. Register Worker session and wait for openkit-worker-v2 contract check (bounded by placement allowance)!
+        await requireLaunchAllowed();
         await planWorkerLogin(dataRoot, environmentPackage, {
           admission: { dataRoot },
           runtimeConfig,
@@ -2721,6 +2817,7 @@ export function createWorkerTurnRunner(deps: {
         assertSameSource(source, await readSource());
         // The secret files are there before the program starts. Opening the session gives the Worker its
         // other secrets and starts its program.
+        await requireLaunchAllowed();
         requireNoPause();
         await workerSecrets.deliverFiles(
           sendSecretFile(placementController.signal, placementDeadlineAt)
@@ -2845,8 +2942,7 @@ export function createWorkerTurnRunner(deps: {
 
         await workerContext.assertReadable();
         // The place can take minutes. A Turn that is refused now has no record that its Worker got anything.
-        const refusal = await whyRefused();
-        if (refusal) throw new OperationError(refusal.code, refusal.message, 403);
+        await requireLaunchAllowed();
         requireNoPause();
 
         // Single monotonic execution + collection deadline started BEFORE turn.start handover (CR-PLACE-RELEASE-1222 / A3).
@@ -2971,8 +3067,7 @@ export function createWorkerTurnRunner(deps: {
         }).catch((error) => logRedactedErrorCause('worker_context_unbound', error));
 
         // The last moment before the Worker gets the message. A stop that arrives meanwhile still counts.
-        const lastRefusal = await whyRefused();
-        if (lastRefusal) throw new OperationError(lastRefusal.code, lastRefusal.message, 403);
+        await requireLaunchAllowed();
         requireNoPause();
 
         // Final pre-submission stop check right before crossing the Harness boundary (review2-n2-a98d26c4b B1).

@@ -1,4 +1,3 @@
-import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
   type ActorRef,
   AgentIdSchema,
@@ -23,10 +22,7 @@ import {
   type WorkspaceAuthorityOptions,
 } from '../auth/operation-authorizer.js';
 import type { WorkspaceAuthorityActorInput } from '../auth/workspace-membership-context.js';
-import {
-  type WorkspaceMembershipQuerySelector,
-  withWorkerWorkspaceMembership,
-} from '../auth/workspace-membership-worker-read.js';
+import type { WorkspaceMembershipQuerySelector } from '../auth/workspace-membership-worker-read.js';
 import { GOAL_COORDINATOR_AGENT_ID } from '../runtime/core-run-turns.js';
 
 /** Pre-loaded off-Main scheduler admission record required to authorize a Worker entry without Main SQLite reads. */
@@ -108,44 +104,6 @@ export function selectorForSchedulerAdmission(
     ...(userId ? { extraUserIds: [userId] } : {}),
     ...(extraTokenIds.length > 0 ? { extraTokenIds } : {}),
   };
-}
-
-/**
- * Each dispatch or recovery check owns a fresh off-Main Worker snapshot for the original responsible
- * user and credential. It gives the decision that allows the launch, or null.
- */
-export function withSchedulerLaunchAuthority<T>(
-  owner: AuthorityDataRoot,
-  entry: Pick<
-    SchedulerAdmissionAuthorityRecord,
-    'workspaceId' | 'triggerActor' | 'serverAdminTokenId' | 'credentialRef'
-  >,
-  run: (allowed: PolicyDecision | null) => T | Promise<T>
-): Promise<T> {
-  return withWorkerWorkspaceMembership(owner, selectorForSchedulerAdmission(entry), () => {
-    const turnAuthority = currentSchedulerAdmissionWorkspaceAuthority(
-      owner,
-      entry,
-      'turn.run',
-      true,
-      { dependencyFailure: 'throw' }
-    );
-    if (!turnAuthority) return run(null);
-    let decision: PolicyDecision | undefined;
-    const authority = currentSchedulerAdmissionWorkspaceAuthority(
-      owner,
-      entry,
-      'runtime.launch',
-      true,
-      {
-        dependencyFailure: 'throw',
-        onEvaluation: (evaluation) => {
-          decision = evaluation.decision;
-        },
-      }
-    );
-    return run((authority && decision) ?? null);
-  });
 }
 
 /** Resolves the initiating credential actor of one scheduler admission from the loaded authority snapshot. */
