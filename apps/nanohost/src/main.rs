@@ -88,6 +88,16 @@ struct NanoHostSessionInputs {
 /// Delay between failed successor connection attempts.
 const OUTER_SESSION_RECONNECT_DELAY: Duration = contract::Contract::OUTER_SESSION_RECONNECT_DELAY;
 
+/// Longest delay between connection attempts that NanoCore refuses one after another.
+const REFUSED_RECONNECT_DELAY_MAX: Duration = Duration::from_secs(4);
+
+/// Doubles the reconnect delay with each refusal in a row. The first one keeps the ordinary delay.
+fn reconnect_delay(refusals_in_a_row: u32) -> Duration {
+    OUTER_SESSION_RECONNECT_DELAY
+        .saturating_mul(2_u32.saturating_pow(refusals_in_a_row.saturating_sub(1)))
+        .min(REFUSED_RECONNECT_DELAY_MAX)
+}
+
 /// Periodic kernel owner-review tick interval (bounded well below the 5 s R7 review ceiling).
 const OBJECT_EXCHANGE_TICK_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -2477,6 +2487,11 @@ async fn run_object_exchange(
                 generation: result_gen,
                 event: Box::new(ControlEvent::ExchangeFailed),
             });
+            // Core is there and had no storage for a moment. The next exchange carries the full
+            // inventory again, and requests of Workers stay open on this connection.
+            if failure.status() == Some(503) {
+                return Ok(false);
+            }
             Err(AttemptExit::Failure(failure))
         }
     }
@@ -2563,6 +2578,7 @@ async fn run_sessions(
     );
     let selection_context = session_inputs.selection_context.clone();
     let mut reconnect_after = None;
+    let mut refusals_in_a_row = 0_u32;
     let mut initial_startup_deadline = Some(initial_startup_deadline);
     let mut restart_backoff_reset_done = false;
     let mut quiescent_token = QuiescentSessionToken::initial();
@@ -3210,8 +3226,13 @@ async fn run_sessions(
                     failure.emit_reconnect_diagnostic_off_loop();
                     reconnect_after = failure.reconnect_after();
                     note_outer_session_reconnect_delay();
+                    refusals_in_a_row = if failure.is_admission_refusal() {
+                        refusals_in_a_row.saturating_add(1)
+                    } else {
+                        0
+                    };
                     let reconnect_deadline =
-                        SystemClock::tokio_now() + OUTER_SESSION_RECONNECT_DELAY;
+                        SystemClock::tokio_now() + reconnect_delay(refusals_in_a_row);
                     quiescent_token = match pending_local
                         .drain_and_mint_token(
                             &mut session_loop,

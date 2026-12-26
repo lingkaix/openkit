@@ -103,16 +103,103 @@ fn an_idle_worker_keeps_its_sandbox_when_core_leaves_the_new_connection_without_
     on_a_wide_stack(|| lose_the_connection_under_an_idle_worker(1, || Reply::Pending));
 }
 
-/// Core answers one exchange with 503 when its storage gives no answer in time.
+/// Core answers an exchange with 503 when its storage gives no answer in time.
 #[test]
-fn the_host_is_admitted_again_after_core_had_no_storage() {
-    on_a_wide_stack(|| lose_the_storage_of_core(false));
+fn an_open_worker_request_gets_its_answer_after_core_had_no_storage() {
+    on_a_wide_stack(answer_a_worker_after_core_had_no_storage);
+}
+
+/// Core can answer other requests on the connection where an exchange failed.
+#[test]
+fn the_host_is_admitted_again_after_a_failed_exchange() {
+    on_a_wide_stack(|| lose_an_exchange(false));
 }
 
 /// The pull goes on in the Host, so its result must still reach Core.
 #[test]
-fn an_image_pull_reports_its_result_after_core_had_no_storage() {
-    on_a_wide_stack(|| lose_the_storage_of_core(true));
+fn an_image_pull_reports_its_result_after_a_failed_exchange() {
+    on_a_wide_stack(|| lose_an_exchange(true));
+}
+
+async fn answer_a_worker_after_core_had_no_storage() {
+    const POLL: &str = "/worker-control/harness/poll";
+    const REFUSED: usize = 3;
+
+    let root = FixtureRoot::new("open-request");
+    let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+    coordinator.fixture_empty_stop_daemon(&root.0);
+    coordinator.fixture_invalidation_reports(&root.0);
+    coordinator.fixture_image_probe("/usr/bin/true".into());
+    let (sandbox, _, gateway) = sandbox_with_polling_worker(&mut coordinator, &root.0).await;
+    let id = sandbox["id"].as_str().unwrap().to_owned();
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let (mut answer, mut answered) = (Some(answer), Some(answered));
+    let mut refused = 0;
+    let mut peer = CorePeer::start(move |seen, earlier| {
+        let polls = earlier
+            .iter()
+            .filter(|request| request.path.ends_with(POLL))
+            .count();
+        if seen.path.ends_with(POLL) {
+            return match (polls, answered.take()) {
+                (1, Some(answered)) => Reply::Held(answered, json!({})),
+                (0, open) => {
+                    answered = open;
+                    Reply::Status(204)
+                }
+                _ => Reply::Pending,
+            };
+        }
+        // The second poll is open while Core has no storage, and gets its answer after that.
+        if polls >= 2 && refused < REFUSED {
+            refused += 1;
+            return Reply::Status(503);
+        }
+        if refused == REFUSED
+            && let Some(answer) = answer.take()
+        {
+            let _ = answer.send(());
+        }
+        exchange(seen, 1, std::slice::from_ref(&sandbox))
+    })
+    .await;
+    let host = crate::run_sessions_fixture(
+        crate::tests::loopback_session_inputs(&root.0, &peer.url),
+        coordinator,
+        None,
+        Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
+    );
+    let answered = async {
+        while gateway.answered_polls.load(Ordering::SeqCst) < 2 {
+            peer.version.changed().await.unwrap();
+        }
+    };
+    tokio::select! {
+        biased;
+        ended = host => panic!("the Host ended: {}", ended.unwrap_err()),
+        answered = tokio::time::timeout(Duration::from_secs(50), answered) => assert!(
+            answered.is_ok(),
+            "the open request of the Worker must get its answer: {:?}",
+            peer.seen().last(),
+        ),
+    }
+    let seen = peer.seen();
+    assert!(seen.iter().all(|request| request.connection == 0));
+    let after = seen.iter().rev().find_map(|request| status(request, &id));
+    assert_eq!(after.unwrap()["phase"], "running");
+    // Core can have stored an exchange that it answered with 503. The next one is newer, reports
+    // the same attempt again, and the Host does nothing twice.
+    let numbers: Vec<_> = seen
+        .iter()
+        .filter_map(|request| request.body["seq"].as_u64())
+        .collect();
+    assert!(
+        numbers.is_sorted_by(|earlier, later| earlier < later),
+        "{numbers:?}"
+    );
+    assert_eq!(after.unwrap()["attempt"], 1);
+    assert_eq!(gateway.calls_of("CreateSandbox"), 1);
+    assert!(!gateway.forward_stream_closed.load(Ordering::SeqCst));
 }
 
 /// Carries every connection to Core, and forgets the working one when the Host ended it.
@@ -139,8 +226,8 @@ async fn carry_until_the_host_ends(
 }
 
 /// Core keeps its place for the connection that works, as `placeIsFree` in NanoCore does.
-async fn lose_the_storage_of_core(pulls: bool) {
-    let root = FixtureRoot::new("no-storage");
+async fn lose_an_exchange(pulls: bool) {
+    let root = FixtureRoot::new("lost-exchange");
     let (entered, _pull_started) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
     let (digest, _registry_lock, _registry) =
@@ -185,7 +272,7 @@ async fn lose_the_storage_of_core(pulls: bool) {
             && earlier.last().unwrap().path == seen.path
             && (!pulls || status(seen, &pulled).is_some_and(|entry| entry["phase"] == "attempting"))
         {
-            return Reply::Status(503);
+            return Reply::Reset;
         }
         exchange(seen, 1, &wanted)
     })

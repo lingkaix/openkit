@@ -74,6 +74,36 @@ describe('a prepared Worker image', () => {
     const task = await startTask(next, workspaceId, owner);
     expect((await endOfTask(next, host, task, owner)).status).toBe('completed');
   });
+
+  it('is ready for Workers from the same Host process that comes back after Core gave up an earlier attempt', async () => {
+    // A-FLT-57, A-FLT-58
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const { session } = administrator;
+    host.answersImages = false;
+    const input = await preparationOfTheImage(core, administrator);
+    const accepted = ok(await core.call('worker-environment.prepare', input, session));
+    const lost = {
+      workspaceId: accepted.workspaceId,
+      threadId: input.administrationThreadId,
+      turnId: accepted.turnId,
+    };
+    await eventually('the attempt', async () => (host.openImages > 0 ? true : undefined), host);
+    await host.disconnect();
+    await expect
+      .poll(async () => ok(await core.call('turn.read', lost, session)).preparation?.state, {
+        timeout: 90_000,
+        interval: 1000,
+      })
+      .toBe('recovery-required');
+
+    host.answersImages = true;
+    await host.connect();
+    const { result } = await prepareImage(core, host, administrator);
+    ok(await activateImage(core, administrator, result));
+    const task = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+  }, 180_000);
 });
 
 describe('Worker software that Core does not work with', () => {

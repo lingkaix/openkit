@@ -1215,6 +1215,12 @@ impl OuterSessionFailure {
         self.status
     }
 
+    /// Tells whether NanoCore answered the admission with a refusal, so asking again at once is of no use.
+    pub fn is_admission_refusal(&self) -> bool {
+        self.stage == OuterSessionStage::Admission
+            && self.status == Some(StatusCode::CONFLICT.as_u16())
+    }
+
     /// Returns the allocated generation that a replacement connection must exceed.
     pub fn reconnect_after(&self) -> Option<u64> {
         self.reconnect_after
@@ -2072,8 +2078,8 @@ impl SessionAttempt {
 
 impl Drop for SessionAttempt {
     /// Synchronously trips `SessionLiveness` lock-free and, before admission, aborts handshake
-    /// and H2 driver handles (R2-4 CR2 Rules 1 & 3). Post-admission H2 driver stays alive so
-    /// already-admitted streams continue draining across business reconnects (`C2`).
+    /// and H2 driver handles (R2-4 CR2 Rules 1 & 3). After admission the
+    /// `EstablishedOuterSession` ends the H2 driver.
     fn drop(&mut self) {
         self.liveness.trip(OuterSessionFailure::reconnect(
             OuterSessionStage::Connect,
@@ -2094,9 +2100,9 @@ impl Drop for SessionAttempt {
 }
 
 impl Drop for EstablishedOuterSession {
-    /// Trips the session liveness latch on drop so no ended generation can admit a new request
-    /// (R2-4 C1/C2), while leaving the physical H2 driver alive so already-admitted streams
-    /// continue draining (`app_replacement_tests.rs`).
+    /// Trips the session liveness latch so no ended generation can admit a new request (R2-4
+    /// C1/C2), and ends the physical connection. A route or an image attempt can still hold a
+    /// sender of it, and NanoCore admits no other connection while this one answers.
     fn drop(&mut self) {
         self.liveness.trip(OuterSessionFailure::reconnect(
             OuterSessionStage::Connect,
@@ -2105,6 +2111,7 @@ impl Drop for EstablishedOuterSession {
             "outer-session ended",
             Some(self.generation),
         ));
+        self.connection_abort.abort();
     }
 }
 
