@@ -5,7 +5,8 @@ import { clearCopiedVaultValues } from './vault-material.js';
 export function makeVaultHistoryInert(sqlite: Database.Database): void {
   clearCopiedVaultValues(sqlite);
   sqlite.exec(`UPDATE vault_references SET backend_locator=NULL, current_version=0,
-    status='unbound', login_provider=NULL, login_account_id=NULL, login_quarantined=NULL,
+    status=CASE WHEN status='revoked' OR ended_at IS NOT NULL THEN 'revoked' ELSE 'unbound' END,
+    login_provider=NULL, login_account_id=NULL, login_quarantined=NULL,
     login_observations_json=NULL, credential_writer_json=NULL;
     UPDATE vault_grants SET issuance='imported-history', status='revoked',
     reference_scope=NULL, reference_owner_id=NULL, reference_generation=NULL,

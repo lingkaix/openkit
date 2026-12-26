@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { revokeVaultProviderCredential } from '../providers/vault-credential-resolver.js';
+import { fixtureMaterial } from '../test-support/vault-values.js';
 import {
   advanceVaultReferenceOffMain,
   createVaultReferenceOffMain,
@@ -101,6 +102,26 @@ it('rolls back the item and value together when creation, replacement or withdra
   await expect(revokeVaultReferenceOffMain(dataRoot, { actor, ...input })).rejects.toThrow();
   resume();
   expect(await matches(second)).toBe(true);
+});
+
+it('confirms a repeated version only for the same encrypted value', async () => {
+  await state.unlock({ masterKey });
+  const { reference, owner, input } = await create();
+  const { dataRoot } = fixture;
+  const version = reference.currentVersion + 1;
+  const sealed = fixtureMaterial(owner, input.referenceId, version);
+  const repeat = (value: typeof sealed) =>
+    advanceVaultReferenceOffMain(dataRoot, {
+      ...input,
+      currentVersion: version,
+      expectedWriterGeneration: 0,
+      sealed: value,
+    });
+  await repeat(sealed);
+  expect((await repeat(sealed)).currentVersion).toBe(version);
+  const other = fixtureMaterial(owner, input.referenceId, version);
+  await expect(repeat({ ...sealed, nonce: other.nonce })).rejects.toThrow();
+  await expect(repeat({ ...sealed, ciphertext: other.ciphertext })).rejects.toThrow();
 });
 
 it('withdraws while locked, waits for a pinned reader and proves erasure on a repeat', async () => {

@@ -2,6 +2,7 @@
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -137,7 +138,7 @@ it('ends only a damaged entry and its grants, reports it, and leaves a grace per
   corrupted.tag = randomBytes(16).toString('base64');
   writeFileSync(bad.file, JSON.stringify(corrupted));
   await unlock();
-  expect(state.backend().health().diagnostic).toContain('inspection');
+  expect(state.backend().health().diagnostic).toContain('enter');
   expect(await opens(good)).toBe(true);
   expect(await status(bad)).toBe('unbound');
   expect((await getVaultGrantOffMain(dataRoot, owner, grantId))?.status).toBe('revoked');
@@ -213,6 +214,23 @@ it('leaves a different Workspace alone on deletion and finishes an interrupted d
   expect(existsSync(`${other.root}/removed`)).toBe(false);
 });
 
+it('leaves an old entry of another owner alone when cleaning up a completed move', async () => {
+  const item = old();
+  const previous = join(dataRoot, 'saved');
+  const path = join(item.dir, 'state.json');
+  const row = JSON.parse(readFileSync(path, 'utf8'));
+  cpSync(item.root, previous, { recursive: true });
+  await unlock();
+  expect(await opens(item)).toBe(true);
+  renameSync(previous, item.root);
+  row.metadata = server;
+  writeFileSync(path, JSON.stringify(row));
+  await unlock();
+  expect(state.backend().health().diagnostic).toContain('inspection');
+  expect(existsSync(item.file)).toBe(true);
+  expect(await opens(item)).toBe(true);
+});
+
 it('refuses stale generations and other writes while converting an archived Workspace', async () => {
   const item = old();
   const client = getCoreStorageClient(dataRoot);
@@ -261,25 +279,56 @@ it('never follows a reference link and refuses to report deletion for an unknown
   symlinkSync(elsewhere, item.dir);
   await unlock();
   expect(await status(item)).toBe('active');
+  const known = old();
   expect(() => removeSecretsOfWorkspaces(item.root, [owner.workspaceId])).toThrow();
+  expect(existsSync(known.file)).toBe(false);
   expect(existsSync(join(elsewhere, '1.enc'))).toBe(true);
 });
 
-it('retains an unsupported state and refuses a version beyond the committed record', async () => {
-  const later = old(),
-    unknown = old();
-  for (const { dir } of [later, unknown]) {
-    const statePath = join(dir, 'state.json');
-    const row = JSON.parse(readFileSync(statePath, 'utf8'));
-    if (dir === unknown.dir) row.schemaVersion = 2;
-    else Object.assign(row, { currentVersion: 2, versionCount: 2, versionExpirations: { 1: now } });
-    writeFileSync(statePath, JSON.stringify(row));
+it('keeps disputed entries closed, listed and replaceable with their grants intact', async () => {
+  const later = oldSecret(fixture.workspace, dataRoot, masterKey, owner, { second: 'ahead' });
+  const unknown = old(),
+    broken = old(),
+    revoked = old(),
+    other = old();
+  for (const item of [unknown, broken, revoked]) {
+    const path = join(item.dir, 'state.json');
+    const row = JSON.parse(readFileSync(path, 'utf8'));
+    if (item === unknown) row.schemaVersion = 2;
+    if (item === revoked) row.revoked = true;
+    writeFileSync(path, item === broken ? '{' : JSON.stringify(row));
   }
+  fixture.workspace
+    .prepare("UPDATE vault_references SET backend_locator='other' WHERE reference_id=?")
+    .run(other.input.referenceId);
+  const grantId = allocateEntityId('grant');
+  await createVaultGrantOffMain(dataRoot, {
+    ...owner,
+    grantId,
+    vaultReferenceId: later.input.referenceId,
+    allowedInjectionPaths: ['file'],
+    lifetime: 'workspace',
+  });
   await unlock();
-  expect(await status(later)).toBe('unbound');
-  expect(await status(unknown)).toBe('active');
-  expect(existsSync(unknown.file)).toBe(true);
-  expect(existsSync(later.file)).toBe(true);
+  for (const item of [later, unknown, broken, revoked, other]) {
+    expect(await status(item)).toBe('active');
+    expect(existsSync(item.file)).toBe(true);
+    await expect(state.backend().resolve(item.input)).rejects.toThrow();
+  }
+  const reference = await getVaultReferenceOffMain(dataRoot, owner, later.input.referenceId);
+  const material = randomBytes(32);
+  await state.backend().rotate({ reference: reference!, material }, (currentVersion, sealed) =>
+    advanceVaultReferenceOffMain(dataRoot, {
+      owner,
+      referenceId: later.input.referenceId,
+      currentVersion,
+      expectedWriterGeneration: 0,
+      sealed,
+    })
+  );
+  expect(await opens({ ...later, material })).toBe(true);
+  expect(existsSync(later.dir)).toBe(false);
+  expect((await getVaultGrantOffMain(dataRoot, owner, grantId))?.status).toBe('active');
 });
 
 it('removes the old entry when a replacement reaches the owner first', async () => {
@@ -370,15 +419,27 @@ it('opens every value from a whole deployment copy started while one owner has m
 });
 
 it('discards only an uncommitted first version and leaves a published orphan for inspection', async () => {
-  const extra = oldSecret(fixture.workspace, dataRoot, masterKey, owner, { prepared: true });
+  const [broken, extra] = [0, 1]
+    .map(() => oldSecret(fixture.workspace, dataRoot, masterKey, owner, { prepared: true }))
+    .sort((a, b) => (a.file < b.file ? -1 : 1));
+  writeFileSync(broken!.file, '{');
   const published = old();
   fixture.workspace.exec('DELETE FROM vault_references');
   const live = old();
   await unlock();
   expect(await opens(live)).toBe(true);
-  expect(existsSync(extra.file)).toBe(false);
+  expect(existsSync(extra!.file)).toBe(false);
+  expect(existsSync(broken!.file)).toBe(true);
   expect(existsSync(published.file)).toBe(true);
   expect(state.backend().health().diagnostic).toContain('inspection');
+});
+
+it('names an unreadable owner when the first key check cannot be made', async () => {
+  fixture.workspace.close();
+  const target = await workspaceTarget(dataRoot, owner.workspaceId);
+  renameSync(target.dbPath, `${target.dbPath}.away`);
+  await expect(unlock()).rejects.toThrow(owner.workspaceId);
+  expect(state.backend().health().state).toBe('locked');
 });
 
 it('leaves a lost User database and its old files alone until it is available', async () => {

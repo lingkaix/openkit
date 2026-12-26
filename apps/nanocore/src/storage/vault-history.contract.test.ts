@@ -9,6 +9,7 @@ import {
   createVaultGrantOffMain,
   createVaultReferenceOffMain,
   getVaultGrantOffMain,
+  rebindWorkspaceVaultReferenceOffMain,
   revokeVaultReferenceOffMain,
 } from '../vault/vault-storage.js';
 import { deriveWorkspaceInvitationId } from '../workspace-provisioning.js';
@@ -61,9 +62,19 @@ it('preserves who created an item and who first withdrew it and its grant', asyn
     expect(() => workspace.exec("UPDATE vault_references SET fields_json = 'broken'")).toThrow();
     workspace.exec("UPDATE vault_grants SET ended_reason='later-reason'");
     expect((await getVaultGrantOffMain(dataRoot, owner, grantId))?.status).toBe('revoked');
+    // An older copy can say unbound even when the ending survived.
+    workspace.exec("UPDATE vault_references SET status='unbound'");
+    await expect(
+      rebindWorkspaceVaultReferenceOffMain(dataRoot, {
+        referenceId,
+        workspaceId,
+        currentVersion: 1,
+        sealed: fixtureMaterial(owner, referenceId, 1),
+      })
+    ).rejects.toThrow();
     // A revoked row from before the upgrade has no evidence of who ended it.
     workspace.exec(
-      'UPDATE vault_references SET ended_by_json=NULL, ended_at=NULL, ended_reason=NULL'
+      "UPDATE vault_references SET status='revoked', ended_by_json=NULL, ended_at=NULL, ended_reason=NULL"
     );
     await revokeVaultReferenceOffMain(dataRoot, { owner, referenceId, actor });
     expect(workspace.prepare('SELECT ended_at FROM vault_references').pluck().get()).toBeNull();

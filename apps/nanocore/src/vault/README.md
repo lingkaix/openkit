@@ -23,8 +23,9 @@ A quarantined Login is visible in the list of Logins and in the Audit of its per
 The transaction in `vault-storage.ts` changes the reference and its encrypted value together. A refused commit leaves the previous version usable. After a lost answer Core reads what was committed. An unreadable result stays unknown. No publication follows a commit.
 
 - `vault-material.ts` binds each value to the identity and version that the requesting owner supplies. The provider and slot of a subscription account are private parts of that identity. The record retains them after withdrawal.
+- A Workspace copy keeps withdrawn references withdrawn, including those from before Core recorded endings. Only an unbound reference without an ending can take a new value after restore.
 - A withdrawal deletes the row even while locked. A complete checkpoint started after the commit and a check for remaining live copies decide `storedValueErased`. Repeat the withdrawal if a reader still holds the log open. A backup has its own lifetime.
-- `vault-move.ts` moves older values when the key is available. Each owner gets one transaction. The next unlock repeats missing work and removes leftover files of committed values. A held database and an earlier version in its grace period wait. A proved bad entry closes the item and its grants. Its file stays for inspection.
+- `vault-move.ts` moves older values when the key is available. Each owner gets one transaction. The next unlock repeats missing work and removes leftover files of committed values. A held database and an earlier version in its grace period wait. A missing entry, one that cannot be authenticated or one for another owner or version makes the item unbound and ends its grants. Enter the value as a new item. When the old publication state or location disagrees with the record, the item stays listed and cannot be used. Replace its value to use its grants again. In both cases Core leaves the old files for inspection.
 - An interrupted operation can lack a separate Audit event. If a provider invalidated a previous credential before a refused refresh commit, the person signs in again.
 
 ## File Map

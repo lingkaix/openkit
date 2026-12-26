@@ -1,6 +1,7 @@
 import { lstatSync, readdirSync, renameSync, rmdirSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isEntityId, readRetainedV1 } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { removeTree } from '../storage/stored-trees.js';
 import {
   assertVaultEntryMetadata,
@@ -43,9 +44,6 @@ interface EncryptedFileReferenceState {
   readonly updatedAt: string;
 }
 
-/** Unsupported reference-state formats cannot enter admitted-v1 revocation recovery. */
-class UnsupportedReferenceStateFormatError extends Error {}
-
 /** Reads whose secret a reference holds, or null when it holds something that does not tell it. */
 function ownerOfReference(
   storeDir: string,
@@ -86,15 +84,7 @@ function readReferenceState(
   }
 
   const value: unknown = JSON.parse(readEncryptedFileVaultText(path));
-  // Unsupported formats must not enter malformed-v1 revocation recovery.
-  try {
-    readRetainedV1(value, () => undefined);
-  } catch (cause) {
-    throw new UnsupportedReferenceStateFormatError(
-      'Encrypted-file vault state format is unsupported.',
-      { cause }
-    );
-  }
+  readRetainedV1(value, () => undefined);
   if (
     !isRecord(value) ||
     !hasExactKeys(value, [
@@ -275,7 +265,7 @@ export function convertLegacyValue(
   key: Uint8Array,
   item: VaultStoredItem,
   now: string
-): VaultMove['result'] | 'wait' {
+): VaultMove['result'] | 'wait' | 'disputed' {
   const {
     referenceId,
     currentVersion: version,
@@ -295,18 +285,20 @@ export function convertLegacyValue(
     item.locator !== `encrypted-file://${location}/vault/${referenceId}` &&
     !(userId && item.locator === null && item.reference.login)
   )
-    return damaged;
+    return 'disputed';
   if (!pathExistsWithoutFollowing(referenceDir(storeDir, referenceId))) return damaged;
   checkedReference(storeDir, referenceId);
+  // A disagreement about publication proves nothing about the committed entry itself.
+  const state = readReferenceState(storeDir, referenceId);
+  if (
+    state &&
+    (state.revoked || state.currentVersion > version || !sameOwner(state.metadata, owner))
+  )
+    return 'disputed';
+
   let entry: ReturnType<typeof readEncryptedFileVaultEntry>;
   let clear: Uint8Array;
   try {
-    const state = readReferenceState(storeDir, referenceId);
-    if (
-      state &&
-      (state.revoked || state.currentVersion > version || !sameOwner(state.metadata, owner))
-    )
-      return damaged;
     // The database can have committed while state.json still names the preceding version.
     entry = readEncryptedFileVaultEntry({ storeDir, referenceId, version });
     if (
@@ -317,7 +309,6 @@ export function convertLegacyValue(
       return damaged;
     clear = openEncryptedFileVaultEntry(entry, key);
   } catch (error) {
-    if (error instanceof UnsupportedReferenceStateFormatError) throw error;
     if (
       error instanceof SyntaxError ||
       error instanceof VaultBackendError ||
@@ -371,15 +362,19 @@ export function discardFirstPreparations(
 ) {
   const discarded: string[] = [];
   for (const referenceId of ids) {
-    const dir = checkedReference(storeDir, referenceId);
-    const names = readdirSync(dir);
-    if (names.length !== 1 || names[0] !== '1.enc') continue;
-    const entry = readEncryptedFileVaultEntry({ storeDir, referenceId, version: 1 });
-    if (!owners.some((owner) => sameOwner(entry.metadata, owner))) continue;
-    openEncryptedFileVaultEntry(entry, key).fill(0);
-    discarded.push(referenceId);
+    try {
+      const dir = checkedReference(storeDir, referenceId);
+      const names = readdirSync(dir);
+      if (names.length !== 1 || names[0] !== '1.enc') continue;
+      const entry = readEncryptedFileVaultEntry({ storeDir, referenceId, version: 1 });
+      if (!owners.some((owner) => sameOwner(entry.metadata, owner))) continue;
+      openEncryptedFileVaultEntry(entry, key).fill(0);
+      eraseLegacyEntries(storeDir, [referenceId]);
+      discarded.push(referenceId);
+    } catch (error) {
+      logRedactedErrorCause('vault_references_need_inspection', error, { referenceId });
+    }
   }
-  eraseLegacyEntries(storeDir, discarded);
   return discarded;
 }
 
@@ -401,8 +396,12 @@ export function eraseLegacyEntries(
       throw unavailable('Invalid Vault identity.');
     if (!pathExistsWithoutFollowing(referenceDir(storeDir, id))) continue;
     const path = checkedReference(storeDir, id);
-    if (owner && !sameOwner(ownerOfReference(storeDir, id) ?? {}, owner))
-      throw unavailable('The previous Vault owner cannot be confirmed.');
+    if (owner) {
+      const previous = ownerOfReference(storeDir, id);
+      // A withdrawn subscription can still be identified by its account when both old files are unreadable.
+      if (previous?.ownerScope ? !sameOwner(previous, owner) : !owner.providerSubscriptionAccount)
+        throw unavailable('The previous Vault owner cannot be confirmed.');
+    }
     renameSync(path, removed);
     syncEncryptedFileVaultDirectory(dir);
     syncEncryptedFileVaultDirectory(storeDir);
@@ -432,14 +431,18 @@ export function removeSecretsOfWorkspaces(storeDir: string, workspaceIds: readon
   eraseLegacyEntries(storeDir, []);
   const dir = join(storeDir, 'entries');
   if (!pathExistsWithoutFollowing(dir)) return;
-  const ids: string[] = [];
   let unresolved = false;
   for (const id of readdirSync(dir)) {
-    checkedReference(storeDir, id);
-    const owner = ownerOfReference(storeDir, id);
-    if (!owner) unresolved = true;
-    else if (owner.workspaceId && workspaceIds.includes(owner.workspaceId)) ids.push(id);
+    try {
+      checkedReference(storeDir, id);
+      const owner = ownerOfReference(storeDir, id);
+      if (!owner) unresolved = true;
+      else if (owner.workspaceId && workspaceIds.includes(owner.workspaceId))
+        eraseLegacyEntries(storeDir, [id]);
+    } catch (error) {
+      unresolved = true;
+      logRedactedErrorCause('vault_references_need_inspection', error);
+    }
   }
-  eraseLegacyEntries(storeDir, ids);
   if (unresolved) throw unavailable('Some stored Vault entries have no known owner.');
 }

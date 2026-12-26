@@ -1,3 +1,4 @@
+import type { ActorRef } from '@openkit/protocol';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
@@ -15,7 +16,7 @@ import type { CoreModule, CoreServices } from './core-module.js';
 /** Configuration: runtime file administration, safe reload, and confirmed configuration apply. */
 export function createConfigModule(services: CoreServices): CoreModule {
   const { admission, dataRoot, runtimeConfig, vault } = services;
-  const filesForActor = (actor: Actor) => {
+  const filesForActor = (actor: Actor, removalActor?: ActorRef) => {
     const workspaceIds = authorizedWorkspaceSet({ dataRoot }, actor, {
       mutating: false,
       policyOperation: 'workspace.read',
@@ -28,12 +29,16 @@ export function createConfigModule(services: CoreServices): CoreModule {
       workspaceIds: [...workspaceIds],
       runtimeConfigManager: runtimeConfig,
       readRuntimeConfigStatus: () => runtimeConfig.status(),
-      revokeProviderSecret: (secretRef) =>
-        revokeVaultProviderCredential(
-          { coreDb: { dataRoot }, vaultBackend: () => vault.backend() },
-          secretRef,
-          { kind: 'user', id: actor.userId }
-        ),
+      ...(removalActor
+        ? {
+            revokeProviderSecret: (secretRef: string) =>
+              revokeVaultProviderCredential(
+                { coreDb: { dataRoot }, vaultBackend: () => vault.backend() },
+                secretRef,
+                removalActor
+              ),
+          }
+        : {}),
       onCredentialBindingChange: async (change) => {
         await recordWorkspaceAuditEvent(dataRoot, {
           workspaceId: change.workspaceId,

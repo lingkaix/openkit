@@ -1159,12 +1159,10 @@ export class ProviderSubscriptionAccountManager {
           inventory
         ).catch(() => null);
         // A change of this account can run beside this list. Behind it, the account must agree.
-        if (!inspection || !isListed(inspection))
+        if (!inspection || inspection.kind === 'ended' || inspection.kind === 'missing-material')
           inspection = await this.withPairFence(pair, () => this.inspectPair(pair, true));
-        if (!isListed(inspection)) {
-          const failure = normalizeAccountError(await this.closedAccountError(inspection));
-          throw failure;
-        } else if (inspection.kind !== 'absent') accounts.push(this.accountSnapshot(inspection));
+        if (inspection.kind === 'missing-material') throw await this.closedAccountError(inspection);
+        if (inspection.kind !== 'absent') accounts.push(this.accountSnapshot(inspection));
       }
 
       return accounts;
@@ -1597,7 +1595,11 @@ export class ProviderSubscriptionAccountManager {
           throw persistenceError();
         }
 
-        const inspection = this.requireExistingOrdinaryInspection(await this.inspectPair(pair));
+        const classified = await this.inspectPair(pair, isLogin && !!state.login);
+        const inspection =
+          classified.kind === 'ended'
+            ? classified
+            : this.requireExistingOrdinaryInspection(classified);
         const current =
           inspection.kind === 'live'
             ? versionedCredential(
@@ -1644,6 +1646,8 @@ export class ProviderSubscriptionAccountManager {
           }
         }
 
+        // Keep a waiting value until the replacement sign-in has actually succeeded.
+        if (inspection.kind === 'ended') await this.removeCredential(pair, inspection, true);
         return this.withLifecycleAudit('provider_subscription.credential.store', pair, async () => {
           const referenceId = this.createReferenceId();
           if (!isEntityId('vault', referenceId))
@@ -1992,7 +1996,7 @@ export class ProviderSubscriptionAccountManager {
    * @returns Sanitized account with observations only for its exact live material version.
    */
   private accountSnapshot(
-    inspection: Extract<PairInspection, { kind: 'live' | 'unbound' | 'unpublished' }>,
+    inspection: Extract<PairInspection, { kind: 'live' | 'unbound' | 'unpublished' | 'ended' }>,
     record = inspection.record
   ): ProviderSubscriptionAccountSnapshot {
     const state = this.handles.get(pairKey(record));
@@ -2001,6 +2005,11 @@ export class ProviderSubscriptionAccountManager {
         ? `${inspection.coreReference.referenceId}:${inspection.coreReference.currentVersion}`
         : undefined;
     if (state?.observation && state.observation.version !== version) state.observation = undefined;
+    if (inspection.kind === 'ended')
+      return unavailableAccount(
+        record,
+        'The stored credential is unavailable. Sign in again or remove the account.'
+      );
     const account = snapshot(record, inspection.kind === 'live' ? 'logged_in' : 'logged_out');
     if (!state?.observation) return account;
     const { version: _version, ...observation } = state.observation;
@@ -2028,8 +2037,8 @@ export class ProviderSubscriptionAccountManager {
     pair: ProviderSubscriptionAccountPair,
     allowUnpublished = false
   ): Promise<ProviderSubscriptionAccountSnapshot> {
-    const classified = await this.inspectPair(pair, allowUnpublished);
-    if (allowUnpublished && classified.kind === 'unpublished') {
+    const classified = await this.inspectPair(pair, true);
+    if (classified.kind === 'ended' || (allowUnpublished && classified.kind === 'unpublished')) {
       return this.accountSnapshot(classified);
     }
     const inspection = this.requireExistingOrdinaryInspection(classified);
@@ -2080,18 +2089,16 @@ export class ProviderSubscriptionAccountManager {
         const { currentVersion, referenceId } = coreReference;
         await endUsesAfter(
           async () => {
-            const revoked =
-              coreReference.status === 'active'
-                ? await revokeVaultReference(this.coreDb, {
-                    now: this.now,
-                    referenceId,
-                    actor: this.credentialAudit.getStore()?.actor ?? {
-                      kind: 'system',
-                      id: 'core',
-                      responsibleUserId: null,
-                    },
-                  })
-                : coreReference;
+            const revoked = await revokeVaultReference(this.coreDb, {
+              now: this.now,
+              referenceId,
+              providerSubscriptionAccount: pair,
+              actor: this.credentialAudit.getStore()?.actor ?? {
+                kind: 'system',
+                id: 'core',
+                responsibleUserId: null,
+              },
+            });
             if (
               revoked.status !== 'revoked' ||
               revoked.currentVersion !== currentVersion ||
@@ -2198,11 +2205,18 @@ export class ProviderSubscriptionAccountManager {
         record,
       };
 
-    // An existing reference for another slot is never evidence for this account.
-    if (inventory.some(({ reference }) => reference.referenceId === referenceId))
+    // Before the value moves, only the account record may know the slot. It proves
+    // which unavailable credential can be withdrawn, never which value to open.
+    const earlier = inventory.find(({ reference }) => reference.referenceId === referenceId);
+    if (
+      earlier &&
+      (earlier.providerSubscriptionAccount || !isExactCoreReference(earlier.reference, referenceId))
+    )
       throw persistenceError();
     await this.assertNoCompetingBinding(pair, referenceId);
-    return { coreReference: null, kind: 'missing-material', record };
+    return earlier
+      ? { coreReference: earlier.reference, kind: 'ended', record }
+      : { coreReference: null, kind: 'missing-material', record };
   }
 
   /** Refuses recovery when any other account can claim the same reference. */
@@ -2338,7 +2352,7 @@ export class ProviderSubscriptionAccountManager {
    */
   private async recordRefreshFailure(
     pair: ProviderSubscriptionAccountPair,
-    inspection: Extract<PairInspection, { kind: 'unbound' | 'live' }>,
+    inspection: Extract<PairInspection, { kind: 'unbound' | 'live' | 'ended' }>,
     state: PairHandleState,
     errorClass: ProviderSubscriptionRefreshErrorClass
   ): Promise<void> {
@@ -2909,12 +2923,6 @@ function samePair(
 function pairKey(pair: ProviderSubscriptionAccountPair): string {
   return `${pair.subscriptionProviderId}\0${pair.accountSlotId}`;
 }
-
-/** Tells whether the state of an account is what a person sees of it. An absent one is left out. */
-const isListed = (
-  inspection: PairInspection
-): inspection is Exclude<PairInspection, { kind: 'ended' | 'missing-material' }> =>
-  inspection.kind !== 'ended' && inspection.kind !== 'missing-material';
 
 /** An account whose credential nobody can use now, with the reason. */
 const unavailableAccount = (

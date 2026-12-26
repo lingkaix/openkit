@@ -189,6 +189,7 @@ const ExcludedMediatedPlanSchema = z
   .strict();
 
 const ReferenceRevokeInputSchema = VaultOwnerTargetSchema.extend({
+  providerSubscriptionAccount: SubscriptionPairSchema.optional(),
   actor: ActorRefSchema,
   referenceId: z.string().min(1),
   now: z.string().min(1).optional(),
@@ -1674,7 +1675,7 @@ function putMaterial(
 
 /** Inventory omits the ciphertext. An individual read returns it in the same snapshot as its identity. */
 function storedItems(
-  ctx: StorageReadContext,
+  ctx: Pick<StorageReadContext, 'tx' | 'scope'>,
   input: z.infer<typeof FindMaterial>
 ): VaultStoredItem[] {
   const pair =
@@ -1716,6 +1717,25 @@ function storedItems(
         }
       : {}),
   }));
+}
+
+/** The same version confirms a retry only when it holds the submitted encrypted value. */
+function committedReference(
+  item: VaultStoredItem | undefined,
+  version: number,
+  sealed: StoredMaterial
+) {
+  if (
+    item?.reference.status !== 'active' ||
+    item.reference.currentVersion !== version ||
+    item.materialVersion !== version ||
+    !item.sealed ||
+    !Buffer.from(item.sealed.nonce).equals(sealed.nonce) ||
+    !Buffer.from(item.sealed.ciphertext).equals(sealed.ciphertext) ||
+    !isDeepStrictEqual(item.pair, sealed.providerSubscriptionAccount)
+  )
+    return null;
+  return item.reference;
 }
 
 function keyCheck(tx: StorageReadTx) {
@@ -2032,6 +2052,9 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       }
       if (payload.currentVersion === reference.currentVersion) {
         if (writer.state === 'fenced') refuse('credential_family_busy', 'writer-fenced');
+        const [item] = storedItems(ctx, payload);
+        if (!committedReference(item, payload.currentVersion, payload.sealed))
+          refuse('vault_reference_conflict', 'different-value');
         return reference;
       }
       if (payload.currentVersion !== reference.currentVersion + 1) {
@@ -2100,6 +2123,11 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     handler: (ctx: StorageWriteContext, payload: z.infer<typeof ReferenceRevokeInputSchema>) => {
       const reference = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
       if (!reference) refuse('vault_reference_not_found', 'reference-exists');
+      if (payload.providerSubscriptionAccount) {
+        if (ctx.scope !== 'core' || reference.secretKind !== 'provider-subscription-oauth')
+          refuse('invalid_request', 'subscription-account-reference', 'validate');
+        setSubscription(ctx.tx, payload.referenceId, payload.providerSubscriptionAccount);
+      }
       const timestamp = payload.now ?? new Date().toISOString();
       const writer = vaultCredentialWriterOf(reference);
       if (writer.mode === 'gateway' && writer.state !== 'fenced') {
@@ -2185,20 +2213,20 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         ownerScope: 'workspace',
         workspaceId: payload.workspaceId,
       };
-      const reference = readVaultReferenceInTx(ctx.tx, owner, payload.referenceId);
-      if (!reference) refuse('vault_reference_not_found', 'reference-exists');
-      if (reference.status !== 'unbound') {
-        refuse('vault_reference_conflict', 'reference-not-unbound');
-      }
       const timestamp = payload.now ?? new Date().toISOString();
-      ctx.tx.run(
+      const rebound = ctx.tx.run(
         `UPDATE vault_references
          SET backend_locator = NULL, status = 'active', current_version = ?, updated_at = ?
-         WHERE reference_id = ?`,
+         WHERE reference_id = ? AND status = 'unbound' AND ended_at IS NULL`,
         payload.currentVersion,
         timestamp,
         payload.referenceId
       );
+      if (rebound.changes !== 1) {
+        if (!readVaultReferenceInTx(ctx.tx, owner, payload.referenceId))
+          refuse('vault_reference_not_found', 'reference-exists');
+        refuse('vault_reference_conflict', 'reference-not-unbound');
+      }
       putMaterial(ctx.tx, payload.referenceId, payload.currentVersion, payload.sealed, timestamp);
       if (payload.audit) {
         appendAuditEvent(ctx.tx, payload.audit as PreparedAuditEvent);
@@ -3768,7 +3796,8 @@ export async function createVaultReferenceOffMain(
         ...(input.audit !== undefined ? { audit: input.audit } : {}),
       }),
     async () => {
-      const reference = await getVaultReferenceOffMain(dataRoot, input, input.referenceId);
+      const item = await readVaultItem(dataRoot, input, input.referenceId);
+      const reference = committedReference(item, 1, input.sealed);
       return reference && { value: { inserted: true, reference } };
     }
   );
@@ -3806,8 +3835,9 @@ export async function advanceVaultReferenceOffMain(
         ...(input.audit !== undefined ? { audit: input.audit } : {}),
       }),
     async () => {
-      const reference = await getVaultReferenceOffMain(dataRoot, owner, input.referenceId);
-      return reference?.currentVersion === input.currentVersion ? { value: reference } : null;
+      const item = await readVaultItem(dataRoot, owner, input.referenceId);
+      const reference = committedReference(item, input.currentVersion, input.sealed);
+      return reference && { value: reference };
     }
   );
   return value;
@@ -3895,6 +3925,7 @@ export async function endUnboundLoginGrants(dataRoot: string, referenceId: strin
 export async function revokeVaultReferenceOffMain(
   dataRoot: string,
   input: {
+    readonly providerSubscriptionAccount?: StoredMaterial['providerSubscriptionAccount'];
     readonly actor?: ActorRef | undefined;
     readonly referenceId: string;
     readonly owner?: VaultOwnerScopeTarget | undefined;
@@ -3920,6 +3951,7 @@ export async function revokeVaultReferenceOffMain(
         : input.now
       : undefined;
   const request = {
+    providerSubscriptionAccount: input.providerSubscriptionAccount,
     actor: changeActor(input),
     ownerScope: owner.ownerScope,
     ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
@@ -4028,8 +4060,9 @@ export async function rebindWorkspaceVaultReferenceOffMain(
       }),
     async () => {
       const owner = { ownerScope: 'workspace', workspaceId: input.workspaceId } as const;
-      const reference = await getVaultReferenceOffMain(dataRoot, owner, input.referenceId);
-      return reference && reference.status !== 'unbound' ? { value: reference } : null;
+      const item = await readVaultItem(dataRoot, owner, input.referenceId);
+      const reference = committedReference(item, input.currentVersion, input.sealed);
+      return reference && { value: reference };
     }
   );
   return value;

@@ -27,8 +27,9 @@ export function oldSecret(
         ? 'github-token'
         : 'api-key';
   db.prepare(`INSERT INTO vault_references(reference_id, display_name, secret_kind, ${options.priorJournal ? 'backend_kind,' : ''} backend_locator, status, current_version, created_at,updated_at,login_provider,login_account_id,login_quarantined)
- VALUES (?,'Example',?,${options.priorJournal ? "'encrypted-file'," : ''}?,?,?,?,?,?,?,?)`).run(
+ VALUES (?,?,?,${options.priorJournal ? "'encrypted-file'," : ''}?,?,?,?,?,?,?,?)`).run(
     referenceId,
+    metadata.providerSubscriptionAccount ? 'Provider subscription credential' : 'Example',
     purpose,
     locator,
     options.withdrawn ? 'revoked' : 'active',

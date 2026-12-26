@@ -41,6 +41,7 @@ export async function openVault(
 ): Promise<{ diagnostic: string; unclaimed: ReadonlySet<string> } | undefined> {
   const client = getCoreStorageClient(dataRoot);
   const target = coreTarget(dataRoot);
+  let checking: string | undefined;
   let legacy: NonNullable<VaultStepAnswer['legacy']>;
   try {
     const check = await client.read(target, ops.keyRead, {});
@@ -51,6 +52,7 @@ export async function openVault(
         if (!initialize) throw new Error('There is no check for the configured key.');
         // A missing check must not allow an existing deployment to take another key.
         for (const { archived, ...owner } of await homes(dataRoot)) {
+          checking = owner.workspaceId ?? owner.userId ?? 'server';
           const home = await resolveVaultTarget(dataRoot, owner, 'read');
           try {
             const rows = await client.read(home, ops.materialRead, owner);
@@ -61,6 +63,7 @@ export async function openVault(
           } finally {
             if (archived) await client.closeDb(home.dbKey);
           }
+          checking = undefined;
         }
       }
       if (initialize) {
@@ -69,9 +72,15 @@ export async function openVault(
       }
     }
   } catch (cause) {
-    throw new VaultBackendError('backend-unavailable', 'The key cannot open this Vault.', {
-      cause,
-    });
+    if (checking)
+      logRedactedErrorCause('vault_references_need_inspection', cause, { owner: checking });
+    throw new VaultBackendError(
+      'backend-unavailable',
+      checking
+        ? `Cannot initialize the Vault key check. Check the database for ${checking}.`
+        : 'The key cannot open this Vault.',
+      { cause }
+    );
   }
   if (!initialize || !legacy.present) return;
   const owners = legacy.header ? await homes(dataRoot) : [];
@@ -95,7 +104,7 @@ export async function openVault(
       }
       if (result.attention) attention = true;
       if (result.clean.length) {
-        await fileWorkerVault({ kind: 'erase', dataRoot, ids: result.clean });
+        await fileWorkerVault({ kind: 'erase', dataRoot, ids: result.clean, owner });
         for (const id of result.clean) files.delete(id);
       }
     } catch (error) {
@@ -133,7 +142,7 @@ export async function openVault(
   if (attention || files.size)
     return {
       diagnostic:
-        'Some Vault entries need inspection. Check the Core log and unlock again after the owner is available.',
+        'Some Vault entries need inspection. Check the Core log. For an unavailable owner, unlock again when it is available. For a damaged entry, enter the value again.',
       unclaimed: unknown,
     };
 }
@@ -163,9 +172,16 @@ async function moveValues(
         continue;
       }
       const { result } = await withKey({ kind: 'convert', dataRoot, masterKey: key, item, now });
-      if (!result || result === 'wait') {
+      if (!result || result === 'wait' || result === 'disputed') {
         attention = true;
-        report(new Error('An earlier version is still usable.'), referenceId);
+        report(
+          new Error(
+            result === 'wait'
+              ? 'An earlier version is still usable.'
+              : 'The earlier files disagree with this record.'
+          ),
+          referenceId
+        );
         continue;
       }
       moves.push({ referenceId, version, locator: item.locator, result });
@@ -252,7 +268,7 @@ export async function proveVaultErasure(
           kind: 'erase',
           dataRoot,
           ids: [referenceId],
-          owner,
+          owner: item.pair ? { ...owner, providerSubscriptionAccount: item.pair } : owner,
         });
         return (await checkpoint(dataRoot, target)) && erased === true;
       } finally {

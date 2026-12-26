@@ -34,8 +34,10 @@ function previousJournal(root: string, scope: 'user' | 'core' | 'workspace') {
   const source = fileURLToPath(new URL(`../../drizzle/${scope}`, import.meta.url));
   const prior = join(root, scope);
   mkdirSync(join(prior, 'meta'), { recursive: true });
-  const journal = JSON.parse(readFileSync(join(source, 'meta/_journal.json'), 'utf8'));
-  const entries = [];
+  const journal: { entries: { tag: string }[] } = JSON.parse(
+    readFileSync(join(source, 'meta/_journal.json'), 'utf8')
+  );
+  const entries: typeof journal.entries = [];
   for (const entry of journal.entries) {
     if (entry.tag.endsWith('_vault_owner_records')) break;
     entries.push(entry);

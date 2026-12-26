@@ -24,7 +24,7 @@ export type VaultStep = { dataRoot: string } & (
   | { kind: 'convert'; masterKey: Uint8Array; item: VaultStoredItem; now: string }
   | { kind: 'discard'; masterKey: Uint8Array; ids: string[]; owners: VaultEntryMetadata[] }
   | { kind: 'pair'; referenceId: string }
-  | { kind: 'erase'; ids: string[]; owner?: VaultEntryMetadata }
+  | { kind: 'erase'; ids: string[]; owner: VaultEntryMetadata }
   | { kind: 'finish' }
 );
 export interface VaultStepAnswer {
@@ -67,7 +67,7 @@ export function runVaultStep(step: VaultStep): VaultStepAnswer {
         return {};
       case 'erase': {
         eraseLegacyEntries(dir, step.ids, step.owner);
-        const workspaceId = step.owner?.workspaceId;
+        const workspaceId = step.owner.workspaceId;
         if (workspaceId) {
           const restore = join(
             step.dataRoot,

@@ -2017,7 +2017,12 @@ export function createVaultOperationImplementations(dependencies: {
           summary: 'Vault unlock failed.',
         });
 
-        return vaultFailure('Vault unlock failed.', 'vault_unlock_failed', 400, error);
+        return vaultFailure(
+          error instanceof VaultBackendError ? error.reason : 'Vault unlock failed.',
+          'vault_unlock_failed',
+          400,
+          error
+        );
       }
     },
     'vault.bootstrap-codex-auth': async (input, c) => {

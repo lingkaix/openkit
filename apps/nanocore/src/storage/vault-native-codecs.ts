@@ -162,6 +162,8 @@ export interface AdvanceActiveVaultReferenceVersionInput {
 
 /** Input used to revoke one vault reference and dependent grant state. */
 export interface RevokeVaultReferenceInput {
+  /** The account record still identifies its slot when the previous value cannot move. */
+  readonly providerSubscriptionAccount?: StoredMaterial['providerSubscriptionAccount'];
   readonly actor?: ActorRef | undefined;
   /** Reference to revoke. */
   readonly referenceId: string;
