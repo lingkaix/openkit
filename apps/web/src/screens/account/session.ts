@@ -53,9 +53,6 @@ export async function reuseAdmissionList(
   return offered;
 }
 
-/** User-owned channel queries and transient mutation results cleared at every account transition. */
-export const accountChannelsKey = ['account', 'channels'] as const;
-
 /** The user-scoped TanStack query removed at every successful account transition. */
 export const myInvitationsKey = ['account', 'my-workspace-invitations'] as const;
 
@@ -341,9 +338,6 @@ export function useAccountMutation() {
       queryClient.removeQueries({ queryKey: ['timeline-run-start'] });
       if (variables.operation === 'signOut') void retainShellCacheOnLogout();
       const mutationCache = queryClient.getMutationCache();
-      for (const mutation of mutationCache.findAll({ mutationKey: accountChannelsKey }))
-        mutationCache.remove(mutation);
-      queryClient.removeQueries({ queryKey: accountChannelsKey });
       for (const mutation of mutationCache.findAll({
         exact: true,
         mutationKey: myInvitationDecisionMutationKey,

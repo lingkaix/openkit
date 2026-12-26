@@ -7,7 +7,6 @@ export { AdministrationScreen } from './AdministrationScreen';
 export { AiInterfaceScreen } from './AiInterfaceScreen';
 export { AppearanceScreen } from './AppearanceScreen';
 export { AppUpdateScreen } from './AppUpdateScreen';
-export { ChannelsScreen } from './ChannelsScreen';
 export { ConfigurationScreen } from './ConfigurationScreen';
 export { DataRootBackupScreen } from './DataRootBackupScreen';
 export { DiagnosticsScreen } from './DiagnosticsScreen';

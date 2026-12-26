@@ -146,7 +146,7 @@ function selectTokenRowInTx(
     `SELECT token_id, owner_nanohost_identity_id, token_type, scope, deployment_id,
             status, issued_at, expires_at, revoked_at, predecessor_token_id,
             rotation_overlap_expires_at, responsible_server_admin_actor_id,
-            last_used_at, last_used_channel, last_used_source
+            last_used_at, last_used_entry, last_used_source
      FROM nanohost_transport_tokens
      WHERE token_id = ?`,
     tokenId
@@ -326,7 +326,7 @@ function verifyTokenInTx(
     `SELECT token_id, token_hash, owner_nanohost_identity_id, token_type, scope, deployment_id,
             status, issued_at, expires_at, revoked_at, predecessor_token_id,
             rotation_overlap_expires_at, responsible_server_admin_actor_id,
-            last_used_at, last_used_channel, last_used_source
+            last_used_at, last_used_entry, last_used_source
      FROM nanohost_transport_tokens
      WHERE token_hash = ?`,
     expectedHash
@@ -353,7 +353,7 @@ function verifyTokenInTx(
   const lastUsedAt = nowDate.toISOString();
   tx.run(
     `UPDATE nanohost_transport_tokens
-     SET last_used_at = ?, last_used_channel = ?, last_used_source = ?
+     SET last_used_at = ?, last_used_entry = ?, last_used_source = ?
      WHERE token_id = ?`,
     lastUsedAt,
     options.channel ?? null,
@@ -563,7 +563,7 @@ function decommissionInTx(
       `SELECT token_id, owner_nanohost_identity_id, token_type, scope, deployment_id,
               status, issued_at, expires_at, revoked_at, predecessor_token_id,
               rotation_overlap_expires_at, responsible_server_admin_actor_id,
-              last_used_at, last_used_channel, last_used_source
+              last_used_at, last_used_entry, last_used_source
        FROM nanohost_transport_tokens
        WHERE owner_nanohost_identity_id = ? AND deployment_id = ?
          AND status = 'revoked' AND revoked_at = ?
@@ -825,7 +825,7 @@ export const hostsTransportStorageOperations = defineOwnerStorageOperations('Hos
         `SELECT token_id, owner_nanohost_identity_id, token_type, scope, deployment_id,
                 status, issued_at, expires_at, revoked_at, predecessor_token_id,
                 rotation_overlap_expires_at, responsible_server_admin_actor_id,
-                last_used_at, last_used_channel, last_used_source
+                last_used_at, last_used_entry, last_used_source
          FROM nanohost_transport_tokens
          ORDER BY issued_at DESC, token_id DESC`
       );

@@ -25,7 +25,7 @@ export const OpenKitAccessTokenRecordSchema = z
     predecessorTokenId: AccessTokenIdSchema.nullable(),
     rotatedGraceExpiresAt: z.string().datetime().nullable(),
     lastUsedAt: z.string().datetime().nullable(),
-    lastUsedChannel: z.string().min(1).nullable(),
+    lastUsedEntry: z.string().min(1).nullable(),
     lastUsedSource: z.string().min(1).nullable(),
   })
   .strict()

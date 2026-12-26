@@ -108,7 +108,7 @@ export interface NanoHostTransportTokenRecord {
   /** Last successful use timestamp. */
   lastUsedAt: string | null;
   /** Last successful use channel. */
-  lastUsedChannel: string | null;
+  lastUsedEntry: string | null;
   /** Last successful use source summary. */
   lastUsedSource: string | null;
 }

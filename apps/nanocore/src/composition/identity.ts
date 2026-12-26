@@ -4,7 +4,6 @@ import {
   lookupCanonicalUserOffMain,
   readBootstrapAuthorityOffMain,
 } from '../auth/identity-storage.js';
-import { createCommunicationCredentials } from '../channels/channel-services.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { readAdmittedServerPolicy } from '../policy/admitted-document.js';
@@ -14,7 +13,7 @@ import type { CoreModule, CoreServices } from './core-module.js';
 /** Live owners of Worker runs and NanoHost transport Tokens, joined here from their modules. */
 type CredentialRunOwners = Omit<
   Parameters<typeof createCredentialOperationImplementations>[0],
-  'coreDb' | 'mode' | 'communicationCredentials'
+  'coreDb' | 'mode'
 >;
 
 /** Identity: people, sessions and access tokens. */
@@ -28,7 +27,6 @@ export function createIdentityModule(
       ...createCredentialOperationImplementations({
         coreDb: { dataRoot },
         mode,
-        communicationCredentials: createCommunicationCredentials(dataRoot),
         ...credentialRunOwners,
       }),
       'user.lookup': async (input) => {

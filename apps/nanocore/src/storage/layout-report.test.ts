@@ -58,6 +58,8 @@ describe('storage layout report', () => {
         'core_0000_baseline',
         'core_0001_scope_owner_guards',
         'core_0002_vault_use_stop_requested_at',
+        'core_0003_drop_discord_and_notifications',
+        'core_0004_rename_last_used_entry',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(workspace.sqlite.serialize().equals(before)).toBe(true);
@@ -88,6 +90,8 @@ describe('storage layout report', () => {
         'core_0000_baseline',
         'core_0001_scope_owner_guards',
         'core_0002_vault_use_stop_requested_at',
+        'core_0003_drop_discord_and_notifications',
+        'core_0004_rename_last_used_entry',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([

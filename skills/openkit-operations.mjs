@@ -520,13 +520,6 @@ export const operationExclusions = [
     owner: 'legacy:docs/specs/20261018-file_storage_and_knowledge_packages.md',
   },
   {
-    source: 'app-api',
-    name: 'channel.discord.pair',
-    reason:
-      'A pairing challenge is delivered only in the authenticated Web account flow; it is not an access token or a CLI output.',
-    owner: 'legacy:docs/specs/20260930-pending_requests.md',
-  },
-  {
     source: 'core-projection',
     name: 'meta',
     reason: 'Unauthenticated connection probing is a support binding, outside operation discovery.',

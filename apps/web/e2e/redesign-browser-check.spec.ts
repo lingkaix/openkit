@@ -12,7 +12,6 @@ import {
   type Response,
   test,
 } from '@playwright/test';
-import { accepted, toolResult } from '../../nanocore/src/test-support/outside-host.js';
 import { hitArea } from './_lib/hit-area.js';
 import {
   type IsolatedWebStack,
@@ -34,7 +33,6 @@ const EVIDENCE =
 const PAGED_OPERATIONS = new Set([
   '/api/app/operations/conversation.navigation',
   '/api/app/operations/knowledge.notebook.list',
-  '/api/app/operations/notification.list',
 ]);
 const VIEWPORTS = [
   { name: 'phone', width: 390, height: 844 },
@@ -307,41 +305,6 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
       await shot(`${viewport.name}-gateway-family`);
     });
   }
-
-  await check('notification list', async () => {
-    await seedNotifications(client, seeded.workspaceId);
-    for (const viewport of VIEWPORTS) {
-      await page.setViewportSize({ width: viewport.width, height: viewport.height });
-      const region = page.getByRole('region', { name: 'Notification deliveries' });
-      const phoneList = viewport.name === 'phone';
-      await proveContinuation(page, {
-        pathname: '/api/app/operations/notification.list',
-        url: `${stack!.webUrl}/settings/channels`,
-        ready: async () => {
-          await expect(page.getByRole('heading', { name: 'Channels', exact: true })).toBeVisible();
-          if (!phoneList) {
-            await region.getByRole('button', { name: 'Records', exact: true }).click();
-          }
-        },
-        button: () => region.getByRole('button', { name: 'Load more', exact: true }),
-        names: async () =>
-          phoneList
-            ? distinctLabels(
-                (
-                  await region
-                    .locator('p')
-                    .filter({ hasText: 'an attention link' })
-                    .allTextContents()
-                ).map((name) => name.trim())
-              )
-            : region
-                .getByRole('link', { name: 'Inspect request' })
-                .evaluateAll((links) => links.map((link) => link.getAttribute('href') ?? '')),
-      });
-      notes.push(`${viewport.name} notification: page 2 appended`);
-      await shot(`${viewport.name}-notification-list`);
-    }
-  });
 
   await check('toast', async () => {
     // The local fixture does not publish a goal or task handoff. The design
@@ -736,90 +699,6 @@ async function seedConversationAndKnowledge(client: CoreClient) {
   return { workspaceId: workspace.id, threadId };
 }
 
-async function seedNotifications(client: CoreClient, workspaceId: string) {
-  const host = stack?.host;
-  if (!host) throw new Error('The server stack prepared no stand-in Host.');
-  host.worker = async (turn) => {
-    await turn.start();
-    toolResult(
-      await turn.tool('openkit-work', 'work_input_request', {
-        requestId: randomUUID(),
-        prompt: 'Which summary tone should the Worker use?',
-        questions: [
-          {
-            id: 'tone',
-            header: 'Tone',
-            question: 'Which summary tone should the Worker use?',
-            options: null,
-            isOther: false,
-            isSecret: false,
-          },
-        ],
-      })
-    );
-    turn.say('The work is done.');
-    accepted(await turn.finish());
-  };
-  const threads = await Promise.all(
-    ['Notice one', 'Notice two', 'Notice three'].map((name) =>
-      client.operations['thread.create']({
-        workspaceId,
-        name,
-        visibility: 'workspace',
-        requestId: randomUUID(),
-      })
-    )
-  );
-  // These Turns share a Workspace submit scope. Join each original Turn and its
-  // exact delivery before starting the next, under a single fixture deadline.
-  const deadline = performance.now() + 60_000;
-  for (const thread of threads) {
-    const turn = await client.operations['turn.start']({
-      workspaceId,
-      threadId: thread.id,
-      agentId: 'agent_codex_host',
-      modelId: 'smart',
-      input: 'Raise a Worker question for the notification page.',
-    });
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) throw new Error('Notification fixture exceeded its seed deadline.');
-    await expect
-      .poll(
-        async () => {
-          const current = await client.operations['turn.read']({
-            workspaceId,
-            threadId: thread.id,
-            turnId: turn.id,
-          });
-          if (current.status !== 'completed') return current.status;
-          const listed = await client.operations['notification.list']({ limit: 50 });
-          return listed.items.some(
-            ({ source }) =>
-              source.workspaceId === workspaceId &&
-              source.threadId === thread.id &&
-              source.kind === 'user-input-request'
-          )
-            ? 'delivered'
-            : 'completed without a notification';
-        },
-        { timeout: remaining, message: `Notification fixture did not settle ${thread.name}.` }
-      )
-      .toBe('delivered');
-  }
-  const first = await client.operations['notification.list']({ limit: 2 });
-  expect(first.items).toHaveLength(2);
-  expect(first.nextCursor, 'Notification fixture has no second page.').toBeTruthy();
-  const second = await client.operations['notification.list']({
-    limit: 2,
-    cursor: first.nextCursor!,
-  });
-  expect(second.items).toHaveLength(1);
-  expect(second.nextCursor ?? null).toBeNull();
-  expect([...first.items, ...second.items].map(({ source }) => source.threadId).sort()).toEqual(
-    threads.map(({ id }) => id).sort()
-  );
-}
-
 function knowledgePage(workspaceId: string, title: string): string {
   return [
     '---',
@@ -889,14 +768,4 @@ async function proveContinuation(
   expect(after.length).toBeGreaterThan(before.length);
   expect(new Set(after).size).toBe(after.length);
   for (const name of before) expect(after).toContain(name);
-}
-
-/** Keeps repeated sentences distinct so one clock second does not collapse two rows. */
-function distinctLabels(labels: string[]): string[] {
-  const seen = new Map<string, number>();
-  return labels.map((label) => {
-    const count = (seen.get(label) ?? 0) + 1;
-    seen.set(label, count);
-    return count === 1 ? label : `${label} (${count})`;
-  });
 }

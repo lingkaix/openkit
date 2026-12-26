@@ -205,62 +205,6 @@ export const OPERATION_METADATA = deepFreeze({
   'channel.connection-update': channelWrite,
   'channel.connection-retry': channelWrite,
   'channel.connection-remove': channelWrite,
-  'channel.discord.status': {
-    binding: 'json',
-    scope: {
-      kind: 'user',
-    },
-    mutating: false,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'channel',
-      group: 'channel',
-    },
-  },
-  'channel.discord.pair': {
-    binding: 'json',
-    scope: {
-      kind: 'user',
-    },
-    mutating: true,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'channel',
-      group: 'channel',
-    },
-  },
-  'notification.list': {
-    binding: 'json',
-    scope: {
-      kind: 'user',
-    },
-    mutating: false,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'notification',
-      group: 'notification',
-    },
-  },
-  'notification.send': {
-    binding: 'json',
-    scope: {
-      kind: 'user',
-    },
-    mutating: true,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'notification',
-      group: 'notification',
-    },
-  },
   'runtime.agent-environment-read': {
     binding: 'json',
     scope: {
@@ -5956,9 +5900,6 @@ export const NON_API_EXPOSURE_METADATA = deepFreeze({
   },
   'ALL /mcp': {
     exposure: { kind: 'independent', owner: 'mcp' },
-  },
-  'POST /api/channels/discord/interactions': {
-    exposure: { kind: 'switchable', owner: 'discord', group: 'discord' },
   },
   // The Tools of a Worker.
   'POST /capabilities/mcp/:serverId': {

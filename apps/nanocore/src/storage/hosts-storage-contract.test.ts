@@ -177,9 +177,7 @@ describe('Hosts shared off-Main storage contract', () => {
       channel: 'nanohost-transport',
       source: 'contract-test',
     });
-    expect(verified.kind === 'record' && verified.record?.lastUsedChannel).toBe(
-      'nanohost-transport'
-    );
+    expect(verified.kind === 'record' && verified.record?.lastUsedEntry).toBe('nanohost-transport');
     const wrongVerify = await mutateNanoHostTransportOffMain(dataRoot, {
       kind: 'verify',
       tokenHash: hashOpenKitAccessTokenSecret(createOpenKitAccessTokenSecret()),

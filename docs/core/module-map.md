@@ -40,7 +40,6 @@ A running NanoCore is a list of owner modules. `apps/nanocore/src/composition/mo
 | `supply` | The catalog of Skills, tool servers and plugins | `catalog/` |
 | `agents` | The Agents that can work, and whether they are ready | `agents/` |
 | `light-apps` | Light Apps and the Actions that they export | `generative-kernel/`, `generative-ui/`, `action-operations.ts` |
-| `channels` | Outside conversations and notifications | `channels/`, `notifications/` |
 | `evaluation` | Candidate sets and human judgements | `evaluation/` |
 | `config` | Authored configuration and its safe reload | `config/` |
 | `diagnostics` | What an administrator can see about the state of the server | `diagnostics/` |

@@ -452,18 +452,6 @@ export const SURFACES: Surface[] = [
     board: '10',
     wp: 'WP-7',
   },
-
-  // Current-user channel settings.
-  {
-    id: 'channels',
-    title: 'Channels',
-    path: '/settings/channels',
-    tier: 'A',
-    nav: 'settings-user',
-    icon: 'chat',
-    board: '16',
-    wp: 'WP-8',
-  },
 ];
 
 /** Look up a surface by id. */

@@ -3,7 +3,6 @@ import {
   AuthenticationSessionIdSchema,
   LaunchIdSchema,
   NanoHostTransportTokenIdSchema,
-  RequestIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
@@ -41,13 +40,6 @@ export const InboundCredentialRecordSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
-      kind: z.literal('discord-pairing'),
-      id: RequestIdSchema,
-      issuedAt: z.string().datetime(),
-    })
-    .strict(),
-  z
-    .object({
       kind: z.literal('worker-run'),
       id: TurnIdSchema,
       workspaceId: WorkspaceIdSchema,
@@ -71,13 +63,7 @@ export const InboundCredentialRecordSchema = z.discriminatedUnion('kind', [
 /** A selector identifies one original owner; it never carries credential material. */
 export const RevokeInboundCredentialRequestSchema = z
   .object({
-    kind: z.enum([
-      'access-token',
-      'auth-session',
-      'discord-pairing',
-      'worker-run',
-      'nanohost-transport',
-    ]),
+    kind: z.enum(['access-token', 'auth-session', 'worker-run', 'nanohost-transport']),
     id: z.string().min(1).max(256),
   })
   .strict()
@@ -87,11 +73,9 @@ export const RevokeInboundCredentialRequestSchema = z
         ? AccessTokenIdSchema
         : value.kind === 'auth-session'
           ? AuthenticationSessionIdSchema
-          : value.kind === 'discord-pairing'
-            ? RequestIdSchema
-            : value.kind === 'worker-run'
-              ? TurnIdSchema
-              : NanoHostTransportTokenIdSchema;
+          : value.kind === 'worker-run'
+            ? TurnIdSchema
+            : NanoHostTransportTokenIdSchema;
     if (!schema.safeParse(value.id).success)
       context.addIssue({
         code: 'custom',
