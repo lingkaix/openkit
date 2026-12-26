@@ -1489,7 +1489,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     ).toEqual([]);
   });
 
-  it('enforces a stored vault.admin restriction on Server and on Workspace across Vault lists, grant requests, and grant issuance while keeping personal Login consent for unrestricted members', async () => {
+  it('enforces a stored vault.admin restriction on Server and on Workspace across Vault lists, grant requests, and grant issuance while keeping personal Login sharing for unrestricted members', async () => {
     // A-POL-36, A-POL-39, A-VLT-8
     const dataRoot = await copyRoot(seed.team.dataRoot);
     const { workspaceId, administrator, owner, member } = seed.team;
@@ -1548,11 +1548,49 @@ describe('Server Policy restricts named Users across credentials and contexts', 
 
     const lists = ['vault.reference-list', 'vault.grant-list'] as const;
 
-    // Unrestricted plain member reads the Vault lists and consents to their own personal Login.
+    // Unrestricted plain member reads the Vault lists and shares their own personal Login.
     for (const op of lists) {
       expect((await core.call(op, { workspaceId }, member.session)).status, op).toBe(200);
     }
+    const sharedLogin = ok(
+      await core.call(
+        'vault.share-create',
+        {
+          workspaceId,
+          referenceId: loginRefId,
+          audience: 'own-work',
+          workersMayHold: true,
+        },
+        member.session
+      )
+    );
+    expect(sharedLogin.shareId).toEqual(expect.any(String));
+    const loginShareId = sharedLogin.shareId as string;
+    const loginTerms = {
+      referenceId: loginRefId,
+      ownerScope: 'workspace' as const,
+      lifetime: 'workspace' as const,
+      injectionPath: 'runtime-token' as const,
+      shareId: loginShareId,
+    };
     const consentThread = await openThread('Member login consent');
+    const withoutShare = await core.call(
+      'vault.grant-request',
+      {
+        workspaceId,
+        threadId: consentThread,
+        requestId: randomUUID(),
+        terms: {
+          referenceId: loginRefId,
+          ownerScope: 'workspace',
+          lifetime: 'workspace',
+          injectionPath: 'runtime-token',
+        },
+      },
+      member.session,
+      randomUUID()
+    );
+    expect(withoutShare.status, withoutShare.raw).toBeGreaterThanOrEqual(400);
     const consentRequestId = randomUUID();
     const consentReq = ok(
       await core.call(
@@ -1561,17 +1599,25 @@ describe('Server Policy restricts named Users across credentials and contexts', 
           workspaceId,
           threadId: consentThread,
           requestId: consentRequestId,
-          terms: {
-            referenceId: loginRefId,
-            ownerScope: 'workspace',
-            lifetime: 'workspace',
-            injectionPath: 'runtime-token',
-          },
+          terms: loginTerms,
         },
         member.session,
         consentRequestId
       )
     );
+    const memberApproval = await core.call(
+      'approval.respond',
+      {
+        workspaceId,
+        threadId: consentThread,
+        turnId: consentReq.raisingTurnId,
+        approvalRequestId: consentReq.approvalRequestId,
+        decision: 'granted',
+      },
+      member.session,
+      randomUUID()
+    );
+    expect(memberApproval.status, memberApproval.raw).toBe(403);
     ok(
       await core.call(
         'approval.respond',
@@ -1582,7 +1628,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
           approvalRequestId: consentReq.approvalRequestId,
           decision: 'granted',
         },
-        member.session,
+        administrator.session,
         randomUUID()
       )
     );
@@ -1594,7 +1640,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
           threadId: consentThread,
           approvalRequestId: consentReq.approvalRequestId,
         },
-        member.session
+        administrator.session
       )
     );
     expect(issuedConsent.grantId).toBeTruthy();
@@ -1610,12 +1656,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
             workspaceId,
             threadId,
             requestId,
-            terms: {
-              referenceId: loginRefId,
-              ownerScope: 'workspace',
-              lifetime: 'workspace',
-              injectionPath: 'runtime-token',
-            },
+            terms: loginTerms,
           },
           member.session,
           requestId
@@ -1631,7 +1672,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
             approvalRequestId: requested.approvalRequestId,
             decision: 'granted',
           },
-          member.session,
+          administrator.session,
           randomUUID()
         )
       );
@@ -1674,12 +1715,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
           workspaceId,
           threadId: requestThread,
           requestId: randomUUID(),
-          terms: {
-            referenceId: loginRefId,
-            ownerScope: 'workspace',
-            lifetime: 'workspace',
-            injectionPath: 'runtime-token',
-          },
+          terms: loginTerms,
         },
         member.session,
         randomUUID()
