@@ -651,6 +651,11 @@ describe('whole-deployment restore preserves access endings', () => {
         status: 'invoked',
         ownerSymbol: 'disableCatalogToolsOnRestore',
       },
+      'Vault history': {
+        status: 'documented-exception',
+        reason:
+          'Vault restore reconciliation lands separately; restore output warns that backup credentials remain as backed up.',
+      },
     };
     const endingsSource = await readFile(
       join(SRC_ROOT, 'storage', 'data-root-restore-endings.ts'),
