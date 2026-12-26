@@ -4,8 +4,8 @@ id: vault_owner_values
 date: "2026-12-26"
 level: L2
 decider: Engineer
-ruling: "ENG-SIGNOFF-VAULT-CHANNEL-1225 and ENG-VAULT-TEXTS-YES-1226, 2026-12-26"
-discussion: "Owner storage, withdrawal and stored format review of 2026-12-26"
+ruling: "ENG-FORMAT-GRANT-020-1224 (QUALITY-LEAD stored-format YES; REVIEW-HOST-DATA-QUALITY independent GPT review YES at 2decb0e847), ENG-SIGNOFF-VAULT-CHANNEL-1225 and ENG-VAULT-TEXTS-YES-1226, 2026-12-26"
+discussion: "Owner storage, withdrawal and stored format review of 2026-12-26 (review-vault-design-final-1225.md, evidence-vault-values-1226.md)"
 supersedes: "vault_commit_decides for separate material storage, publication and settlement"
 ---
 

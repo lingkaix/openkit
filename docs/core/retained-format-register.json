@@ -178,7 +178,7 @@
       "predecessorLocation": "Core/User/Workspace SQLite: `vault_material`",
       "predecessorOwner": "docs/core/vault.md",
       "class": "canonical encrypted secret",
-      "versionMarkerOrIdentity": "J(owner), format_version 1. One reference_id and material_version, a 12-byte nonce and AES-256-GCM ciphertext with its tag, both binary, and created_at.",
+      "versionMarkerOrIdentity": "J(owner), format_version 1. One reference_id and material_version, a 12-byte nonce and AES-256-GCM ciphertext with its tag, both binary, and created_at. The ciphertext carries JSON {v:1, fields:[{id, value or base64}]}, with one field \"value\" until several fields are supported.",
       "readerBoundary": "C/storage/schema/vault-material.ts defines the stored form. Restore keeps the identity, owner, version, ending and encrypted bytes unchanged. Only Vault opens a value. The one-way reader in C/vault/legacy-vault.ts checks the previous header and exact owner, locator and version. A missing entry, a failed authentication or an entry for another owner or version leaves the item unbound and ends its grants. A disagreement about the locator or publication state keeps the item active and listed, closed to use until the value is replaced or the disagreement is resolved. After the owner commits, the material row takes precedence over any remaining entry.",
       "fixtureSources": "C/storage/vault-owner-upgrade.contract.test.ts; C/storage/vault-values-move-on-unlock.contract.test.ts; C/storage/vault-one-transaction-per-secret.contract.test.ts",
       "gapOrLimit": "Whole deployment backups retain encrypted values, never the master key. Workspace copies, exports and derived indexes omit values. Withdrawal or owner deletion removes the value."
