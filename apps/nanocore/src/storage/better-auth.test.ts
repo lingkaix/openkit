@@ -824,4 +824,160 @@ describe('createBetterAuth', () => {
       rmSync(dataRoot, { recursive: true, force: true });
     }
   });
+
+  it('serves fresh sources when a route table is full, keeps over-limit sources blocked, isolates session checks from floods on other routes, and preserves the per-account password-change limit', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-better-auth-pool-'));
+    const coreDb = openCoreDb(dataRoot);
+    try {
+      applyMigrations(coreDb);
+      const issue = (await ensureServerBootstrapTokenForStartup(coreDb))!;
+      const owner = await consumeServerBootstrapToken(coreDb, {
+        token: issue.token,
+        ownerUserId: allocateEntityId('usr'),
+        displayName: 'Pool Owner',
+        email: 'pool-owner@example.test',
+        password: 'pool-owner-password-2026',
+        tokenExpiresAt: '2999-01-01T00:00:00.000Z',
+      });
+      expect(owner.status).toBe('consumed');
+
+      const baseURL = 'http://127.0.0.1:3000';
+      const auth = createBetterAuth(coreDb, {
+        mode: 'server',
+        env: {
+          BETTER_AUTH_SECRET: randomBytes(32).toString('hex'),
+          BETTER_AUTH_URL: baseURL,
+        },
+        openKitConfig: {
+          auth: { signup: { enabled: false }, trustedProxyHops: 1 },
+        },
+        maxRouteEntries: 4,
+      });
+      const sendFrom = (
+        source: string,
+        path: string,
+        method: 'GET' | 'POST',
+        body?: Record<string, unknown>,
+        cookie?: string
+      ) =>
+        auth.handler(
+          new Request(`${baseURL}${path}`, {
+            method,
+            headers: {
+              'x-forwarded-for': source,
+              ...(body ? { 'content-type': 'application/json' } : {}),
+              ...(cookie ? { cookie } : {}),
+            },
+            ...(body ? { body: JSON.stringify(body) } : {}),
+          }),
+          '127.0.0.1'
+        );
+
+      // Sign in the owner to obtain a verified session cookie.
+      const signedIn = await sendFrom('198.51.100.1', '/api/auth/sign-in/email', 'POST', {
+        email: 'pool-owner@example.test',
+        password: 'pool-owner-password-2026',
+      });
+      expect(signedIn.status).toBe(200);
+      const sessionCookie = signedIn.headers
+        .getSetCookie()
+        .map((part) => part.split(';')[0])
+        .join('; ');
+
+      // 1. Saturate one source on /sign-up/email (50/15m), then flood past maxRouteEntries (4) with
+      // distinct IPv6 sources: the over-limit source stays blocked while new sources are served.
+      const saturatedSource = '2001:db8::1';
+      for (let i = 1; i <= 50; i += 1) {
+        const res = await sendFrom(saturatedSource, '/api/auth/sign-up/email', 'POST', {
+          email: `sat-${i}@example.invalid`,
+          name: 'Saturated',
+          password: 'short',
+        });
+        expect(res.status).not.toBe(429);
+      }
+      expect(
+        (
+          await sendFrom(saturatedSource, '/api/auth/sign-up/email', 'POST', {
+            email: 'sat-51@example.invalid',
+            name: 'Saturated',
+            password: 'short',
+          })
+        ).status
+      ).toBe(429);
+
+      for (let i = 2; i <= 15; i += 1) {
+        const flood = await sendFrom(
+          `2001:db8::${i.toString(16)}`,
+          '/api/auth/sign-up/email',
+          'POST',
+          {
+            email: `flood-${i}@example.invalid`,
+            name: 'Flood',
+            password: 'short',
+          }
+        );
+        expect(flood.status, `fresh source ${i} should be served despite small table`).not.toBe(
+          429
+        );
+      }
+      // Saturated source cannot free itself via its own requests or other-source flood entries.
+      expect(
+        (
+          await sendFrom(saturatedSource, '/api/auth/sign-up/email', 'POST', {
+            email: 'sat-after-flood@example.invalid',
+            name: 'Saturated',
+            password: 'short',
+          })
+        ).status
+      ).toBe(429);
+
+      // 2. Flooding /sign-up/email and unknown routes does not block /get-session for fresh or active sources.
+      for (let i = 1; i <= 12; i += 1) {
+        await sendFrom(`2001:db8:1::${i.toString(16)}`, `/api/auth/unknown-route-${i}`, 'GET');
+      }
+      for (let i = 1; i <= 8; i += 1) {
+        const sessionRes = await sendFrom(
+          `2001:db8:2::${i.toString(16)}`,
+          '/api/auth/get-session',
+          'GET',
+          undefined,
+          sessionCookie
+        );
+        expect(sessionRes.status, `session check from fresh source ${i}`).toBe(200);
+      }
+
+      // 3. Even when /change-password's source table (maxRouteEntries = 4) rolls over across 11
+      // distinct sources, the per-account 10/15m limit still refuses the 11th attempt.
+      for (let attempt = 1; attempt <= 10; attempt += 1) {
+        const res = await sendFrom(
+          `2001:db8:3::${attempt.toString(16)}`,
+          '/api/auth/change-password',
+          'POST',
+          {
+            currentPassword: 'wrong-pool-password',
+            newPassword: 'fresh-pool-password-2026',
+            revokeOtherSessions: false,
+          },
+          sessionCookie
+        );
+        expect(res.status, `account attempt ${attempt} should reach password check`).toBe(400);
+      }
+      const eleventh = await sendFrom(
+        '2001:db8:3::b',
+        '/api/auth/change-password',
+        'POST',
+        {
+          currentPassword: 'pool-owner-password-2026',
+          newPassword: 'fresh-pool-password-2026',
+          revokeOtherSessions: false,
+        },
+        sessionCookie
+      );
+      expect(eleventh.status).toBe(429);
+    } finally {
+      coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
 });

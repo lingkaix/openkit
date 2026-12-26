@@ -99,6 +99,8 @@ interface CreateBetterAuthOptions {
   currentOpenKitConfig?: () => OpenKitConfig;
   /** Ensures product-owned personal scope before an active user's new session is recorded. */
   onActiveUserSession?: (userId: string) => Promise<void>;
+  /** Optional per-route source table bound (defaults to 10,000 entries per route pool). */
+  maxRouteEntries?: number;
 }
 
 type AuthFacade = Pick<ReturnType<typeof createSdk>, 'api' | 'options' | '$context'> &
@@ -121,7 +123,7 @@ export function createBetterAuth(
   const config = options.openKitConfig ?? {};
   const secret = resolveBetterAuthSecret(env, mode);
   const override = env.BETTER_AUTH_URL;
-  const limiter = createSignInLimiter(coreDb);
+  const limiter = createSignInLimiter(coreDb, { maxRouteEntries: options.maxRouteEntries });
   // Bind settings are process-owned even when a reload requests another listener.
   const bindHost = resolveBindHost(env, mode, config);
   const reachableHost = bindHost === '0.0.0.0' ? '127.0.0.1' : bindHost === '::' ? '::1' : bindHost;

@@ -44,7 +44,14 @@ export function signInSource(
 
 type Bucket = { startedAt: number; attempts: number; failures: number; published: boolean };
 type KindBuckets = { accounts: Map<string, Bucket>; sources: Map<string, Bucket> };
-type RouteBucket = { startedAt: number; expiresAt: number; count: number };
+type RoutePoolName =
+  | 'get-session'
+  | 'sign-in'
+  | 'change-password'
+  | 'sign-up'
+  | 'registration-complete'
+  | 'other';
+type RouteBucket = { startedAt: number; expiresAt: number; count: number; max: number };
 
 /** Fixed-window route storage contract consumed by Better Auth's rate limiter. */
 export interface AuthRouteRateLimitStorage {
@@ -54,13 +61,41 @@ export interface AuthRouteRateLimitStorage {
   ): Promise<{ allowed: boolean; retryAfter: number | null }>;
 }
 
+/** Optional limiter bounds for testing saturation and eviction behaviour. */
+export interface SignInLimiterOptions {
+  /** Maximum tracked source entries per route pool (defaults to 10,000). */
+  readonly maxRouteEntries?: number | undefined;
+}
+
+function routePoolForKey(key: string): RoutePoolName {
+  const sep = key.indexOf('|');
+  const path = sep >= 0 ? key.slice(sep + 1) : '';
+  if (path === '/get-session') return 'get-session';
+  if (path === '/change-password') return 'change-password';
+  if (path === '/registration/complete') return 'registration-complete';
+  if (path === '/sign-in' || path.startsWith('/sign-in/')) return 'sign-in';
+  if (path === '/sign-up' || path.startsWith('/sign-up/')) return 'sign-up';
+  return 'other';
+}
+
 /** Complements the SDK's source limiter with fixed-window route storage, per-account admission, and native threshold Audit. */
-export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
+export function createSignInLimiter(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  options: SignInLimiterOptions = {}
+) {
+  const maxRouteEntries = Math.max(1, Math.floor(options.maxRouteEntries ?? 10_000));
   const kinds: Record<AuthAttemptKind, KindBuckets> = {
     'sign-in': { accounts: new Map(), sources: new Map() },
     'change-password': { accounts: new Map(), sources: new Map() },
   };
-  const routes = new Map<string, RouteBucket>();
+  const routePools: Record<RoutePoolName, Map<string, RouteBucket>> = {
+    'get-session': new Map(),
+    'sign-in': new Map(),
+    'change-password': new Map(),
+    'sign-up': new Map(),
+    'registration-complete': new Map(),
+    other: new Map(),
+  };
   const bucket = (entries: Map<string, Bucket>, key: string): Bucket | null => {
     const now = Date.now();
     const current = entries.get(key);
@@ -77,12 +112,13 @@ export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
     return next;
   };
   const routeStorage: AuthRouteRateLimitStorage = {
-    /** Fixed-window counter anchored at window start so steady traffic below the stated rate never stalls. */
+    /** Fixed-window counter per route pool; never refuses a fresh source when full and keeps over-limit sources blocked across floods. */
     async consume(key, rule) {
       const now = Date.now();
       const windowSeconds = Math.max(1, Math.ceil(rule.window));
       const windowMs = windowSeconds * 1000;
-      const current = routes.get(key);
+      const pool = routePools[routePoolForKey(key)];
+      const current = pool.get(key);
       if (current && now >= current.startedAt && now - current.startedAt < windowMs) {
         if (current.count >= rule.max) {
           return {
@@ -91,21 +127,33 @@ export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
           };
         }
         current.count++;
+        current.max = rule.max;
         current.expiresAt = Math.max(current.expiresAt, current.startedAt + windowMs);
         return { allowed: true, retryAfter: null };
       }
-      if (routes.size >= 10_000) {
-        for (const [id, entry] of routes)
-          if (now < entry.startedAt || now >= entry.expiresAt) routes.delete(id);
-        // Saturation refuses new keys rather than evicting a live source's rate limit.
-        if (routes.size >= 10_000 && !current) {
-          return { allowed: false, retryAfter: windowSeconds };
-        }
-      }
+      if (current) pool.delete(key);
       if (rule.max <= 0) {
         return { allowed: false, retryAfter: windowSeconds };
       }
-      routes.set(key, { startedAt: now, expiresAt: now + windowMs, count: 1 });
+      if (pool.size >= maxRouteEntries) {
+        let firstLive: string | undefined;
+        for (const [id, entry] of pool) {
+          if (now < entry.startedAt || now >= entry.expiresAt) {
+            pool.delete(id);
+            if (pool.size < maxRouteEntries) break;
+            continue;
+          }
+          if (firstLive === undefined) firstLive = id;
+          if (entry.count < entry.max) {
+            pool.delete(id);
+            break;
+          }
+        }
+        if (pool.size >= maxRouteEntries && firstLive !== undefined) {
+          pool.delete(firstLive);
+        }
+      }
+      pool.set(key, { startedAt: now, expiresAt: now + windowMs, count: 1, max: rule.max });
       return { allowed: true, retryAfter: null };
     },
   };
