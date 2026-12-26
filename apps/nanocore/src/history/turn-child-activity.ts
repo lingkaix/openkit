@@ -15,25 +15,32 @@ export function readChildActivity(
   ended: boolean,
   partial: boolean
 ): ChildActivity {
-  // The sequence starts at one. Keep the boundary row even if unrelated so reaching the limit is visible.
-  const limit = TURN_OBSERVATION_LIMITS.units;
+  // Filter after validation. Even a row with no readable observer or kind is a gap.
   const rows = tx.all<{ sequence: number; record_json: string }>(
     `SELECT sequence, record_json FROM control_work_observations
-     WHERE turn_id = ? AND sequence <= ? AND (sequence = ? OR (
-       json_extract(record_json, '$.obs') = 'worker-shim'
-       AND json_extract(record_json, '$.type') = 'runtime.observed'
-       AND json_extract(record_json, '$.payload.fact.kind') IN ('coverage', 'origin')
-     )) ORDER BY sequence`,
+     WHERE turn_id = ? AND sequence <= ? ORDER BY sequence`,
     turnId,
-    limit,
-    limit
+    TURN_OBSERVATION_LIMITS.units
   );
+  // Sequence starts at one. A missing row or the read bound leaves the count incomplete.
+  const last = rows.at(-1)?.sequence ?? 0;
+  if (last !== rows.length || last === TURN_OBSERVATION_LIMITS.units) partial = true;
   const origins = new Map<string, Child>();
   let marker: 'collecting' | 'off' | undefined;
   let unsupported = false;
   for (const row of rows) {
-    if (row.sequence === limit) partial = true;
-    const record = StoredTurnObservationSchema.parse(JSON.parse(row.record_json));
+    let value: unknown;
+    try {
+      value = JSON.parse(row.record_json);
+    } catch {
+      partial = true;
+      continue;
+    }
+    const record = StoredTurnObservationSchema.safeParse(value).data;
+    if (!record || record.turnId !== turnId || record.seq !== row.sequence) {
+      partial = true;
+      continue;
+    }
     if (record.obs !== 'worker-shim' || record.type !== 'runtime.observed') continue;
     const observation = WorkerObservationDataSchema.safeParse(record.payload).data;
     if (!observation) {

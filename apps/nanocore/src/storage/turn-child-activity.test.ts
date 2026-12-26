@@ -3,18 +3,19 @@ import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { WorkerObservationDataSchema } from '@openkit/worker-protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { openThread } from '../history/thread-commands.js';
+import { recordTurnObservation } from '../history/turn-observations.js';
+import { createTurnOperations } from '../history/turn-operations.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createTurn, endTurn } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { createWorkerObservationKeeper } from '../runtime/worker-observations.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   createWorkspaceFixture,
   type WorkspaceFixture,
 } from '../test-support/workspace-fixture.js';
-import { openThread } from './thread-commands.js';
-import { recordTurnObservation } from './turn-observations.js';
-import { createTurnOperations } from './turn-operations.js';
-import { workspaceHistory } from './work-history.js';
-import { createTurn, endTurn } from './work-history-writes.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { openWorkspaceDbBesideCore } from './test-support/databases-beside-core.js';
 
 const owner = 'usr_00000000-0000-7000-8000-000000000001';
 const member = 'usr_00000000-0000-7000-8000-000000000002';
@@ -303,4 +304,44 @@ it('allows a child without reported times and rejects invented identity or text 
   expect(schema.parse(result(observed)).childActivity).toEqual(result(observed).childActivity);
   expect(schema.safeParse(result({ ...observed, name: 'private-name' })).success).toBe(false);
   expect(schema.safeParse(result({ ...observed, prompt: 'private-content' })).success).toBe(false);
+});
+
+// Only the storage fixture can damage a row after normal admission.
+it.each([
+  ['unreadable JSON', "'{'"],
+  ['a missing envelope', "'{}'"],
+  ['a missing timestamp', "json_remove(record_json, '$.ts')"],
+  ['an unsupported version', "json_set(record_json, '$.v', 0)"],
+  ['a missing fact', "json_remove(record_json, '$.payload.fact')"],
+  ['a different Turn', "json_set(record_json, '$.turnId', 'other')"],
+  ['a different sequence', "json_set(record_json, '$.seq', 8)"],
+])('keeps the Turn and observed children when a row has %s', async (_, damage) => {
+  const w = await worker();
+  await w.coverage('collecting');
+  await w.origin('damaged', 'running', 'root');
+  await w.origin('healthy', 'failed', 'root');
+  expect(await w.read()).toMatchObject({
+    reporting: 'complete',
+    counts: { running: 1, failed: 1 },
+  });
+
+  const { sqlite } = openWorkspaceDbBesideCore(fixture.dataRoot, fixture.workspaceId);
+  try {
+    if (damage === "'{'") sqlite.pragma('ignore_check_constraints = ON');
+    const change = sqlite
+      .prepare(
+        `UPDATE control_work_observations SET record_json = ${damage}
+       WHERE turn_id = ? AND id = 'worker:obs-2'`
+      )
+      .run(w.turnId);
+    expect(change.changes).toBe(1);
+  } finally {
+    sqlite.close();
+  }
+  expect(await w.read()).toEqual({
+    reporting: 'partial',
+    counts: { running: 0, ended: 0, failed: 1, unknown: 0 },
+    children: [{ state: 'failed', firstObservedAt: time(3), lastObservedAt: time(3) }],
+  });
+  await expect(w.read(member)).rejects.toMatchObject({ code: 'not_found' });
 });
