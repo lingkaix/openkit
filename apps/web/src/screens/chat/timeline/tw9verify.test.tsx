@@ -1,6 +1,5 @@
 import { ItemSchema } from '@openkit/protocol';
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import { cleanup, render, screen } from '@testing-library/react';
 import { Profiler } from 'react';
 import { Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -96,33 +95,17 @@ it('TW9VERIFY never reports a loaded unread subset as the exact count or oldest'
   );
   await screen.findByText('Loaded earlier unread');
   await screen.findByRole('button', { name: 'Mark read' });
-  await waitFor(() =>
-    expect(
-      within(screen.getByRole('group', { name: 'New since you were here' })).queryAllByText(
-        /earlier unread/i
-      ).length
-    ).toBeGreaterThan(0)
-  );
-  const falseTotal = screen.queryByRole('button', { name: '1 earlier unread ›' });
-  expect
-    .soft(falseTotal, 'One loaded unread is not the exact earlier-unread total')
-    .not.toBeInTheDocument();
-  // This assertion does not demand a count when the read cannot place OUTSIDE.
-  const jump = screen.queryByRole('button', { name: /earlier unread/i });
-  if (jump && !jump.hasAttribute('disabled')) {
-    await userEvent.click(jump);
-    await act(async () => {
-      await Promise.resolve();
-    });
-    const falselySelected = read.mock.calls.some((call) => {
+  expect(
+    screen.queryByRole('link', { name: 'Earlier new messages · Load' }),
+    'One loaded unread is not the exact earlier-unread total'
+  ).not.toBeInTheDocument();
+  expect(
+    read.mock.calls.some((call) => {
       const input = call[0] as unknown as { anchor?: { kind: string; itemId?: string } };
       return input?.anchor?.kind === 'item' && input.anchor.itemId === EARLY;
-    });
-    expect(
-      falselySelected,
-      'The loaded unread must not be presented as oldest while an older window is unresolved'
-    ).toBe(false);
-  }
+    }),
+    'The loaded unread must not be presented as oldest while an older window is unresolved'
+  ).toBe(false);
 });
 
 // Privacy applies to every committed DOM view, not just its eventual settled

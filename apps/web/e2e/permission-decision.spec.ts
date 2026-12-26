@@ -57,7 +57,16 @@ test('a person goes from a Tool call to why it was allowed and back, on a deskto
   ]) {
     await page.setViewportSize(viewport);
     await page.goto(run);
-    await page.getByRole('button', { name: 'All activity' }).last().click();
+    if (viewport.width < 800) {
+      await expect(
+        page.getByRole('article').getByText('The work is done.', { exact: true })
+      ).toBeVisible();
+      await page.getByRole('button', { name: 'Timeline view: Summary' }).click();
+      await page.getByRole('menuitem', { name: 'All activity' }).click();
+      await expect(page.getByRole('dialog', { name: 'Steps', exact: true })).toBeVisible();
+    } else {
+      await page.getByRole('button', { name: 'All activity' }).last().click();
+    }
     await page.getByRole('link', { name: 'Allowed by policy' }).click({ timeout: 20_000 });
 
     await expect(

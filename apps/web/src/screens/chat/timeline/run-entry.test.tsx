@@ -61,6 +61,30 @@ function renderFixture(
 }
 
 describe('run entry presentation', () => {
+  it('keeps the request before the work and the progress before the decision at either depth', async () => {
+    const user = userEvent.setup();
+    renderFixture('work');
+    const request = screen.getByText('Check the export dates');
+    const steps = screen.getByRole('button', { name: '105 steps · 6 failed' });
+    const note = screen.getByText('Fifth note');
+    const decision = screen.getByText('Approve the export');
+    const expectBefore = (a: HTMLElement, b: HTMLElement) => {
+      expect(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    };
+    expectBefore(request, steps);
+    expectBefore(steps, note);
+    expectBefore(note, decision);
+    steps.focus();
+    await user.keyboard('{Enter}');
+    const firstCommand = screen.getAllByText('npm test')[0]!;
+    expectBefore(request, firstCommand);
+    expectBefore(firstCommand, decision);
+    expect(steps).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByText('npm test')).not.toBeInTheDocument();
+    expect(decision).toBeVisible();
+  });
+
   it('keeps identifiers out of Work and shows the plan plus three notes', () => {
     renderFixture('work');
     const work = document.querySelector('[data-timeline-lens="work"]');
@@ -97,6 +121,20 @@ describe('run entry presentation', () => {
     expect(fullControl.isConnected).toBe(true);
   });
 
+  it('collapses and reopens steps by keyboard in All activity without hiding the decision', async () => {
+    const user = userEvent.setup();
+    renderFixture('full');
+    const fold = screen.getByRole('button', { name: '105 steps · 6 failed' });
+    fold.focus();
+    await user.keyboard('{Enter}');
+    expect(fold).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText('npm test')).toBeNull();
+    expect(screen.getByText('Approve the export')).toBeVisible();
+    await user.keyboard('{Enter}');
+    expect(fold).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getAllByText('npm test')[0]).toBeVisible();
+  });
+
   it('keeps a preview beside the item it follows', async () => {
     const user = userEvent.setup();
     const fixture = longRunFixture();
@@ -111,6 +149,8 @@ describe('run entry presentation', () => {
         previews: [
           {
             id: 'it-plan',
+            type: 'plan',
+            field: 'json',
             afterItemId: decision.id,
             text: 'plan head',
             truncated: false,
@@ -118,6 +158,8 @@ describe('run entry presentation', () => {
           },
           {
             id: 'it-cut',
+            type: 'assistant-message',
+            field: 'text',
             afterItemId: decision.id,
             text: 'cut head',
             truncated: true,
@@ -142,6 +184,8 @@ describe('run entry presentation', () => {
         previews: [
           {
             id: 'it-out',
+            type: 'command-execution',
+            field: 'output',
             afterItemId: command.id,
             text: 'command head',
             truncated: false,
@@ -171,6 +215,8 @@ describe('run entry presentation', () => {
         previews: [
           {
             id: 'large-preview',
+            type: 'assistant-message',
+            field: 'text',
             afterItemId: decision.id,
             text: large,
             truncated: false,

@@ -216,7 +216,7 @@ function cause(message: string | null | undefined): string | null {
 }
 
 function endedText(turn: NowTurn, now: number): string {
-  const when = elapsed(turn.completedAt ?? turn.startedAt, now);
+  const when = elapsed(turn.completedAt, now);
   const ago = when == null ? null : formatRelativeAge(when);
   const why = cause(turn.errorMessage);
   if (turn.status === 'failed') {
@@ -236,7 +236,7 @@ function endedText(turn: NowTurn, now: number): string {
 
 function hidden(turn: NowTurn | null | undefined, now: number): NowModel {
   if (turn?.status === 'completed') {
-    const finishedAt = turn.completedAt ?? turn.startedAt ?? undefined;
+    const finishedAt = turn.completedAt ?? undefined;
     const age = elapsed(finishedAt, now);
     return {
       kind: 'hidden',
@@ -341,7 +341,7 @@ export function deriveNow(facts: NowFacts): NowModel {
     turn &&
     (turn.status === 'failed' || turn.status === 'interrupted' || turn.status === 'cancelled')
   ) {
-    const age = elapsed(turn.completedAt ?? turn.startedAt, facts.now);
+    const age = elapsed(turn.completedAt, facts.now);
     if (age == null || age <= ENDED_WINDOW_MS)
       return { kind: 'ended', text: endedText(turn, facts.now) };
     return hidden(turn, facts.now);

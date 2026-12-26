@@ -15,12 +15,12 @@ import {
   EmptyState,
   Icon,
   InlineAlert,
+  Menu,
   Modal,
   Skeleton,
   StatusLight,
   submitCurrentComposerDraft,
   TextField,
-  ToggleButton,
 } from '../../primitives';
 import { useSteerController } from '../../primitives/steer-context';
 import { useArtifacts, useArtifactVersion } from '../artifacts/data';
@@ -42,11 +42,8 @@ import {
   useInterruptTurn,
   useRenameThread,
   useSendTurn,
-  useSubmitTurnFeedback,
   useThread,
   useThreadDashboard,
-  useThreadItems,
-  useTurnFeedback,
   useWorkspaces,
 } from './data';
 import { ThreadStream } from './ThreadStream';
@@ -61,13 +58,11 @@ import { selectAgentProfile } from './timeline/profiles';
 import { SendFailure, SendPending } from './timeline/SendState';
 import { ShortcutToggleButton } from './timeline/shortcut-controls';
 import type { LensName } from './timeline/types';
-import { timelineReadAvailable, useTimelineWindow } from './timeline/use-timeline-window';
 import {
   anchorFromSearch,
   provisionalOpeningAnchor,
   type TimelineAnchorRequest,
   timelineJump,
-  turnHasCompletedAnswer,
   wantsMeasuredOpening,
 } from './timeline/window';
 import { composerVoice } from './voice';
@@ -176,11 +171,16 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   ]);
   // Product projection that differs from recovery rewritable: composer liveness follows running only, not pending.
   const activeTurn = dashboard.data?.turns.findLast((turn) => turn.status === 'running');
+  const trigger = activeTurn?.triggerActor;
+  const triggerName =
+    trigger &&
+    dashboard.data?.participants?.find(
+      (actor) => actor.kind === trigger.kind && actor.id === trigger.id
+    )?.displayName;
   // Pending is the open Turn that is not running ("waiting"). It keeps today's 5s
   // items poll. A running Turn stays on the event stream. Terminal Turns do not poll.
   const waitingTurn = dashboard.data?.turns.some((turn) => turn.status === 'pending');
   const client = useCoreClient();
-  const timelineOn = timelineReadAvailable(client);
   const explicitAnchor = anchorFromSearch(location.search);
   const openingProfile = selectAgentProfile({
     entryPath: thread.data?.entryPath,
@@ -216,26 +216,11 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
     !jumpedToLatest.current &&
     settledAnchor === null &&
     wantsMeasuredOpening(openingProfileId);
-  const timelineWindow = useTimelineWindow({
-    workspaceId,
-    threadId,
-    anchor: windowAnchor,
-    enabled: timelineOn,
-    running: Boolean(activeTurn),
-    pending: Boolean(waitingTurn) && !activeTurn,
-  });
   const targets = useConversationTargets(workspaceId, threadId);
   // The skeleton is the first visible paint. Keep the thread mounted so its
   // items observer shares this opening read instead of refetching when the
   // skeleton clears.
   const openingShell = workspaces.isLoading || dashboard.isLoading || targets.isLoading;
-  const items = useThreadItems(
-    workspaceId,
-    threadId,
-    Boolean(waitingTurn) && !activeTurn && !timelineOn,
-    !timelineOn,
-    timelineOn
-  );
   const workerEnvironments = useComposerWorkerEnvironments(workspaceId, threadId);
   const workspaceArtifacts = useArtifacts(workspaceId);
   const send = useSendTurn();
@@ -360,21 +345,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
       state.variables.threadId === threadId &&
       state.variables.turnId === activeTurn?.id
   );
-  const feedbackTurn = dashboard.data?.turns.findLast(
-    (turn) =>
-      // Product projection that differs from sealed terminals: feedback is offered for completed Turns only.
-      turn.status === 'completed' &&
-      (timelineOn
-        ? turnHasCompletedAnswer(timelineWindow.data?.runs ?? [], turn.id)
-        : items.data?.some(
-            (item) =>
-              item.turnId === turn.id &&
-              item.type === 'assistant-message' &&
-              item.status === 'completed'
-          ) === true)
-  );
-  const feedback = useTurnFeedback(workspaceId ?? '', threadId, feedbackTurn?.id ?? null);
-  const submitFeedback = useSubmitTurnFeedback();
   const { failed: disconnected } = useConnection();
   const panelHost = useRef<HTMLDivElement>(null);
   const phone = !usePersistentNavigation();
@@ -385,12 +355,14 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
       : readStoredLens()
   );
   function chooseLens(choice: LensName) {
+    if (phone) {
+      const turnId = dashboard.data?.turns.at(-1)?.id;
+      if (choice === 'full' && turnId) sheets.open('steps', turnId);
+      else if (sheets.stepsTurnId) sheets.close();
+      return;
+    }
     setLens(choice);
     writeStoredLens(choice);
-    if (phone && choice === 'full') {
-      const turnId = dashboard.data?.turns.at(-1)?.id;
-      if (turnId) sheets.open('steps', turnId);
-    }
   }
   const renameButtonRef = useRef<HTMLButtonElement>(null);
 
@@ -416,10 +388,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const failedTurn = latestTurn?.status === 'failed' ? latestTurn : undefined;
   const failedTurnMessage =
     failedTurn?.error?.message ?? (failedTurn ? timelineCopy.runFailed : null);
-  const feedbackOwner =
-    submitFeedback.variables?.workspaceId === workspaceId &&
-    submitFeedback.variables.threadId === threadId &&
-    submitFeedback.variables.turnId === feedbackTurn?.id;
   const taskDefaultTarget =
     mode === 'task'
       ? (targets.data?.targets.find(
@@ -499,18 +467,20 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
       {openingShell ? <Skeleton lines={5} className="m-6" /> : null}
       <div
         hidden={openingShell || undefined}
-        className="@container/thread relative isolate flex h-full"
+        className="@container/thread relative isolate flex h-full min-h-0 min-w-0"
         data-agent-profile={profile.state === 'ready' ? profile.profile.id : 'error'}
       >
-        <div className="flex h-full min-w-0 flex-1 flex-col">
-          <header className="flex items-center gap-3 border-b border-separator px-6 py-3">
+        <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+          <header className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-separator px-3 py-2 sm:px-6">
             <div className="flex min-w-0 flex-1 items-center gap-2">
               {mode === 'task' ? (
                 <span className="shrink-0" title="Task">
                   <Icon name="agents" size="lg" label="Task" />
                 </span>
               ) : null}
-              <h1 className="min-w-0 truncate text-sm font-bold text-fg-strong">{title}</h1>
+              <h1 className="min-w-0 truncate text-base font-bold text-fg-strong" title={title}>
+                {title}
+              </h1>
               {mode === 'task' ? (
                 <PartOfGoal
                   workspaceId={workspaceId}
@@ -570,67 +540,78 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
               ) : null}
               {failedTurn ? <StatusLight tone="negative">Failed</StatusLight> : null}
             </div>
-            {/* The phone header is the title only; the trigger line overlapped its icons at 360 px. */}
             {activeTurn && !phone ? (
-              <p className="min-w-0 shrink truncate text-xs text-fg-muted">
-                Triggered by{' '}
-                {dashboard.data?.participants?.find(
-                  (participant) =>
-                    participant.kind === activeTurn.triggerActor.kind &&
-                    participant.id === activeTurn.triggerActor.id
-                )?.displayName ?? activeTurn.triggerActor.id}
-                {activeTurn.triggerActor.kind === 'user' &&
-                activeTurn.triggerActor.id === dashboard.data?.viewerUserId
-                  ? ' (You)'
-                  : ''}
-              </p>
+              <div className="order-last flex w-full items-center justify-end gap-3 text-xs text-fg-muted">
+                {triggerName ? (
+                  <p className="mr-auto min-w-0 truncate">
+                    Triggered by {triggerName}
+                    {trigger?.kind === 'user' && trigger.id === dashboard.data?.viewerUserId
+                      ? ' (You)'
+                      : ''}
+                  </p>
+                ) : trigger ? (
+                  <details className="mr-auto min-w-0 wrap-anywhere">
+                    <summary className="cursor-pointer">Trigger details</summary>
+                    <p>Triggered by {trigger.id}</p>
+                  </details>
+                ) : null}
+                <p id="stop-consequence">{timelineCopy.stopConsequence}</p>
+                {interruptState?.status === 'pending' ? (
+                  <p id="stop-wait" role="status">
+                    {timelineCopy.stopping} {timelineCopy.waitForStop}
+                  </p>
+                ) : null}
+                <Button
+                  size="sm"
+                  variant="negative"
+                  fillStyle="outline"
+                  isDisabled={!workspaceId || interruptState?.status === 'pending'}
+                  aria-describedby={
+                    interruptState?.status === 'pending' ? 'stop-wait' : 'stop-consequence'
+                  }
+                  onPress={() => {
+                    interrupt.mutate({
+                      workspaceId: workspaceId ?? '',
+                      threadId,
+                      turnId: activeTurn.id,
+                    });
+                  }}
+                >
+                  {timelineCopy.stopRun}
+                </Button>
+              </div>
             ) : null}
             <div className="ml-auto flex items-center gap-2">
-              {activeTurn && !phone ? (
-                <div className="flex flex-col items-end gap-1">
-                  <p id="stop-consequence">{timelineCopy.stopConsequence}</p>
-                  {interruptState?.status === 'pending' ? (
-                    <p id="stop-wait" role="status">
-                      {timelineCopy.stopping} {timelineCopy.waitForStop}
-                    </p>
-                  ) : null}
-                  <Button
-                    size="sm"
-                    variant="negative"
-                    fillStyle="outline"
-                    isDisabled={!workspaceId || interruptState?.status === 'pending'}
-                    aria-describedby={
-                      interruptState?.status === 'pending' ? 'stop-wait' : 'stop-consequence'
-                    }
-                    onPress={() => {
-                      interrupt.mutate({
-                        workspaceId: workspaceId ?? '',
-                        threadId,
-                        turnId: activeTurn.id,
-                      });
-                    }}
-                  >
-                    {timelineCopy.stopRun}
-                  </Button>
-                </div>
-              ) : null}
-              <ActionGroup aria-label={timelineCopy.lensName} size="sm">
-                {(['work', 'full'] as const).map((choice) => (
-                  <ShortcutToggleButton
-                    key={choice}
-                    size="sm"
-                    aria-label={
-                      choice === 'work' ? timelineCopy.lensWorkName : timelineCopy.lensFullName
-                    }
-                    isSelected={lens === choice}
-                    aria-keyshortcuts="Control+Shift+4"
-                    data-timeline-lens-choice={choice}
-                    onPress={() => chooseLens(choice)}
-                  >
-                    {choice === 'work' ? timelineCopy.lensWork : timelineCopy.lensFull}
-                  </ShortcutToggleButton>
-                ))}
-              </ActionGroup>
+              {phone ? (
+                <Menu
+                  icon="view"
+                  label={`${timelineCopy.lensName}: ${sheets.stepsTurnId ? timelineCopy.lensFull : timelineCopy.lensWork}`}
+                  selectedKey={sheets.stepsTurnId ? 'full' : 'work'}
+                  items={[
+                    { id: 'work', label: timelineCopy.lensWork },
+                    { id: 'full', label: timelineCopy.lensFull },
+                  ]}
+                  onAction={(choice) => chooseLens(choice === 'full' ? 'full' : 'work')}
+                />
+              ) : (
+                <ActionGroup aria-label={timelineCopy.lensName} size="sm">
+                  {(['work', 'full'] as const).map((choice) => (
+                    <ShortcutToggleButton
+                      key={choice}
+                      size="sm"
+                      aria-label={
+                        choice === 'work' ? timelineCopy.lensWorkName : timelineCopy.lensFullName
+                      }
+                      isSelected={lens === choice}
+                      aria-keyshortcuts="Control+Shift+4"
+                      data-timeline-lens-choice={choice}
+                      onPress={() => chooseLens(choice)}
+                    >
+                      {choice === 'work' ? timelineCopy.lensWork : timelineCopy.lensFull}
+                    </ShortcutToggleButton>
+                  ))}
+                </ActionGroup>
+              )}
             </div>
           </header>
           {renameDraft ? (
@@ -715,13 +696,11 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
             </div>
           ) : null}
 
-          {phone ? (
-            <div className="bg-layer-1 px-6">
-              <div ref={setChromeHost} className="mx-auto min-h-[3.75rem] w-full max-w-[760px]" />
-            </div>
-          ) : null}
+          <div className="bg-layer-1">
+            <div ref={setChromeHost} className="mx-auto w-full max-w-[760px] px-6" />
+          </div>
           <div className="min-h-0 flex-1 overflow-y-auto" data-timeline-scroll>
-            <div className="mx-auto w-full max-w-[760px] px-6 py-6">
+            <div className="mx-auto w-full max-w-[760px] px-6 pb-4">
               {dashboard.isError && !dashboardAdmitted ? (
                 <InlineAlert
                   message={timelineCopy.protectedEntryFailed}
@@ -793,38 +772,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   chromeHost={chromeHost}
                 />
               )}
-              {feedbackTurn ? (
-                <div className="mt-5 flex flex-col items-end gap-2 border-t border-separator pt-3">
-                  <fieldset className="flex items-center gap-2">
-                    <legend className="text-xs text-fg-muted">Was this helpful?</legend>
-                    {(['good', 'bad'] as const).map((rating) => (
-                      <ToggleButton
-                        key={rating}
-                        size="sm"
-                        isQuiet
-                        isSelected={feedback.data?.rating === rating}
-                        isDisabled={feedbackOwner && submitFeedback.isPending}
-                        onPress={() =>
-                          submitFeedback.mutate({
-                            workspaceId: workspaceId ?? '',
-                            threadId,
-                            turnId: feedbackTurn.id,
-                            rating,
-                          })
-                        }
-                      >
-                        {rating === 'good' ? 'Good' : 'Bad'}
-                      </ToggleButton>
-                    ))}
-                  </fieldset>
-                  {feedbackOwner && submitFeedback.isError ? (
-                    <InlineAlert
-                      message="Couldn't save feedback."
-                      onRetry={() => submitFeedback.mutate(submitFeedback.variables)}
-                    />
-                  ) : null}
-                </div>
-              ) : null}
             </div>
           </div>
 
@@ -833,9 +780,9 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
           <div
             ref={setComposerDock}
             data-composer-dock="true"
-            className="border-t border-separator bg-layer-1 px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+            className="max-h-[50%] shrink-0 overflow-y-auto border-t border-separator bg-layer-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:pt-3"
           >
-            <div className="mx-auto w-full max-w-[760px]">
+            <div className="mx-auto w-full max-w-[760px] px-2 sm:px-6">
               {submission?.status === 'pending' ? <SendPending /> : null}
               {submission?.status === 'error' ? (
                 cancelledRequestId ? (
@@ -888,6 +835,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     workspaces.data?.find((workspace) => workspace.id === workspaceId)?.name
                   }
                   key={JSON.stringify([workspaceId, threadId])}
+                  placeholder={mode === 'task' ? 'Message the worker…' : 'Message the Assistant…'}
                   draftKey={draftKey}
                   initialDraft={
                     submission?.status === 'success'
@@ -946,17 +894,14 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   })}
                   onSubmit={submitConversation}
                   phoneRun={
-                    phone
+                    phone && activeTurn
                       ? {
-                          steerReason: timelineCopy.steerUnavailable,
                           stop: {
                             label: timelineCopy.stopRun,
-                            pending: Boolean(activeTurn) && interruptState?.status === 'pending',
+                            pending: interruptState?.status === 'pending',
                             consequence: timelineCopy.stopConsequence,
                             waitReason: `${timelineCopy.stopping} ${timelineCopy.waitForStop}`,
-                            engaged: Boolean(activeTurn),
                             onStop: () => {
-                              if (!activeTurn) return;
                               interrupt.mutate({
                                 workspaceId: workspaceId ?? '',
                                 threadId,
