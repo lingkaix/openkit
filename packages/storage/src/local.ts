@@ -25,7 +25,6 @@ import {
   type Stats,
   statSync,
   writeFileSync,
-  writeSync,
 } from 'node:fs';
 import fs, {
   chmod,
@@ -260,142 +259,10 @@ async function copyIndependentFile(
   }
 }
 
-/** Publishes exact private metadata create-only, with durable bytes before the directory entry acknowledgement. */
-export async function publishDurableFile(input: {
-  readonly destinationPath: string;
-  readonly bytes: Uint8Array | string;
-  readonly mode?: number;
-}): Promise<{ bytes: number; sha256: string; mode: number }> {
-  const parent = dirname(resolve(input.destinationPath));
-  const directory = await confined(parent, '', true);
-  try {
-    const before = await directory.stat({ bigint: true });
-    const pinned = await descriptorPath(directory);
-    const temporary = join(pinned, `.publish-${randomUUID()}`);
-    const destination = join(pinned, basename(input.destinationPath));
-    const file = await open(temporary, 'wx', 0o600);
-    const bytes =
-      typeof input.bytes === 'string' ? Buffer.from(input.bytes) : Buffer.from(input.bytes);
-    const mode = input.mode ?? 0o600;
-    try {
-      await file.writeFile(bytes);
-      await file.chmod(mode);
-      await file.sync();
-      await verifyBinding(parent, '', `${before.dev}:${before.ino}`, true);
-      // Link only our private copy inside the pinned parent; never a live source or substituted directory.
-      await link(temporary, destination);
-    } finally {
-      await file.close();
-      await unlink(temporary);
-    }
-    await directory.sync();
-    await verifyBinding(parent, '', `${before.dev}:${before.ino}`, true);
-    return {
-      bytes: bytes.length,
-      sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
-      mode,
-    };
-  } finally {
-    await directory.close();
-  }
-}
-
-/** Removes the exact private staged file after its caller has verified and consumed its bytes. */
-export async function removeConsumedStagedFile(path: string): Promise<void> {
-  await unlink(path);
-}
-
-/** Removes the caller's private staged files after a refused decision. */
-export function discardStagedFiles(files: readonly { readonly temporary: string }[]): void {
-  for (const { temporary } of files) {
-    try {
-      removeFileSync(temporary);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-  }
-}
-
-/** Links verified staged bytes create-only and synchronizes every directory changed by preparation or publication. */
-export function linkStagedFiles(
-  files: readonly { readonly temporary: string; readonly path: string }[],
-  preparedDirectories: ReadonlySet<string>
-): void {
-  const directories = new Set(preparedDirectories);
-  for (const { temporary, path } of files) {
-    linkStagedFileCreateOnly(temporary, path);
-    directories.add(dirname(path));
-  }
-  for (const directory of directories) syncCanonicalDirectory(directory);
-}
-
 /** Links an already-synced private file before removing its temporary name. */
 function linkStagedFileCreateOnly(temporaryPath: string, path: string): void {
   linkSync(temporaryPath, path);
   rmSync(temporaryPath);
-}
-
-/** Retires one caller-owned regular-file entry and synchronizes its pinned parent before acknowledging absence. */
-export async function removeDurableFile(input: {
-  readonly destinationPath: string;
-}): Promise<void> {
-  const parent = dirname(resolve(input.destinationPath));
-  const directory = await confined(parent, '', true);
-  try {
-    const before = await directory.stat({ bigint: true });
-    const destination = join(await descriptorPath(directory), basename(input.destinationPath));
-    const entry = await lstat(destination).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') return undefined;
-      throw error;
-    });
-    if (entry && (!entry.isFile() || entry.isSymbolicLink()))
-      throw new Error('Durable removal requires a regular file.');
-    await verifyBinding(parent, '', `${before.dev}:${before.ino}`, true);
-    if (entry) await unlink(destination);
-    // An absent-entry retry still owes the directory sync lost by an earlier unlink.
-    await directory.sync();
-    await verifyBinding(parent, '', `${before.dev}:${before.ino}`, true);
-  } finally {
-    await directory.close();
-  }
-}
-
-/** Reads the identity of a regular file or directory without following its leaf. */
-export async function readCanonicalPathIdentity(path: string): Promise<string | undefined> {
-  const entry = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return undefined;
-    throw error;
-  });
-  if (!entry) return undefined;
-  if (!entry.isFile() && !entry.isDirectory())
-    throw new Error('Canonical path is not a file or directory.');
-  return `${entry.dev}:${entry.ino}`;
-}
-
-/** Removes one identified file or empty directory through its original, pinned parent. */
-export async function removeIdentifiedCanonicalEntry(
-  entry: { readonly path: string; readonly directory: boolean; readonly identity: string },
-  expectedParent: string
-): Promise<void> {
-  const parent = dirname(resolve(entry.path));
-  const directory = await confined(parent, '', true);
-  try {
-    const parentStat = await directory.stat({ bigint: true });
-    if (`${parentStat.dev}:${parentStat.ino}` !== expectedParent)
-      refuse({ status: 'unavailable', reason: 'changed' });
-    const target = join(await descriptorPath(directory), basename(entry.path));
-    const child = await lstat(target, { bigint: true });
-    if (
-      `${child.dev}:${child.ino}` !== entry.identity ||
-      (entry.directory ? !child.isDirectory() : !child.isFile() || child.nlink !== 1n)
-    )
-      refuse({ status: 'unavailable', reason: 'changed' });
-    await verifyBinding(parent, '', expectedParent, true);
-    if (entry.directory) await rmdir(target);
-    else await unlink(target);
-  } finally {
-    await directory.close();
-  }
 }
 
 /** Existing caller-held metadata for one already-verified regular file. */
@@ -439,91 +306,6 @@ export async function syncVerifiedFile(
     await assertVerifiedFile(file, input);
   } finally {
     await file.close();
-  }
-}
-
-/** Changes only the exact admitted file's mode; publication authority remains with its caller. */
-export async function changeVerifiedFileMode(
-  input: VerifiedFileProof & {
-    readonly path: string;
-    readonly mode: number;
-  }
-): Promise<void> {
-  const parent = dirname(resolve(input.path));
-  const name = basename(input.path);
-  const file = await confined(parent, name);
-  try {
-    await assertVerifiedFile(file, input);
-    await verifyBinding(parent, name, input.expectedIdentity);
-    await file.chmod(input.mode);
-    const changed = {
-      ...input,
-      expectedCtimeMs: (await file.stat()).ctimeMs,
-      expectedMode: input.mode,
-    };
-    await assertVerifiedFile(file, changed);
-    await verifyBinding(parent, name, input.expectedIdentity);
-    await assertVerifiedFile(file, changed);
-  } finally {
-    await file.close();
-  }
-}
-
-/** Replaces one exact same-directory file with its caller-verified candidate, then commits the entry. */
-export async function publishVerifiedFileReplacement(
-  input: Omit<VerifiedFileProof, 'expectedIdentity'> & {
-    readonly sourcePath: string;
-    readonly destinationPath: string;
-    readonly sourceIdentity: string;
-    readonly destinationIdentity: string;
-    readonly mode: number;
-  }
-): Promise<void> {
-  const parent = dirname(resolve(input.sourcePath));
-  if (
-    parent !== dirname(resolve(input.destinationPath)) ||
-    basename(input.sourcePath) === basename(input.destinationPath)
-  )
-    throw new Error('File replacement requires distinct entries in the same directory.');
-  const directory = await confined(parent, '', true);
-  let source: FileHandle | undefined;
-  let destination: FileHandle | undefined;
-  try {
-    const originalParent = await directory.stat({ bigint: true });
-    const sourceName = basename(input.sourcePath);
-    const destinationName = basename(input.destinationPath);
-    source = await confined(parent, sourceName);
-    destination = await confined(parent, destinationName);
-    const expected = { ...input, expectedIdentity: input.sourceIdentity };
-    await assertVerifiedFile(source, expected);
-    const previous = await destination.stat({ bigint: true });
-    if (!previous.isFile() || previous.nlink !== 1n)
-      throw new Error('Replacement destination is not an admitted regular file.');
-    await verifyBinding(parent, sourceName, input.sourceIdentity);
-    await verifyBinding(parent, destinationName, input.destinationIdentity);
-    await verifyBinding(parent, '', `${originalParent.dev}:${originalParent.ino}`, true);
-    await assertVerifiedFile(source, expected);
-    await source.chmod(input.mode);
-    const changed = {
-      ...expected,
-      expectedCtimeMs: (await source.stat()).ctimeMs,
-      expectedMode: input.mode,
-    };
-    await assertVerifiedFile(source, changed);
-    await source.sync();
-    await verifyBinding(parent, sourceName, input.sourceIdentity);
-    await verifyBinding(parent, destinationName, input.destinationIdentity);
-    await verifyBinding(parent, '', `${originalParent.dev}:${originalParent.ino}`, true);
-    const pinned = await descriptorPath(directory);
-    await assertVerifiedFile(source, changed);
-    await rename(join(pinned, sourceName), join(pinned, destinationName));
-    await directory.sync();
-    await verifyBinding(parent, destinationName, input.sourceIdentity);
-    await verifyBinding(parent, '', `${originalParent.dev}:${originalParent.ino}`, true);
-  } finally {
-    await destination?.close();
-    await source?.close();
-    await directory.close();
   }
 }
 
@@ -581,13 +363,6 @@ export async function createPrivateMetadataDirectory(path: string): Promise<void
 export async function writePrivateMetadataText(path: string, content: string): Promise<void> {
   await makePrivateTreeDirectory(dirname(path));
   await writeFile(path, content, { flag: 'wx', mode: 0o600 });
-}
-
-/** Replaces the text of an admitted existing file, preserving its permissions. */
-export async function replaceExistingFileText(path: string, text: string): Promise<void> {
-  await writeFile(path, text, {
-    flag: constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW,
-  });
 }
 
 /** @internal Moves a complete caller-owned tree; its publication owner orders directory syncs. */
@@ -1408,48 +1183,6 @@ function withCancellation<T>(promise: Promise<T>, signal: AbortSignal): Promise<
   });
 }
 
-/** @internal Writes and verifies the admitted current representation; original source-authority methods retain their receivers and order. */
-export async function writeVerifiedRepresentation(
-  input: {
-    readonly source: { readonly projection: { readonly representationDigest: string } };
-    readonly signal?: AbortSignal;
-    readonly assertCurrent: () => void;
-  },
-  current: {
-    readonly openRepresentation?: ((signal: AbortSignal) => AsyncIterable<Uint8Array>) | undefined;
-    readonly assertUnchanged: (signal?: AbortSignal) => void | Promise<void>;
-  },
-  path: string,
-  size: number,
-  reservation: { recordWritten(bytes: number): void }
-): Promise<void> {
-  const file = await open(path, 'wx', 0o600);
-  let length = 0;
-  const hash = createHash('sha256');
-  const signal = input.signal ?? new AbortController().signal;
-  try {
-    for await (const chunk of current.openRepresentation!(signal)) {
-      signal.throwIfAborted();
-      input.assertCurrent();
-      length += chunk.byteLength;
-      if (chunk.byteLength > 65_536 || length > size)
-        throw new Error('Current representation exceeded its captured size.');
-      hash.update(chunk);
-      await file.writeFile(chunk);
-      reservation.recordWritten(chunk.byteLength);
-    }
-  } finally {
-    await file.close();
-  }
-  await current.assertUnchanged(signal);
-  input.assertCurrent();
-  if (
-    length !== size ||
-    `sha256:${hash.digest('hex')}` !== input.source.projection.representationDigest
-  )
-    throw new Error('Current representation does not match captured bytes.');
-}
-
 /** @internal Measures derived files without following links, preserving the caller's fixed per-recursion stopping ceiling and concrete failure class. */
 export async function measureDerivedTreeBytes(
   root: string,
@@ -1469,11 +1202,6 @@ export async function measureDerivedTreeBytes(
     if (total > stopAfterBytes) break;
   }
   return total;
-}
-
-/** @internal Removes a caller-owned disposable tree and propagates absent-path cleanup failure. */
-export async function removePrivateTreeStrict(path: string): Promise<void> {
-  await rm(path, { recursive: true });
 }
 
 /** One disposable diagnostic segment observed by the caller-owned retention policy. */
@@ -1584,97 +1312,6 @@ export async function closeTelemetrySegment(
 /** @internal Removes only the caller-selected disposable segment, preserving unlink errors. */
 export async function removeTelemetrySegment(path: string): Promise<void> {
   await fs.unlink(path);
-}
-
-/** @internal Publishes one admitted package member with its original exclusive creation, durable proof and capacity lifetime; the caller retains manifest ordering and authority. */
-export function publishContextPackageMember(
-  path: string,
-  file: { readonly path: string; readonly bytes: Uint8Array },
-  reservation: {
-    assertAvailable(): void;
-    recordWritten(byteLength: number): void;
-    release(): void;
-  }
-): void {
-  let descriptor: number | undefined;
-  let created = false;
-  let safeToRelease = true;
-  // The last file is the commit marker. Its own partial write must never look committed.
-  const writePath = file.path === 'package.json' ? join(dirname(path), '.package.json.tmp') : path;
-  try {
-    reservation.assertAvailable();
-    descriptor = openSync(
-      writePath,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      0o600
-    );
-    created = true;
-    safeToRelease = false;
-    let written = 0;
-    while (written < file.bytes.byteLength) {
-      const count = writeSync(
-        descriptor,
-        file.bytes,
-        written,
-        Math.min(65_536, file.bytes.byteLength - written)
-      );
-      if (!count) throw new Error('Worker Context Package file write made no progress.');
-      written += count;
-      reservation.recordWritten(count);
-    }
-    fsyncSync(descriptor);
-    closeSync(descriptor);
-    descriptor = undefined;
-    assertContextPackageFileProof(writePath, {
-      byteLength: file.bytes.byteLength,
-      contentDigest: `sha256:${createHash('sha256').update(file.bytes).digest('hex')}`,
-    });
-    if (writePath !== path) renameSync(writePath, path);
-    syncCanonicalDirectory(dirname(path));
-    safeToRelease = true;
-  } catch (error) {
-    if (descriptor !== undefined) {
-      closeSync(descriptor);
-      descriptor = undefined;
-    }
-    if (created) {
-      rmSync(writePath, { force: true });
-      syncCanonicalDirectory(dirname(path));
-      safeToRelease = true;
-    }
-    throw error;
-  } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
-    if (safeToRelease) reservation.release();
-  }
-}
-
-/** Verifies exact binary bytes through one held no-follow regular descriptor in bounded memory. */
-export function assertContextPackageFileProof(
-  path: string,
-  expected: { byteLength: number; contentDigest: string }
-): void {
-  const descriptor = openSync(
-    path,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
-  );
-  try {
-    const before = fstatSync(descriptor, { bigint: true });
-    if (!before.isFile() || before.nlink !== 1n)
-      throw new Error('Worker Context Package file is not a unique regular file.');
-    const proof = measureCanonicalFileDescriptor(descriptor);
-    const after = fstatSync(descriptor, { bigint: true });
-    if (
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      after.nlink !== 1n ||
-      proof.byteLength !== expected.byteLength ||
-      proof.contentDigest !== expected.contentDigest
-    )
-      throw new Error('Worker Context Package file digest mismatch.');
-  } finally {
-    closeSync(descriptor);
-  }
 }
 
 const chunkBytes = 64 * 1024;
@@ -1792,59 +1429,6 @@ export function copyBackupTree(sourceRoot: string, destinationRoot: string): voi
   for (const { path, mode } of directories.reverse()) chmodSync(path, mode & 0o7777);
 }
 
-/** @internal Writes one admitted portable text file with the existing close-only completion and concrete capacity lifetime; path and replacement admission remain caller-owned. */
-export function writePortableTextFile(
-  path: string,
-  content: string,
-  exists: boolean,
-  byteLength: number,
-  reservation?: {
-    recordWritten(byteLength: number): void;
-    assertAvailable(): void;
-    release(): void;
-  }
-): void {
-  let descriptor: number | undefined;
-  let release = true;
-  let opened = false;
-  try {
-    descriptor = openSync(
-      path,
-      constants.O_WRONLY |
-        constants.O_CREAT |
-        constants.O_NOFOLLOW |
-        (exists ? constants.O_TRUNC : constants.O_EXCL),
-      0o600
-    );
-    opened = true;
-    release = false;
-    if (!fstatSync(descriptor).isFile()) {
-      throw new Error(`Portable workspace path must be a regular file: ${path}.`);
-    }
-    writeFileSync(descriptor, content);
-    reservation?.recordWritten(byteLength);
-    closeSync(descriptor);
-    descriptor = undefined;
-    reservation?.assertAvailable();
-    release = true;
-  } catch (error) {
-    if (descriptor !== undefined) {
-      closeSync(descriptor);
-      descriptor = undefined;
-    }
-    // This writer owns only unpublished staging files. Failed cleanup keeps its reservation.
-    if (opened) rmSync(path, { force: true });
-    release = true;
-    throw error;
-  } finally {
-    try {
-      if (descriptor !== undefined) closeSync(descriptor);
-    } finally {
-      if (release) reservation?.release();
-    }
-  }
-}
-
 /** @internal Copies one admitted retained original into its unpublished export target with the existing exclusive-copy and concrete capacity lifetime. */
 export function copyPortableOriginalFile(
   source: string,
@@ -1866,31 +1450,6 @@ export function copyPortableOriginalFile(
   }
 }
 
-/**
- * @internal Installs the caller-selected Knowledge originals and preserves its existing progress on every native failure.
- * Admission, later copy verification, compensation eligibility and reservation release remain caller-owned.
- */
-export function installKnowledgePackageFilesSync(
-  workspaceRoot: string,
-  payloadFiles: ReadonlyMap<string, string>,
-  copied: string[],
-  createdDirectories: Set<string>,
-  reservation: { recordWritten(byteLength: number): void }
-): void {
-  for (const [path, source] of payloadFiles) {
-    const target = join(workspaceRoot, path);
-    let parent = dirname(target);
-    while (!existsSync(parent)) {
-      createdDirectories.add(parent);
-      parent = dirname(parent);
-    }
-    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-    copyFileSync(source, target, constants.COPYFILE_EXCL);
-    copied.push(target);
-    reservation.recordWritten(measureCanonicalFile(target).byteLength);
-  }
-}
-
 /** @internal Removes only the caller's selected copies and missing directories, retaining native failure order and residue. */
 export function removeKnowledgePackageFilesSync(
   copied: readonly string[],
@@ -1899,27 +1458,6 @@ export function removeKnowledgePackageFilesSync(
   for (const path of copied) rmSync(path, { force: true });
   for (const path of [...createdDirectories].sort((left, right) => right.length - left.length))
     rmdirSync(path);
-}
-
-/** @internal Resolves the caller-validated portable directory segments with the original optional creation and canonical-directory checks. */
-export function resolvePortableDirectory(
-  root: string,
-  segments: readonly string[],
-  create: boolean
-): string | null {
-  let current = root;
-  for (const segment of segments) {
-    current = join(current, segment);
-    const metadata = lstatSync(current, { throwIfNoEntry: false });
-    if (!metadata) {
-      if (!create) {
-        return null;
-      }
-      mkdirSync(current);
-    }
-    assertCanonicalDirectory(current);
-  }
-  return current;
 }
 
 /** @internal Creates a selected filesystem parent and synchronizes only a newly created child and its parent. */
@@ -1940,50 +1478,6 @@ export async function prepareFilesystemParent(
     await chmod(candidatePath, 0o755);
     await syncTreeDirectory(candidatePath);
     await syncTreeDirectory(parentPath);
-  }
-}
-
-/** @internal Removes the caller-selected retained snapshot generations and objects in their original acknowledgement order. */
-export function retireWorkspaceSnapshotBytes(
-  pool: string,
-  expired: readonly { readonly manifest: { readonly backupId: string } }[],
-  objects: string,
-  names: readonly string[],
-  keep: ReadonlySet<string>
-): void {
-  for (const entry of expired) {
-    const generation = join(pool, entry.manifest.backupId);
-    rmSync(join(generation, 'seal.json'));
-    syncCanonicalDirectory(generation);
-    rmSync(generation, { recursive: true });
-  }
-  if (expired.length) syncCanonicalDirectory(pool);
-  for (const name of names) if (!keep.has(`sha256:${name}`)) rmSync(join(objects, name));
-  syncCanonicalDirectory(objects);
-}
-
-/** @internal Materializes the caller-verified backup inventory without changing its source or reservation lifetime. */
-export async function materializeWorkspaceBackupInventory(
-  workspaceRoot: string,
-  inventory: readonly { readonly path: string; readonly mode: number }[],
-  bundle: { readonly readFile: (path: string) => AsyncIterable<Uint8Array> },
-  reserved: { recordWritten(bytes: number): void }
-): Promise<void> {
-  for (const entry of inventory) {
-    const path = join(workspaceRoot, entry.path);
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    const fd = openSync(path, 'wx', 0o600);
-    try {
-      // Keep memory bounded independently of bundle file sizes.
-      for await (const chunk of bundle.readFile(entry.path)) {
-        let offset = 0;
-        while (offset < chunk.length) offset += writeSync(fd, chunk, offset);
-        reserved.recordWritten(chunk.length);
-      }
-    } finally {
-      closeSync(fd);
-    }
-    chmodSync(path, entry.mode);
   }
 }
 
@@ -2094,96 +1588,6 @@ export function writeCanonicalFileAtomic(
   }
 }
 
-/** @internal
- * Lists direct child directory names in stable order.
- *
- * @param path Parent path.
- * @returns Sorted directory names.
- */
-export function listCanonicalDirectoryNames(path: string): string[] {
-  const metadata = lstatSync(path, { throwIfNoEntry: false });
-
-  if (!metadata) {
-    return [];
-  }
-  assertCanonicalDirectory(path);
-
-  const names: string[] = [];
-  for (const entry of readdirSync(path, { withFileTypes: true })) {
-    if (entry.isSymbolicLink()) {
-      throw new Error(
-        `Canonical directory must not contain a symbolic link: ${join(path, entry.name)}.`
-      );
-    }
-    if (entry.isDirectory()) {
-      names.push(entry.name);
-    }
-  }
-  return names.sort();
-}
-
-/** @internal
- * Lists direct child file names in stable order.
- *
- * @param path Parent path.
- * @returns Sorted file names.
- */
-export function listCanonicalFileNames(path: string): string[] {
-  const metadata = lstatSync(path, { throwIfNoEntry: false });
-
-  if (!metadata) {
-    return [];
-  }
-  assertCanonicalDirectory(path);
-
-  const names: string[] = [];
-  for (const entry of readdirSync(path, { withFileTypes: true })) {
-    if (entry.isSymbolicLink()) {
-      throw new Error(
-        `Canonical directory must not contain a symbolic link: ${join(path, entry.name)}.`
-      );
-    }
-    if (entry.isFile()) {
-      names.push(entry.name);
-    }
-  }
-  return names.sort();
-}
-
-/** @internal
- * Removes unexpected direct child directories.
- *
- * @param root Parent directory.
- * @param expectedNames Directory names to retain.
- */
-export function removeUnkeptCanonicalDirectories(
-  root: string,
-  expectedNames: ReadonlySet<string>
-): void {
-  for (const name of listCanonicalDirectoryNames(root)) {
-    if (!expectedNames.has(name)) {
-      rmSync(join(root, name), { recursive: true, force: true });
-    }
-  }
-}
-
-/** Creates the admitted retained tree with the original exclusive root and parent acknowledgements. */
-export function createPrivateRetainedTreeRoot(
-  exportsRoot: string,
-  closuresRoot: string,
-  workspaceClosuresRoot: string,
-  closureRoot: string
-): void {
-  assertCanonicalDirectory(exportsRoot);
-  prepareRetainedPrivateDirectory(closuresRoot);
-  syncRetainedDirectory(exportsRoot);
-  prepareRetainedPrivateDirectory(workspaceClosuresRoot);
-  syncRetainedDirectory(closuresRoot);
-  mkdirSync(closureRoot, { mode: 0o700 });
-  chmodSync(closureRoot, 0o700);
-  syncRetainedDirectory(workspaceClosuresRoot);
-}
-
 /** Copies the complete retained evidence tree with private modes, exclusive files and original refusals. */
 export function copyRetainedEvidenceTree(sourceRoot: string, targetRoot: string): void {
   if (!existsSync(sourceRoot)) {
@@ -2243,51 +1647,6 @@ export function syncRetainedDirectory(path: string): void {
 }
 
 /**
- * Removes existing derived-index files before rebuild.
- *
- * @param indexesRoot Derived index directory.
- * @param preservedEntry Caller-selected direct child retained by the derived-index owner.
- * @returns Removed direct child names.
- */
-export function clearDerivedIndexDirectory(indexesRoot: string, preservedEntry: string): string[] {
-  if (!lstatSync(indexesRoot, { throwIfNoEntry: false })) {
-    mkdirSync(indexesRoot);
-  }
-  assertCanonicalDirectory(indexesRoot);
-
-  const entries = readdirSync(indexesRoot, { withFileTypes: true });
-  const linkedEntry = entries.find((entry) => entry.isSymbolicLink());
-
-  if (linkedEntry) {
-    throw new Error(
-      `Canonical directory must not contain a symbolic link: ${join(indexesRoot, linkedEntry.name)}.`
-    );
-  }
-
-  const removedEntries = entries
-    .filter((entry) => entry.name !== preservedEntry)
-    .map((entry) => entry.name)
-    .sort();
-
-  for (const entry of removedEntries) {
-    rmSync(join(indexesRoot, entry), { recursive: true, force: true });
-  }
-
-  return removedEntries;
-}
-
-/**
- * Writes the caller-serialized derived-index text through the original native path write.
- *
- * @internal Keeps native creation, truncation and partial-failure residue without added synchronization or cleanup.
- * @param path Caller-selected derived file path.
- * @param content Exact serialized text, including its caller-owned newline.
- */
-export function writeDerivedIndexFile(path: string, content: string): void {
-  writeFileSync(path, content);
-}
-
-/**
  * Creates one layout directory without following an existing link.
  *
  * @param path Directory path to create or verify.
@@ -2324,16 +1683,6 @@ function assertLayoutDirectory(path: string): void {
   if (!metadata.isDirectory()) {
     throw new Error(`DATA_ROOT layout path must be a directory: ${path}`);
   }
-}
-
-/**
- * Creates a single canonical directory without creating parents or overwriting an existing entry.
- *
- * @param path Directory path beneath caller-verified canonical parents.
- * @param mode Creation permissions, subject to the process umask.
- */
-export async function createDirectoryExclusiveAsync(path: string, mode: number): Promise<void> {
-  await mkdir(path, { mode });
 }
 
 /**
@@ -2589,119 +1938,6 @@ export async function verifyCanonicalFileAsync(
       measured.contentDigest !== expected.contentDigest
     ) {
       throw new Error('The canonical file version failed integrity verification.');
-    }
-  } finally {
-    await handle.close();
-  }
-}
-
-/** @internal Publishes one admitted package member asynchronously with exclusive creation, proof, and non-yielding authority checks immediately before open and marker rename. */
-export async function publishContextPackageMemberAsync(
-  path: string,
-  file: { readonly path: string; readonly bytes: Uint8Array },
-  reservation: {
-    assertAvailableAsync(): Promise<void>;
-    recordWritten(byteLength: number): void;
-    release(): void;
-  },
-  signal?: AbortSignal,
-  assertCurrent?: () => void
-): Promise<void> {
-  let handle: FileHandle | undefined;
-  let writePath: string | undefined;
-  let created = false;
-  let safeToRelease = true;
-  try {
-    writePath = file.path === 'package.json' ? join(dirname(path), '.package.json.tmp') : path;
-    await reservation.assertAvailableAsync();
-    signal?.throwIfAborted();
-    assertCurrent?.();
-    handle = await open(
-      writePath,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      0o600
-    );
-    created = true;
-    safeToRelease = false;
-    let written = 0;
-    const hash = createHash('sha256');
-    while (written < file.bytes.byteLength) {
-      signal?.throwIfAborted();
-      const sliceLength = Math.min(65_536, file.bytes.byteLength - written);
-      const { bytesWritten } = await handle.write(file.bytes, written, sliceLength);
-      if (!bytesWritten) throw new Error('Worker Context Package file write made no progress.');
-      hash.update(file.bytes.subarray(written, written + bytesWritten));
-      written += bytesWritten;
-      reservation.recordWritten(bytesWritten);
-    }
-    await handle.sync();
-    await handle.close();
-    handle = undefined;
-    await assertContextPackageFileProofAsync(
-      writePath,
-      {
-        byteLength: file.bytes.byteLength,
-        contentDigest: `sha256:${hash.digest('hex')}`,
-      },
-      signal
-    );
-    if (writePath !== path) {
-      signal?.throwIfAborted();
-      assertCurrent?.();
-      await rename(writePath, path);
-    }
-    await syncTreeDirectory(dirname(path));
-    safeToRelease = true;
-  } catch (error) {
-    if (handle !== undefined) {
-      await handle.close().catch(() => {});
-      handle = undefined;
-    }
-    if (created && writePath !== undefined) {
-      await rm(writePath, { force: true });
-      await syncTreeDirectory(dirname(path));
-      safeToRelease = true;
-    }
-    throw error;
-  } finally {
-    if (handle !== undefined) await handle.close().catch(() => {});
-    if (safeToRelease) reservation.release();
-  }
-}
-
-/** Verifies exact Context Package member bytes off-loop through one held no-follow descriptor and named identity check. */
-export async function assertContextPackageFileProofAsync(
-  path: string,
-  expected: { readonly byteLength: number; readonly contentDigest: string },
-  signal?: AbortSignal
-): Promise<void> {
-  signal?.throwIfAborted();
-  let handle: FileHandle;
-  try {
-    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
-    throwCanonicalLinkError(path, error);
-  }
-  try {
-    const before = await handle.stat({ bigint: true });
-    if (!before.isFile() || before.nlink !== 1n) {
-      throw new Error('Worker Context Package file is not a unique regular file.');
-    }
-    const proof = await measureCanonicalFileHandleAsync(handle, signal);
-    const after = await handle.stat({ bigint: true });
-    const selected = await lstat(path, { bigint: true });
-    if (
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      after.nlink !== 1n ||
-      !selected.isFile() ||
-      selected.isSymbolicLink() ||
-      selected.dev !== before.dev ||
-      selected.ino !== before.ino ||
-      proof.byteLength !== expected.byteLength ||
-      proof.contentDigest !== expected.contentDigest
-    ) {
-      throw new Error('Worker Context Package file digest mismatch.');
     }
   } finally {
     await handle.close();

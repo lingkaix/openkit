@@ -101,10 +101,7 @@ export function recordEvidenceBundleInTx(
   );
 }
 
-type EvidenceBundleDb =
-  | WorkspaceDb
-  | CoreDb
-  | { readonly scope: 'server-work'; readonly sqlite: CoreDb['sqlite'] };
+type EvidenceBundleDb = WorkspaceDb | CoreDb;
 
 /** Stores one exact known EvidenceBundle without changing original replay or scope semantics. */
 export function insertEvidenceBundle<T extends EvidenceBundleRecord | ServerEvidenceBundleRecord>(

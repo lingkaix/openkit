@@ -156,7 +156,7 @@ function accessInput(changes: Partial<GoalTaskAccessInput> = {}): GoalTaskAccess
 }
 
 /** Isolates the existing durable decision owner and its atomic finite-use accounting. */
-function fixture(bindings: PolicyBindingV1[] = []) {
+function fixture(bindings: PolicyDocumentV1['statements'] = []) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-goal-classification-'));
   const coreDb = openCoreDb(root);
   applyMigrations(coreDb);
@@ -415,6 +415,60 @@ describe('Goal Task classification at the final Policy interception seam', () =>
         input.authorizationUses[0]!.statement
       )
     ).toBe(0);
+  });
+
+  it('gives unavailable for a reviewing-Agent binding without invoking the deterministic participant, even when id and version match', async () => {
+    const declaration = {
+      id: 'principal:reviewer',
+      kind: 'agent-principal' as const,
+      agentId: 'reviewer',
+      author: { kind: 'human' as const, id: humanId },
+      authority: { kind: 'human' as const, userId: humanId },
+      authoredAt: '2026-10-18T00:00:00Z',
+      state: 'active' as const,
+      creator: { kind: 'human' as const, id: humanId },
+      responsibleHumanId: humanId,
+      responsibility: { kind: 'human' as const, id: humanId },
+      scope: { ...domain.scope, subjects: [{ kind: 'agent' as const, id: 'reviewer' }] },
+      lifetime: {
+        anchor: {
+          owner: { kind: 'workspace' as const, workspaceId },
+          kind: 'workspace',
+          id: workspaceId,
+        },
+      },
+    };
+    const input = fixture([
+      declaration,
+      {
+        ...binding(),
+        participant: { kind: 'agent', id: 'reviewer', version: policyDigest(declaration) },
+      },
+    ]);
+    let called = false;
+    const pipeline = new PolicyInterception({
+      id: 'reviewer',
+      version: policyDigest(declaration),
+      invoke: async () => {
+        called = true;
+        return { decision: 'allow' };
+      },
+    });
+    await pipeline.decide({ ...input, finalKernel: () => evaluate() });
+    expect(called).toBe(false);
+    const rows = await listWorkspacePermissionDecisionsOffMain(
+      input.workspaceDb.dataRoot,
+      workspaceId,
+      CORE_CALLER
+    );
+    const gate = rows.find((value) => value.mediation?.role === 'gate');
+    expect(
+      (await listWorkspaceAuditEvents(input.workspaceDb.dataRoot, workspaceId, CORE_CALLER)).find(
+        (event) => event.permissionDecisionId === gate?.decisionId
+      )
+    ).toMatchObject({
+      policyInvocation: { outcome: 'unavailable' },
+    });
   });
 
   it.each(['deny', 'failure'] as const)(
