@@ -590,6 +590,7 @@ class CodexResidentSession implements WorkerResidentSession {
   private closeEvidenceLost = false;
   /** Count of intentional stops currently in flight, so their exits are not host failures. */
   private activeStops = 0;
+  private unexpectedTransportEnd = false;
   /** A stop did not observe process exit. Close must fail so the Harness fences. */
   private exitUnproved = false;
   private unusable = false;
@@ -652,6 +653,15 @@ class CodexResidentSession implements WorkerResidentSession {
       stdout: proc.stdout,
       stderr: proc.stderr,
     }) as unknown as ChildProcessWithoutNullStreams;
+    // Observe both events before RPC teardown can start a stop, even on a truncated frame.
+    const noteTransportEnd = () => {
+      if (!this.closing && this.activeStops === 0) this.unexpectedTransportEnd = true;
+    };
+    transportEvents.once('exit', noteTransportEnd);
+    proc.stdout.once('end', () => {
+      this.stdoutEnded = true;
+      noteTransportEnd();
+    });
     this.rpc = new CodexAppServer(
       rpcChild,
       this.secrets,
@@ -700,9 +710,6 @@ class CodexResidentSession implements WorkerResidentSession {
           }
         : undefined
     );
-    proc.stdout.once('end', () => {
-      this.stdoutEnded = true;
-    });
     proc.stderr.on('data', (bytes: Buffer) => {
       void this.nativeLogs
         ?.write(this.nativeLogSource, bytes, {
@@ -731,7 +738,8 @@ class CodexResidentSession implements WorkerResidentSession {
     this.recordLifecycleFact?.({ label: 'host_exit', code, signal });
     this.phase = this.proc.state() === 'unknown' ? 'unknown' : 'absent';
     if (!this.invalidation) this.failWaiters('process-exited');
-    if (!this.closing && this.activeStops === 0) this.resolveExited();
+    if (!this.closing && (this.activeStops === 0 || this.unexpectedTransportEnd))
+      this.resolveExited();
   }
 
   childState(): 'absent' | 'running' | 'stopping' | 'unknown' {

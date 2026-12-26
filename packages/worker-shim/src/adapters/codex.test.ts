@@ -2,7 +2,7 @@
 
 import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import fs, {
   chmod,
   mkdir,
@@ -1155,6 +1155,48 @@ describe('Codex App Server adapter', () => {
       await settled;
       vi.useRealTimers();
     }
+  });
+
+  // WorkerResidentSession.exited (adapter-registry.ts) distinguishes host loss from close.
+  it.each([
+    'exit first',
+    'stdout EOF first',
+    'stdout EOF mid-frame',
+    'stdout EOF mid-UTF-8',
+    'halt before EOF',
+    'deliberate close',
+  ])('reports an idle resident host exit only when unexpected (%s)', async (order) => {
+    const roots = await tempRoots();
+    closers.push(() => rm(roots.base, { recursive: true, force: true }));
+    const child = controlledPeer();
+    const session = await openCodexResidentSession(openInput(roots), {
+      spawnProcess: () => child,
+      stopGraceMs: 100,
+    });
+    sessions.push(session);
+    const exited = vi.fn();
+    void session.exited.then(exited, exited);
+    const closing = order === 'deliberate close' ? session.close() : undefined;
+    if (order === 'halt before EOF') {
+      child.stdout.write('{\n');
+      expect(session.childState()).toBe('stopping');
+    }
+    if (order !== 'exit first') {
+      const eof = once(child.stdout, 'end');
+      if (order === 'stdout EOF mid-frame') child.stdout.end('{');
+      else if (order === 'stdout EOF mid-UTF-8') child.stdout.end(Buffer.from([0xe2, 0x82]));
+      else child.stdout.end();
+      await eof;
+      expect(exited).not.toHaveBeenCalled();
+    }
+    child.exitCode = 0;
+    child.emit('exit', 0, null);
+    if (order === 'exit first') child.stdout.end();
+    child.stderr.end();
+    await closing;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(session.childState()).toBe('absent');
+    expect(exited).toHaveBeenCalledTimes(closing || order === 'halt before EOF' ? 0 : 1);
   });
 
   it('R5 omits unobserved facts and records an evaluated close refusal', async () => {
