@@ -5,6 +5,7 @@ This directory holds what several tests of NanoCore share. No production code us
 ## A running Core and what surrounds it
 
 - `core-process.ts` starts the compiled Core. `stop` is the shutdown that an operator asks for, and `kill` ends the process at once, for a case about a crash. A Core that does not stop in time is killed and fails the case.
+- `reserveHostPort` in `host-port.ts` reserves the Host port number across test processes and Core restarts until `disposeCores`. A UDP socket holds the number while Core alone listens on TCP.
 - `outside-host.ts` stands in for a NanoHost, and `outside-agent.ts` is an agent that calls `/mcp`. `model-provider-stub.ts` answers inference requests, and `mcp-http-stub.ts` is an MCP server.
 - `older-data-roots/` holds Data Roots that earlier releases wrote.
 - `main-loop-probe.ts` measures the main thread of a running Core.

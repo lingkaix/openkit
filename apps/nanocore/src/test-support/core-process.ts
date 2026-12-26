@@ -20,6 +20,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { reportEnvironment, reportOfProcess, testBuildDirectory } from './coverage-reports.js';
+import { releaseHostPorts } from './host-port.js';
 
 /** Vitest is present for NanoCore cases. Browser e2e loads this helper without the Vitest runner. */
 const vitest = await import('vitest')
@@ -303,6 +304,7 @@ export async function disposeCores(): Promise<void> {
   try {
     await stopCores();
   } finally {
+    releaseHostPorts();
     await Promise.all([...roots].map((root) => rm(root, { recursive: true, force: true })));
     roots.clear();
   }
@@ -579,11 +581,16 @@ export async function startCore(options: CoreStart) {
     vitest?.onTestFailed(() => {
       // Only the causes whose text `logRedactedErrorCause` chose, and how each Turn of a Worker ended.
       // A case can look for secrets in the rest.
-      const records = wrote.output.match(/^[a-z][a-z0-9_]* \{(?: .*\}|\n[\s\S]*?\n\})$/gm) ?? [];
+      const records =
+        wrote.output.match(
+          /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)* \{(?: .*\}|\n[\s\S]*?\n\})$/gm
+        ) ?? [];
       const causes = records
         .filter((record) => /^worker_turn_ended |\bcauses: /.test(record))
         .slice(-10);
-      if (causes.length > 0) console.error(`Causes that Core recorded:\n${causes.join('\n')}`);
+      // The TAP reporter omits intercepted console output on failure.
+      if (causes.length > 0)
+        process.stderr.write(`Causes that Core recorded:\n${causes.join('\n')}\n`);
     });
   } catch {
     // A Core that a hook starts belongs to no single case.
