@@ -45,7 +45,7 @@ const PLACE_B: ProgramHolderPlace = {
   initStartTime: '10',
 };
 
-describe('Vault core-connection secrets port and program-holder endings (Fact 11)', () => {
+describe('Vault core-connection secrets port and program-holder endings', () => {
   const fixtures: StorageFixture[] = [];
   const ports: ManagedVaultConnectionSecretsPort[] = [];
 
@@ -770,7 +770,7 @@ describe('Vault core-connection secrets port and program-holder endings (Fact 11
     expect(u1Exited?.holderEndedAt).not.toBeNull();
     expect(u1Exited?.holderEndProof).toBe('exit');
 
-    // Now test the two-field unarrived withdrawal + restart behavior (Fact 11 final sentence).
+    // Verify two-field unarrived withdrawal and restart behavior.
     port.registerSession({
       sessionId: 'sess_unarrived',
       connectionId: 'conn_imap_1',

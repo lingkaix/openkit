@@ -158,7 +158,7 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
     expect(claimed.use.holderKind).toBeNull();
     expect(claimed.use.field).toBe('token');
 
-    // Mismatched origin is refused before any bytes leave (Fact 9).
+    // Mismatched origin is refused before any bytes leave (`A-VLT-33`).
     await expect(
       claimVaultValue({
         dataRoot: fixture.dataRoot,
@@ -190,7 +190,7 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
       })
     ).rejects.toMatchObject({ refusalCode: 'workers-may-not-hold' });
 
-    // Legacy null-destination tool-server grant is refused until re-approved (Fact 9).
+    // Legacy null-destination tool-server grant is refused until re-approved (`A-VLT-33`).
     const legacyGrantId = allocateEntityId('grant');
     await createVaultGrantOffMain(fixture.dataRoot, {
       ...wsOwner,
@@ -242,7 +242,7 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
     expect(markedUse?.holderKind).toBeNull();
   });
 
-  it('refuses runtime-file, runtime-env, SSH, Kubernetes, and Google paths when an item declares a destination list (Fact 9)', async () => {
+  it('refuses runtime-file, runtime-env, SSH, Kubernetes, and Google paths when an item declares a destination list', async () => {
     const { fixture, unlock, backend } = await setupFixture();
     const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
     const refId = allocateEntityId('vault');
@@ -325,7 +325,7 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
     }
   });
 
-  it('orders concurrent claims and endings on the single storage thread with no third outcome, including cross-DB User shares (Fact 8)', async () => {
+  it('orders concurrent claims and endings on the single storage thread with no third outcome, including cross-DB User shares', async () => {
     const { fixture, unlock, backend } = await setupFixture();
     const userOwner = { ownerScope: 'user' as const, userId: ADMIN_ACTOR.id };
     const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
@@ -537,7 +537,7 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
       })
     ).rejects.toMatchObject({ refusalCode: 'launch-stop-requested' });
 
-    // A later Epoch on a DIFFERENT receiptStoreId (same Host name on another computer) closes NOTHING (Fact 20).
+    // A later Epoch on a DIFFERENT receiptStoreId (same Host name on another computer) closes NOTHING (`A-VLT-10`).
     const wrongComputer = await closeWorkerHoldersByLaterEpochOffMain(fixture.dataRoot, {
       hostId: WORKER_PLACE.hostId,
       receiptStoreId: 'b'.repeat(64),
@@ -676,7 +676,7 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
     ).toEqual({ kind: 'declared', by: ADMIN_ACTOR });
   });
 
-  it('narrows item limits without a new value, refuses widening without full replacement, and ends grants when replacing an expired item (Fact 7)', async () => {
+  it('narrows item limits without a new value, refuses widening without full replacement, and ends grants when replacing an expired item', async () => {
     const { fixture, backend } = await setupFixture();
     const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
     const refId = allocateEntityId('vault');
@@ -785,7 +785,7 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
     expect(grantAfter?.endedReason).toBe('replaced-after-expiry');
   });
 
-  it('backfills pre-upgrade non-tool Worker uses as holder_kind=unknown while keeping tool calls non-holders (Fact 21)', async () => {
+  it('backfills pre-upgrade non-tool Worker uses as holder_kind=unknown while keeping tool calls non-holders', async () => {
     const { fixture, backend } = await setupFixture();
     const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
     const refId = allocateEntityId('vault');
@@ -851,7 +851,7 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
     expect(toolUse?.holderKind).toBeNull();
   });
 
-  it('refuses provider key claims until an open whole-deployment restore is confirmed (Fact 18)', async () => {
+  it('refuses provider key claims until an open whole-deployment restore is confirmed', async () => {
     const { fixture, unlock, backend } = await setupFixture();
     const serverOwner = { ownerScope: 'server' as const };
     const refId = allocateEntityId('vault');
@@ -913,7 +913,7 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
     expect((await workspaceTarget(fixture.dataRoot, fixture.workspaceId)).scope).toBe('workspace');
   });
 
-  it('refuses a provider API key retry immediately after withdrawal and enforces destination limits (Fact 8, A-VLT-33)', async () => {
+  it('refuses a provider API key retry immediately after withdrawal and enforces destination limits', async () => {
     const { fixture, unlock, backend } = await setupFixture();
     const serverOwner = { ownerScope: 'server' as const };
     const refId = allocateEntityId('vault');

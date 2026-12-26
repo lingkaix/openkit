@@ -783,7 +783,7 @@ export function createVaultConnectionSecretsPort(
 
       session.useIds.add(claimed.use.useId);
 
-      // Handoff barrier (Fact 11): if an ending registered final stop while this claim was in flight,
+      // Handoff barrier: if an ending registered final stop while this claim was in flight,
       // wipe the decrypted bytes and refuse handoff. The use record stays in history.
       if (session.stopped) {
         claimed.value.fill(0);
@@ -1076,7 +1076,7 @@ export function createVaultConnectionSecretsPort(
 
 /**
  * Lists open connection-program holders (`holder_kind = 'program' AND holder_ended_at IS NULL`)
- * for a reference, grant, or owner, used by withdrawal previews and answers (`A-VLT-10`, Fact 11).
+ * for a reference, grant, or owner, used by withdrawal previews and answers (`A-VLT-10`).
  */
 export async function listOpenConnectionProgramHoldersOffMain(
   dataRoot: string,

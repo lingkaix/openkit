@@ -434,7 +434,7 @@ export function registerNanoHostTransportReadinessRoute(input: {
         physicalConnection,
       };
       await verifyDurableReadiness(accepted, readinessDeadline, c.req.raw.signal);
-      // A Host accepted on a newer Epoch with the same receiptStoreId proves all earlier-Epoch Workers ended (`A-VLT-10`, Fact 20).
+      // A Host accepted on a newer Epoch with the same receiptStoreId proves all earlier-Epoch Workers ended (`A-VLT-10`).
       const laterEpochClosed = await closeWorkerHoldersByLaterEpochOffMain(input.dataRoot, {
         hostId: targetId,
         receiptStoreId,

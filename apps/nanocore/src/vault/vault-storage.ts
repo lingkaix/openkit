@@ -2576,7 +2576,7 @@ function executeVaultClaimInTx(
     if (payload.injectionPath && !grant.allowedInjectionPaths.includes(payload.injectionPath)) {
       return refuseClaim('grant-inactive', 'Vault grant does not allow this injection path.');
     }
-    // `core-connection` strict isolation (`A-VLT-33`, Fact 11).
+    // `core-connection` strict isolation (`A-VLT-33`).
     if (payload.injectionPath === 'core-connection') {
       if (
         !payload.connectionId ||
@@ -2609,7 +2609,7 @@ function executeVaultClaimInTx(
       );
     }
 
-    // Tool-server exact origin destination enforcement (`A-VLT-33`, Fact 9).
+    // Tool-server exact origin destination enforcement (`A-VLT-33`).
     if (payload.injectionPath === 'gateway-only' && !payload.connectorDigestVerified) {
       if (grant.destination == null) {
         return refuseClaim(
@@ -2812,7 +2812,7 @@ function executeVaultClaimInTx(
     }
   }
 
-  // 7. Open stop-wish refusal for a launch asked to stop (`A-VLT-13`, Fact 20).
+  // 7. Open stop-wish refusal for a launch asked to stop (`A-VLT-13`).
   if (payload.launchId && !payload.checkOnlyFileLeak) {
     const stopOpen =
       hasOpenStopWishForLaunchInTx(ctx.readTx, payload.launchId) ||
@@ -3404,7 +3404,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       }
       if (wasExpired) {
         // Replacing an already-expired item ends all existing grants and shares in the same transaction
-        // so expired permissions never wake up (`A-VLT-32`, Fact 7).
+        // so expired permissions never wake up (`A-VLT-32`).
         const actorJson = JSON.stringify(payload.actor ?? payload.audit?.actor ?? migrationActor);
         for (const grant of listVaultGrantsInTx(ctx.tx, payload, {
           vaultReferenceId: payload.referenceId,
@@ -4884,7 +4884,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       }
       if (payload.mode === 'later-epoch') {
         // Later Epoch proves end ONLY for open Worker holders on the SAME hostId AND receiptStoreId
-        // with a different physicalEpoch (`A-VLT-10`, Fact 20).
+        // with a different physicalEpoch (`A-VLT-10`).
         const rows = ctx.tx.all<{
           readonly use_id: string;
           readonly holder_place_json: string | null;
@@ -5364,7 +5364,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       ctx: StorageWriteContext,
       payload: z.infer<typeof UseBackfillLegacyHoldersInputSchema>
     ) => {
-      // Mark pre-upgrade non-tool Worker uses as `holder_kind = 'unknown'` (Fact 21).
+      // Mark pre-upgrade non-tool Worker uses as `holder_kind = 'unknown'`.
       // Tool calls carry `capability_call_id IS NOT NULL` and new Core-only claims carry `injection_path IS NOT NULL`.
       const marked = ctx.tx.run(
         `UPDATE vault_use_records
@@ -7519,7 +7519,7 @@ export async function markVaultHolderEndedOffMain(
   return value;
 }
 
-/** Backfills pre-upgrade non-tool Worker uses with `holder_kind = 'unknown'` and Sandbox place facts (Fact 21). */
+/** Backfills pre-upgrade non-tool Worker uses with `holder_kind = 'unknown'` and Sandbox place facts. */
 export async function backfillLegacyWorkerHoldersOffMain(
   dataRoot: string,
   owner: VaultOwnerScopeTarget,

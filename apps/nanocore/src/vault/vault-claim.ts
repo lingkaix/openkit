@@ -154,7 +154,7 @@ export function resetLegacyHolderBackfillCacheForTest(dataRoot?: string): void {
 /**
  * Ensures pre-upgrade non-tool Worker uses in `owner` have `holder_kind = 'unknown'` and their
  * Worker Sandbox place (`hostId`, `receiptStoreId`, `physicalEpoch`, `sandboxIncarnationId`)
- * populated on first database open before the first claim (Fact 21).
+ * populated on first database open before the first claim.
  */
 export async function ensureLegacyWorkerHoldersBackfilledOffMain(
   dataRoot: string,
@@ -216,7 +216,7 @@ export async function ensureLegacyWorkerHoldersBackfilledOffMain(
  * Claims one declared Vault field in a single serialized storage step and decrypts it in memory.
  *
  * If the Vault locks or decryption fails after the storage step commits, nothing leaves Core and
- * the recorded use is marked failed (`A-VLT-9`, Fact 8).
+ * the recorded use is marked failed (`A-VLT-9`).
  */
 export async function claimVaultValue(input: ClaimVaultValueInput): Promise<ClaimVaultValueResult> {
   await ensureLegacyWorkerHoldersBackfilledOffMain(input.dataRoot, input.owner);

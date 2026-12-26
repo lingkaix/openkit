@@ -3521,7 +3521,7 @@ export async function dispatchLogicalModel<T>(input: {
           throw error;
         }
         // Always claim fresh from Vault on each attempt (including retries) so no earlier
-        // copy of a withdrawn or replaced credential is ever reused (`A-VLT-9`, Fact 8).
+        // copy of a withdrawn or replaced credential is ever reused (`A-VLT-9`).
         provider = await input.resolveGatewayProvider(
           route.providerProfileId,
           route.providerModel,
