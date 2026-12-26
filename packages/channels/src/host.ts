@@ -54,16 +54,8 @@ export function createChannelHost(dataRoot: string, core: Core) {
     input: ManagementCalls[K]['input']
   ) => {
     const live = await current();
-    if (!live && op === 'configuration')
+    if (!live && (op === 'configuration' || op === 'list'))
       return { channels: [], connections: [] } as ManagementCalls[K]['output'];
-    if (!live && op === 'list') {
-      const { owners } = input as ManagementCalls['list']['input'];
-      return {
-        channels: [],
-        connections: [],
-        connectionOwners: owners,
-      } as ManagementCalls[K]['output'];
-    }
     return ask<ManagementCalls[K]['output']>(
       live ?? start(),
       { op: 'manage', name: op, input },

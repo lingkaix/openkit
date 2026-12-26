@@ -73,7 +73,7 @@ const BOOTSTRAP_AUTHORITY_SQL = `SELECT t.token_id AS tokenId, t.owner_user_id A
   WHERE a.action = 'auth.bootstrap.consume' AND a.outcome = 'succeeded' AND t.scope = 'server-admin'
   LIMIT 2`;
 
-interface OpenKitAccessTokenRow {
+export interface OpenKitAccessTokenRow {
   schemaVersion: unknown;
   token_id: string;
   token_hash: string;
@@ -161,7 +161,7 @@ function checkChannelPrincipal(
     throw new Error('Invalid Channel Token principal.');
 }
 
-function readOpenKitAccessTokenRow(row: OpenKitAccessTokenRow): OpenKitAccessTokenRecord {
+export function readOpenKitAccessTokenRow(row: OpenKitAccessTokenRow): OpenKitAccessTokenRecord {
   const record = readRetainedV1(row, () => {
     const principalRef =
       row.principal_ref_json === null
@@ -387,6 +387,16 @@ export function insertOpenKitAccessTokenRecordInTx(
     throw new Error(`OpenKit access token record was not created: ${input.tokenId}`);
   }
   return record;
+}
+
+/** Ends one active Token by its ID alone, so that a damaged row ends too. */
+export function endAccessTokenRowInTx(tx: StorageWriteTx, tokenId: string, now: Date): void {
+  tx.run(
+    `UPDATE openkit_access_tokens SET status = 'revoked', revoked_at = ?
+     WHERE token_id = ? AND status = 'active'`,
+    now.toISOString(),
+    tokenId
+  );
 }
 
 /** Revokes one OpenKit access-token rotation family immediately inside an off-Main write tx. */
@@ -716,12 +726,22 @@ function accessTokenLifecycleActorSuffix(actor: Actor | undefined): string {
   return ` Requested by ${actor.userId}.`;
 }
 
-function recordTokenLifecycleAuditInTx(
+/** Records who issued, ended or rotated a Token, in the transaction that does it. */
+export function recordTokenLifecycleAuditInTx(
   tx: StorageWriteTx,
-  action: 'auth.token.issue' | 'auth.token.revoke' | 'auth.token.rotate',
-  record: OpenKitAccessTokenRecord,
-  actor: Actor,
-  now: Date
+  ...[action, record, actor, now]:
+    | [
+        action: 'auth.token.issue' | 'auth.token.rotate',
+        record: OpenKitAccessTokenRecord,
+        actor: Actor,
+        now: Date,
+      ]
+    | [
+        action: 'auth.token.revoke',
+        record: Pick<OpenKitAccessTokenRecord, 'tokenId'>,
+        actor: Actor,
+        now: Date,
+      ]
 ): void {
   const actorSuffix = accessTokenLifecycleActorSuffix(actor);
   let summary: string;

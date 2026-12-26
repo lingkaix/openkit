@@ -72,9 +72,10 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
+import { StorageOperationRefusalError } from './storage/core-write-operation-table.js';
 import {
   fileWorkerListNotebookPageOrigins,
-  fileWorkerSyncWorkspaceConfigName,
+  fileWorkerSyncWorkspaceConfig,
   withTrackedFileWork,
 } from './storage/file-worker-client.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
@@ -789,7 +790,7 @@ export function createWorkspaceOperations(
       try {
         const actor = publicOperationActor(context);
         const caller = userCaller(actor, context);
-        const { workspaceId, requestId, name, kind } = input;
+        const { workspaceId, requestId, name, kind, channels } = input;
         await context.recheckAdmission?.();
         return await withWorkspaceUpdateGate(workspaceId, async () => {
           const client = getCoreStorageClient(dataRoot);
@@ -801,7 +802,10 @@ export function createWorkspaceOperations(
               access: 'write',
               signal: context.signal,
             });
-            const committed = await client.write(
+            const block = (until: 'published' | 'reloaded') => {
+              if (channels === 'off') runtimeConfig.blockChannels(workspaceId, until);
+            };
+            const write = client.write(
               target,
               workspaceStorageOperations.ops.recordUpdate,
               {
@@ -813,16 +817,22 @@ export function createWorkspaceOperations(
                   updatedAt: new Date().toISOString(),
                   ...(name !== undefined ? { name } : {}),
                   ...(kind !== undefined ? { kind } : {}),
+                  ...(channels !== undefined ? { channels } : {}),
                 },
               },
               { signal: context.signal }
             );
+            const committed = await write.catch((error: unknown) => {
+              // Unless storage refused the update, nobody knows whether it was stored.
+              if (!(error instanceof StorageOperationRefusalError)) block('reloaded');
+              throw error;
+            });
             // workspace.jsonc is the single owner of editable names (review2-n1-4f0842d45 A1/B2, S-5):
             // - Completed replay: zero file writes, project current authored name.
             // - Unconfirmed replay: refuse 409 recovery_required with zero file writes.
             // - Fresh commit: CAS-write workspace.jsonc off-Main, refuse 409 recovery_required on error or base-changed,
             //   then durably confirm completion in SQLite before returning 200.
-            if (name !== undefined) {
+            if (name !== undefined || channels !== undefined) {
               if (committed.replayed) {
                 if (!committed.value.configSyncCompleted) {
                   throw new OperationError(
@@ -832,64 +842,84 @@ export function createWorkspaceOperations(
                   );
                 }
               } else {
-                const expectedBaseDigest = committed.value.baseConfigDigest;
-                if (!expectedBaseDigest) {
-                  throw new OperationError(
-                    'recovery_required',
-                    'Workspace update committed, but workspace configuration base digest is unavailable.',
-                    409
-                  );
-                }
-                let synced: Awaited<ReturnType<typeof fileWorkerSyncWorkspaceConfigName>>;
+                // A refusal holds from here on, also when one of the next steps fails.
+                block('published');
                 try {
-                  synced = await withTrackedFileWork(() =>
-                    fileWorkerSyncWorkspaceConfigName(
+                  const expectedBaseDigest = committed.value.baseConfigDigest;
+                  if (!expectedBaseDigest) {
+                    throw new OperationError(
+                      'recovery_required',
+                      'Workspace update committed, but workspace configuration base digest is unavailable.',
+                      409
+                    );
+                  }
+                  let synced: Awaited<ReturnType<typeof fileWorkerSyncWorkspaceConfig>>;
+                  try {
+                    synced = await withTrackedFileWork(() =>
+                      fileWorkerSyncWorkspaceConfig(
+                        {
+                          dataRoot,
+                          workspaceId,
+                          edit: { name, channels },
+                          expectedBaseDigest,
+                        },
+                        context.signal
+                      )
+                    );
+                  } catch (syncError) {
+                    throw new OperationError(
+                      'recovery_required',
+                      'Workspace update committed, but workspace configuration file synchronization failed.',
+                      409,
+                      { cause: syncError }
+                    );
+                  }
+                  if (!synced.synced) {
+                    throw new OperationError(
+                      'recovery_required',
+                      'Workspace update committed, but workspace.jsonc changed before configuration synchronization could apply.',
+                      409
+                    );
+                  }
+                  if (channels !== undefined)
+                    await runtimeConfig
+                      .publishWorkspaceChannels(workspaceId, channels)
+                      .catch((publishError: unknown) => {
+                        throw new OperationError(
+                          'recovery_required',
+                          'Workspace configuration updated, but the running server did not take it over. Change the setting again.',
+                          409,
+                          { cause: publishError }
+                        );
+                      });
+                  try {
+                    await client.write(
+                      target,
+                      workspaceStorageOperations.ops.confirmUpdateConfigSync,
                       {
-                        dataRoot,
-                        workspaceId,
-                        name,
-                        expectedBaseDigest,
+                        caller,
+                        confirm: {
+                          workspaceId,
+                          requestId,
+                          ...(channels !== undefined ? { channels } : {}),
+                        },
                       },
-                      context.signal
-                    )
-                  );
-                } catch (syncError) {
-                  throw new OperationError(
-                    'recovery_required',
-                    'Workspace update committed, but workspace configuration file synchronization failed.',
-                    409,
-                    { cause: syncError }
-                  );
+                      { signal: context.signal }
+                    );
+                  } catch (confirmError) {
+                    throw new OperationError(
+                      'recovery_required',
+                      'Workspace configuration updated, but completion confirmation did not commit.',
+                      409,
+                      { cause: confirmError }
+                    );
+                  }
+                } catch (error) {
+                  block('reloaded');
+                  throw error;
                 }
-                if (!synced.synced) {
-                  throw new OperationError(
-                    'recovery_required',
-                    'Workspace update committed, but workspace.jsonc changed before configuration synchronization could apply.',
-                    409
-                  );
-                }
-                try {
-                  await client.write(
-                    target,
-                    workspaceStorageOperations.ops.confirmUpdateConfigSync,
-                    {
-                      caller,
-                      confirm: {
-                        workspaceId,
-                        requestId,
-                      },
-                    },
-                    { signal: context.signal }
-                  );
-                } catch (confirmError) {
-                  throw new OperationError(
-                    'recovery_required',
-                    'Workspace configuration updated, but completion confirmation did not commit.',
-                    409,
-                    { cause: confirmError }
-                  );
-                }
-                await publishConfig(workspaceId, name).catch(() => undefined);
+                if (name !== undefined)
+                  await publishConfig(workspaceId, name).catch(() => undefined);
               }
             }
             const administratorEligible = isCurrentDeploymentAdministrator(owner, actor);
@@ -1843,6 +1873,7 @@ export function createWorkspaceOperations(
           acceptDamagedState: value.acceptDamagedState,
           fileAdmission,
           reloadRecoveredWorkspace,
+          channelsBlocked: () => runtimeConfig.isBlockingChannels(value.workspaceId),
           signal: context.signal,
         });
       } catch (error) {
@@ -1882,6 +1913,7 @@ export function createWorkspaceOperations(
           requestId: lifecycleRequestId(context),
           fileAdmission,
           reloadRecoveredWorkspace,
+          channelsBlocked: () => runtimeConfig.isBlockingChannels(value.workspaceId),
           signal: context.signal,
         });
       } catch (error) {

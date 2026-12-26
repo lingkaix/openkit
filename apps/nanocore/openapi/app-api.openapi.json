@@ -45699,6 +45699,10 @@
             ],
             "additionalProperties": false
           },
+          "channels": {
+            "type": "string",
+            "const": "off"
+          },
           "createdAt": {
             "type": "string",
             "minLength": 1
@@ -45851,6 +45855,10 @@
             ],
             "additionalProperties": false
           },
+          "channels": {
+            "type": "string",
+            "const": "off"
+          },
           "createdAt": {
             "type": "string",
             "minLength": 1
@@ -45965,6 +45973,13 @@
               "personal"
             ]
           },
+          "channels": {
+            "type": "string",
+            "enum": [
+              "on",
+              "off"
+            ]
+          },
           "workspaceId": {
             "type": "string",
             "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
@@ -46067,6 +46082,10 @@
               "manifestDigest"
             ],
             "additionalProperties": false
+          },
+          "channels": {
+            "type": "string",
+            "const": "off"
           },
           "createdAt": {
             "type": "string",
@@ -46571,6 +46590,10 @@
                   "manifestDigest"
                 ],
                 "additionalProperties": false
+              },
+              "channels": {
+                "type": "string",
+                "const": "off"
               },
               "createdAt": {
                 "type": "string",
@@ -47137,6 +47160,10 @@
                         "manifestDigest"
                       ],
                       "additionalProperties": false
+                    },
+                    "channels": {
+                      "type": "string",
+                      "const": "off"
                     },
                     "createdAt": {
                       "type": "string",
@@ -57142,6 +57169,10 @@
                       "manifestDigest"
                     ],
                     "additionalProperties": false
+                  },
+                  "channels": {
+                    "type": "string",
+                    "const": "off"
                   },
                   "createdAt": {
                     "type": "string",
@@ -201159,6 +201190,10 @@
                     ],
                     "additionalProperties": false
                   },
+                  "channels": {
+                    "type": "string",
+                    "const": "off"
+                  },
                   "createdAt": {
                     "type": "string",
                     "minLength": 1
@@ -202254,5 +202289,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:b99d5aa286bca08ebdc239ad463d0d1d01ec672d9963822045b994e276e86bfd"
+  "x-openkit-source-digest": "sha256:495db15ef322e177853de83dc2cc9f2efebdaae9e84e2f1ae975595b60593f73"
 }

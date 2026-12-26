@@ -133,12 +133,18 @@ export class ChannelFiles {
   /** The worker's process owner must see a hold even when a program has gone silent. */
   onConfigured?: () => void;
 
-  configure(next: Configuration, now = Date.now()) {
+  /**
+   * @param otherAccount The connection of which a person says that it speaks through another account.
+   *   Its program may never have named one, so the records alone cannot show this change.
+   */
+  configure(next: Configuration, now = Date.now(), otherAccount?: string) {
     const config = ConfigurationSchema.parse(next);
     if (config.set !== this.header.set) throw new Error('Channel configuration set changed');
     const accounts = new Map(config.connections.map((c) => [c.id, c.account]));
     const changed = new Set(
-      this.config.connections.filter((c) => accounts.get(c.id) !== c.account).map((c) => c.id)
+      this.config.connections
+        .filter((c) => c.id === otherAccount || accounts.get(c.id) !== c.account)
+        .map((c) => c.id)
     );
     // Close before publishing: a repeat after restart must not recreate a reply for a different account.
     if (changed.size) {

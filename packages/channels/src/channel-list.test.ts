@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest';
+import { expect, it } from 'vitest';
 import { channelList } from './channel-list.js';
 import { Confirmations } from './confirmation.js';
 import type { Channel, Configuration, Connection } from './records.js';
@@ -33,11 +33,9 @@ const configuration: Configuration = {
   channels: [waiting],
 };
 const member = {
-  userId: waiting.owner,
-  connectionOwners: [{ kind: 'user' as const, id: waiting.owner }],
+  user: waiting.owner,
   sessions: { availability: () => ({ ready: false, input: null }) },
-  channelStatus: () => ({ expiresAt: null, problem: null }),
-  connectionAccess: () => ({ kind: 'use' }) as const,
+  observe: () => ({ problem: null, lastRequestAt: null }),
 };
 
 it('shows only the current candidate to its owner, never the previous end or a stale answer', () => {
@@ -53,12 +51,9 @@ it('shows only the current candidate to its owner, never the previous end or a s
   const seen = { place: 'new-place', sender: 'first' };
   sign(seen);
   expect(read()).toEqual(seen);
-  const status = vi.fn(member.channelStatus);
-  expect(
-    channelList(configuration, proofs, { ...member, userId: 'other', channelStatus: status }, now)
-      .channels
-  ).toEqual([]);
-  expect(status).not.toHaveBeenCalled();
+  expect(channelList(configuration, proofs, { ...member, user: 'other' }, now).channels).toEqual(
+    []
+  );
   for (const change of [{ binding: 'after-account-change' }, { connection: 'another-bot' }]) {
     const moved = { ...configuration, channels: [{ ...waiting, ...change }] };
     expect(channelList(moved, proofs, member, now).channels[0]?.outside).toBeNull();
@@ -69,19 +64,17 @@ it('shows only the current candidate to its owner, never the previous end or a s
   const replacement = { ...seen, sender: 'second' };
   sign(replacement);
   expect(read()).toEqual(replacement);
-  expect(proofs.confirm(waiting, member.userId, seen, now)).toBeNull();
+  expect(proofs.confirm(waiting, member.user, seen, now)).toBeNull();
   expect(read(now + 600000)).toBeNull();
   sign(replacement);
-  expect(proofs.confirm(waiting, member.userId, replacement, now)).toEqual(replacement);
+  expect(proofs.confirm(waiting, member.user, replacement, now)).toEqual(replacement);
   expect(read()).toBeNull();
 });
 
-it('reports the live code expiry while waiting, then the Token expiry after confirmation', () => {
+it('reports the live code expiry while waiting, and none after confirmation', () => {
   const proofs = new Confirmations();
-  const tokenExpiry = '2027-12-26T08:00:00.000Z';
-  const access = { ...member, channelStatus: () => ({ expiresAt: tokenExpiry, problem: null }) };
   const read = (time: number, source = proofs, channel = waiting) =>
-    channelList({ ...configuration, channels: [channel] }, source, access, time).channels[0];
+    channelList({ ...configuration, channels: [channel] }, source, member, time).channels[0];
   const issued = now + 30_000;
   const code = proofs.issue(waiting, issued);
   if (!code) throw new Error('Expected an incoming challenge');
@@ -95,9 +88,7 @@ it('reports the live code expiry while waiting, then the Token expiry after conf
   expect(proofs.confirm(waiting, waiting.owner, end, issued + 3)).toEqual(end);
   expect(read(issued + 4)?.expiresAt).toBeNull();
   for (const state of ['open', 'paused'] as const) {
-    expect(read(issued + 4, proofs, { ...waiting, state, outside: end })?.expiresAt).toBe(
-      tokenExpiry
-    );
+    expect(read(issued + 4, proofs, { ...waiting, state, outside: end })?.expiresAt).toBeNull();
   }
 });
 
@@ -130,56 +121,20 @@ it('shows the destination of a live send-only challenge and keeps the code out o
   }
 });
 
-it('omits unavailable and other personal connections, and withholds shared account details from a member', () => {
-  const shared: Connection = { ...bot, id: 'team', owner: { kind: 'workspace', id: 'work' } };
+it('leaves out the connections of other people and shows what stopped a connection', () => {
+  const seen = { problem: 'Check the account.', lastRequestAt: waiting.since };
   const records: Configuration = {
     ...configuration,
     connections: [
       bot,
-      shared,
-      { ...shared, id: 'not-available' },
+      { ...bot, id: 'team', owner: { kind: 'workspace', id: 'work' }, held: null },
       { ...bot, id: 'personal', owner: { kind: 'user', id: 'other' } },
     ],
   };
-  const rights = (connection: Connection) =>
-    connection.id === 'not-available' ? null : member.connectionAccess();
-  const proofs = new Confirmations();
-  const list = channelList(records, proofs, { ...member, connectionAccess: rights }, now);
-  expect(list.connectionOwners).toEqual(member.connectionOwners);
-  expect(list.connections).toEqual(
-    [bot, shared].map(({ id, name, program, owner, enabled }) => ({
-      id,
-      name,
-      program,
-      owner,
-      enabled,
-      canManage: false,
-      ready: false,
-      input: null,
-      account: null,
-      problem: null,
-      lastRequestAt: null,
-    }))
-  );
-  const manager = channelList(
-    configuration,
-    proofs,
-    {
-      ...member,
-      connectionAccess: () => ({
-        kind: 'manage',
-        problem: 'Check the account.',
-        lastRequestAt: waiting.since,
-      }),
-    },
-    now
-  );
-  expect(manager.connections[0]).toMatchObject({
-    canManage: true,
-    account: bot.account,
-    problem: 'Check the account.',
-    lastRequestAt: waiting.since,
-  });
-  expect(JSON.stringify(manager)).not.toContain('private-diagnostic');
-  expect(JSON.stringify(manager)).not.toContain('binding');
+  const list = channelList(records, new Confirmations(), { ...member, observe: () => seen }, now);
+  expect(list.connections).toMatchObject([
+    { id: 'bot', account: bot.account, ...seen, problem: bot.held },
+    { id: 'team', account: bot.account, ...seen },
+  ]);
+  expect(JSON.stringify(list)).not.toContain('binding');
 });

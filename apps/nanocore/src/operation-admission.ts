@@ -1097,8 +1097,13 @@ async function permitWorkspace(
 ): Promise<WorkspacePermission | null> {
   const registered = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId];
   const id = operationIdOf(definition);
+  const channels = id === 'workspace.update' ? input?.channels : undefined;
+  // Any active member may refuse Channels, whatever else a Server restriction takes from them (A-COM-40).
+  const onlyRefusesChannels =
+    channels === 'off' && input?.name === undefined && input?.kind === undefined;
   const unconditionallySelfProtective =
-    id !== null && id !== 'turn.interrupt' && SELF_PROTECTIVE_OPERATIONS.has(id);
+    onlyRefusesChannels ||
+    (id !== null && id !== 'turn.interrupt' && SELF_PROTECTIVE_OPERATIONS.has(id));
   const permits = async (
     policyOperation: OperationDefinition['policyOperation'],
     ignoreServerRestrictions = unconditionallySelfProtective
@@ -1150,6 +1155,7 @@ async function permitWorkspace(
     }
   }
   if (!permission) return null;
+  if (channels === 'on' && !(await permits('workspace.configure'))) return null;
   if (id === 'administration.conversation-submit' && !(await permits('llm.gateway.use')))
     return null;
   if (

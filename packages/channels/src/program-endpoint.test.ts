@@ -99,30 +99,21 @@ function setup(connection = bot) {
   return { directory, files, sessions, submit, proofs, incoming, next, call };
 }
 
-it('lists rights, readiness and the last agreed input per connection, not per program', async () => {
+it('lists readiness and the last agreed input per connection, not per program', async () => {
   const { files, sessions, proofs, call } = setup({ ...bot, account: null });
   const view = (at = now) =>
     channelList(
       files.configuration,
       proofs,
       {
-        userId: initial.owner,
-        connectionOwners: [
-          { kind: 'server' },
-          { kind: 'user', id: initial.owner },
-          { kind: 'workspace', id: 'allowed' },
-        ],
+        user: initial.owner,
         sessions,
-        channelStatus: () => ({ expiresAt: null, problem: null }),
-        connectionAccess: (c) =>
-          c.id === 'other'
-            ? { kind: 'use' }
-            : { kind: 'manage', problem: null, lastRequestAt: null },
+        observe: () => ({ problem: null, lastRequestAt: null }),
       },
       at
     );
-  expect(view().connections[0]).toMatchObject({ canManage: true, ready: false, input: null });
-  expect(view().connections[1]).toMatchObject({ canManage: false, ready: false, input: null });
+  expect(view().connections[0]).toMatchObject({ ready: false, input: null });
+  expect(view().connections[1]).toMatchObject({ ready: false, input: null });
   const session = randomUUID();
   await call({ method: 'initialize', params: start(session) });
   const other = randomUUID();
@@ -137,7 +128,7 @@ it('lists rights, readiness and the last agreed input per connection, not per pr
   expect(view().connections[1]).toMatchObject({
     ready: true,
     input: false,
-    account: null,
+    account: 'first',
     problem: null,
     lastRequestAt: null,
   });
@@ -194,11 +185,9 @@ it('does not count an empty account as ready or replace the account shown to the
     files.configuration,
     proofs,
     {
-      userId: initial.owner,
-      connectionOwners: [],
+      user: initial.owner,
       sessions,
-      channelStatus: () => ({ expiresAt: null, problem: null }),
-      connectionAccess: () => ({ kind: 'manage', problem: null, lastRequestAt: null }),
+      observe: () => ({ problem: null, lastRequestAt: null }),
     },
     now
   );

@@ -1670,7 +1670,7 @@
     "workspace.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:e2f1fddd5a9c51675d7f516bce9a0b25e4583830f16bfb68f26c667865c22b3b"
+      "digest": "sha256:ea33881d6b9031c49b6b81f4838226132450e3520890fdc6c7fad64bd3c10b2e"
     },
     "workspace.delete": {
       "stability": "settled",
@@ -1714,7 +1714,7 @@
     "workspace.list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:c197eca113f3de1bc4210a3941be329524ccb25ec860fe011f05ce8f1c77a876"
+      "digest": "sha256:b2c0058bf1938cdaa57cd87413ebf71a77a1db04d529b18e4120d77ca1ed33a5"
     },
     "workspace.member-list": {
       "stability": "release-coupled",

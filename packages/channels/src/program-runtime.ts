@@ -34,20 +34,25 @@ export class ProgramRuntime {
     this.official = new OfficialPrograms(this.services);
   }
 
-  readonly manage: Manage = async (op, input) => {
+  readonly manage: Manage = (op, input) => {
     const { files, sessions } = this.services;
-    let stopped: string | undefined;
-    try {
-      return await runManagement(
-        {
-          files,
-          sessions,
-          confirmations: sessions.confirmations,
-          now: Date.now,
-          observe: (id) => this.observations.get(id) ?? { problem: null, lastRequestAt: null },
-          stop: async (id) => {
-            if (this.stopping.has(id)) throw new Error('Channel connection is already stopping');
-            stopped = id;
+    // The old key stays blocked from the start of the wait until Core has stored or refused the change.
+    const go = (id: string) => {
+      this.stopping.delete(id);
+      this.observations.delete(id);
+    };
+    return runManagement(
+      {
+        files,
+        sessions,
+        confirmations: sessions.confirmations,
+        now: Date.now,
+        observe: (id) => this.observations.get(id) ?? { problem: null, lastRequestAt: null },
+        isStopped: (id) => this.stopping.has(id),
+        go,
+        stop: async (id) => {
+          if (this.stopping.has(id)) throw new Error('Channel connection is already stopping');
+          try {
             await new Promise<void>((resolve) => {
               const timeout = setTimeout(resolve, 5000);
               const finish = () => {
@@ -59,18 +64,15 @@ export class ProgramRuntime {
             });
             sessions.end(id, Date.now());
             await this.official.close(id);
-          },
+          } catch (error) {
+            go(id);
+            throw error;
+          }
         },
-        op,
-        input
-      );
-    } finally {
-      // Keep the old key blocked until the command publishes the replacement, not just until exit.
-      if (stopped !== undefined) {
-        this.stopping.delete(stopped);
-        this.observations.delete(stopped);
-      }
-    }
+      },
+      op,
+      input
+    );
   };
 
   private connectionFor(key: string) {

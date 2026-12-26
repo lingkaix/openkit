@@ -74,24 +74,14 @@ it('shares the worker between management and authenticated requests, including r
       inside: { kind: 'inbox', workspaces: null },
     });
     expect('channel' in opened).toBe(true);
-    const view = await host.manage('list', {
-      user: 'person',
-      owners: [],
-      access: { [added.connection]: 'use' },
-      status: {},
-    });
+    const view = await host.manage('list', { user: 'person' });
     expect(view.channels[0]?.expiresAt).not.toBeNull();
   } finally {
     await host.close();
   }
   const restarted = createHost(path, { reconcile, allowed: async () => true });
   try {
-    const view = await restarted.manage('list', {
-      user: 'person',
-      owners: [],
-      access: {},
-      status: {},
-    });
+    const view = await restarted.manage('list', { user: 'person' });
     expect(view.channels[0]?.expiresAt).toBeNull();
     expect(await restarted.request(key, start(session))).toHaveProperty('result');
   } finally {
@@ -150,15 +140,7 @@ it.each([true, false])(
       };
       const first = await open('first', 0);
       const second = await open('second', 1);
-      const read = async () =>
-        (
-          await host.manage('list', {
-            user: owner,
-            owners: [],
-            access: { [connection]: 'use' },
-            status: {},
-          })
-        ).channels;
+      const read = async () => (await host.manage('list', { user: owner })).channels;
       const before = await read();
       expect(before[1]?.outside).toEqual({ place: 'second', sender: 'second' });
       expect(before[1]?.expiresAt).toEqual(expect.any(String));
@@ -209,7 +191,9 @@ it('refuses a key replaced during the owner check and never releases a cancelled
     const first = hold();
     const abandoned = host.request(key, start(randomUUID()));
     await first.entered;
+    await host.manage('connection-stop', { id: connection });
     const changed = await host.manage('connection-key', { id: connection, by: 'person' });
+    await host.manage('connection-go', { id: connection });
     first.resume();
     expect(await abandoned).toBeNull();
     if (!('key' in changed)) throw new Error('Expected a new key');
@@ -238,6 +222,52 @@ it('refuses a key replaced during the owner check and never releases a cancelled
     expect(send?.text.startsWith('Your OpenKit confirmation code is ')).toBe(true);
   } finally {
     await host.close();
+  }
+});
+
+it('ends a queued fixed reply across an explicit account change even when neither account is named', async () => {
+  const path = root();
+  const core = { reconcile: async () => {}, allowed: async () => true };
+  const host = createHost(path, core);
+  const session = randomUUID();
+  const next = randomUUID();
+  const message = {
+    id: 'before',
+    place: 'room',
+    sender: 'visitor',
+    text: 'Hi',
+    time: new Date().toISOString(),
+  };
+  const { connection: id, key } = await host.manage('connection-add', add);
+  if (!key) throw new Error('Expected an own key');
+  try {
+    expect(await host.request(key, start(session))).toHaveProperty('result');
+    expect(await host.request(key, frame('message', { session, ...message }))).toHaveProperty(
+      'result'
+    );
+    expect(await host.manage('connection-stop', { id })).toBe(true);
+    expect(await host.manage('connection-account', { id })).toBe(true);
+    await host.manage('connection-go', { id });
+    expect(await host.request(key, start(next, true, session))).toHaveProperty('result');
+    expect(await host.request(key, poll(next))).toMatchObject({ result: { send: null } });
+  } finally {
+    await host.close();
+  }
+  const reopened = createHost(path, core);
+  try {
+    const last = (await reopened.manage('configuration', null)).connections[0];
+    expect(last?.account).toBeNull();
+    const copy = randomUUID();
+    const input = (id: string) => frame('message', { session: copy, ...message, id });
+    expect(await reopened.request(key, start(copy, true, next))).toHaveProperty('result');
+    expect(await reopened.request(key, input(message.id))).toHaveProperty('result');
+    expect(await reopened.request(key, poll(copy))).toMatchObject({ result: { send: null } });
+    expect(await reopened.request(key, input('after'))).toHaveProperty('result');
+    expect(await reopened.request(key, poll(copy))).toMatchObject({
+      result: { send: { number: 1 } },
+    });
+  } finally {
+    await reopened.close();
   }
 });
 

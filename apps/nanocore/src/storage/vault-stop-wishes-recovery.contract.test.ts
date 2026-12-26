@@ -356,6 +356,8 @@ describe('durable emergency withdrawal stop wishes', () => {
           root: core.dataRoot,
           files: new Set(),
           replaced: { tx: replaced, root: core.dataRoot, isReadable: () => true },
+          liveRoot: core.dataRoot,
+          channelsBlocked: false,
           ownerUserId: owner.userId,
           now: new Date().toISOString(),
           restoredBy: { userId: administrator.userId, requestId: randomUUID() },

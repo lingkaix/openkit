@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 
 const id = z.string().min(1);
@@ -18,6 +19,8 @@ export const ConnectionSchema = z.strictObject({
   account: id.nullable(),
   keyHash: digest.optional(),
   by: id,
+  /** The stay of `by` in the Workspace that owns the connection. Without it Core refuses such a connection. */
+  membership: id.optional(),
   enabled: z.boolean(),
   held: z.string().nullable(),
 });
@@ -166,3 +169,16 @@ export const HistoryEntrySchema = z.union([
 
 export type HistoryEntry = z.infer<typeof HistoryEntrySchema>;
 export type HistoryHeader = z.infer<typeof HistoryHeaderSchema>;
+
+/** The start of the present state. It never goes back, also when the clock does. */
+export const sinceNow = ({ since }: Channel, now: number) =>
+  new Date(Math.max(now, Date.parse(since))).toISOString();
+
+/**
+ * Starts the confirmation of a Channel again. While a Channel waits, `since` stands for this one
+ * confirmation, so it is always later than every earlier start of this Channel.
+ */
+export function waitAgain(channel: Channel, now: number): Channel {
+  const since = sinceNow(channel, Math.max(now, Date.parse(channel.since) + 1));
+  return { ...channel, binding: randomUUID(), outside: null, state: 'waiting', since };
+}

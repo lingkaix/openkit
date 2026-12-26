@@ -69,7 +69,7 @@ const boundary = {
   binding: 'json',
   scope: { kind: 'user' },
   target: { kind: 'user' },
-  credentials: [...signedIn, 'user-bearer', 'deployment-administrator'],
+  credentials: [...signedIn, 'deployment-administrator'],
   policyOperation: 'api.call',
   mutating: true,
   successStatus: 200,

@@ -620,6 +620,7 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
       nextGeneration: 2,
       restoredBy: { userId: administrator.userId, requestId: restoreReqId },
       ownerUserId: owner.userId,
+      channelsBlocked: false,
       failedChecks: [],
       expectedPurposes: ['backup', 'preservation'],
     });

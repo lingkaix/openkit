@@ -108,6 +108,31 @@ export function arrangeToolRestriction(
   ]);
 }
 
+/** The statement that takes rights from one person in the whole server. */
+export function restrictionOf(userId: string, actions: Written<Permission>['scope']['actions']) {
+  const server = { owner: { kind: 'server' as const }, kind: 'server' as const, id: 'server' };
+  return {
+    id: 'restricted-person',
+    effect: 'prohibit' as const,
+    scope: {
+      subjects: [personOf(userId)],
+      actions,
+      resources: [{ kind: 'container' as const, container: server }],
+    },
+    lifetime: { anchor: server },
+  };
+}
+
+/** Takes rights from one person in the whole server. */
+export function arrangePersonRestriction(
+  dataRoot: string,
+  administratorId: string,
+  userId: string,
+  actions: Written<Permission>['scope']['actions']
+): Promise<void> {
+  return arrangePolicy(dataRoot, administratorId, [restrictionOf(userId, actions)]);
+}
+
 /** A rule about the Actions of one Workspace for the calls of one person. */
 export interface ActionRule {
   readonly workspaceId: string;
@@ -192,17 +217,13 @@ type Permission = z.infer<typeof PolicyPermissionV1Schema>;
 type Binding = z.infer<typeof PolicyBindingV1Schema>;
 type Written<T> = Omit<T, 'state' | 'grant' | 'author' | 'authority' | 'authoredAt'>;
 
-/**
- * Stores statements that an administrator has written, on a stopped Core.
- *
- * A case about the administrator's own steps uses the public operations instead.
- */
-async function arrangePolicy(
+/** Records the statements as an administrator's admitted Policy, and returns the Policy document. */
+export async function admitPolicy(
   dataRoot: string,
   administratorId: string,
   written: readonly (Omit<Written<Permission>, 'kind'> | Written<Binding>)[],
   authoredAt = '2026-12-22T00:00:00.000Z'
-): Promise<void> {
+) {
   const person = personOf(administratorId);
   const document = {
     schemaVersion: 1 as const,
@@ -216,10 +237,6 @@ async function arrangePolicy(
       authoredAt,
     })),
   };
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.policy = { ...config.policy, mediation: document };
-  await writeFile(path, JSON.stringify(config));
   const policyRevision = policyDigest(document);
   const decisionId = allocateEntityId('pd');
   await recordProductPermissionDecision({
@@ -245,5 +262,24 @@ async function arrangePolicy(
     resource: 'policy:server',
     summary: 'The arranged Policy took effect.',
   });
+  return document;
+}
+
+/**
+ * Stores statements that an administrator has written, on a stopped Core.
+ *
+ * A case about the administrator's own steps uses the public operations instead.
+ */
+async function arrangePolicy(
+  dataRoot: string,
+  administratorId: string,
+  written: Parameters<typeof admitPolicy>[2],
+  authoredAt?: string
+): Promise<void> {
+  const document = await admitPolicy(dataRoot, administratorId, written, authoredAt);
+  const path = join(dataRoot, 'config', 'server.jsonc');
+  const config = JSON.parse(await readFile(path, 'utf8'));
+  config.policy = { ...config.policy, mediation: document };
+  await writeFile(path, JSON.stringify(config));
   await shutdownCoreStorageClient(dataRoot);
 }

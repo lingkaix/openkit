@@ -436,6 +436,14 @@ For an existing account, refer an email change or a grant or revocation of serve
 
 Do not print token secrets. For automation, follow the [delegated issuance procedure](nanocore-deployment-modes.en.md) and use a named local destination.
 
+## Manage Channels
+
+A Channel leads from one confirmed outside place to the inbox of its owner. Each person manages their own Channels while they are signed in. The Token of an administrator can also use `channel.list`, `channel.close`, `channel.connection-retry` and `channel.connection-remove`, for the Channels of its own owner and the connections that this owner manages. It cannot open, confirm or change a Channel, and it cannot add or change a connection. A Token of any other kind can use none of these operations, as with `caller.read` and `credential.list`.
+
+A connection of a Workspace belongs to the membership of the member who received its key. When this member leaves the Workspace, the connection stops, and it stays stopped if they come back. The same applies after a restore that could not read who the members were. To start it again, a present member who may change the Workspace makes a new key with `channel.connection-update` and gives it to the program. The Channels of the connection stay as they are. A connection of the Server has no such rule: when an administrator leaves, make new keys for the Server connections whose key this person received.
+
+To end a Channel in an emergency, use `channel.close`, or `credential.revoke` for its Token. After a revocation the Channel cannot act until its owner resumes it. To stop every Channel into one Workspace, refuse Channels in this Workspace. See `workspace.channels` in the [configuration manual](nanocore-data-root-config.en.md).
+
 ## Administer Server-shared MCP supply
 
 Use a currently usable deployment-administrator credential. Describe each `administration.server-mcp-*` or `vault.server-mcp-*` operation before calling it through the administrator CLI. Pass one flat JSON object through `--input -`. For mutations, use a unique `requestId` and preserve that identity for exact replay and inspection. Discovery preview has no request identity or replay guarantee. Ordinary Workspace membership and Workspace tokens cannot administer Server supply or material.

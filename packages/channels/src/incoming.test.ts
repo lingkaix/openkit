@@ -248,11 +248,9 @@ it.each(['place', 'sender'])(
         files.configuration,
         confirmations,
         {
-          userId: waiting.owner,
-          connectionOwners: [],
+          user: waiting.owner,
           sessions: new Sessions(files, now),
-          channelStatus: () => ({ expiresAt: null, problem: null }),
-          connectionAccess: () => ({ kind: 'use' }),
+          observe: () => ({ problem: null, lastRequestAt: null }),
         },
         now
       );

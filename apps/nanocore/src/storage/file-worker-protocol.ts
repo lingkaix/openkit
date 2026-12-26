@@ -43,6 +43,7 @@ import type {
   ServerWorkspaceBackupPurpose,
   ServerWorkspaceBackupRequestBinding,
 } from './workspace-backup-bundle.js';
+import type { WorkspaceSettingsEdit } from './workspace-settings-file.js';
 
 /** The copy that a restore kept of the Workspace that it replaced, as the restore recorded it. */
 export interface FileWorkerKeptWorkspace {
@@ -454,6 +455,8 @@ export type FileWorkerRequest =
       readonly failedChecks: readonly string[];
       readonly restoredBy: { readonly userId: string; readonly requestId: string };
       readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
+      /** A refusal of Channels that the running Core holds and the present file does not have yet. */
+      readonly channelsBlocked: boolean;
       readonly maxAllowedBytes?: number | undefined;
     }
   | {
@@ -571,10 +574,10 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
-      readonly kind: 'sync-workspace-config-name';
+      readonly kind: 'sync-workspace-config';
       readonly dataRoot: string;
       readonly workspaceId: string;
-      readonly name: string;
+      readonly edit: WorkspaceSettingsEdit;
       readonly expectedBaseDigest: string;
     }
   | {
@@ -782,7 +785,7 @@ export interface FileWorkerBackupDownloadChunkResult {
 }
 
 /** Result of post-commit CAS projection of a Workspace rename into `workspace.jsonc`. */
-export type FileWorkerSyncWorkspaceConfigNameResult =
+export type FileWorkerSyncWorkspaceConfigResult =
   | { readonly synced: true; readonly changed: boolean }
   | { readonly synced: false; readonly reason: 'base-changed' };
 
