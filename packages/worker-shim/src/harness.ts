@@ -279,6 +279,8 @@ class ResidentRuntime {
   private readonly ownerSignal: AbortSignal | undefined;
   private readonly clock: WorkerClock | undefined;
   private readonly removeInputSlot: (path: string) => Promise<void>;
+  private readonly retiredLaunches: ReadonlySet<string> | undefined;
+  private readonly closedLaunches = new Set<string>();
   private readonly sessions = new Map<string, HarnessSession>();
 
   /** Starts with an empty Harness handle registry. */
@@ -287,12 +289,18 @@ class ResidentRuntime {
     this.clock = controls?.clock;
     this.removeInputSlot =
       controls?.removeInputSlot ?? ((path) => rm(path, { force: true, recursive: true }));
+    this.retiredLaunches = controls?.retiredLaunches;
     this.environment = options.environment ?? process.env;
     this.integration = options.integration;
     this.threadRootDirectory = resolve(options.threadRootDirectory ?? '/openkit/threads');
     this.rootDirectory = resolve(options.rootDirectory ?? '/openkit/harness/handles');
     this.sandboxRoot = resolve(options.sandboxRoot ?? '/openkit');
     this.ownerSignal = options.signal;
+  }
+
+  /** Counts open or unproved resident bindings held by this Harness. */
+  public openSessionCount(): number {
+    return this.sessions.size + this.unprovedResidents;
   }
 
   /** Stops new admissions and reports the remaining resident bindings. */
@@ -363,6 +371,8 @@ class ResidentRuntime {
       const threadKey = `${this.sandboxRoot}\0${body.threadId}`;
       if (
         this.sessions.has(body.harnessHandleId) ||
+        this.closedLaunches.has(body.launchId) ||
+        this.retiredLaunches?.has(body.launchId) ||
         [...this.sessions.values()].some((session) => session.launchId === body.launchId) ||
         LIVE_THREAD_BINDINGS.has(threadKey)
       ) {
@@ -1012,6 +1022,7 @@ class ResidentRuntime {
     await rm(session.sessionDirectory, { force: true, recursive: true });
     LIVE_THREAD_BINDINGS.delete(`${this.sandboxRoot}\0${session.threadId}`);
     this.sessions.delete(session.bindingId);
+    this.closedLaunches.add(session.launchId);
     return { childState: session.resident.childState(), privateState: 'absent', state: 'closed' };
   }
 
@@ -1229,10 +1240,11 @@ class ResidentRuntime {
   }
 }
 
-/** Package-internal test controls for clock and Turn input slot removal. */
+/** Package-internal controls for clock, Turn input slot removal, and retired launch tracking. */
 export interface ResidentRuntimeControls {
   readonly clock?: WorkerClock | undefined;
   readonly removeInputSlot?: ((path: string) => Promise<void>) | undefined;
+  readonly retiredLaunches?: ReadonlySet<string> | undefined;
 }
 
 let injectedRuntimeControls: ResidentRuntimeControls | undefined;
@@ -1288,6 +1300,11 @@ export class WorkerHarness {
     const controls = injectedRuntimeControls;
     injectedRuntimeControls = undefined;
     this.runtime = new ResidentRuntime(options, controls);
+  }
+
+  /** Reports open or unproved resident bindings still owned by this Harness. */
+  public openSessionCount(): number {
+    return this.runtime.openSessionCount();
   }
 
   /**
@@ -1839,6 +1856,10 @@ export async function runWorkerHarness(
     string,
     { readonly harness: WorkerHarness; nextSequence: number; busy: boolean; resultRefused?: true }
   >();
+  // Retired instances leave the advertised poll roster once Core acknowledges their clean close,
+  // while their IDs and finished launches stay blocked from replay for the life of the Sandbox.
+  const retiredHarnesses = new Set<string>();
+  const retiredLaunches = new Set<string>();
   const loopController = new AbortController();
   const loopSignal = options.signal
     ? AbortSignal.any([options.signal, loopController.signal])
@@ -1918,6 +1939,23 @@ export async function runWorkerHarness(
           owner.resultRefused = true;
           settled = result(command, 'unknown', { reasonCode: 'outcome_unknown' });
         }
+        const closedLaunchId =
+          command.operation === 'session.close' &&
+          isRecord(command.body) &&
+          typeof command.body.launchId === 'string'
+            ? command.body.launchId
+            : null;
+        const closeVerifiedAbsent =
+          command.operation === 'session.close' &&
+          !localFault &&
+          settled?.disposition === 'succeeded' &&
+          isRecord(settled.body) &&
+          settled.body.state === 'closed' &&
+          settled.body.childState === 'absent' &&
+          settled.body.privateState === 'absent';
+        if (closeVerifiedAbsent && closedLaunchId) {
+          retiredLaunches.add(closedLaunchId);
+        }
         const resultResponse = await requestWithOutageBudget(
           integration,
           HARNESS_RESULT_PATH,
@@ -1973,6 +2011,10 @@ export async function runWorkerHarness(
         }
         owner.nextSequence += 1;
         owner.busy = false;
+        if (closeVerifiedAbsent && owner.harness.openSessionCount() === 0) {
+          retiredHarnesses.add(command.harnessInstanceId);
+          harnesses.delete(command.harnessInstanceId);
+        }
         wakePoll();
       } catch (error) {
         if (error instanceof HarnessResultRecordOutageError) {
@@ -2022,17 +2064,20 @@ export async function runWorkerHarness(
           ? HarnessCommandEnvelopeReaderSchema.parse(JSON.parse(await response.text()))
           : null;
       let owner = command ? harnesses.get(command.harnessInstanceId) : undefined;
-      if (!command || owner?.resultRefused) {
+      if (!command || owner?.resultRefused || retiredHarnesses.has(command.harnessInstanceId)) {
         await waitPollGap();
         continue;
       }
       if (!owner) {
         owner = {
-          harness: new WorkerHarness({
-            environment: options.environment,
-            integration,
-            signal: loopSignal,
-          }),
+          harness: createWorkerHarnessWithControls(
+            {
+              environment: options.environment,
+              integration,
+              signal: loopSignal,
+            },
+            { retiredLaunches }
+          ),
           nextSequence: 0,
           busy: false,
         };
