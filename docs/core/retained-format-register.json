@@ -198,9 +198,9 @@
       "predecessorLocation": "Core SQLite: `scheduler_admission_entries`, `scheduler_execution_attempts`; Workspace SQLite: `recurring_schedules`, `recurring_occurrences`",
       "predecessorOwner": "pre-reset durable scheduler owner; pre-reset scheduler recurring event owner",
       "class": "canonical authority and history",
-      "versionMarkerOrIdentity": "SQL schema_version 1 in each baseline. Core queue key and Workspace (schedule_id, occurrence_key)",
-      "readerBoundary": "C/scheduler-records.ts reads the original admission. C/storage/recurring-records.ts checks Workspace identity, generation-bound Turn and request keys and input digest. C/storage/recurring-portable-history.ts verifies references, range coverage and non-overlap.",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
+      "versionMarkerOrIdentity": "SQL schema_version 1 in each baseline. Core queue key and Workspace (schedule_id, occurrence_key). No new stored field on recurring schedules: schedule `responsibleUserId` and `actor` stay permanently bound to the creator/author, while active `authorization.userId` names the current starter for that revision and drives each new occurrence and expired range `snapshot.actor.responsibleUserId` and `initiatedBy` (older rows have author = starter).",
+      "readerBoundary": "C/scheduler-records.ts reads the original admission. C/storage/recurring-records.ts checks Workspace identity, generation-bound Turn and request keys and input digest. C/storage/recurring-portable-history.ts verifies references, range coverage, non-overlap, and per-revision starter consistency (all occurrences and expired ranges of one `(scheduleId, definitionRevision)` share one `snapshot.actor.responsibleUserId`, equal to `initiatedBy` on occurrences and to `authorization.userId` when that revision is active).",
+      "fixtureSources": "C/storage/automation-storage-contract.test.ts; C/contract/shared-schedules.test.ts",
       "gapOrLimit": "An external event uses the occurrence row for deduplication. The original event key and source Turn remain available through the W8 closure. W1 restores scheduling history without activation or physical claims."
     },
     {

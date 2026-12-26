@@ -10,6 +10,7 @@ import {
   AutomationMutationError,
   AutomationRecordNotFoundError,
   type AutomationStore,
+  activeScheduleActor,
 } from '../lib/automation-store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -747,7 +748,7 @@ async function verifyLivePollCaller(
     schedule.workspaceId !== source.workspaceId ||
     schedule.revision !== pollInspected.occurrence.definitionRevision ||
     schedule.authorization?.userId !== pollInspected.occurrence.initiatedBy ||
-    !isDeepStrictEqual(schedule.actor, source.triggerActor)
+    !isDeepStrictEqual(activeScheduleActor(schedule), source.triggerActor)
   ) {
     throw deniedPollError();
   }

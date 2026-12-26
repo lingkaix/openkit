@@ -7,6 +7,7 @@ import {
   type UpdateAutomationRequest,
   UpdateAutomationRequestSchema,
 } from '@openkit/protocol/retained';
+import type { Actor } from '../auth/identity.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
@@ -16,8 +17,10 @@ import {
   type AutomationHistoryEntry,
   AutomationMutationError,
   AutomationRecordNotFoundError,
+  activeScheduleActor,
   automationStorageOps,
   type UserStorageCaller,
+  type VisibleSchedule,
 } from '../storage/automation-storage-ops.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { CoreDb } from '../storage/db.js';
@@ -38,7 +41,9 @@ export {
   type AutomationHistoryEntry,
   AutomationMutationError,
   AutomationRecordNotFoundError,
+  activeScheduleActor,
   type UserStorageCaller,
+  type VisibleSchedule,
 };
 
 /** Checks off-Main whether the canonical History Turn matches its queued scheduler admission. */
@@ -71,6 +76,7 @@ export class AutomationScheduleUnavailableError extends Error {
 export interface AutomationPersonAuth {
   readonly caller: UserStorageCaller;
   readonly authentication?: AuditEvent['authentication'] | undefined;
+  readonly actor?: Actor | undefined;
   readonly revalidate?: (() => Promise<void>) | undefined;
 }
 
@@ -111,8 +117,17 @@ export class AutomationStore {
       return await run(target);
     } catch (error) {
       if (error instanceof OperationError) {
-        if (error.code === 'automation_conflict') {
+        if (
+          error.code === 'automation_conflict' ||
+          error.code === 'automation_running_for_other_person'
+        ) {
           throw new AutomationMutationError(error.message, { cause: error });
+        }
+        if (
+          error.code === 'automation_limited_thread_forbidden' ||
+          error.code === 'automation_member_required_to_start'
+        ) {
+          throw new OperationError('forbidden', error.message, 403, { cause: error });
         }
         if (error.code === 'automation_not_found') {
           throw new AutomationRecordNotFoundError(error.message, { cause: error });
@@ -168,9 +183,9 @@ export class AutomationStore {
   async listAuthorizedAutomations(
     workspaceIds: readonly string[],
     caller: StorageCaller
-  ): Promise<Schedule[]> {
+  ): Promise<VisibleSchedule[]> {
     const ids = new Set(workspaceIds);
-    const result: Schedule[] = [];
+    const result: VisibleSchedule[] = [];
     for (const { workspaceId } of await this.active()) {
       if (!ids.has(workspaceId)) continue;
       const items = await this.withWorkspaceGate(workspaceId, 'read', (target) =>
@@ -185,7 +200,21 @@ export class AutomationStore {
     return result.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   }
 
-  async getAutomation(id: string, workspaceId: string, caller: StorageCaller): Promise<Schedule> {
+  async getAutomation(
+    id: string,
+    workspaceId: string,
+    caller: Extract<StorageCaller, { readonly kind: 'core' }>
+  ): Promise<Schedule & { readonly runsForUserId: string | null }>;
+  async getAutomation(
+    id: string,
+    workspaceId: string,
+    caller: StorageCaller
+  ): Promise<VisibleSchedule>;
+  async getAutomation(
+    id: string,
+    workspaceId: string,
+    caller: StorageCaller
+  ): Promise<VisibleSchedule> {
     const record = await this.withWorkspaceGate(workspaceId, 'read', (target) =>
       getCoreStorageClient(this.coreDb.dataRoot).read(target, automationStorageOps.get, {
         workspaceId,
@@ -202,7 +231,7 @@ export class AutomationStore {
     auth: AutomationPersonAuth,
     workspaceId: string,
     mutation: AutomationDefinitionMutation
-  ): Promise<Schedule | null> {
+  ): Promise<VisibleSchedule | null> {
     if (auth.caller.kind !== 'user') {
       throw new OperationError(
         WORKSPACE_ACCESS_DENIED.code,
@@ -223,6 +252,7 @@ export class AutomationStore {
             timestamp: this.now(),
             mutation,
             ...(auth.authentication ? { authentication: auth.authentication } : {}),
+            ...(auth.actor ? { credential: auth.actor } : {}),
           }
         );
         return value;
@@ -236,13 +266,13 @@ export class AutomationStore {
   async createAutomation(
     auth: AutomationPersonAuth,
     value: CreateAutomationRequest
-  ): Promise<Schedule> {
+  ): Promise<Schedule & { readonly runsForUserId: string | null }> {
     const input = CreateAutomationRequestSchema.strict().parse(value);
     return (await this.publish(auth, input.workspaceId, {
       action: 'create',
       id: allocateEntityId('auto'),
       input,
-    }))!;
+    })) as Schedule & { readonly runsForUserId: string | null };
   }
 
   async updateAutomation(
@@ -250,7 +280,7 @@ export class AutomationStore {
     workspaceId: string,
     id: string,
     value: UpdateAutomationRequest
-  ): Promise<Schedule> {
+  ): Promise<VisibleSchedule> {
     return (await this.publish(auth, workspaceId, {
       action: 'update',
       id,

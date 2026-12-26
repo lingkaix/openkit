@@ -21,6 +21,8 @@
 
 One family is exported but not part of the running API: the product integrity checks in `src/integrity-operations.ts`.
 
+`src/automation.ts` defines the full schedule and the timing view for a limited Thread. Consumers check `detailsHidden` before reading the instruction or target. Occurrence history exposes only the trigger kind in `source`.
+
 ## Add or change an operation
 
 1. Define the operation in the table of its family, with schemas that reuse `@openkit/protocol`.

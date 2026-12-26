@@ -4491,6 +4491,7 @@ describe('app api schemas', () => {
         threadId,
         intervalSeconds: 60,
         responsibleUserId,
+        runsForUserId: null,
         actor: {
           kind: 'automation',
           id: automationId,

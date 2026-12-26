@@ -37,6 +37,7 @@ import { auditAuthenticationFromActor, resolveDelegatedBy } from './audit-attrib
 import {
   type AuthorityFactReader,
   evaluateWithClientAuthority,
+  isCredentialUsable,
   isDeploymentAdministrator,
   permitsEntry,
   readAccessTokenActor,
@@ -258,6 +259,11 @@ export function isCurrentDeploymentAdministratorInTx(
   now = new Date()
 ): boolean {
   return isDeploymentAdministrator(txAuthorityReader(tx), actor, now);
+}
+
+/** Rechecks presented session or bearer Token usability inside an off-Main storage transaction. */
+export function isCredentialUsableInTx(tx: StorageReadTx, actor: Actor, now = new Date()): boolean {
+  return isCredentialUsable(txAuthorityReader(tx), actor, now);
 }
 
 /** Resolves current access-token actor attribution inside an off-Main storage transaction. */

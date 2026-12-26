@@ -9,6 +9,8 @@
 - It has no old names and no aliases. An operation that leaves the API leaves the client.
 - It runs in browsers and in Node.
 
+The list and update operations for schedules return the views in [`automation.ts`](../app-api-schemas/src/automation.ts). The client preserves the distinction between a full definition and a timing view.
+
 ## Client shape
 
 `createCoreClient` in `src/client.ts` returns:

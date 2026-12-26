@@ -1,4 +1,4 @@
-import type { AutomationRecord } from '@openkit/app-api-schemas';
+import type { AutomationFullRecord } from '@openkit/app-api-schemas';
 import { PROTOCOL_VERSION, ProductSseEventEnvelopeSchema } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import { parseWorkspaceSharingError } from './app.js';
@@ -518,7 +518,7 @@ function userMessageItem() {
 }
 
 /** Returns one paused schedule with its immutable automation actor. */
-function automation(): AutomationRecord {
+function automation(): AutomationFullRecord {
   return {
     id: 'auto_00000000-0000-7934-bc11-14512d3a737a',
     name: 'Demo automation',
@@ -527,6 +527,7 @@ function automation(): AutomationRecord {
     intervalSeconds: 3600,
     prompt: 'Summarize status.',
     responsibleUserId: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
+    runsForUserId: null,
     actor: {
       kind: 'automation',
       id: 'auto_00000000-0000-7934-bc11-14512d3a737a',

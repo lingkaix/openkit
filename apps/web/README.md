@@ -33,6 +33,8 @@ e2e/                  Playwright specs over an isolated NanoCore and Vite stack
 focused-growth/       one Playwright check of timeline scrolling, with its own configuration
 ```
 
+`src/screens/automations/` shows the author and the person a schedule runs for. When a refresh hides the Thread, the timing editor remains available and the row closes its history.
+
 ## Add or change something
 
 - The standalone `/oauth/authorize` page in `src/screens/account/McpAuthorization.tsx` keeps the request across sign-in. The signed approval and return code stay outside the query cache.
