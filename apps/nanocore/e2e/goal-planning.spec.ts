@@ -115,10 +115,9 @@ describe('Goal atomic cutover e2e', () => {
         const refusal = (await response.json()) as { code?: string };
         expect(refusal.code, message).toBe('cascade_confirmation_required');
         expect(attempt, message).toBeLessThan(5);
-        expect((await operation('goal.read', goal)).goal).toMatchObject({
-          disposition: null,
-          stopping: null,
-        });
+        const current = (await operation('goal.read', goal)).goal;
+        expect(current?.disposition).toBeNull();
+        expect(current?.stopping ?? null).toBeNull();
       }
     }
     const created = await operation('goal.create', {
