@@ -224,7 +224,6 @@
     "sync.review-decide": "release-coupled",
     "sync.input-snapshot-list": "release-coupled",
     "sync.materialization-list": "release-coupled",
-    "sync.backend-handle-list": "release-coupled",
     "sync.output-manifest-list": "release-coupled",
     "sync.change-set-list": "settled",
     "sync.staged-review-list": "release-coupled",
@@ -11820,56 +11819,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/sync.materialization-list.output"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Protocol error envelope.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/app/operations/sync.backend-handle-list": {
-      "post": {
-        "operationId": "sync.backend-handle-list",
-        "x-openkit-stability": "release-coupled",
-        "tags": [
-          "sync"
-        ],
-        "summary": "Backend handle list for one Workspace.",
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "sessionCookie": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/sync.backend-handle-list.input"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Backend handle list for one Workspace.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/sync.backend-handle-list.output"
                 }
               }
             }
@@ -124497,128 +124446,6 @@
         ],
         "additionalProperties": false
       },
-      "sync.backend-handle-list.input": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "workspaceId": {
-            "type": "string",
-            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-          }
-        },
-        "required": [
-          "workspaceId"
-        ],
-        "additionalProperties": false
-      },
-      "sync.backend-handle-list.output": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "id": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "workspaceId": {
-                  "type": "string",
-                  "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                },
-                "materializationRecordId": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "backendKind": {
-                  "type": "string",
-                  "enum": [
-                    "host",
-                    "openshell",
-                    "docker",
-                    "remote-vm",
-                    "managed-sandbox"
-                  ]
-                },
-                "packageSnapshotId": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "workerSessionId": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "transportRefs": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "kind": {
-                        "type": "string",
-                        "minLength": 1
-                      },
-                      "ref": {
-                        "type": "string",
-                        "minLength": 1
-                      }
-                    },
-                    "required": [
-                      "kind",
-                      "ref"
-                    ],
-                    "additionalProperties": false
-                  }
-                },
-                "cleanupStatus": {
-                  "type": "string",
-                  "enum": [
-                    "pending",
-                    "retained",
-                    "cleaned",
-                    "failed"
-                  ]
-                },
-                "retention": {
-                  "type": "string",
-                  "enum": [
-                    "until-reconciliation",
-                    "retain-for-debug",
-                    "cleanup-requested"
-                  ]
-                },
-                "createdAt": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "updatedAt": {
-                  "type": "string",
-                  "minLength": 1
-                }
-              },
-              "required": [
-                "id",
-                "workspaceId",
-                "materializationRecordId",
-                "backendKind",
-                "packageSnapshotId",
-                "workerSessionId",
-                "transportRefs",
-                "cleanupStatus",
-                "retention",
-                "createdAt",
-                "updatedAt"
-              ],
-              "additionalProperties": false
-            }
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "additionalProperties": false
-      },
       "sync.output-manifest-list.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -198699,5 +198526,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:e04519408f30e61658ba76b4999f1ce5a4f7009ce72aac9f462023925ffbc030"
+  "x-openkit-source-digest": "sha256:84e62a40d9578e0abe5a785f4372786df2dd0c69f5a327a486b33bb7b72a2453"
 }

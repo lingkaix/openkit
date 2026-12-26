@@ -55,7 +55,6 @@ const changes: WorkspaceRecords = {
     'staged_workspace_reviews',
     'workspace_apply_plans',
     'workspace_apply_results',
-    'workspace_capture_records',
     'workspace_change_sets',
     'workspace_filesystem_staging_roots',
     'workspace_quarantine_records',
@@ -163,7 +162,6 @@ const changes: WorkspaceRecords = {
       'workspace_reconciliation_records',
     ],
     leftOut: {
-      workspace_capture_records: PLACE,
       workspace_filesystem_staging_roots: PLACE,
       workspace_snapshot_collections: PLACE,
       workspace_snapshot_cursors: PLACE,

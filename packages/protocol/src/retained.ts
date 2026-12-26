@@ -311,10 +311,6 @@ export {
   WorkspaceRevisionSchema,
 } from './models/workspace-membership.js';
 export {
-  type BackendWorkspaceHandle,
-  BackendWorkspaceHandleReaderSchema,
-  BackendWorkspaceHandleSchema,
-  BackendWorkspaceTransportRefSchema,
   type MaterializedWorkspaceRoot,
   MaterializedWorkspaceRootSchema,
   type StagedWorkspaceReview,

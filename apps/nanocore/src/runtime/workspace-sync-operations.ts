@@ -3,7 +3,6 @@ import {
   GetTurnWorkspaceChangesResponseSchema,
   GetWorkspaceApplyResultResponseSchema,
   GetWorkspaceSyncReviewResponseSchema,
-  ListBackendWorkspaceHandlesResponseSchema,
   ListStagedWorkspaceReviewsResponseSchema,
   ListWorkerOutputManifestsResponseSchema,
   ListWorkspaceApplyPlansResponseSchema,
@@ -18,7 +17,6 @@ import {
   SubmitWorkspaceSyncReviewDecisionResponseSchema,
 } from '@openkit/app-api-schemas';
 import type {
-  BackendWorkspaceHandle,
   StagedWorkspaceReview,
   WorkerOutputManifest,
   WorkspaceApplyPlan,
@@ -132,7 +130,7 @@ async function readSyncOffMain<T>(
   )) as T;
 }
 
-/** Joins the 15 synchronization App API definitions to the shared off-Main Files storage worker. */
+/** Joins the 14 synchronization App API definitions to the shared off-Main Files storage worker. */
 export function createWorkspaceSyncOperationImplementations({
   admission,
   coreDb,
@@ -265,19 +263,6 @@ export function createWorkspaceSyncOperationImplementations({
           { kind: 'materializations' }
         );
         return ListWorkspaceMaterializationRecordsResponseSchema.parse({ items });
-      } catch (error) {
-        throw commandFailure(error, 'not_found');
-      }
-    },
-    'sync.backend-handle-list': async (logicalInput, context) => {
-      try {
-        const items = await readSyncOffMain<BackendWorkspaceHandle[]>(
-          resolveDataRoot(),
-          logicalInput.workspaceId,
-          callerForContext(authorityOwner, context),
-          { kind: 'backend-handles' }
-        );
-        return ListBackendWorkspaceHandlesResponseSchema.parse({ items });
       } catch (error) {
         throw commandFailure(error, 'not_found');
       }
