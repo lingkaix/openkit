@@ -800,6 +800,31 @@ function registerServerAccessTests() {
     });
 
     it.each([
+      'channel.open',
+      'channel.confirm',
+      'channel.update',
+      'channel.connection-add',
+      'channel.connection-update',
+    ] as const)('only a signed-in person can select readers with %s', (operationId) => {
+      const base = {
+        operationId,
+        policyOperation: OPERATION_DEFINITIONS[operationId].policyOperation,
+        input: {},
+        modelRole: null,
+        delegated: true,
+        principal: 'user:owner',
+      };
+      for (const tokenScope of ['user', 'workspace', 'server-admin'] as const) {
+        expect(entryClasses({ ...base, actor: { kind: 'token', tokenScope } })).toEqual([
+          ['identity', false],
+        ]);
+      }
+      for (const kind of ['local', 'session'] as const) {
+        expect(entryClasses({ ...base, actor: { kind } })).toEqual([['identity', true]]);
+      }
+    });
+
+    it.each([
       'provider-subscription.account-use-reset',
       'provider-subscription.codex-settings',
     ] as const)('limits %s to human callers like its subscription siblings', (operationId) => {

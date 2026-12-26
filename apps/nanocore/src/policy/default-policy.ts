@@ -266,6 +266,11 @@ const SUPPLY_OPERATIONS: ReadonlySet<ApiOperationId> = new Set(SUPPLY_OPERATION_
 
 const IDENTITY_ENTRY_OPERATION_IDS = [
   'channel.discord.pair',
+  'channel.open',
+  'channel.confirm',
+  'channel.update',
+  'channel.connection-add',
+  'channel.connection-update',
   'user.disable',
   'credential.revoke',
   'token.rotate',
@@ -433,6 +438,9 @@ const UNRESTRICTED_MUTATING_OPERATION_IDS = [
   'bootstrap.consume',
   'catalog.skill-candidate-submit',
   'catalog.skill-candidate-withdraw',
+  'channel.close',
+  'channel.connection-remove',
+  'channel.connection-retry',
   'composer.transcribe',
   'conversation.submit',
   'evaluation.candidate-set-create',
