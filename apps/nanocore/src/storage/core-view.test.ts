@@ -9,7 +9,7 @@ import {
   defineOwnerStorageOperations,
   type StorageReadContext,
 } from './core-write-operation-table.js';
-import { coreDbPath, serverStoragePath } from './fs-layout.js';
+import { coreDbPath, serverStoragePath, userDbPath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 import { type StorageWorkerReply, wireStorageWorker } from './storage-worker.js';
@@ -185,6 +185,47 @@ const registry = createStorageOperationRegistry([
         }
         tx.run(`UPDATE users SET display_name = ?`, `slow-${rev}`);
         return `committed-owner-${rev}`;
+      },
+    },
+  }),
+  defineOwnerStorageOperations('Vault', {
+    claim: {
+      kind: 'write',
+      op: 'vault.claim',
+      families: ['core', 'workspace', 'user'] as const,
+      readsCore: true,
+      readsOwnerOf: (payload: {
+        readonly userId: string;
+        readonly workspaceId: string;
+        readonly attemptMutate?: 'core' | 'owner';
+      }) => ({ scope: 'workspace' as const, workspaceId: payload.workspaceId }),
+      validateInput: (payload: unknown) =>
+        payload as {
+          readonly userId: string;
+          readonly workspaceId: string;
+          readonly attemptMutate?: 'core' | 'owner';
+        },
+      bindSubject: ({ userId }: { readonly userId: string }) => `user:${userId}`,
+      authorize: () => ({ allowed: true as const, grant: null }),
+      validateOutput: (value: unknown) => value,
+      receipt: { mode: 'none' },
+      answer: ANSWERS_NO_RECORD,
+      handler: ({ coreTx, ownerTx }, payload) => {
+        if (payload.attemptMutate === 'core') {
+          return coreTx!.get(`UPDATE users SET status = 'disabled' RETURNING 1`);
+        }
+        if (payload.attemptMutate === 'owner') {
+          return ownerTx!.get(`UPDATE control_workspaces SET revision = revision + 1 RETURNING 1`);
+        }
+        const userStatus = coreTx?.get<{ readonly status: string }>(
+          'SELECT status FROM users WHERE id = ?',
+          payload.userId
+        )?.status;
+        const workspaceRevision = ownerTx?.get<{ readonly revision: number }>(
+          'SELECT revision FROM control_workspaces WHERE id = ?',
+          payload.workspaceId
+        )?.revision;
+        return { userStatus, workspaceRevision };
       },
     },
   }),
@@ -367,4 +408,47 @@ it('keeps a committed write answer when a required NanoHost, Core, or owner read
   wireStorageWorker(channel.port2, registry, { dataRoot: fixture.dataRoot });
   expect(await run('slow-required-nanohost')).toEqual({ refused: true });
   expect(revision()).toBe(before + 2);
+});
+
+it('shows both Core and consuming Workspace views to Vault claim on a User database without allowing mutation of either', async () => {
+  const userId = fixture.memberIds[0]!;
+  fixture.core
+    .prepare(`INSERT INTO users (id, display_name, email) VALUES (?, 'Ada', 'ada@example.com')`)
+    .run(userId);
+  const runClaim = (attemptMutate?: 'core' | 'owner') =>
+    new Promise<StorageWorkerReply>((resolve) => {
+      channel.port1.once('message', resolve);
+      channel.port1.postMessage({
+        id: 1,
+        kind: 'write',
+        dbKey: `user:${userId}`,
+        dbPath: userDbPath(fixture.dataRoot, userId),
+        scope: 'user',
+        op: 'vault.claim',
+        payload: {
+          userId,
+          workspaceId: fixture.workspaceId,
+          ...(attemptMutate ? { attemptMutate } : {}),
+        },
+      });
+    });
+
+  const beforeRevision = Number(
+    fixture.workspace.prepare('SELECT revision FROM control_workspaces').pluck().get()
+  );
+  const ok = await runClaim();
+  expect(ok).toEqual({
+    id: 1,
+    ok: true,
+    value: { userStatus: 'active', workspaceRevision: beforeRevision },
+    replayed: false,
+    grownTurnStreams: [],
+  });
+
+  // Neither Core nor the consuming Workspace can be written through the read-only claim views.
+  expect((await runClaim('core')).ok).toBe(false);
+  expect((await runClaim('owner')).ok).toBe(false);
+  expect(
+    Number(fixture.workspace.prepare('SELECT revision FROM control_workspaces').pluck().get())
+  ).toBe(beforeRevision);
 });

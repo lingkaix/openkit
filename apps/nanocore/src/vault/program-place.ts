@@ -1,4 +1,5 @@
 import { readFileSync, readlinkSync } from 'node:fs';
+import { type ActorRef, ActorRefSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
 /** Holder place recorded on a `vault_use_records` row for a Worker execution Sandbox. */
@@ -107,4 +108,65 @@ export function isProgramPlaceEndedByRestart(
     recorded.pidNamespace !== current.pidNamespace ||
     recorded.initStartTime !== current.initStartTime
   );
+}
+
+/** Closed union of known holder end proofs stored in `vault_use_records.holder_end_proof`. */
+export type VaultHolderEndProof =
+  | { readonly kind: 'release' }
+  | { readonly kind: 'later-epoch' }
+  | { readonly kind: 'exit' }
+  | { readonly kind: 'place' }
+  | { readonly kind: 'not-followed' }
+  | { readonly kind: 'declared'; readonly by: ActorRef };
+
+const DeclaredHolderEndProofSchema = z
+  .object({
+    kind: z.literal('declared'),
+    by: ActorRefSchema,
+  })
+  .strict();
+
+const SIMPLE_HOLDER_END_PROOFS = new Set<Exclude<VaultHolderEndProof['kind'], 'declared'>>([
+  'release',
+  'later-epoch',
+  'exit',
+  'place',
+  'not-followed',
+]);
+
+/** Serializes a known holder end proof into its canonical `holder_end_proof` text column value. */
+export function encodeHolderEndProof(proof: VaultHolderEndProof): string {
+  if (proof.kind === 'declared') {
+    const validated = DeclaredHolderEndProofSchema.parse(proof);
+    return JSON.stringify(validated);
+  }
+  return proof.kind;
+}
+
+/**
+ * Parses `vault_use_records.holder_end_proof`. Returns `null` for absent or unknown proofs
+ * so an unknown proof fails closed and keeps a holder open (`docs/core/retained-format-register.json`).
+ */
+export function parseHolderEndProof(raw: string | null | undefined): VaultHolderEndProof | null {
+  if (raw == null || raw.length === 0) return null;
+  if (SIMPLE_HOLDER_END_PROOFS.has(raw as Exclude<VaultHolderEndProof['kind'], 'declared'>)) {
+    return { kind: raw as Exclude<VaultHolderEndProof['kind'], 'declared'> };
+  }
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = DeclaredHolderEndProofSchema.safeParse(JSON.parse(raw));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Whether a `vault_use_records` row has a recognized end proof closing its holder. */
+export function isHolderEndProofKnown(
+  holderEndedAt: string | null | undefined,
+  holderEndProof: string | null | undefined
+): boolean {
+  return Boolean(holderEndedAt) && parseHolderEndProof(holderEndProof) !== null;
 }

@@ -21,6 +21,7 @@ import {
   type VaultCredentialExposureClass,
   VaultCredentialExposureClassSchema,
 } from '@openkit/protocol/retained';
+import { type VaultHolderPlace, VaultHolderPlaceSchema } from '../vault/program-place.js';
 import type { CoreDb } from './db.js';
 import type {
   InjectionVisibility,
@@ -69,6 +70,109 @@ export const CORE_VAULT_CREDENTIAL_WRITER: VaultCredentialWriter = Object.freeze
   state: 'active',
 });
 
+/** Supported Vault field types in this release (`A-VLT-32`). Unknown types stay readable but cannot be delivered. */
+export const KNOWN_VAULT_FIELD_TYPES = [
+  'text',
+  'concealed',
+  'url',
+  'totp',
+  'private-key',
+  'file',
+  'json',
+] as const;
+
+export type KnownVaultFieldType = (typeof KNOWN_VAULT_FIELD_TYPES)[number];
+
+const KNOWN_FIELD_TYPE_SET: ReadonlySet<string> = new Set(KNOWN_VAULT_FIELD_TYPES);
+
+/** Maximum combined characters across all fields entered by a caller (before JSON/base64 encoding). */
+export const MAX_VAULT_FIELDS_TOTAL_CHARS = 65_536;
+
+/** Maximum number of fields on a single Vault item. */
+export const MAX_VAULT_FIELDS_COUNT = 64;
+
+/** One field declaration stored in `vault_references.fields_json`. Unknown `type` values stay readable. */
+export const VaultFieldDeclarationSchema = z
+  .object({
+    id: z
+      .string()
+      .min(1)
+      .max(128)
+      .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+    type: z.string().min(1).max(64),
+  })
+  .strict();
+
+export type VaultFieldDeclaration = z.infer<typeof VaultFieldDeclarationSchema>;
+
+/** Strict declaration list schema; enforces non-empty unique field IDs. */
+export const VaultFieldDeclarationsSchema = z
+  .array(VaultFieldDeclarationSchema)
+  .min(1)
+  .max(MAX_VAULT_FIELDS_COUNT)
+  .superRefine((fields, ctx) => {
+    const seen = new Set<string>();
+    for (let i = 0; i < fields.length; i++) {
+      const id = fields[i]!.id;
+      if (seen.has(id)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [i, 'id'],
+          message: `Duplicate Vault field id "${id}".`,
+        });
+      }
+      seen.add(id);
+    }
+  });
+
+/** Default single-field declaration for legacy and single-value items. */
+export const SINGLE_CONCEALED_VALUE_FIELDS: readonly VaultFieldDeclaration[] = Object.freeze([
+  Object.freeze({ id: 'value', type: 'concealed' }),
+]);
+
+export function isKnownVaultFieldType(type: string): type is KnownVaultFieldType {
+  return KNOWN_FIELD_TYPE_SET.has(type);
+}
+
+/** Parses `vault_references.fields_json`; preserves unknown field types on read. */
+export function parseVaultFieldsDeclarationJson(raw: string): readonly VaultFieldDeclaration[] {
+  return VaultFieldDeclarationsSchema.parse(JSON.parse(raw));
+}
+
+/** Validates declarations authored by a caller (all field types must be known in this release). */
+export function validateAuthoredVaultFieldDeclarations(
+  declarations: readonly VaultFieldDeclaration[]
+): readonly VaultFieldDeclaration[] {
+  const parsed = VaultFieldDeclarationsSchema.parse(declarations);
+  for (const field of parsed) {
+    if (!isKnownVaultFieldType(field.type)) {
+      throw new Error(`Unsupported Vault field type "${field.type}" for field "${field.id}".`);
+    }
+  }
+  return parsed;
+}
+
+/**
+ * Resolves the target field declaration for a grant or delivery.
+ * An omitted field is permitted only when the item has exactly one field (`A-VLT-32`).
+ */
+export function resolveVaultFieldDeclaration(
+  declarations: readonly VaultFieldDeclaration[],
+  fieldId?: string | null
+): VaultFieldDeclaration {
+  if (fieldId === undefined || fieldId === null) {
+    if (declarations.length !== 1) {
+      throw new Error('Multi-field Vault items require an explicit field identifier.');
+    }
+    return declarations[0]!;
+  }
+  const found = declarations.find((field) => field.id === fieldId);
+  if (!found) {
+    throw new Error(`Vault field "${fieldId}" does not exist on this item.`);
+  }
+  return found;
+}
+
 /** Durable non-secret vault reference record. */
 export interface VaultReferenceRecord {
   /** Stable vault reference id. */
@@ -87,6 +191,24 @@ export interface VaultReferenceRecord {
   readonly status: VaultReferenceStatus;
   /** Current material version known to metadata. */
   readonly currentVersion: number;
+  /** Immutable declared fields on this item (`fields_json`). */
+  readonly fields?: readonly VaultFieldDeclaration[] | undefined;
+  /** Whether Workers may hold this item's value (`workers_may_hold`). */
+  readonly workersMayHold?: boolean | undefined;
+  /** Whether people may reveal this item's value (`people_may_see`). */
+  readonly peopleMaySee?: boolean | undefined;
+  /** Allowed destination origins/hosts (`null` = not stated, `[]` = nowhere). */
+  readonly destinations?: readonly string[] | null | undefined;
+  /** Optional ISO expiry timestamp for this item (`expires_at`). */
+  readonly expiresAt?: string | null | undefined;
+  /** Actor who created this item (`created_by_json`; null for upgraded legacy items). */
+  readonly createdBy?: ActorRef | null | undefined;
+  /** ISO timestamp when this item ended (`ended_at`). */
+  readonly endedAt?: string | null | undefined;
+  /** Actor who ended this item (`ended_by_json`). */
+  readonly endedBy?: ActorRef | null | undefined;
+  /** Reason code why this item ended (`ended_reason`; unknown reasons read as ended). */
+  readonly endedReason?: string | null | undefined;
   /** Explicit harness Login subtype; ordinary references omit it. */
   readonly login?: HarnessLoginMetadata | undefined;
   /** Retained refresh-family writer; absent means Core is the writer. */
@@ -108,6 +230,15 @@ export interface VaultReferenceRow {
   readonly backend_locator: string | null;
   readonly status: VaultReferenceStatus;
   readonly current_version: number;
+  readonly fields_json?: string | null;
+  readonly workers_may_hold?: number | null;
+  readonly people_may_see?: number | null;
+  readonly destinations_json?: string | null;
+  readonly expires_at?: string | null;
+  readonly created_by_json?: string | null;
+  readonly ended_at?: string | null;
+  readonly ended_by_json?: string | null;
+  readonly ended_reason?: string | null;
   readonly login_provider: string | null;
   readonly login_account_id: string | null;
   readonly login_quarantined: number | null;
@@ -115,6 +246,27 @@ export interface VaultReferenceRow {
   readonly credential_writer_json: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+}
+
+/** Returns the declared fields of a Vault reference (falling back to single concealed value). */
+export function vaultReferenceFieldsOf(
+  reference: Pick<VaultReferenceRecord, 'fields'>
+): readonly VaultFieldDeclaration[] {
+  return reference.fields ?? SINGLE_CONCEALED_VALUE_FIELDS;
+}
+
+/** Returns whether a Vault reference allows Workers to hold its value. */
+export function vaultReferenceWorkersMayHold(
+  reference: Pick<VaultReferenceRecord, 'ownerScope' | 'workersMayHold'>
+): boolean {
+  return reference.workersMayHold ?? reference.ownerScope === 'workspace';
+}
+
+/** Returns whether a Vault reference allows people to see its value. */
+export function vaultReferencePeopleMaySee(
+  reference: Pick<VaultReferenceRecord, 'peopleMaySee'>
+): boolean {
+  return reference.peopleMaySee ?? false;
 }
 
 /** Input used to create one non-secret vault reference. */
@@ -133,6 +285,16 @@ export interface CreateVaultReferenceInput {
   readonly displayName: string;
   /** Non-secret secret kind. */
   readonly secretKind: string;
+  /** Immutable declared fields on this item; defaults to single concealed `value`. */
+  readonly fields?: readonly VaultFieldDeclaration[] | undefined;
+  /** Whether Workers may hold this item's value; defaults to true for workspace, false otherwise. */
+  readonly workersMayHold?: boolean | undefined;
+  /** Whether people may see this item's value; defaults to false. */
+  readonly peopleMaySee?: boolean | undefined;
+  /** Allowed destinations (`null`/omitted = not stated, `[]` = nowhere). */
+  readonly destinations?: readonly string[] | null | undefined;
+  /** Optional ISO expiry timestamp. */
+  readonly expiresAt?: string | null | undefined;
   /** Trusted explicit User harness subtype; no public metadata setter initializes it. */
   readonly login?: HarnessLoginMetadata;
   /** Optional deterministic clock. */
@@ -256,6 +418,15 @@ export function vaultReferenceSelectSql(): string {
     backend_locator,
     status,
     current_version,
+    fields_json,
+    workers_may_hold,
+    people_may_see,
+    destinations_json,
+    expires_at,
+    created_by_json,
+    ended_at,
+    ended_by_json,
+    ended_reason,
     login_provider,
     login_account_id,
     login_quarantined,
@@ -308,18 +479,42 @@ export function mapVaultReferenceRow(row: VaultReferenceRow): VaultReferenceReco
     row.credential_writer_json == null
       ? undefined
       : decodeVaultCredentialWriterJson(row.credential_writer_json);
+  const fields =
+    row.fields_json == null
+      ? SINGLE_CONCEALED_VALUE_FIELDS
+      : parseVaultFieldsDeclarationJson(row.fields_json);
+  const workersMayHold =
+    row.workers_may_hold == null ? row.owner_scope === 'workspace' : row.workers_may_hold === 1;
+  const peopleMaySee = row.people_may_see === 1;
+  const destinations =
+    row.destinations_json == null
+      ? null
+      : z.array(z.string()).parse(JSON.parse(row.destinations_json));
+  const createdBy =
+    row.created_by_json == null ? null : ActorRefSchema.parse(JSON.parse(row.created_by_json));
+  const endedBy =
+    row.ended_by_json == null ? null : ActorRefSchema.parse(JSON.parse(row.ended_by_json));
   return {
     ...(login ? { login } : {}),
     ...(credentialWriter ? { credentialWriter } : {}),
     createdAt: row.created_at,
+    createdBy,
     currentVersion: row.current_version,
+    destinations,
     displayName: row.display_name,
+    endedAt: row.ended_at ?? null,
+    endedBy,
+    endedReason: row.ended_reason ?? null,
+    expiresAt: row.expires_at ?? null,
+    fields,
     ownerScope: row.owner_scope,
+    peopleMaySee,
     referenceId: row.reference_id,
     secretKind: row.secret_kind,
     status: row.status,
     updatedAt: row.updated_at,
     userId: row.user_id,
+    workersMayHold,
     workspaceId: row.workspace_id,
   };
 }
@@ -387,6 +582,20 @@ export interface VaultGrantRecord {
   readonly createdAt: string;
   /** ISO timestamp when the grant expires. */
   readonly expiresAt: string | null;
+  /** Approved field ID on the referenced item (`null` allowed only for single-field items). */
+  readonly field?: string | null | undefined;
+  /** Approved exact destination origin or host:port (`A-VLT-33`). */
+  readonly destination?: string | null | undefined;
+  /** Exact connection ID bound to a `core-connection` grant; null for all other paths. */
+  readonly connectionId?: string | null | undefined;
+  /** Bound User share ID on a Workspace grant targeting a User item. */
+  readonly shareId?: string | null | undefined;
+  /** ISO timestamp when this grant ended (`ended_at`). */
+  readonly endedAt?: string | null | undefined;
+  /** Actor who ended this grant (`ended_by_json`). */
+  readonly endedBy?: ActorRef | null | undefined;
+  /** Reason why this grant ended (`ended_reason`). */
+  readonly endedReason?: string | null | undefined;
 }
 
 /** Raw SQLite row for one vault grant. */
@@ -412,6 +621,13 @@ export interface VaultGrantRow {
   readonly status: VaultGrantStatus;
   readonly created_at: string;
   readonly expires_at: string | null;
+  readonly field?: string | null;
+  readonly destination?: string | null;
+  readonly connection_id?: string | null;
+  readonly share_id?: string | null;
+  readonly ended_at?: string | null;
+  readonly ended_by_json?: string | null;
+  readonly ended_reason?: string | null;
 }
 
 /** Input used to create one non-secret vault grant. */
@@ -444,6 +660,14 @@ export interface CreateVaultGrantInput {
   readonly approvalId?: string | null;
   /** ISO timestamp when the grant expires. */
   readonly expiresAt?: string | null;
+  /** Explicit approved field ID on the referenced item. */
+  readonly field?: string | null;
+  /** Approved exact destination origin or host:port (`A-VLT-33`). */
+  readonly destination?: string | null;
+  /** Exact connection ID for `core-connection` grants; must be omitted/null otherwise. */
+  readonly connectionId?: string | null;
+  /** Bound User share ID on Workspace grants targeting a User item. */
+  readonly shareId?: string | null;
   /** Optional deterministic clock. */
   readonly now?: () => string;
 }
@@ -603,7 +827,13 @@ export function vaultGrantSelectSql(): string {
     approval_id,
     status,
     created_at,
-    expires_at
+    expires_at,
+    field,
+    destination,
+    connection_id,
+    ended_at,
+    ended_by_json,
+    ended_reason
     FROM vault_grants`;
 }
 
@@ -618,16 +848,25 @@ export function mapVaultGrantRow(row: VaultGrantRow): VaultGrantRecord {
   if (!isEntityId('grant', row.grant_id) || !isEntityId('vault', row.vault_reference_id))
     throw new Error('Invalid canonical VaultGrant identity.');
   assertIssuance(row.issuance);
+  const endedBy =
+    row.ended_by_json == null ? null : ActorRefSchema.parse(JSON.parse(row.ended_by_json));
   return {
     issuance: row.issuance,
     allowedInjectionPaths: parseAllowedInjectionPathsV1(row.allowed_injection_paths),
     approvalId: row.approval_id,
+    connectionId: row.connection_id ?? null,
     createdAt: row.created_at,
+    destination: row.destination ?? null,
+    endedAt: row.ended_at ?? null,
+    endedBy,
+    endedReason: row.ended_reason ?? null,
     expiresAt: row.expires_at,
+    field: row.field ?? null,
     grantId: row.grant_id,
     lifetime: row.lifetime,
     ownerScope: row.owner_scope,
     policyDecisionId: row.policy_decision_id,
+    shareId: row.share_id ?? null,
     status: row.status,
     subjectSummary: row.subject_summary,
     targetAgentId: row.target_agent_id,
@@ -662,6 +901,9 @@ export function assertIssuance(value: unknown): asserts value is VaultGrantRecor
     throw new Error('Invalid canonical VaultGrant issuance.');
 }
 
+/** Holder kinds recorded on a `vault_use_records` row; null when the value stayed in Core. */
+export type VaultUseHolderKind = 'worker' | 'program' | 'unknown';
+
 /** Durable non-secret vault use record. */
 export interface VaultUseRecord {
   /** Stable vault use id. */
@@ -678,9 +920,9 @@ export interface VaultUseRecord {
   readonly resolvingPath: VaultUseResolvingPath;
   /** Vault grant id when grant-based. */
   readonly grantId: string | null;
-  /** Injection plan id when plan-based. */
+  /** Injection plan id when plan-based (historical; retired in v0.2.0). */
   readonly planId: string | null;
-  /** Injection receipt id when receipt-linked. */
+  /** Injection receipt id when receipt-linked (historical; retired in v0.2.0). */
   readonly receiptId: string | null;
   /** launch ID when available. */
   readonly launchId: string | null;
@@ -694,8 +936,36 @@ export interface VaultUseRecord {
   readonly auditEventId: string | null;
   /** ISO timestamp when use was attempted. */
   readonly usedAt: string;
-  /** ISO timestamp when emergency withdrawal requested stopping this holder; null when no stop is open. */
+  /** ISO timestamp when emergency withdrawal requested stopping this holder; preserved after end. */
   readonly stopRequestedAt: string | null;
+  /** Consuming Workspace id when a Server or User item was used in a Workspace. */
+  readonly consumerWorkspaceId?: string | null | undefined;
+  /** User share id when a User item was consumed through a share. */
+  readonly shareId?: string | null | undefined;
+  /** Item field id resolved by this use. */
+  readonly field?: string | null | undefined;
+  /** Injection path used for delivery. */
+  readonly injectionPath?: string | null | undefined;
+  /** Intended non-secret target (file path, env var, origin, host, or capability). */
+  readonly target?: string | null | undefined;
+  /** Connection id when `injectionPath` is `core-connection`. */
+  readonly connectionId?: string | null | undefined;
+  /** Holder kind when a value left Core; null when it stayed in Core. */
+  readonly holderKind?: VaultUseHolderKind | null | undefined;
+  /** Holder identifier (attempt/launch id for worker, session id for program). */
+  readonly holderId?: string | null | undefined;
+  /** Private place facts for matching end proofs; never exposed in public list APIs. */
+  readonly holderPlace?: VaultHolderPlace | null | undefined;
+  /** ISO timestamp when arrival to the holder was proved. */
+  readonly deliveredAt?: string | null | undefined;
+  /** Structured arrival proof (for example Host file delivery proof). */
+  readonly deliveryProof?: Readonly<Record<string, unknown>> | null | undefined;
+  /** Earliest known expiry time for the handed-out value. */
+  readonly valueExpiresAt?: string | null | undefined;
+  /** ISO timestamp when the holder's end was proved or declared. */
+  readonly holderEndedAt?: string | null | undefined;
+  /** Encoded end proof (`release`, `later-epoch`, `exit`, `place`, `not-followed`, or declared JSON). */
+  readonly holderEndProof?: string | null | undefined;
 }
 
 /** Raw SQLite row for one vault use. */
@@ -707,8 +977,8 @@ export interface VaultUseRow {
   readonly material_version: number | null;
   readonly resolving_path: VaultUseResolvingPath;
   readonly grant_id: string | null;
-  readonly plan_id: string | null;
-  readonly receipt_id: string | null;
+  readonly plan_id?: string | null;
+  readonly receipt_id?: string | null;
   readonly launch_id: string | null;
   readonly capability_call_id: string | null;
   readonly outcome: VaultUseOutcome;
@@ -716,6 +986,20 @@ export interface VaultUseRow {
   readonly audit_event_id: string | null;
   readonly used_at: string;
   readonly stop_requested_at?: string | null;
+  readonly consumer_workspace_id?: string | null;
+  readonly share_id?: string | null;
+  readonly field?: string | null;
+  readonly injection_path?: string | null;
+  readonly target?: string | null;
+  readonly connection_id?: string | null;
+  readonly holder_kind?: VaultUseHolderKind | null;
+  readonly holder_id?: string | null;
+  readonly holder_place_json?: string | null;
+  readonly delivered_at?: string | null;
+  readonly delivery_proof_json?: string | null;
+  readonly value_expires_at?: string | null;
+  readonly holder_ended_at?: string | null;
+  readonly holder_end_proof?: string | null;
 }
 
 /** Input used to create one non-secret vault use record. */
@@ -752,6 +1036,20 @@ export interface CreateVaultUseRecordInput {
   readonly usedAt: string;
   /** ISO timestamp when emergency withdrawal requested stopping this holder; null when none is open. */
   readonly stopRequestedAt?: string | null;
+  readonly consumerWorkspaceId?: string | null;
+  readonly shareId?: string | null;
+  readonly field?: string | null;
+  readonly injectionPath?: string | null;
+  readonly target?: string | null;
+  readonly connectionId?: string | null;
+  readonly holderKind?: VaultUseHolderKind | null;
+  readonly holderId?: string | null;
+  readonly holderPlace?: VaultHolderPlace | null;
+  readonly deliveredAt?: string | null;
+  readonly deliveryProof?: Readonly<Record<string, unknown>> | null;
+  readonly valueExpiresAt?: string | null;
+  readonly holderEndedAt?: string | null;
+  readonly holderEndProof?: string | null;
 }
 
 /**
@@ -800,7 +1098,21 @@ export function vaultUseSelectSql(): string {
     failure_code,
     audit_event_id,
     used_at,
-    stop_requested_at
+    stop_requested_at,
+    consumer_workspace_id,
+    share_id,
+    field,
+    injection_path,
+    target,
+    connection_id,
+    holder_kind,
+    holder_id,
+    holder_place_json,
+    delivered_at,
+    delivery_proof_json,
+    value_expires_at,
+    holder_ended_at,
+    holder_end_proof
     FROM vault_use_records`;
 }
 
@@ -811,21 +1123,43 @@ export function vaultUseSelectSql(): string {
  * @returns Vault use record.
  */
 export function mapVaultUseRow(row: VaultUseRow): VaultUseRecord {
+  const holderPlace =
+    row.holder_place_json == null
+      ? null
+      : VaultHolderPlaceSchema.parse(JSON.parse(row.holder_place_json));
+  const deliveryProof =
+    row.delivery_proof_json == null
+      ? null
+      : z.record(z.string(), z.unknown()).parse(JSON.parse(row.delivery_proof_json));
   const record: VaultUseRecord = {
     launchId: row.launch_id,
     auditEventId: row.audit_event_id,
     capabilityCallId: row.capability_call_id,
+    connectionId: row.connection_id ?? null,
+    consumerWorkspaceId: row.consumer_workspace_id ?? null,
+    deliveredAt: row.delivered_at ?? null,
+    deliveryProof,
     failureCode: row.failure_code,
+    field: row.field ?? null,
     grantId: row.grant_id,
+    holderEndedAt: row.holder_ended_at ?? null,
+    holderEndProof: row.holder_end_proof ?? null,
+    holderId: row.holder_id ?? null,
+    holderKind: row.holder_kind ?? null,
+    holderPlace,
+    injectionPath: row.injection_path ?? null,
     materialVersion: row.material_version,
     outcome: row.outcome,
     ownerScope: row.owner_scope,
-    planId: row.plan_id,
-    receiptId: row.receipt_id,
+    planId: row.plan_id ?? null,
+    receiptId: row.receipt_id ?? null,
     resolvingPath: row.resolving_path,
+    shareId: row.share_id ?? null,
     stopRequestedAt: row.stop_requested_at ?? null,
+    target: row.target ?? null,
     usedAt: row.used_at,
     useId: row.use_id,
+    valueExpiresAt: row.value_expires_at ?? null,
     vaultReferenceId: row.vault_reference_id,
     workspaceId: row.workspace_id,
   };
@@ -834,7 +1168,9 @@ export function mapVaultUseRow(row: VaultUseRow): VaultUseRecord {
 }
 
 /** Checks only the named entity links; plan and receipt selectors retain their owners. */
-export function assertVaultUseIdentifiers(record: CreateVaultUseRecordInput): void {
+export function assertVaultUseIdentifiers(
+  record: CreateVaultUseRecordInput | VaultUseRecord
+): void {
   if (
     !isEntityId('vu', record.useId) ||
     !isEntityId('vault', record.vaultReferenceId) ||
@@ -1259,11 +1595,11 @@ export const receiptFields = {
 };
 export const useFields = {
   useId: z.string(),
-  ownerScope: z.enum(['server', 'workspace']),
+  ownerScope: z.enum(['server', 'workspace', 'user']),
   workspaceId: optionalString,
   vaultReferenceId: z.string(),
   materialVersion: z.number().nullable().optional(),
-  resolvingPath: z.enum(['grant', 'plan', 'admin', 'provider']),
+  resolvingPath: z.enum(['grant', 'plan', 'admin', 'provider', 'person']),
   grantId: optionalString,
   planId: optionalString,
   receiptId: optionalString,
@@ -1280,6 +1616,15 @@ export const useFields = {
 export const VaultReferenceRecordSchema = z
   .object({
     ...referenceFields,
+    fields: VaultFieldDeclarationsSchema.optional(),
+    workersMayHold: z.boolean().optional(),
+    peopleMaySee: z.boolean().optional(),
+    destinations: z.array(z.string()).nullable().optional(),
+    expiresAt: optionalString,
+    createdBy: ActorRefSchema.nullable().optional(),
+    endedAt: optionalString,
+    endedBy: ActorRefSchema.nullable().optional(),
+    endedReason: optionalString,
     login: HarnessLoginMetadataSchema.optional(),
     credentialWriter: VaultCredentialWriterSchema.optional(),
     workspaceId: nullableString,

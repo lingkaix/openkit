@@ -1274,7 +1274,7 @@ export function createVaultOperationImplementations(dependencies: {
             revokeVaultGrantOffMain(coreDb!.dataRoot, { grantId, owner, actor: context.actorRef }),
           { viewer: viewerOf(context) }
         );
-        return value as WorkspaceVaultGrant;
+        return projectGrant(value);
       }
     );
   }
@@ -1552,7 +1552,7 @@ export function createVaultOperationImplementations(dependencies: {
           () => publicMutation('grant-revoke', { grantId }, c),
           { record, viewer: viewerOf(c) }
         );
-        return { ...(value as WorkspaceVaultGrant), keptByTurns };
+        return { ...projectGrant(value), keptByTurns };
       }
       if (action !== 'revoke' && backend.health().state !== 'available')
         return vaultFailure('Vault backend is not available.', 'vault_backend_not_available', 423);
@@ -1659,7 +1659,7 @@ export function createVaultOperationImplementations(dependencies: {
           c,
           reference
         );
-        return grant as WorkspaceVaultGrant;
+        return projectGrant(grant);
       }
       assertCoreMayRotateCredentialFamily(reference);
       const result = await backend.rotate(
@@ -1968,7 +1968,7 @@ export function createVaultOperationImplementations(dependencies: {
             await listVaultUseRecordsOffMain(coreDb.dataRoot, {
               ownerScope: 'server',
             })
-          ).map(({ stopRequestedAt: _stopRequestedAt, ...record }) => record),
+          ).map(projectUseRecord),
         } as OperationOutput<'vault.server-use-list'>;
       } catch (error) {
         vaultReadFailure(error);
@@ -2254,7 +2254,7 @@ export function createVaultOperationImplementations(dependencies: {
               ownerScope: 'workspace',
               workspaceId,
             })
-          ).map(({ stopRequestedAt: _stopRequestedAt, ...record }) => record),
+          ).map(projectUseRecord),
         } as OperationOutput<'vault.use-list'>;
       } catch (error) {
         vaultReadFailure(error);
@@ -2291,7 +2291,7 @@ export function createVaultOperationImplementations(dependencies: {
         return {
           workspaceId,
           items: items.map((grant) => ({
-            ...grant,
+            ...projectGrant(grant),
             handsOutSecretValue: grant.allowedInjectionPaths.some(handsOutSecretValue),
             valueDisclosure: grantValueDisclosure(grant.allowedInjectionPaths),
           })),
@@ -2544,7 +2544,11 @@ export function createVaultOperationImplementations(dependencies: {
             }),
           { viewer: viewerOf(c), askAgain: `Revoke the earlier grant ${grantId}` }
         );
-        return { ...value, keptByTurns } as OperationOutput<'vault.grant-narrow'>;
+        return {
+          revokedGrant: projectGrant(value.revokedGrant),
+          grant: projectGrant(value.grant),
+          keptByTurns,
+        } as OperationOutput<'vault.grant-narrow'>;
       } catch (error) {
         if (error instanceof OperationError) throw error;
         if (error instanceof VaultGrantNarrowingError)
@@ -2589,6 +2593,50 @@ function projectReference(reference: VaultReferenceRecord) {
     status,
     workspaceId,
   } as VaultAdminWorkspaceReference;
+}
+
+/** Projects public Workspace grant fields explicitly so private storage columns never cross strict App API schemas. */
+function projectGrant(grant: import('../storage/vault-native-codecs.js').VaultGrantRecord) {
+  return {
+    issuance: grant.issuance,
+    grantId: grant.grantId,
+    vaultReferenceId: grant.vaultReferenceId,
+    ownerScope: grant.ownerScope,
+    workspaceId: grant.workspaceId,
+    userId: grant.userId,
+    subjectSummary: grant.subjectSummary,
+    targetAgentId: grant.targetAgentId,
+    targetLaunchId: grant.targetLaunchId,
+    targetCapabilityId: grant.targetCapabilityId,
+    allowedInjectionPaths: [...grant.allowedInjectionPaths],
+    lifetime: grant.lifetime,
+    policyDecisionId: grant.policyDecisionId,
+    approvalId: grant.approvalId,
+    status: grant.status,
+    createdAt: grant.createdAt,
+    expiresAt: grant.expiresAt,
+  } as WorkspaceVaultGrant;
+}
+
+/** Projects public Vault use record fields explicitly, keeping holder place and internal stop-wish columns private. */
+function projectUseRecord(record: import('../storage/vault-native-codecs.js').VaultUseRecord) {
+  return {
+    useId: record.useId,
+    ownerScope: record.ownerScope,
+    workspaceId: record.workspaceId,
+    vaultReferenceId: record.vaultReferenceId,
+    materialVersion: record.materialVersion,
+    resolvingPath: record.resolvingPath,
+    grantId: record.grantId,
+    planId: record.planId,
+    receiptId: record.receiptId,
+    launchId: record.launchId,
+    capabilityCallId: record.capabilityCallId,
+    outcome: record.outcome,
+    failureCode: record.failureCode,
+    auditEventId: record.auditEventId,
+    usedAt: record.usedAt,
+  };
 }
 
 /** Uses the existing Vault failure owner for every non-enumerating Workspace access refusal. */

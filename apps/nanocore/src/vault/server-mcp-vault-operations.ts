@@ -223,19 +223,35 @@ export function createServerMcpVaultOperationImplementations(
     return { vault, value };
   };
 
+  const projectServerGrant = (
+    value: import('../storage/vault-native-codecs.js').VaultGrantRecord
+  ) => ({
+    issuance: value.issuance,
+    grantId: value.grantId,
+    vaultReferenceId: value.vaultReferenceId,
+    ownerScope: 'server' as const,
+    workspaceId: null,
+    userId: null,
+    subjectSummary: value.subjectSummary,
+    targetAgentId: value.targetAgentId,
+    targetLaunchId: value.targetLaunchId,
+    targetCapabilityId: value.targetCapabilityId,
+    allowedInjectionPaths: [...value.allowedInjectionPaths],
+    lifetime: 'server' as const,
+    policyDecisionId: value.policyDecisionId,
+    approvalId: value.approvalId,
+    status: value.status,
+    createdAt: value.createdAt,
+    expiresAt: value.expiresAt,
+  });
+
   const requireGrant = async (id: string) => {
     const value = await getVaultGrantOffMain(dataRoot, { ownerScope: 'server' }, id);
     if (!isServerMcpGrant(value)) {
       throw new OperationError('vault_grant_not_found', 'Server MCP grant not found.', 404);
     }
     await requireReference(value.vaultReferenceId);
-    return {
-      ...value,
-      ownerScope: 'server' as const,
-      workspaceId: null,
-      userId: null,
-      lifetime: 'server' as const,
-    };
+    return projectServerGrant(value);
   };
 
   return {
@@ -465,13 +481,7 @@ export function createServerMcpVaultOperationImplementations(
         return {
           items: grants
             .filter((item) => isServerMcpGrant(item) && serverMcpRefIds.has(item.vaultReferenceId))
-            .map((item) => ({
-              ...item,
-              ownerScope: 'server' as const,
-              workspaceId: null,
-              userId: null,
-              lifetime: 'server' as const,
-            })),
+            .map(projectServerGrant),
         };
       } catch (error) {
         fail(error);

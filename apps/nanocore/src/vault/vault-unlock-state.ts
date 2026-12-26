@@ -1,19 +1,29 @@
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerVault } from '../storage/file-worker-client.js';
+import { vaultReferenceFieldsOf } from '../storage/vault-native-codecs.js';
 import {
   type CommitVaultVersion,
   type KnownServerSecret,
   type VaultBackend,
   VaultBackendError,
   type VaultEraseInput,
+  type VaultOpenClaimedFieldInput,
   type VaultReferenceInventoryEntry,
   type VaultResolveInput,
+  type VaultRotateFieldsInput,
   type VaultRotateInput,
+  type VaultStoreFieldsInput,
   type VaultStoreInput,
   vaultOwnerOf,
 } from './vault-backend.js';
-import { openMaterial, sealMaterial } from './vault-material.js';
+import { notifyVaultEnding } from './vault-claim.js';
+import {
+  openMaterial,
+  openMaterialField,
+  sealMaterial,
+  sealMaterialFields,
+} from './vault-material.js';
 import { openVault, proveVaultErasure } from './vault-move.js';
 import {
   readVaultItem,
@@ -174,6 +184,7 @@ class ProcessVaultUnlockState implements VaultUnlockState {
     this.#key?.wipe();
     this.#key = null;
     this.#current = new Vault(this.#input.dataRoot, new VaultKey(null), this.#betweenChanges);
+    void notifyVaultEnding(this.#input.dataRoot, { kind: 'vault-locked' });
     return this.#current;
   }
 }
@@ -194,6 +205,28 @@ class Vault implements VaultBackend {
       : { state: 'locked', diagnostic: LOCKED };
   }
 
+  openClaimedField(input: VaultOpenClaimedFieldInput): Buffer {
+    const key = this.key.bytes;
+    try {
+      return openMaterialField(
+        key,
+        {
+          ...input.owner,
+          referenceId: input.referenceId,
+          version: input.version,
+        },
+        input.declarations,
+        input.sealed,
+        input.fieldId
+      );
+    } catch (cause) {
+      if (cause instanceof VaultBackendError) throw cause;
+      throw new VaultBackendError('backend-unavailable', 'The Vault value cannot be opened.', {
+        cause,
+      });
+    }
+  }
+
   private open(item: VaultStoredItem | undefined, version?: number) {
     const key = this.key.bytes;
     if (!item) throw new VaultBackendError('reference-not-found', 'Vault reference was not found.');
@@ -205,7 +238,20 @@ class Vault implements VaultBackend {
     if (!sealed || materialVersion !== reference.currentVersion)
       throw new VaultBackendError('backend-unavailable', 'The Vault value is unavailable.');
     try {
-      return openMaterial(
+      const declarations = vaultReferenceFieldsOf(reference);
+      if (declarations.length === 1 && declarations[0]!.id === 'value') {
+        return openMaterial(
+          key,
+          {
+            ...vaultOwnerOf(reference),
+            referenceId: reference.referenceId,
+            version: reference.currentVersion,
+            ...(pair ? { providerSubscriptionAccount: pair } : {}),
+          },
+          sealed
+        );
+      }
+      return openMaterialField(
         key,
         {
           ...vaultOwnerOf(reference),
@@ -213,7 +259,9 @@ class Vault implements VaultBackend {
           version: reference.currentVersion,
           ...(pair ? { providerSubscriptionAccount: pair } : {}),
         },
-        sealed
+        declarations,
+        sealed,
+        declarations[0]!.id
       );
     } catch (cause) {
       throw new VaultBackendError('backend-unavailable', 'The Vault value cannot be opened.', {
@@ -258,12 +306,69 @@ class Vault implements VaultBackend {
   store(input: VaultStoreInput, commit: CommitVaultVersion) {
     return this.write(input, commit);
   }
+  storeFields(input: VaultStoreFieldsInput, commit: CommitVaultVersion) {
+    return this.writeFields(input, commit);
+  }
   rotate({ reference, material }: VaultRotateInput, commit: CommitVaultVersion) {
     return this.write(
       { material, referenceId: reference.referenceId, metadata: vaultOwnerOf(reference) },
       commit,
       reference.currentVersion
     );
+  }
+  rotateFields({ reference, fields }: VaultRotateFieldsInput, commit: CommitVaultVersion) {
+    return this.writeFields(
+      {
+        referenceId: reference.referenceId,
+        declarations: vaultReferenceFieldsOf(reference),
+        fields,
+        metadata: vaultOwnerOf(reference),
+      },
+      commit,
+      reference.currentVersion
+    );
+  }
+
+  private writeFields(
+    { declarations, fields, metadata, referenceId }: VaultStoreFieldsInput,
+    commit: CommitVaultVersion,
+    expected?: number
+  ) {
+    return this.change(async () => {
+      if (!this.key.isActive) throw new VaultBackendError('vault-locked', LOCKED);
+      const existing = await readVaultItem(this.dataRoot, metadata, referenceId);
+      if (expected === undefined) {
+        if (existing && existing.reference.status !== 'unbound')
+          throw new VaultBackendError('backend-unavailable', 'Vault reference already exists.');
+      } else {
+        if (existing?.reference.status !== 'active')
+          throw new VaultBackendError('reference-revoked', 'Vault reference is inactive.');
+        if (existing.reference.currentVersion !== expected)
+          throw new VaultBackendError('version-expired', 'Vault value has changed.');
+      }
+      const pair = existing?.pair ?? metadata.providerSubscriptionAccount;
+      const version = (expected ?? 0) + 1;
+      const identity = {
+        ...metadata,
+        referenceId,
+        version,
+        ...(pair ? { providerSubscriptionAccount: pair } : {}),
+      };
+      const sealed = sealMaterialFields(this.key.bytes, identity, declarations, fields);
+      try {
+        const record = await commit(version, { ...sealed, providerSubscriptionAccount: pair });
+        if (existing)
+          await fileWorkerVault({
+            kind: 'erase',
+            dataRoot: this.dataRoot,
+            ids: [referenceId],
+            owner: metadata,
+          }).catch((error) => logRedactedErrorCause('vault_previous_value_kept', error));
+        return record;
+      } finally {
+        if (metadata.ownerScope === 'server') await this.checkKnownSecrets();
+      }
+    });
   }
 
   private write(

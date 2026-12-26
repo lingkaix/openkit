@@ -90,7 +90,7 @@ function openStopWishRows(
     return wsDb
       .prepare(
         `SELECT use_id, vault_reference_id, plan_id, launch_id, stop_requested_at
-         FROM vault_use_records WHERE stop_requested_at IS NOT NULL`
+         FROM vault_use_records WHERE stop_requested_at IS NOT NULL AND holder_ended_at IS NULL`
       )
       .all() as {
       readonly use_id: string;

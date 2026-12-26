@@ -2,10 +2,10 @@ import { sql } from 'drizzle-orm';
 import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 /** Durable vault use ownership scopes. */
-export type VaultUseOwnerScope = 'server' | 'workspace';
+export type VaultUseOwnerScope = 'server' | 'workspace' | 'user';
 
 /** Durable vault use resolution paths. */
-export type VaultUseResolvingPath = 'grant' | 'plan' | 'admin' | 'provider';
+export type VaultUseResolvingPath = 'grant' | 'plan' | 'admin' | 'provider' | 'person';
 
 /** Durable vault use outcomes. */
 export type VaultUseOutcome = 'succeeded' | 'failed' | 'denied';

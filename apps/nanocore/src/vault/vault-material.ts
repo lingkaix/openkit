@@ -1,69 +1,38 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { type SealedValue, SealedValueSchema } from '../storage/vault-native-codecs.js';
+import {
+  isKnownVaultFieldType,
+  KNOWN_VAULT_FIELD_TYPES,
+  type KnownVaultFieldType,
+  MAX_VAULT_FIELDS_COUNT,
+  MAX_VAULT_FIELDS_TOTAL_CHARS,
+  parseVaultFieldsDeclarationJson,
+  resolveVaultFieldDeclaration,
+  type SealedValue,
+  SealedValueSchema,
+  SINGLE_CONCEALED_VALUE_FIELDS,
+  type VaultFieldDeclaration,
+  VaultFieldDeclarationSchema,
+  VaultFieldDeclarationsSchema,
+  validateAuthoredVaultFieldDeclarations,
+} from '../storage/vault-native-codecs.js';
 import type { VaultEntryMetadata } from './vault-backend.js';
 
-export type { SealedValue };
-
-/** Supported Vault field types in this release (`A-VLT-32`). Unknown types stay readable but cannot be delivered. */
-export const KNOWN_VAULT_FIELD_TYPES = [
-  'text',
-  'concealed',
-  'url',
-  'totp',
-  'private-key',
-  'file',
-  'json',
-] as const;
-
-export type KnownVaultFieldType = (typeof KNOWN_VAULT_FIELD_TYPES)[number];
-
-const KNOWN_FIELD_TYPE_SET: ReadonlySet<string> = new Set(KNOWN_VAULT_FIELD_TYPES);
-
-/** Maximum combined characters across all fields entered by a caller (before JSON/base64 encoding). */
-export const MAX_VAULT_FIELDS_TOTAL_CHARS = 65_536;
-
-/** Maximum number of fields on a single Vault item. */
-export const MAX_VAULT_FIELDS_COUNT = 64;
-
-/** One field declaration stored in `vault_references.fields_json`. Unknown `type` values stay readable. */
-export const VaultFieldDeclarationSchema = z
-  .object({
-    id: z
-      .string()
-      .min(1)
-      .max(128)
-      .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
-    type: z.string().min(1).max(64),
-  })
-  .strict();
-
-export type VaultFieldDeclaration = z.infer<typeof VaultFieldDeclarationSchema>;
-
-/** Strict declaration list schema; enforces non-empty unique field IDs. */
-export const VaultFieldDeclarationsSchema = z
-  .array(VaultFieldDeclarationSchema)
-  .min(1)
-  .max(MAX_VAULT_FIELDS_COUNT)
-  .superRefine((fields, ctx) => {
-    const seen = new Set<string>();
-    for (let i = 0; i < fields.length; i++) {
-      const id = fields[i]!.id;
-      if (seen.has(id)) {
-        ctx.addIssue({
-          code: 'custom',
-          path: [i, 'id'],
-          message: `Duplicate Vault field id "${id}".`,
-        });
-      }
-      seen.add(id);
-    }
-  });
-
-/** Default single-field declaration for legacy and single-value items. */
-export const SINGLE_CONCEALED_VALUE_FIELDS: readonly VaultFieldDeclaration[] = Object.freeze([
-  Object.freeze({ id: 'value', type: 'concealed' }),
-]);
+export {
+  isKnownVaultFieldType,
+  KNOWN_VAULT_FIELD_TYPES,
+  type KnownVaultFieldType,
+  MAX_VAULT_FIELDS_COUNT,
+  MAX_VAULT_FIELDS_TOTAL_CHARS,
+  parseVaultFieldsDeclarationJson,
+  resolveVaultFieldDeclaration,
+  type SealedValue,
+  SINGLE_CONCEALED_VALUE_FIELDS,
+  type VaultFieldDeclaration,
+  VaultFieldDeclarationSchema,
+  VaultFieldDeclarationsSchema,
+  validateAuthoredVaultFieldDeclarations,
+};
 
 /** Input value for one field when creating or replacing an item. */
 export interface VaultFieldValueInput {
@@ -74,49 +43,6 @@ export interface VaultFieldValueInput {
 export interface MaterialIdentity extends VaultEntryMetadata {
   readonly referenceId: string;
   readonly version: number;
-}
-
-export function isKnownVaultFieldType(type: string): type is KnownVaultFieldType {
-  return KNOWN_FIELD_TYPE_SET.has(type);
-}
-
-/** Parses `vault_references.fields_json`; preserves unknown field types on read. */
-export function parseVaultFieldsDeclarationJson(raw: string): readonly VaultFieldDeclaration[] {
-  return VaultFieldDeclarationsSchema.parse(JSON.parse(raw));
-}
-
-/** Validates declarations authored by a caller (all field types must be known in this release). */
-export function validateAuthoredVaultFieldDeclarations(
-  declarations: readonly VaultFieldDeclaration[]
-): readonly VaultFieldDeclaration[] {
-  const parsed = VaultFieldDeclarationsSchema.parse(declarations);
-  for (const field of parsed) {
-    if (!isKnownVaultFieldType(field.type)) {
-      throw new Error(`Unsupported Vault field type "${field.type}" for field "${field.id}".`);
-    }
-  }
-  return parsed;
-}
-
-/**
- * Resolves the target field declaration for a grant or delivery.
- * An omitted field is permitted only when the item has exactly one field (`A-VLT-32`).
- */
-export function resolveVaultFieldDeclaration(
-  declarations: readonly VaultFieldDeclaration[],
-  fieldId?: string | null
-): VaultFieldDeclaration {
-  if (fieldId === undefined || fieldId === null) {
-    if (declarations.length !== 1) {
-      throw new Error('Multi-field Vault items require an explicit field identifier.');
-    }
-    return declarations[0]!;
-  }
-  const found = declarations.find((field) => field.id === fieldId);
-  if (!found) {
-    throw new Error(`Vault field "${fieldId}" does not exist on this item.`);
-  }
-  return found;
 }
 
 // Only the owner and reference selected by the caller supply the authenticated identity.

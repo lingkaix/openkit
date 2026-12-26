@@ -7,7 +7,12 @@ import {
 } from '@openkit/config-schema';
 import { OperationError } from '../operation-error-core.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import type { StoredMaterial, VaultReferenceRecord } from '../storage/vault-native-codecs.js';
+import type {
+  SealedValue,
+  StoredMaterial,
+  VaultFieldDeclaration,
+  VaultReferenceRecord,
+} from '../storage/vault-native-codecs.js';
 /** Owner scope recorded with non-secret vault material metadata. */
 export type VaultOwnerScope = 'server' | 'user' | 'workspace';
 
@@ -124,18 +129,57 @@ export interface VaultEraseInput {
   readonly owner?: VaultEntryMetadata;
 }
 
+/** Input used to store structured multi-field secret material. */
+export interface VaultStoreFieldsInput {
+  readonly referenceId: string;
+  readonly declarations: readonly VaultFieldDeclaration[];
+  readonly fields: readonly { readonly id: string; readonly value: VaultSecretMaterial }[];
+  readonly metadata: VaultEntryMetadata;
+}
+
+/** Input used to replace all structured fields of an active secret item. */
+export interface VaultRotateFieldsInput {
+  readonly reference: VaultReferenceRecord;
+  readonly fields: readonly { readonly id: string; readonly value: VaultSecretMaterial }[];
+}
+
+/** Input used to decrypt one field of a sealed value returned by `vault.claim`. */
+export interface VaultOpenClaimedFieldInput {
+  readonly referenceId: string;
+  readonly version: number;
+  readonly owner: VaultEntryMetadata;
+  readonly declarations: readonly VaultFieldDeclaration[];
+  readonly sealed: SealedValue;
+  readonly fieldId?: string | null;
+}
+
 /** The Vault as the rest of Core uses it. Only Vault opens a value. */
 export interface VaultBackend {
   /** Returns redacted backend health. */
   health(): VaultBackendHealth;
   /** Resolves one secret material version. The caller owns the bytes. */
   resolve(input: VaultResolveInput): Promise<VaultSecretMaterial>;
+  /**
+   * Decrypts one declared field of a sealed value returned by `vault.claim` in memory using the
+   * current unlocked key, wiping all other decrypted fields before returning.
+   */
+  openClaimedField?(input: VaultOpenClaimedFieldInput): Buffer;
   /** Refuses as `resolve` does, and gives nobody the secret. */
   check(input: VaultResolveInput): Promise<void>;
   /** Commits a new value and its record together. */
   store(input: VaultStoreInput, commit: CommitVaultVersion): Promise<VaultReferenceRecord>;
+  /** Commits a new multi-field value and its record together. */
+  storeFields?(
+    input: VaultStoreFieldsInput,
+    commit: CommitVaultVersion
+  ): Promise<VaultReferenceRecord>;
   /** Gives a reference a new current version when `commit` stores it, with the same failures. */
   rotate(input: VaultRotateInput, commit: CommitVaultVersion): Promise<VaultReferenceRecord>;
+  /** Replaces all declared fields of a reference in one transaction. */
+  rotateFields?(
+    input: VaultRotateFieldsInput,
+    commit: CommitVaultVersion
+  ): Promise<VaultReferenceRecord>;
   /** Destroys the material of a reference that Core has withdrawn. Returns true when erased or absent, false when not erased yet. */
   erase(input: VaultEraseInput): Promise<boolean>;
   /** An authored provider reference may still name an unresolved entry from the upgrade. */
