@@ -14,7 +14,10 @@ timeout_seconds: 900
 requires_real_provider: true
 requires_real_codex: false
 anchors:
-  - unresolved:docs/core/agent-supply.md
+  - A-SUP-13
+  - A-SUP-14
+  - A-SUP-16
+  - A-SUP-21
 ---
 
 ## Intent
