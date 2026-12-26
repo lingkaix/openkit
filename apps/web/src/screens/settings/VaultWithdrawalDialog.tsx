@@ -11,7 +11,7 @@ export const BACKUP_COPY_NOTICE =
   'Backups of the whole deployment from before still have it, encrypted. Replace the value at its provider to make every copy worthless.';
 
 export const NOT_ERASED_NOTICE =
-  'The stored value is not erased yet. Nobody can use it, and OpenKit erases it when the Vault is unlocked the next time.';
+  'The stored value is not erased yet. Nobody can use it. Repeat the withdrawal later to check whether OpenKit has erased it.';
 
 export function formatHolderList(holders: CredentialHolders): string {
   const parts = holders.turns.map(({ threadId, turnId }) => `Turn ${turnId} of Thread ${threadId}`);

@@ -33333,12 +33333,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "backendKind": {
-            "type": "string",
-            "enum": [
-              "encrypted-file"
-            ]
-          },
           "state": {
             "type": "string",
             "enum": [
@@ -33353,7 +33347,6 @@
           }
         },
         "required": [
-          "backendKind",
           "state",
           "diagnostic"
         ],
@@ -33369,12 +33362,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "backendKind": {
-            "type": "string",
-            "enum": [
-              "encrypted-file"
-            ]
-          },
           "state": {
             "type": "string",
             "enum": [
@@ -33389,7 +33376,6 @@
           }
         },
         "required": [
-          "backendKind",
           "state",
           "diagnostic"
         ],
@@ -33405,12 +33391,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "backendKind": {
-            "type": "string",
-            "enum": [
-              "encrypted-file"
-            ]
-          },
           "state": {
             "type": "string",
             "enum": [
@@ -33425,7 +33405,6 @@
           }
         },
         "required": [
-          "backendKind",
           "state",
           "diagnostic"
         ],
@@ -33559,12 +33538,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "backendKind": {
-            "type": "string",
-            "enum": [
-              "encrypted-file"
-            ]
-          },
           "currentVersion": {
             "type": "integer",
             "minimum": 0,
@@ -33596,7 +33569,6 @@
           }
         },
         "required": [
-          "backendKind",
           "currentVersion",
           "ownerScope",
           "referenceId",
@@ -33635,12 +33607,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "backendKind": {
-            "type": "string",
-            "enum": [
-              "encrypted-file"
-            ]
-          },
           "currentVersion": {
             "type": "integer",
             "minimum": 0,
@@ -33672,7 +33638,6 @@
           }
         },
         "required": [
-          "backendKind",
           "currentVersion",
           "ownerScope",
           "referenceId",
@@ -33705,12 +33670,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "backendKind": {
-            "type": "string",
-            "enum": [
-              "encrypted-file"
-            ]
-          },
           "currentVersion": {
             "type": "integer",
             "minimum": 0,
@@ -33792,7 +33751,6 @@
           }
         },
         "required": [
-          "backendKind",
           "currentVersion",
           "ownerScope",
           "referenceId",
@@ -33828,12 +33786,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "backendKind": {
-            "type": "string",
-            "enum": [
-              "encrypted-file"
-            ]
-          },
           "currentVersion": {
             "type": "integer",
             "minimum": 0,
@@ -33954,7 +33906,6 @@
           }
         },
         "required": [
-          "backendKind",
           "currentVersion",
           "ownerScope",
           "referenceId",
@@ -35287,12 +35238,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "backendKind": {
-            "type": "string",
-            "enum": [
-              "encrypted-file"
-            ]
-          },
           "currentVersion": {
             "type": "integer",
             "exclusiveMinimum": 0,
@@ -35320,7 +35265,6 @@
           }
         },
         "required": [
-          "backendKind",
           "currentVersion",
           "ownerScope",
           "referenceId",
@@ -35353,12 +35297,6 @@
             "items": {
               "type": "object",
               "properties": {
-                "backendKind": {
-                  "type": "string",
-                  "enum": [
-                    "encrypted-file"
-                  ]
-                },
                 "currentVersion": {
                   "type": "integer",
                   "minimum": 0,
@@ -35390,7 +35328,6 @@
                 }
               },
               "required": [
-                "backendKind",
                 "currentVersion",
                 "ownerScope",
                 "referenceId",
@@ -35977,12 +35914,6 @@
                     }
                   ]
                 },
-                "backendKind": {
-                  "type": "string",
-                  "enum": [
-                    "encrypted-file"
-                  ]
-                },
                 "resolvingPath": {
                   "type": "string",
                   "enum": [
@@ -36089,7 +36020,6 @@
                 "workspaceId",
                 "vaultReferenceId",
                 "materialVersion",
-                "backendKind",
                 "resolvingPath",
                 "grantId",
                 "planId",
@@ -36153,12 +36083,6 @@
                     }
                   ]
                 },
-                "backendKind": {
-                  "type": "string",
-                  "enum": [
-                    "encrypted-file"
-                  ]
-                },
                 "resolvingPath": {
                   "type": "string",
                   "enum": [
@@ -36265,7 +36189,6 @@
                 "workspaceId",
                 "vaultReferenceId",
                 "materialVersion",
-                "backendKind",
                 "resolvingPath",
                 "grantId",
                 "planId",
@@ -149034,12 +148957,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "backendKind": {
-            "type": "string",
-            "enum": [
-              "encrypted-file"
-            ]
-          },
           "currentVersion": {
             "type": "integer",
             "minimum": 0,
@@ -149070,7 +148987,6 @@
           }
         },
         "required": [
-          "backendKind",
           "currentVersion",
           "ownerScope",
           "referenceId",
@@ -149104,12 +149020,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "backendKind": {
-            "type": "string",
-            "enum": [
-              "encrypted-file"
-            ]
-          },
           "currentVersion": {
             "type": "integer",
             "minimum": 0,
@@ -149140,7 +149050,6 @@
           }
         },
         "required": [
-          "backendKind",
           "currentVersion",
           "ownerScope",
           "referenceId",
@@ -149168,12 +149077,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "backendKind": {
-            "type": "string",
-            "enum": [
-              "encrypted-file"
-            ]
-          },
           "currentVersion": {
             "type": "integer",
             "minimum": 0,
@@ -149204,7 +149107,6 @@
           }
         },
         "required": [
-          "backendKind",
           "currentVersion",
           "ownerScope",
           "referenceId",
@@ -149229,12 +149131,6 @@
             "items": {
               "type": "object",
               "properties": {
-                "backendKind": {
-                  "type": "string",
-                  "enum": [
-                    "encrypted-file"
-                  ]
-                },
                 "currentVersion": {
                   "type": "integer",
                   "minimum": 0,
@@ -149265,7 +149161,6 @@
                 }
               },
               "required": [
-                "backendKind",
                 "currentVersion",
                 "ownerScope",
                 "referenceId",
@@ -199049,12 +198944,6 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "backendKind": {
-            "type": "string",
-            "enum": [
-              "encrypted-file"
-            ]
-          },
           "currentVersion": {
             "type": "integer",
             "minimum": 0,
@@ -199086,7 +198975,6 @@
           }
         },
         "required": [
-          "backendKind",
           "currentVersion",
           "ownerScope",
           "referenceId",
@@ -199322,5 +199210,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:6cdd2037782e69214e8246f707f5b4a363eb5be26be2fa2e6eec7196a65843d9"
+  "x-openkit-source-digest": "sha256:5a79e62a3689116e98f55f15cc75e31fec220f21c810adc2f353667920d9f289"
 }

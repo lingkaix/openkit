@@ -888,8 +888,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
                   slot: binding.slot,
                 },
                 grant,
-                reference,
-                backend?.kind
+                reference
               )
             ) {
               throw new OperationError(

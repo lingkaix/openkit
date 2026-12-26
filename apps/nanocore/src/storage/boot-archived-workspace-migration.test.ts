@@ -73,16 +73,65 @@ const WORKSPACE_0001_DROPPED_TABLES = [
   'backend_workspace_handles',
 ] as const;
 
+const WORKSPACE_BASELINE_SQL = readFileSync(
+  join(WORKSPACE_DRIZZLE_DIR, '0000_baseline.sql'),
+  'utf8'
+);
+const WORKSPACE_BASELINE_STATEMENTS = WORKSPACE_BASELINE_SQL.split('--> statement-breakpoint')
+  .map((statement) => statement.trim())
+  .filter(Boolean);
+
 function baselineCreateTableSql(tableName: string): string {
-  const baselineSql = readFileSync(join(WORKSPACE_DRIZZLE_DIR, '0000_baseline.sql'), 'utf8');
-  const statements = baselineSql.split('--> statement-breakpoint');
-  const found = statements.find((statement) =>
+  const found = WORKSPACE_BASELINE_STATEMENTS.find((statement) =>
     new RegExp(`CREATE\\s+TABLE\\s+[\\\`"]?${tableName}[\\\`"]?\\s*\\(`, 'i').test(statement)
   );
   if (!found) {
     throw new Error(`Could not find baseline CREATE TABLE statement for ${tableName}.`);
   }
-  return found.trim();
+  return found;
+}
+
+function baselineTableFollowups(tableName: string): string[] {
+  return WORKSPACE_BASELINE_STATEMENTS.filter((statement) =>
+    new RegExp(
+      `CREATE\\s+(?:(?:UNIQUE\\s+)?INDEX|TRIGGER)\\s+[^;]*?\\bON\\s+[\\\`"]?${tableName}[\\\`"]?\\b`,
+      'i'
+    ).test(statement)
+  );
+}
+
+const WORKSPACE_MIGRATED_TABLES = [
+  'vault_references',
+  'vault_grants',
+  'vault_use_records',
+  'workspace_members',
+] as const;
+
+function rewindTableToBaseline(db: Database.Database, tableName: string): void {
+  const backupName = `__rewind_${tableName}`;
+  const oldColumns = (
+    db.prepare(`PRAGMA table_info(\`${tableName}\`)`).all() as Array<{ readonly name: string }>
+  ).map((column) => column.name);
+  db.exec(`ALTER TABLE \`${tableName}\` RENAME TO \`${backupName}\``);
+  db.exec(baselineCreateTableSql(tableName));
+  const newColumns = (
+    db.prepare(`PRAGMA table_info(\`${tableName}\`)`).all() as Array<{ readonly name: string }>
+  ).map((column) => column.name);
+  const oldSet = new Set(oldColumns);
+  const copyColumns = newColumns.filter(
+    (column) => oldSet.has(column) || column === 'backend_kind'
+  );
+  const selectList = copyColumns
+    .map((column) => (oldSet.has(column) ? `\`${column}\`` : `'encrypted-file'`))
+    .join(', ');
+  const targetList = copyColumns.map((column) => `\`${column}\``).join(', ');
+  db.exec(
+    `INSERT INTO \`${tableName}\` (${targetList}) SELECT ${selectList} FROM \`${backupName}\``
+  );
+  db.exec(`DROP TABLE \`${backupName}\``);
+  for (const followup of baselineTableFollowups(tableName)) {
+    db.exec(followup);
+  }
 }
 
 /**
@@ -101,12 +150,10 @@ function rewindWorkspaceDbToBaseline(dbPath: string): void {
     for (const table of WORKSPACE_0001_DROPPED_TABLES) {
       db.exec(baselineCreateTableSql(table));
     }
+    db.exec('DROP TABLE IF EXISTS `vault_material`');
     db.exec('DROP INDEX IF EXISTS `vault_use_records_open_stop_wish_idx`');
-    const useColumns = db.prepare('PRAGMA table_info(`vault_use_records`)').all() as Array<{
-      readonly name: string;
-    }>;
-    if (useColumns.some((column) => column.name === 'stop_requested_at')) {
-      db.exec('ALTER TABLE `vault_use_records` DROP COLUMN `stop_requested_at`');
+    for (const table of WORKSPACE_MIGRATED_TABLES) {
+      rewindTableToBaseline(db, table);
     }
     db.prepare('DELETE FROM __drizzle_migrations WHERE created_at > ?').run(baselineWhen);
     db.exec('COMMIT');
@@ -121,6 +168,8 @@ function readWorkspaceMigrationState(dbPath: string): {
   readonly triggerNames: string[];
   readonly droppedTablesPresent: string[];
   readonly hasStopRequestedAt: boolean;
+  readonly hasVaultMaterial: boolean;
+  readonly hasMembershipId: boolean;
 } {
   const db = new Database(dbPath, { fileMustExist: true, readonly: true });
   try {
@@ -139,7 +188,19 @@ function readWorkspaceMigrationState(dbPath: string): {
       readonly name: string;
     }>;
     const hasStopRequestedAt = useColumns.some((column) => column.name === 'stop_requested_at');
-    return { migrationCount, triggerNames, droppedTablesPresent, hasStopRequestedAt };
+    const hasVaultMaterial = tables.has('vault_material');
+    const memberColumns = db.prepare('PRAGMA table_info(`workspace_members`)').all() as Array<{
+      readonly name: string;
+    }>;
+    const hasMembershipId = memberColumns.some((column) => column.name === 'membership_id');
+    return {
+      migrationCount,
+      triggerNames,
+      droppedTablesPresent,
+      hasStopRequestedAt,
+      hasVaultMaterial,
+      hasMembershipId,
+    };
   } finally {
     db.close();
   }
@@ -277,6 +338,8 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
     expect(beforeUpgrade.migrationCount).toBe(1);
     expect(beforeUpgrade.triggerNames).not.toContain('control_workspaces_single_owner_insert');
     expect(beforeUpgrade.droppedTablesPresent).toEqual([...WORKSPACE_0001_DROPPED_TABLES]);
+    expect(beforeUpgrade.hasVaultMaterial).toBe(false);
+    expect(beforeUpgrade.hasMembershipId).toBe(false);
 
     // Restart Core: boot preparation must migrate the archived Workspace and leave it clean at rest.
     core = await startCore({ dataRoot, mode: 'server', identified: true });
@@ -295,6 +358,8 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
       expect(afterUpgrade.triggerNames).toContain(trigger);
     }
     expect(afterUpgrade.droppedTablesPresent).toEqual([]);
+    expect(afterUpgrade.hasVaultMaterial).toBe(true);
+    expect(afterUpgrade.hasMembershipId).toBe(true);
 
     // Read while still archived.
     const listedWhileArchived = ok(

@@ -150,7 +150,7 @@
       "class": "retained evidence",
       "versionMarkerOrIdentity": "Ordinary Audit requires schema_version 1 in J(core) through 0001_scope_owner_guards (including nullable `supply_publication_json` with version 1 and nullable `delegated_by_json`; SQL triggers guard server `notebook_admission_json` and `supply_publication_json` scopes); boot and Vault Audit retain their separate marker boundaries. Older vault.admin evidence can include backendKind encrypted-file. New events keep the marker and omit that field.",
       "readerBoundary": "C/policy/retained-records-v1.ts checks ordinary Audit before decoding; notebook, mediated, and Supply publication v1 semantics stay closed. Containment Audit records use system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}` and action `security.containment`",
-      "fixtureSources": "C/bootstrap/audit.test.ts; C/policy/retained-records-v1.test.ts; C/storage/vault-history.contract.test.ts; C/knowledge/notebook-audit.test.ts; C/storage/supply-storage.contract.test.ts; C/storage/scope-owner-guards.test.ts",
+      "fixtureSources": "C/bootstrap/audit.test.ts; C/policy/retained-records-v1.test.ts; C/storage/vault-history.contract.test.ts; C/storage/supply-storage.contract.test.ts; C/storage/scope-owner-guards.test.ts",
       "gapOrLimit": "Ordinary Audit markers do not qualify the separate boot/Vault Audit families or a release pair. A Core Audit event may name a Workspace as a reference, so Core SQL triggers guard only notebook_admission_json and supply_publication_json scopes and cannot reject a Workspace-only Audit row placed in Core without those JSON fields."
     },
     {

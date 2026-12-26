@@ -401,7 +401,11 @@ describe('Vault secret administration', () => {
     await dialog.findByText(/Emergency withdrawal result/);
     expect(dialog.getByText(new RegExp(actualStoppedTurn.turnId))).toBeInTheDocument();
     expect(dialog.getByText(new RegExp(actualRemainingTurn.turnId))).toBeInTheDocument();
-    expect(dialog.getByText(/The stored value is not erased yet/)).toBeInTheDocument();
+    expect(
+      dialog.getByText(
+        /The stored value is not erased yet\. Nobody can use it\. Repeat the withdrawal later to check whether OpenKit has erased it\./
+      )
+    ).toBeInTheDocument();
     expect(dialog.queryByText(new RegExp(previewTurn.turnId))).toBeNull();
   });
   it('refreshes remaining holders while open and never treats a refresh error as an empty list', async () => {

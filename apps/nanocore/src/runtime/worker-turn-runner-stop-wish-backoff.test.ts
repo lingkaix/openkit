@@ -432,7 +432,6 @@ describe('stop-wish watcher backoff and immediate wake', () => {
         workspaceId,
         vaultReferenceId: referenceId,
         materialVersion: 1,
-        backendKind: 'encrypted-file' as const,
         resolvingPath: 'grant' as const,
         grantId: allocateEntityId('grant'),
         planId: null,

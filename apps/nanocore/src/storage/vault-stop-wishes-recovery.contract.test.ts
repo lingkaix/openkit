@@ -1,7 +1,9 @@
 // openkit-test-platform: posix
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -1496,14 +1498,73 @@ describe('durable emergency withdrawal stop wishes', () => {
     await core.stop();
     await host.disconnect();
 
-    // Rewind the archived Workspace database to pre-0002 (no stop_requested_at column or partial index).
+    // Rewind the archived Workspace database to pre-0002 (no stop_requested_at, vault_material, or membership_id).
     const archivedDbPath = activeWorkspaceDbPath(core.dataRoot, archivedWs.id);
+    const workspaceDrizzleDir = fileURLToPath(new URL('../../drizzle/workspace/', import.meta.url));
+    const baselineStatements = readFileSync(join(workspaceDrizzleDir, '0000_baseline.sql'), 'utf8')
+      .split('--> statement-breakpoint')
+      .map((statement) => statement.trim())
+      .filter(Boolean);
+    const guardStatements = readFileSync(
+      join(workspaceDrizzleDir, '0001_scope_owner_guards_and_drop_unused.sql'),
+      'utf8'
+    )
+      .split('--> statement-breakpoint')
+      .map((statement) => statement.trim())
+      .filter((statement) => /\bON\s+`vault_use_records`/i.test(statement));
     const rewindDb = new Database(archivedDbPath);
     try {
       rewindDb.pragma('busy_timeout = 5000');
+      rewindDb.pragma('foreign_keys = OFF');
       rewindDb.exec('BEGIN');
+      rewindDb.exec('DROP TABLE IF EXISTS `vault_material`');
       rewindDb.exec('DROP INDEX IF EXISTS `vault_use_records_open_stop_wish_idx`');
-      rewindDb.exec('ALTER TABLE `vault_use_records` DROP COLUMN `stop_requested_at`');
+      for (const tableName of [
+        'vault_references',
+        'vault_grants',
+        'vault_use_records',
+        'workspace_members',
+      ] as const) {
+        const backupName = `__rewind_${tableName}`;
+        const oldColumns = (
+          rewindDb.prepare(`PRAGMA table_info(\`${tableName}\`)`).all() as Array<{
+            readonly name: string;
+          }>
+        ).map((column) => column.name);
+        const createSql = baselineStatements.find((statement) =>
+          new RegExp(`CREATE\\s+TABLE\\s+[\\\`"]?${tableName}[\\\`"]?\\s*\\(`, 'i').test(statement)
+        )!;
+        rewindDb.exec(`ALTER TABLE \`${tableName}\` RENAME TO \`${backupName}\``);
+        rewindDb.exec(createSql);
+        const newColumns = (
+          rewindDb.prepare(`PRAGMA table_info(\`${tableName}\`)`).all() as Array<{
+            readonly name: string;
+          }>
+        ).map((column) => column.name);
+        const oldSet = new Set(oldColumns);
+        const copyColumns = newColumns.filter(
+          (column) => oldSet.has(column) || column === 'backend_kind'
+        );
+        const selectList = copyColumns
+          .map((column) => (oldSet.has(column) ? `\`${column}\`` : `'encrypted-file'`))
+          .join(', ');
+        const targetList = copyColumns.map((column) => `\`${column}\``).join(', ');
+        rewindDb.exec(
+          `INSERT INTO \`${tableName}\` (${targetList}) SELECT ${selectList} FROM \`${backupName}\``
+        );
+        rewindDb.exec(`DROP TABLE \`${backupName}\``);
+        for (const followup of baselineStatements.filter((statement) =>
+          new RegExp(
+            `CREATE\\s+(?:(?:UNIQUE\\s+)?INDEX|TRIGGER)\\s+[^;]*?\\bON\\s+[\\\`"]?${tableName}[\\\`"]?\\b`,
+            'i'
+          ).test(statement)
+        )) {
+          rewindDb.exec(followup);
+        }
+      }
+      for (const triggerSql of guardStatements) {
+        rewindDb.exec(triggerSql);
+      }
       rewindDb.exec('DELETE FROM __drizzle_migrations WHERE created_at >= 1798350000000');
       rewindDb.exec('COMMIT');
       rewindDb.pragma('wal_checkpoint(TRUNCATE)');

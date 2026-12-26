@@ -653,8 +653,7 @@ export function createServerMcpOperationImplementations(
                     slot: binding.slot,
                   },
                   authority,
-                  reference,
-                  vault.kind
+                  reference
                 )
               ) {
                 throw new OperationError(

@@ -84,8 +84,7 @@ export function isPersonActionGrantEligible(
     readonly nowMs?: number | undefined;
   },
   grant: VaultGrantRecord,
-  reference: VaultReferenceRecord,
-  backendKind?: string
+  reference: VaultReferenceRecord
 ): boolean {
   const isShared = use.scope.kind === 'server';
   const expectedCapability = actionMcpCapability({
@@ -105,7 +104,6 @@ export function isPersonActionGrantEligible(
       return false;
     }
   }
-  if (backendKind !== undefined && reference.backendKind !== backendKind) return false;
   if (
     grant.issuance !== 'target' ||
     !isTargetIssuedEffectAuthority(grant.grantId) ||
@@ -170,8 +168,7 @@ export async function arePersonActionGrantsCurrent(
           slot: binding.slot,
         },
         grant,
-        reference,
-        backend.kind
+        reference
       ) ||
       (input.scope.kind === 'server' && !isActiveServerMcpReference(backend, reference))
     ) {
@@ -549,7 +546,6 @@ async function requireCurrentServerConnectorSlot(
   if (
     !reference ||
     reference.status !== 'active' ||
-    reference.backendKind !== backend.kind ||
     !isActiveServerMcpReference(backend, reference)
   ) {
     return null;
@@ -740,8 +736,7 @@ export async function openPersonActionCredentials(
             slot,
           },
           grant,
-          reference,
-          backend.kind
+          reference
         ) ||
         (isShared && !isActiveServerMcpReference(backend, reference))
       ) {

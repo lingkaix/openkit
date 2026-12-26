@@ -1037,16 +1037,16 @@ it('retries the combined emergency withdrawal write once on a transient uncommit
       material: 'workspace-emergency-retry-once-secret',
       metadata: { ownerScope: 'workspace', workspaceId },
     },
-    async () =>
+    async (_version, sealed) =>
       (
         await vaultStorage.createVaultReferenceOffMain(dataRoot, {
+          sealed,
+          actor: { kind: 'system', id: 'core', responsibleUserId: null },
           referenceId: secretRefId,
           ownerScope: 'workspace',
           workspaceId,
           displayName: 'Retry Once Secret',
           secretKind: 'github-token',
-          backendKind: 'encrypted-file',
-          backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${secretRefId}`,
         })
       ).reference
   );
@@ -1077,7 +1077,6 @@ it('retries the combined emergency withdrawal write once on a transient uncommit
     workspaceId,
     vaultReferenceId: secretRefId,
     materialVersion: 1,
-    backendKind: 'encrypted-file',
     resolvingPath: 'grant',
     grantId: wsGrantId,
     planId: wsPlanId,

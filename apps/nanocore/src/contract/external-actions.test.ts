@@ -2050,7 +2050,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       dataRoot,
       () => EMPTY_COMPILED_SERVER_POLICY
     );
-    const vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
+    const vault = createVaultUnlockState({ dataRoot });
     await vault.unlock({ masterKey });
 
     let httpCalls = 0;

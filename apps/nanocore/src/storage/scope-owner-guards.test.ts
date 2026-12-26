@@ -75,9 +75,9 @@ function insertVaultUseRecord(
   db.prepare(
     `INSERT INTO vault_use_records (
        use_id, owner_scope, workspace_id, vault_reference_id,
-       material_version, backend_kind, resolving_path,
+       material_version, resolving_path,
        launch_id, outcome, audit_event_id, used_at
-     ) VALUES (?, ?, ?, 'vref_1', 1, 'encrypted-file', 'direct', ?, 'succeeded', ?, ?)`
+     ) VALUES (?, ?, ?, 'vref_1', 1, 'direct', ?, 'succeeded', ?, ?)`
   ).run(
     opts.useId,
     opts.ownerScope,
@@ -1106,7 +1106,6 @@ describe('Real Core operations run with owner-scope triggers in place (scope-mov
         workspaceId: null,
         vaultReferenceId,
         materialVersion: 1,
-        backendKind: 'encrypted-file',
         resolvingPath: 'plan',
         grantId: allocateEntityId('grant'),
         planId: 'vplan_shared_1',
