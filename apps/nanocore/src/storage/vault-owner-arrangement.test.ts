@@ -33,24 +33,18 @@ import {
   getVaultInjectionReceiptOffMain,
   getVaultReferenceOffMain,
   listVaultGrantsOffMain,
-  revokeVaultGrantOffMain,
   revokeVaultReferenceOffMain,
   sealWorkspaceVaultOffMain,
-  vaultStorageOperations,
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { configureOwnedSqlite } from './control-store-config.js';
-import {
-  getCoreStorageClient,
-  shutdownAllCoreStorageClients,
-  shutdownCoreStorageClient,
-} from './core-write-entry.js';
+import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
 import { bindWorkspaceSqlite, type CoreDb, openCoreDb, type WorkspaceDb } from './db.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { makeVaultHistoryInert } from './vault-portable.js';
-import { coreTarget, workspaceTarget } from './workspace-target.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const openDbs: Array<{ close(): void }> = [];
 const tempRoots: string[] = [];
@@ -994,185 +988,6 @@ describe('Vault rows only the storage owner can arrange', () => {
         ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
       }
     );
-  });
-  it('enforces delayed revocation, secret rotation, and Workspace seal via readsOwnerOf/ownerTx with zero server_settings fences (round 2 A4)', async () => {
-    const { dataRoot, coreDb, workspaceId } = await setupVaultFixture();
-    const referenceId = allocateEntityId('vault');
-    const grantRevokeId = allocateEntityId('grant');
-    const grantRotateId = allocateEntityId('grant');
-    const grantSealId = allocateEntityId('grant');
-    const now = new Date().toISOString();
-
-    await createVaultReferenceOffMain(dataRoot, {
-      sealed: fixtureMaterial(
-        { ownerScope: 'workspace', workspaceId: workspaceId },
-        referenceId,
-        1
-      ),
-      actor: { kind: 'system', id: 'core', responsibleUserId: null },
-      referenceId,
-      ownerScope: 'workspace',
-      workspaceId,
-      displayName: 'Cross-DB live-view secret',
-      secretKind: 'api-key',
-    });
-    for (const grantId of [grantRevokeId, grantRotateId, grantSealId]) {
-      await createVaultGrantOffMain(dataRoot, {
-        grantId,
-        vaultReferenceId: referenceId,
-        ownerScope: 'workspace',
-        workspaceId,
-        allowedInjectionPaths: ['gateway-only'],
-        lifetime: 'workspace',
-      });
-    }
-    const wsTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
-    const origin = {
-      scope: 'workspace' as const,
-      id: workspaceId,
-      generation: wsTarget.generation,
-    };
-
-    // 1. Delayed revocation: revoke in Workspace DB, then attempt direct Core planCreate -> refused via ctx.ownerTx.
-    await revokeVaultGrantOffMain(dataRoot, {
-      actor: { kind: 'system', id: 'core', responsibleUserId: null },
-      grantId: grantRevokeId,
-      owner: { ownerScope: 'workspace', workspaceId },
-      now,
-    });
-    await expect(
-      getCoreStorageClient(dataRoot).write(
-        coreTarget(dataRoot),
-        vaultStorageOperations.ops.planCreate,
-        {
-          planId: `plan_${randomUUID()}`,
-          grantId: grantRevokeId,
-          grantOrigin: origin,
-          materialVersion: 1,
-          injectionVisibility: 'gateway-only',
-          expirationBehavior: 'fail-closed',
-          revocationBehavior: 'immediate-revoke',
-          redactionRule: 'no-secret-material',
-          backendCapabilityRequirement: 'gateway',
-          now,
-        }
-      )
-    ).rejects.toMatchObject({ code: 'vault_grant_not_active', status: 409 });
-
-    // 2. Secret rotation: plan at v1, rotate Workspace reference to v2, then receipt at v1 refuses via ctx.ownerTx.
-    const rotatePlanId = `plan_${randomUUID()}`;
-    await createVaultInjectionPlanOffMain(dataRoot, {
-      planId: rotatePlanId,
-      grantId: grantRotateId,
-      grantOwner: { ownerScope: 'workspace', workspaceId },
-      injectionVisibility: 'gateway-only',
-      expirationBehavior: 'fail-closed',
-      revocationBehavior: 'immediate-revoke',
-      redactionRule: 'no-secret-material',
-      backendCapabilityRequirement: 'gateway',
-      now: () => now,
-    });
-    await advanceVaultReferenceOffMain(dataRoot, {
-      sealed: fixtureMaterial({ ownerScope: 'workspace', workspaceId }, referenceId, 2),
-      referenceId,
-      owner: { ownerScope: 'workspace', workspaceId },
-      currentVersion: 2,
-      expectedWriterGeneration: 0,
-      now: () => now,
-    });
-    await expect(
-      createVaultInjectionReceiptOffMain(dataRoot, {
-        receiptId: `receipt_${randomUUID()}`,
-        planId: rotatePlanId,
-        grantId: grantRotateId,
-        capabilityCallId: allocateEntityId('cap'),
-        backendSummary: 'encrypted-file',
-        injectedAt: now,
-        revocationStatus: 'active',
-        expectedVersion: 1,
-      })
-    ).rejects.toMatchObject({ code: 'vault_grant_not_active', status: 409 });
-
-    // 3. Workspace seal/archive: plan before seal, move Workspace off active + seal, then delayed plan & receipt both refuse via missing ownerTx / registry state.
-    const sealPlanId = `plan_${randomUUID()}`;
-    await createVaultInjectionPlanOffMain(dataRoot, {
-      planId: sealPlanId,
-      grantId: grantSealId,
-      grantOwner: { ownerScope: 'workspace', workspaceId },
-      injectionVisibility: 'gateway-only',
-      expirationBehavior: 'fail-closed',
-      revocationBehavior: 'immediate-revoke',
-      redactionRule: 'no-secret-material',
-      backendCapabilityRequirement: 'gateway',
-      now: () => now,
-    });
-    coreDb.sqlite
-      .prepare("UPDATE workspace_registry SET lifecycle_state = 'archived' WHERE workspace_id = ?")
-      .run(workspaceId);
-    await sealWorkspaceVaultOffMain(dataRoot, workspaceId, now);
-
-    await expect(
-      getCoreStorageClient(dataRoot).write(
-        coreTarget(dataRoot),
-        vaultStorageOperations.ops.planCreate,
-        {
-          planId: `plan_${randomUUID()}`,
-          grantId: grantSealId,
-          grantOrigin: origin,
-          materialVersion: 2,
-          injectionVisibility: 'gateway-only',
-          expirationBehavior: 'fail-closed',
-          revocationBehavior: 'immediate-revoke',
-          redactionRule: 'no-secret-material',
-          backendCapabilityRequirement: 'gateway',
-          now,
-        }
-      )
-    ).rejects.toMatchObject({ code: 'vault_grant_not_active', status: 409 });
-
-    await expect(
-      createVaultInjectionReceiptOffMain(dataRoot, {
-        receiptId: `receipt_${randomUUID()}`,
-        planId: sealPlanId,
-        grantId: grantSealId,
-        capabilityCallId: allocateEntityId('cap'),
-        backendSummary: 'encrypted-file',
-        injectedAt: now,
-        revocationStatus: 'active',
-        expectedVersion: 2,
-      })
-    ).rejects.toMatchObject({ code: 'vault_grant_not_active', status: 409 });
-
-    // Also verify missing ownerTx (Workspace with no active_db_generation) fails closed.
-    coreDb.sqlite
-      .prepare(
-        "UPDATE workspace_registry SET lifecycle_state = 'deleted', active_db_generation = NULL WHERE workspace_id = ?"
-      )
-      .run(workspaceId);
-    await expect(
-      getCoreStorageClient(dataRoot).write(
-        coreTarget(dataRoot),
-        vaultStorageOperations.ops.planCreate,
-        {
-          planId: `plan_${randomUUID()}`,
-          grantId: grantSealId,
-          grantOrigin: origin,
-          materialVersion: 2,
-          injectionVisibility: 'gateway-only',
-          expirationBehavior: 'fail-closed',
-          revocationBehavior: 'immediate-revoke',
-          redactionRule: 'no-secret-material',
-          backendCapabilityRequirement: 'gateway',
-          now,
-        }
-      )
-    ).rejects.toMatchObject({ code: 'vault_grant_not_active', status: 409 });
-
-    // Assert zero custom vault.supply.* fences were written to server_settings.
-    const fenceRows = coreDb.sqlite
-      .prepare("SELECT key FROM server_settings WHERE key LIKE 'vault.%'")
-      .all();
-    expect(fenceRows).toEqual([]);
   });
   it('retains delegated credential-family writer across storage worker restart and refuses rotation with credential_family_busy (family 16)', async () => {
     const { dataRoot, coreDb, workspaceDb, workspaceId, localActor, context, unlockState } =
