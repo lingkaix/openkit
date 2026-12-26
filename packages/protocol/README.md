@@ -16,7 +16,7 @@ What the records mean is defined in [Protocol](../../docs/core/protocol.md) and 
 - `.`: records, commands, events, errors, entity ids, references, canonical JSON and the lifecycle contract.
 - `./channel`: the versioned request, response and error schemas for an external [Channel](../../docs/core/communication.md#common-channel-contract) program. The examples in `conformance/channel-v1.json` cover all four methods. A message that exceeds the work limit can still be a valid request. The receiver checks the frame size in bytes before parsing and checks the negotiated capabilities and session before any effect.
 - `./digest`: SHA-256 over canonical JSON, exact text or bytes.
-- `./operations`: static metadata of every operation, without schemas. Policy and Vault code uses it so that it does not load the App API package. The `channel` switch covers Channel and connection management. These App operations are release-coupled, unlike the four methods of the program protocol.
+- `./operations`: static metadata of every operation, without schemas. Policy and Vault code uses it so that it does not load the App API package. The `channel` switch covers Channel and connection management and `POST /api/channels/program`. The App operations are release-coupled, unlike the four methods of the program protocol. Only the program address accepts a connection key in the `Authorization: Bearer` header.
 - The `mcp` group in `./operations` covers discovery, client registration, browser decisions, code exchange and the remote MCP entry.
 - `./retained`: the codecs of retained records that storage reads and writes.
 - `./operator-cause-log`: the redacted cause log for operators.

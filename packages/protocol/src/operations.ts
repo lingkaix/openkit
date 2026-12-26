@@ -5903,6 +5903,10 @@ export const NON_API_EXPOSURE_METADATA = deepFreeze({
   'ALL /api/auth/*': {
     exposure: { kind: 'independent', owner: 'auth' },
   },
+  // The program presents its connection key as a Bearer credential, not a Core Token.
+  'POST /api/channels/program': {
+    exposure: { kind: 'switchable', owner: 'channel', group: 'channel' },
+  },
   // The model gateway, for people and for Workers.
   'GET /v1/models': {
     exposure: { kind: 'switchable', owner: 'llm', group: 'llm-gateway' },
