@@ -1,0 +1,55 @@
+import { OPERATION_METADATA } from '@openkit/protocol/operations';
+import { expect, it } from 'vitest';
+import { CHANNEL_MANAGEMENT_OPERATIONS as operations } from './index.js';
+
+it('uses one switch for management and never exposes an issuer, binding or credential in a list', () => {
+  const ids = Object.keys(operations) as (keyof typeof operations)[];
+  expect(ids).toHaveLength(9);
+  for (const id of ids) {
+    expect(OPERATION_METADATA[id].exposure).toEqual({
+      kind: 'switchable',
+      owner: 'channel',
+      group: 'channel',
+    });
+    expect(operations[id].mutating).toBe(id !== 'channel.list');
+  }
+  const connection = {
+    id: 'connection',
+    name: 'program',
+    program: 'own',
+    owner: { kind: 'server' },
+    enabled: true,
+    account: null,
+    problem: null,
+    lastRequestAt: null,
+  };
+  const list = operations['channel.list'].outputSchema;
+  for (const field of ['key', 'keyHash', 'binding', 'settings', 'secrets', 'by']) {
+    expect(
+      list.safeParse({
+        connections: [{ ...connection, [field]: 'not public' }],
+        channels: [],
+        programs: [],
+      }).success
+    ).toBe(false);
+  }
+  expect(list.safeParse({ connections: [connection], channels: [], programs: [] }).success).toBe(
+    true
+  );
+});
+
+it('does not let a caller assert the owner or the binding of a confirmed Channel', () => {
+  const confirm = operations['channel.confirm'].inputSchema;
+  const input = { id: 'channel', answer: { place: 'chat', sender: 'person' } };
+  expect(confirm.safeParse(input).success).toBe(true);
+  for (const field of ['owner', 'binding', 'connection', 'principalRef', 'tokenId']) {
+    expect(confirm.safeParse({ ...input, [field]: 'other' }).success).toBe(false);
+  }
+  expect(confirm.safeParse({ id: input.id, answer: { place: 'chat' } }).success).toBe(false);
+  expect(
+    operations['channel.connection-update'].inputSchema.safeParse({
+      id: 'connection',
+      change: { kind: 'key', owner: { kind: 'server' } },
+    }).success
+  ).toBe(false);
+});

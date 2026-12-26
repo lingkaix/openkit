@@ -36,6 +36,7 @@ The App manages both ends and the connections through the existing admission pat
 ## Effects
 
 - `packages/protocol/src/operations.ts`, `OPERATION_METADATA`, and `scripts/operation-stability.json`: `channel.list`, `channel.open`, `channel.confirm`, `channel.update`, `channel.close`, `channel.connection-add`, `channel.connection-update`, `channel.connection-retry` and `channel.connection-remove`.
+- `packages/app-api-schemas/src/channel-management.ts`, `CHANNEL_MANAGEMENT_OPERATIONS`, and `packages/app-api-schemas/src/operation-definitions.ts`, `PRODUCT_OPERATION_DEFINITIONS`: management requests, redacted responses and one-time confirmation and connection results.
 - `apps/nanocore/src/policy/default-policy.ts`, `IDENTITY_ENTRY_OPERATION_IDS` and `UNRESTRICTED_MUTATING_OPERATION_IDS`: entry classes for the eight mutations.
 
 ## Reasoning
