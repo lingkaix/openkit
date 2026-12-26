@@ -32,7 +32,7 @@ import {
 } from '@openkit/storage';
 import { assertScopeAdmitted, isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
-import { readReleaseWorkerImageReference } from '../diagnostics/release-worker-image.js';
+import { inspectReleaseWorkerImage } from '../diagnostics/release-worker-image.js';
 import { ensureEncryptedFileVaultStoreDirectory } from '../vault/vault-store-directory.js';
 import {
   ServerOwnerAdmissionError,
@@ -1015,7 +1015,9 @@ function copyConfigTemplates(
   }
 
   const releaseWorkerImage =
-    templateKind === 'agents' ? readReleaseWorkerImageReference(releaseIdentityPath) : null;
+    templateKind === 'agents' ? inspectReleaseWorkerImage(releaseIdentityPath) : null;
+  const pinnedWorkerImageRef =
+    releaseWorkerImage?.status === 'pinned' ? releaseWorkerImage.reference : null;
 
   for (const fileName of readdirSync(templateRoot).sort()) {
     if (!fileName.endsWith(CONFIG_TEMPLATE_SUFFIXES[templateKind])) {
@@ -1042,10 +1044,10 @@ function copyConfigTemplates(
             /("secretRef"\s*:\s*)"vault:\/\/[^"\n]+"/,
             (_match, field) => `${field}${JSON.stringify(`vault://${allocateEntityId('vault')}`)}`
           )
-        : releaseWorkerImage
+        : pinnedWorkerImageRef
           ? template.replace(
               /("ref"\s*:\s*)"openkit\/worker-runtimes:dev"/,
-              (_match, field) => `${field}${JSON.stringify(releaseWorkerImage)}`
+              (_match, field) => `${field}${JSON.stringify(pinnedWorkerImageRef)}`
             )
           : template;
     writeFileSync(targetPath, content, { encoding: 'utf8', flag: 'wx' });

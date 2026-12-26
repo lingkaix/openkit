@@ -85,10 +85,12 @@ async function makeDefault(dataRoot: string, id: string): Promise<void> {
     edit(config);
     await writeFile(path, JSON.stringify(config));
   };
-  await change('gateway.jsonc', ({ logicalModels }) => {
-    const smart = logicalModels.find((model: { id: string }) => model.id === 'smart');
-    const routes = smart.routes.map((route: object) => ({ ...route, id: `${id}-route` }));
-    logicalModels.push({ ...smart, id, displayName: 'Other model', routes });
+  await change('gateway.jsonc', ({ defaultLogicalModelId, logicalModels }) => {
+    const baseModel =
+      logicalModels.find((model: { id: string }) => model.id === defaultLogicalModelId) ??
+      logicalModels[0];
+    const routes = baseModel.routes.map((route: object) => ({ ...route, id: `${id}-route` }));
+    logicalModels.push({ ...baseModel, id, displayName: 'Other model', routes });
   });
   await change('agents/codex.agent.jsonc', ({ models }) => {
     models.preferredLogicalModelId = id;

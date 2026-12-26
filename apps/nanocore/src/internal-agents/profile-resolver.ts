@@ -72,8 +72,9 @@ export function resolveInternalRoleProfile(input: {
     return null;
   }
 
-  const hasExplicitRoleModel =
+  const hasExplicitRoleSetting =
     input.requestedLogicalModelId !== undefined ||
+    selectedProfileId !== undefined ||
     userRole?.logicalModelId !== undefined ||
     workspaceRole?.preferredLogicalModelId !== undefined;
   const meetsRequiredCapabilities = (
@@ -109,8 +110,24 @@ export function resolveInternalRoleProfile(input: {
     return { logicalModel: preferredModel, logicalModels, profile };
   }
 
-  // A role that nobody explicitly pinned takes `core` when its own preset has no available supply.
-  if (!hasExplicitRoleModel && configuredPreferredLogicalModelId !== 'core') {
+  const declaredPreferred = input.gatewayConfig.logicalModels.find(
+    (model) => model.id === configuredPreferredLogicalModelId
+  );
+  const catalogPreferred = catalog.find((model) => model.id === configuredPreferredLogicalModelId);
+  const isEmptyShippedPreset =
+    declaredPreferred?.routes === 'shipped' &&
+    catalogPreferred !== undefined &&
+    catalogPreferred.shipped !== undefined &&
+    catalogPreferred.routes.length === 0;
+
+  // Only a role that nobody explicitly set takes `core` when its shipped preset has no computed routes.
+  // Authored route lists (including empty `routes: []`), arbitrary private IDs, missing capabilities,
+  // and explicit profile or model choices stay untouched so an authored choice never switches providers.
+  if (
+    !hasExplicitRoleSetting &&
+    isEmptyShippedPreset &&
+    configuredPreferredLogicalModelId !== 'core'
+  ) {
     const fallbackCore =
       logicalModels.find((model) => model.id === 'core') ??
       (profile === null

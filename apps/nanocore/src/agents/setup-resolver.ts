@@ -6,6 +6,10 @@ import type {
   WorkspaceConfig,
 } from '@openkit/config-schema';
 import { ReasoningEffortSchema } from '@openkit/protocol';
+import {
+  DEV_WORKER_IMAGE_REF,
+  inspectReleaseWorkerImage,
+} from '../diagnostics/release-worker-image.js';
 import { planLogicalModel } from '../llm/gateway-execution.js';
 import {
   collectEmptyShippedReasons,
@@ -30,6 +34,7 @@ export interface AgentSetupDiagnostic {
     | 'agent_setup.logical_model_not_found'
     | 'agent_setup.gateway_disabled'
     | 'agent_setup.missing_control_binary'
+    | 'agent_setup.release_worker_image_missing'
     | 'agent_setup.unsupported_resources'
     | 'agent_setup.unsupported_required_feature';
   message: string;
@@ -82,6 +87,8 @@ export interface AgentSetupResolverDependencies {
   selectedProfileId?: string | null;
   requestedLogicalModelId?: string | null;
   supportedRequiredFeatures?: readonly string[];
+  /** Optional release identity path override for tests verifying release Worker image checks. */
+  releaseIdentityPath?: string | URL;
 }
 
 /**
@@ -145,6 +152,24 @@ export function resolveAgentSetup(
   // No Worker backend enforces these limits; match the AEP refusal before reporting readiness.
   const unsupportedResources = unsupportedAgentResourceDiagnostic(config);
   if (unsupportedResources) diagnostics.push(unsupportedResources);
+
+  // On a tagged release whose release identity omits or corrupts workerImage.reference,
+  // refuse Agents still pointing at the development image with an explicit explanation
+  // while leaving source builds and operator-pinned images usable.
+  if (
+    config.runtime.image?.kind === 'reference' &&
+    config.runtime.image.ref === DEV_WORKER_IMAGE_REF
+  ) {
+    const releaseWorkerImage = inspectReleaseWorkerImage(dependencies.releaseIdentityPath);
+    if (releaseWorkerImage.status === 'missing-in-release') {
+      diagnostics.push({
+        agentId: config.id,
+        code: 'agent_setup.release_worker_image_missing',
+        message: releaseWorkerImage.reason,
+        severity: 'error',
+      });
+    }
+  }
 
   // AEP construction requires both fixed control paths, regardless of the native adapter.
   for (const name of ['node', 'openkit-worker-shim'] as const) {

@@ -22,7 +22,7 @@ This directory reads the authored configuration, checks it, keeps the current sn
 - A change of an Agent applies to later work. A changed credential of a provider applies when the new one is ready.
 - `defaultKnowledgeBaseId` is written once, when the notebook is made. An edit cannot change it, and a read never makes one up.
 - An internal role with a deadline below 120,000 ms cannot be saved. An older file with a shorter one still loads.
-- A new Agent file without content gets the Codex runtime of the image `openkit/worker-runtimes:dev`, prefers the `smart` model and allows all models. Programs in it are named by the paths of the image, for example `/opt/openkit/venv`.
+- A new Agent file without content gets the Codex runtime of the release's pinned Worker image (or `openkit/worker-runtimes:dev` in a source build; refused on a tagged release whose Worker image record is missing or malformed), prefers the server's configured Gateway default model (falling back to `core` when none is configured), and allows all models. Programs in it are named by the paths of the image, for example `/opt/openkit/venv`.
 - No secret goes into a snapshot or a diagnostic, and an error does not show the path of the Data Root.
 
 ## Verification

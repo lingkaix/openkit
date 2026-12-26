@@ -14,7 +14,12 @@
       "roleId": "knowledge-manager",
       "preferredLogicalModelId": "flash",
       "compatibleLogicalModelIds": ["core"],
-      "requiredLogicalModelCapabilities": ["responses", "tool-calling"]
+      "requiredLogicalModelCapabilities": ["responses", "tool-calling"],
+      "limits": {
+        "maxModelTurns": 8,
+        "maxToolCalls": 24,
+        "deadlineMs": 300000
+      }
     }
   ],
   "extensions": {}

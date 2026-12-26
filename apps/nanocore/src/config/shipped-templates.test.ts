@@ -1,6 +1,16 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   AgentEnvironmentLlmModelParametersSchema,
@@ -21,7 +31,8 @@ import { SHIPPED_MODEL_TIERS } from '../llm/shipped-model-tiers.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { createProviderCredentialConfigured } from '../providers/vault-credential-resolver.js';
 import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
-import { loadRuntimeConfig } from './runtime-config.js';
+import { createRuntimeConfigManager, loadRuntimeConfig } from './runtime-config.js';
+import { RuntimeConfigFileService } from './runtime-config-files.js';
 
 const roots: string[] = [];
 
@@ -291,5 +302,232 @@ describe('shipped tier templates', () => {
     ensureConfigTemplateSurface(root);
     for (const [file, bytes] of authored)
       expect(readFileSync(join(config, file), 'utf8')).toBe(bytes);
+  });
+
+  it('uses the configured Gateway default model when creating a blank Agent file on a smart-only server', async () => {
+    const root = freshDataRoot();
+    writeFileSync(
+      join(root, 'config', 'providers', 'local.provider.jsonc'),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: 'local-stub',
+        displayName: 'Local Stub',
+        kind: 'local',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        models: ['local-model'],
+        modelMetadata: {
+          'local-model': { limit: { context: 32_000, output: 4_096 }, tool_call: true },
+        },
+        readiness: { status: 'ready' },
+      })
+    );
+    writeFileSync(
+      join(root, 'config', 'gateway.jsonc'),
+      JSON.stringify({
+        schemaVersion: 1,
+        enabled: true,
+        defaultLogicalModelId: 'smart',
+        requiredFeatures: ['gateway.routing.v1'],
+        logicalModels: [
+          {
+            id: 'smart',
+            displayName: 'Legacy Smart',
+            contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+            routes: [
+              { id: 'local', providerProfileId: 'local-stub', providerModel: 'local-model' },
+            ],
+          },
+        ],
+      })
+    );
+    const runtimeConfigManager = createRuntimeConfigManager({ dataRoot: root });
+    const files = new RuntimeConfigFileService({
+      dataRoot: root,
+      userId: 'usr_00000000-0000-7000-8000-000000000001',
+      workspaceIds: [],
+      runtimeConfigManager,
+      readRuntimeConfigStatus: () => runtimeConfigManager.status(),
+    });
+
+    await files.createFile({ id: 'agents/custom.agent.jsonc', kind: 'agent' });
+    const snapshot = loadRuntimeConfig(root);
+    const created = snapshot.agentManifests.find((agent) => agent.id === 'custom')!;
+    expect(created.models.preferredLogicalModelId).toBe('smart');
+    const setup = resolveAgentSetup(created, {
+      gatewayConfig: snapshot.gatewayConfig,
+      providerRegistry: snapshot.providerRegistry,
+    });
+    expect(setup.diagnostics).toEqual([]);
+    expect(setup.setup?.logicalModels.preferredLogicalModelId).toBe('smart');
+  });
+
+  it('blocks dev-image Agents with a plain reason when a tagged release omits or corrupts workerImage, while keeping source builds and operator-pinned Agents usable', async () => {
+    const identityRoot = mkdtempSync(join(tmpdir(), 'openkit-missing-release-worker-'));
+    roots.push(identityRoot);
+    const missingIdentityPath = join(identityRoot, 'missing-worker-release-identity.json');
+    writeFileSync(
+      missingIdentityPath,
+      JSON.stringify({ releaseTag: 'v0.2.0-rc.8', sourceCommit: 'a'.repeat(40) })
+    );
+    const corruptIdentityPath = join(identityRoot, 'corrupt-worker-release-identity.json');
+    writeFileSync(
+      corruptIdentityPath,
+      JSON.stringify({
+        releaseTag: 'v0.2.0-rc.8',
+        sourceCommit: 'a'.repeat(40),
+        workerImage: { reference: 'not-a-digest-ref' },
+      })
+    );
+    const sourceIdentityPath = join(identityRoot, 'source-build-identity.json');
+    writeFileSync(
+      sourceIdentityPath,
+      JSON.stringify({ releaseTag: null, sourceCommit: 'a'.repeat(40) })
+    );
+
+    const root = freshDataRoot(missingIdentityPath);
+    const snapshot = loadRuntimeConfig(root);
+    const openaiSecretRef = snapshot.providerRegistry.get('openai')!.secretRef;
+    const oneConnected = (secretRef: string | undefined) =>
+      secretRef !== undefined && secretRef === openaiSecretRef;
+
+    // Assistant and internal roles still resolve even when the release Worker image record is missing.
+    const assistant = resolveInternalRoleProfile({
+      roleId: 'assistant',
+      workspaceId: 'release-missing-worker',
+      profilesConfig: snapshot.internalRoleProfiles,
+      gatewayConfig: snapshot.gatewayConfig,
+      providerRegistry: snapshot.providerRegistry,
+      providerCredentialConfigured: oneConnected,
+    });
+    expect(assistant?.logicalModel.id).toBe('core');
+
+    // A shipped Agent still pointing at :dev reports the missing release Worker image explicitly.
+    const pi = snapshot.agentManifests.find((agent) => agent.id === 'agent_pi')!;
+    for (const badPath of [missingIdentityPath, corruptIdentityPath]) {
+      const blocked = resolveAgentSetup(pi, {
+        gatewayConfig: snapshot.gatewayConfig,
+        providerRegistry: snapshot.providerRegistry,
+        providerCredentialConfigured: oneConnected,
+        releaseIdentityPath: badPath,
+      });
+      expect(blocked.setup).toBeNull();
+      expect(blocked.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: 'agent_setup.release_worker_image_missing',
+          message: expect.stringContaining('v0.2.0-rc.8'),
+        })
+      );
+    }
+
+    // Creating a blank Agent file on a tagged release missing its Worker image refuses explicitly.
+    const runtimeConfigManager = createRuntimeConfigManager({ dataRoot: root });
+    const files = new RuntimeConfigFileService({
+      dataRoot: root,
+      userId: 'usr_00000000-0000-7000-8000-000000000001',
+      workspaceIds: [],
+      runtimeConfigManager,
+      readRuntimeConfigStatus: () => runtimeConfigManager.status(),
+      releaseIdentityPath: missingIdentityPath,
+    });
+    await expect(
+      files.createFile({ id: 'agents/blank.agent.jsonc', kind: 'agent' })
+    ).rejects.toMatchObject({
+      code: 'release_worker_image_missing',
+      status: 422,
+    });
+
+    // An operator-pinned image stays ready on that same release, and a source build stays usable with :dev.
+    const pinnedAgent = {
+      ...pi,
+      runtime: {
+        ...pi.runtime,
+        image: {
+          kind: 'reference' as const,
+          ref: `ghcr.io/lingkaix/openkit-worker-runtimes@sha256:${'f'.repeat(64)}`,
+          pullPolicy: 'if-not-present' as const,
+        },
+      },
+    };
+    expect(
+      resolveAgentSetup(pinnedAgent, {
+        gatewayConfig: snapshot.gatewayConfig,
+        providerRegistry: snapshot.providerRegistry,
+        providerCredentialConfigured: oneConnected,
+        releaseIdentityPath: missingIdentityPath,
+      }).diagnostics
+    ).toEqual([]);
+    expect(
+      resolveAgentSetup(pi, {
+        gatewayConfig: snapshot.gatewayConfig,
+        providerRegistry: snapshot.providerRegistry,
+        providerCredentialConfigured: oneConnected,
+        releaseIdentityPath: sourceIdentityPath,
+      }).diagnostics
+    ).toEqual([]);
+  });
+
+  it('lets scripts/docker/run-app.sh seed only loopback server.jsonc so fresh installs get shipped defaults while preserving existing files', () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
+    const root = mkdtempSync(join(tmpdir(), 'openkit-run-app-seed-'));
+    roots.push(root);
+
+    execFileSync('bash', [join(repoRoot, 'scripts', 'docker', 'run-app.sh')], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        OPENKIT_APP_DATA_ROOT: root,
+        OPENKIT_APP_SEED_ONLY: '1',
+        OPENKIT_APP_PORT: '7089',
+      },
+      stdio: 'pipe',
+    });
+
+    // Only server.jsonc is prewritten; gateway, providers, roles, and agents come from Core's templates.
+    expect(existsSync(join(root, 'config', 'server.jsonc'))).toBe(true);
+    expect(existsSync(join(root, 'config', 'gateway.jsonc'))).toBe(false);
+    expect(existsSync(join(root, 'config', 'internal-role-profiles.jsonc'))).toBe(false);
+    expect(existsSync(join(root, 'config', 'providers', 'openrouter.provider.jsonc'))).toBe(false);
+
+    ensureConfigTemplateSurface(root);
+    const snapshot = loadRuntimeConfig(root, {
+      providerCredentialConfigured: createProviderCredentialConfigured({ fallback: () => null }),
+    });
+    expect(snapshot.diagnostics).toEqual([]);
+    expect(snapshot.openKitConfig.mode).toBe('server');
+    expect(snapshot.openKitConfig.defaults?.defaultAgentId).toBe('agent_pi');
+    expect(snapshot.openKitConfig.server?.publicBaseUrl).toBe('http://127.0.0.1:7089');
+    expect(snapshot.gatewayConfig.defaultLogicalModelId).toBe('core');
+    expect(snapshot.gatewayConfig.logicalModels.every((model) => model.routes === 'shipped')).toBe(
+      true
+    );
+
+    // Re-running run-app.sh preserves existing operator server.jsonc and provider files untouched.
+    const serverPath = join(root, 'config', 'server.jsonc');
+    const existingServer = readFileSync(serverPath, 'utf8').replace('7089', '7099');
+    writeFileSync(serverPath, existingServer);
+    const customProviderPath = join(root, 'config', 'providers', 'custom.provider.jsonc');
+    mkdirSync(join(root, 'config', 'providers'), { recursive: true });
+    const existingProvider = JSON.stringify({
+      schemaVersion: 1,
+      id: 'custom',
+      displayName: 'Custom',
+      kind: 'custom',
+      baseUrl: 'https://example.test/v1',
+      models: ['m1'],
+      secretRef: 'env:CUSTOM_KEY',
+    });
+    writeFileSync(customProviderPath, existingProvider);
+    execFileSync('bash', [join(repoRoot, 'scripts', 'docker', 'run-app.sh')], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        OPENKIT_APP_DATA_ROOT: root,
+        OPENKIT_APP_SEED_ONLY: '1',
+        OPENKIT_APP_PORT: '7089',
+      },
+      stdio: 'pipe',
+    });
+    expect(readFileSync(serverPath, 'utf8')).toBe(existingServer);
+    expect(readFileSync(customProviderPath, 'utf8')).toBe(existingProvider);
   });
 });

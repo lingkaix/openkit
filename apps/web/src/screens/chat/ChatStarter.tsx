@@ -11,6 +11,7 @@ import {
   Skeleton,
   submitCurrentComposerDraft,
 } from '../../primitives';
+import { useAccountCredentials, useAccountIdentity } from '../account/session';
 import { useArtifacts } from '../artifacts/data';
 import {
   threadPath,
@@ -83,6 +84,14 @@ export function ChatStarter() {
     assistantTarget?.availability === 'unavailable' &&
     assistantTarget.logicalModels.length === 0 &&
     Boolean(assistantTarget.unavailableReason);
+  const identity = useAccountIdentity();
+  const caller = identity.isSuccess && identity.fetchStatus === 'idle' ? identity.data : undefined;
+  const { current: credentials } = useAccountCredentials(
+    noModelChosen && !!caller && caller.kind !== 'local'
+  );
+  // Only a caller with current server-admin authority can open /settings/gateway.
+  const canManageServerModels =
+    caller?.kind === 'local' || credentials?.canManageServerCredentials === true;
 
   useEffect(() => {
     mounted.current = true;
@@ -274,14 +283,20 @@ export function ChatStarter() {
       {noModelChosen ? (
         <InlineAlert
           variant="notice"
-          message={assistantTarget?.unavailableReason ?? 'No model is chosen yet.'}
+          message={
+            canManageServerModels
+              ? (assistantTarget?.unavailableReason ?? 'No model is chosen yet.')
+              : 'No model is chosen yet. Ask a server administrator to connect a provider or choose a model for this server.'
+          }
           action={
-            <Link
-              to="/settings/gateway"
-              className="inline-flex items-center text-sm font-bold text-accent-content hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-            >
-              Choose a model
-            </Link>
+            canManageServerModels ? (
+              <Link
+                to="/settings/gateway"
+                className="inline-flex items-center text-sm font-bold text-accent-content hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+              >
+                Choose a model
+              </Link>
+            ) : undefined
           }
         />
       ) : null}

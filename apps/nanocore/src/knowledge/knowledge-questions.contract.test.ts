@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
@@ -301,10 +301,13 @@ it('Knowledge Manager: a question that a crash cut off ends, and its model is no
 
 it('Knowledge Manager: a question that takes too long fails with its own reason', async () => {
   await core.stop();
+  const gateway = JSON.parse(
+    await readFile(join(team.dataRoot, 'config', 'gateway.jsonc'), 'utf8')
+  ) as { defaultLogicalModelId?: string };
   const profile = {
     id: 'quick',
     roleId: 'knowledge-manager',
-    preferredLogicalModelId: 'smart',
+    preferredLogicalModelId: gateway.defaultLogicalModelId ?? 'core',
     limits: { maxModelTurns: 8, maxToolCalls: 24, deadlineMs: 2_000 },
   };
   await writeFile(
