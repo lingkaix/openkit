@@ -1302,7 +1302,7 @@ test('bundled my admin-token calls preserve typed transport and canonical auth d
         predecessorTokenId: null,
         rotatedGraceExpiresAt: null,
         lastUsedAt: null,
-        lastUsedChannel: null,
+        lastUsedEntry: null,
         lastUsedSource: null,
       },
     ],
@@ -3177,7 +3177,7 @@ for (const platform of ['darwin', 'linux']) {
       predecessorTokenId: null,
       rotatedGraceExpiresAt: null,
       lastUsedAt: null,
-      lastUsedChannel: null,
+      lastUsedEntry: null,
       lastUsedSource: null,
     };
     const store = createDefaultOpenKitCredentialStore({
@@ -3304,7 +3304,7 @@ for (const platform of ['darwin', 'linux']) {
       predecessorTokenId: null,
       rotatedGraceExpiresAt: null,
       lastUsedAt: null,
-      lastUsedChannel: null,
+      lastUsedEntry: null,
       lastUsedSource: null,
     };
     const response = { record, token: ['okt', 'bootstrap', 'return', 'canary'].join('_') };
@@ -3388,7 +3388,7 @@ test('bundled token delivery reports preflight and post-issuance storage failure
     predecessorTokenId: null,
     rotatedGraceExpiresAt: null,
     lastUsedAt: null,
-    lastUsedChannel: null,
+    lastUsedEntry: null,
     lastUsedSource: null,
   };
   const response = { token: 'okt_fake_one_time', record };

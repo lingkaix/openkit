@@ -49,7 +49,7 @@ function token(id: string, route: Channel = channel): OpenKitAccessTokenRecord {
     predecessorTokenId: null,
     rotatedGraceExpiresAt: null,
     lastUsedAt: null,
-    lastUsedChannel: null,
+    lastUsedEntry: null,
     lastUsedSource: null,
   };
 }

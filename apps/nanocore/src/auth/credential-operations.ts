@@ -86,7 +86,7 @@ function publicTokenRecord(record: OpenKitAccessTokenRecord): PublicOpenKitAcces
     predecessorTokenId: record.predecessorTokenId,
     rotatedGraceExpiresAt: record.rotatedGraceExpiresAt,
     lastUsedAt: record.lastUsedAt,
-    lastUsedChannel: record.lastUsedChannel,
+    lastUsedEntry: record.lastUsedEntry,
     lastUsedSource: record.lastUsedSource,
   };
 }

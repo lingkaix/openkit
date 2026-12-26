@@ -273,7 +273,7 @@
     "bootstrap.consume": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:3be1e109b8efb44cfbf82a358b23693166c539809bc1c182cfb4f27372505685"
+      "digest": "sha256:8515946bcb21b7cb9d12aa17241ec570c640d4d1bdfeba82c41ff430e27cc781"
     },
     "caller.read": {
       "stability": "settled",
@@ -956,7 +956,7 @@
     "nanohost.enroll": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1f2d8c038baab0601b85f98d2f6b614c8eee4cdc46d22f8e9028c07dc1da1ba8"
+      "digest": "sha256:27d36033c5638d4bc05b15975874cf5418a3806092dc30cc3fb0dd3f58a00fd6"
     },
     "nanohost.fence": {
       "stability": "release-coupled",
@@ -1287,7 +1287,7 @@
     "token.create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:b537cea7b78a63579241f3ff5844a142eec489754aabfe0f1161598c2f81ede8"
+      "digest": "sha256:f962beca53b53ca981172ab31acf43c731254c10804a01a747bcfdf65cf9838f"
     },
     "token.list": {
       "stability": "release-coupled",
@@ -1308,7 +1308,7 @@
     "token.rotate": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:6910f39303e01324b8a27f8ba3950c0700d8732a623e4a304b862f2a45dbfd46"
+      "digest": "sha256:b2dce1f1fd4dd8a133817326bfd3300977d3277edde2a6ed4ee09533ec752e15"
     },
     "token.set-delegation": {
       "stability": "release-coupled",

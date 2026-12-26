@@ -55,6 +55,7 @@ describe('storage layout report', () => {
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
         'core_0001_drop_discord_and_notifications',
+        'core_0002_rename_last_used_entry',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(workspace.sqlite.serialize().equals(before)).toBe(true);
@@ -84,6 +85,7 @@ describe('storage layout report', () => {
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
         'core_0001_drop_discord_and_notifications',
+        'core_0002_rename_last_used_entry',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([

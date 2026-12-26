@@ -186132,7 +186132,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -186169,7 +186169,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -186415,7 +186415,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -186452,7 +186452,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -186626,7 +186626,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -186663,7 +186663,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -186765,7 +186765,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -186802,7 +186802,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -186932,7 +186932,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -186969,7 +186969,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -187071,7 +187071,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -187108,7 +187108,7 @@
               "rotationOverlapExpiresAt",
               "responsibleServerAdminActorId",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -191866,7 +191866,7 @@
                     }
                   ]
                 },
-                "lastUsedChannel": {
+                "lastUsedEntry": {
                   "anyOf": [
                     {
                       "type": "string",
@@ -191901,7 +191901,7 @@
                 "predecessorTokenId",
                 "rotatedGraceExpiresAt",
                 "lastUsedAt",
-                "lastUsedChannel",
+                "lastUsedEntry",
                 "lastUsedSource"
               ],
               "additionalProperties": false
@@ -192038,7 +192038,7 @@
                     }
                   ]
                 },
-                "lastUsedChannel": {
+                "lastUsedEntry": {
                   "anyOf": [
                     {
                       "type": "string",
@@ -192073,7 +192073,7 @@
                 "predecessorTokenId",
                 "rotatedGraceExpiresAt",
                 "lastUsedAt",
-                "lastUsedChannel",
+                "lastUsedEntry",
                 "lastUsedSource"
               ],
               "additionalProperties": false
@@ -192278,7 +192278,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -192313,7 +192313,7 @@
               "predecessorTokenId",
               "rotatedGraceExpiresAt",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -192483,7 +192483,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -192518,7 +192518,7 @@
               "predecessorTokenId",
               "rotatedGraceExpiresAt",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -192616,7 +192616,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -192651,7 +192651,7 @@
               "predecessorTokenId",
               "rotatedGraceExpiresAt",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -192814,7 +192814,7 @@
                   }
                 ]
               },
-              "lastUsedChannel": {
+              "lastUsedEntry": {
                 "anyOf": [
                   {
                     "type": "string",
@@ -192849,7 +192849,7 @@
               "predecessorTokenId",
               "rotatedGraceExpiresAt",
               "lastUsedAt",
-              "lastUsedChannel",
+              "lastUsedEntry",
               "lastUsedSource"
             ],
             "additionalProperties": false
@@ -192979,7 +192979,7 @@
                             }
                           ]
                         },
-                        "lastUsedChannel": {
+                        "lastUsedEntry": {
                           "anyOf": [
                             {
                               "type": "string",
@@ -193014,7 +193014,7 @@
                         "predecessorTokenId",
                         "rotatedGraceExpiresAt",
                         "lastUsedAt",
-                        "lastUsedChannel",
+                        "lastUsedEntry",
                         "lastUsedSource"
                       ],
                       "additionalProperties": false
@@ -193274,7 +193274,7 @@
                             }
                           ]
                         },
-                        "lastUsedChannel": {
+                        "lastUsedEntry": {
                           "anyOf": [
                             {
                               "type": "string",
@@ -193311,7 +193311,7 @@
                         "rotationOverlapExpiresAt",
                         "responsibleServerAdminActorId",
                         "lastUsedAt",
-                        "lastUsedChannel",
+                        "lastUsedEntry",
                         "lastUsedSource"
                       ],
                       "additionalProperties": false
@@ -196157,5 +196157,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:2d9db2be32be82fe9a7fec5d40bc691d3af9c5a637090c2e6703c001321c8334"
+  "x-openkit-source-digest": "sha256:afaa7334becbe25865902d937999ab11a8c25b9689bbed1effc07f559dfe6737"
 }

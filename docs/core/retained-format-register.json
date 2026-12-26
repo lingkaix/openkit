@@ -658,7 +658,7 @@
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App/Server Knowledge database",
       "predecessorOwner": "L",
       "class": "canonical setup metadata",
-      "versionMarkerOrIdentity": "J(core): `0000_baseline`..`0001_drop_discord_and_notifications`; J(workspace): single `0000_baseline`; J(user): single `0000_baseline`; J(services/server-knowledge): single `0000_baseline`; J(app): `0000_baseline`..`0001_audit_delegated_by`; J(extensions/nanohost): unchanged",
+      "versionMarkerOrIdentity": "J(core): `0000_baseline`..`0002_rename_last_used_entry`; J(workspace): single `0000_baseline`; J(user): single `0000_baseline`; J(services/server-knowledge): single `0000_baseline`; J(app): `0000_baseline`..`0001_audit_delegated_by`; J(extensions/nanohost): `0000_baseline`..`0004_rename_last_used_entry`",
       "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
       "fixtureSources": "C/storage/layout-report.test.ts",
       "gapOrLimit": "Last baseline reset before v0.2.0 across `core`, `user`, and `workspace` alongside the new `services/server-knowledge` journal; NanoHost and Light App journals stay unchanged. Core refuses older prerelease Data Roots at `core.sqlite` before any write. SQL hashes remain informational; journal identity does not version every JSON payload."

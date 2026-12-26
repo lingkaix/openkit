@@ -80,7 +80,7 @@ export const ControlAccessTokenVerificationResultSchema = z
     predecessorTokenId: z.string().nullable(),
     rotatedGraceExpiresAt: z.string().nullable(),
     lastUsedAt: z.string().nullable(),
-    lastUsedChannel: z.string().nullable(),
+    lastUsedEntry: z.string().nullable(),
     lastUsedSource: z.string().nullable(),
   })
   .strict()

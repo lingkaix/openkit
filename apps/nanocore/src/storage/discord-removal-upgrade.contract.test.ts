@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -19,6 +19,7 @@ import {
 } from '../test-support/core-process.js';
 import { raiseRestriction } from '../test-support/governed-change.js';
 import { issueToken } from '../test-support/outside-agent.js';
+import { applyServerOwnerJournal } from './migrate.js';
 
 const sha256Hex = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
 
@@ -77,17 +78,20 @@ function buildPreUpgradeCoreDb(
       )
       .all() as { readonly name: string }[];
     for (const { name } of srcTables) {
-      const cols = (
+      const srcCols = (
         pre.prepare(`PRAGMA src.table_info("${name}")`).all() as { readonly name: string }[]
-      ).map((col) => `"${col.name}"`);
-      if (cols.length === 0) continue;
-      const columnList = cols.join(', ');
+      ).map((col) => col.name);
+      if (srcCols.length === 0) continue;
+      const dstCols = srcCols.map((col) =>
+        name === 'openkit_access_tokens' && col === 'last_used_entry' ? 'last_used_channel' : col
+      );
       pre.exec(
-        `INSERT INTO main."${name}" (${columnList}) SELECT ${columnList} FROM src."${name}"`
+        `INSERT INTO main."${name}" (${dstCols.map((c) => `"${c}"`).join(', ')}) SELECT ${srcCols.map((c) => `"${c}"`).join(', ')} FROM src."${name}"`
       );
     }
     pre.exec('DETACH DATABASE src');
     pre.pragma('foreign_keys = ON');
+    pre.exec(`UPDATE openkit_access_tokens SET last_used_channel = 'remote-mcp'`);
 
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -325,14 +329,22 @@ describe('pre-upgrade Core database with retired Discord and notification state'
 
     // 2. Old discord-pairing credential is absent and cannot be used or revoked; surviving Token stays active.
     const credentials = ok(await upgraded.call('credential.list', {}, member.session)) as {
-      readonly items: readonly { readonly kind: string; readonly id: string }[];
+      readonly items: readonly {
+        readonly kind: string;
+        readonly id: string;
+        readonly record?: { readonly lastUsedEntry?: string | null };
+      }[];
     };
     expect(credentials.items.some((item) => item.kind === 'discord-pairing')).toBe(false);
-    expect(
-      credentials.items.some(
-        (item) => item.kind === 'access-token' && item.id === memberToken.tokenId
-      )
-    ).toBe(true);
+    expect(credentials.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'access-token',
+          id: memberToken.tokenId,
+          record: expect.objectContaining({ lastUsedEntry: 'remote-mcp' }),
+        }),
+      ])
+    );
     const revokeRetired = await upgraded.call(
       'credential.revoke',
       { kind: 'discord-pairing', id: bindingRevision },
@@ -475,8 +487,71 @@ describe('pre-upgrade Core database with retired Discord and notification state'
           )
           .run()
       ).toThrow(/CHECK constraint failed/);
+
+      const tokenCols = (
+        after.prepare(`PRAGMA table_info("openkit_access_tokens")`).all() as {
+          readonly name: string;
+        }[]
+      ).map((col) => col.name);
+      expect(tokenCols).toContain('last_used_entry');
+      expect(tokenCols).not.toContain('last_used_channel');
     } finally {
       after.close();
+    }
+
+    // 7. NanoHost extension journal upgrades 0000..0003 -> 0004 renaming last_used_channel to last_used_entry.
+    const nhPath = join(dataRoot, 'server', 'extensions', 'nanohost', 'state.sqlite');
+    mkdirSync(dirname(nhPath), { recursive: true });
+    for (const suffix of ['', '-wal', '-shm']) rmSync(`${nhPath}${suffix}`, { force: true });
+    const nhDir = fileURLToPath(new URL('../../drizzle/extensions/nanohost/', import.meta.url));
+    const nhJournal = JSON.parse(readFileSync(join(nhDir, 'meta', '_journal.json'), 'utf8')) as {
+      readonly entries: readonly {
+        readonly idx: number;
+        readonly tag: string;
+        readonly when: number;
+      }[];
+    };
+    const nhDb = new Database(nhPath);
+    try {
+      nhDb.pragma('journal_mode = WAL');
+      nhDb.pragma('foreign_keys = ON');
+      nhDb.exec(
+        `CREATE TABLE "__drizzle_migrations" (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at numeric)`
+      );
+      for (const entry of nhJournal.entries.filter((e) => e.idx <= 3)) {
+        const sql = readFileSync(join(nhDir, `${entry.tag}.sql`), 'utf8');
+        nhDb.exec(sql);
+        nhDb
+          .prepare(`INSERT INTO "__drizzle_migrations" (hash, created_at) VALUES (?, ?)`)
+          .run(sha256Hex(sql), entry.when);
+      }
+      nhDb
+        .prepare(
+          `INSERT INTO nanohost_transport_tokens (
+             token_id, token_hash, owner_nanohost_identity_id, token_type, scope, deployment_id,
+             status, issued_at, expires_at, responsible_server_admin_actor_id, last_used_channel
+           ) VALUES (?, ?, 'nh-id-1', 'nanohost-transport', 'nanohost:transport', 'dep_00000000-0000-7000-8000-000000000001', 'active', '2026-12-26T00:00:00.000Z', '2027-12-26T00:00:00.000Z', ?, 'nanohost-h2')`
+        )
+        .run(
+          'nhtt_00000000-0000-7000-8000-000000000001',
+          sha256Hex('nh-secret'),
+          team.administrator.userId
+        );
+      applyServerOwnerJournal(nhDb, 'nanohost', () => new Database(':memory:'));
+
+      const nhCols = (
+        nhDb.prepare(`PRAGMA table_info("nanohost_transport_tokens")`).all() as {
+          readonly name: string;
+        }[]
+      ).map((col) => col.name);
+      expect(nhCols).toContain('last_used_entry');
+      expect(nhCols).not.toContain('last_used_channel');
+      const row = nhDb
+        .prepare(`SELECT last_used_entry FROM nanohost_transport_tokens LIMIT 1`)
+        .get() as { readonly last_used_entry: string };
+      expect(row.last_used_entry).toBe('nanohost-h2');
+    } finally {
+      nhDb.close();
     }
   });
 });

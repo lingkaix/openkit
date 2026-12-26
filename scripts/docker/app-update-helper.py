@@ -171,7 +171,7 @@ TOKEN_IDENTITY_KEYS = frozenset(
         "workspaceIds",
     }
 )
-TOKEN_LAST_USED_KEYS = frozenset({"lastUsedAt", "lastUsedChannel", "lastUsedSource"})
+TOKEN_LAST_USED_KEYS = frozenset({"lastUsedAt", "lastUsedEntry", "lastUsedSource"})
 TOKEN_SCOPES = frozenset({"server-admin", "user", "workspace", "workspace-readonly"})
 TOKEN_STATUSES = frozenset({"active", "expired", "revoked", "rotated"})
 # packages/app-api-schemas/src/inbound-credential-operations.ts and inbound-credentials.ts.

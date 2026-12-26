@@ -21,7 +21,7 @@ const RECORD = {
   predecessorTokenId: null,
   rotatedGraceExpiresAt: null,
   lastUsedAt: null,
-  lastUsedChannel: null,
+  lastUsedEntry: null,
   lastUsedSource: null,
 };
 
@@ -39,7 +39,7 @@ const NANOHOST_TOKEN = {
   rotationOverlapExpiresAt: null,
   responsibleServerAdminActorId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
   lastUsedAt: null,
-  lastUsedChannel: null,
+  lastUsedEntry: null,
   lastUsedSource: null,
 };
 

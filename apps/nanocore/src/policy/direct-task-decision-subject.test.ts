@@ -65,7 +65,7 @@ function makeToken(
     principalRef: null,
     runSubject: null,
     lastUsedAt: null,
-    lastUsedChannel: null,
+    lastUsedEntry: null,
     lastUsedSource: null,
     ...overrides,
   };

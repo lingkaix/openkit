@@ -93,7 +93,7 @@ function adminRows(ownerUserId: string, tokenIds: string[]) {
       predecessorTokenId: null,
       rotatedGraceExpiresAt: null,
       lastUsedAt: null,
-      lastUsedChannel: null,
+      lastUsedEntry: null,
       lastUsedSource: null,
     })),
   };
