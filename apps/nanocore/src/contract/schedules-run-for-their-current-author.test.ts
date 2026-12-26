@@ -3,6 +3,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Core, disposeCores, ok, removeMember } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  endOfTask,
+  firstRun,
   openWorkers,
   scheduleWork,
   seedWorkers,
@@ -67,7 +69,9 @@ describe('scheduled work', () => {
       .poll(async () => (await newest(kept))?.state, { timeout: 30_000 })
       .toBe('admission-accepted');
     await expect.poll(() => host.turns.length, { timeout: 30_000 }).toBe(1);
-    await new Promise((resolve) => setTimeout(resolve, 5000));
+    // Both admissions are final. Observe the accepted Turn through completion before counting starts.
+    const task = await firstRun(core, workspaceId, owner, kept);
+    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
     expect(host.failure).toBeUndefined();
     expect(host.turns.map(({ lineage }) => lineage.threadId)).toEqual([kept.threadId]);
   });
