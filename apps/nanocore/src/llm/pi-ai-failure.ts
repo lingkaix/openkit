@@ -24,6 +24,8 @@ export interface PiAiFailure {
   readonly kind: PiAiFailureKind;
   /** Positive replay evidence: Provider response/terminal rejection or proven pre-send failure. */
   readonly settled: boolean;
+  /** Explanation only. This never grants replay or affects account or cooldown decisions. */
+  readonly turnKind?: 'auth_rejected' | 'rate_limited';
   /** Actual exposed upstream HTTP status. */
   readonly status?: number;
   /** Actual exposed provider code or error type. */
@@ -106,6 +108,8 @@ export function classifyPiAiFailure(input: unknown): PiAiFailure | undefined {
     source.rawStopReason === 'cancelled'
   )
     kind = 'cancelled';
+  else if (status === 402) kind = 'quota_exhausted';
+  else if (status === 404) kind = 'refused';
   else if (
     new RegExp(
       `\\b(${quotaCodes})\\b|You have hit your ChatGPT usage limit|Monthly usage limit reached|out of budget|quota exceeded|exceeded your current quota|credit balance is too low|billing (?:limit|hard limit|quota)`,
@@ -169,8 +173,14 @@ export function classifyPiAiFailure(input: unknown): PiAiFailure | undefined {
     } as unknown as AssistantMessage)
   )
     kind = 'provider_unavailable';
+  let turnKind: PiAiFailure['turnKind'];
+  if (kind === 'unknown' || kind === 'provider_unavailable') {
+    if (source.rejectionStatus === 429) turnKind = 'rate_limited';
+    if (source.rejectionStatus === 401) turnKind = 'auth_rejected';
+  }
   return {
     kind,
+    ...(turnKind ? { turnKind } : {}),
     // Stock lazyStream's wrapper and retryable wording supply no delivery proof; default to uncertain and admit only affirmative evidence.
     settled:
       status !== undefined ||

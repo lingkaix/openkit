@@ -1,5 +1,6 @@
 import { listCapabilityCallsOffMain } from '../capability/usage-ledger.js';
 import type { TurnEnding } from '../history/history-turns.js';
+import { providerProblem } from '../turns/turn-error-presentation.js';
 
 /*
  * How a Turn ends whose Worker reported its end. The Core that started the Worker and a Core that started
@@ -38,8 +39,8 @@ export interface ReportedTurnFacts {
   readonly isStopped: boolean;
   /** Why the Worker had to stop because of a credential that it had. */
   readonly credentialEnd: TurnProblem | null;
-  /** Whether the last model call of the Worker failed because its route cannot do what was asked. */
-  readonly lacksGatewayFeature: boolean;
+  /** The reason for a failure of this Worker's last model call, if known. */
+  readonly gatewayProblem: TurnProblem | null;
   /** Why the answer of the Worker is not here, or not whole. */
   readonly answerProblem: TurnProblem | null;
   /** Why the files that the Worker changed are not in the Workspace. */
@@ -54,7 +55,7 @@ export function endOfReportedTurn({
   report,
   isStopped,
   credentialEnd,
-  lacksGatewayFeature,
+  gatewayProblem,
   answerProblem,
   filesProblem,
 }: ReportedTurnFacts): Pick<TurnEnding, 'error'> & {
@@ -80,7 +81,11 @@ export function endOfReportedTurn({
   if (answerProblem) return end('failed', answerProblem);
   if (report.status === 'completed')
     return filesProblem ? end('failed', filesProblem) : { outcome: 'completed', error: null };
-  if (lacksGatewayFeature) return end('failed', UNSUPPORTED_GATEWAY_FEATURE);
+  if (
+    gatewayProblem &&
+    (!wasInterrupted || gatewayProblem.code === UNSUPPORTED_GATEWAY_FEATURE.code)
+  )
+    return end('failed', gatewayProblem);
   if (wasInterrupted)
     return end('interrupted', {
       code: 'turn_interrupted',
@@ -92,11 +97,8 @@ export function endOfReportedTurn({
   });
 }
 
-/**
- * Whether the last model call of a Worker says why the work could not be done: the model route cannot do
- * what was asked. A read that fails keeps the ordinary endings.
- */
-export async function lacksGatewayFeature(
+/** Only this launch's last model call can explain the failure. A failed read keeps the ordinary ending. */
+export async function gatewayProblem(
   dataRoot: string,
   worker: {
     readonly workspaceId: string;
@@ -105,7 +107,7 @@ export async function lacksGatewayFeature(
     readonly launchId: string;
     readonly packageSnapshotId: string;
   }
-): Promise<boolean> {
+): Promise<TurnProblem | null> {
   const { workspaceId, threadId, turnId, launchId, packageSnapshotId } = worker;
   const calls = await listCapabilityCallsOffMain(
     { scope: 'workspace', dataRoot, workspaceId },
@@ -117,5 +119,8 @@ export async function lacksGatewayFeature(
       call.launchId === launchId &&
       call.packageSnapshotId === packageSnapshotId
   );
-  return last?.status === 'failed' && last.errorCode === 'unsupported_gateway_feature';
+  if (last?.status !== 'failed') return null;
+  return last.errorCode === 'unsupported_gateway_feature'
+    ? UNSUPPORTED_GATEWAY_FEATURE
+    : providerProblem(last.errorCode);
 }

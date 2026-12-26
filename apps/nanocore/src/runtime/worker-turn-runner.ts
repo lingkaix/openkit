@@ -220,7 +220,7 @@ import {
   recordProvedSandboxTeardown,
   type WorkerTranscriptCheck,
 } from './worker-transcript-evidence.js';
-import { CREDENTIAL_WITHDRAWN, endOfReportedTurn, lacksGatewayFeature } from './worker-turn-end.js';
+import { CREDENTIAL_WITHDRAWN, endOfReportedTurn, gatewayProblem } from './worker-turn-end.js';
 import {
   chosenStorageUnavailable,
   conversationStorageUnavailable,
@@ -5491,7 +5491,7 @@ export function createWorkerTurnRunner(deps: {
         report: finalStatus,
         isStopped: activeRunRecord.interruptedByStop || interruptRequested.has(turnId),
         credentialEnd: credentialEnd() ?? null,
-        lacksGatewayFeature: await lacksGatewayFeature(dataRoot, collectedWorker),
+        gatewayProblem: await gatewayProblem(dataRoot, collectedWorker),
         answerProblem: transcriptProblem,
         filesProblem: collectionFailure,
       });

@@ -22,6 +22,11 @@ export const TURN_ERROR_CODE_CLASSES: Readonly<Record<string, ErrorClass>> = Obj
   internal_agent_model_turns_limit: 'work',
   internal_agent_tool_calls_limit: 'work',
   internal_agent_deadline_limit: 'work',
+  gateway_provider_rate_limited: 'system',
+  gateway_provider_unavailable: 'system',
+  gateway_provider_authentication_failed: 'needs-you',
+  gateway_provider_quota_exhausted: 'needs-you',
+  gateway_provider_refused: 'needs-you',
   provider_call_failed: 'system',
   chat_provider_failed: 'system',
   internal_inference_failed: 'system',
@@ -92,6 +97,33 @@ const summaries: Record<ErrorClass, string> = {
   unclassified: 'This run ended with an error.',
 };
 
+/** A fixed reason safe for every reader of a Turn. Never interpret a provider or harness message. */
+export function providerProblem(code: string | null | undefined) {
+  switch (code) {
+    case 'gateway_provider_rate_limited':
+      return {
+        code,
+        message:
+          'The model provider refused the request because of too many requests. Try again later or choose another model.',
+      };
+    case 'gateway_provider_authentication_failed':
+    case 'gateway_provider_quota_exhausted':
+    case 'gateway_provider_refused':
+      return {
+        code,
+        message:
+          'The model provider refused the request. Choose another model, or ask an administrator to check Models and providers.',
+      };
+    case 'gateway_provider_unavailable':
+      return {
+        code,
+        message: 'The model provider did not answer. Try again later or choose another model.',
+      };
+    default:
+      return null;
+  }
+}
+
 /** Descriptive projection only. The authorized source owner supplies actions; classification never grants retry. */
 export function projectTurnErrorPresentation(
   error: { readonly code: string | null; readonly message: string; readonly explanation?: unknown },
@@ -109,7 +141,7 @@ export function projectTurnErrorPresentation(
   }
   return TurnErrorPresentationSchema.parse({
     class: classification,
-    summary: summaries[classification],
+    summary: providerProblem(error.code)?.message ?? summaries[classification],
     actions: classification === 'unclassified' ? [] : ownerActions,
   });
 }

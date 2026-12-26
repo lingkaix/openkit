@@ -65,7 +65,7 @@ import {
   GATEWAY_PRECOMMIT_DEADLINE_MS,
   type GatewayClock,
 } from './gateway-execution.js';
-import type { PiAiFailure } from './pi-ai-failure.js';
+import { classifyPiAiFailure, type PiAiFailure } from './pi-ai-failure.js';
 
 /** Explicit clock injection records real executor timer decisions without real waits. */
 function clockFixture() {
@@ -675,4 +675,44 @@ describe('settled failure preserves its authority after caller disconnect', () =
     ).rejects.toMatchObject({ failure: { kind: 'quota_exhausted' } });
     expect(attempt).toHaveBeenCalledTimes(1);
   });
+});
+
+// A-MED-19, A-MED-20. A provider can withdraw a model or decline payment before output.
+it.each([402, 404])(
+  'HTTP %i advances once to a working member only before output',
+  async (status) => {
+    const failure = classifyPiAiFailure({ status })!;
+    for (const committed of [false, true]) {
+      const attempts: string[] = [];
+      const run = executeGatewayPlan({
+        selections,
+        signal: new AbortController().signal,
+        async attempt({ route }, context) {
+          attempts.push(route.id);
+          if (route.id === 'backup') return 'answer';
+          if (committed) context.commit();
+          throw failed(failure);
+        },
+      });
+      if (committed) await expect(run).rejects.toMatchObject({ failure });
+      else await expect(run).resolves.toBe('answer');
+      expect(attempts).toEqual(committed ? ['primary'] : ['primary', 'backup']);
+    }
+  }
+);
+
+it.each([
+  { message: '404 model not found' },
+  { message: '402 payment required' },
+  { code: 'content_filter' },
+  { status: 400, code: 'invalid_request_error' },
+])('keeps %o terminal', async (evidence) => {
+  const failure = classifyPiAiFailure(evidence)!;
+  const attempt = vi.fn(async () => {
+    throw failed(failure);
+  });
+  await expect(
+    executeGatewayPlan({ selections, signal: new AbortController().signal, attempt })
+  ).rejects.toMatchObject({ failure });
+  expect(attempt).toHaveBeenCalledTimes(1);
 });

@@ -37,7 +37,7 @@ import type { TranscriptSubject } from './worker-transcript-reading.js';
 import {
   CREDENTIAL_WITHDRAWN,
   endOfReportedTurn,
-  lacksGatewayFeature,
+  gatewayProblem,
   type TurnProblem,
 } from './worker-turn-end.js';
 
@@ -339,7 +339,7 @@ export function createReportedTurns(deps: {
       const { outcome, error } = endOfReportedTurn({
         ...{ report, isStopped },
         credentialEnd: answer.isCredentialGone && !isStopped ? CREDENTIAL_WITHDRAWN : null,
-        lacksGatewayFeature: await lacksGatewayFeature(dataRoot, worker),
+        gatewayProblem: await gatewayProblem(dataRoot, worker),
         answerProblem: answer.problem,
         filesProblem: filesProblem ?? (areFilesMissing ? FILES_GONE : null),
       });

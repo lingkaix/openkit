@@ -11,13 +11,15 @@ import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-code
 import { xaiProvider } from '@earendil-works/pi-ai/providers/xai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
-import { dispatchLogicalModel } from './gateway-routes.js';
+import { dispatchLogicalModel, gatewayProviderProblem } from './gateway-routes.js';
 import type { ResolvedLogicalModel } from './logical-models.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';
+import { classifyPiAiFailure } from './pi-ai-failure.js';
 import {
   LLMGatewayProviderDispatcher,
   type LLMGatewayTransportContext,
 } from './provider-dispatcher.js';
+import { createDefaultPiAiGatewayModels } from './stock-providers.js';
 
 /** Synthetic auth is consumed only by an intercepted fetch; no live account is used. */
 const syntheticAuth = `fixture.${Buffer.from(
@@ -461,4 +463,124 @@ describe('controlled Codex hook evidence guards', () => {
     expect(turnStates.mock.calls).toEqual([['accepted-state']]);
     expect(observe).not.toHaveBeenCalled();
   });
+});
+
+// A-MED-19. Only a response from the adapter can establish a 402 or 404.
+describe.each(['openai', 'openrouter', 'anthropic', 'google', 'xai', 'openai-codex'])(
+  '%s rejection evidence',
+  (adapterId) => {
+    it.each([
+      [402, 'quota_exhausted'],
+      [404, 'refused'],
+    ] as const)('keeps HTTP %i on a failed model call', async (status, kind) => {
+      const models = createDefaultPiAiGatewayModels();
+      models.setProvider(openaiCodexProvider());
+      const model = models
+        .getModels()
+        .find(
+          (entry) => entry.provider === adapterId && entry.contextWindow - entry.maxTokens > 8192
+        );
+      if (!model) throw new Error(`No stock model for ${adapterId}`);
+      const provider = { ...providerConfig(model.id), adapterId };
+      const dispatcher = new LLMGatewayProviderDispatcher({
+        piAiClient: new PiAiGatewayClient({ models }),
+      });
+      const fetch = vi.fn(async () => rejection(status));
+      vi.stubGlobal('fetch', fetch);
+      await expect(invoke(dispatcher, provider, 'chat', true, {})).rejects.toMatchObject({
+        failure: { kind, status, settled: true },
+      });
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+  }
+);
+
+it.each([true, false])(
+  'keeps the last model response on Responses calls (stream %s)',
+  async (stream) => {
+    const { dispatcher, provider } = semanticFixture(async (options, model) => {
+      await options?.onResponse?.({ status: 402, headers: {} }, model);
+      await options?.onResponse?.({ status: 404, headers: {} }, model);
+    });
+    await expect(invoke(dispatcher, provider, 'responses', stream, {})).rejects.toMatchObject({
+      failure: { kind: 'refused', status: 404, settled: true },
+    });
+  }
+);
+
+it('discards earlier and foreign HTTP rejections when the selected model answered', async () => {
+  const { dispatcher, provider } = semanticFixture(async (options, model) => {
+    await options?.onResponse?.({ status: 404, headers: {} }, model);
+    await options?.onResponse?.({ status: 200, headers: {} }, model);
+    await options?.onResponse?.({ status: 402, headers: {} }, { ...model, id: 'other' });
+  });
+  expectUnsettledUnknown(
+    await invoke(dispatcher, provider, 'responses', false, {}).catch((error) => error)
+  );
+});
+
+// An opaque HTTP reply can explain a Turn without proving that a replay is safe.
+const refusedRequest =
+  'The model provider refused the request. Choose another model, or ask an administrator to check Models and providers.';
+const throttledRequest =
+  'The model provider refused the request because of too many requests. Try again later or choose another model.';
+
+it.each([
+  ['openai', 429, throttledRequest],
+  ['xai', 429, throttledRequest],
+  ['google', 429, throttledRequest],
+  ['openai-codex', 429, refusedRequest],
+  ['openai', 401, refusedRequest],
+  ['xai', 401, refusedRequest],
+  ['google', 401, refusedRequest],
+  ['openai-codex', 401, refusedRequest],
+] as const)('%s explains HTTP %i without granting replay', async (adapterId, status, message) => {
+  const models = createDefaultPiAiGatewayModels();
+  models.setProvider(openaiCodexProvider());
+  const model = models
+    .getModels()
+    .find(
+      (entry) =>
+        entry.provider === adapterId &&
+        (entry.api === 'openai-responses' ||
+          entry.api === 'openai-codex-responses' ||
+          entry.api === 'google-generative-ai') &&
+        entry.contextWindow - entry.maxTokens > 8192
+    );
+  if (!model) throw new Error('Missing stock Responses or Google model.');
+  const dispatcher = new LLMGatewayProviderDispatcher({
+    piAiClient: new PiAiGatewayClient({ models }),
+  });
+  const fetch = vi.fn(async () => rejection(status));
+  vi.stubGlobal('fetch', fetch);
+  const error = await invoke(
+    dispatcher,
+    { ...providerConfig(model.id), adapterId },
+    'responses',
+    false,
+    {}
+  ).catch((error) => error);
+  expect(gatewayProviderProblem(error)?.message).toBe(message);
+  expect(error).toMatchObject({ failure: { settled: false } });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it('does not infer a status from text or reuse a rejection after success', async () => {
+  const { dispatcher, provider } = semanticFixture(async (options, model) => {
+    await options?.onResponse?.({ status: 429, headers: {} }, model);
+    await options?.onResponse?.({ status: 200, headers: {} }, model);
+  });
+  const error = await invoke(dispatcher, provider, 'responses', false, {}).catch((error) => error);
+  expectUnsettledUnknown(error);
+  expect(gatewayProviderProblem(error)).toBeNull();
+});
+
+it('retains a specific quota rejection when the response is HTTP 429', () => {
+  const failure = classifyPiAiFailure({
+    stopReason: 'error',
+    errorMessage: 'insufficient_quota',
+    rejectionStatus: 429,
+  });
+  expect(failure).toMatchObject({ kind: 'quota_exhausted', settled: true });
+  expect(gatewayProviderProblem({ failure })?.code).toBe('gateway_provider_quota_exhausted');
 });

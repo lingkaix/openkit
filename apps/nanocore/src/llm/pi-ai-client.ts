@@ -285,7 +285,36 @@ function prepareSubscriptionInference(
 ) {
   const handle = subscriptionInferenceHandle(models);
   let presented: SubscriptionInferenceAuth | undefined;
+  // Only these stock APIs report the HTTP response before flattening the rejection into text.
+  let rejectionStatus: number | undefined;
+  if (
+    [
+      'openai-completions',
+      'openai-responses',
+      'openai-codex-responses',
+      'anthropic-messages',
+      'google-generative-ai',
+    ].includes(model.api)
+  ) {
+    const observeResponse = options.onResponse;
+    options.onResponse = (response, responseModel) => {
+      if (modelsAreEqual(model, responseModel)) {
+        rejectionStatus = [401, 402, 404, 429].includes(response.status)
+          ? response.status
+          : undefined;
+      }
+      return observeResponse?.(response, responseModel);
+    };
+  }
+  const terminal = (message: AssistantMessage) => {
+    if (message.stopReason !== 'error' || rejectionStatus === undefined) return message;
+    // Only 402 and 404 change routing. A 401 or 429 can explain an otherwise opaque failure.
+    return rejectionStatus === 402 || rejectionStatus === 404
+      ? { ...message, status: rejectionStatus }
+      : { ...message, rejectionStatus };
+  };
   return {
+    terminal,
     /** Uses stock lazy setup and transcript normalization, passing resolved auth directly to the selected Provider. */
     async stream(context: Context, streamOptions = options) {
       const simple = usesSimpleEffort(model, streamOptions);
@@ -365,7 +394,14 @@ function prepareSubscriptionInference(
       return {
         async next() {
           try {
-            return await iterator.next();
+            const result = await iterator.next();
+            if (!result.done && result.value.type === 'error' && rejectionStatus !== undefined) {
+              return {
+                done: false,
+                value: { ...result.value, error: terminal(result.value.error) },
+              };
+            }
+            return result;
           } catch (error) {
             const failure = attachPiAiFailure(error) as Error;
             if (handle && presented)
@@ -478,7 +514,7 @@ async function completeObservedModel(
       await inference.observe(failure);
       throw failure;
     }
-    const failure = terminalPiAiFailure(response);
+    const failure = terminalPiAiFailure(inference.terminal(response));
     await onTerminal(response, failure);
     await inference.observe(failure);
     return response;
@@ -2173,7 +2209,7 @@ function applyProviderTransport(
     transport.onProviderHttpRejection &&
     (selectedModel.api === 'openai-responses' || selectedModel.api === 'openai-completions')
   ) {
-    // These stock APIs expose onResponse only after success, then flatten HTTP errors into text.
+    // onResponse supplies status but no response body for diagnostics.
     // Observe selected error details before that loss; stock still receives the unchanged response.
     const upstreamFetch = options.fetch ?? globalThis.fetch;
     options.fetch = async (...args) => {

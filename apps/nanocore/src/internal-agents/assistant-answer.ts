@@ -4,7 +4,7 @@ import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type { ConversationMessage } from '../history/conversation-turns.js';
-import { projectGatewayFailure } from '../llm/gateway-routes.js';
+import { gatewayProviderProblem, projectGatewayFailure } from '../llm/gateway-routes.js';
 import { resolveLogicalModelSupply } from '../llm/logical-models.js';
 import { recordTurnEnvironment } from '../llm/model-capture.js';
 import { OperationError } from '../operation-error.js';
@@ -180,6 +180,7 @@ export async function answerWithModel(
     assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
   let answering = false;
   let hasNoModel = false;
+  let providerRefusal: AssistantRefusal | undefined;
   const withoutModel = (code: string, explanation: string): AssistantRefusal => ({
     ...refused(code, explanation),
     isUnavailable: true,
@@ -258,6 +259,10 @@ export async function answerWithModel(
         return await callModel(call);
       } catch (error) {
         hasNoModel = !call.signal.aborted && isWithoutModel(error);
+        const problem = !call.signal.aborted && gatewayProviderProblem(error);
+        providerRefusal = problem
+          ? (hasNoModel ? withoutModel : refused)(problem.code, problem.message)
+          : undefined;
         throw error;
       }
     };
@@ -335,6 +340,7 @@ export async function answerWithModel(
         ? { kind: 'answered', text }
         : refused('internal_agent_empty_answer', `${name} returned no publishable answer.`);
     }
+    if (exit.kind === 'failed' && providerRefusal) return providerRefusal;
     if (exit.kind === 'failed' && hasNoModel)
       return withoutModel(exit.code, `${name} could not reach its model.`);
     return refused(
@@ -349,6 +355,7 @@ export async function answerWithModel(
     if (signal.aborted) return refused('internal_agent_aborted', `${name} was interrupted.`);
     const known = question.refusalOf?.(error);
     if (known) return known;
+    if (providerRefusal) return providerRefusal;
     if (hasNoModel)
       return withoutModel('provider_call_failed', `${name} could not reach its model.`);
     const failure = internalContextFailure(error);

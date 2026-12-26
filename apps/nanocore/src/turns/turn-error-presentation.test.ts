@@ -118,3 +118,22 @@ it('recomputes presentation rather than promoting a retained additive annotation
   });
   expect(value).toEqual(original);
 });
+
+it.each([
+  [
+    'gateway_provider_quota_exhausted',
+    'The model provider refused the request. Choose another model, or ask an administrator to check Models and providers.',
+  ],
+  [
+    'gateway_provider_authentication_failed',
+    'The model provider refused the request. Choose another model, or ask an administrator to check Models and providers.',
+  ],
+  [
+    'gateway_provider_unavailable',
+    'The model provider did not answer. Try again later or choose another model.',
+  ],
+])('explains %s from its code without copying or changing stored text', (code, summary) => {
+  const error = Object.freeze({ code, message: 'Private provider detail.' });
+  expect(projectTurnErrorPresentation(error).summary).toBe(summary);
+  expect(error.message).toBe('Private provider detail.');
+});

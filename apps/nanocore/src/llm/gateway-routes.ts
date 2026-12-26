@@ -85,6 +85,7 @@ import {
   WorkerControlGatewayError,
 } from '../runtime/worker-control-gateway.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { providerProblem } from '../turns/turn-error-presentation.js';
 import {
   clearGatewayRouteCooldown,
   evictGatewayStickyRoute,
@@ -1833,6 +1834,8 @@ async function finishDurableLlmGatewayFailure(
   cancellationCode: string
 ): Promise<boolean> {
   const cancelled = isGatewayCancellation(error, signal);
+  const workerProblem =
+    failureCode === 'worker_inference_failed' ? gatewayProviderProblem(error) : null;
   await finishDurableLlmGatewayCall(
     durableCall,
     cancelled ? 'aborted' : isGatewayTimeout(error) ? 'timed-out' : 'failed',
@@ -1843,9 +1846,8 @@ async function finishDurableLlmGatewayFailure(
         : error instanceof GatewayUnsupportedFeatureError ||
             (error as { failure?: PiAiFailure } | null)?.failure?.kind === 'unsupported'
           ? 'unsupported_gateway_feature'
-          : error instanceof LogicalModelRoutesExhaustedError
-            ? error.code
-            : failureCode
+          : (workerProblem?.code ??
+            (error instanceof LogicalModelRoutesExhaustedError ? error.code : failureCode))
   );
   return cancelled;
 }
@@ -1974,6 +1976,16 @@ const GATEWAY_FAILURE_CODES: Record<PiAiFailureKind, string> = {
   cancelled: 'gateway_request_cancelled',
   unknown: 'provider_error',
 };
+
+/** A Turn can explain the last attempted member even when the public Gateway reports exhaustion. */
+export function gatewayProviderProblem(error: unknown) {
+  const failure = (error as { failure?: PiAiFailure } | null)?.failure;
+  const kind =
+    error instanceof LogicalModelRoutesExhaustedError
+      ? error.cause
+      : (failure?.turnKind ?? failure?.kind);
+  return providerProblem(kind && GATEWAY_FAILURE_CODES[kind]);
+}
 
 /** Classifies trusted exception identity without reading private text or arbitrary fields. */
 function workerInferenceExceptionClass(error: unknown) {

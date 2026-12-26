@@ -861,7 +861,7 @@ export class LogicalModelRoutesExhaustedError extends Error {
 
 /** Sole projection from the accepted failure table to retry and advancement decisions. */
 export function gatewayFailureDecision(
-  kind: PiAiFailureKind,
+  { kind, status }: PiAiFailure,
   allowFailover: boolean
 ): {
   retry: boolean;
@@ -871,7 +871,10 @@ export function gatewayFailureDecision(
     retry: kind === 'rate_limited' || kind === 'provider_unavailable',
     advance:
       allowFailover &&
-      ['auth_rejected', 'quota_exhausted', 'rate_limited', 'provider_unavailable'].includes(kind),
+      ((kind === 'refused' && status === 404) ||
+        ['auth_rejected', 'quota_exhausted', 'rate_limited', 'provider_unavailable'].includes(
+          kind
+        )),
   };
 }
 
@@ -1114,7 +1117,7 @@ export async function executeGatewayPlan<T>(input: {
           lastFailure = failure;
           lastError = error;
           await input.onAttemptFailure?.(selection, failure, clock.now());
-          const decision = gatewayFailureDecision(failure.kind, allowFailover);
+          const decision = gatewayFailureDecision(failure, allowFailover);
           if (
             input.singleAttempt &&
             error instanceof GatewayAttemptFailure &&
