@@ -61,6 +61,44 @@ for (const [label, schema, value] of [['input', definition.inputSchema, input], 
 OPERATIONS_PATH = "/api/app/operations/"
 _CHECKED_CONTRACTS: Set[str] = set()
 _SCHEMA_BUILT = False
+_NANOCORE_BUILT = False
+NANOCORE_DIR = REPO_ROOT / "apps" / "nanocore"
+
+# Builds one really sealed backup with the shipped writer chain inside the backups root that
+# the caller names, so the helper's inventory script is checked against real bytes, never a copy.
+INVENTORY_SEAL_FIXTURE = """
+import { prepareDatabases } from './dist/storage/boot-preparation.js';
+import { captureDataRoot } from './dist/workspace/data-root-capture.js';
+import { sealDataRootBackup } from './dist/workspace/data-root-backup.js';
+
+const [root, backupId] = process.argv.slice(1);
+const dataRoot = root + '-work/data';
+const backupRoot = root + '/' + backupId;
+await prepareDatabases(dataRoot, { freshInitialization: true });
+const captured = await captureDataRoot({ dataRoot, backupRoot, earlier: null, isHeld: true });
+await sealDataRootBackup({ backupId, backupRoot, captured, startedAt: '2026-12-26T00:00:00.000Z' });
+"""
+
+
+def _ensure_fresh_nanocore() -> None:
+    global _NANOCORE_BUILT
+    if _NANOCORE_BUILT:
+        return
+    completed = subprocess.run(
+        [PNPM_BIN, "--filter", "@openkit/nanocore...", "--workspace-concurrency=1", "build"],
+        cwd=str(REPO_ROOT),
+        env=HOST_ENV,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise AssertionError(
+            "failed to build @openkit/nanocore: %s"
+            % ((completed.stderr or completed.stdout).strip(),)
+        )
+    _NANOCORE_BUILT = True
+
 # Canonical entity ids; the operation schemas refuse anything else.
 TOKEN_ADMIN = "tok_00000000-0000-7000-8000-000000000001"
 TOKEN_A = "tok_00000000-0000-7000-8000-00000000000a"
@@ -5345,6 +5383,80 @@ class GettingStartedConversionTests(unittest.TestCase):
             self.assertEqual(effects.running, set())
             self.assertEqual(effects.old_backup.read_bytes(), b"existing backup bytes")
             self.assertEqual(effects.backup_copy.read_bytes(), b"partial")
+
+    def test_backup_inventory_script_verifies_a_really_sealed_backup(self) -> None:
+        """The exact embedded script text runs against the built NanoCore modules: it fails when one of
+        its import names or paths is gone, accepts a really sealed backup byte-stably, and refuses a
+        changed, missing, or extra backup file. The first conversion call may create the empty backup
+        directory; the second must not."""
+        module = load_helper()
+        _ensure_fresh_nanocore()
+        with tempfile.TemporaryDirectory(prefix="openkit-inventory-contract-") as tmp:
+            root = Path(tmp) / "backups"
+            backup_id = self.BACKUP_ID
+            fixture = subprocess.run(
+                [NODE_BIN, "--input-type=module", "-e", INVENTORY_SEAL_FIXTURE, "--", str(root), backup_id],
+                cwd=str(NANOCORE_DIR),
+                env=HOST_ENV,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            self.assertEqual(fixture.returncode, 0, fixture.stderr)
+
+            def inventory(target: Path, *modes: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [NODE_BIN, "--input-type=module", "--eval", module.GETTING_STARTED_BACKUP_INVENTORY, "--", str(target), *modes],
+                    cwd=str(NANOCORE_DIR),
+                    env=HOST_ENV,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+
+            first = inventory(root, "verify")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertRegex(first.stdout.strip(), r"\A[a-f0-9]{64}\Z")
+            second = inventory(root, "verify")
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(first.stdout, second.stdout, "verification must not change the sealed bytes")
+
+            manifest = json.loads((root / backup_id / "openkit-data-root-backup.json").read_text())
+            inventoried = manifest["contentInventory"][0]["path"]
+
+            damaged = Path(tmp) / "damaged"
+            shutil.copytree(root, damaged)
+            with open(damaged / backup_id / inventoried, "ab") as handle:
+                handle.write(b"x")
+            changed = inventory(damaged, "verify")
+            self.assertNotEqual(changed.returncode, 0, "a changed backup file must fail")
+
+            shortened = Path(tmp) / "shortened"
+            shutil.copytree(root, shortened)
+            os.remove(shortened / backup_id / inventoried)
+            missing = inventory(shortened, "verify")
+            self.assertNotEqual(missing.returncode, 0, "a missing backup file must fail")
+
+            crowded = Path(tmp) / "crowded"
+            shutil.copytree(root, crowded)
+            (crowded / backup_id / "stray.txt").write_text("stray")
+            extra = inventory(crowded, "verify")
+            self.assertNotEqual(extra.returncode, 0, "an extra backup file must fail")
+
+            empty = Path(tmp) / "empty-backups"
+            initialized = inventory(empty, "initialize")
+            self.assertEqual(initialized.returncode, 0, initialized.stderr)
+            self.assertRegex(initialized.stdout.strip(), r"\A[a-f0-9]{64}\Z")
+            self.assertTrue(empty.is_dir(), "the first call may create the empty backup directory")
+            self.assertEqual((empty.stat().st_mode & 0o777), 0o700)
+            self.assertEqual(os.listdir(empty), [])
+
+            absent = Path(tmp) / "absent-backups"
+            refused = inventory(absent, "verify")
+            self.assertNotEqual(refused.returncode, 0, "verification of a missing directory must fail")
+            self.assertFalse(absent.exists(), "the second conversion call must not create the backup directory")
 
 
 class PrepareBindingEligibilityTests(unittest.TestCase):

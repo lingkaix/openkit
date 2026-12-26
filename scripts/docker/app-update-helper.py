@@ -138,7 +138,7 @@ import { join } from 'node:path';
 import { DataRootBackupIdSchema } from '@openkit/protocol';
 import {
   DATA_ROOT_BACKUP_MANIFEST_FILE,
-  verifyDataRootBackupManifest,
+  verifyDataRootInventory,
 } from './dist/workspace/data-root-backup.js';
 
 const root = process.argv[1];
@@ -149,7 +149,7 @@ for (const id of readdirSync(root).sort()) {
   if (!DataRootBackupIdSchema.safeParse(id).success) continue;
   const backupRoot = join(root, id);
   if (!lstatSync(backupRoot).isDirectory()) process.exit(1);
-  const { manifest } = verifyDataRootBackupManifest({ backupRoot });
+  const { manifest } = await verifyDataRootInventory(backupRoot);
   if (manifest.id !== id) process.exit(1);
   inventory.update(id).update('\u0000');
   inventory.update(readFileSync(join(backupRoot, DATA_ROOT_BACKUP_MANIFEST_FILE)));
