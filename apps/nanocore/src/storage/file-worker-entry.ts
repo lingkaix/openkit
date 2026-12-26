@@ -103,7 +103,11 @@ import {
   AgentEnvironmentSnapshotReadError,
 } from './agent-environment-snapshot-errors.js';
 import { CONTENT_BODY_LIMITS, contentMount } from './content-body.js';
-import { sealDataRootBackup, verifyDataRootBackup } from './data-root-backup.js';
+import {
+  sealDataRootBackup,
+  summarizeDataRootBackups,
+  verifyDataRootBackup,
+} from './data-root-backup.js';
 import { captureDataRoot } from './data-root-capture.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import type {
@@ -141,7 +145,12 @@ import {
   estimateWorkspaceBackupSync,
   verifyWorkspaceBackup,
 } from './workspace-backup-files.js';
-import { backupsOf, listWorkspaceBackups, removeBundle } from './workspace-backup-shelf.js';
+import {
+  backupsOf,
+  inspectWorkspaceBackupPosture,
+  listWorkspaceBackups,
+  removeBundle,
+} from './workspace-backup-shelf.js';
 import {
   findWorkspaceDamage,
   keepWorkspaceAsFound,
@@ -1877,6 +1886,12 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'vault':
       return runVaultStep(request.step);
+
+    case 'inspect-data-root-backup-posture':
+      return summarizeDataRootBackups(request.dataRoot, request.deploymentId);
+
+    case 'inspect-workspace-backup-posture':
+      return inspectWorkspaceBackupPosture(request.dataRoot, request.workspaceId);
 
     case 'subscription-account':
       return runSubscriptionAccountStep(request.step);

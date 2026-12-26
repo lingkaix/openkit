@@ -5440,6 +5440,19 @@ export const OPERATION_METADATA = deepFreeze({
       owner: 'diagnostics',
     },
   },
+  'diagnostics.security-posture': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'diagnostics',
+    },
+  },
   'nanohost.enroll': {
     binding: 'json',
     scope: {

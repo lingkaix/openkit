@@ -3,6 +3,7 @@ import type { Hono, MiddlewareHandler } from 'hono';
 import type { SearchSource } from '../app-search.js';
 import type { AttentionSource } from '../attention.js';
 import type { AuthVariables } from '../auth/middleware.js';
+import type { CoreListenerSnapshot } from '../bootstrap/listeners.js';
 import type { CoreMode } from '../config/mode.js';
 import type { createRuntimeConfigManager, RuntimeConfigManager } from '../config/runtime-config.js';
 import type { readReleaseIdentity } from '../diagnostics/release-identity.js';
@@ -36,6 +37,8 @@ export interface CoreServices {
   readonly vault: VaultUnlockState;
   readonly fileAdmission: FileStorageAdmission;
   readonly readiness: () => BootReadinessSnapshot;
+  /** Current live binding and TLS expiry of Core's listeners. */
+  readonly listenerPosture: () => CoreListenerSnapshot;
   /** Aborts when the process starts to shut down. */
   readonly shutdown: AbortSignal;
   /** Checks a caller for a route or a job that is not a JSON operation. */

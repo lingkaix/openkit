@@ -1045,6 +1045,7 @@ test('one catalog covers the checked App API and public Core projection', async 
       'backup.create',
       'backup.verify',
       'diagnostics.app',
+      'diagnostics.security-posture',
       'diagnostics.setup',
       'knowledge.server.maintain',
       'knowledge.server.mask',

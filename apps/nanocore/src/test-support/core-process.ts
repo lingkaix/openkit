@@ -321,7 +321,7 @@ export async function copyRoot(dataRoot: string): Promise<string> {
   return copy;
 }
 
-const layouts = new Map<boolean, Promise<string>>();
+const layouts = new Map<string, Promise<string>>();
 
 /**
  * Places the build that the Vitest setup compiled into the layout of a repository checkout.
@@ -329,9 +329,11 @@ const layouts = new Map<boolean, Promise<string>>();
  * Core finds its packages, assets and native Retrieval Kernel relative to its own location, so the compiled entry must stand where the shipped entry stands.
  *
  * @param identified Whether the build names its source commit, as a released build does. Backup, restore and deletion need that, and such a build also captures Workspaces by itself.
+ * @param releaseTag Optional v-prefixed release tag written beside the source commit.
  */
-function compiledCore(identified: boolean): Promise<string> {
-  const known = layouts.get(identified);
+function compiledCore(identified: boolean, releaseTag?: string): Promise<string> {
+  const key = identified ? (releaseTag ?? 'source') : 'unidentified';
+  const known = layouts.get(key);
   if (known) return known;
   const layout = (async () => {
     const repository = fileURLToPath(new URL('../../../..', import.meta.url));
@@ -352,11 +354,11 @@ function compiledCore(identified: boolean): Promise<string> {
     if (identified)
       await writeFile(
         join(app, 'dist', 'source-build-identity.json'),
-        JSON.stringify({ releaseTag: null, sourceCommit: '0'.repeat(40) })
+        JSON.stringify({ releaseTag: releaseTag ?? null, sourceCommit: '0'.repeat(40) })
       );
     return app;
   })();
-  layouts.set(identified, layout);
+  layouts.set(key, layout);
   return layout;
 }
 
@@ -364,8 +366,12 @@ function compiledCore(identified: boolean): Promise<string> {
  * Returns the compiled Core layout directory, optionally pointing `drizzle/` at a caller-owned
  * directory (for testing upgrades across additive migrations without modifying shipped journals).
  */
-async function compiledCoreWithDrizzle(identified: boolean, drizzleDir?: string): Promise<string> {
-  const baseApp = await compiledCore(identified);
+async function compiledCoreWithDrizzle(
+  identified: boolean,
+  drizzleDir?: string,
+  releaseTag?: string
+): Promise<string> {
+  const baseApp = await compiledCore(identified, releaseTag);
   if (!drizzleDir) return baseApp;
   const root = await fixtureRoot();
   const app = join(root, 'apps', 'nanocore');
@@ -507,6 +513,8 @@ export interface CoreStart {
   readonly mode?: 'local' | 'server';
   /** Runs a build that names its source commit, which backup, restore and deletion need. */
   readonly identified?: boolean;
+  /** Optional v-prefixed release tag written beside the source commit when `identified` is true. */
+  readonly releaseTag?: string;
   readonly env?: Readonly<Record<string, string>>;
   /** Moves the clock of the process this many days ahead, as when the deployment starts again after that time. */
   readonly daysLater?: number;
@@ -557,7 +565,11 @@ export function coreProcessEnv(
 export async function startCore(options: CoreStart) {
   const port = await freePort(await configuredCorePorts(options.dataRoot));
   const baseUrl = `http://127.0.0.1:${port}`;
-  const app = await compiledCoreWithDrizzle(options.identified ?? false, options.drizzleDir);
+  const app = await compiledCoreWithDrizzle(
+    options.identified ?? false,
+    options.drizzleDir,
+    options.releaseTag
+  );
   const entry = join(app, 'dist', 'index.js');
   const report = reportOfProcess(entry);
   const child = spawn(process.execPath, [entry], {

@@ -326,6 +326,16 @@ function composeUnavailableOperations(): readonly JsonOperationId[] {
         vault,
         fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
         readiness: () => computeBootReadinessSnapshot({ bootId }),
+        listenerPosture: () => ({
+          app: {
+            bindHost: '127.0.0.1',
+            port: 0,
+            loopback: true,
+            tlsEnabled: false,
+            certificateNotAfter: null,
+          },
+          nanoHost: null,
+        }),
         shutdown: stopping.signal,
       },
       {}

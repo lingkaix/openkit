@@ -468,6 +468,10 @@
       "state": "active",
       "digest": "sha256:5b7c46e00381baa8d1a8dcc3687805fbdd79b6435b416c4a61388b571baeda52"
     },
+    "diagnostics.security-posture": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "diagnostics.setup": {
       "stability": "release-coupled",
       "state": "active"
