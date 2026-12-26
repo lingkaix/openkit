@@ -43,7 +43,11 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
   const execution = createExecutionModule(services, hosts, gateway);
   const assistant = createAssistantModule(services, gateway);
   const steerDeliveries: SteerDeliveries = new Map();
-  const actions = createActionCalls(services.admission);
+  const actions = createActionCalls(services.admission, {
+    vault: services.vault,
+    workerMcpGateway: gateway.workerMcpGateway,
+    ...(services.connectorExchange ? { connectorExchange: services.connectorExchange } : {}),
+  });
   const admission = createTurnAdmission(services, {
     providerCredentialConfigured: gateway.providerCredentialConfigured,
     subscriptionAccounts: gateway.providerSubscriptionAccountManager,

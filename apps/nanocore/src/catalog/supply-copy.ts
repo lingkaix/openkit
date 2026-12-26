@@ -22,11 +22,11 @@ import {
 
 const CATALOG = 'catalog/catalog.json';
 
-/** The tools and connectors of a catalog that a Worker may use. */
+/** The tools and connectors of a catalog that a Worker or person may use. */
 function enabledTargets({ mcp, connectors }: ResourceCatalogDocument): CatalogTargetRef[] {
   return [
     ...mcp.bindings
-      .filter((binding) => binding.enabled)
+      .filter((binding) => binding.enabled || binding.personActions !== undefined)
       .map(({ entryId }) => ({ targetKind: 'mcp' as const, targetId: entryId })),
     ...(connectors?.entries ?? [])
       .filter(({ binding }) => binding?.enabled)
@@ -34,11 +34,20 @@ function enabledTargets({ mcp, connectors }: ResourceCatalogDocument): CatalogTa
   ];
 }
 
-/** Switches a binding off. Its next revision says that it changed. */
+/** Switches a connector binding off. Its next revision says that it changed. */
 const switchedOff = <T extends { readonly enabled: boolean; readonly revision: number }>(
   binding: T
 ): T =>
   binding.enabled ? { ...binding, enabled: false, revision: binding.revision + 1 } : binding;
+
+/** Switches an MCP binding off and removes personActions so re-enabling for Workers never silently reopens tools to people. */
+const switchedOffMcp = (
+  binding: ResourceCatalogDocument['mcp']['bindings'][number]
+): ResourceCatalogDocument['mcp']['bindings'][number] => {
+  if (!binding.enabled && binding.personActions === undefined) return binding;
+  const { personActions: _cleared, ...rest } = binding;
+  return { ...rest, enabled: false, revision: binding.revision + 1 };
+};
 
 /**
  * Switches off every tool and connector that the backup had on. Somebody may have taken one away
@@ -78,7 +87,7 @@ function disableTools({ copy, now, restoredBy }: WorkspaceRestore): void {
     expectedRevision: current.revision,
     catalog: {
       ...current,
-      mcp: { ...current.mcp, bindings: current.mcp.bindings.map(switchedOff) },
+      mcp: { ...current.mcp, bindings: current.mcp.bindings.map(switchedOffMcp) },
       ...(current.connectors
         ? {
             connectors: {

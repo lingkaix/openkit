@@ -162,6 +162,7 @@ describe('Supply storage and composition contract', () => {
     const mod = createSupplyModule({
       dataRoot: fixture.dataRoot,
       runtimeConfig: runtimeConfig as never,
+      vault: undefined as never,
     });
     expect(mod.owner).toBe('Supply');
     for (const opId of Object.keys(CATALOG_OPERATION_DEFINITIONS)) {

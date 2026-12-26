@@ -17,7 +17,7 @@ After deleting Core's Discord adapter and notification delivery modules, how sho
 ## Options
 
 - Leave the five retired tables and `channel.inbound` index in `core.sqlite`. Rejected: the pre-freeze cut must leave no Discord-specific tables or constraints in Core.
-- Add a numbered Core migration (`0001_drop_discord_and_notifications.sql`) that drops the five tables, deletes `channel.inbound` rows, rebuilds `idempotency_requests` without `channel.inbound` in its `CHECK` constraint or partial index while copying all surviving rows and `command_receipts_pending_target_idx`, and retires the two register entries in `docs/core/retained-format-register.json`. Chosen.
+- Add a numbered Core migration (`0003_drop_discord_and_notifications.sql`) that drops the five tables, deletes `channel.inbound` rows, rebuilds `idempotency_requests` without `channel.inbound` in its `CHECK` constraint or partial index while copying all surviving rows and `command_receipts_pending_target_idx`, and retires the two register entries in `docs/core/retained-format-register.json`. Chosen.
 
 ## Criteria
 
@@ -25,7 +25,7 @@ Engineering Doctrine D-P4, D-P5 and D-P6; `AGENTS.md` DA-1, DA-2 and P-12.
 
 ## Choice
 
-Add `apps/nanocore/drizzle/core/0001_drop_discord_and_notifications.sql` to the Core Drizzle journal (provisional migration number reconciled at landing), remove the retired "Notification attention and delivery attempts" and "Discord bindings, pairing, disclosures and inbound receipts" entries from `docs/core/retained-format-register.json`, remove `channel.inbound` from the "Core command receipts" reader boundary, and update the Core journal range in `Native migration journals`.
+Add `apps/nanocore/drizzle/core/0003_drop_discord_and_notifications.sql` to the Core Drizzle journal (provisional migration number reconciled at landing), remove the retired "Notification attention and delivery attempts" and "Discord bindings, pairing, disclosures and inbound receipts" entries from `docs/core/retained-format-register.json`, remove `channel.inbound` from the "Core command receipts" reader boundary, and update the Core journal range in `Native migration journals`.
 
 ## Premises
 
@@ -34,7 +34,7 @@ Add `apps/nanocore/drizzle/core/0001_drop_discord_and_notifications.sql` to the 
 
 ## Effects
 
-- `apps/nanocore/drizzle/core/0001_drop_discord_and_notifications.sql`, `apps/nanocore/drizzle/core/meta/_journal.json`: drop `notification_delivery_attempts`, `notification_attention`, `channel_disclosures`, `channel_pairing_challenges`, and `channel_account_bindings`, delete `channel.inbound` rows, and rebuild `idempotency_requests` without `channel.inbound`.
+- `apps/nanocore/drizzle/core/0003_drop_discord_and_notifications.sql`, `apps/nanocore/drizzle/core/meta/_journal.json`: drop `notification_delivery_attempts`, `notification_attention`, `channel_disclosures`, `channel_pairing_challenges`, and `channel_account_bindings`, delete `channel.inbound` rows, and rebuild `idempotency_requests` without `channel.inbound`.
 - `docs/core/retained-format-register.json`: delete the retired notification and Discord families, update "Core command receipts" readerBoundary, and record the new Core journal tag in "Native migration journals".
 
 ## Reasoning

@@ -168,7 +168,7 @@ const files = {
   'server/extensions/nanohost/state.sqlite': 'NanoHost',
   'server/knowledge/knowledge.sqlite': 'ServerKnowledge',
   'server/db/core.sqlite': 'Core',
-  'W/db/workspace.sqlite': 'Workspace',
+  'W/db/ws_<workspaceId>.gen_<generation>.sqlite': 'Workspace',
   'users/<userId>/db/user.sqlite': 'User',
 };
 

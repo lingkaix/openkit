@@ -76,18 +76,23 @@ it('does not say the Worker is stopped before its Host proves it', async () => {
 
     // The ordinary caller stops at 30s. This call waits out the minute of the proof.
     const unproved = await core.request(
-      '/api/app/operations/vault.grant-revoke',
+      '/api/app/operations/vault.secret-emergency-revoke',
       {
         headers: { 'content-type': 'application/json', 'x-openkit-request-id': randomUUID() },
-        body: JSON.stringify({ workspaceId, grantId: secret.grantId }),
+        body: JSON.stringify({ workspaceId, referenceId: secret.referenceId }),
         signal: AbortSignal.timeout(90_000),
       },
       seed.team.administrator.session
     );
-    expect(unproved.status).toBe(409);
+    expect(unproved.status).toBe(200);
     expect(unproved.body).toMatchObject({
-      code: 'credential_containment_unresolved',
-      message: expect.stringMatching(/no proof yet/),
+      status: 'revoked',
+      stoppedTurns: { turns: [], hiddenCount: 0, complete: true },
+      stillMayHave: {
+        turns: [{ threadId: task.threadId, turnId: task.turnId }],
+        hiddenCount: 0,
+        complete: true,
+      },
     });
     expect(await countOpenSandboxes(core, seed)).toBe(1);
     const during = await readTask(core, task, owner);

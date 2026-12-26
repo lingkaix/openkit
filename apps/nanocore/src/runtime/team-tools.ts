@@ -222,7 +222,9 @@ export function createTeamToolServers(
           server,
           workspaceId,
           signal: use.signal,
+          sessionPartition: 'worker',
           credentialGrantIds: credentials.grantIds,
+          credentialVersions: credentials.credentialVersions,
           recheckAdmission,
           ...(credentials.material ? { credentials: credentials.material } : {}),
         });
@@ -483,6 +485,14 @@ const drifted = (cause?: unknown) =>
     409,
     { cause }
   );
+
+/** Checks the arguments with the accepted tool definition before anybody is asked or contacted. */
+export function requireMcpToolArguments(
+  schema: Readonly<Record<string, unknown>>,
+  input: unknown
+): Record<string, unknown> {
+  return requireArguments(schema, input);
+}
 
 /** Checks the arguments with the definition that the Worker saw, before anybody is asked or contacted. */
 function requireArguments(

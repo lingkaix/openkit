@@ -25,7 +25,7 @@ Engineering Doctrine D-P4, D-P6 and D-P12; `AGENTS.md` T-5, DA-1 and P-12.
 
 ## Choice
 
-Add `apps/nanocore/drizzle/core/0002_rename_last_used_entry.sql` (`openkit_access_tokens.last_used_channel` to `last_used_entry`) and `apps/nanocore/drizzle/extensions/nanohost/0004_rename_last_used_entry.sql` (`nanohost_transport_tokens.last_used_channel` to `last_used_entry`), rename the TypeScript/Zod/Python/OpenAPI/CLI field from `lastUsedChannel` to `lastUsedEntry`, update `docs/core/retained-format-register.json`, and update the four settled operation digests (`bootstrap.consume`, `nanohost.enroll`, `token.create`, `token.rotate`) in `scripts/operation-stability.json` with matching draft breaking-list entries.
+Add `apps/nanocore/drizzle/core/0004_rename_last_used_entry.sql` (`openkit_access_tokens.last_used_channel` to `last_used_entry`) and `apps/nanocore/drizzle/extensions/nanohost/0005_rename_last_used_entry.sql` (`nanohost_transport_tokens.last_used_channel` to `last_used_entry`), rename the TypeScript/Zod/Python/OpenAPI/CLI field from `lastUsedChannel` to `lastUsedEntry`, update `docs/core/retained-format-register.json`, and update the four settled operation digests (`bootstrap.consume`, `nanohost.enroll`, `token.create`, `token.rotate`) in `scripts/operation-stability.json` with matching draft breaking-list entries.
 
 ## Premises
 
@@ -34,9 +34,9 @@ Add `apps/nanocore/drizzle/core/0002_rename_last_used_entry.sql` (`openkit_acces
 
 ## Effects
 
-- `apps/nanocore/drizzle/core/0002_rename_last_used_entry.sql`, `apps/nanocore/drizzle/core/meta/_journal.json`: rename `openkit_access_tokens.last_used_channel` to `last_used_entry`.
-- `apps/nanocore/drizzle/extensions/nanohost/0004_rename_last_used_entry.sql`, `apps/nanocore/drizzle/extensions/nanohost/meta/_journal.json`: rename `nanohost_transport_tokens.last_used_channel` to `last_used_entry`.
-- `docs/core/retained-format-register.json`: record `0002_rename_last_used_entry` on Core and `0004_rename_last_used_entry` on NanoHost in `Native migration journals`.
+- `apps/nanocore/drizzle/core/0004_rename_last_used_entry.sql`, `apps/nanocore/drizzle/core/meta/_journal.json`: rename `openkit_access_tokens.last_used_channel` to `last_used_entry`.
+- `apps/nanocore/drizzle/extensions/nanohost/0005_rename_last_used_entry.sql`, `apps/nanocore/drizzle/extensions/nanohost/meta/_journal.json`: rename `nanohost_transport_tokens.last_used_channel` to `last_used_entry`.
+- `docs/core/retained-format-register.json`: record `0004_rename_last_used_entry` on Core and `0005_rename_last_used_entry` on NanoHost in `Native migration journals`.
 - `scripts/operation-stability.json`, `release-notes/v0.2.0-breaking-list.txt`: update settled digests for `bootstrap.consume`, `nanohost.enroll`, `token.create`, and `token.rotate` for `lastUsedChannel` -> `lastUsedEntry`.
 
 ## Reasoning

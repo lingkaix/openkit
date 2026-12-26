@@ -5,25 +5,43 @@ import { McpPluginMemberLineageSchema } from './agent-environment.js';
 import {
   McpHttpEndpointSchema,
   WorkspaceMcpCredentialBindingSchema,
+  WorkspaceMcpServerIdSchema,
   WorkspaceMcpToolNameSchema,
 } from './mcp-credentials.js';
 
 export {
+  type ActionMcpGrantTarget,
+  ActionMcpGrantTargetSchema,
+  isBoundedMcpJsonSchema,
+  isKnownMcpPersonActionEffect,
+  MCP_PERSON_ACTION_MAX_TOOLS,
+  MCP_PERSON_ACTION_TOOLS_MAX_BYTES,
+  type McpPersonActionEffect,
+  McpPersonActionEffectSchema,
+  type McpPersonActions,
+  type McpPersonActionsReader,
+  McpPersonActionsReaderSchema,
+  McpPersonActionsSchema,
+  McpPersonActionsViewSchema,
+  type McpPersonActionTool,
+  type McpPersonActionToolReader,
+  McpPersonActionToolReaderSchema,
+  McpPersonActionToolSchema,
+  McpPersonActionToolViewSchema,
   WorkspaceMcpCredentialBindingSchema,
   WorkspaceMcpCredentialSinkSchema,
+  WorkspaceMcpHttpCredentialBindingSchema,
+  WorkspaceMcpServerIdSchema,
+  WorkspaceMcpSlotIdSchema,
   WorkspaceMcpToolNameSchema,
 } from './mcp-credentials.js';
 
-const MCP_SERVER_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 const SHA256_DIGEST = /^sha256:[a-f0-9]{64}$/;
 const MCP_SLOT_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HTTP_HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const RAW_SECRET =
   /(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]+|hf_[A-Za-z0-9_-]+|ghp_[A-Za-z0-9_-]+|okt_[A-Za-z0-9_-]+)/;
-
-/** Canonical Workspace MCP server id. */
-export const WorkspaceMcpServerIdSchema = z.string().regex(MCP_SERVER_ID);
 
 /** Retained stdio configuration, excluded from Gateway resolution. */
 export const WorkspaceMcpStdioTransportSchema = z

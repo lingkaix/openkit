@@ -1,7 +1,11 @@
 import {
+  MCP_PERSON_ACTION_MAX_TOOLS,
   McpHttpEndpointSchema,
+  McpPersonActionEffectSchema,
+  McpPersonActionsSchema,
   WorkspaceMcpCredentialBindingSchema,
   WorkspaceMcpHttpCredentialSinkSchema,
+  WorkspaceMcpSlotIdSchema,
   WorkspaceMcpToolNameSchema,
 } from '@openkit/config-schema/mcp-credentials';
 import { AuditEventIdSchema, RequestIdSchema, ResourceCandidateIdSchema } from '@openkit/protocol';
@@ -322,6 +326,30 @@ export const CatalogMutationResponseSchema = z
   })
   .strict();
 
+/** Non-secret summary of tools currently open to people on an updated MCP binding. */
+export const McpPersonActionsSummarySchema = z
+  .object({
+    preserved: z.boolean(),
+    tools: z
+      .array(
+        z
+          .object({
+            name: WorkspaceMcpToolNameSchema,
+            effect: McpPersonActionEffectSchema,
+          })
+          .strict()
+      )
+      .min(1)
+      .max(MCP_PERSON_ACTION_MAX_TOOLS),
+    credentialSlots: z.array(WorkspaceMcpSlotIdSchema).max(16),
+  })
+  .strict();
+
+/** MCP binding mutation response, reporting kept or updated person Actions explicitly. */
+export const McpBindingMutationResponseSchema = CatalogMutationResponseSchema.safeExtend({
+  personActions: McpPersonActionsSummarySchema.optional(),
+}).strict();
+
 /** Create an inactive MCP configuration. */
 export const CreateMcpConfigRequestSchema = z
   .object({
@@ -359,7 +387,7 @@ export const SelectMcpVersionRequestSchema = z
   })
   .strict();
 
-/** Update an MCP binding; omitted credentials preserve the current bindings and a supplied array replaces them. */
+/** Update an MCP binding; omitted credentials or personActions preserve current values, and null personActions removes them. */
 export const UpdateMcpBindingRequestSchema = z
   .object({
     allowedTools: z.array(WorkspaceMcpToolNameSchema).min(1),
@@ -373,6 +401,7 @@ export const UpdateMcpBindingRequestSchema = z
       .optional(),
     enabled: z.boolean(),
     expectedRevision: z.number().int().nonnegative(),
+    personActions: McpPersonActionsSchema.nullable().optional(),
     requestId: RequestIdSchema,
     schemaPolicy: z.enum(['pinned', 'tracking']),
     timeoutMs: z.number().int().positive().max(2_147_483_647).default(60_000),
@@ -422,6 +451,8 @@ export type DecideSkillCandidateRequest = z.infer<typeof DecideSkillCandidateReq
 export type SelectSkillVersionRequest = z.infer<typeof SelectSkillVersionRequestSchema>;
 /** Catalog revision response. */
 export type CatalogMutationResponse = z.infer<typeof CatalogMutationResponseSchema>;
+/** MCP binding mutation response. */
+export type McpBindingMutationResponse = z.infer<typeof McpBindingMutationResponseSchema>;
 /** Create MCP config request. */
 export type CreateMcpConfigRequest = z.infer<typeof CreateMcpConfigRequestSchema>;
 /** Create MCP config response. */

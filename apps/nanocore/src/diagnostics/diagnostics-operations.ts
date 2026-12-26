@@ -17,6 +17,10 @@ import type { FamilyImplementations } from '../operation-contract.js';
 import { CORE_CAPABILITIES } from '../service-routes.js';
 import { createProcessDiagnosticsSample } from './process-sample.js';
 import { type OperationalReadinessPorts, observeOperationalReadiness } from './readiness.js';
+import {
+  observeSecurityPosture,
+  type SecurityPostureObservationPorts,
+} from './security-posture.js';
 import { createSetupDiagnostics } from './setup.js';
 
 /** Live owners required to project redacted application and setup diagnostics. */
@@ -32,6 +36,7 @@ export interface DiagnosticsOperationServices {
   readonly observeSupply: (config: RuntimeConfigSnapshot) => Promise<ObservedGatewaySupply>;
   readonly supportedRequiredFeatures?: (() => readonly string[]) | undefined;
   readonly readinessPorts: () => OperationalReadinessPorts;
+  readonly securityPosturePorts: () => SecurityPostureObservationPorts;
 }
 
 /** Samples existing diagnostics owners only after common deployment-administrator admission. */
@@ -168,5 +173,10 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
         runtimeConfig: services.runtimeConfigManager.status(),
       });
     },
+
+    'diagnostics.security-posture': async (_input, context) =>
+      observeSecurityPosture(services.securityPosturePorts(), {
+        signal: context.signal,
+      }),
   } satisfies FamilyImplementations<typeof DIAGNOSTICS_OPERATION_DEFINITIONS>;
 }

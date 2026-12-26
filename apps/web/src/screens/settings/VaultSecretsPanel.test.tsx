@@ -1,13 +1,15 @@
 import {
   CreateWorkspaceVaultGrantRequestSchema,
+  GRANT_VALUE_HANDOUT_DISCLOSURE,
   NarrowWorkspaceVaultGrantRequestSchema,
 } from '@openkit/app-api-schemas';
 import { type CoreClient, createCoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { VaultScreen } from './VaultScreen';
 import { VaultSecretsPanel } from './VaultSecretsPanel';
 
 const SECRET = 'ghp_fake_test_only_canary';
@@ -31,6 +33,27 @@ const grant = {
   policyDecisionId: null,
 };
 
+const emptyHolders = { turns: [], hiddenCount: 0, complete: true };
+const emptyPreview = {
+  workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+  targetKind: 'secret' as const,
+  referenceId: reference.referenceId,
+  grantId: null,
+  secretKind: 'github-token',
+  status: 'active' as const,
+  workersWithValue: emptyHolders,
+  workersUsingThroughOpenKit: emptyHolders,
+  affectedAgentsAndTools: [],
+  filesImpact: {
+    scope: 'secret' as const,
+    closureDuration: 'permanent' as const,
+    hasUncollectedOrActiveValueHolders: false,
+    summary:
+      'If OpenKit has not taken the files of these Workers, because it restarted or because the secret stands in one of them, no Worker starts in their directories again and the files there are not published. You then have to make a new Task or Automation.',
+  },
+  providerRevocationUrl: 'https://github.com/settings/tokens',
+};
+
 /** Render the production secret form with observable network and cache boundaries. */
 function setup() {
   const operations = {
@@ -42,18 +65,39 @@ function setup() {
     }),
     'vault.reference-list': vi.fn().mockResolvedValue({ items: [reference] }),
     'vault.grant-list': vi.fn().mockResolvedValue({
-      items: [grant],
+      items: [{ ...grant, handsOutSecretValue: false, valueDisclosure: null }],
     }),
     'vault.secret-create': vi.fn().mockResolvedValue({ ...reference, material: SECRET }),
     'vault.secret-rotate': vi.fn().mockResolvedValue(reference),
-    'vault.secret-revoke': vi
-      .fn()
-      .mockResolvedValue({ ...reference, status: 'revoked', keptByTurns: [] }),
+    'vault.secret-revoke': vi.fn().mockResolvedValue({
+      ...reference,
+      status: 'revoked',
+      storedValueErased: true,
+      providerRevocationUrl: 'https://github.com/settings/tokens',
+      keptByTurns: emptyHolders,
+    }),
+    'vault.secret-emergency-revoke': vi.fn().mockResolvedValue({
+      ...reference,
+      status: 'revoked',
+      storedValueErased: true,
+      providerRevocationUrl: 'https://github.com/settings/tokens',
+      stoppedTurns: emptyHolders,
+      stillMayHave: emptyHolders,
+    }),
+    'vault.withdrawal-preview': vi.fn().mockResolvedValue(emptyPreview),
     'vault.grant-create': vi
       .fn()
       .mockResolvedValue({ grantId: 'grant_00000000-0000-7384-bb27-4e38ade00776' }),
-    'vault.grant-revoke': vi.fn().mockResolvedValue({ status: 'revoked', keptByTurns: [] }),
-    'vault.grant-narrow': vi.fn().mockResolvedValue({}),
+    'vault.grant-revoke': vi.fn().mockResolvedValue({
+      ...grant,
+      status: 'revoked',
+      keptByTurns: emptyHolders,
+    }),
+    'vault.grant-narrow': vi.fn().mockResolvedValue({
+      revokedGrant: { ...grant, status: 'revoked' },
+      grant,
+      keptByTurns: emptyHolders,
+    }),
   };
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = render(
@@ -226,8 +270,10 @@ describe('Vault secret administration', () => {
         referenceId: 'vault_00000000-0000-7665-b682-3d8ade3ac72a',
       })
     );
-    await userEvent.click(screen.getByRole('button', { name: 'Revoke credential' }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Withdraw' }));
+    const secretDialog = within(await screen.findByRole('dialog'));
+    await secretDialog.findByText(/0 Workers already have the value/);
+    await userEvent.click(secretDialog.getByRole('button', { name: 'Withdraw' }));
     await waitFor(() =>
       expect(operations['vault.secret-revoke']).toHaveBeenCalledWith({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -236,10 +282,11 @@ describe('Vault secret administration', () => {
     );
     await userEvent.click(
       await screen.findByRole('button', {
-        name: 'Revoke grant',
+        name: 'Withdraw grant',
       })
     );
-    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
+    const grantDialog = within(await screen.findByRole('dialog'));
+    await userEvent.click(grantDialog.getByRole('button', { name: 'Withdraw grant' }));
     await waitFor(() =>
       expect(operations['vault.grant-revoke']).toHaveBeenCalledWith({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -253,13 +300,150 @@ describe('Vault secret administration', () => {
     const turnId = 'tu_00000000-0000-7000-8000-000000000003';
     const threadId = 'th_00000000-0000-7000-8000-000000000002';
     operations['vault.grant-revoke'].mockResolvedValue({
+      ...grant,
       status: 'revoked',
-      keptByTurns: [{ threadId, turnId }],
+      keptByTurns: { turns: [{ threadId, turnId }], hiddenCount: 0, complete: true },
     });
-    await userEvent.click(await screen.findByRole('button', { name: 'Revoke grant' }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Withdraw grant' }));
+    const grantDialog = within(await screen.findByRole('dialog'));
+    await userEvent.click(grantDialog.getByRole('button', { name: 'Withdraw grant' }));
     expect(await screen.findByRole('status')).toHaveTextContent(
-      `keeps it until its Sandbox stops: Turn ${turnId} of Thread ${threadId}. If a Turn is still running, you can stop it. After the end of a Turn, OpenKit stops its Sandbox by itself when the Host is connected.`
+      `These Workers already have the value and keep it until their current Turn ends: Turn ${turnId} of Thread ${threadId}.`
+    );
+  });
+  it('shows the single grant disclosure on hand-out paths and hides it on gateway-only', async () => {
+    const { operations } = setup();
+    await screen.findByRole('button', { name: 'Create grant' });
+    expect(screen.queryByText(GRANT_VALUE_HANDOUT_DISCLOSURE)).toBeNull();
+    operations['vault.grant-list'].mockResolvedValueOnce({
+      items: [
+        {
+          ...grant,
+          allowedInjectionPaths: ['runtime-file'],
+          handsOutSecretValue: true,
+          valueDisclosure: GRANT_VALUE_HANDOUT_DISCLOSURE,
+        },
+      ],
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Refresh inventory' }));
+    expect(await screen.findByText(GRANT_VALUE_HANDOUT_DISCLOSURE)).toBeInTheDocument();
+  });
+  it('keeps emergency withdrawal enabled and never shows 0 Workers when preview fails or is incomplete', async () => {
+    const { operations } = setup();
+    operations['vault.withdrawal-preview'].mockRejectedValueOnce(new Error('Preview unavailable'));
+    await userEvent.click(await screen.findByRole('button', { name: 'Withdraw' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await dialog.findByText(/Could not load which Workers hold this credential/);
+    expect(dialog.queryByText(/0 Workers/)).toBeNull();
+    await userEvent.click(dialog.getByRole('button', { name: 'It may have leaked' }));
+    const emergencyButton = dialog.getByRole('button', {
+      name: /Emergency withdrawal \(Stops every Worker that holds the value now\)/,
+    });
+    expect(emergencyButton).toBeEnabled();
+    expect(dialog.queryByText(/Stops 0 Workers/)).toBeNull();
+    await userEvent.click(emergencyButton);
+    await waitFor(() =>
+      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith({
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        referenceId: reference.referenceId,
+      })
+    );
+    await userEvent.click(dialog.getByRole('button', { name: 'Done' }));
+
+    operations['vault.withdrawal-preview'].mockResolvedValueOnce({
+      ...emptyPreview,
+      workersWithValue: { turns: [], hiddenCount: 0, complete: false },
+    });
+    await userEvent.click(await screen.findByRole('button', { name: 'Withdraw' }));
+    const incompleteDialog = within(await screen.findByRole('dialog'));
+    await incompleteDialog.findByText(/list of Workers holding the value is incomplete/);
+    expect(incompleteDialog.queryByText(/0 Workers already have/)).toBeNull();
+    await userEvent.click(incompleteDialog.getByRole('button', { name: 'It may have leaked' }));
+    expect(
+      incompleteDialog.getByRole('button', {
+        name: /Emergency withdrawal \(Stops every Worker that holds the value now\)/,
+      })
+    ).toBeEnabled();
+  });
+  it('shows emergency withdrawal answer counts rather than preview counts after emergency withdrawal', async () => {
+    const { operations } = setup();
+    const previewTurn = {
+      threadId: 'th_00000000-0000-7000-8000-000000000010',
+      turnId: 'tu_00000000-0000-7000-8000-000000000011',
+    };
+    const actualStoppedTurn = {
+      threadId: 'th_00000000-0000-7000-8000-000000000020',
+      turnId: 'tu_00000000-0000-7000-8000-000000000021',
+    };
+    const actualRemainingTurn = {
+      threadId: 'th_00000000-0000-7000-8000-000000000030',
+      turnId: 'tu_00000000-0000-7000-8000-000000000031',
+    };
+    operations['vault.withdrawal-preview'].mockResolvedValue({
+      ...emptyPreview,
+      workersWithValue: { turns: [previewTurn], hiddenCount: 0, complete: true },
+    });
+    operations['vault.secret-emergency-revoke'].mockResolvedValue({
+      ...reference,
+      status: 'revoked',
+      storedValueErased: false,
+      providerRevocationUrl: 'https://github.com/settings/tokens',
+      stoppedTurns: { turns: [actualStoppedTurn], hiddenCount: 0, complete: true },
+      stillMayHave: { turns: [actualRemainingTurn], hiddenCount: 0, complete: true },
+    });
+    await userEvent.click(await screen.findByRole('button', { name: 'Withdraw' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await dialog.findByText(/1 Worker already has the value/);
+    await userEvent.click(dialog.getByRole('button', { name: 'It may have leaked' }));
+    await userEvent.click(
+      dialog.getByRole('button', { name: /Emergency withdrawal \(Stops 1 Worker now\)/ })
+    );
+    await dialog.findByText(/Emergency withdrawal result/);
+    expect(dialog.getByText(new RegExp(actualStoppedTurn.turnId))).toBeInTheDocument();
+    expect(dialog.getByText(new RegExp(actualRemainingTurn.turnId))).toBeInTheDocument();
+    expect(dialog.getByText(/The stored value is not erased yet/)).toBeInTheDocument();
+    expect(dialog.queryByText(new RegExp(previewTurn.turnId))).toBeNull();
+  });
+  it('refreshes remaining holders while open and never treats a refresh error as an empty list', async () => {
+    const { operations } = setup();
+    const remainingTurn = {
+      threadId: 'th_00000000-0000-7000-8000-000000000040',
+      turnId: 'tu_00000000-0000-7000-8000-000000000041',
+    };
+    operations['vault.withdrawal-preview']
+      .mockResolvedValueOnce({
+        ...emptyPreview,
+        workersWithValue: { turns: [remainingTurn], hiddenCount: 0, complete: true },
+      })
+      .mockRejectedValueOnce(new Error('Host poll error'))
+      .mockResolvedValueOnce({
+        ...emptyPreview,
+        status: 'revoked',
+        workersWithValue: emptyHolders,
+      });
+    operations['vault.secret-emergency-revoke'].mockResolvedValue({
+      ...reference,
+      status: 'revoked',
+      storedValueErased: true,
+      providerRevocationUrl: 'https://github.com/settings/tokens',
+      stoppedTurns: emptyHolders,
+      stillMayHave: { turns: [remainingTurn], hiddenCount: 0, complete: true },
+    });
+    await userEvent.click(await screen.findByRole('button', { name: 'Withdraw' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await dialog.findByText(/1 Worker already has the value/);
+    await userEvent.click(dialog.getByRole('button', { name: 'It may have leaked' }));
+    await userEvent.click(
+      dialog.getByRole('button', { name: /Emergency withdrawal \(Stops 1 Worker now\)/ })
+    );
+    await dialog.findByText(/Emergency withdrawal result/);
+    await userEvent.click(dialog.getByRole('button', { name: 'Done' }));
+    const region = await screen.findByRole('region', { name: 'Remaining credential holders' });
+    await within(region).findByText(/Could not refresh which Workers may still have this secret/);
+    expect(within(region).queryByText(/no Worker has it any more/)).toBeNull();
+    await waitFor(
+      () => expect(within(region).getByText(/no Worker has it any more/)).toBeInTheDocument(),
+      { timeout: 6_000 }
     );
   });
   it('sanitizes failures and refreshes without replaying a secret', async () => {
@@ -301,6 +485,266 @@ describe('Vault secret administration', () => {
     await waitFor(() => expect(operations['vault.grant-narrow']).toHaveBeenCalled());
     expect(operations['vault.grant-narrow'].mock.calls[0][0].constraints).not.toHaveProperty(
       'targetLaunchId'
+    );
+  });
+
+  // KH #1a: already-withdrawn secret still offers remaining-holders check and emergency withdrawal.
+  it('offers holder inspection and emergency withdrawal for a secret already withdrawn ordinarily', async () => {
+    const { operations } = setup();
+    operations['vault.reference-list'].mockResolvedValue({
+      items: [{ ...reference, status: 'revoked' }],
+    });
+    operations['vault.withdrawal-preview'].mockResolvedValue({
+      ...emptyPreview,
+      status: 'revoked',
+      workersWithValue: {
+        turns: [
+          {
+            threadId: 'th_00000000-0000-7000-8000-000000000051',
+            turnId: 'tu_00000000-0000-7000-8000-000000000052',
+          },
+        ],
+        hiddenCount: 0,
+        complete: true,
+      },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Refresh inventory' }));
+    const checkBtn = await screen.findByRole('button', {
+      name: /Check holders|Emergency withdrawal/i,
+    });
+    await userEvent.click(checkBtn);
+    const dialog = within(await screen.findByRole('dialog'));
+    await dialog.findByText(/tu_00000000-0000-7000-8000-000000000052/);
+    const emergencyBtn = dialog.getByRole('button', {
+      name: /Emergency withdrawal \(Stops 1 Worker now\)/,
+    });
+    expect(emergencyBtn).toBeEnabled();
+    await userEvent.click(emergencyBtn);
+    await waitFor(() =>
+      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith({
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        referenceId: reference.referenceId,
+      })
+    );
+  });
+
+  // KH #1b: two secrets with the same kind and version still allow withdrawal and emergency withdrawal.
+  it('allows withdrawal when two secrets share the same kind and version', async () => {
+    const { operations } = setup();
+    const secondRef = {
+      ...reference,
+      referenceId: 'vault_00000000-0000-7665-b682-3d8ade3ac72b',
+    };
+    operations['vault.reference-list'].mockResolvedValue({
+      items: [reference, secondRef],
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Refresh inventory' }));
+    const withdrawButtons = await screen.findAllByRole('button', { name: 'Withdraw' });
+    expect(withdrawButtons).toHaveLength(2);
+    await userEvent.click(withdrawButtons[1]!);
+    const dialog = within(await screen.findByRole('dialog'));
+    await dialog.findByText(/#2/);
+    await userEvent.click(dialog.getByRole('button', { name: 'It may have leaked' }));
+    await userEvent.click(
+      dialog.getByRole('button', { name: /Emergency withdrawal \(Stops 0 Workers now\)/ })
+    );
+    await waitFor(() =>
+      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith({
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        referenceId: secondRef.referenceId,
+      })
+    );
+  });
+
+  // KH #2: dialog shows withdrawal errors directly inside the dialog, distinguishing lost answer vs recovery_required.
+  it('shows lost answer and recovery_required errors directly inside the withdrawal dialog', async () => {
+    const { operations } = setup();
+    const { ApiCallError } = await import('@openkit/core-client');
+    operations['vault.secret-emergency-revoke']
+      .mockRejectedValueOnce(new Error('Network connection lost'))
+      .mockRejectedValueOnce(
+        new ApiCallError(
+          409,
+          'The credential is withdrawn, and no Worker gets it any more. A later step or the record of the withdrawal is missing.',
+          { code: 'recovery_required' }
+        )
+      );
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Withdraw' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await userEvent.click(dialog.getByRole('button', { name: 'It may have leaked' }));
+    const emergencyBtn = dialog.getByRole('button', {
+      name: /Emergency withdrawal \(Stops 0 Workers now\)/,
+    });
+    await userEvent.click(emergencyBtn);
+    await dialog.findByText(/answer from OpenKit was lost/i);
+
+    await userEvent.click(emergencyBtn);
+    await dialog.findByText(/withdrawn and no Worker gets it any more.*later step/i);
+  });
+
+  // A 403 preview refusal tells the user access is denied instead of inviting withdrawal.
+  it('shows access denied instead of inviting withdrawal when preview returns 403', async () => {
+    const { operations } = setup();
+    const { ApiCallError } = await import('@openkit/core-client');
+    operations['vault.withdrawal-preview'].mockRejectedValue(
+      new ApiCallError(403, 'Access denied.', { code: 'forbidden' })
+    );
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Withdraw' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await dialog.findByText(/Access denied.*permission to inspect holders or withdraw/i);
+    expect(dialog.queryByText(/You can still withdraw or use emergency withdrawal/i)).toBeNull();
+  });
+
+  // KH #4 & KH #6: incomplete stop wish does not promise OpenKit goes on stopping; files warning only shown when true.
+  it('hides the files warning when hasUncollectedOrActiveValueHolders is false and asks to retry when stillMayHave is incomplete', async () => {
+    const { operations } = setup();
+    operations['vault.secret-emergency-revoke'].mockResolvedValue({
+      ...reference,
+      status: 'revoked',
+      storedValueErased: true,
+      providerRevocationUrl: 'https://github.com/settings/tokens',
+      stoppedTurns: emptyHolders,
+      stillMayHave: { turns: [], hiddenCount: 0, complete: false },
+    });
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Withdraw' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await dialog.findByText(/0 Workers already have the value/);
+    expect(dialog.queryByText(/If OpenKit has not taken the files/)).toBeNull();
+
+    await userEvent.click(dialog.getByRole('button', { name: 'It may have leaked' }));
+    await userEvent.click(
+      dialog.getByRole('button', { name: /Emergency withdrawal \(Stops 0 Workers now\)/ })
+    );
+    await dialog.findByText(/Emergency withdrawal result/);
+    expect(dialog.getByText(/Send the emergency withdrawal request again/i)).toBeInTheDocument();
+    expect(dialog.queryByText(/OpenKit goes on stopping them/i)).toBeNull();
+  });
+
+  // KH #1c: locked Vault still permits inspecting holders and ordinary/emergency withdrawal.
+  it('permits withdrawal and emergency withdrawal while the Vault is locked', async () => {
+    const operations = {
+      'workspace.resources': vi.fn().mockResolvedValue({
+        agents: [{ id: 'agent_review', name: 'Reviewer', status: 'enabled' }],
+      }),
+      'vault.reference-list': vi.fn().mockResolvedValue({ items: [reference] }),
+      'vault.grant-list': vi.fn().mockResolvedValue({
+        items: [{ ...grant, handsOutSecretValue: false, valueDisclosure: null }],
+      }),
+      'vault.withdrawal-preview': vi.fn().mockResolvedValue(emptyPreview),
+      'vault.secret-emergency-revoke': vi.fn().mockResolvedValue({
+        ...reference,
+        status: 'revoked',
+        storedValueErased: false,
+        providerRevocationUrl: 'https://github.com/settings/tokens',
+        stoppedTurns: emptyHolders,
+        stillMayHave: emptyHolders,
+      }),
+    };
+    const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={cache}>
+        <CoreClientProvider
+          client={{ core: { meta: async () => ({}) }, operations } as unknown as CoreClient}
+        >
+          <VaultSecretsPanel workspaceId="ws_00000000-0000-7000-8000-000000000001" vaultLocked />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    expect(await screen.findByText(/The Vault is locked/i)).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Rotate' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Create grant' })).toBeDisabled();
+    const withdrawBtn = screen.getByRole('button', { name: 'Withdraw' });
+    expect(withdrawBtn).toBeEnabled();
+    await userEvent.click(withdrawBtn);
+    const dialog = within(await screen.findByRole('dialog'));
+    await userEvent.click(dialog.getByRole('button', { name: 'It may have leaked' }));
+    expect(dialog.queryByRole('button', { name: 'Replace the value instead' })).toBeNull();
+    await userEvent.click(
+      dialog.getByRole('button', { name: /Emergency withdrawal \(Stops 0 Workers now\)/ })
+    );
+    await waitFor(() =>
+      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith({
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        referenceId: reference.referenceId,
+      })
+    );
+  });
+
+  // KH #1d: Workspace owner without server-admin rights can withdraw and emergency-withdraw on VaultScreen.
+  it('offers ordinary and emergency withdrawal on the Workspace Vault screen for Workspace owners', async () => {
+    const wsId = 'ws_00000000-0000-7000-8000-000000000001';
+    const operations = {
+      'workspace.list': vi.fn().mockResolvedValue({
+        items: [
+          {
+            workspace: {
+              id: wsId,
+              name: 'Team Workspace',
+              kind: 'general',
+              status: 'active',
+              counts: { threadCount: 0, artifactCount: 0, knowledgeEntryCount: 0 },
+              createdAt: '2026-12-25T00:00:00.000Z',
+              updatedAt: '2026-12-25T00:00:00.000Z',
+            },
+            membershipStatus: 'active',
+            accessCause: 'membership',
+            role: 'owner',
+          },
+        ],
+      }),
+      'vault.reference-list': vi.fn().mockResolvedValue({ workspaceId: wsId, items: [reference] }),
+      'vault.grant-list': vi.fn().mockResolvedValue({
+        workspaceId: wsId,
+        items: [
+          {
+            ...grant,
+            subjectSummary: 'Reviewer',
+            handsOutSecretValue: false,
+            valueDisclosure: null,
+          },
+        ],
+      }),
+      'vault.use-list': vi.fn().mockResolvedValue({ workspaceId: wsId, vaultUseRecords: [] }),
+      'vault.injection-plan-list': vi.fn().mockResolvedValue({ workspaceId: wsId, items: [] }),
+      'vault.injection-receipt-list': vi.fn().mockResolvedValue({ workspaceId: wsId, items: [] }),
+      'vault.grant-request-list': vi.fn().mockResolvedValue({ workspaceId: wsId, items: [] }),
+      'vault.withdrawal-preview': vi.fn().mockResolvedValue(emptyPreview),
+      'vault.secret-emergency-revoke': vi.fn().mockResolvedValue({
+        ...reference,
+        status: 'revoked',
+        storedValueErased: true,
+        providerRevocationUrl: 'https://github.com/settings/tokens',
+        stoppedTurns: emptyHolders,
+        stillMayHave: emptyHolders,
+      }),
+    };
+    const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={cache}>
+        <CoreClientProvider
+          client={{ core: { meta: async () => ({}) }, operations } as unknown as CoreClient}
+        >
+          <VaultScreen />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    const refs = await screen.findByRole('region', { name: 'References' });
+    await userEvent.click(within(refs).getByRole('button', { name: 'Records' }));
+    const withdrawBtn = await within(refs).findByRole('button', { name: 'Withdraw' });
+    await userEvent.click(withdrawBtn);
+    const dialog = within(await screen.findByRole('dialog'));
+    await userEvent.click(dialog.getByRole('button', { name: 'It may have leaked' }));
+    await userEvent.click(
+      dialog.getByRole('button', { name: /Emergency withdrawal \(Stops 0 Workers now\)/ })
+    );
+    await waitFor(() =>
+      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith({
+        workspaceId: wsId,
+        referenceId: reference.referenceId,
+      })
     );
   });
 });

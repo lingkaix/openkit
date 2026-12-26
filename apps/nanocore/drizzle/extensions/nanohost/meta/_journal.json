@@ -33,8 +33,15 @@
     {
       "idx": 4,
       "version": "6",
-      "when": 1798372800000,
-      "tag": "0004_rename_last_used_entry",
+      "when": 1798300000000,
+      "tag": "0004_drop_unused_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1798390001000,
+      "tag": "0005_rename_last_used_entry",
       "breakpoints": true
     }
   ]

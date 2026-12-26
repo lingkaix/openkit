@@ -51,11 +51,15 @@ describe('storage layout report', () => {
       expect(report.workspaces[0]?.workspaceId).toBe(workspaceId);
       expect(report.workspaces[0]?.workspaceDb.appliedMigrations).toEqual([
         'workspace_0000_baseline',
+        'workspace_0001_scope_owner_guards_and_drop_unused',
+        'workspace_0002_vault_use_stop_requested_at',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
-        'core_0001_drop_discord_and_notifications',
-        'core_0002_rename_last_used_entry',
+        'core_0001_scope_owner_guards',
+        'core_0002_vault_use_stop_requested_at',
+        'core_0003_drop_discord_and_notifications',
+        'core_0004_rename_last_used_entry',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(workspace.sqlite.serialize().equals(before)).toBe(true);
@@ -84,8 +88,10 @@ describe('storage layout report', () => {
       expect(report.serverDb.exists).toBe(true);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
-        'core_0001_drop_discord_and_notifications',
-        'core_0002_rename_last_used_entry',
+        'core_0001_scope_owner_guards',
+        'core_0002_vault_use_stop_requested_at',
+        'core_0003_drop_discord_and_notifications',
+        'core_0004_rename_last_used_entry',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([
@@ -93,7 +99,7 @@ describe('storage layout report', () => {
             userId: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
             userDb: expect.objectContaining({
               exists: true,
-              appliedMigrations: ['user_0000_baseline'],
+              appliedMigrations: ['user_0000_baseline', 'user_0001_scope_owner_guards'],
             }),
           },
         ])
@@ -104,7 +110,11 @@ describe('storage layout report', () => {
           workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
           workspaceDb: expect.objectContaining({
             exists: true,
-            appliedMigrations: ['workspace_0000_baseline'],
+            appliedMigrations: [
+              'workspace_0000_baseline',
+              'workspace_0001_scope_owner_guards_and_drop_unused',
+              'workspace_0002_vault_use_stop_requested_at',
+            ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),
         },

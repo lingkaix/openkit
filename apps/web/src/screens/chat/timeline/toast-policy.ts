@@ -1,3 +1,4 @@
+import type { AttentionListRow } from '@openkit/app-api-schemas';
 import { fillCopy } from './copy';
 import { timelineNotices } from './notices';
 
@@ -26,7 +27,7 @@ const RESPOND_ACTIONS = new Set([
   'withdraw_request',
 ]);
 
-export type PolicyEvent = 'decision' | 'failure' | 'completion' | 'handoff' | 'ignore';
+export type PolicyEvent = 'decision' | 'failure' | 'recovery' | 'completion' | 'handoff' | 'ignore';
 
 /** One attention row, already classified, plus the facts the reads actually carry. */
 export interface PolicyRow {
@@ -106,15 +107,19 @@ export function emptyToastSession(): ToastSession {
   };
 }
 
-/** Object toasted once per tab. An approval uses the request id so a later blocking change is the same object. */
-export function attentionObjectId(row: {
-  id: string;
-  source: { type: string; approvalRequestId?: string };
-}): string {
-  if (row.source.type === 'approval' && row.source.approvalRequestId) {
-    return row.source.approvalRequestId;
-  }
+/** Identity must survive a lost audience so the same notice can be removed on denial. */
+export function attentionObjectId(row: AttentionListRow): string {
+  const { source } = row;
+  if (source.type === 'approval') return source.approvalRequestId;
+  if (source.type === 'execution_attempt') return `attempt-recovery:${source.attemptId}`;
+  // A failed Turn shares its key with the outcome stream in either arrival order.
+  const turnId = row.turnId ?? ('turnId' in source ? source.turnId : undefined);
+  if (turnId && isFailureRow(row.kind)) return `turn-failure:${turnId}`;
   return row.id;
+}
+
+function isFailureRow(kind: string): boolean {
+  return kind === 'blocked_turn' || kind === 'checkpoint_recovery';
 }
 
 /**
@@ -140,11 +145,12 @@ export function classifyAttentionEvent(
   ) {
     return 'decision';
   }
-  const failed = row.kind === 'blocked_turn' || row.kind === 'checkpoint_recovery';
-  const unknownOutcome =
-    row.source.type === 'execution_attempt' && row.source.disposition === 'unknown';
-  if ((failed || unknownOutcome) && facts.viewerWaitsOn === true) return 'failure';
-  return 'ignore';
+  if (facts.viewerWaitsOn !== true) return 'ignore';
+  // An execution attempt is not a Turn outcome, even when its row is a blocked_turn.
+  if (row.source.type === 'execution_attempt') {
+    return row.source.disposition === 'unknown' ? 'recovery' : 'ignore';
+  }
+  return isFailureRow(row.kind) ? 'failure' : 'ignore';
 }
 
 export function attentionAgeLabel(ageSeconds: number | undefined): string | null {
@@ -155,10 +161,13 @@ export function attentionAgeLabel(ageSeconds: number | undefined): string | null
   return `${Math.floor(minutes / 60)} h ago`;
 }
 
+function requiresWaitingViewer(event: PolicyEvent): boolean {
+  return event === 'failure' || event === 'completion' || event === 'recovery';
+}
+
 function canShow(row: PolicyRow, viewingThreadId: string | null): boolean {
   if (row.event === 'ignore') return false;
-  if ((row.event === 'failure' || row.event === 'completion') && row.viewerWaitsOn !== true)
-    return false;
+  if (requiresWaitingViewer(row.event) && row.viewerWaitsOn !== true) return false;
   if (row.event === 'handoff' && row.viewerCaused !== true) return false;
   if (row.audience !== 'open') return false;
   if (!row.href) return false;
@@ -168,7 +177,7 @@ function canShow(row: PolicyRow, viewingThreadId: string | null): boolean {
 }
 
 function isFresh(row: PolicyRow, seen: ReadonlyMap<string, boolean>): boolean {
-  if (row.live === true) return !seen.has(row.objectId);
+  if (row.live === true || row.event === 'recovery') return !seen.has(row.objectId);
   const previous = seen.get(row.id);
   if (row.event === 'decision') {
     if (previous === undefined) return row.blocking;
@@ -356,7 +365,8 @@ function rememberSeen(
   const next = new Map(seen);
   for (const row of rows) {
     next.set(row.id, row.blocking);
-    if (row.live === true) next.set(row.objectId, row.blocking);
+    // A previously accepted attempt can later require recovery under the same row id.
+    if (row.live === true || row.event === 'recovery') next.set(row.objectId, row.blocking);
   }
   return next;
 }
@@ -376,7 +386,7 @@ export function stepToastPolicy(session: ToastSession, input: ToastPolicyInput):
   const baseToasted = new Set(session.toastedObjectIds);
   for (const row of input.rows) {
     if (
-      (row.event === 'failure' || row.event === 'completion') &&
+      requiresWaitingViewer(row.event) &&
       row.threadId &&
       row.threadId === input.viewingThreadId
     ) {

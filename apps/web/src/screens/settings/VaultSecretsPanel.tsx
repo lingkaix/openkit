@@ -1,7 +1,6 @@
 import {
   NarrowWorkspaceVaultGrantRequestSchema,
   type OperationInput,
-  type OperationOutput,
 } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -9,6 +8,14 @@ import { useEffect, useRef, useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { Button, Card, InlineAlert, Picker, TextField } from '../../primitives';
 import { redactSecretShapedText } from './secret-safe';
+import {
+  formatOrdinaryWithdrawalStatus,
+  holdersEmptyAndComplete,
+  VaultRemainingHoldersBanner,
+  VaultWithdrawalDialog,
+  type VaultWithdrawalTarget,
+  type WatchedVaultHolders,
+} from './VaultWithdrawalDialog';
 import {
   referenceChoices,
   useVaultAgents,
@@ -25,17 +32,17 @@ function safeError(error: unknown) {
   );
 }
 
-/** Says which Workers keep a withdrawn credential. A withdrawal that left none needs no sentence. */
-function keptCredential({
-  keptByTurns,
-}: OperationOutput<'vault.grant-revoke' | 'vault.secret-revoke'>) {
-  if (keptByTurns.length === 0) return null;
-  const turns = keptByTurns.map(({ threadId, turnId }) => `Turn ${turnId} of Thread ${threadId}`);
-  return `Withdrawn. A Worker that already got the credential from a credential program keeps it until its Sandbox stops: ${turns.join(', ')}. If a Turn is still running, you can stop it. After the end of a Turn, OpenKit stops its Sandbox by itself when the Host is connected.`;
-}
+const ROTATION_FILES_NOTICE =
+  'If OpenKit has not taken the files of Workers that had the earlier value, because it restarted or because the secret stands in one of them, no Worker starts in their directories again and the files there are not published. To save this work, wait until these Workers have ended and their files are here.';
 
 /** Administer selected-workspace secrets; material never enters query or mutation variables. */
-export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: string }) {
+export function VaultSecretsPanel({
+  workspaceId,
+  vaultLocked = false,
+}: {
+  readonly workspaceId: string;
+  readonly vaultLocked?: boolean;
+}) {
   const client = useCoreClient();
   const { failed: disconnected } = useConnection();
   const [visibility, setVisibility] = useState<'gateway-only' | 'runtime-env' | 'runtime-file'>(
@@ -51,12 +58,16 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
   >('');
   const [grantExpiry, setGrantExpiry] = useState('');
   const [grantStatus, setGrantStatus] = useState<string | null>(null);
+  const [withdrawTarget, setWithdrawTarget] = useState<VaultWithdrawalTarget | null>(null);
+  const [watchedHolders, setWatchedHolders] = useState<WatchedVaultHolders | null>(null);
+
   const constraints: OperationInput<'vault.grant-narrow'>['constraints'] = {
     ...(targetAgentId.trim() ? { targetAgentId: targetAgentId.trim() } : {}),
     ...(targetCapabilityId ? { targetCapabilityId } : {}),
     ...(grantExpiry.trim() ? { expiresAt: grantExpiry.trim() } : {}),
   };
   const hold = useRef<string | null>(null);
+
   const inventory = useQuery({
     staleTime: 0,
     queryKey: ['settings', 'vault-secrets', workspaceId],
@@ -112,13 +123,14 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
     },
     retry: false,
   });
+
   const mutation = useMutation({
     mutationKey: ['vault-admin-secret', workspaceId],
     mutationFn: async (input: {
       action: 'save' | 'revoke' | 'grant' | 'revoke-grant' | 'narrow-grant';
       id?: string;
       constraints?: OperationInput<'vault.grant-narrow'>['constraints'];
-    }) => {
+    }): Promise<string | null> => {
       const secret = hold.current;
       hold.current = null;
       try {
@@ -136,35 +148,43 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
               secretKind,
               material: secret,
             });
-        } else if (input.action === 'grant')
+          return null;
+        }
+        if (input.action === 'grant') {
           await client.operations['vault.grant-create']({
             workspaceId,
             referenceId: input.id!,
             ...(visibility === 'gateway-only' ? {} : { injectionPath: visibility }),
             ...input.constraints,
           });
-        else if (input.action === 'narrow-grant')
-          await client.operations['vault.grant-narrow']({
+          return null;
+        }
+        if (input.action === 'narrow-grant') {
+          const result = await client.operations['vault.grant-narrow']({
             workspaceId,
             grantId: input.id!,
             constraints: input.constraints ?? {},
           });
-        else if (input.action === 'revoke-grant')
-          return keptCredential(
-            await client.operations['vault.grant-revoke']({
-              workspaceId,
-              grantId: input.id!,
-            })
-          );
-        else
-          return keptCredential(
-            await client.operations['vault.secret-revoke']({
-              workspaceId,
-              referenceId: input.id!,
-            })
-          );
-        // Discard the other mutation responses: only a fresh, whitelisted inventory enters the cache.
-        return null;
+          const hasHolders = result?.keptByTurns && !holdersEmptyAndComplete(result.keptByTurns);
+          return hasHolders
+            ? formatOrdinaryWithdrawalStatus(
+                result,
+                'Grant replaced. An authorized operator must configure delivery separately.'
+              )
+            : 'Grant replaced. An authorized operator must configure delivery separately.';
+        }
+        if (input.action === 'revoke-grant') {
+          const result = await client.operations['vault.grant-revoke']({
+            workspaceId,
+            grantId: input.id!,
+          });
+          return formatOrdinaryWithdrawalStatus(result);
+        }
+        const result = await client.operations['vault.secret-revoke']({
+          workspaceId,
+          referenceId: input.id!,
+        });
+        return formatOrdinaryWithdrawalStatus(result);
       } catch (error) {
         throw safeError(error);
       }
@@ -173,17 +193,13 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
     onMutate: () => {
       setGrantStatus(null);
     },
-    onSuccess: async (kept, input) => {
+    onSuccess: async (message, input) => {
       setRotating(null);
-      setGrantStatus(kept);
+      setGrantStatus(message);
       if (input.action === 'grant' || input.action === 'narrow-grant') {
         setTargetAgentId('');
         setTargetCapabilityId('');
         setGrantExpiry('');
-        if (input.action === 'narrow-grant')
-          setGrantStatus(
-            'Grant replaced. An authorized operator must configure delivery separately.'
-          );
       }
       await inventory.refetch();
       await queryClient.invalidateQueries({ queryKey: ['settings', 'vault', workspaceId] });
@@ -193,6 +209,7 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
       setMaterial('');
     },
   });
+
   useEffect(
     () => () => {
       hold.current = null;
@@ -208,6 +225,7 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
       setMaterial('');
     }
   }, [denied, inventory.isError, disconnected]);
+
   const agents = useVaultAgents(workspaceId);
   const chosenAgent = agents.choices.find((item) => item.id === targetAgentId);
   const grantBlocked = !!targetAgentId && !chosenAgent;
@@ -225,17 +243,21 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
   const busy = inventory.isFetching || mutation.isPending;
   const disabled =
     disconnected || !inventory.isFetchedAfterMount || busy || inventory.isError || mutation.isError;
+  const materialDisabled = disabled || vaultLocked;
+
   /** Refresh metadata without replaying a mutation or retaining a secret draft. */
   function refresh() {
     hold.current = null;
     setMaterial('');
     setRotating(null);
+    setWithdrawTarget(null);
     mutation.reset();
     void inventory.refetch();
   }
+
   /** Validate before mutation retention; Core Client validation occurs after that cache boundary. */
   function submitGrant(action: 'grant' | 'narrow-grant', id: string) {
-    if (disabled || grantBlocked) return;
+    if (materialDisabled || grantBlocked) return;
     const parsed = NarrowWorkspaceVaultGrantRequestSchema.shape.constraints.safeParse(constraints);
     if (!parsed.success) {
       hold.current = null;
@@ -248,6 +270,7 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
     }
     mutation.mutate({ action, id, constraints: parsed.data });
   }
+
   if (denied)
     return (
       <Card>
@@ -255,22 +278,31 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
         <Button onPress={refresh}>Refresh inventory</Button>
       </Card>
     );
+
   return (
     <Card className="flex flex-col gap-4">
       <h2 className="text-lg font-heading text-fg">Workspace secrets</h2>
       <p className="text-sm text-fg-muted">
-        Manage secrets for the selected Workspace. Revoking a secret destroys its stored values and
-        revokes its grants.
+        Manage secrets for the selected Workspace. Ordinary withdrawal stops giving the credential
+        out without stopping running Workers; emergency withdrawal also stops Workers that hold the
+        value.
       </p>
+      {vaultLocked ? (
+        <p className="text-sm text-fg-muted" role="status">
+          The Vault is locked. You can still inspect holders and withdraw secrets or grants; unlock
+          the Vault to add, replace, or grant secrets.
+        </p>
+      ) : null}
       {inventory.isError || mutation.isError ? (
         <InlineAlert message="Vault request failed. Refresh inventory before a new request." />
       ) : null}
       {grantStatus ? <p role="status">{grantStatus}</p> : null}
+      <VaultRemainingHoldersBanner workspaceId={workspaceId} watched={watchedHolders} />
       <TextField
         label="Secret kind"
         value={secretKind}
         onChange={setSecretKind}
-        isDisabled={disabled || rotating !== null}
+        isDisabled={materialDisabled || rotating !== null}
       />
       <TextField
         label="Secret value"
@@ -278,14 +310,14 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
         autoComplete="off"
         value={material}
         onChange={setMaterial}
-        isDisabled={disabled}
+        isDisabled={materialDisabled}
       />
       {rotating ? <p>Replacing {current?.label ?? 'an unavailable credential'}</p> : null}
       <VaultAction
-        key={JSON.stringify([rotating, current?.label, inventory.dataUpdatedAt])}
+        key={JSON.stringify([rotating, current?.label, inventory.dataUpdatedAt, vaultLocked])}
         label={rotating ? 'Save replacement' : 'Add secret'}
         disabled={
-          disabled ||
+          materialDisabled ||
           !material ||
           material.length > 65536 ||
           (rotating
@@ -294,16 +326,19 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
               redactSecretShapedText(secretKind) !== secretKind)
         }
         onConfirm={() => {
-          if (disabled || !material || (rotating && !current)) return;
+          if (materialDisabled || !material || (rotating && !current)) return;
           hold.current = material;
           setMaterial('');
           mutation.mutate({ action: 'save', ...(rotating ? { id: rotating } : {}) });
         }}
       >
         {rotating ? (
-          <p>
-            {current?.label} will be replaced. {count} active grants refer to this credential.
-          </p>
+          <>
+            <p>
+              {current?.label} will be replaced. {count} active grants refer to this credential.
+            </p>
+            <p>{ROTATION_FILES_NOTICE}</p>
+          </>
         ) : (
           <p>Store {secretKind} in this Workspace. This does not grant access.</p>
         )}
@@ -334,12 +369,12 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
         agents={agents}
         value={targetAgentId}
         onChange={setTargetAgentId}
-        disabled={disabled}
+        disabled={materialDisabled}
       />
       <Picker
         label="New grant delivery"
         selectedKey={visibility}
-        isDisabled={disabled}
+        isDisabled={materialDisabled}
         items={[
           { id: 'gateway-only', label: 'Gateway only' },
           { id: 'runtime-env', label: 'Worker environment (GitHub token only)' },
@@ -356,7 +391,7 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
         onSelectionChange={(key) =>
           setTargetCapabilityId(key === 'mcp.list-tools' || key === 'mcp.call-tool' ? key : '')
         }
-        isDisabled={disabled || visibility !== 'gateway-only'}
+        isDisabled={materialDisabled || visibility !== 'gateway-only'}
         items={[
           { id: 'unchanged', label: 'No new capability restriction' },
           { id: 'mcp.list-tools', label: 'MCP tool discovery only' },
@@ -367,16 +402,22 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
         label="Grant expiry (UTC)"
         value={grantExpiry}
         onChange={setGrantExpiry}
-        isDisabled={disabled}
+        isDisabled={materialDisabled}
       />
       {inventory.data && !inventory.isError ? (
         <VaultInventory
-          key={JSON.stringify([inventory.dataUpdatedAt, visibility, chosenAgent?.label])}
+          key={JSON.stringify([
+            inventory.dataUpdatedAt,
+            visibility,
+            chosenAgent?.label,
+            vaultLocked,
+          ])}
           delivery={visibility}
           references={inventory.data.references}
           grants={inventory.data.grants}
           agents={agents}
           disabled={disabled}
+          vaultLocked={vaultLocked}
           grantBlocked={grantBlocked}
           restrictions={restrictions}
           restricting={Object.keys(constraints).length > 0}
@@ -388,8 +429,25 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
           onGrant={(id) => submitGrant('grant', id)}
           onNarrow={(id) => submitGrant('narrow-grant', id)}
           onRevokeGrant={(id) => mutation.mutate({ action: 'revoke-grant', id })}
+          onRequestWithdraw={(target) => setWithdrawTarget(target)}
         />
       ) : null}
+
+      <VaultWithdrawalDialog
+        workspaceId={workspaceId}
+        target={withdrawTarget}
+        canRotate={!vaultLocked}
+        onClose={() => setWithdrawTarget(null)}
+        onRotate={(id) => {
+          setMaterial('');
+          setRotating(id);
+        }}
+        onOrdinaryComplete={(message) => setGrantStatus(message)}
+        onWatchedHoldersChange={(watched) => setWatchedHolders(watched)}
+        onInventoryChanged={async () => {
+          await inventory.refetch();
+        }}
+      />
     </Card>
   );
 }
