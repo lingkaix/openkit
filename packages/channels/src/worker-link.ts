@@ -4,13 +4,14 @@ import type { Connection } from './records.js';
 
 export type Command =
   | { op: 'authenticate'; key: string }
-  | { op: 'request'; key: string; frame: Uint8Array }
+  | { op: 'request'; id: number; key: string; frame: Uint8Array }
   | {
       op: 'manage';
       name: keyof ManagementCalls;
       input: ManagementCalls[keyof ManagementCalls]['input'];
     };
 
+export type Cancel = { op: 'cancel'; id: number };
 export type ConnectionIdentity = Omit<Connection, 'keyHash'>;
 export type CoreCall = { op: 'allowed'; connection: ConnectionIdentity } | { op: 'reconcile' };
 export type Call<T> = T & { reply: MessagePort };
@@ -33,9 +34,13 @@ export function ask<T>(
       if (result) resolve(result.value);
       else reject(new Error('Channel worker could not confirm the operation.'));
     };
-    const fail = () => finish(null);
+    const fail = () => {
+      // Order cancellation before the caller's next command. The reply port can close later.
+      if (message.op === 'request')
+        target.postMessage({ op: 'cancel', id: message.id } satisfies Cancel);
+      finish(null);
+    };
     const timer = setTimeout(fail, timeout);
-    // Closing this exchange's reply port also ends its wait in the worker.
     signal?.addEventListener('abort', fail, { once: true });
     port1.once('close', fail);
     port1.once('message', finish);

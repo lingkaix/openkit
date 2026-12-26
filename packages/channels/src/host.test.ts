@@ -225,6 +225,82 @@ it('refuses a key replaced during the owner check and never releases a cancelled
   }
 });
 
+it.each(['poll', 'offer'])(
+  'orders cancellation before the very next %s on the same session',
+  async (first) => {
+    const allowed = vi.fn(async () => true);
+    const host = createHost(root(), { reconcile: async () => {}, allowed });
+    try {
+      const { connection, key } = await host.manage('connection-add', add);
+      if (!key) throw new Error('Expected an own key');
+      const session = randomUUID();
+      const observed = async () =>
+        (await host.manage('list', { user: 'person' })).connections[0]?.lastRequestAt;
+      expect(await host.request(key, start(session, false))).toHaveProperty('result');
+      const before = await observed();
+      await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(Date.parse(before ?? '')));
+      const request = new AbortController();
+      const abandoned = host.request(key, poll(session), request.signal);
+      await vi.waitFor(async () => expect(await observed()).not.toBe(before));
+      request.abort();
+      await expect(abandoned).rejects.toThrow();
+      // No timer or round trip between cancellation and the first new command.
+      allowed.mockClear();
+      const pending = first === 'poll' ? host.request(key, poll(session)) : undefined;
+      await host.manage('open', {
+        owner: 'person',
+        connection,
+        place: 'destination',
+        inside: { kind: 'inbox', workspaces: null },
+      });
+      if (!pending) expect(allowed).not.toHaveBeenCalled();
+      const answer = await (pending ?? host.request(key, poll(session)));
+      const send =
+        answer && 'result' in answer && 'send' in answer.result ? answer.result.send : null;
+      expect(send?.number).toBe(1);
+      expect(allowed).toHaveBeenCalledTimes(2); // Authentication and release, both for the replacement.
+    } finally {
+      await host.close();
+    }
+  }
+);
+
+it('repeats the same send immediately after cancelling a held repeat', async () => {
+  const allowed = vi.fn(async () => true);
+  const host = createHost(root(), { reconcile: async () => {}, allowed });
+  let resume!: (value: boolean) => void;
+  const held = new Promise<boolean>((resolve) => {
+    resume = resolve;
+  });
+  try {
+    const { connection, key } = await host.manage('connection-add', add);
+    if (!key) throw new Error('Expected an own key');
+    const session = randomUUID();
+    expect(await host.request(key, start(session, false))).toHaveProperty('result');
+    await host.manage('open', {
+      owner: 'person',
+      connection,
+      place: 'destination',
+      inside: { kind: 'inbox', workspaces: null },
+    });
+    const next = (signal?: AbortSignal) => host.request(key, poll(session), signal);
+    const initial = await next();
+    expect(
+      initial && 'result' in initial && 'send' in initial.result && initial.result.send?.number
+    ).toBe(1);
+    allowed.mockClear().mockResolvedValueOnce(true).mockReturnValueOnce(held);
+    const request = new AbortController();
+    const repeat = next(request.signal);
+    await vi.waitFor(() => expect(allowed).toHaveBeenCalledTimes(2));
+    request.abort();
+    await expect(repeat).rejects.toThrow();
+    expect(JSON.stringify(await next()) === JSON.stringify(initial)).toBe(true);
+  } finally {
+    resume(true);
+    await host.close();
+  }
+});
+
 /** A real idle worker holds the request for 25 seconds, inside the program's 30-second budget. */
 async function idlePoll(host: ReturnType<typeof createChannelHost>, key: string, session: string) {
   const started = performance.now();

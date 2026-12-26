@@ -14,6 +14,7 @@ interface Core {
 export function createChannelHost(dataRoot: string, core: Core) {
   const directory = join(dataRoot, 'server', 'extensions', 'channels');
   let worker: Worker | undefined;
+  let requestId = 0;
   let closed = false;
   function start() {
     if (closed) throw new Error('Channel worker unavailable.');
@@ -75,7 +76,7 @@ export function createChannelHost(dataRoot: string, core: Core) {
       const bytes = Uint8Array.from(frame.subarray(0, CHANNEL_FRAME_BYTES + 1));
       return ask<ChannelResponse | null>(
         live,
-        { op: 'request', key, frame: bytes },
+        { op: 'request', id: ++requestId, key, frame: bytes },
         30_000,
         signal
       );

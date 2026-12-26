@@ -8,7 +8,7 @@ import { Outgoing } from './outgoing.js';
 import { ProgramRuntime } from './program-runtime.js';
 import type { Connection } from './records.js';
 import { Sessions } from './sessions.js';
-import { answer, ask, type Call, type Command } from './worker-link.js';
+import { answer, ask, type Call, type Cancel, type Command } from './worker-link.js';
 
 if (!parentPort || typeof workerData !== 'string') throw new Error('Missing Channel worker owner');
 const core = parentPort;
@@ -112,15 +112,25 @@ const runtime = new ProgramRuntime(
   allowed
 );
 
-core.on('message', (command: Call<Command>) => {
+const requests = new Map<number, AbortController>();
+core.on('message', (command: Call<Command> | Cancel) => {
+  if (command.op === 'cancel') {
+    requests.get(command.id)?.abort();
+    return;
+  }
   void answer(command.reply, async () => {
     switch (command.op) {
       case 'authenticate':
         return (await runtime.authenticate(command.key)) !== null;
       case 'request': {
         const request = new AbortController();
+        requests.set(command.id, request);
         command.reply.once('close', () => request.abort());
-        return runtime.request(command.key, command.frame, request.signal);
+        try {
+          return await runtime.request(command.key, command.frame, request.signal);
+        } finally {
+          requests.delete(command.id);
+        }
       }
       case 'manage':
         return runtime.manage(command.name, command.input);

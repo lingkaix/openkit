@@ -11,7 +11,7 @@ NanoCore is the Core server of OpenKit. It keeps every durable record, decides w
 - NanoCore starts no container. [NanoHost](../nanohost/README.md) runs the Sandboxes, and the [Worker Shim](../../packages/worker-shim/README.md) runs inside them.
 - The records of the Data Root are the source of truth. An index, a dashboard or a log is not.
 - [Identity](src/auth/README.md) checks Token ownership and scope. A Channel binding does not let an outside program authenticate to the App API.
-- [Channels](src/composition/channel-program.ts) connects the App management operations and `POST /api/channels/program` to one [extension worker](../../packages/channels/README.md). The program address checks a connection key before reading a frame. Core checks the holder and the `channel` switch again before handing out a reply. A client disconnect or the 29-second HTTP deadline closes the request's reply port so a waiting `next` cannot occupy the session after the request ends.
+- [Channels](src/composition/channel-program.ts) connects the App management operations and `POST /api/channels/program` to one [extension worker](../../packages/channels/README.md). The program address checks a connection key before reading a frame. Core checks the holder and the `channel` switch again before handing out a reply. A client disconnect or the 29-second HTTP deadline cancels a waiting `next` on the worker's command queue before the next request can use that session.
 
 ## How The Process Is Built
 
