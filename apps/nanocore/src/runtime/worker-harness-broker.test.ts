@@ -651,15 +651,16 @@ it('serves a ready sibling immediately while another Harness is preparing an asy
     ),
   ]);
   expect(cmdB0).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 0 });
-  expect(prepareBodyA).toHaveBeenCalledTimes(1);
   expect((await post('result', { ...cmdB0!, disposition: 'succeeded', body: CLOSED })).status).toBe(
     204
   );
   expect(await closeB0Promise).toEqual({ disposition: 'succeeded', body: CLOSED });
 
-  // Poll 2 arrives while A is STILL preparing; queuing a second command on B wakes Poll 2 immediately.
+  // Poll 2 arrives while B is idle and waits on A's preparation; queuing a command on idle sibling B
+  // sends it on THIS SAME POLL (200, not 204).
   const poll2 = poll([{ harnessInstanceId: 'hinst_b', nextSequence: 1 }]);
   await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(prepareBodyA).toHaveBeenCalledTimes(1);
   const closeB1Promise = broker.sendHarnessCommand(
     sandboxBindingRef,
     'session.close',
@@ -679,11 +680,13 @@ it('serves a ready sibling immediately while another Harness is preparing an asy
   );
   expect(await closeB1Promise).toEqual({ disposition: 'succeeded', body: CLOSED });
 
-  // Releasing A's preparation delivers A's turn.steer with sequence 0 and body prepared exactly once.
+  // Releasing A's first preparation while no poll is waiting drops it; the next poll asks A again
+  // at dispatch time and delivers A's turn.steer with sequence 0.
   releaseBodyA();
+  await new Promise((resolve) => setTimeout(resolve, 10));
   const cmdA = (await poll([{ harnessInstanceId: 'hinst_b', nextSequence: 2 }]))!;
   expect(cmdA).toMatchObject({ harnessInstanceId: 'hinst_a', sequence: 0 });
-  expect(prepareBodyA).toHaveBeenCalledTimes(1);
+  expect(prepareBodyA.mock.calls.length).toBeGreaterThanOrEqual(2);
   expect(
     (
       await post('result', {
@@ -723,6 +726,416 @@ it('serves a ready sibling immediately while another Harness is preparing an asy
   cancelA.abort();
   await expect(cancelledA).rejects.toBeInstanceOf(HarnessCommandUnsentError);
   expect(await poll3).toBeNull();
+
+  broker.unregisterHarness(sandboxBindingRef);
+});
+
+it('returns 204 promptly when a busy sibling completes during or before a pending poll so the next poll dispatches its close', async () => {
+  const broker = createWorkerHarnessBroker({
+    dataRoot: '/nonexistent',
+    gateway: {} as GatewayModule,
+    runtimeConfig: {} as RuntimeConfigManager,
+    readWorkerAdmission: async () => null,
+    onRawOutputStop: async () => {},
+  });
+  const routes = new Hono();
+  broker.mountRoutes(routes as never);
+  const sandboxBindingRef = 'sbind_stale_busy';
+  const sandboxIntegrationBindingRef = 'sibind_stale_busy';
+  const headers = {
+    'content-type': 'application/json',
+    'x-openkit-sandbox-binding': sandboxBindingRef,
+    'x-openkit-integration-binding': sandboxIntegrationBindingRef,
+  };
+  const post = (route: 'poll' | 'result', body: object) =>
+    routes.request(`http://local/worker-control/harness/${route}`, {
+      method: 'POST',
+      headers: route === 'poll' ? headers : besideResult(headers),
+      body: JSON.stringify({ schemaVersion: 2, ...body }),
+    });
+  const poll = async (
+    harnesses: readonly {
+      readonly harnessInstanceId: string;
+      readonly nextSequence: number;
+      readonly busy?: boolean;
+    }[]
+  ): Promise<Command | null> => {
+    const response = await post('poll', {
+      report: {
+        contract: 'openkit-worker-v2',
+        adapters: [
+          { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
+          { kind: 'pi', nativeVersion: '1.5.2', features: [] },
+        ],
+      },
+      harnesses,
+    });
+    expect([200, 204]).toContain(response.status);
+    return response.status === 200 ? ((await response.json()) as Command) : null;
+  };
+
+  broker.registerHarness({
+    harnessInstanceId: 'hinst_a',
+    sandboxBindingRef,
+    sandboxIntegrationBindingRef,
+    requiredAdapterKind: 'codex',
+  });
+  broker.registerHarness({
+    harnessInstanceId: 'hinst_b',
+    sandboxBindingRef,
+    sandboxIntegrationBindingRef,
+    requiredAdapterKind: 'pi',
+  });
+
+  // Start a command on B so B is genuinely busy at sequence 0.
+  const bCmd0Promise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_b0' },
+    undefined,
+    { harnessInstanceId: 'hinst_b' }
+  );
+  const bCmd0 = (await poll([]))!;
+  expect(bCmd0).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 0 });
+
+  // Queue a slow async-body turn.steer on A.
+  const neverResolves = new Promise<never>(() => {});
+  const cancelA = new AbortController();
+  const steerAPromise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'turn.steer',
+    () => neverResolves,
+    undefined,
+    {
+      harnessInstanceId: 'hinst_a',
+      whileQueued: cancelA.signal,
+      record: async ({ fingerprint }) => fingerprint,
+    }
+  );
+
+  // Case 1: Poll starts with B advertised busy; DURING the wait, B posts its result (204) and Core
+  // queues B's close. The stale poll MUST return 204 promptly so the Shim can re-poll with B ready.
+  const pollWhileBBusy = poll([
+    { harnessInstanceId: 'hinst_a', nextSequence: 0, busy: false },
+    { harnessInstanceId: 'hinst_b', nextSequence: 0, busy: true },
+  ]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect((await post('result', { ...bCmd0, disposition: 'succeeded', body: CLOSED })).status).toBe(
+    204
+  );
+  expect(await bCmd0Promise).toEqual({ disposition: 'succeeded', body: CLOSED });
+  const bCmd1Promise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_b1' },
+    undefined,
+    { harnessInstanceId: 'hinst_b' }
+  );
+  const stalePoll1 = await Promise.race([
+    pollWhileBBusy,
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Stale busy poll stayed blocked while A prepared')), 300)
+    ),
+  ]);
+  expect(stalePoll1).toBeNull();
+
+  // The fresh poll advertising B idle immediately receives B's sequence 1 close while A still prepares.
+  const bCmd1 = await Promise.race([
+    poll([
+      { harnessInstanceId: 'hinst_a', nextSequence: 0, busy: false },
+      { harnessInstanceId: 'hinst_b', nextSequence: 1, busy: false },
+    ]),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Fresh poll blocked on A instead of serving B')), 300)
+    ),
+  ]);
+  expect(bCmd1).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 1 });
+
+  // Case 2: B's result and next close arrive BEFORE a stale poll that still calls B busy.
+  expect((await post('result', { ...bCmd1!, disposition: 'succeeded', body: CLOSED })).status).toBe(
+    204
+  );
+  expect(await bCmd1Promise).toEqual({ disposition: 'succeeded', body: CLOSED });
+  const bCmd2Promise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_b2' },
+    undefined,
+    { harnessInstanceId: 'hinst_b' }
+  );
+  const staleAtEntry = await Promise.race([
+    poll([
+      { harnessInstanceId: 'hinst_a', nextSequence: 0, busy: false },
+      { harnessInstanceId: 'hinst_b', nextSequence: 1, busy: true },
+    ]),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Poll stale at entry blocked on A')), 300)
+    ),
+  ]);
+  expect(staleAtEntry).toBeNull();
+
+  const bCmd2 = await Promise.race([
+    poll([
+      { harnessInstanceId: 'hinst_a', nextSequence: 0, busy: false },
+      { harnessInstanceId: 'hinst_b', nextSequence: 2, busy: false },
+    ]),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Follow-up poll did not serve B sequence 2')), 300)
+    ),
+  ]);
+  expect(bCmd2).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 2 });
+  expect((await post('result', { ...bCmd2!, disposition: 'succeeded', body: CLOSED })).status).toBe(
+    204
+  );
+  expect(await bCmd2Promise).toEqual({ disposition: 'succeeded', body: CLOSED });
+
+  cancelA.abort();
+  await expect(steerAPromise).rejects.toBeInstanceOf(HarnessCommandUnsentError);
+  broker.unregisterHarness(sandboxBindingRef);
+});
+
+it('asks concurrent async Harnesses together, drops decisions settled with no waiting poll, and rechecks before dispatch and redelivery', async () => {
+  const broker = createWorkerHarnessBroker({
+    dataRoot: '/nonexistent',
+    gateway: {} as GatewayModule,
+    runtimeConfig: {} as RuntimeConfigManager,
+    readWorkerAdmission: async () => null,
+    onRawOutputStop: async () => {},
+  });
+  const routes = new Hono();
+  broker.mountRoutes(routes as never);
+  const sandboxBindingRef = 'sbind_dyn_decisions';
+  const sandboxIntegrationBindingRef = 'sibind_dyn_decisions';
+  const headers = {
+    'content-type': 'application/json',
+    'x-openkit-sandbox-binding': sandboxBindingRef,
+    'x-openkit-integration-binding': sandboxIntegrationBindingRef,
+  };
+  const post = (route: 'poll' | 'result', body: object) =>
+    routes.request(`http://local/worker-control/harness/${route}`, {
+      method: 'POST',
+      headers: route === 'poll' ? headers : besideResult(headers),
+      body: JSON.stringify({ schemaVersion: 2, ...body }),
+    });
+  const poll = async (
+    harnesses: readonly {
+      readonly harnessInstanceId: string;
+      readonly nextSequence: number;
+      readonly busy?: boolean;
+    }[]
+  ): Promise<Command | null> => {
+    const response = await post('poll', {
+      report: {
+        contract: 'openkit-worker-v2',
+        adapters: [
+          { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
+          { kind: 'pi', nativeVersion: '1.5.2', features: [] },
+        ],
+      },
+      harnesses,
+    });
+    expect([200, 204]).toContain(response.status);
+    return response.status === 200 ? ((await response.json()) as Command) : null;
+  };
+  const steerBody = (handle: string, input: string) => {
+    const turnId = allocateEntityId('tu');
+    return {
+      workspaceId: allocateEntityId('ws'),
+      threadId: allocateEntityId('th'),
+      launchId: allocateEntityId('launch'),
+      packageSnapshotId: `aep_${turnId}`,
+      harnessHandleId: handle,
+      turnId,
+      turnSequence: 1,
+      leaseId: `att_${handle}`,
+      inputItemId: allocateEntityId('it'),
+      inputDigest: 'b'.repeat(64),
+      input,
+    };
+  };
+
+  broker.registerHarness({
+    harnessInstanceId: 'hinst_a',
+    sandboxBindingRef,
+    sandboxIntegrationBindingRef,
+    requiredAdapterKind: 'codex',
+  });
+  broker.registerHarness({
+    harnessInstanceId: 'hinst_b',
+    sandboxBindingRef,
+    sandboxIntegrationBindingRef,
+    requiredAdapterKind: 'pi',
+  });
+
+  // Case 1: Both A and B need an async decision on the SAME poll; both are asked together and B
+  // is served as soon as B resolves first, without waiting for A.
+  let releaseA1!: () => void;
+  const gateA1 = new Promise<void>((resolve) => {
+    releaseA1 = resolve;
+  });
+  let releaseB1!: () => void;
+  const gateB1 = new Promise<void>((resolve) => {
+    releaseB1 = resolve;
+  });
+  let allowA = true;
+  const bodyA = steerBody('hnd_a', 'Steer A');
+  const bodyB = steerBody('hnd_b', 'Steer B');
+  const prepareA = vi.fn(async () => {
+    if (prepareA.mock.calls.length === 1) await gateA1;
+    if (!allowA) throw new Error('Steer decision refused after poll');
+    return bodyA;
+  });
+  const prepareB = vi.fn(async () => {
+    await gateB1;
+    return bodyB;
+  });
+
+  const steerAPromise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'turn.steer',
+    prepareA,
+    undefined,
+    { harnessInstanceId: 'hinst_a', record: async ({ fingerprint }) => fingerprint }
+  );
+  const steerBPromise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'turn.steer',
+    prepareB,
+    undefined,
+    { harnessInstanceId: 'hinst_b', record: async ({ fingerprint }) => fingerprint }
+  );
+
+  const poll1 = poll([]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(prepareA).toHaveBeenCalledTimes(1);
+  expect(prepareB).toHaveBeenCalledTimes(1);
+
+  releaseB1();
+  const cmdB = await Promise.race([
+    poll1,
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Poll waited for A instead of serving ready B')), 300)
+    ),
+  ]);
+  expect(cmdB).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 0 });
+  expect(
+    (
+      await post('result', {
+        ...cmdB!,
+        disposition: 'succeeded',
+        body: {
+          state: 'accepted',
+          turnId: bodyB.turnId,
+          inputItemId: bodyB.inputItemId,
+          inputDigest: bodyB.inputDigest,
+        },
+      })
+    ).status
+  ).toBe(204);
+  expect(await steerBPromise).toMatchObject({ disposition: 'succeeded' });
+
+  // Case 2: A's first decision resolves while NO poll is waiting, then the decision flips to refused
+  // before Poll 2 arrives. Poll 2 MUST recheck and refuse A instead of sending the dropped decision.
+  releaseA1();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  allowA = false;
+  const poll2 = await poll([
+    { harnessInstanceId: 'hinst_a', nextSequence: 0 },
+    { harnessInstanceId: 'hinst_b', nextSequence: 1 },
+  ]);
+  expect(poll2).toBeNull();
+  expect(prepareA).toHaveBeenCalledTimes(2);
+  await expect(steerAPromise).rejects.toBeInstanceOf(HarnessCommandUnsentError);
+
+  // Case 3: Never two concurrent questions for one command, AND lost-command redelivery rechecks
+  // when a prior decision settled while no poll was waiting.
+  let allowLost = true;
+  let releaseLost!: () => void;
+  const gateLost = new Promise<void>((resolve) => {
+    releaseLost = resolve;
+  });
+  const bodyA2 = steerBody('hnd_a2', 'Lost steer A');
+  const prepareLost = vi.fn(async () => {
+    if (prepareLost.mock.calls.length === 2) await gateLost;
+    if (!allowLost) throw new Error('Lost redelivery refused');
+    return bodyA2;
+  });
+  const lostSteerPromise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'turn.steer',
+    prepareLost,
+    undefined,
+    { harnessInstanceId: 'hinst_a', record: async ({ fingerprint }) => fingerprint }
+  );
+  // First delivery succeeds (sequence 0), then is simulated lost (next poll still expects sequence 0).
+  const firstDelivery = (await poll([
+    { harnessInstanceId: 'hinst_a', nextSequence: 0 },
+    { harnessInstanceId: 'hinst_b', nextSequence: 1 },
+  ]))!;
+  expect(firstDelivery).toMatchObject({ harnessInstanceId: 'hinst_a', sequence: 0 });
+  expect(prepareLost).toHaveBeenCalledTimes(1);
+
+  // Poll 3 starts the lost-command redelivery check (call #2, pending on gateLost), then idle B
+  // gets a close queued during the wait and takes Poll 3.
+  const poll3 = poll([
+    { harnessInstanceId: 'hinst_a', nextSequence: 0 },
+    { harnessInstanceId: 'hinst_b', nextSequence: 1 },
+  ]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(prepareLost).toHaveBeenCalledTimes(2);
+  const closeBPromise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_b_close' },
+    undefined,
+    { harnessInstanceId: 'hinst_b' }
+  );
+  const cmdBClose = await poll3;
+  expect(cmdBClose).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 1 });
+  expect(
+    (await post('result', { ...cmdBClose!, disposition: 'succeeded', body: CLOSED })).status
+  ).toBe(204);
+  expect(await closeBPromise).toEqual({ disposition: 'succeeded', body: CLOSED });
+
+  // While call #2 is STILL pending, Poll 4 arrives: it waits on the open question instead of starting
+  // a second concurrent call (still 2 calls total!), and if aborted before settlement, does not send.
+  const abortPoll4 = new AbortController();
+  const poll4Promise = routes.request('http://local/worker-control/harness/poll', {
+    method: 'POST',
+    headers,
+    signal: abortPoll4.signal,
+    body: JSON.stringify({
+      schemaVersion: 2,
+      report: {
+        contract: 'openkit-worker-v2',
+        adapters: [
+          { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
+          { kind: 'pi', nativeVersion: '1.5.2', features: [] },
+        ],
+      },
+      harnesses: [
+        { harnessInstanceId: 'hinst_a', nextSequence: 0 },
+        { harnessInstanceId: 'hinst_b', nextSequence: 2 },
+      ],
+    }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(prepareLost).toHaveBeenCalledTimes(2);
+  abortPoll4.abort();
+  await poll4Promise.catch(() => {});
+
+  // Now call #2 resolves while no poll waits -> dropped; decision flips to refused -> Poll 5 rechecks
+  // (call #3) and refuses redelivery instead of re-sending the stale cached decision.
+  releaseLost();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  allowLost = false;
+  const poll5 = await poll([
+    { harnessInstanceId: 'hinst_a', nextSequence: 0 },
+    { harnessInstanceId: 'hinst_b', nextSequence: 2 },
+  ]);
+  expect(poll5).toBeNull();
+  expect(prepareLost).toHaveBeenCalledTimes(3);
+  await expect(lostSteerPromise).rejects.toThrow(/may not be sent again/);
 
   broker.unregisterHarness(sandboxBindingRef);
 });
