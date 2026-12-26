@@ -3,11 +3,11 @@ import {
   type HumanAttentionRow,
   operationHttpPath,
 } from '@openkit/app-api-schemas';
-import { type AttentionSource, openThreadAction } from '../attention.js';
-import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
-import { listOpenWorkerAttemptsOffMain } from '../storage/execution-turn-storage-ops.js';
-import { listWorkspaceSchedulerAdmissionsOffMain } from '../storage/scheduler-storage-ops.js';
-import { listWorkspaceWorkerRecoveryOffMain } from '../storage/worker-checkpoint-storage-ops.js';
+import { type AttentionSource, openThreadAction } from '../entry/attention.js';
+import { listOpenWorkerAttemptsOffMain } from './execution-turn-storage-ops.js';
+import type { CoreSchedulerQueueEntry } from './scheduler-records.js';
+import { listWorkspaceSchedulerAdmissionsOffMain } from './scheduler-storage-ops.js';
+import { listWorkspaceWorkerRecoveryOffMain } from './worker-checkpoint-storage-ops.js';
 
 function schedulerAdmissionTitle(entry: CoreSchedulerQueueEntry): string {
   return entry.status === 'denied' ? 'Worker scheduling is blocked' : 'Worker turn is queued';

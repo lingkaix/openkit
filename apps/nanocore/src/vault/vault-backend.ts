@@ -7,7 +7,7 @@ import {
 } from '@openkit/config-schema';
 import { OperationError } from '../operation-error-core.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import type { StoredMaterial, VaultReferenceRecord } from '../storage/vault-native-codecs.js';
+import type { StoredMaterial, VaultReferenceRecord } from './vault-native-codecs.js';
 /** Owner scope recorded with non-secret vault material metadata. */
 export type VaultOwnerScope = 'server' | 'user' | 'workspace';
 

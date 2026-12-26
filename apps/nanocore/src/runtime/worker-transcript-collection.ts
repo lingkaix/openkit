@@ -3,6 +3,9 @@ import { setTimeout as pause } from 'node:timers/promises';
 import type { Item } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { removePrivateTree } from '@openkit/storage';
+import { createNanoHostEffectRequest } from '../hosts/nanohost-effect-identity.js';
+import type { NanoHostObjectExchange } from '../hosts/nanohost-object-exchange.js';
+import { executeTurnTransferObject } from '../hosts/nanohost-transfer-objects.js';
 import { OperationError } from '../operation-error.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -10,9 +13,6 @@ import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { fileWorkerReadWorkerTranscript } from '../storage/file-worker-client.js';
 import { refusalOf, untilStored } from '../storage/until-stored.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
-import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
-import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
 import {
   type KeptTranscriptFile,
   type TranscriptFile,

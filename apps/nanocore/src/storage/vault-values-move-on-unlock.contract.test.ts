@@ -29,8 +29,8 @@ import {
   vaultStorageOperations,
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { captureDataRoot } from '../workspace/data-root-capture.js';
 import { getCoreStorageClient } from './core-write-entry.js';
-import { captureDataRoot } from './data-root-capture.js';
 import { userDbPath } from './fs-layout.js';
 import { oldSecret } from './test-support/legacy-vault.js';
 import {

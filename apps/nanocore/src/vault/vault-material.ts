@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { type SealedValue, SealedValueSchema } from '../storage/vault-native-codecs.js';
 import type { VaultEntryMetadata } from './vault-backend.js';
+import { type SealedValue, SealedValueSchema } from './vault-native-codecs.js';
 
 export type { SealedValue };
 

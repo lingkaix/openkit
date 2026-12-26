@@ -15,8 +15,8 @@ import {
 import { z } from 'zod';
 import { appendAuditEvent, auditEventFromRow, type PreparedAuditEvent } from '../audit-events.js';
 import { revokeOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
+import { readThreadRow } from '../history/history-records.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
-import { readThreadRow } from '../runtime/history-records.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
@@ -30,7 +30,6 @@ import {
   type StorageWriteTx,
   type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
-import { type NativeThreadLogin, NativeThreadLoginSchema } from '../storage/native-thread-login.js';
 import {
   assertActorIsCaller,
   authorizeServerCaller,
@@ -41,6 +40,9 @@ import {
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
 import { userDatabaseRecordPrefix } from '../storage/user-database.js';
 import { deleteVaultValue, writeVaultValue } from '../storage/vault-material.js';
+import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { isTargetIssuedEffectAuthority } from '../workspace/workspace-import-authority.js';
+import { type NativeThreadLogin, NativeThreadLoginSchema } from './native-thread-login.js';
 import {
   type AdvanceActiveVaultReferenceVersionInput,
   assertAllowedInjectionPaths,
@@ -84,9 +86,7 @@ import {
   type VaultUseRecord,
   type VaultUseRow,
   vaultCredentialWriterOf,
-} from '../storage/vault-native-codecs.js';
-import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
-import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
+} from './vault-native-codecs.js';
 
 /** Scope identity of a Vault home database (server=core, workspace, or user). */
 export interface VaultOwnerScopeTarget {

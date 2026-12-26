@@ -38,9 +38,16 @@ import {
   updateServerMcpBindingOffMain,
 } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { workerInputId } from '../history/turn-command-operations.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn, recordTurn } from '../history/work-history-writes.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import { compileServerPolicy } from '../policy/admitted-document.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
-import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
+import {
+  mutateExecutionSandboxLifecycleOffMain,
+  type OpenExecutionSandboxSummary,
+} from '../runtime/execution-turn-storage-ops.js';
 import {
   computeSandboxCompatibilityKeyV2,
   evaluateCreatorSharingEnvelope,
@@ -55,28 +62,21 @@ import {
   type SharingWorkerContext,
   type StoredOpenParticipantRef,
 } from '../runtime/sandbox-sharing-admission.js';
-import { workerInputId } from '../runtime/turn-command-operations.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn, recordTurn } from '../runtime/work-history-writes.js';
 import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
+import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { readWorkerSupply } from '../runtime/worker-supply.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import { createVaultGrantOffMain, createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
-import {
-  mutateExecutionSandboxLifecycleOffMain,
-  type OpenExecutionSandboxSummary,
-} from './execution-turn-storage-ops.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
 import { recordNanoHostDatabase } from './user-database.js';
-import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 
 const BASE_TIME = '2026-12-25T10:00:00.000Z';
 const IMAGE_DIGEST = `sha256:${'a'.repeat(64)}`;

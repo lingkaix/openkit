@@ -31,12 +31,6 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import { type PreparedAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
-import {
-  type AuthorityDataRoot,
-  evaluateOwnedUserOperation,
-  isCanonicalUserActive,
-  isCurrentServerPolicyAuthor,
-} from '../auth/operation-authorizer.js';
 import { loadProviderProfiles } from '../config/providers-loader.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
@@ -49,22 +43,18 @@ import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
 import { statementAuthorApplies } from '../policy/default-policy.js';
 import type { InterceptionInput, PolicyInterception } from '../policy/interception.js';
+import {
+  type AuthorityDataRoot,
+  evaluateOwnedUserOperation,
+  isCanonicalUserActive,
+  isCurrentServerPolicyAuthor,
+} from '../policy/operation-authorizer.js';
 import type { PolicyProposal } from '../policy/statements.js';
 import { readVaultReferenceId } from '../providers/vault-credential-resolver.js';
 import {
   listOpenExecutionSandboxesOffMain,
   openSandboxLaunchesOf,
-} from '../storage/execution-turn-storage-ops.js';
-import type {
-  ControlVaultMainInputMap,
-  CreateVaultGrantInput,
-  CreateVaultReferenceInput,
-  CreateVaultReferenceResult,
-  RebindWorkspaceVaultReferenceInput,
-  VaultGrantRecord,
-  VaultReferenceRecord,
-} from '../storage/vault-native-codecs.js';
-import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
+} from '../runtime/execution-turn-storage-ops.js';
 import { refreshCodexLoginMaterial } from './codex-login-refresh.js';
 import {
   buildWithdrawalPreview,
@@ -94,6 +84,16 @@ import {
   type GovernReviewedGrantIssue,
 } from './vault-grant-requests.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
+import type {
+  ControlVaultMainInputMap,
+  CreateVaultGrantInput,
+  CreateVaultReferenceInput,
+  CreateVaultReferenceResult,
+  RebindWorkspaceVaultReferenceInput,
+  VaultGrantRecord,
+  VaultReferenceRecord,
+} from './vault-native-codecs.js';
+import { vaultCredentialWriterOf } from './vault-native-codecs.js';
 import { settleProvedStopWishesOffMain } from './vault-stop-wishes.js';
 import {
   advanceVaultReferenceOffMain,

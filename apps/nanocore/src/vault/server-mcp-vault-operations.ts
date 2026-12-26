@@ -2,19 +2,15 @@ import type { SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas'
 import { allocateEntityId } from '@openkit/protocol';
 import { z } from 'zod';
 import { prepareAuditEvent, recordServerAuditEvent } from '../audit-events.js';
-import { requireAdministratorOperation } from '../auth/operation-authorizer.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { requireAdministratorOperation } from '../policy/operation-authorizer.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-import {
-  type VaultReferenceRecord,
-  vaultCredentialWriterOf,
-} from '../storage/vault-native-codecs.js';
 import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
 import { endUsesAfter } from './ended-credential-uses.js';
 import { isVaultRefusal, recordVaultChange } from './recorded-vault-change.js';
@@ -27,6 +23,7 @@ import {
 } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
+import { type VaultReferenceRecord, vaultCredentialWriterOf } from './vault-native-codecs.js';
 import { closeRevokedCredentialBindings } from './vault-operation-implementations.js';
 import {
   advanceVaultReferenceOffMain,

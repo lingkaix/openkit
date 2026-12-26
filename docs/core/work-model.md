@@ -236,7 +236,7 @@ Product modes are user-facing projections over the same Core work backbone.
 | Plan Mode | A product label for planning-heavy interaction. It does not require every workflow to begin with a plan or create a separate runtime. |
 
 - Chat Mode MUST NOT hide the execution of a Worker. Entry into Task Mode or Goal Mode MUST be explicit in Thread history, and each transition between modes MUST stay visible there. (`A-WRK-8`; tier 1; enforced by: review)
-- Task Mode MUST remain bounded delegated work. Goal Mode MUST remain one durable outcome, and its completion is the decision of a human. (`A-WRK-9`; tier 1; enforced by: `apps/nanocore/src/internal-agents/goal-coordinator.test.ts` case "A-FLT-58: only a person ends a Goal as complete, and only by the exact result that still holds", review)
+- Task Mode MUST remain bounded delegated work. Goal Mode MUST remain one durable outcome, and its completion is the decision of a human. (`A-WRK-9`; tier 1; enforced by: `apps/nanocore/src/goals/goal-coordinator.test.ts` case "A-FLT-58: only a person ends a Goal as complete, and only by the exact result that still holds", review)
 - A product action that delegates new work to a Worker MUST create a Task execution Thread and MUST NOT create a parallel task lifecycle. (`A-WRK-10`; tier 2; enforced by: review)
 
 Task Mode is a non-trivial work path. It should route to a Workflow Coordinator and use bounded worker steps when worker-agent execution is required. A Task is its Thread and all of its Turns. A pending request's outcome, a later user message, or, when the Task was admitted under a Goal, an authorized Coordinator request, continues the same Task on a new Turn. Standalone Task Mode does not gain a loop.

@@ -14,13 +14,13 @@ import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readine
 import { composeCore } from '../composition/compose.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { readReleaseIdentity } from '../diagnostics/release-identity.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
 import {
   assembleBuiltInSystemPrompt,
   BUILT_IN_SYSTEM_PROMPTS,
 } from '../internal-agents/builtin-prompts.js';
 import { internalContextSummaryMessage } from '../internal-agents/rolling-context.js';
 import { INTENTIONALLY_UNWIRED_OPERATIONS } from '../operation-invocation.js';
-import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
 import { APPROVED_STORAGE_REFUSALS } from '../storage/storage-refusals.js';

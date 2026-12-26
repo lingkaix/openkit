@@ -7,13 +7,13 @@ import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { readReleaseIdentity } from '../diagnostics/release-identity.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
 import {
   INTENTIONALLY_UNWIRED_OPERATIONS,
   isIntentionallyUnwiredOperation,
   unavailableOperations,
   unexpectedUnavailableOperations,
 } from '../operation-invocation.js';
-import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
 import { disposeCores, fixtureRoot, startCore } from '../test-support/core-process.js';

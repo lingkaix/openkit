@@ -1,9 +1,9 @@
-import type { AttentionSource } from '../attention.js';
 import { createAssistantHandoffs } from '../conversation/assistant-handoffs.js';
 import { createConversationOperations } from '../conversation/conversation-operations.js';
+import type { AttentionSource } from '../entry/attention.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
-import type { TurnAdmission } from '../runtime/turn-admission.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
+import type { TurnAdmission } from '../turns/turn-admission.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
 

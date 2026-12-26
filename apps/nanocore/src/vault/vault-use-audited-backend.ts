@@ -1,10 +1,10 @@
 import { type ActorRef, type AuditEvent, allocateEntityId } from '@openkit/protocol';
 import { prepareAuditEvent } from '../audit-events.js';
 import { isCanonicalUserActiveOffMain } from '../auth/identity-storage.js';
-import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import { currentWorkspaceAuthority } from '../policy/operation-authorizer.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import type { VaultUseOwnerScope, VaultUseResolvingPath } from '../storage/schema/index.js';
-import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
+import { isTargetIssuedEffectAuthority } from '../workspace/workspace-import-authority.js';
 import {
   type VaultBackend,
   VaultBackendError,

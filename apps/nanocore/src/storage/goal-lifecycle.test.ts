@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId, LifecycleGateError } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { stopAgent } from '../runtime/agent-stop.js';
-import { goalOperations } from '../runtime/goal-commands.js';
+import { goalOperations } from '../goals/goal-commands.js';
+import { stopAgent } from '../history/agent-stop.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { type GoalFact, goalState, readGoal } from './lifecycle-bindings-agents.js';

@@ -15,6 +15,8 @@ import {
   type WorkerResidentAdapter,
   type WorkerResidentTurnInput,
 } from '../../../../packages/worker-shim/src/index.js';
+import { listTurnObservations } from '../history/turn-observations.js';
+import { workspaceHistory } from '../history/work-history.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { disposeCores, ok } from '../test-support/core-process.js';
@@ -30,8 +32,6 @@ import {
   type WorkerSeed,
 } from '../test-support/outside-host.js';
 import { released } from '../test-support/worker-files.js';
-import { listTurnObservations } from './turn-observations.js';
-import { workspaceHistory } from './work-history.js';
 
 /*
  * The Worker software of `packages/worker-shim` with a running Core. The other files use the Worker of

@@ -2,9 +2,9 @@ import {
   APP_SEARCH_RESULT_LIMIT,
   type SearchSource,
   type SearchSourceResult,
-} from '../app-search.js';
-import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
+} from '../entry/app-search.js';
 import { publicOperationActor } from '../operation-contract.js';
+import { isWorkspaceOperationAuthorized } from '../policy/operation-authorizer.js';
 import { fileWorkerSearchKnowledgePages } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { compareForReader } from './notebook-audience.js';

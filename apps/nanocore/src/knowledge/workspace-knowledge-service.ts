@@ -31,19 +31,19 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { KnowledgeProposalPageIdSchema } from '@openkit/protocol/retained';
 import { STORAGE_LIMITS, type StorageContent } from '@openkit/storage';
 import { z } from 'zod';
-import type { AttentionSource } from '../attention.js';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import type { AttentionSource } from '../entry/attention.js';
+import { contextIsExternallyInfluenced } from '../history/context-influence.js';
+import { workspaceHistory } from '../history/work-history.js';
 import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
 import {
   IdempotencyKeyConflictError,
   OperationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
-import { workspaceHistory } from '../runtime/work-history.js';
 import { readTakenContext } from '../runtime/worker-context-record.js';
-import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';

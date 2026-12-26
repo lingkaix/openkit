@@ -3,6 +3,10 @@ import { OPERATION_DEFINITIONS, type SubmitConversationResponse } from '@openkit
 import type { Turn } from '@openkit/protocol';
 import type { CoreServices } from '../composition/core-module.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
+import type { ConversationPlace } from '../history/conversation-turn-operations.js';
+import { isConversationTurnSubmitted } from '../history/conversation-turns.js';
+import { KNOWLEDGE_MANAGER_AGENT_ID } from '../history/core-run-turns.js';
+import { getTurn, getTurnFilesKeeper } from '../history/work-history.js';
 import { refused } from '../internal-agents/assistant-answer.js';
 import {
   type AssistantOutcome,
@@ -13,10 +17,6 @@ import {
   isTurnRunning,
 } from '../internal-agents/assistant-turn.js';
 import { OperationError, projectOperationError } from '../operation-error.js';
-import type { ConversationPlace } from '../runtime/conversation-turn-operations.js';
-import { isConversationTurnSubmitted } from '../runtime/conversation-turns.js';
-import { KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
-import { getTurn, getTurnFilesKeeper } from '../runtime/work-history.js';
 import type { CheckedMessage } from './message-files.js';
 import {
   messageText,

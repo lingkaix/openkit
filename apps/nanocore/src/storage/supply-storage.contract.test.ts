@@ -5,7 +5,6 @@ import { CATALOG_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { importArtifact } from '../artifacts.js';
 import { appendAuditEvent, listWorkspaceAuditEvents, prepareAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -25,9 +24,10 @@ import {
   updateServerMcpBindingOffMain,
 } from '../catalog/supply-storage.js';
 import { createSupplyModule } from '../composition/supply.js';
+import { importArtifact } from '../files/artifacts.js';
+import { workspaceHistory } from '../history/work-history.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { workspaceHistory } from '../runtime/work-history.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';

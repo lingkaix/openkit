@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { stopAgent, stopAgentEffects } from '../runtime/agent-stop.js';
-import { agentOperations } from '../runtime/agent-storage.js';
-import { createGate, respondGate } from '../runtime/gate.js';
-import { getTurn, workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
+import { stopAgent, stopAgentEffects } from '../history/agent-stop.js';
+import { agentOperations } from '../history/agent-storage.js';
+import { createGate, respondGate } from '../history/gate.js';
+import { getTurn, workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { assertLifecycleEffects, declareLifecycleEffects } from './lifecycle-commit-p03.js';

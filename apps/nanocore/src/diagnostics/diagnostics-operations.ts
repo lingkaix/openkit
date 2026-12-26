@@ -7,6 +7,7 @@ import type {
 import type { ObservedGatewaySupply } from '../composition/gateway.js';
 import type { CoreMode } from '../config/mode.js';
 import type { RuntimeConfigManager, RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import { CORE_CAPABILITIES } from '../entry/service-routes.js';
 import type { GatewayUsageTracker } from '../llm/gateway-usage.js';
 import {
   isResolvedLogicalModelConcreteRoute,
@@ -14,7 +15,6 @@ import {
   resolveTranscriptionRoute,
 } from '../llm/logical-models.js';
 import type { FamilyImplementations } from '../operation-contract.js';
-import { CORE_CAPABILITIES } from '../service-routes.js';
 import { createProcessDiagnosticsSample } from './process-sample.js';
 import { type OperationalReadinessPorts, observeOperationalReadiness } from './readiness.js';
 import {

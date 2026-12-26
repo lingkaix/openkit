@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { LifecycleGateError, ThreadIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
+import { decodeTurnRow, type StoredTurnColumns } from '../history/turn-record.js';
 import type { StorageReadTx } from './control-store.js';
 import {
   type BuiltRunnerStatement,
@@ -10,7 +11,6 @@ import {
   startStateOnly,
 } from './lifecycle-binding.js';
 import { type AgentKey, readAgent } from './lifecycle-bindings-agents.js';
-import { decodeTurnRow, type StoredTurnColumns } from './turn-record.js';
 
 /*
  * The Tasks of a Thread. One Task is the work of one Worker Thread for one card of a Goal. It stays

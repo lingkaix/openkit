@@ -15,15 +15,15 @@ import { createDiagnosticsModule } from '../composition/diagnostics.js';
 import { createGatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { getGate, respondGate } from '../history/gate.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { PolicyInterception } from '../policy/interception.js';
 import {
   createVaultProviderCredentialResolver,
   revokeVaultProviderCredential,
 } from '../providers/vault-credential-resolver.js';
-import { getGate, respondGate } from '../runtime/gate.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread } from '../runtime/work-history-writes.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -39,11 +39,11 @@ import {
   createLocalWorkspaceFixture,
   type WorkspaceFixture,
 } from '../test-support/workspace-fixture.js';
-import { archiveWorkspaceOffMain } from '../workspace-lifecycle-service.js';
+import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
 import {
   captureWorkspaceBackupOffMain,
   restoreWorkspaceBackupOffMain,
-} from '../workspace-snapshot-service.js';
+} from '../workspace/workspace-snapshot-service.js';
 import { createServerMcpVaultOperationImplementations } from './server-mcp-vault-operations.js';
 import { recordVaultAdminAuditEvent } from './vault-admin-audit-events.js';
 import {

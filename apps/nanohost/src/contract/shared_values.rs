@@ -12,7 +12,7 @@ use serde_json::Value;
 
 /// One source for the first-party native admission framing contract.
 pub const NANOHOST_TRANSPORT_REVISION: &str =
-    include_str!("../../../nanocore/src/auth/nanohost-transport-revision.json");
+    include_str!("../../../nanocore/src/hosts/nanohost-transport-revision.json");
 
 /// Exact revision carriage on the single native admission exchange.
 pub const NANOHOST_TRANSPORT_REVISION_HEADER: &str = "x-openkit-nanohost-transport-revision";

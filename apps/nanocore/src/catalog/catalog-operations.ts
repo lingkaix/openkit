@@ -3,10 +3,6 @@ import { type ResourceCatalogDocument, ResourceCatalogIdSchema } from '@openkit/
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
-import {
-  currentAccessTokenActor,
-  isWorkspaceOperationAuthorized,
-} from '../auth/operation-authorizer.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
   type AdmittedOperationContext,
@@ -14,13 +10,11 @@ import {
   publicOperationActor,
 } from '../operation-contract.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
-import { isPersonActionGrantEligible } from '../runtime/team-tool-credentials.js';
 import {
-  readSkillCandidateArtifact,
-  requireSkillCandidateArtifactAccess,
-  SkillCandidateArtifactError,
-  type SkillCandidateArtifactSelection,
-} from '../skill-candidate-artifact.js';
+  currentAccessTokenActor,
+  isWorkspaceOperationAuthorized,
+} from '../policy/operation-authorizer.js';
+import { isPersonActionGrantEligible } from '../runtime/team-tool-credentials.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActionMcpCapabilityId } from '../vault/server-mcp-authority.js';
 import { getVaultGrantOffMain, getVaultReferenceOffMain } from '../vault/vault-storage.js';
@@ -43,6 +37,12 @@ import {
   publicSkillVersion,
   validateCatalogTree,
 } from './resource-catalog.js';
+import {
+  readSkillCandidateArtifact,
+  requireSkillCandidateArtifactAccess,
+  SkillCandidateArtifactError,
+  type SkillCandidateArtifactSelection,
+} from './skill-candidate-artifact.js';
 import {
   acquireRemoteEcosystemSkill,
   checkEcosystemSkillUpdate,

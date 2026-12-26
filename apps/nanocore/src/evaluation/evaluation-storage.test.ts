@@ -3,20 +3,20 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
-import { importArtifact, outputArtifact, withUploadedFile } from '../artifacts.js';
-import { openThread } from '../runtime/thread-commands.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createTurn, endTurn } from '../runtime/work-history-writes.js';
-import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import { importArtifact, outputArtifact, withUploadedFile } from '../files/artifacts.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
+import {
+  ControlMaterialCommandInputSchema,
+  executeControlMaterialCommand,
+} from '../files/workspace-materials.js';
+import { openThread } from '../history/thread-commands.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createTurn, endTurn } from '../history/work-history-writes.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   createWorkspaceFixture,
   type WorkspaceFixture,
 } from '../test-support/workspace-fixture.js';
-import {
-  ControlMaterialCommandInputSchema,
-  executeControlMaterialCommand,
-} from '../workspace-materials.js';
 import { createEvaluationOperationImplementations } from './evaluation-operations.js';
 
 const sha256 = (text: string) => `sha256:${createHash('sha256').update(text).digest('hex')}`;

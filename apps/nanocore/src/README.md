@@ -16,20 +16,20 @@
 
 ## Entry for outside agents
 
-`mcp-oauth.ts` serves discovery, signed client registration and the authorization code exchange. The two browser operations preview a connection and record the person’s decision in a short-lived code. Identity issues and revokes the resulting Token.
+`auth/mcp-oauth.ts` serves discovery, signed client registration and the authorization code exchange. The two browser operations preview a connection and record the person’s decision in a short-lived code. Identity issues and revokes the resulting Token.
 
-`remote-mcp-routes.ts` serves `/mcp` for the agent that a person connects with a Token, after bearer authentication. `remote-mcp-tools.ts` makes the Tool list, the search and the contracts from the operation definitions, `remote-mcp-guide.ts` holds what an agent reads about working here, `remote-mcp-work-context.ts` adds what its Workspace holds, and `remote-mcp-audit.ts` records each request. `callableOperations` in `operation-admission.ts` decides what an agent finds, with the decision that a call gets. Every call goes through the same admission as any other call, so this entry has no authority of its own.
+`entry/remote-mcp-routes.ts` serves `/mcp` for the agent that a person connects with a Token, after bearer authentication. `entry/remote-mcp-tools.ts` makes the Tool list, the search and the contracts from the operation definitions, `entry/remote-mcp-guide.ts` holds what an agent reads about working here, `entry/remote-mcp-work-context.ts` adds what its Workspace holds, and `entry/remote-mcp-audit.ts` records each request. `callableOperations` in `operation-admission.ts` decides what an agent finds, with the decision that a call gets. Every call goes through the same admission as any other call, so this entry has no authority of its own.
 
 ## Behaviour that crosses directories
 
 - An owner registers the commands that it runs after an approval by the server name of that approval. The Actions of Light Apps use `openkit-actions`.
-- `conversation/message-files.ts` takes a message together with its files in one body, as the second form of `conversation.submit`. It uses the same upload as Artifacts (`withUploadedFiles` in `artifacts.ts`). The write that stores the message moves the checked files to its Turn (`runtime/turn-files.ts`), so an accepted message has all its files and a refused one leaves none. Run `src/conversation/files-with-a-message.contract.test.ts` after a change here.
+- `conversation/message-files.ts` takes a message together with its files in one body, as the second form of `conversation.submit`. It uses the same upload as Artifacts (`withUploadedFiles` in `files/artifacts.ts`). The write that stores the message moves the checked files to its Turn (`history/turn-files.ts`), so an accepted message has all its files and a refused one leaves none. Run `src/conversation/files-with-a-message.contract.test.ts` after a change here.
 - `composition/files.ts` lists the Reviews and the recoveries of files that wait for a person.
 
 ## Shared directories
 
 - `docker/` holds tests of the container images. [`test-support/`](test-support/README.md) holds fixtures that several tests share.
-- [`lib/`](lib/README.md) holds four small helpers. Do not add general helpers; put new behaviour with its owner.
+- [`lib/`](lib/README.md) holds `lib/store-errors.ts`, the shared record-absence error classes. Do not add general helpers; put new behaviour with its owner.
 - `contract/` holds contract tests that no single owner directory could hold.
 
 ## Rules

@@ -1,5 +1,5 @@
 import { operationToolName } from '@openkit/app-api-schemas';
-import { BUILT_IN_REPORTING_INSTRUCTIONS } from '../agent-reporting.js';
+import { BUILT_IN_REPORTING_INSTRUCTIONS } from './agent-reporting.js';
 
 /** Fixed summary-task framing shared by internal roles; source text never grants authority. */
 const INTERNAL_CONTINUITY_INSTRUCTIONS =

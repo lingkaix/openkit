@@ -1,14 +1,14 @@
+import { listGates } from '../history/gate.js';
+import { getTurn, workspaceHistory } from '../history/work-history.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { publicOperationActor } from '../operation-contract.js';
-import { listGates } from '../runtime/gate.js';
-import { projectTask } from '../runtime/task-projection.js';
-import type { TurnAdmission } from '../runtime/turn-admission.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
-import { createTurnSteering, type SteerDeliveries } from '../runtime/turn-steer.js';
-import { getTurn, workspaceHistory } from '../runtime/work-history.js';
-import { createWorkerOutcomeDelivery } from '../runtime/worker-outcome-delivery.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { projectProductTurn } from '../turn-error-presentation.js';
+import { projectTask } from '../turns/task-projection.js';
+import type { TurnAdmission } from '../turns/turn-admission.js';
+import { projectProductTurn } from '../turns/turn-error-presentation.js';
+import { createTurnSteering, type SteerDeliveries } from '../turns/turn-steer.js';
+import { createWorkerOutcomeDelivery } from '../turns/worker-outcome-delivery.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import { authorityOf } from './history.js';
 

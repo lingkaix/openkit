@@ -1,8 +1,8 @@
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import type { ActorRef } from '@openkit/protocol';
+import { MCP_RESULT_TOO_LARGE_MESSAGE } from '../capability/worker-mcp-gateway.js';
 import { OperationError } from '../operation-error.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-import { MCP_RESULT_TOO_LARGE_MESSAGE } from './worker-mcp-gateway.js';
 
 /*
  * One MCP server that a running Worker can use. `worker-tools.ts` runs each call of its Tools with the

@@ -8,7 +8,7 @@ import type { ActorRef, AuditEvent, DelegatedBy } from '@openkit/protocol';
 import type { z } from 'zod';
 import type { Actor } from './auth/identity.js';
 import { OperationError } from './operation-error.js';
-import type { SchedulerExecutionLineage } from './scheduler-records.js';
+import type { SchedulerExecutionLineage } from './runtime/scheduler-records.js';
 import type { StorageCaller } from './storage/storage-caller.js';
 
 /** Request-local facts supplied only by trusted entry assembly. */

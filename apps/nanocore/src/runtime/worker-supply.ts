@@ -5,6 +5,21 @@ import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { goalTaskOperations } from '../goals/goal-task-operations.js';
+import {
+  evaluateGoalTaskEnvelopeEffect,
+  workspaceContainerResource,
+} from '../goals/goal-task-plan.js';
+import {
+  mayUseThread,
+  policyAuthorFacts,
+  type ThreadAccessEntry,
+} from '../history/thread-access.js';
+import {
+  getThreadAudience,
+  getTurnCaptureCoverage,
+  workspaceHistory,
+} from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
 import {
   currentSchedulerAdmissionWorkspaceAuthority,
@@ -14,12 +29,8 @@ import {
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { goalTaskOperations } from './goal-task-operations.js';
-import { evaluateGoalTaskEnvelopeEffect, workspaceContainerResource } from './goal-task-plan.js';
 import { type ImageEnvironment, resolveNativeEnvironment } from './native-environment.js';
 import { readTeamToolSupply } from './team-tools.js';
-import { mayUseThread, policyAuthorFacts, type ThreadAccessEntry } from './thread-access.js';
-import { getThreadAudience, getTurnCaptureCoverage, workspaceHistory } from './work-history.js';
 import { type WorkerSandboxPolicy, workerSandboxPolicy } from './worker-sandbox-policy.js';
 import {
   readWorkerSecretSupply,

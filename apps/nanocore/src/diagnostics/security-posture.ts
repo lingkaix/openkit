@@ -15,22 +15,22 @@ import {
   summarizeNanoHostTokensPosture,
 } from '../auth/identity-storage.js';
 import { isLoopbackHost } from '../auth/loopback-host.js';
-import { listNanoHostTransportTokensOffMain } from '../auth/nanohost-transport-native.js';
 import type { CoreListenerEndpointSnapshot, CoreListenerSnapshot } from '../bootstrap/listeners.js';
 import type { CoreMode } from '../config/mode.js';
 import type { OpenKitConfig } from '../config/openkit-config.js';
-import type { DataRootBackupPostureSummary } from '../storage/data-root-backup.js';
+import { listNanoHostTransportTokensOffMain } from '../hosts/nanohost-transport-native.js';
 import {
   fileWorkerInspectDataRootBackupPosture,
   fileWorkerInspectWorkspaceBackupPosture,
 } from '../storage/file-worker-client.js';
-import type { WorkspaceBackupPostureSummary } from '../storage/workspace-backup-shelf.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import {
   inspectVaultKeyFilePostureOffMain,
   type VaultKeyFilePostureObservation,
 } from '../vault/vault-posture.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
+import type { DataRootBackupPostureSummary } from '../workspace/data-root-backup.js';
+import type { WorkspaceBackupPostureSummary } from '../workspace/workspace-backup-shelf.js';
 
 const DAY_MS = 86_400_000;
 const CERT_WARNING_WINDOW_MS = 14 * DAY_MS;

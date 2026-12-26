@@ -1,10 +1,10 @@
 import { isSealedTurnTerminal } from '@openkit/protocol';
+import { readTurnRow } from '../history/history-records.js';
 import {
   type LostWorkerFile,
   type WorkspaceCopy,
   WorkspaceCopyFileError,
 } from '../storage/workspace-copy.js';
-import { readTurnRow } from './history-records.js';
 
 /**
  * Says what a copy has of a file that Core kept of the work of a Worker.

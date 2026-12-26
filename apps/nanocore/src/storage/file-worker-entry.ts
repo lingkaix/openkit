@@ -63,7 +63,16 @@ import {
   readConfigTreeSync,
   saveConfigFileSync,
 } from '../config/runtime-config-file-ops.js';
+import { projectExcerptMessage, projectToolMessage } from '../history/history-message-search.js';
+import { decodeItemBody } from '../history/history-records.js';
+import type { WorkSources } from '../history/source-lineage-read.js';
 import { pageBytesContainCredentialPattern } from '../knowledge/credential-review.js';
+import {
+  isKnowledgePackagePath,
+  type KnowledgePackageFile,
+  verifyKnowledgePackageFormat,
+  writeKnowledgePackageFormat,
+} from '../knowledge/knowledge-package/format.js';
 import { remintKnowledgePackage } from '../knowledge/knowledge-package-remint.js';
 import { admitMemoryPageSources } from '../knowledge/memory-page-sources.js';
 import { KnowledgeNotebook, validateNotebookFiles } from '../knowledge/notebook.js';
@@ -91,24 +100,63 @@ import {
   recordAgentEnvironmentPackageSnapshotInWorker,
   serializeAepSnapshotRecord,
 } from '../runtime/aep-snapshot-worker-ops.js';
-import { projectExcerptMessage, projectToolMessage } from '../runtime/history-message-search.js';
-import { decodeItemBody } from '../runtime/history-records.js';
-import type { WorkSources } from '../runtime/source-lineage-read.js';
+import {
+  AgentEnvironmentSnapshotPreparationError,
+  AgentEnvironmentSnapshotReadError,
+} from '../runtime/agent-environment-snapshot-errors.js';
 import { readWorkerTranscript } from '../runtime/worker-transcript-reading.js';
 import { containsQueryInFields, parseSearchQuery } from '../search-text.js';
 import { removeSecretsOfWorkspaces } from '../vault/legacy-vault.js';
 import { runVaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
 import {
-  AgentEnvironmentSnapshotPreparationError,
-  AgentEnvironmentSnapshotReadError,
-} from './agent-environment-snapshot-errors.js';
-import { CONTENT_BODY_LIMITS, contentMount } from './content-body.js';
-import {
   sealDataRootBackup,
   summarizeDataRootBackups,
   verifyDataRootBackup,
-} from './data-root-backup.js';
-import { captureDataRoot } from './data-root-capture.js';
+} from '../workspace/data-root-backup.js';
+import { captureDataRoot } from '../workspace/data-root-capture.js';
+import {
+  WORKSPACE_BACKUP_MANIFEST_FILE,
+  WORKSPACE_BACKUP_SEAL_FILE,
+  workspaceBackupDir,
+} from '../workspace/workspace-backup-bundle.js';
+import {
+  captureWorkspaceBackupAsync,
+  estimateWorkspaceBackupSync,
+  verifyWorkspaceBackup,
+} from '../workspace/workspace-backup-files.js';
+import {
+  backupsOf,
+  inspectWorkspaceBackupPosture,
+  listWorkspaceBackups,
+  removeBundle,
+} from '../workspace/workspace-backup-shelf.js';
+import {
+  findWorkspaceDamage,
+  keepWorkspaceAsFound,
+  verifyKeptWorkspace,
+} from '../workspace/workspace-damage.js';
+import {
+  removeDeletedWorkspace,
+  removeUnusedDeletionCopies,
+  sealWorkspaceDeletionClosure,
+} from '../workspace/workspace-deletion-files.js';
+import {
+  copyWorkspaceForExport,
+  listStagedWorkspaceExports,
+  measureWorkspaceExport,
+  openWorkspaceExport,
+  removeStagedWorkspaceExport,
+  writeWorkspaceExport,
+} from '../workspace/workspace-export-files.js';
+import {
+  inspectAndReverseWorkspaceRestoreSync,
+  listWorkspaceRestoreSlotsSync,
+  retireWorkspaceRestoreSlot,
+  stageWorkspaceRestoreTreeAsync,
+  swapWorkspaceRestoreRootsSync,
+  verifyPlacedWorkspaceRestore,
+} from '../workspace/workspace-restore-files.js';
+import { CONTENT_BODY_LIMITS, contentMount } from './content-body.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import type {
   FileWorkerBackupDownloadChunkResult,
@@ -128,55 +176,7 @@ import type {
 } from './file-worker-protocol.js';
 import { findUnsupportedWorkspaceRecord, workspaceLiveDir } from './fs-layout.js';
 import { readImmutableContentBytes } from './immutable-content-read.js';
-import {
-  isKnowledgePackagePath,
-  type KnowledgePackageFile,
-  verifyKnowledgePackageFormat,
-  writeKnowledgePackageFormat,
-} from './knowledge-package/format.js';
 import { atomicWrite, syncInstalledFile } from './stored-trees.js';
-import {
-  WORKSPACE_BACKUP_MANIFEST_FILE,
-  WORKSPACE_BACKUP_SEAL_FILE,
-  workspaceBackupDir,
-} from './workspace-backup-bundle.js';
-import {
-  captureWorkspaceBackupAsync,
-  estimateWorkspaceBackupSync,
-  verifyWorkspaceBackup,
-} from './workspace-backup-files.js';
-import {
-  backupsOf,
-  inspectWorkspaceBackupPosture,
-  listWorkspaceBackups,
-  removeBundle,
-} from './workspace-backup-shelf.js';
-import {
-  findWorkspaceDamage,
-  keepWorkspaceAsFound,
-  verifyKeptWorkspace,
-} from './workspace-damage.js';
-import {
-  removeDeletedWorkspace,
-  removeUnusedDeletionCopies,
-  sealWorkspaceDeletionClosure,
-} from './workspace-deletion-files.js';
-import {
-  copyWorkspaceForExport,
-  listStagedWorkspaceExports,
-  measureWorkspaceExport,
-  openWorkspaceExport,
-  removeStagedWorkspaceExport,
-  writeWorkspaceExport,
-} from './workspace-export-files.js';
-import {
-  inspectAndReverseWorkspaceRestoreSync,
-  listWorkspaceRestoreSlotsSync,
-  retireWorkspaceRestoreSlot,
-  stageWorkspaceRestoreTreeAsync,
-  swapWorkspaceRestoreRootsSync,
-  verifyPlacedWorkspaceRestore,
-} from './workspace-restore-files.js';
 
 const WORKER_STORAGE_ERRNO_CODES = new Set([
   'EACCES',

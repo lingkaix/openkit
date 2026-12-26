@@ -13,18 +13,27 @@ import {
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { ArtifactMaterialProposalSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { createArtifactReview } from '../artifact-review-storage-operations.js';
+import {
+  linkCapabilityCallInTx,
+  readMcpToolDefinitionAdmissionInTx,
+} from '../capability/gateway-storage.js';
+import { artifactReferenceItemId } from '../history/artifact-reference-id.js';
+import { createArtifactReview } from '../history/artifact-review-storage-operations.js';
 import {
   artifactReference,
   artifactRequestShape,
   createArtifact,
   parseArtifactInput,
-} from '../artifact-storage-operations.js';
+} from '../history/artifact-storage-operations.js';
+import { createGateInTx, gateCreationEffects, isResponsibleUserCurrent } from '../history/gate.js';
+import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
+import { putItems } from '../history/history-items.js';
 import {
-  linkCapabilityCallInTx,
-  readMcpToolDefinitionAdmissionInTx,
-} from '../capability/gateway-storage.js';
-import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
+  readItemEntry,
+  readThreadRow,
+  readTurnRow,
+  type TurnRow,
+} from '../history/history-records.js';
 import {
   ANSWERS_NO_RECORD,
   type ApprovedStorageRefusalCode,
@@ -44,10 +53,6 @@ import {
   mayReadThreadRecord,
   type StorageCaller,
 } from '../storage/storage-caller.js';
-import { createGateInTx, gateCreationEffects, isResponsibleUserCurrent } from './gate.js';
-import { SELECT_GATE_COLUMNS } from './gate-records.js';
-import { putItems } from './history-items.js';
-import { readItemEntry, readThreadRow, readTurnRow, type TurnRow } from './history-records.js';
 import {
   DEFINITION_REVIEW,
   type DefinitionReview,

@@ -1,6 +1,6 @@
 # NanoHost Journal
 
-This journal creates `server/extensions/nanohost/state.sqlite` in the Data Root. The database holds the identities and transport Tokens of a Host, its target and session placement, the receipts and sequence evidence of Workers, the results of image work, and the bindings of persistent storage. The shared storage worker opens it. [`nanoHostStoreDescriptor`](../../../src/storage/nanohost-store-descriptor.ts) lists the tables that must exist before Core serves it.
+This journal creates `server/extensions/nanohost/state.sqlite` in the Data Root. The database holds the identities and transport Tokens of a Host, its target and session placement, the receipts and sequence evidence of Workers, the results of image work, and the bindings of persistent storage. The shared storage worker opens it. [`nanoHostStoreDescriptor`](../../../src/hosts/nanohost-store-descriptor.ts) lists the tables that must exist before Core serves it.
 
 - Every foreign key here joins two NanoHost tables. The database refers to a Workspace or a Turn only by its ID.
 - `harness_instance_records` allows multiple Harnesses per Sandbox (including multiple instances of the same compatibility kind), indexed by `harness_instance_records_sandbox_idx` on `sandbox_runtime_id` (`0003_multi_harness_sandbox`).

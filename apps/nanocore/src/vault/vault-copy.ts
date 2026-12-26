@@ -1,16 +1,16 @@
 import {
+  projected,
+  type WorkspaceRecords,
+  type WorkspaceRestore,
+} from '../storage/workspace-copy.js';
+import {
   mapVaultGrantRow,
   mapVaultReferenceRow,
   mapVaultUseRow,
   type VaultGrantRow,
   type VaultReferenceRow,
   type VaultUseRow,
-} from '../storage/vault-native-codecs.js';
-import {
-  projected,
-  type WorkspaceRecords,
-  type WorkspaceRestore,
-} from '../storage/workspace-copy.js';
+} from './vault-native-codecs.js';
 import { carryOverOpenStopWishesInTx } from './vault-storage.js';
 
 /** The columns of a grant that say who could use which secret for what. */
