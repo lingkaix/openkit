@@ -7,6 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 const image = process.env.OPENKIT_APP_IMAGE ?? 'openkit/app:dev';
 const enabled = process.env.OPENKIT_TEST_APP_IMAGE_RECOVERY === '1';
@@ -102,8 +103,8 @@ after(() => {
   for (const directory of temporaryDirectories) rmSync(directory, { force: true, recursive: true });
 });
 
-/** Boots the image in server mode, creates the owner through bootstrap.consume, then stops Core. */
-async function seedOwnerThroughPublicBootstrap(dataRoot, user) {
+/** Boots the image in server mode and creates the owner through bootstrap.consume, leaving Core running. */
+async function bootServerContainerWithOwner(dataRoot, user) {
   const container = `openkit-app-recovery-${randomUUID()}`;
   temporaryContainers.push(container);
   const secret = randomBytes(32).toString('hex');
@@ -167,6 +168,16 @@ async function seedOwnerThroughPublicBootstrap(dataRoot, user) {
   if (consumed.status !== 201) {
     throw new Error(`Public bootstrap returned HTTP ${consumed.status}: ${await consumed.text()}`);
   }
+  const created = await consumed.json();
+  if (typeof created?.token !== 'string' || typeof created?.record?.tokenId !== 'string') {
+    throw new Error('Public bootstrap returned no administrator token.');
+  }
+  return { adminToken: created.token, adminTokenId: created.record.tokenId, container, origin };
+}
+
+/** Boots the image in server mode, creates the owner through bootstrap.consume, then stops Core. */
+async function seedOwnerThroughPublicBootstrap(dataRoot, user) {
+  const { container } = await bootServerContainerWithOwner(dataRoot, user);
   runDocker(['stop', container]);
   runDocker(['rm', container]);
   temporaryContainers.pop();
@@ -268,6 +279,56 @@ test('app image runs the update-helper backup inventory script in its own workin
   assert.match(initialized, /^[a-f0-9]{64}$/u);
   assert.equal(runDocker(inventoryArgs('verify')).stdout, initialized);
   process.stdout.write('OpenKit app image backup inventory smoke PASS\n');
+});
+
+test('app image credential.list answer passes the update-helper retained-auth identity', {
+  skip: process.env.OPENKIT_TEST_APP_IMAGE_RECOVERY !== '1',
+}, async () => {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-app-credential-data-'));
+  temporaryDirectories.push(dataRoot);
+  const user = `${process.getuid()}:${process.getgid()}`;
+  const { adminToken, adminTokenId, container, origin } = await bootServerContainerWithOwner(
+    dataRoot,
+    user
+  );
+  try {
+    const listed = await fetch(`${origin}/api/app/operations/credential.list`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${adminToken}` },
+      body: '{}',
+    });
+    if (listed.status !== 200) {
+      throw new Error(`credential.list returned HTTP ${listed.status}`);
+    }
+    const answer = await listed.json();
+    const helperPath = fileURLToPath(new URL('./app-update-helper.py', import.meta.url));
+    const driver = [
+      'import importlib.util, json, sys',
+      'spec = importlib.util.spec_from_file_location("update_helper", sys.argv[1])',
+      'module = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(module)',
+      'rows = module.AppUpdateHelper._auth_store_identity(json.load(sys.stdin))',
+      'sys.stdout.write(json.dumps(rows))',
+    ].join('\n');
+    const projection = spawnSync('python3', ['-I', '-B', '-c', driver, helperPath], {
+      encoding: 'utf8',
+      input: JSON.stringify(answer),
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    if (projection.error) throw projection.error;
+    assert.equal(projection.status, 0, 'update helper refused the real credential.list answer');
+    const rows = JSON.parse(projection.stdout);
+    const owned = rows.filter((row) => row.tokenId === adminTokenId);
+    assert.equal(owned.length, 1);
+    assert.equal(owned[0].ownerUserId, recoveryOwner.userId);
+    assert.equal(owned[0].scope, 'server-admin');
+    assert.equal(owned[0].status, 'active');
+  } finally {
+    runDocker(['rm', '-f', container]);
+    const index = temporaryContainers.indexOf(container);
+    if (index !== -1) temporaryContainers.splice(index, 1);
+  }
+  process.stdout.write('OpenKit app image credential inventory smoke PASS\n');
 });
 
 test('the disposable App built in CI identifies its checkout through OCI labels', {

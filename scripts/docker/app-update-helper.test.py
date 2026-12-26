@@ -220,6 +220,16 @@ def credential_inventory(*records, administrator: bool = True) -> dict:
     return {"items": items, "canManageServerCredentials": administrator}
 
 
+def credential_inventory_current(*records, administrator: bool = True) -> dict:
+    """credential.list answer in the shape of a current Core, with additive delegation content."""
+    inventory = credential_inventory(*records, administrator=administrator)
+    for item in inventory["items"]:
+        if item.get("kind") == "access-token" and (item.get("record") or {}).get("scope") == "server-admin":
+            item["operationsDelegation"] = {"enabled": False, "canGrant": True, "canRevoke": True}
+    inventory["canManageOperationsDelegation"] = False
+    return inventory
+
+
 RETAINED_TOKENS = credential_inventory(token_record(tokenId=TOKEN_B), token_record(tokenId=TOKEN_A))
 BOOT_SUBSYSTEM_NAMES = (
     "config",
@@ -4554,6 +4564,46 @@ class ContractCorrectionTests(unittest.TestCase):
         stale = credential_inventory(token_record(tokenId="tok_admin", ownerUserId="user_admin"))
         with self.assertRaisesRegex(AssertionError, "operation contract mismatch"):
             assert_operation_contract(requested[0], {}, stale)
+
+    def test_retained_auth_comparison_survives_added_delegation_fields(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            effects.tokens_after = credential_inventory_current(
+                token_record(tokenId=TOKEN_B), token_record(tokenId=TOKEN_A)
+            )
+            _config_path, effects, _prepared, body = _start_apply(module, root, effects=effects)
+            self.assertEqual(body["stage"], "succeeded", body)
+            self.assertTrue(body["predicates"]["retainedAuthRead"])
+
+    def test_retained_auth_comparison_survives_unknown_kinds_and_last_use_evolution(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            effects.tokens_contract_invalid = True
+            renamed = token_record(tokenId=TOKEN_B)
+            for key in ("lastUsedAt", "lastUsedChannel", "lastUsedSource"):
+                del renamed[key]
+            renamed["lastUsedEntry"] = "channel-general"
+            bare = token_record(tokenId=TOKEN_A)
+            for key in ("lastUsedAt", "lastUsedChannel", "lastUsedSource"):
+                del bare[key]
+            future = credential_inventory_current(renamed, bare)
+            future["items"].append(
+                {
+                    "kind": "channel-program-key",
+                    "id": "cpk_future",
+                    "issuedAt": "2026-09-10T00:00:00.000Z",
+                    "expiresAt": "2027-09-10T00:00:00.000Z",
+                }
+            )
+            future["extensionKeysUnavailable"] = False
+            effects.tokens_after = future
+            _config_path, effects, _prepared, body = _start_apply(module, root, effects=effects)
+            self.assertEqual(body["stage"], "succeeded", body)
+            self.assertTrue(body["predicates"]["retainedAuthRead"])
 
     def test_annotated_tag_peels_to_commit_and_refuses_mismatch(self) -> None:
         module = load_helper()
