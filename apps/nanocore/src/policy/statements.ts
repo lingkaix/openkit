@@ -300,6 +300,36 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
       (statement.kind !== 'permission' || statement.effect !== 'prohibit')
     )
       throw new Error('Process selectors are only available for prohibitions.');
+    if (
+      statement.kind === 'permission' &&
+      statement.grant.kind === 'worker-environment-maintenance'
+    ) {
+      const subject = statement.scope.subjects[0];
+      const resource = statement.scope.resources[0];
+      const anchor = statement.lifetime.anchor;
+      if (
+        statement.effect !== 'allow' ||
+        statement.author.kind !== 'human' ||
+        statement.authority.kind !== 'human' ||
+        statement.author.id !== statement.authority.userId ||
+        statement.scope.subjects.length !== 1 ||
+        subject?.kind !== 'human' ||
+        subject.id !== statement.author.id ||
+        statement.scope.actions.length !== 1 ||
+        statement.scope.actions[0] !== 'worker-environment.maintenance-apply' ||
+        statement.scope.resources.length !== 1 ||
+        resource?.kind !== 'container' ||
+        resource.container.owner.kind !== 'server' ||
+        resource.container.kind !== 'agent' ||
+        /[*?]/.test(resource.container.id) ||
+        anchor.owner.kind !== 'server' ||
+        anchor.kind !== 'agent' ||
+        anchor.id !== resource.container.id ||
+        statement.lifetime.uses !== undefined
+      )
+        throw new Error('Worker maintenance requires the human author and one exact Server Agent.');
+      continue;
+    }
     if (statement.kind === 'permission' && statement.grant.kind === 'repair.model-call') {
       const anchor = statement.lifetime.anchor;
       const resource = statement.scope.resources[0];

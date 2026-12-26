@@ -21,7 +21,7 @@ What the records mean is defined in [Protocol](../../docs/core/protocol.md) and 
 
 ## Source map
 
-- `src/models/`, `src/requests/`, `src/events/`, `src/errors/`: the schemas.
+- `src/models/`, `src/requests/`, `src/events/`, `src/errors/`: the schemas. In `src/models/policy-v1.ts`, the `worker-environment-maintenance` grant belongs only to Server Policy. NanoCore checks its author, Agent and lifetime before use.
 - `src/common/`: entity ids, canonical JSON, object references and `openkit:` URIs, the retained format marker, reasoning effort levels and the protocol version. Use these instead of a local copy.
 - `src/lifecycle-contract.ts` and `src/lifecycle-commit.ts`: the lifecycle transitions of Core objects and the checks around a transition. The authority is [`docs/core/lifecycle-contract.json`](../../docs/core/lifecycle-contract.json).
 - `src/contracts-port.ts`: one frozen object that groups the canonical encoder, the retained format check and the lifecycle contract.

@@ -379,6 +379,23 @@ export async function preparePolicyConfiguration(input: {
     ...priorRestrictions,
   ];
   for (const statement of affected) {
+    if (
+      statement.kind === 'permission' &&
+      statement.grant.kind === 'worker-environment-maintenance'
+    ) {
+      if (
+        statement.author.id !== input.actor.userId ||
+        evaluateProductAuthorization(
+          input.coreDb,
+          input.actor,
+          { kind: 'server' },
+          'api.call',
+          true
+        ).effect !== 'allow'
+      )
+        throw new Error('Worker maintenance requires the writer’s current activation authority.');
+      continue;
+    }
     // Finite maintenance and Goal delegation retain their dedicated authority owners.
     if (
       statement.kind !== 'binding' &&

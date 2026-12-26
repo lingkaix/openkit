@@ -7,6 +7,7 @@ This directory decides whether a subject may do something now, and records that 
 - `statements.ts` defines the operations and limits that a Policy statement can name. The route groups `worker-control` and `nanohost` have no switch: Core ends and recovers work through them, so a change that adds such a switch is refused, and a stored one has no effect. `configuration.ts` prepares a change of the Policy and records who made it. `admitted-document.ts` proves that the Policy in the file is one that a person was admitted to write.
 - `action-conditions.ts` holds the human conditions on Actions. `resource-policy-*.ts` handle a request for access to a Workspace resource, its Review and its application.
 - `worker-lineage-authorizer.ts` ties a call of a Worker to the admission of its Turn.
+- `worker-environment-maintenance.ts` checks the author's current right to activate and the Server permission for one Agent. The author, authority and sole human subject are the same person. The action is `worker-environment.maintenance-apply`; the resource and lifetime anchor are the same Server Agent. `notAfter` is optional. The grant gives no ordinary access.
 - `permission-decisions.ts` and `policy-storage.ts` store decisions and their audit events. `retained-records-v1.ts` reads the stored form.
 
 ## Rules

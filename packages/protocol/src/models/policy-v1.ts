@@ -268,6 +268,7 @@ const sharedPolicyGrantSchemas = [
 /** Native grant constraints extend the shared scope without another subject or expiry. */
 export const PolicyGrantV1Schema = z.discriminatedUnion('kind', [
   ...sharedPolicyGrantSchemas,
+  z.strictObject({ kind: z.literal('worker-environment-maintenance') }),
   z.strictObject({
     kind: z.literal('repair.model-call'),
     scope: z.literal('server'),
