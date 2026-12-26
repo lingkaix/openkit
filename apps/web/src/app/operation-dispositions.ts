@@ -99,7 +99,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'conversation.targets', disposition: { kind: 'live', surface: 'thread' } },
   { key: 'credential.list', disposition: { kind: 'live', surface: 'access-tokens' } },
   { key: 'credential.revoke', disposition: { kind: 'live', surface: 'access-tokens' } },
-  { key: 'environment.snapshot-list', disposition: { kind: 'live', surface: 'diagnostics' } },
+  { key: 'environment.snapshot-list', disposition: { kind: 'live', surface: 'run-environment' } },
   { key: 'environment.snapshot-read', disposition: { kind: 'live', surface: 'diagnostics' } },
   { key: 'evaluation.candidate-set-create', disposition: { kind: 'live', surface: 'artifacts' } },
   { key: 'evaluation.candidate-set-list', disposition: { kind: 'live', surface: 'artifacts' } },

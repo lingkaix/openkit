@@ -25,7 +25,7 @@ import {
   TurnSeparator,
   toastQueue,
 } from '../../primitives';
-import { useAepSnapshotDetail, useAepSnapshots } from '../settings/data';
+import { useRunStarts } from '../run/data';
 import { openHrefForRow } from '../workspace/data';
 import { approvedCallEnd, availableApprovalEffect, endedApprovalText } from './approval-effect';
 import {
@@ -547,14 +547,9 @@ export function ThreadStream({
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [inspectedTurnId, setInspectedTurnId] = useState<string | null>(null);
   const activeInspectId = phone ? phoneInspectId : inspectedTurnId;
-  const aepSnapshots = useAepSnapshots(workspaceId, Boolean(workspaceId && activeInspectId));
-  const aepSnapshotRows = aepSnapshots.kind === 'observed' ? aepSnapshots.data : undefined;
-  const inspectedSnapshotId = activeInspectId
-    ? (aepSnapshotRows?.find((snapshot) => snapshot.turnId === activeInspectId)?.snapshotId ?? null)
-    : null;
-  const inspectedSnapshot = useAepSnapshotDetail(workspaceId, inspectedSnapshotId);
+  const inspectedStarts = useRunStarts(workspaceId, activeInspectId);
   const inspectedSkillSupply =
-    inspectedSnapshot.kind === 'observed' ? inspectedSnapshot.data.skills : undefined;
+    inspectedStarts.kind === 'observed' ? inspectedStarts.data.at(-1)?.skills : undefined;
   const inspectButtonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const [portalNode, setPortalNode] = useState<HTMLElement | null>(null);

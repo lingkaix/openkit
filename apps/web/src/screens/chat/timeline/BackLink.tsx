@@ -66,7 +66,7 @@ function useRecordedRunStart(
   return query.data ?? null;
 }
 
-const linkClass =
+export const linkClass =
   'inline-flex items-center text-xs font-bold text-accent outline-none hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus';
 
 /**

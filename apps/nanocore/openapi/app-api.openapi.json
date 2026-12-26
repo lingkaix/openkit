@@ -3825,7 +3825,7 @@
         "tags": [
           "environment"
         ],
-        "summary": "List durable Agent Environment Package snapshots.",
+        "summary": "List durable Agent Environment Package snapshots of a Workspace, or only those of one Turn.",
         "security": [
           {
             "bearerAuth": []
@@ -3846,7 +3846,7 @@
         },
         "responses": {
           "200": {
-            "description": "List durable Agent Environment Package snapshots.",
+            "description": "List durable Agent Environment Package snapshots of a Workspace, or only those of one Turn.",
             "content": {
               "application/json": {
                 "schema": {
@@ -36453,6 +36453,10 @@
           "workspaceId": {
             "type": "string",
             "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "turnId": {
+            "type": "string",
+            "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
           }
         },
         "required": [
@@ -199612,5 +199616,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:4ad63a23cde5c750b45a775f480183ad3ff3978209e1fa1c2460624d6f222bac"
+  "x-openkit-source-digest": "sha256:e97bba3af5044900b15ff2c56fb0e1015cf464a079956fc594af5063120b7950"
 }

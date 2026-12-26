@@ -19,6 +19,7 @@ import { ArtifactReviewScreen } from '../screens/goal';
 import { MaterialScreen } from '../screens/material';
 import { RecoveryScreen } from '../screens/operations';
 import { PortabilityScreen } from '../screens/portability';
+import { RunStartScreen } from '../screens/run';
 import { SearchScreen } from '../screens/search/SearchScreen';
 import {
   AccessTokensScreen,
@@ -103,6 +104,7 @@ export const SURFACE_ELEMENTS: Record<string, ReactNode> = {
   new: <ChatStarter />,
   search: <SearchScreen />,
   thread: <ThreadRoute />,
+  'run-environment': <RunStartScreen />,
   'artifact-review': <ArtifactReviewScreen />,
   material: <MaterialScreen />,
   'needs-you': <OverviewScreen />,

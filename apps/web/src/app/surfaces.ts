@@ -183,6 +183,15 @@ export const SURFACES: Surface[] = [
     wp: 'WEB-UX B1',
   },
   {
+    id: 'run-environment',
+    title: 'How this run started',
+    path: '/w/:workspaceId/t/:threadId/runs/:turnId/environment',
+    tier: 'A',
+    nav: 'route-only',
+    board: '02/03',
+    wp: 'gh-652',
+  },
+  {
     id: 'artifact-review',
     title: 'Artifact review',
     path: '/w/:workspaceId/t/:threadId/artifacts/:artifactId',

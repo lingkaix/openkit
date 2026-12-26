@@ -1829,6 +1829,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           workspaceId: request.workspaceId,
           databasePath: request.databasePath,
           threadIds: request.threadIds,
+          turnId: request.turnId,
         });
         return records.map(serializeAepSnapshotRecord);
       } catch (error) {
