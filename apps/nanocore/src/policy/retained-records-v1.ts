@@ -26,7 +26,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import { storedRecord } from '../storage/data-root-restore-record.js';
+import { storedRecord } from '../workspace/data-root-restore-record.js';
 
 // Historical descriptions accept harmless annotations; authority admission remains strict.
 const historicalSubject = PolicyDecisionV1Schema.shape.subject

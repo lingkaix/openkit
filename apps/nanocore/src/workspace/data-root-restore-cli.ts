@@ -7,13 +7,13 @@ import {
   dataRootLockPath,
   releaseReplacedDataRootLock,
 } from '../bootstrap/lock.js';
-import type { RestoreReconciliationReport } from '../storage/data-root-restore-endings.js';
 import {
   assertDataRootRestoreRecoveryClear,
   hasExistingDataRootContent,
   type ReplacedDataRootInfo,
   restoreDataRootBackup,
 } from './data-root-restore.js';
+import type { RestoreReconciliationReport } from './data-root-restore-endings.js';
 
 /** Parsed arguments for the stopped-server data-root restore CLI. */
 export interface DataRootRestoreCliArgs {

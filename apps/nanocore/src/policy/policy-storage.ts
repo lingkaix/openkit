@@ -38,10 +38,6 @@ import {
   type StorageWriteContext,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
-import {
-  RestoreSourceUnreadableError,
-  restoreRecord,
-} from '../storage/data-root-restore-record.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
   assertActorIsCaller,
@@ -52,6 +48,10 @@ import {
   type StorageCaller,
 } from '../storage/storage-caller.js';
 import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
+import {
+  RestoreSourceUnreadableError,
+  restoreRecord,
+} from '../workspace/data-root-restore-record.js';
 import {
   decodePermissionDecisionRowV1,
   PermissionDecisionRetainedV1Schema,

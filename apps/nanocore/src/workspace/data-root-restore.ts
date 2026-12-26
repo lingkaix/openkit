@@ -22,11 +22,6 @@ import {
 } from '../bootstrap/lock.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import {
-  type RestoreReconciliationReport,
-  reconcileStagedRestoreEndings,
-  resolveReplacesSource,
-} from '../storage/data-root-restore-endings.js';
-import {
   invalidateWorkspaceLifecycleProjection,
   listDataRootEntitiesReadOnly,
 } from '../storage/db.js';
@@ -39,6 +34,11 @@ import {
   type VerifiedDataRootBackup,
   verifyDataRootInventory,
 } from './data-root-backup.js';
+import {
+  type RestoreReconciliationReport,
+  reconcileStagedRestoreEndings,
+  resolveReplacesSource,
+} from './data-root-restore-endings.js';
 
 const STOPPED_HOLD_GUIDE = 'See Recover A Stopped Restore Hold in the NanoCore operations guide.';
 const UNREADABLE_REPLACED_INVENTORY_NOTE =

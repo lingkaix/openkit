@@ -66,11 +66,8 @@ import {
 } from '../policy/statements.js';
 import { pauseRestoredAutomations } from '../runtime/automation-storage-ops.js';
 import { settleRestoredSchedulerClaimsInTx } from '../runtime/execution-turn-storage-ops.js';
-import { DATA_ROOT_BACKUP_MANIFEST_FILE } from '../workspace/data-root-backup.js';
-import { settleRestoredWork } from '../workspace/workspace-drain.js';
-import { writeFileAtomic } from './atomic-file-write.js';
-import type { StorageReadTx } from './control-store.js';
-import { checkRestoreVersion, RestoreSourceUnreadableError } from './data-root-restore-record.js';
+import { writeFileAtomic } from '../storage/atomic-file-write.js';
+import type { StorageReadTx } from '../storage/control-store.js';
 import {
   coreDbPath,
   readDataRootLayoutMarker,
@@ -78,13 +75,16 @@ import {
   serverStoragePath,
   workspaceGenerationPath,
   workspaceLiveDir,
-} from './fs-layout.js';
-import { runObjectFactWrite } from './lifecycle-commit-p03.js';
+} from '../storage/fs-layout.js';
+import { runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
 import {
   restoreFileStat,
   withPrivateReadOnlyDatabase,
   withStagedDatabaseWrite,
-} from './migrate.js';
+} from '../storage/migrate.js';
+import { DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
+import { checkRestoreVersion, RestoreSourceUnreadableError } from './data-root-restore-record.js';
+import { settleRestoredWork } from './workspace-drain.js';
 
 const REPLACED_ROOT_NAME_RE = /^(.+)\.replaced-(\d{8}T\d{6}Z-[0-9a-f]{8})$/;
 const RESTORE_PREVIOUS_SUFFIX = '.restore-previous';

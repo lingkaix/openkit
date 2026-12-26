@@ -21,7 +21,7 @@ import {
   resolveSessionAdminToken,
 } from '../policy/authority-evaluator.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
-import { restoreRecord, storedRecord } from '../storage/data-root-restore-record.js';
+import { restoreRecord, storedRecord } from '../workspace/data-root-restore-record.js';
 import {
   type ControlAccessTokenIssuerRef,
   ControlAccessTokenIssuerRefSchema,

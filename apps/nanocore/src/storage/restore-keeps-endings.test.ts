@@ -42,9 +42,9 @@ import {
 import { restrictThread } from '../test-support/governed-change.js';
 import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
 import { runDataRootRestoreCli } from '../workspace/data-root-restore-cli.js';
+import { reconcileStagedRestoreEndings } from '../workspace/data-root-restore-endings.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
-import { reconcileStagedRestoreEndings } from './data-root-restore-endings.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { withPrivateReadOnlyDatabase } from './migrate.js';
 import { StorageOperationRefusalError } from './storage-operation-refusal.js';
@@ -559,7 +559,7 @@ describe('whole-deployment restore preserves access endings', () => {
       channel_account_bindings: 'channels/discord-storage.ts (reconciled)',
       channel_pairing_challenges: 'channels/discord-storage.ts (ended)',
       channel_disclosures: 'channels/discord-storage.ts (ended)',
-      workspace_registry: 'storage/data-root-restore-endings.ts (present owner carried)',
+      workspace_registry: 'workspace/data-root-restore-endings.ts (present owner carried)',
       workspace_members: 'auth/membership-copy.ts (reconciled)',
       workspace_invitations: 'auth/membership-copy.ts (reconciled)',
       permission_decisions: 'policy/policy-storage.ts (admitted Server policy.write carried)',
@@ -658,7 +658,7 @@ describe('whole-deployment restore preserves access endings', () => {
       },
     };
     const endingsSource = await readFile(
-      join(SRC_ROOT, 'storage', 'data-root-restore-endings.ts'),
+      join(SRC_ROOT, 'workspace', 'data-root-restore-endings.ts'),
       'utf8'
     );
     const workspaceCalls = workspaceRestoreCalls(endingsSource);
