@@ -1241,7 +1241,7 @@ function upsertActiveMember(
   } else if (existing.status !== 'active') {
     tx.run(
       `UPDATE workspace_members
-       SET status = 'active', invitation_id = ?, joined_at = ?, removed_at = NULL,
+       SET membership_id = lower(hex(randomblob(16))), status = 'active', invitation_id = ?, joined_at = ?, removed_at = NULL,
            revision = revision + 1, updated_at = ?
        WHERE workspace_id = ? AND user_id = ? AND revision = ?`,
       input.invitationId,

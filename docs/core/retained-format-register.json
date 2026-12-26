@@ -118,9 +118,9 @@
       "predecessorLocation": "`server/db/core.sqlite`; `W/db/ws_<workspaceId>.gen_<generation>.sqlite`: `workspace_members`, `workspace_invitations`",
       "predecessorOwner": "I; pre-reset multi-user Workspace owner; pre-reset remote auth credential bootstrap owner",
       "class": "canonical authority, including externally encoded authentication values",
-      "versionMarkerOrIdentity": "J(core) and J(workspace) baseline for scalar/library encodings (`workspace_invitations` adds nullable unique `code_digest` and nullable `invitee_user_id` for unredeemed or revoked link rows); OpenKit access-token JSON rows require schema_version 1; current default Better Auth and Drizzle adapter dependency pins are 1.7.21 in pnpm-lock.yaml",
-      "readerBoundary": "C/auth/better-auth.ts delegates library interpretation through C/storage/schema/better-auth/index.ts. C/auth/access-token-store.ts checks the retained marker before decoding OpenKit token data. The optional `channel` on an integration principal in `principal_ref_json` binds that Token to a Channel ID and the digest of its owner, both ends and unique binding. An absent binding gives no Channel authority; an unknown or invalid binding fails closed. C/storage-operations/workspace.ts validates `workspace_invitations` target, code digest, and lifecycle invariants; SQL identity/scope/lifecycle validators remain closed",
-      "fixtureSources": "C/auth/identity.test.ts",
+      "versionMarkerOrIdentity": "J(core) and J(workspace) baseline for scalar/library encodings (`workspace_invitations` adds nullable unique `code_digest` and nullable `invitee_user_id` for unredeemed or revoked link rows); OpenKit access-token JSON rows require schema_version 1; current default Better Auth and Drizzle adapter dependency pins are 1.7.21 in pnpm-lock.yaml. J(workspace) assigns a random workspace_members.membership_id to each existing member and each admission, including a return after removal.",
+      "readerBoundary": "C/auth/better-auth.ts delegates library interpretation through C/storage/schema/better-auth/index.ts. C/auth/access-token-store.ts checks the retained marker before decoding OpenKit token data. The optional `channel` on an integration principal in `principal_ref_json` binds that Token to a Channel ID and the digest of its owner, both ends and unique binding. An absent binding gives no Channel authority; an unknown or invalid binding fails closed. C/storage-operations/workspace.ts validates `workspace_invitations` target, code digest, and lifecycle invariants; SQL identity/scope/lifecycle validators remain closed. C/auth/membership-copy.ts carries current IDs. If membership is unreadable, only the owner returns, with a new ID.",
+      "fixtureSources": "C/auth/identity.test.ts; C/storage/membership-copy.test.ts",
       "gapOrLimit": "No per-row original library writer version. Library replacement requires qualified decoding or an accepted one-way migration when continuity applies; current revocation/journal checks do not prove carry-forward."
     },
     {
@@ -155,23 +155,73 @@
     },
     {
       "family": "Vault reference metadata, injection plans/receipts, use and administrative Audit",
-      "predecessorLocation": "References in Core, User or Workspace by owner; plans and receipts in Core; use records in Core or Workspace",
+      "predecessorLocation": "Core/User/Workspace SQLite: `vault_references`, `vault_use_records`; Core SQLite: `vault_injection_plans`, `vault_injection_receipts`",
       "predecessorOwner": "docs/core/vault.md; pre-reset Vault secret injection owner",
       "class": "canonical authority and retained use/Audit evidence",
-      "versionMarkerOrIdentity": "J(scope) for scalar rows through 0002_vault_use_stop_requested_at (Core) and 0002_vault_use_stop_requested_at (Workspace) adding nullable vault_use_records.stop_requested_at; J(core) 0001_scope_owner_guards requires owner_scope = 'server' and null workspace_id on Core vault_use_records; J(workspace) 0001_scope_owner_guards_and_drop_unused requires owner_scope = 'workspace' and owning workspace_id on Workspace vault_use_records; plans and receipts retain grant scope, owner id and generation. Plan material version is not live authority",
-      "readerBoundary": "C/storage/vault-native-codecs.ts validates closed reference, issuance, visibility, revocation and outcome fields; C/storage/schema/vault-grants.ts, C/storage/schema/vault-injection-plans.ts, C/storage/schema/vault-injection-receipts.ts, C/storage/schema/vault-references.ts and C/storage/schema/vault-use-records.ts define native columns, including partial index vault_use_records_open_stop_wish_idx on (launch_id) WHERE stop_requested_at IS NOT NULL. Emergency withdrawal (vault.secret-emergency-revoke, vault.login-quarantine, vault.binding-revoke) sets non-empty ISO stop_requested_at on value-bearing use rows of open or concurrent launches; Core clears stop_requested_at to NULL only after proving the launch has no open execution Sandbox left and closing any unclosed binding plan and active receipts (leaving stop_requested_at open to retry when binding recovery fails). Workspace restore (C/vault/vault-copy.ts) carries over every live vault_use_records row with non-null stop_requested_at from the replaced database into the restored database, including when the backup predates the use record. Workspace export writes vault_use_records rows as stored, so it includes the non-secret stop_requested_at timestamp when present. Core refuses new credential delivery to any launch with an open stop_requested_at and no retention deletes a row whose stop_requested_at is open.",
-      "fixtureSources": "C/storage/scope-owner-guards.test.ts; C/contract/two-kinds-of-credential-withdrawal.test.ts; C/storage/vault-stop-wishes-recovery.contract.test.ts; C/runtime/withdrawn-credentials.contract.test.ts",
-      "gapOrLimit": "No independent row-major selector on these scalar families. Injection receipts can retain the original attempt ID, exposure class and exposure end time; absent fields do not prove credential exposure or its end. Login JSON and marked grants have separate rows below."
+      "versionMarkerOrIdentity": "J(scope) through 0003_vault_owner_records (Core/Workspace) and 0002_vault_owner_records (User). J(core) 0001_scope_owner_guards requires owner_scope = 'server' and null workspace_id on Core vault_use_records; J(workspace) 0001_scope_owner_guards_and_drop_unused requires owner_scope = 'workspace' and owning workspace_id on Workspace vault_use_records; J(user) 0002_vault_owner_records requires owner_scope = 'user' and null workspace_id on User vault_use_records. J(owner) assigns one concealed value field, Worker access only for Workspace items, no display to people and no stated destination limit to earlier items. Missing created_by_json means unknown. Only Core subscription credentials have the private provider and account slot pair. The pair never selects or creates an account. Plans and receipts retain grant scope, owner ID and generation. Plan material version is not live authority.",
+      "readerBoundary": "C/storage/vault-native-codecs.ts validates closed reference, issuance, visibility, revocation and outcome fields; C/storage/schema/vault-grants.ts, C/storage/schema/vault-injection-plans.ts, C/storage/schema/vault-injection-receipts.ts, C/storage/schema/vault-references.ts and C/storage/schema/vault-use-records.ts define native columns, including partial index vault_use_records_open_stop_wish_idx on (launch_id) WHERE stop_requested_at IS NOT NULL. Emergency withdrawal (vault.secret-emergency-revoke, vault.login-quarantine, vault.binding-revoke) sets non-empty ISO stop_requested_at on value-bearing use rows of open or concurrent launches; Core clears stop_requested_at to NULL only after proving the launch has no open execution Sandbox left and closing any unclosed binding plan and active receipts (leaving stop_requested_at open to retry when binding recovery fails). Workspace restore (C/vault/vault-copy.ts) carries over every live vault_use_records row with non-null stop_requested_at from the replaced database into the restored database, including when the backup predates the use record. Workspace export writes vault_use_records rows as stored, so it includes the non-secret stop_requested_at timestamp when present. Core refuses new credential delivery to any launch with an open stop_requested_at and no retention deletes a row whose stop_requested_at is open. Restore readers retain the names and meanings of identity, owner, version, ending, holder, place, stop request and holder end. An unknown ending reason still ends the record. A holder omitted from a portable history has end proof not-followed. An open holder prevents deletion of its use record.",
+      "fixtureSources": "C/storage/scope-owner-guards.test.ts; C/contract/two-kinds-of-credential-withdrawal.test.ts; C/storage/vault-stop-wishes-recovery.contract.test.ts; C/runtime/withdrawn-credentials.contract.test.ts; C/storage/vault-owner-upgrade.contract.test.ts",
+      "gapOrLimit": "No independent row-major selector on these scalar families. Injection receipts can retain the original attempt ID, exposure class and exposure end time; absent fields do not prove credential exposure or its end. Login JSON and marked grants have separate rows below. The User use table and holder, delivery and connection columns are reserved. A null holder on earlier uses gives no proof of delivery or erasure."
     },
     {
       "family": "Vault grants",
       "predecessorLocation": "Core/Workspace/User SQLite: `vault_grants`, by grant owner, independent of reference placement",
       "predecessorOwner": "docs/core/vault.md",
       "class": "canonical issuance authority",
-      "versionMarkerOrIdentity": "schema_version 1; J(owner); target grants retain reference scope, owner id, generation and reference id",
-      "readerBoundary": "C/storage/vault-native-codecs.ts checks the row marker before grant decoding; the owner file supplies tenant identity, and imported history cannot grant use",
+      "versionMarkerOrIdentity": "schema_version 1; J(owner); target grants retain reference scope, owner id, generation and reference id. Grant terms and pending approvals reserve field, destination, connection ID and share ID (Workspace only). A core-connection names exactly one connection. The backend-provider path reserves one exact destination and a Worker holder until the Sandbox ends.",
+      "readerBoundary": "C/storage/vault-native-codecs.ts checks the row marker before grant decoding; the owner file supplies tenant identity, and imported history cannot grant use. An unknown ending reason still ends the grant. Reserved paths confer no authority.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "Pre-stable cutover is not predecessor conversion or release-pair proof."
+    },
+    {
+      "family": "Vault encrypted values",
+      "predecessorLocation": "Core/User/Workspace SQLite: `vault_material`",
+      "predecessorOwner": "docs/core/vault.md",
+      "class": "canonical encrypted secret",
+      "versionMarkerOrIdentity": "J(owner), format_version 1. One reference_id and material_version, a 12-byte nonce and AES-256-GCM ciphertext with its tag, both binary, and created_at.",
+      "readerBoundary": "C/storage/schema/vault-material.ts defines the stored form. Restore keeps the identity, owner, version, ending and encrypted bytes unchanged. Only Vault opens a value.",
+      "fixtureSources": "C/storage/vault-owner-upgrade.contract.test.ts",
+      "gapOrLimit": "Whole deployment backups retain encrypted values, never the master key. Workspace copies, exports and derived indexes omit values. Withdrawal or owner deletion removes the value."
+    },
+    {
+      "family": "Vault master key check",
+      "predecessorLocation": "Core SQLite: `vault_key_check`",
+      "predecessorOwner": "docs/core/vault.md",
+      "class": "canonical encrypted key check",
+      "versionMarkerOrIdentity": "J(core), singleton id 1, format_version 1, binary nonce and authenticated ciphertext, created_at.",
+      "readerBoundary": "C/storage/schema/vault-material.ts defines the deployment check. Only Vault verifies it.",
+      "fixtureSources": "C/storage/vault-owner-upgrade.contract.test.ts",
+      "gapOrLimit": "Only a whole deployment copy carries the check. It lasts for the deployment."
+    },
+    {
+      "family": "Vault shares",
+      "predecessorLocation": "User SQLite: `vault_shares`",
+      "predecessorOwner": "docs/core/vault.md",
+      "class": "canonical consent",
+      "versionMarkerOrIdentity": "J(user), share ID, item, Workspace, membership, audience, Worker permission, creation, expiry and ending.",
+      "readerBoundary": "C/storage/schema/vault-material.ts defines the consent. An unknown ending reason still ends a share.",
+      "fixtureSources": "C/storage/vault-owner-upgrade.contract.test.ts",
+      "gapOrLimit": "Reserved. Only a whole deployment backup carries the history. Workspace copies confer no consent."
+    },
+    {
+      "family": "Vault restore history",
+      "predecessorLocation": "Core SQLite: `vault_restores`",
+      "predecessorOwner": "docs/core/vault.md",
+      "class": "canonical restore evidence",
+      "versionMarkerOrIdentity": "J(core), restore ID, whole deployment or one Workspace, backup ID and start, restore time, unreadable owners and confirmation.",
+      "readerBoundary": "C/storage/schema/vault-material.ts defines restore evidence and its confirmation.",
+      "fixtureSources": "C/storage/vault-owner-upgrade.contract.test.ts",
+      "gapOrLimit": "Reserved. Whole deployment history stays outside Workspace copies and exports."
+    },
+    {
+      "family": "Vault epochs excluded after restore",
+      "predecessorLocation": "Core SQLite: `vault_unreturnable_epochs`",
+      "predecessorOwner": "docs/core/vault.md",
+      "class": "canonical restore exclusion",
+      "versionMarkerOrIdentity": "J(core), Host and physical Epoch identify the exclusion, with restore ID and creation time.",
+      "readerBoundary": "C/storage/schema/vault-material.ts defines exclusions for a restored deployment.",
+      "fixtureSources": "C/storage/vault-owner-upgrade.contract.test.ts",
+      "gapOrLimit": "Reserved. Whole deployment history stays outside Workspace copies and exports."
     },
     {
       "family": "Vault Login quota observations",
@@ -658,7 +708,7 @@
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App/Server Knowledge/NanoHost database",
       "predecessorOwner": "L",
       "class": "canonical setup metadata",
-      "versionMarkerOrIdentity": "J(core): 0000_baseline..0002_vault_use_stop_requested_at; J(workspace): 0000_baseline..0002_vault_use_stop_requested_at; J(user): 0000_baseline..0001_scope_owner_guards; J(services/server-knowledge): 0000_baseline..0001_scope_owner_guards; J(app): 0000_baseline..0002_scope_owner_guards; J(extensions/nanohost): 0000_baseline..0004_drop_unused_tables",
+      "versionMarkerOrIdentity": "J(core): 0000_baseline..0003_vault_owner_records; J(workspace): 0000_baseline..0003_vault_owner_records; J(user): 0000_baseline..0002_vault_owner_records; J(services/server-knowledge): 0000_baseline..0001_scope_owner_guards; J(app): 0000_baseline..0002_scope_owner_guards; J(extensions/nanohost): 0000_baseline..0004_drop_unused_tables",
       "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
       "fixtureSources": "C/storage/layout-report.test.ts",
       "gapOrLimit": "Last baseline reset before v0.2.0 across `core`, `user`, and `workspace` alongside the new `services/server-knowledge` journal; NanoHost and Light App journals stay unchanged. Core refuses older prerelease Data Roots at `core.sqlite` before any write. SQL hashes remain informational; journal identity does not version every JSON payload."

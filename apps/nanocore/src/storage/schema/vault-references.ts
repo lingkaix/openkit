@@ -50,6 +50,17 @@ export const vaultReferences = sqliteTable(
     createdAt: text('created_at').notNull(),
     /** ISO timestamp for latest metadata update. */
     updatedAt: text('updated_at').notNull(),
+    fieldsJson: text('fields_json').notNull().default('[{"id":"value","type":"concealed"}]'),
+    workersMayHold: integer('workers_may_hold', { mode: 'boolean' }).notNull(),
+    peopleMaySee: integer('people_may_see', { mode: 'boolean' }).notNull().default(false),
+    destinationsJson: text('destinations_json'),
+    expiresAt: text('expires_at'),
+    createdByJson: text('created_by_json'),
+    endedAt: text('ended_at'),
+    endedByJson: text('ended_by_json'),
+    endedReason: text('ended_reason'),
+    subscriptionProviderId: text('subscription_provider_id'),
+    subscriptionAccountSlotId: text('subscription_account_slot_id'),
   },
   (table) => [
     index('vault_references_writer_idx')

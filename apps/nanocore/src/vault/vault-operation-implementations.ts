@@ -719,7 +719,10 @@ export function createVaultOperationImplementations(dependencies: {
         : undefined);
     switch (kind) {
       case 'reference-create':
-        return createVaultReferenceOffMain(coreDb!.dataRoot, record as CreateVaultReferenceInput);
+        return createVaultReferenceOffMain(coreDb!.dataRoot, {
+          ...(record as CreateVaultReferenceInput),
+          actor: context.actorRef,
+        });
       case 'reference-advance': {
         const input = record as ControlVaultMainInputMap['reference-advance'];
         return advanceVaultReferenceOffMain(coreDb!.dataRoot, {
@@ -741,6 +744,7 @@ export function createVaultOperationImplementations(dependencies: {
           readonly onStopWishMarkFailed?: ((error: unknown) => void) | undefined;
         };
         return revokeVaultReferenceOffMain(coreDb!.dataRoot, {
+          actor: context.actorRef,
           referenceId: input.referenceId,
           ...(ownerHint ? { owner: ownerHint } : {}),
           ...(input.markStopRequestedAt !== undefined
@@ -767,6 +771,7 @@ export function createVaultOperationImplementations(dependencies: {
       case 'grant-revoke': {
         const input = record as ControlVaultMainInputMap['grant-revoke'];
         return revokeVaultGrantOffMain(coreDb!.dataRoot, {
+          actor: context.actorRef,
           grantId: input.grantId,
           ...(ownerHint ? { owner: ownerHint } : {}),
         });
@@ -1276,7 +1281,8 @@ export function createVaultOperationImplementations(dependencies: {
         const owner = { ownerScope: 'workspace', workspaceId } as const;
         const { value } = await withdrawOrdinary(
           { grantId, workspaceId },
-          () => revokeVaultGrantOffMain(coreDb!.dataRoot, { grantId, owner }),
+          () =>
+            revokeVaultGrantOffMain(coreDb!.dataRoot, { grantId, owner, actor: context.actorRef }),
           { viewer: viewerOf(context) }
         );
         return value as WorkspaceVaultGrant;
@@ -2100,6 +2106,7 @@ export function createVaultOperationImplementations(dependencies: {
                 referenceId,
                 ownerScope: 'user',
                 userId: actor.userId,
+                actor: c.actorRef,
                 displayName: 'Codex harness Login',
                 secretKind: 'codex-auth-json',
                 backendKind: backend.kind,

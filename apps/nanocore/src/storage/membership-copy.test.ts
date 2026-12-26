@@ -166,3 +166,15 @@ it('gives access only to the owner when the live database opens but members are 
   ]);
   expect(backup.invitations()).toEqual([{ id: 'open', status: 'revoked', revision: 2 }]);
 });
+
+it('carries the current membership and starts a new one even for an active owner when membership is lost', () => {
+  const backup = people([['owner', 'active', 1]], []);
+  const live = people([['owner', 'active', 1]], []);
+  const id = (db: People) =>
+    db.sqlite.prepare('SELECT membership_id FROM workspace_members').pluck().get();
+  expect(id(backup)).not.toEqual(id(live));
+  restore(backup, live);
+  expect(id(backup)).toEqual(id(live));
+  restore(backup, live, ['members and invitations']);
+  expect(id(backup)).not.toEqual(id(live));
+});

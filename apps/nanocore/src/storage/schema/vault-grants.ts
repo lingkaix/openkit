@@ -61,6 +61,13 @@ export const vaultGrants = sqliteTable(
     createdAt: text('created_at').notNull(),
     /** ISO timestamp when the grant expires. */
     expiresAt: text('expires_at'),
+    field: text('field'),
+    destination: text('destination'),
+    connectionId: text('connection_id'),
+    shareId: text('share_id'),
+    endedAt: text('ended_at'),
+    endedByJson: text('ended_by_json'),
+    endedReason: text('ended_reason'),
   },
   (table) => [
     check('vault_grants_issuance_check', sql`${table.issuance} IN ('target', 'imported-history')`),

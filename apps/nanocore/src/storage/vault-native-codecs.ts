@@ -3,6 +3,7 @@ import {
   AgentEnvironmentPackageSchema,
 } from '@openkit/config-schema';
 import {
+  type ActorRef,
   ActorRefSchema,
   ExecutionAttemptIdSchema,
   isEntityId,
@@ -102,6 +103,7 @@ export interface VaultReferenceRecord {
 
 /** Raw SQLite row for one vault reference. */
 export interface VaultReferenceRow {
+  readonly ended_reason: string | null;
   readonly reference_id: string;
   readonly owner_scope: VaultReferenceOwnerScope;
   readonly workspace_id: string | null;
@@ -123,6 +125,7 @@ export interface VaultReferenceRow {
 
 /** Input used to create one non-secret vault reference. */
 export interface CreateVaultReferenceInput {
+  readonly actor?: ActorRef | undefined;
   /** Stable vault reference id. */
   readonly referenceId: string;
   /** Scope that owns this reference. */
@@ -167,6 +170,7 @@ export interface AdvanceActiveVaultReferenceVersionInput {
 
 /** Input used to revoke one vault reference and dependent grant state. */
 export interface RevokeVaultReferenceInput {
+  readonly actor?: ActorRef | undefined;
   /** Reference to revoke. */
   readonly referenceId: string;
   /** Optional deterministic clock. */
@@ -255,6 +259,7 @@ export function vaultReferenceSelectSql(): string {
     secret_kind,
     backend_kind,
     backend_locator,
+    ended_reason,
     status,
     current_version,
     login_provider,
@@ -320,7 +325,7 @@ export function mapVaultReferenceRow(row: VaultReferenceRow): VaultReferenceReco
     ownerScope: row.owner_scope,
     referenceId: row.reference_id,
     secretKind: row.secret_kind,
-    status: row.status,
+    status: row.status === 'active' && row.ended_reason != null ? 'revoked' : row.status,
     updatedAt: row.updated_at,
     userId: row.user_id,
     workspaceId: row.workspace_id,
@@ -394,6 +399,7 @@ export interface VaultGrantRecord {
 
 /** Raw SQLite row for one vault grant. */
 export interface VaultGrantRow {
+  readonly ended_reason: string | null;
   readonly reference_scope: VaultReferenceOwnerScope | null;
   readonly reference_owner_id: string | null;
   readonly reference_generation: number | null;
@@ -604,6 +610,7 @@ export function vaultGrantSelectSql(): string {
     lifetime,
     policy_decision_id,
     approval_id,
+    ended_reason,
     status,
     created_at,
     expires_at
@@ -631,7 +638,7 @@ export function mapVaultGrantRow(row: VaultGrantRow): VaultGrantRecord {
     lifetime: row.lifetime,
     ownerScope: row.owner_scope,
     policyDecisionId: row.policy_decision_id,
-    status: row.status,
+    status: row.status === 'active' && row.ended_reason != null ? 'revoked' : row.status,
     subjectSummary: row.subject_summary,
     targetAgentId: row.target_agent_id,
     targetLaunchId: row.target_launch_id,

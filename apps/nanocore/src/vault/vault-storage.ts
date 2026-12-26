@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
+  type ActorRef,
   ActorRefSchema,
   allocateEntityId,
   isEntityId,
@@ -154,6 +155,7 @@ const ReferenceListInputSchema = VaultOwnerTargetSchema.extend({
 }).strict();
 
 const ReferenceCreateInputSchema = VaultOwnerTargetSchema.extend({
+  actor: ActorRefSchema.optional(),
   referenceId: z.string().min(1),
   displayName: z.string().min(1),
   secretKind: z.string().min(1),
@@ -180,6 +182,7 @@ const ExcludedMediatedPlanSchema = z
   .strict();
 
 const ReferenceRevokeInputSchema = VaultOwnerTargetSchema.extend({
+  actor: ActorRefSchema.optional(),
   referenceId: z.string().min(1),
   now: z.string().min(1).optional(),
   markStopRequestedAt: z.string().min(1).optional(),
@@ -267,12 +270,14 @@ const GrantCreateCommandInputSchema = GrantCreateInputSchema.extend({
 }).strict();
 
 const GrantRevokeInputSchema = VaultOwnerTargetSchema.extend({
+  actor: ActorRefSchema.optional(),
   grantId: z.string().min(1),
   now: z.string().min(1).optional(),
   audit: PreparedAuditSchema.optional(),
 }).strict();
 
 const GrantNarrowInputSchema = VaultOwnerTargetSchema.extend({
+  actor: ActorRefSchema.optional(),
   grantId: z.string().min(1),
   replacementGrantId: z.string().min(1),
   constraints: z
@@ -529,6 +534,7 @@ const REFERENCE_COMMON_COLUMNS = `
   backend_kind,
   backend_locator,
   status,
+  ended_reason,
   current_version,
   login_provider,
   login_account_id,
@@ -556,6 +562,7 @@ const GRANT_COMMON_COLUMNS = `
   policy_decision_id,
   approval_id,
   status,
+  ended_reason,
   created_at,
   expires_at
 `;
@@ -1432,6 +1439,26 @@ function insertGrantRecordInTx(
   return stored;
 }
 
+function vaultActorJson(payload: {
+  actor?: ActorRef | undefined;
+  audit?: { actor?: ActorRef | null | undefined } | undefined;
+}): string {
+  return JSON.stringify(
+    payload.actor ?? payload.audit?.actor ?? { kind: 'system', id: 'core', responsibleUserId: null }
+  );
+}
+
+function endGrant(tx: StorageWriteTx, grantId: string, at: string, actor: string, reason: string) {
+  return tx.run(
+    `UPDATE vault_grants SET status = 'revoked', ended_at = ?, ended_by_json = ?, ended_reason = ?
+     WHERE grant_id = ? AND status = 'active' AND issuance = 'target'`,
+    at,
+    actor,
+    reason,
+    grantId
+  );
+}
+
 function narrowGrantRecordInTx(
   ctx: StorageWriteContext,
   payload: Omit<z.infer<typeof GrantNarrowInputSchema>, 'replacementGrantId'>,
@@ -1559,9 +1586,12 @@ function narrowGrantRecordInTx(
     timestamp,
     constraints.expiresAt ?? original.expiresAt
   );
-  const retired = ctx.tx.run(
-    "UPDATE vault_grants SET status = 'revoked' WHERE grant_id = ? AND status = 'active' AND issuance = 'target'",
-    original.grantId
+  const retired = endGrant(
+    ctx.tx,
+    original.grantId,
+    timestamp,
+    vaultActorJson(payload),
+    'narrowed'
   );
   if (inserted.changes !== 1 || retired.changes !== 1) {
     refuse('vault_grant_not_active', 'narrow-atomic-swap');
@@ -1715,9 +1745,10 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           login_provider,
           login_account_id,
           login_quarantined,
+          created_by_json,
           created_at,
           updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?)`,
         payload.referenceId,
         payload.displayName,
         payload.secretKind,
@@ -1726,6 +1757,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         payload.login?.provider ?? null,
         payload.login?.accountId ?? null,
         payload.login ? Number(payload.login.quarantined) : null,
+        vaultActorJson(payload),
         timestamp,
         timestamp
       );
@@ -1857,9 +1889,13 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           timestamp
         );
       }
+      const actor = vaultActorJson(payload);
       ctx.tx.run(
-        "UPDATE vault_references SET status = 'revoked', updated_at = ? WHERE reference_id = ?",
+        `UPDATE vault_references SET status = 'revoked', updated_at = ?, ended_at = ?,
+         ended_by_json = ?, ended_reason = 'withdrawn' WHERE reference_id = ? AND status <> 'revoked'`,
         timestamp,
+        timestamp,
+        actor,
         payload.referenceId
       );
       const targetGrants = listVaultGrantsInTx(ctx.tx, payload, {
@@ -1869,12 +1905,8 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       const revokedGrantIds: string[] = [];
       for (const grant of targetGrants) {
         revokedGrantIds.push(grant.grantId);
-        if (grant.status !== 'revoked') {
-          ctx.tx.run(
-            "UPDATE vault_grants SET status = 'revoked' WHERE grant_id = ?",
-            grant.grantId
-          );
-        }
+        if (grant.status === 'active')
+          endGrant(ctx.tx, grant.grantId, timestamp, actor, 'item-withdrawn');
       }
       let stopRequestedLaunchIds: readonly string[] = [];
       if (payload.markStopRequestedAt && ctx.scope !== 'user') {
@@ -2375,10 +2407,13 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     handler: (ctx: StorageWriteContext, payload: z.infer<typeof GrantRevokeInputSchema>) => {
       const grant = readVaultGrantInTx(ctx.tx, payload, payload.grantId);
       if (!grant) refuse('vault_grant_not_found', 'grant-exists');
-      if (grant.status !== 'revoked') {
-        ctx.tx.run(
-          "UPDATE vault_grants SET status = 'revoked' WHERE grant_id = ?",
-          payload.grantId
+      if (grant.status === 'active') {
+        endGrant(
+          ctx.tx,
+          payload.grantId,
+          payload.now ?? new Date().toISOString(),
+          vaultActorJson(payload),
+          'withdrawn'
         );
       }
       const origin = originFromContext(ctx, payload);
@@ -3478,6 +3513,7 @@ export async function createVaultReferenceOffMain(
   const { value } = await decidedWrite(
     () =>
       getCoreStorageClient(dataRoot).write(target, vaultOps.referenceCreate, {
+        actor: input.actor,
         referenceId: input.referenceId,
         ownerScope: input.ownerScope,
         ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
@@ -3591,6 +3627,7 @@ async function workspaceGrantsOf(
 export async function revokeVaultReferenceOffMain(
   dataRoot: string,
   input: {
+    readonly actor?: ActorRef | undefined;
     readonly referenceId: string;
     readonly owner?: VaultOwnerScopeTarget | undefined;
     readonly now?: (() => string) | string | undefined;
@@ -3615,6 +3652,7 @@ export async function revokeVaultReferenceOffMain(
         : input.now
       : undefined;
   const request = {
+    actor: input.actor ?? input.audit?.actor ?? undefined,
     ownerScope: owner.ownerScope,
     ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
     ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
@@ -3695,6 +3733,7 @@ export async function revokeVaultReferenceOffMain(
           ? cascadeGrantRevocationOffMain(dataRoot, grant.grantId, origin, nowStr)
           : revokeVaultGrantOffMain(dataRoot, {
               grantId: grant.grantId,
+              actor: request.actor,
               owner: { ownerScope: 'workspace', workspaceId: origin.id },
               now: nowStr,
             })
@@ -3954,6 +3993,7 @@ export async function createVaultGrantOffMain(
 export async function revokeVaultGrantOffMain(
   dataRoot: string,
   input: {
+    readonly actor?: ActorRef | undefined;
     readonly grantId: string;
     readonly owner?: VaultOwnerScopeTarget | undefined;
     readonly now?: (() => string) | string | undefined;
@@ -3970,6 +4010,7 @@ export async function revokeVaultGrantOffMain(
         : input.now
       : undefined;
   const request = {
+    actor: input.actor ?? input.audit?.actor ?? undefined,
     ownerScope: owner.ownerScope,
     ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
     ...(owner.userId !== undefined ? { userId: owner.userId } : {}),

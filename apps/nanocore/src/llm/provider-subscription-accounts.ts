@@ -1687,6 +1687,7 @@ export class ProviderSubscriptionAccountManager {
               },
               async () => {
                 const created = await createVaultReferenceWithInsertEvidence(this.coreDb, {
+                  actor: this.credentialAudit.getStore()?.actor ?? undefined,
                   backendKind: 'encrypted-file',
                   backendLocator: `encrypted-file://server/vault/${referenceId}`,
                   displayName: VAULT_REFERENCE_DISPLAY_NAME,
@@ -2110,7 +2111,11 @@ export class ProviderSubscriptionAccountManager {
           async () => {
             const revoked =
               coreReference.status === 'active'
-                ? await revokeVaultReference(this.coreDb, { now: this.now, referenceId })
+                ? await revokeVaultReference(this.coreDb, {
+                    now: this.now,
+                    referenceId,
+                    actor: this.credentialAudit.getStore()?.actor ?? undefined,
+                  })
                 : coreReference;
             if (
               revoked.status !== 'revoked' ||

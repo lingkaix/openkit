@@ -31,7 +31,7 @@ function keepOpenStopWishes({ copy, replaced }: WorkspaceRestore): void {
 /** Which secrets the Workspace had and who used them. A copy never holds a secret. */
 const vault: WorkspaceRecords = {
   name: 'Vault history',
-  tables: ['vault_references', 'vault_grants', 'vault_use_records'],
+  tables: ['vault_references', 'vault_grants', 'vault_use_records', 'vault_material'],
   paths: [],
   restore: keepOpenStopWishes,
   verify: (copy) => {
@@ -45,6 +45,7 @@ const vault: WorkspaceRecords = {
   },
   // The names and the use of secrets, and never what they hold.
   exports: {
+    leftOut: { vault_material: 'A Workspace export holds no secret values.' },
     rows: ['vault_use_records'],
     written: ['vault_references', 'vault_grants'],
     write: async (copy, out) => {
