@@ -10,6 +10,7 @@ import {
   fixtureRoot,
   ok,
   type Person,
+  runningCore,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
@@ -22,6 +23,7 @@ import {
   toolNames,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
+import { openNotebook } from '../test-support/notebook.js';
 import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
 import { page } from '../test-support/workspace-content.js';
 
@@ -124,7 +126,8 @@ function answerKnowledgeQuestion(request: ModelRequest, answer = 'Acknowledged.'
   return { text: 'Done.' };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  core = await runningCore(core);
   provider.requests.length = 0;
   provider.answer = (request) => {
     if (toolNames(request).includes('knowledge_result')) {
@@ -823,6 +826,7 @@ it('counts only shared statements, says at least for a cut count, and resumes be
   const result = await learn();
   expect(result.summary).toMatch(/at least \d+ messages wait/i);
   expect(result.waitingMessages).toBeLessThan(114);
+  expect(result.waitingMessages).toBe(112);
   expect(result.waitingMessages).toBeGreaterThan(0);
   const next = await learn();
   expect(next.waitingMessages).toBe(98);
@@ -922,3 +926,132 @@ it('a lost personal citation blocks only the pages that repeat it (A-KNW-26)', a
     )
   );
 });
+
+it('keeps shared batches and notices independent of private Turns (A-KNW-20)', async () => {
+  const { owner } = team;
+  const { id: workspaceId } = ok(
+    await core.call('workspace.create', { name: 'Harbour' }, owner.session)
+  );
+  const book = openNotebook(() => core, workspaceId, owner);
+  const hidden = await book.thread('private');
+  const shared = await book.thread('workspace');
+  const append = async (threadId: string, text: string) =>
+    ok(await book.call('thread.message-append', { threadId, text }));
+  let learned: string[] = [];
+  provider.answer = (request) => {
+    learned = (userJson(request).recentConversations ?? []).flatMap(
+      (turn: { messages: { text: string }[] }) => turn.messages.map((m) => m.text)
+    );
+    return finishLearning();
+  };
+  const run = async () => {
+    const result = ok(await book.call('knowledge.maintain', { instruction: 'Learn.' }));
+    expect(result.outcome).toBe('no-change');
+    return { learned, summary: result.summary, count: result.waitingMessages };
+  };
+  const empty = await run();
+  await append(shared, 'Open.');
+  const visible = await run();
+  expect(visible.learned).toEqual(['Open.']);
+  for (const size of [1, 129]) {
+    for (let i = 0; i < size; i++) await append(hidden, 'Private.');
+    expect(await run()).toEqual(empty);
+    for (let i = 0; i < size; i++) await append(hidden, 'Private.');
+    await append(shared, 'Open.');
+    expect(await run()).toEqual(visible);
+  }
+}, 180000);
+
+it('keeps forgotten messages out of Memory learning before and during a run (A-KNW-12, A-POL-59)', async () => {
+  const { owner } = team;
+  const workspaceId = ownerPersonalWorkspaceId;
+  const { id: threadId } = ok(
+    await core.call(
+      'thread.create',
+      { workspaceId, name: 'Personal', visibility: 'private' },
+      owner.session
+    )
+  );
+  const append = async (text: string) =>
+    ok(await core.call('thread.message-append', { workspaceId, threadId, text }, owner.session))
+      .itemId as string;
+  const revision = async () =>
+    ok(await core.call('memory.list', {}, owner.session)).notebookRevision;
+  const remember = async (pageId: string, text: string) => {
+    const id = await append(text);
+    ok(
+      await core.call(
+        'memory.create',
+        {
+          pageId,
+          baseRevision: await revision(),
+          summary: 'A note.',
+          content: page(pageId, text, { kind: 'user', userId: owner.userId }, [`item:${id}`]),
+        },
+        owner.session
+      )
+    );
+    return id;
+  };
+  const forget = async (pageId: string) => {
+    const input = { pageId, baseRevision: await revision() };
+    const preview = await core.call('memory.forget', input, owner.session);
+    if (preview.body.code === 'cascade_confirmation_required')
+      ok(
+        await core.call(
+          'memory.forget',
+          { ...input, confirmationDigest: preview.body.details.confirmationDigest },
+          owner.session
+        )
+      );
+    else ok(preview);
+  };
+  const before = await remember('early-note', 'Blue sails.');
+  const during = await remember('late-note', 'Green moorings.');
+  const other = await append('Red anchor.');
+  await forget('early-note');
+  const run = async () =>
+    ok(await core.call('memory.maintain', { workspaceId, instruction: 'Learn.' }, owner.session));
+  const seen: { before: boolean; during: boolean; other: boolean }[] = [];
+  provider.answer = async (request) => {
+    const text = JSON.stringify(request.body.messages);
+    seen.push({
+      before: text.includes(before) || text.includes('Blue sails.'),
+      during: text.includes(during) || text.includes('Green moorings.'),
+      other: text.includes(other),
+    });
+    if (seen.length === 1) await forget('late-note');
+    return finishLearning();
+  };
+  const interrupted = await run();
+  expect(seen[0]).toEqual({ before: false, during: true, other: true });
+  expect(interrupted.outcome).toBe('failed');
+  expect((await run()).outcome).toBe('no-change');
+  expect((await run()).outcome).toBe('no-change');
+  expect(seen.slice(1).filter((input) => input.other)).toHaveLength(1);
+  expect(seen.slice(1).some((input) => input.before || input.during)).toBe(false);
+}, 90000);
+
+it('omits a waiting count on failure when an input closed and the overview changed (A-KNW-20)', async () => {
+  const { workspaceId, owner } = team;
+  const book = openNotebook(() => core, workspaceId, owner);
+  const threadId = await createSharedConversation('Sailings');
+  ok(await book.call('thread.message-append', { threadId, text: 'Departure at dawn.' }));
+  provider.answer = async () => {
+    await restrictThread(core, workspaceId, owner, { target: threadId, readers: [owner] });
+    ok(
+      await book.update('index', '---\nokf_version: "0.3"\n---\n# Overview\n\nUpdated overview.\n')
+    );
+    return finishLearning();
+  };
+  const result = await learn();
+  expect(result.outcome).toBe('failed');
+  const { error } = ok(
+    await book.call('turn.read', { threadId: result.threadId, turnId: result.turnId })
+  );
+  expect(error.message).not.toMatch(/messages? wait|more history/i);
+  const { items } = ok(await book.call('thread.items', { threadId: result.threadId }));
+  expect(
+    JSON.stringify(items.filter((item: { turnId: string }) => item.turnId === result.turnId))
+  ).not.toMatch(/messages? wait|more history/i);
+}, 60000);

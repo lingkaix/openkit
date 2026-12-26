@@ -129,6 +129,7 @@ import {
   waitingTells,
 } from './pending-tells.js';
 import { readServerMaintenanceEffect } from './server-knowledge-service.js';
+import { readMemorySuppressionsAsync } from './user-memory-service.js';
 import {
   ensureWorkspaceKnowledgeInitialized,
   type MaintainedNotebookEdit,
@@ -608,12 +609,24 @@ export function createNotebookMaintenance(
     if (context.caller.kind !== 'user') throw new Error('Maintenance belongs to a person.');
     const person = context.caller.userId;
     let waiting = '';
+    let verifyWaiting: (() => Promise<void>) | undefined;
     let told: { readonly id: string; readonly contentDigest: string } | null = null;
     // The Turn itself tells where the information is, so everybody who reads it can go on.
-    const failedWith = (failure: AssistantRefusal): AssistantRefusal => ({
-      ...failure,
-      explanation: withKeptSource(failure.explanation, told?.id) + waiting,
-    });
+    const failedWith = async (failure: AssistantRefusal): Promise<AssistantRefusal> => {
+      // A notebook change can end hand-in before the conversation check runs.
+      if (waiting && verifyWaiting) {
+        try {
+          await asker.assertCurrent();
+          await verifyWaiting();
+        } catch {
+          waiting = '';
+        }
+      }
+      return {
+        ...failure,
+        explanation: withKeptSource(failure.explanation, told?.id) + waiting,
+      };
+    };
     try {
       const priorState = await readMaintenancePriorState(run.history, turn.threadId, turn.id);
       const priorCompleted = priorState.lastCompleted?.knowledgeMaintenance ?? null;
@@ -641,7 +654,9 @@ export function createNotebookMaintenance(
           ? await home.readProposal(task.input.proposalId, turn.threadId, signal)
           : null;
 
-      // Oldest-first O(1) conversation learning applies to Workspace Knowledge and User Memory
+      const notebook = await home.read(turn.threadId, signal);
+      let waitingItemIds: readonly string[] = [];
+      // Oldest-first conversation learning applies to Workspace Knowledge and User Memory
       // maintenance (not Proposal revisions, tells, or Server Knowledge).
       const shouldLearnConversations =
         task.kind === 'maintain' &&
@@ -665,17 +680,23 @@ export function createNotebookMaintenance(
         const select = (skip?: string) =>
           readConversationLearningBatch(history, {
             mode: ownerScope.kind === 'workspace' ? 'workspace' : 'user-memory',
-            ...(ownerScope.kind === 'user' ? { userId: person } : {}),
+            ...(ownerScope.kind === 'user' && {
+              userId: person,
+              forgottenItemIds: [...notebook.suppressions.suppressedSourceReferences]
+                .filter((ref) => ref.startsWith('item:'))
+                .map((ref) => ref.slice(5)),
+            }),
             afterAdmissionOrder: priorCompleted?.learnedThroughAdmissionOrder ?? 0,
             beforeAdmissionOrder: priorState.currentAdmissionOrder,
             deferredRunningTurnIds: priorCompleted?.deferredRunningTurnIds ?? [],
             poisonPillTurnIds: skip ? [skip] : [],
-            singleRetryTurnIds: suspect && !skip ? [suspect] : alone,
+            singleRetryTurnIds: suspect && !skip ? [suspect] : [...alone],
           });
         let batch = await select(suspect);
         if (suspect && !batch.turns.length) batch = await select();
         skippedConversationTurns = batch.skippedTurns;
         waitingMessagesCount = batch.waitingMessages;
+        waitingItemIds = batch.waitingItemIds;
         for (const id of batch.waitingThreadIds) inputThreads.add(id);
         for (const { threadId } of batch.skippedTurns) inputThreads.add(threadId);
         more = batch.more;
@@ -715,6 +736,23 @@ export function createNotebookMaintenance(
           signal,
         };
         const work = { threadIds: [...inputThreads], turnIds: [], itemIds: admittedItemIds };
+        if (ownerScope.kind === 'user') {
+          const items = new Set([...admittedItemIds, ...waitingItemIds].map((id) => `item:${id}`));
+          const forgotten = await readMemorySuppressionsAsync(
+            dataRoot,
+            person,
+            currentCaller,
+            signal
+          );
+          if (forgotten.some((record) => record.sourceReferences.some((ref) => items.has(ref)))) {
+            waiting = '';
+            throw new OperationError(
+              'access_changed',
+              'A statement was forgotten during this run.',
+              409
+            );
+          }
+        }
         const open =
           ownerScope.kind === 'workspace'
             ? await readSourcesOpenToEveryMember(wsHistory, work)
@@ -732,8 +770,7 @@ export function createNotebookMaintenance(
         }
       };
 
-      // Whoever reads this Thread reads what the run says, so nothing else than they may read comes in.
-      const notebook = await home.read(turn.threadId, signal);
+      verifyWaiting = assertConversationOpen;
       // A revising run receives the Proposal's text too, and conversation learning inherits any
       // included Turn's influence (A-KNW-23).
       let externallyInfluenced =

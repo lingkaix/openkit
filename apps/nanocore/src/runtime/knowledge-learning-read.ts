@@ -134,6 +134,7 @@ export interface LearningBatchResult {
   readonly nextDeferredRunningTurnIds: readonly string[];
   readonly waitingMessages: number;
   readonly waitingThreadIds: readonly string[];
+  readonly waitingItemIds: readonly string[];
   readonly more: boolean;
   readonly externallyInfluenced: boolean;
 }
@@ -144,7 +145,15 @@ const MaintenanceStateInputSchema = z.object({
   sourceId: z.string().min(1).optional(),
 });
 
+const LearningScanSchema = z.object({
+  after: z.number().int().nonnegative(),
+  ids: z.array(z.string().min(1)).max(SCAN_PAGE_ROWS),
+});
+type LearningPage = LearningBatchResult | { scan: z.infer<typeof LearningScanSchema> };
+
 const LearningBatchInputSchema = z.object({
+  scan: LearningScanSchema.optional(),
+  forgottenItemIds: z.array(z.string()).optional(),
   mode: z.enum(['workspace', 'user-memory']),
   userId: z.string().min(1).optional(),
   afterAdmissionOrder: z.number().int().nonnegative(),
@@ -164,15 +173,7 @@ interface MaintenanceStateInput extends HistoryRequest {
   readonly sourceId?: string | undefined;
 }
 
-interface LearningBatchInput extends HistoryRequest {
-  readonly mode: 'workspace' | 'user-memory';
-  readonly userId?: string | undefined;
-  readonly afterAdmissionOrder: number;
-  readonly beforeAdmissionOrder: number;
-  readonly deferredRunningTurnIds: readonly string[];
-  readonly poisonPillTurnIds: readonly string[];
-  readonly singleRetryTurnIds: readonly string[];
-}
+type LearningBatchInput = HistoryRequest & z.infer<typeof LearningBatchInputSchema>;
 
 function refuseInvalid(check: string): never {
   throw new StorageOperationRefusalError('invalid_request', {
@@ -215,6 +216,7 @@ function humanMessages(
   contentRoot: string | null,
   turnIds: readonly string[],
   userId: string | undefined,
+  forgotten: string,
   countOnly = false
 ) {
   const limit = countOnly ? SCAN_PAGE_ROWS : MAX_LEARNING_RUN_BYTES + 1;
@@ -222,24 +224,26 @@ function humanMessages(
     `SELECT e.id, e.turn_id, json_extract(e.identity_json, '$.threadId') AS thread_id, e.content_json
      FROM control_product_entries e
      WHERE e.kind = 'item' AND e.is_current = 1 AND e.turn_id IN (SELECT value FROM json_each(?))
+       AND e.id NOT IN (SELECT value FROM json_each(?))
        AND json_extract(e.identity_json, '$.type') = 'user-message'
        AND json_extract(e.identity_json, '$.actor.kind') = 'user'
        AND (? IS NULL OR json_extract(e.identity_json, '$.actor.id') = ?)
      ORDER BY e.item_order, e.sequence LIMIT ?`,
     JSON.stringify(turnIds),
+    forgotten,
     userId ?? null,
     userId ?? null,
     limit
   );
   const messages: LearningTurnMessage[] = [];
   let bytes = 0;
-  let count = 0;
+  const itemIds: string[] = [];
   const threads = new Set<string>();
   for (const row of rows) {
     const item = decodeStoredItem({ tx, owner, contentRoot }, row);
     if (item.type !== 'user-message' || item.ingress !== 'api' || !item.text.trim()) continue;
     if (countOnly) {
-      count++;
+      itemIds.push(item.id);
       threads.add(row.thread_id);
       continue;
     }
@@ -255,13 +259,13 @@ function humanMessages(
   return {
     messages,
     bytes,
-    count,
+    itemIds,
     threads,
     cut: rows.length === limit || bytes > MAX_LEARNING_RUN_BYTES,
   };
 }
 
-/** Off-Main History read operations backing O(1) Knowledge maintenance learning and frontier state. */
+/** Off-Main History read operations backing bounded Knowledge maintenance learning and frontier state. */
 export const knowledgeLearningReadOperations = defineOwnerStorageOperations('History', {
   maintenanceState: {
     kind: 'read',
@@ -388,11 +392,8 @@ export const knowledgeLearningReadOperations = defineOwnerStorageOperations('His
         ...parsed.data,
       };
     },
-    validateOutput: (value: unknown) => value as LearningBatchResult,
-    handler: (
-      { tx, dataRoot }: StorageReadContext,
-      input: LearningBatchInput
-    ): LearningBatchResult => {
+    validateOutput: (value: unknown) => value as LearningPage,
+    handler: ({ tx, dataRoot }: StorageReadContext, input: LearningBatchInput): LearningPage => {
       const {
         owner,
         caller,
@@ -431,14 +432,29 @@ export const knowledgeLearningReadOperations = defineOwnerStorageOperations('His
       let selectedBytes = 0;
       let stopped = false;
       const waiting: string[] = [];
-      // One indexed page per storage request. An unexamined row stays beyond the frontier.
-      const page = tx.all<StoredTurnColumns>(
-        `${SELECT_TURN_COLUMNS} INDEXED BY control_turns_admission_order_idx
+      // Page the physical index separately. Only eligible Turns take a place in
+      // the visible page or establish that there is more. Yield between reads.
+      const ids = input.scan?.ids ?? [];
+      const rows = tx.all<Pick<StoredTurnColumns, 'id' | 'thread_id' | 'admission_order'>>(
+        `SELECT id, thread_id, admission_order FROM control_turns INDEXED BY control_turns_admission_order_idx
          WHERE admission_order > ? AND admission_order < ? ORDER BY admission_order LIMIT ?`,
-        afterAdmissionOrder,
+        input.scan?.after ?? afterAdmissionOrder,
         beforeAdmissionOrder,
-        SCAN_PAGE_ROWS + 1
+        SCAN_PAGE_ROWS
       );
+      let after = input.scan?.after ?? afterAdmissionOrder;
+      for (const raw of rows) {
+        after = raw.admission_order;
+        if (checkThread(raw.thread_id).eligible) ids.push(raw.id);
+        if (ids.length > SCAN_PAGE_ROWS) break;
+      }
+      if (ids.length <= SCAN_PAGE_ROWS && rows.length === SCAN_PAGE_ROWS)
+        return { scan: { after, ids } };
+      const page = tx.all<StoredTurnColumns>(
+        `${SELECT_TURN_COLUMNS} WHERE id IN (SELECT value FROM json_each(?)) ORDER BY admission_order`,
+        JSON.stringify(ids)
+      );
+      const forgotten = JSON.stringify(input.forgottenItemIds ?? []);
       const deferred = deferredRunningTurnIds.length
         ? tx.all<StoredTurnColumns>(
             `${SELECT_TURN_COLUMNS} WHERE id IN (SELECT value FROM json_each(?)) AND admission_order < ? ORDER BY admission_order`,
@@ -456,14 +472,14 @@ export const knowledgeLearningReadOperations = defineOwnerStorageOperations('His
             else nextDeferred.push(raw.id);
           } else {
             const suspect = poisonSet.has(raw.id);
-            const input = suspect ? null : humanMessages(tx, owner, contentRoot, [raw.id], userId);
-            if (!input || input.cut) {
+            const input = humanMessages(tx, owner, contentRoot, [raw.id], userId, forgotten);
+            if (input.cut || (suspect && (!userId || input.messages.length))) {
               if (skippedTurns.length === MAX_SKIPPED_TURNS_PER_RUN) stopped = true;
               else
                 skippedTurns.push({
                   turnId: raw.id,
                   threadId: raw.thread_id,
-                  ...(input && { oversized: true }),
+                  ...(input.cut && { oversized: true }),
                 });
             } else if (input.messages.length) {
               if (
@@ -499,15 +515,20 @@ export const knowledgeLearningReadOperations = defineOwnerStorageOperations('His
         }
       }
       const count = waiting.length
-        ? humanMessages(tx, owner, contentRoot, waiting, userId, true)
+        ? humanMessages(tx, owner, contentRoot, waiting, userId, forgotten, true)
         : null;
       return {
         turns: selected,
         skippedTurns,
-        nextLearnedThroughAdmissionOrder: frontier,
+        nextLearnedThroughAdmissionOrder:
+          stopped || page.length > SCAN_PAGE_ROWS ? frontier : after,
         nextDeferredRunningTurnIds: nextDeferred,
-        waitingMessages: count?.count ?? 0,
-        waitingThreadIds: [...(count?.threads ?? [])],
+        waitingMessages: count?.itemIds.length ?? 0,
+        waitingItemIds: count?.itemIds ?? [],
+        waitingThreadIds: [
+          ...(count?.threads ?? []),
+          ...page.slice(SCAN_PAGE_ROWS).map((row) => row.thread_id),
+        ],
         more: page.length > SCAN_PAGE_ROWS || !!count?.cut,
         externallyInfluenced: selected.some((entry) => entry.externallyInfluenced),
       };
@@ -534,21 +555,18 @@ export async function readMaintenancePriorState(
 /** Reads the oldest-first bounded conversation learning batch off-Main. */
 export async function readConversationLearningBatch(
   scope: WorkspaceHistoryScope,
-  input: {
-    readonly mode: 'workspace' | 'user-memory';
-    readonly userId?: string | undefined;
-    readonly afterAdmissionOrder: number;
-    readonly beforeAdmissionOrder: number;
-    readonly deferredRunningTurnIds: readonly string[];
-    readonly poisonPillTurnIds: readonly string[];
-    readonly singleRetryTurnIds: readonly string[];
-  }
+  input: Omit<z.input<typeof LearningBatchInputSchema>, 'scan'>
 ): Promise<LearningBatchResult> {
   const target = await historyTarget(scope, 'read');
-  return getCoreStorageClient(scope.dataRoot).read(
-    target,
-    knowledgeLearningReadOperations.ops.learningBatch,
-    { owner: scope.owner, caller: scope.caller, ...input },
-    { signal: scope.signal }
-  );
+  let scan: z.infer<typeof LearningScanSchema> | undefined;
+  for (;;) {
+    const result: LearningPage = await getCoreStorageClient(scope.dataRoot).read(
+      target,
+      knowledgeLearningReadOperations.ops.learningBatch,
+      { owner: scope.owner, caller: scope.caller, ...input, scan },
+      { signal: scope.signal }
+    );
+    if (!('scan' in result)) return result;
+    scan = result.scan;
+  }
 }
