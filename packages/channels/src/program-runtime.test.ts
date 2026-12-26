@@ -1,0 +1,118 @@
+// openkit-test-platform: posix
+
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, it, vi } from 'vitest';
+import { Confirmations } from './confirmation.js';
+import { ChannelFiles } from './files.js';
+import { Incoming } from './incoming.js';
+import { ProgramRuntime } from './program-runtime.js';
+import { Sessions } from './sessions.js';
+
+const frame = (method: string, params: object) =>
+  Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }));
+const initialize = (session: string, replaces: string | null) =>
+  frame('initialize', {
+    session,
+    replaces,
+    protocolVersion: 1,
+    program: { name: 'test', version: '1' },
+    capabilities: { input: true, textLimit: 2000 },
+  });
+async function openSend() {
+  const files = new ChannelFiles(mkdtempSync(join(tmpdir(), 'channel-runtime-')), Date.now());
+  const confirmations = new Confirmations();
+  const sessions = new Sessions(files, Date.now());
+  const next = vi.fn().mockResolvedValue(null);
+  const runtime = new ProgramRuntime(
+    {
+      files,
+      sessions,
+      next,
+      incoming: new Incoming(
+        files,
+        confirmations,
+        async () => null,
+        async () => 'later'
+      ),
+    },
+    confirmations
+  );
+  const { connection: id, key } = await runtime.manage('connection-add', {
+    program: 'own',
+    name: 'Chat',
+    owner: { kind: 'server' },
+    by: 'admin',
+  });
+  if (!key) throw new Error('Expected a key for an own program');
+  const session = randomUUID();
+  expect(await runtime.request(key, initialize(session, null))).toHaveProperty('result');
+  const claim = sessions.claim(id, session, 'notice', null, Date.now());
+  if (!claim || 'code' in claim) throw new Error('Expected a claim');
+  return { id, key, session, runtime, files, next };
+}
+
+it('blocks a takeover with the old key during a change, but accepts the outstanding result', async () => {
+  const { id, key, session, runtime, files, next } = await openSend();
+  const takeover = initialize(randomUUID(), session);
+  const replacement = runtime.manage('connection-key', { id, by: 'admin' });
+  expect(await runtime.request(key, takeover)).toMatchObject({
+    error: { code: -32004, message: 'later' },
+  });
+  expect(files.history.last.get(id)?.start.session).toBe(session);
+  expect(
+    await runtime.request(
+      key,
+      frame('next', { session, after: 1, outcome: { result: 'sent', text: null } })
+    )
+  ).toMatchObject({ result: { send: null } });
+  expect(next).not.toHaveBeenCalled();
+  const changed = await replacement;
+  if (!('key' in changed)) throw new Error('Expected a replacement');
+  expect(files.history.last.get(id)?.sends.get(1)?.result?.state).toBe('sent');
+  expect(await runtime.request(key, takeover)).toBeNull();
+  expect(await runtime.request(key, Buffer.from('{'))).toBeNull();
+  expect(await runtime.request(changed.key, takeover)).toHaveProperty('result');
+});
+
+it('answers a pending poll when a key is replaced without waiting for discovery', async () => {
+  const { id, key, session, runtime, next } = await openSend();
+  const blocked = Promise.withResolvers<null>();
+  next.mockReturnValueOnce(blocked.promise);
+  const poll = runtime.request(
+    key,
+    frame('next', { session, after: 1, outcome: { result: 'sent', text: null } })
+  );
+  expect(next).toHaveBeenCalledOnce();
+  await runtime.manage('connection-key', { id, by: 'admin' });
+  try {
+    expect(
+      await Promise.race([poll, new Promise((resolve) => setImmediate(() => resolve('waiting')))])
+    ).toMatchObject({ result: { send: null } });
+  } finally {
+    blocked.resolve(null);
+  }
+});
+
+it('ends an unreported send as unknown after five seconds without admitting another request', async () => {
+  vi.useFakeTimers();
+  try {
+    const { id, key, session, runtime, files } = await openSend();
+    const disabled = runtime.manage('connection-settings', { id, name: 'Chat', enabled: false });
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(files.history.last.get(id)?.open).toBeDefined();
+    expect(await runtime.request(key, initialize(randomUUID(), session))).toMatchObject({
+      error: { code: -32004 },
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await disabled).toBe(true);
+    expect(files.history.last.get(id)?.sends.get(1)?.result?.state).toBe('unknown');
+    expect(await runtime.request(key, initialize(randomUUID(), session))).toMatchObject({
+      error: { code: -32006 },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
