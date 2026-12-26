@@ -1271,7 +1271,11 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     case 'validate-memory-candidate':
       return orRefusal((): FileWorkerNotebookValidation => {
         const { userId, pageScopeId, baseFiles, candidateFiles, scopeSchemaText } = request;
-        const { registeredSources } = admitMemoryPageSources(candidateFiles, request.sourceDigests);
+        const { registeredSources, resolvedReferences } = admitMemoryPageSources(
+          candidateFiles,
+          request.sourceDigests,
+          new Set(request.allowedItemIds ?? [])
+        );
         return validateNotebookCandidate({
           ownerScope: { kind: 'user', userId },
           pageScopeId,
@@ -1279,7 +1283,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           candidate: { files: candidateFiles },
           scopeSchemaText,
           registeredSources,
-          resolvedReferences: new Map(),
+          resolvedReferences,
           ...(request.suppressedPageIds?.length
             ? { suppressedPageIds: request.suppressedPageIds }
             : {}),

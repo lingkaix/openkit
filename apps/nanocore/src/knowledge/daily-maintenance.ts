@@ -48,16 +48,13 @@ const STALE_PROPOSAL_INSTRUCTION =
   'Revise this open Proposal against the current notebook revision so a person can review the updated version.';
 const MAX_DAILY_STALE_PROPOSALS = 5;
 
-/**
- * Keeps one notebook current. It does not ask the run to learn from recent conversations.
- * That slice is separate, and this pass does not start it.
- */
+/** Keeps one notebook current and learns durable facts from recent eligible conversations. */
 const WORKSPACE_INSTRUCTION =
-  'Keep this notebook current. Preserve edits that a person made, keep the overview current, and do not invent sources.';
+  'Keep this notebook current and learn durable facts from recent Workspace conversations, citing each human message as item:<itemId>. Preserve edits that a person made, keep the overview current, and do not invent sources.';
 const SERVER_INSTRUCTION =
   'Organize explicit Server inputs and human notebook edits, preserve them, and keep the overview current. Do not learn from Workspace or User Threads.';
 const USER_INSTRUCTION =
-  'Consolidate this User notebook and its admitted explicit personal information. Preserve human edits and keep the Memory overview current. Do not learn from Workspace Threads.';
+  'Consolidate this User notebook from recent private conversations and admitted personal information, citing each human message as item:<itemId>. Preserve human edits and keep the Memory overview current. Do not learn from Workspace Threads.';
 
 const ACTION = 'knowledge.maintenance.schedule';
 /** How long after a pass the shared scan may look again. The stored Turn decides the day. */

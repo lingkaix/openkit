@@ -12,6 +12,7 @@ import {
 import {
   type ActorRef,
   compareCodeUnits,
+  ItemIdSchema,
   KnowledgeContentReferenceSchema,
   type KnowledgeNotebookAdmission,
 } from '@openkit/protocol';
@@ -20,6 +21,8 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { STORAGE_LIMITS } from '@openkit/storage';
 import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
+import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
+import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
   type AdmittedOperationContext,
@@ -32,6 +35,7 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
+import { readOpenSources } from '../runtime/source-lineage-read.js';
 import { findPrivateConversationHead, workspaceHistory } from '../runtime/work-history.js';
 import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
@@ -222,9 +226,12 @@ function memoryPageFactsFromParsed(path: string, content: string, document: OkfD
   const sources = extractOkfSourceReferences(document);
   if (
     !sources ||
-    sources.some(
-      (reference) => !resolveRegisteredKnowledgeSourceReference(reference, new Map()).targetId
-    )
+    sources.some((reference) => {
+      if (reference.startsWith('item:')) {
+        return !ItemIdSchema.safeParse(reference.slice('item:'.length)).success;
+      }
+      return !resolveRegisteredKnowledgeSourceReference(reference, new Map()).targetId;
+    })
   ) {
     return null;
   }
@@ -447,17 +454,82 @@ const admitUserPageSources = (
   pointers: ReadonlyMap<string, SourcePointer>
 ) => admitMemoryPageSources(files, digestsOf(pointers));
 
+/**
+ * Resolves which `item:<id>` citations mentioned in Memory candidate pages or commit references
+ * belong to a readable personal-Workspace conversation of `userId`.
+ */
+async function resolveAllowedUserMemoryItemIdsAsync(
+  dataRoot: string,
+  userId: string,
+  caller: StorageCaller,
+  candidateFiles: Readonly<Record<string, string>>,
+  extraReferences: readonly string[] = [],
+  signal?: AbortSignal
+): Promise<readonly string[]> {
+  const itemIds = new Set<string>();
+  const pattern = /\bitem:(it_[A-Za-z0-9_-]+)/g;
+  for (const [path, content] of Object.entries(candidateFiles)) {
+    if (path.startsWith('@sources/')) continue;
+    for (const match of content.matchAll(pattern)) {
+      if (match[1]) itemIds.add(match[1]);
+    }
+  }
+  for (const ref of extraReferences) {
+    if (ref.startsWith('item:')) itemIds.add(ref.slice('item:'.length));
+  }
+  if (itemIds.size === 0) return [];
+  const personalWorkspaceId =
+    resolveWorkspaceAuthoritySnapshot(dataRoot)?.users[userId]?.personalWorkspaceId ??
+    (
+      await readCoreAuthorityOffMain(dataRoot, {
+        dataRoot,
+        mode: 'none',
+        extraUserIds: [userId],
+      })
+    ).authority.users[userId]?.personalWorkspaceId;
+  if (!personalWorkspaceId) return [];
+  const open = await readOpenSources(
+    { ...workspaceHistory(dataRoot, personalWorkspaceId, caller), signal },
+    null,
+    { threadIds: [], turnIds: [], itemIds: [...itemIds] }
+  );
+  return open.itemIds;
+}
+
 /** Checks all pages of a candidate in the file worker. @throws NotebookError when one is not valid. */
 async function validateMemoryCandidate(input: {
+  readonly dataRoot: string;
   readonly userId: string;
+  readonly caller: StorageCaller;
   readonly loaded: { readonly knowledgeBaseId: string; readonly scopeSchemaText: string };
   readonly baseFiles: Readonly<Record<string, string>>;
   readonly candidateFiles: Readonly<Record<string, string>>;
   readonly pointers: ReadonlyMap<string, SourcePointer>;
+  readonly allowedItemIds?: readonly string[] | undefined;
   readonly suppressedPageIds?: readonly string[] | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<FileWorkerNotebookValidation> {
-  const { userId, loaded, baseFiles, candidateFiles, pointers, suppressedPageIds, signal } = input;
+  const {
+    dataRoot,
+    userId,
+    caller,
+    loaded,
+    baseFiles,
+    candidateFiles,
+    pointers,
+    suppressedPageIds,
+    signal,
+  } = input;
+  const allowedItemIds =
+    input.allowedItemIds ??
+    (await resolveAllowedUserMemoryItemIdsAsync(
+      dataRoot,
+      userId,
+      caller,
+      candidateFiles,
+      [],
+      signal
+    ));
   const validation = await fileWorkerValidateMemoryCandidate(
     {
       userId,
@@ -466,6 +538,7 @@ async function validateMemoryCandidate(input: {
       candidateFiles,
       scopeSchemaText: loaded.scopeSchemaText,
       sourceDigests: digestsOf(pointers),
+      ...(allowedItemIds.length > 0 ? { allowedItemIds } : {}),
       ...(suppressedPageIds?.length ? { suppressedPageIds } : {}),
     },
     signal
@@ -1044,7 +1117,23 @@ async function validateUserProposalCandidateAsync(input: {
   const availableDigests = new Map<string, string | null>(
     [...pointers.values()].map(({ source }) => [source.id, source.contentDigest])
   );
+  const allowedItemIds = await resolveAllowedUserMemoryItemIdsAsync(
+    dataRoot,
+    userId,
+    caller,
+    candidateFiles,
+    sourceReferences,
+    signal
+  );
+  const allowedItemSet = new Set(allowedItemIds);
   for (const reference of sourceReferences) {
+    if (reference.startsWith('item:')) {
+      const itemId = reference.slice('item:'.length);
+      if (!ItemIdSchema.safeParse(itemId).success || !allowedItemSet.has(itemId)) {
+        throw new NotebookError('invalid_request');
+      }
+      continue;
+    }
     const resolved = resolveRegisteredKnowledgeSourceReference(reference, availableDigests);
     if (!resolved.targetId || !resolved.resolved || !pointers.has(resolved.targetId)) {
       throw new NotebookError('invalid_request');
@@ -1064,11 +1153,14 @@ async function validateUserProposalCandidateAsync(input: {
     ...new Set([...activeSuppressions.suppressedPageIds, ...(extraSuppressedPageIds ?? [])]),
   ];
   await validateMemoryCandidate({
+    dataRoot,
     userId,
+    caller,
     loaded,
     baseFiles,
     candidateFiles,
     pointers,
+    allowedItemIds,
     suppressedPageIds,
     signal,
   });
@@ -1522,7 +1614,9 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
       throw new NotebookError('invalid_request', undefined, ['source_not_available']);
     }
     const validation = await validateMemoryCandidate({
+      dataRoot,
       userId,
+      caller: context.caller,
       loaded,
       baseFiles: headFiles,
       candidateFiles,
@@ -2258,7 +2352,9 @@ export function createUserMemoryOperationImplementations(dependencies: {
             { actor: producer, previousContent: null }
           );
           await validateMemoryCandidate({
+            dataRoot,
             userId,
+            caller: context.caller,
             loaded: { knowledgeBaseId, scopeSchemaText },
             baseFiles: { 'index.md': DEFAULT_NOTEBOOK_INDEX },
             candidateFiles: { 'index.md': DEFAULT_NOTEBOOK_INDEX, [path]: normalized },
@@ -3446,7 +3542,9 @@ export async function forgetUserMemoryPageDirectAsync(
             ]),
           ];
           await validateMemoryCandidate({
+            dataRoot,
             userId,
+            caller: context.caller,
             loaded,
             baseFiles: headFiles,
             candidateFiles,

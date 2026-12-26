@@ -1,5 +1,10 @@
 import type { SubmitConversationResponse } from '@openkit/app-api-schemas';
-import { deriveEntityId, type Item, type Turn } from '@openkit/protocol';
+import {
+  deriveEntityId,
+  type Item,
+  RetainedKnowledgeMaintenanceOutcomeSchema,
+  type Turn,
+} from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { recoverWorkspaces } from '../bootstrap/workspace-recovery-walk.js';
 import { OperationError } from '../operation-error.js';
@@ -28,8 +33,9 @@ import {
   type WorkspaceHistoryScope,
   workspaceHistory,
 } from '../runtime/work-history.js';
-import { endTurn } from '../runtime/work-history-writes.js';
+import { endTurn, recordTurn } from '../runtime/work-history-writes.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
+import type { StoredKnowledgeMaintenance } from '../storage/retained-work-metadata-v1.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { redactInternalAgentText } from './redaction.js';
 
@@ -54,6 +60,8 @@ export type AssistantOutcome =
       readonly text: string;
       /** What a maintenance run did to a notebook. Its text is the summary of that. */
       readonly maintenance?: MaintenanceOutcome;
+      /** Core-private Knowledge maintenance frontier and waiting-tell state recorded on completion. */
+      readonly knowledgeMaintenance?: StoredKnowledgeMaintenance;
       /** Work that the person has to confirm. The answer and this question are one write. */
       readonly proposal?: ProposedHandoff | null;
     }
@@ -198,6 +206,7 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     /** Ends the Turn with an answer. A question that cannot be asked leaves no answer either. */
     const answered = async ({
       maintenance,
+      knowledgeMaintenance,
       proposal,
       text,
     }: Extract<AssistantOutcome, { kind: 'answered' }>): Promise<Extract<
@@ -205,7 +214,13 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       { kind: 'refused' }
     > | null> => {
       const id = conversationAnswerId(turn.id);
-      const answer: Item = maintenance
+      if (knowledgeMaintenance) {
+        await recordTurn(history, turn.id, { knowledgeMaintenance });
+      }
+      const storedMaintenance = maintenance
+        ? RetainedKnowledgeMaintenanceOutcomeSchema.parse(maintenance)
+        : undefined;
+      const answer: Item = storedMaintenance
         ? {
             ...base,
             id,
@@ -213,8 +228,8 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
             ingress: 'core',
             level: 'info',
             title: 'Knowledge maintenance completed',
-            summary: maintenance.summary,
-            knowledgeMaintenanceResult: maintenance,
+            summary: storedMaintenance.summary,
+            knowledgeMaintenanceResult: storedMaintenance,
           }
         : {
             ...base,

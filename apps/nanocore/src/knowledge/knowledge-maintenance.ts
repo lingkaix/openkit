@@ -2,11 +2,18 @@ import { KnowledgeNotebookPathSchema, operationToolName } from '@openkit/app-api
 import type { KnowledgeMaintenance } from '@openkit/config-schema';
 import {
   compareCodeUnits,
+  type KnowledgeMaintenanceOutcome,
   type KnowledgeOwnerScope,
   responsibleUserIdForActor,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
+import {
+  recordServerAuditEvent,
+  recordUserAuditEvent,
+  recordWorkspaceAuditEvent,
+} from '../audit-events.js';
 import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
@@ -35,11 +42,19 @@ import {
 import { OperationError } from '../operation-error.js';
 import { conversationAnswerId, KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
 import {
+  isMessageSpecificMaintenanceFailure,
+  type LearningTurnBatchItem,
+  POISON_PILL_FAILURE_LIMIT,
+  readConversationLearningBatch,
+  readMaintenancePriorState,
+} from '../runtime/knowledge-learning-read.js';
+import {
   KNOWLEDGE_MAINTENANCE,
   knowledgeWorkOperations,
   type MaintenanceCommand,
   maintenanceEffectRequestId,
 } from '../runtime/knowledge-work-operations.js';
+import { readOpenSources } from '../runtime/source-lineage-read.js';
 import {
   getTurn,
   type HistoryScope,
@@ -51,6 +66,7 @@ import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { type ContentOwner, contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import type { StoredKnowledgeMaintenance } from '../storage/retained-work-metadata-v1.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type MaintenanceEffect,
@@ -287,7 +303,7 @@ export type MaintainNotebook = (
   task: MaintenanceTask,
   asking: MaintenanceAsking | null,
   context: AdmittedOperationContext
-) => Promise<MaintenanceOutcome>;
+) => Promise<KnowledgeMaintenanceOutcome>;
 
 /** Creates the maintenance that every kind of notebook shares. */
 export function createNotebookMaintenance(
@@ -383,7 +399,8 @@ export function createNotebookMaintenance(
     run: AssistantRun,
     context: AdmittedOperationContext,
     notebook: NotebookPages,
-    reading: ReturnType<typeof openReading>
+    reading: ReturnType<typeof openReading>,
+    assertConversationOpen: () => Promise<void>
   ) {
     const copy: Copy = new Map();
     let outcome: MaintenanceOutcome | null = null;
@@ -399,6 +416,7 @@ export function createNotebookMaintenance(
       try {
         // What the run has read must still be open for all readers when it becomes a page.
         await reading.assertUnchanged();
+        await assertConversationOpen();
         const complete =
           task.kind === 'tell' && home.completeTold ? home.completeTold(copy, notebook) : copy;
         const revisingProposalId = task.kind === 'maintain' ? task.input.proposalId : undefined;
@@ -514,7 +532,8 @@ export function createNotebookMaintenance(
     run: AssistantRun,
     task: MaintenanceTask,
     asking: MaintenanceAsking | null,
-    given: AdmittedOperationContext
+    given: AdmittedOperationContext,
+    onLiveWaitingMessages?: (count: number) => void
   ): Promise<AssistantOutcome> {
     const { ownerScope, runsIn } = home;
     const { turn, signal } = run;
@@ -534,6 +553,8 @@ export function createNotebookMaintenance(
       explanation: withKeptSource(failure.explanation, told?.id),
     });
     try {
+      const priorState = await readMaintenancePriorState(run.history, turn.threadId, turn.id);
+      const priorCompleted = priorState.lastCompleted?.knowledgeMaintenance ?? null;
       let information: object | null = null;
       if (task.kind === 'tell') {
         const { content, sources: references } = task.input;
@@ -557,12 +578,121 @@ export function createNotebookMaintenance(
         task.kind === 'maintain' && task.input.proposalId
           ? await home.readProposal(task.input.proposalId, turn.threadId, signal)
           : null;
+
+      // Oldest-first O(1) conversation learning applies to Workspace Knowledge and User Memory
+      // maintenance (not Proposal revisions, tells, or Server Knowledge).
+      const shouldLearnConversations =
+        task.kind === 'maintain' &&
+        !task.input.proposalId &&
+        runsIn.kind === 'workspace' &&
+        (ownerScope.kind === 'workspace' || ownerScope.kind === 'user');
+      let admittedConversations: LearningTurnBatchItem[] = [];
+      let skippedConversationTurns: readonly {
+        readonly turnId: string;
+        readonly threadId: string;
+      }[] = [];
+      let nextKnowledgeMaintenance: StoredKnowledgeMaintenance | undefined = priorCompleted
+        ? carryForwardMaintenanceState(priorCompleted)
+        : undefined;
+      let waitingMessagesCount = 0;
+
+      if (shouldLearnConversations && runsIn.kind === 'workspace') {
+        const failureCounts = new Map<string, number>();
+        for (const failed of priorState.recentFailures) {
+          if (!isMessageSpecificMaintenanceFailure(failed.errorCode)) continue;
+          for (const failedTurnId of failed.sourceRangeTurnIds) {
+            failureCounts.set(failedTurnId, (failureCounts.get(failedTurnId) ?? 0) + 1);
+          }
+        }
+        const poisonPillTurnIds: string[] = [];
+        const singleRetryTurnIds: string[] = [];
+        for (const [candidateTurnId, count] of failureCounts) {
+          if (count >= POISON_PILL_FAILURE_LIMIT) poisonPillTurnIds.push(candidateTurnId);
+          else if (count === 1) singleRetryTurnIds.push(candidateTurnId);
+        }
+        const wsHistory = {
+          ...workspaceHistory(dataRoot, runsIn.workspaceId, context.caller),
+          signal,
+        };
+        const batch = await readConversationLearningBatch(wsHistory, {
+          mode: ownerScope.kind === 'workspace' ? 'workspace' : 'user-memory',
+          ...(ownerScope.kind === 'user' ? { userId: person } : {}),
+          afterAdmissionOrder: priorCompleted?.learnedThroughAdmissionOrder ?? 0,
+          beforeAdmissionOrder: priorState.currentAdmissionOrder,
+          deferredRunningTurnIds: priorCompleted?.deferredRunningTurnIds ?? [],
+          poisonPillTurnIds,
+          singleRetryTurnIds,
+        });
+        skippedConversationTurns = batch.skippedTurns;
+        waitingMessagesCount = batch.waitingMessages;
+        const candidateItemIds = batch.turns.flatMap((entry) =>
+          entry.messages.map((message) => message.itemId)
+        );
+        if (candidateItemIds.length > 0) {
+          const openItems = new Set(
+            (
+              await readOpenSources(wsHistory, turn.threadId, {
+                threadIds: [],
+                turnIds: [],
+                itemIds: candidateItemIds,
+              })
+            ).itemIds
+          );
+          admittedConversations = batch.turns.flatMap((entry) => {
+            const messages = entry.messages.filter((message) => openItems.has(message.itemId));
+            return messages.length > 0 ? [{ ...entry, messages }] : [];
+          });
+        }
+        nextKnowledgeMaintenance = {
+          ...(priorCompleted?.settledThroughRevision !== undefined
+            ? { settledThroughRevision: priorCompleted.settledThroughRevision }
+            : {}),
+          ...(priorCompleted?.pendingTellSourceIds !== undefined
+            ? { pendingTellSourceIds: priorCompleted.pendingTellSourceIds }
+            : {}),
+          ...(batch.nextLearnedThroughAdmissionOrder > 0
+            ? { learnedThroughAdmissionOrder: batch.nextLearnedThroughAdmissionOrder }
+            : {}),
+          ...(batch.nextDeferredRunningTurnIds.length > 0
+            ? { deferredRunningTurnIds: [...batch.nextDeferredRunningTurnIds] }
+            : {}),
+          ...(batch.skippedTurns.length > 0
+            ? { skippedTurnIds: batch.skippedTurns.map(({ turnId: skippedId }) => skippedId) }
+            : {}),
+        };
+      }
+
+      const admittedItemIds = admittedConversations.flatMap((entry) =>
+        entry.messages.map((message) => message.itemId)
+      );
+      const assertConversationOpen = async (): Promise<void> => {
+        if (admittedItemIds.length === 0 || runsIn.kind !== 'workspace') return;
+        const wsHistory = {
+          ...workspaceHistory(dataRoot, runsIn.workspaceId, context.caller),
+          signal,
+        };
+        const open = await readOpenSources(wsHistory, turn.threadId, {
+          threadIds: [],
+          turnIds: [],
+          itemIds: admittedItemIds,
+        });
+        if (open.itemIds.length !== admittedItemIds.length) {
+          throw new OperationError(
+            'conflict',
+            'A conversation included in this maintenance run is no longer open to these readers.',
+            409
+          );
+        }
+      };
+
       // Whoever reads this Thread reads what the run says, so nothing else than they may read comes in.
       const notebook = await home.read(turn.threadId, signal);
-      // A revising run receives the Proposal's text too, so it inherits that version's influence (A-KNW-23).
+      // A revising run receives the Proposal's text too, and conversation learning inherits any
+      // included Turn's influence (A-KNW-23).
       const externallyInfluenced =
         contextIsExternallyInfluenced(notebook.metadata) ||
-        (revisingProposal !== null && contextIsExternallyInfluenced(revisingProposal));
+        (revisingProposal !== null && contextIsExternallyInfluenced(revisingProposal)) ||
+        admittedConversations.some((entry) => entry.externallyInfluenced);
       await receiveNotebookInfluence(asker.scope, turn.id, {
         metadata: { externallyInfluenced },
       });
@@ -616,9 +746,16 @@ export function createNotebookMaintenance(
           },
         },
         notebook,
-        reading
+        reading,
+        assertConversationOpen
       );
       const instructions = instructionsOf(home, task);
+      const sourceRange = admittedConversations.map((entry) => ({
+        threadId: entry.threadId,
+        turnId: entry.turnId,
+        firstItemId: entry.messages[0]!.itemId,
+        lastItemId: entry.messages.at(-1)!.itemId,
+      }));
       const outcome = await answerWithModel(services, gateway, run, {
         name: KNOWLEDGE_MANAGER,
         actorRef: context.actorRef,
@@ -634,6 +771,22 @@ export function createNotebookMaintenance(
           now: new Date().toISOString(),
           instructions,
           ...(information ? { information } : {}),
+          ...(admittedConversations.length > 0
+            ? {
+                recentConversations: admittedConversations.map((entry) => ({
+                  threadId: entry.threadId,
+                  threadName: entry.threadName,
+                  turnId: entry.turnId,
+                  messages: entry.messages.map((message) => ({
+                    reference: `item:${message.itemId}`,
+                    itemId: message.itemId,
+                    text: message.text,
+                    ...(message.truncated ? { truncated: true } : {}),
+                    createdAt: message.createdAt,
+                  })),
+                })),
+              }
+            : {}),
           ...(revisingProposal
             ? {
                 revisingProposal: {
@@ -663,7 +816,14 @@ export function createNotebookMaintenance(
         tools: [...reading.tools, ...copy.tools],
         limits: KNOWLEDGE_MANAGER_LIMITS,
         // Asked before every model call. The run's own result changes pages, and no call follows it.
-        assertCurrent: () => (copy.isDone() ? asker.assertCurrent() : reading.assertUnchanged()),
+        assertCurrent: async () => {
+          if (copy.isDone()) {
+            await asker.assertCurrent();
+            return;
+          }
+          await reading.assertUnchanged();
+          await assertConversationOpen();
+        },
         handedIn: {
           isDone: copy.isDone,
           reminder: `Nothing was handed in. Finish your edits, then call ${operationToolName('knowledge.notebook.update')} with a summary. Plain text is no result.`,
@@ -676,7 +836,7 @@ export function createNotebookMaintenance(
           baseRevision: notebook.revision,
           trigger: isScheduledMaintenance(task.input.requestId) ? 'schedule' : 'request',
           instructions,
-          sourceRange: [],
+          sourceRange,
           ...(asking ? { askingThreadId: asking.threadId } : {}),
           ...(asking?.turnId ? { askingTurnId: asking.turnId } : {}),
         },
@@ -689,7 +849,51 @@ export function createNotebookMaintenance(
       }).finally(copy.settled);
       // What is stored is the result, also when the run could not end as it should.
       const maintenance = copy.outcome();
-      if (maintenance) return { kind: 'answered', text: maintenance.summary, maintenance };
+      if (maintenance) {
+        if (skippedConversationTurns.length > 0) {
+          for (const skipped of skippedConversationTurns) {
+            const skipEvent = {
+              action: 'knowledge.maintenance.skip',
+              actor: {
+                kind: 'system' as const,
+                id: KNOWLEDGE_MANAGER_AGENT_ID,
+                responsibleUserId: person,
+              },
+              outcome: 'succeeded' as const,
+              threadId: skipped.threadId,
+              turnId: skipped.turnId,
+              resource: `turn:${skipped.turnId}`,
+              summary:
+                'Skipped a conversation Turn during Knowledge maintenance after repeated message-specific failures.',
+            };
+            try {
+              if (ownerScope.kind === 'workspace') {
+                await recordWorkspaceAuditEvent(dataRoot, {
+                  workspaceId: ownerScope.workspaceId,
+                  ...skipEvent,
+                });
+              } else if (ownerScope.kind === 'user') {
+                await recordUserAuditEvent(dataRoot, ownerScope.userId, skipEvent);
+              } else {
+                await recordServerAuditEvent(dataRoot, skipEvent);
+              }
+            } catch (auditError) {
+              logRedactedErrorCause('knowledge_maintenance_skip_audit_failed', auditError);
+            }
+          }
+        }
+        onLiveWaitingMessages?.(waitingMessagesCount);
+        const persistedMaintenance =
+          nextKnowledgeMaintenance && Object.keys(nextKnowledgeMaintenance).length > 0
+            ? nextKnowledgeMaintenance
+            : undefined;
+        return {
+          kind: 'answered',
+          text: maintenance.summary,
+          maintenance,
+          ...(persistedMaintenance ? { knowledgeMaintenance: persistedMaintenance } : {}),
+        };
+      }
       const failure = copy.failure();
       if (failure) return failedWith(failure);
       return outcome.kind === 'refused' ? failedWith(inTime(outcome)) : outcome;
@@ -813,12 +1017,16 @@ export function createNotebookMaintenance(
       maintainCommand,
       { signal }
     );
+    let liveWaitingMessages = 0;
     const startModel = () =>
       replayed
         ? turns.ended(turn.id)
         : turns.start(turn, history, {
             name: KNOWLEDGE_MANAGER,
-            answer: (run) => maintain(home, run, task, asking, context),
+            answer: (run) =>
+              maintain(home, run, task, asking, context, (count) => {
+                liveWaitingMessages = count;
+              }),
           });
     // A daily Turn is already stored. The scan starts the model after it returns.
     if (isScheduledMaintenance(requestId)) {
@@ -827,7 +1035,10 @@ export function createNotebookMaintenance(
     }
     // Nothing may be awaited before this: a repeat gets its reply later and must find the run.
     await startModel();
-    return resultOf(home, history, turn.id);
+    const settled = await resultOf(home, history, turn.id);
+    return !replayed && settled.outcome !== 'failed' && liveWaitingMessages > 0
+      ? { ...settled, waitingMessages: liveWaitingMessages }
+      : settled;
   };
 }
 
@@ -899,6 +1110,32 @@ export function createKnowledgeMaintenanceOperations(
       request(input.workspaceId, { kind: 'tell', input }, context),
     'knowledge.maintain': (input, context) =>
       request(input.workspaceId, { kind: 'maintain', input }, context),
+  };
+}
+
+/** Carries forward ongoing frontier/pending-tell snapshots without re-emitting one-run skip lists. */
+function carryForwardMaintenanceState(
+  prior: StoredKnowledgeMaintenance
+): Pick<
+  StoredKnowledgeMaintenance,
+  | 'learnedThroughAdmissionOrder'
+  | 'deferredRunningTurnIds'
+  | 'settledThroughRevision'
+  | 'pendingTellSourceIds'
+> {
+  return {
+    ...(prior.learnedThroughAdmissionOrder !== undefined
+      ? { learnedThroughAdmissionOrder: prior.learnedThroughAdmissionOrder }
+      : {}),
+    ...(prior.deferredRunningTurnIds !== undefined
+      ? { deferredRunningTurnIds: prior.deferredRunningTurnIds }
+      : {}),
+    ...(prior.settledThroughRevision !== undefined
+      ? { settledThroughRevision: prior.settledThroughRevision }
+      : {}),
+    ...(prior.pendingTellSourceIds !== undefined
+      ? { pendingTellSourceIds: prior.pendingTellSourceIds }
+      : {}),
   };
 }
 
