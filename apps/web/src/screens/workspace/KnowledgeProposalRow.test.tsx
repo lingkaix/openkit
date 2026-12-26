@@ -71,6 +71,7 @@ it.each([
     const after = candidate.slice(offset);
     const source = {
       type: 'knowledge' as const,
+      ownerScope: { kind: 'workspace' as const, workspaceId },
       workspaceId,
       knowledgeProposalId: 'kp_00000000-0000-7000-8000-000000000001',
       versionNumber: 1,
@@ -182,6 +183,7 @@ it('shows version 2 base-change diff (A -> B) alongside the proposed edit (B -> 
   const user = userEvent.setup();
   const source = {
     type: 'knowledge' as const,
+    ownerScope: { kind: 'workspace' as const, workspaceId },
     workspaceId,
     knowledgeProposalId: 'kp_00000000-0000-7000-8000-000000000002',
     versionNumber: 2,
@@ -272,6 +274,7 @@ it('treats 409 recovery_required on acceptance as uncertain and offers Check sta
 
   const source = {
     type: 'knowledge' as const,
+    ownerScope: { kind: 'workspace' as const, workspaceId },
     workspaceId,
     knowledgeProposalId: 'kp_00000000-0000-7000-8000-000000000004',
     versionNumber: 1,
@@ -376,6 +379,7 @@ it('shows exact conflict refusal copy without claiming uncertainty when Core ref
 
   const source = {
     type: 'knowledge' as const,
+    ownerScope: { kind: 'workspace' as const, workspaceId },
     workspaceId,
     knowledgeProposalId: 'kp_00000000-0000-7000-8000-000000000003',
     versionNumber: 1,

@@ -107,7 +107,28 @@ describe('JSON mutation transport', () => {
     await expect(transport.postJson('/api/auth/sign-up/email', {}, schema)).rejects.toMatchObject({
       message: 'HTTP 403',
       status: 403,
+      code: null,
     });
+    fetcher.mockResolvedValueOnce(
+      Response.json({ code: 'INVALID_PASSWORD', message: 'Invalid password' }, { status: 400 })
+    );
+    await expect(transport.postJson('/api/auth/change-password', {}, schema)).rejects.toMatchObject(
+      {
+        message: 'HTTP 400',
+        status: 400,
+        code: 'INVALID_PASSWORD',
+      }
+    );
+    fetcher.mockResolvedValueOnce(
+      Response.json({ code: 'UNREGISTERED_CODE', message: 'Secret echo' }, { status: 400 })
+    );
+    await expect(transport.postJson('/api/auth/change-password', {}, schema)).rejects.toMatchObject(
+      {
+        message: 'HTTP 400',
+        status: 400,
+        code: null,
+      }
+    );
   });
 });
 

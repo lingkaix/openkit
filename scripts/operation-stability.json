@@ -664,7 +664,7 @@
     "knowledge.maintain": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:383cc3f15c798ec0f84f5072202f9fdcff679e1048919341f8aa7ed4ec5bb441"
+      "digest": "sha256:48ff94c033afc8a712b1d2f450403931a0a4ae2c8de3629d880c173cf34ef838"
     },
     "knowledge.notebook.create": {
       "stability": "settled",
@@ -759,7 +759,7 @@
     "knowledge.server.maintain": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:fae1abfb242f8d4ba394bfd4dc3f53d4b11420040c53ab067cf1edd956d44c8c"
+      "digest": "sha256:f3cf0619285f71c0f30fe7f5543d5a336347c0af185b7d6bdf9f8153413f96f5"
     },
     "knowledge.server.mask": {
       "stability": "release-coupled",
@@ -786,7 +786,7 @@
     "knowledge.server.tell": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:9ddfbbf1977cd6bbb974496bd5659648567dc76cb3c7506e8662f264853cb110"
+      "digest": "sha256:b1913cb0816b82cfba26f61c90a147ffae024e8a2b6c7dab549d0321c10004d0"
     },
     "knowledge.server.unmask": {
       "stability": "release-coupled",
@@ -807,7 +807,7 @@
     "knowledge.tell": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:a9d90d0871c1e7aa0aa73ba9634d8f0ad00188cb993ac64c0aec0d67b00ac51c"
+      "digest": "sha256:1dcdf24acacd89fe00e810aac898ecb75b9aa5adcce03f44842afba8ec090215"
     },
     "local-ai.disable": {
       "stability": "release-coupled",
@@ -1252,7 +1252,7 @@
     "thread.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:e6b41ec2a2738282746db7c67518a1953df91af9c1f0d88eeeae35a8a5ac19d6"
+      "digest": "sha256:4fc18b0cc5c6efdafeccda468c3788e437998ed3745b0b0e03ba82f410996d99"
     },
     "thread.item-body": {
       "stability": "release-coupled",

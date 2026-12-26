@@ -67,13 +67,13 @@ vi.mock('node:child_process', async (original) => {
         observations.withoutChild && isSplitter
           ? actual.spawn('/fixture-missing-node', argv, args[2])
           : actual.spawn(...args);
-      const entry = {
+      const entry: (typeof observations.launches)[number] = {
         command,
         args: [...argv],
-        pid: child.pid,
-        signal: null as string | null,
-        env: args[2]?.env,
-        cwd: args[2]?.cwd,
+        ...(child.pid !== undefined ? { pid: child.pid } : {}),
+        signal: null,
+        ...(args[2]?.env !== undefined ? { env: args[2].env } : {}),
+        ...(args[2]?.cwd !== undefined ? { cwd: args[2].cwd } : {}),
       };
       observations.launches.push(entry);
       child.on('close', (code, signal) => {

@@ -12756,7 +12756,7 @@
         "tags": [
           "attention"
         ],
-        "summary": "List unified human-attention rows for one Workspace.",
+        "summary": "List unified human-attention rows for one Workspace. When queried for the caller's personal Workspace, also includes the caller's own User Memory Proposals and, for deployment administrators, open Server Knowledge Proposals.",
         "security": [
           {
             "bearerAuth": []
@@ -12777,7 +12777,7 @@
         },
         "responses": {
           "200": {
-            "description": "List unified human-attention rows for one Workspace.",
+            "description": "List unified human-attention rows for one Workspace. When queried for the caller's personal Workspace, also includes the caller's own User Memory Proposals and, for deployment administrators, open Server Knowledge Proposals.",
             "content": {
               "application/json": {
                 "schema": {
@@ -82982,6 +82982,59 @@
                               "type": "string",
                               "const": "knowledge"
                             },
+                            "ownerScope": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "kind": {
+                                      "type": "string",
+                                      "const": "user"
+                                    },
+                                    "userId": {
+                                      "type": "string",
+                                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "userId"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "kind": {
+                                      "type": "string",
+                                      "const": "workspace"
+                                    },
+                                    "workspaceId": {
+                                      "type": "string",
+                                      "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                    }
+                                  },
+                                  "required": [
+                                    "kind",
+                                    "workspaceId"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "kind": {
+                                      "type": "string",
+                                      "const": "server"
+                                    }
+                                  },
+                                  "required": [
+                                    "kind"
+                                  ],
+                                  "additionalProperties": false
+                                }
+                              ]
+                            },
                             "knowledgeProposalId": {
                               "type": "string",
                               "minLength": 1
@@ -83010,6 +83063,7 @@
                           },
                           "required": [
                             "type",
+                            "ownerScope",
                             "knowledgeProposalId",
                             "workspaceId",
                             "status"
@@ -100056,8 +100110,26 @@
               "review-required",
               "no-change",
               "skipped",
-              "failed"
+              "failed",
+              "kept"
             ]
+          },
+          "keptReason": {
+            "type": "string",
+            "enum": [
+              "busy",
+              "not-permitted",
+              "passed-over"
+            ]
+          },
+          "sourceId": {
+            "type": "string",
+            "pattern": "^ks_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "waitingMessages": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
           },
           "notebookRevision": {
             "type": "string",
@@ -100083,7 +100155,6 @@
         },
         "required": [
           "threadId",
-          "turnId",
           "outcome",
           "notebookRevision",
           "summary"
@@ -100150,8 +100221,26 @@
               "review-required",
               "no-change",
               "skipped",
-              "failed"
+              "failed",
+              "kept"
             ]
+          },
+          "keptReason": {
+            "type": "string",
+            "enum": [
+              "busy",
+              "not-permitted",
+              "passed-over"
+            ]
+          },
+          "sourceId": {
+            "type": "string",
+            "pattern": "^ks_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "waitingMessages": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
           },
           "notebookRevision": {
             "type": "string",
@@ -100177,7 +100266,6 @@
         },
         "required": [
           "threadId",
-          "turnId",
           "outcome",
           "notebookRevision",
           "summary"
@@ -105727,8 +105815,26 @@
               "review-required",
               "no-change",
               "skipped",
-              "failed"
+              "failed",
+              "kept"
             ]
+          },
+          "keptReason": {
+            "type": "string",
+            "enum": [
+              "busy",
+              "not-permitted",
+              "passed-over"
+            ]
+          },
+          "sourceId": {
+            "type": "string",
+            "pattern": "^ks_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "waitingMessages": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
           },
           "notebookRevision": {
             "type": "string",
@@ -105754,7 +105860,6 @@
         },
         "required": [
           "threadId",
-          "turnId",
           "outcome",
           "notebookRevision",
           "summary"
@@ -105821,8 +105926,26 @@
               "review-required",
               "no-change",
               "skipped",
-              "failed"
+              "failed",
+              "kept"
             ]
+          },
+          "keptReason": {
+            "type": "string",
+            "enum": [
+              "busy",
+              "not-permitted",
+              "passed-over"
+            ]
+          },
+          "sourceId": {
+            "type": "string",
+            "pattern": "^ks_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "waitingMessages": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
           },
           "notebookRevision": {
             "type": "string",
@@ -105848,7 +105971,6 @@
         },
         "required": [
           "threadId",
-          "turnId",
           "outcome",
           "notebookRevision",
           "summary"
@@ -140238,6 +140360,59 @@
                           "type": "string",
                           "const": "knowledge"
                         },
+                        "ownerScope": {
+                          "anyOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "user"
+                                },
+                                "userId": {
+                                  "type": "string",
+                                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "userId"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "workspace"
+                                },
+                                "workspaceId": {
+                                  "type": "string",
+                                  "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "workspaceId"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "server"
+                                }
+                              },
+                              "required": [
+                                "kind"
+                              ],
+                              "additionalProperties": false
+                            }
+                          ]
+                        },
                         "knowledgeProposalId": {
                           "type": "string",
                           "minLength": 1
@@ -140266,6 +140441,7 @@
                       },
                       "required": [
                         "type",
+                        "ownerScope",
                         "knowledgeProposalId",
                         "workspaceId",
                         "status"
@@ -151248,8 +151424,26 @@
               "review-required",
               "no-change",
               "skipped",
-              "failed"
+              "failed",
+              "kept"
             ]
+          },
+          "keptReason": {
+            "type": "string",
+            "enum": [
+              "busy",
+              "not-permitted",
+              "passed-over"
+            ]
+          },
+          "sourceId": {
+            "type": "string",
+            "pattern": "^ks_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "waitingMessages": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
           },
           "notebookRevision": {
             "type": "string",
@@ -151275,7 +151469,6 @@
         },
         "required": [
           "threadId",
-          "turnId",
           "outcome",
           "notebookRevision",
           "summary"
@@ -151326,8 +151519,26 @@
               "review-required",
               "no-change",
               "skipped",
-              "failed"
+              "failed",
+              "kept"
             ]
+          },
+          "keptReason": {
+            "type": "string",
+            "enum": [
+              "busy",
+              "not-permitted",
+              "passed-over"
+            ]
+          },
+          "sourceId": {
+            "type": "string",
+            "pattern": "^ks_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "waitingMessages": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
           },
           "notebookRevision": {
             "type": "string",
@@ -151353,7 +151564,6 @@
         },
         "required": [
           "threadId",
-          "turnId",
           "outcome",
           "notebookRevision",
           "summary"
@@ -200713,5 +200923,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:c2032317d5b7c012545ed6bc90ba86e97379fbf37a05c9022fac23904cc9a26d"
+  "x-openkit-source-digest": "sha256:bbd7a7b614e7d1b07ac1a57f97645f72810930f6079e4d68fcb430a319a07f8b"
 }

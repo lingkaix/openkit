@@ -1,4 +1,8 @@
 import {
+  type AuthChangePasswordRequest,
+  AuthChangePasswordRequestSchema,
+  type AuthChangePasswordResponse,
+  AuthChangePasswordResponseSchema,
   type AuthEmailRequest,
   AuthEmailRequestSchema,
   type AuthGetSessionResponse,
@@ -26,6 +30,8 @@ export interface EmailAuthClient {
   signUp(input: AuthSignUpEmailRequest): Promise<AuthSignUpEmailResponse>;
   /** Creates a Better Auth email/password session. */
   signIn(input: AuthEmailRequest): Promise<AuthSignInEmailResponse>;
+  /** Changes the signed-in user's password; with revokeOtherSessions ends other sessions and rotates this one. */
+  changePassword(input: AuthChangePasswordRequest): Promise<AuthChangePasswordResponse>;
   /** Clears the active Better Auth session. */
   signOut(): Promise<AuthSignOutResponse>;
   /** Reads the active Better Auth session, or null when the browser has none. */
@@ -52,6 +58,12 @@ export function createEmailAuthClient(transport: ClientTransport): EmailAuthClie
         '/api/auth/sign-in/email',
         AuthEmailRequestSchema.parse(input),
         AuthSignInEmailResponseSchema
+      ),
+    changePassword: async (input) =>
+      transport.postJson(
+        '/api/auth/change-password',
+        AuthChangePasswordRequestSchema.parse(input),
+        AuthChangePasswordResponseSchema
       ),
     signOut: () => transport.postJson('/api/auth/sign-out', {}, AuthSignOutResponseSchema),
     getSession: () => transport.getJson('/api/auth/get-session', AuthGetSessionResultSchema),

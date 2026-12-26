@@ -631,6 +631,19 @@ test('forward-migration preflight checks the declared ledger against the publish
   commit('candidate with an undeclared Core migration');
   assert.throws(() => validateReleasePreflight(options, deps), /declared from\/to counts differ/);
 
+  writeJournal('workspace', [previousEntry, { idx: 1, when: 500, tag: '0001_add' }]);
+  commit('candidate with an out-of-order Workspace journal');
+  assert.throws(() => validateReleasePreflight(options, deps), /must strictly increase/u);
+  writeJournal('workspace', [previousEntry, nextEntry]);
+
+  rmSync(join(drizzle, 'core', 'meta', '_journal.json'));
+  commit('candidate that deletes only the Core journal and keeps its SQL');
+  assert.throws(
+    () => validateReleasePreflight(options, deps),
+    /journal folder in only one of the two tags: .*drizzle\/core/u
+  );
+  writeJournal('core', [previousEntry, nextEntry]);
+
   writeJournal('core', [previousEntry]);
   rmSync(join(drizzle, 'core', '0001_add.sql'));
   rmSync(join(drizzle, 'workspace', '0001_add.sql'));

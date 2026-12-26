@@ -19,7 +19,7 @@ The list and update operations for schedules return the views in [`automation.ts
 - `client.core`: server metadata and the event stream of a Turn.
 - `client.artifactFiles` and `client.conversationFiles`: the operations that send or return original file bytes.
 - `client.app`: the download of a Workspace archive.
-- `client.auth.email`: sign-up, sign-in, sign-out, registration by invitation and the current session.
+- `client.auth.email`: sign-up, sign-in, sign-out, password change, registration by invitation and the current session.
 
 ## Rules that callers can rely on
 

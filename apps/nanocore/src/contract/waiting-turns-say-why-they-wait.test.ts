@@ -15,6 +15,7 @@ import {
   accepted,
   completeTurn,
   endOfTask,
+  oneWorkerPerSandbox,
   openBeforeTheHost,
   openWorkers,
   readTask,
@@ -75,7 +76,7 @@ describe('waiting Turns say why they wait and since when', () => {
   it('transitions across disconnected Host, pause, and full Host with fixed since and per-Turn wait start', async () => {
     // S-8 startWait, S-9, A-FLT-54
     const { workspaceId, owner, administrator } = seed.team;
-    const { core, host } = await openBeforeTheHost(seed);
+    const { core, host } = await openBeforeTheHost(seed, oneWorkerPerSandbox);
 
     // 1. No Host is connected yet -> startWait is no_host_connected.
     const first = await startTask(core, workspaceId, owner);

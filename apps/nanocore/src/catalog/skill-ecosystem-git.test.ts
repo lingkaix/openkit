@@ -195,8 +195,11 @@ async function stopDaemon(child: ChildProcess): Promise<void> {
 function observeScratchDirectories(): string[] {
   const directories: string[] = [];
   const createDirectory = fsPromises.mkdtemp.bind(fsPromises);
-  vi.spyOn(fsPromises, 'mkdtemp').mockImplementation((async (prefix, options) => {
-    const directory = await createDirectory(prefix, options);
+  vi.spyOn(fsPromises, 'mkdtemp').mockImplementation((async (prefix: string, options?: unknown) => {
+    const directory =
+      options === undefined
+        ? await createDirectory(prefix)
+        : await createDirectory(prefix, options as Parameters<typeof fsPromises.mkdtemp>[1]);
     directories.push(directory.toString());
     roots.push(directory.toString());
     return directory;

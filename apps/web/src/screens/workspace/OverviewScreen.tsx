@@ -41,6 +41,9 @@ import { useWorkspaceStore } from '../workspace-store';
 import {
   type AttentionRow,
   completionLabel,
+  isSupportedKnowledgeProposalOwnerScope,
+  isWorkspaceKnowledgeProposalSource,
+  knowledgeProposalOwnerLabel,
   openHrefForRow,
   sortByWaitingTime,
   useMemberWorkspaces,
@@ -569,7 +572,14 @@ function AttentionListRow({
   const request =
     row.source.type === 'approval' ||
     (row.source.type === 'protocol_item' && row.source.itemType === 'user-input-request');
-  const review = row.source.type === 'artifact_review' || row.source.type === 'knowledge';
+  const isWorkspaceKnowledge =
+    row.source.type === 'knowledge' &&
+    isWorkspaceKnowledgeProposalSource(row.source, row.workspaceId);
+  const isSupportedKnowledge =
+    row.source.type === 'knowledge' && isSupportedKnowledgeProposalOwnerScope(row.source);
+  const knowledgeOwnerLabel =
+    row.source.type === 'knowledge' ? knowledgeProposalOwnerLabel(row.source.ownerScope) : null;
+  const review = row.source.type === 'artifact_review' || isSupportedKnowledge;
   const threadId = attentionThread(row).threadId;
   const inspectOnly =
     request && !row.actions.some((action) => action.kind !== 'open_thread' && !action.disabled);
@@ -581,7 +591,7 @@ function AttentionListRow({
   const panel =
     expanded && row.source.type === 'artifact_review' ? (
       <ArtifactReviewPanel source={row.source} blocked={disabled} />
-    ) : expanded && row.source.type === 'knowledge' ? (
+    ) : expanded && row.source.type === 'knowledge' && isSupportedKnowledge ? (
       <KnowledgeProposalReview
         row={row}
         blocked={disabled}
@@ -592,6 +602,7 @@ function AttentionListRow({
   const activity = conversation?.activity;
   const detail = [
     workspaceLabel,
+    knowledgeOwnerLabel,
     conversation ? (conversation.thread.name ?? 'Untitled conversation') : null,
     waitingLabel(row.createdAt),
     row.summary,
@@ -631,7 +642,7 @@ function AttentionListRow({
               {expanded ? 'Collapse' : review ? 'Review' : 'View request'}
             </Button>
           ) : null}
-          {row.source.type === 'knowledge' && canOpen ? (
+          {isWorkspaceKnowledge && canOpen ? (
             <Button
               variant="secondary"
               isDisabled={disabled}

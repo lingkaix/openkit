@@ -1,7 +1,10 @@
 import type { ActorRef, Item, ReasoningEffort, Thread, Turn } from '@openkit/protocol';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import type { StoredKnowledgeTrace } from '../storage/retained-work-metadata-v1.js';
+import type {
+  StoredKnowledgeMaintenance,
+  StoredKnowledgeTrace,
+} from '../storage/retained-work-metadata-v1.js';
 import { deliverOutcomes } from './gate-delivery.js';
 import type { TurnMetadata, TurnRow } from './history-records.js';
 import type { PlainThreadFacts, TurnEnding, TurnFacts } from './history-turns.js';
@@ -142,6 +145,8 @@ export interface TurnStep {
   readonly items?: readonly Item[] | undefined;
   /** The stored trace of Knowledge that the Turn is given next. */
   readonly knowledgeTrace?: StoredKnowledgeTrace | undefined;
+  /** Core-internal Knowledge maintenance frontier and waiting-tell state recorded on the Turn. */
+  readonly knowledgeMaintenance?: StoredKnowledgeMaintenance | undefined;
   /** Request that caused the write; the Turn's events carry it. */
   readonly requestId?: string | null | undefined;
 }

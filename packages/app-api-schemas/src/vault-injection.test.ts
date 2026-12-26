@@ -3,6 +3,7 @@ import { InjectionVisibilitySchema } from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
 import {
   GRANT_VALUE_HANDOUT_DISCLOSURE,
+  handsOutSecretValue,
   ListWorkspaceVaultGrantsResponseSchema,
   ListWorkspaceVaultInjectionPlansResponseSchema,
   ListWorkspaceVaultInjectionReceiptsResponseSchema,
@@ -106,6 +107,14 @@ describe('workspace vault grant, plan, and receipt schemas', () => {
   it('enforces closed InjectionVisibilitySchema and refuses raw secret-shaped strings in WorkspaceVaultInjectionPlanSchema', () => {
     expect(InjectionVisibilitySchema.safeParse('external-handle').success).toBe(true);
     expect(InjectionVisibilitySchema.safeParse('host-shell').success).toBe(false);
+
+    expect(handsOutSecretValue('gateway-only')).toBe(false);
+    expect(handsOutSecretValue('external-handle')).toBe(false);
+    expect(handsOutSecretValue('runtime-file')).toBe(true);
+    expect(handsOutSecretValue('runtime-env')).toBe(true);
+    expect(handsOutSecretValue('runtime-token')).toBe(true);
+    expect(handsOutSecretValue('future-secret-path')).toBe(true);
+    expect(handsOutSecretValue('')).toBe(true);
 
     expect(WorkspaceVaultInjectionPlanSchema.parse(validPlan)).toEqual(validPlan);
 

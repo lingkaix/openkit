@@ -1378,6 +1378,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     expect(healthyRow?.source).toMatchObject({ type: 'knowledge', status: 'deferred' });
     expect(damagedRow?.source).toEqual({
       type: 'knowledge',
+      ownerScope: { kind: 'workspace', workspaceId: fixture.workspaceId },
       knowledgeProposalId: damagedDraft.proposal.id,
       workspaceId: fixture.workspaceId,
       status: 'recovery_required',
@@ -1385,6 +1386,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     expect(damagedRow?.actions).toEqual([]);
     expect(sqlDamagedRow?.source).toEqual({
       type: 'knowledge',
+      ownerScope: { kind: 'workspace', workspaceId: fixture.workspaceId },
       knowledgeProposalId: sqlDamagedDraft.proposal.id,
       workspaceId: fixture.workspaceId,
       status: 'recovery_required',
@@ -1503,6 +1505,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         ?.source
     ).toEqual({
       type: 'knowledge',
+      ownerScope: { kind: 'workspace', workspaceId: fixture.workspaceId },
       knowledgeProposalId: healthyDraft.proposal.id,
       workspaceId: fixture.workspaceId,
       status: 'recovery_required',
