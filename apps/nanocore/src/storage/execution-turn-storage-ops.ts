@@ -463,6 +463,14 @@ const UpdateAttemptInputSchema = z.discriminatedUnion('kind', [
     terminalCause: z.string().min(1).nullable().optional(),
     preserveReservationAsAdmitted: z.boolean().optional(),
   }),
+  z.strictObject({
+    caller: z.unknown().transform(parseStorageCaller),
+    kind: z.literal('replace-pre-t1'),
+    attemptId: z.string().min(1),
+    nextAttemptId: z.string().min(1),
+    nextLaunchId: z.string().min(1),
+    nextPackageSnapshotId: z.string().min(1),
+  }),
 ]);
 type UpdateAttemptInput = z.output<typeof UpdateAttemptInputSchema>;
 
@@ -2993,7 +3001,9 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
     op: 'execution.turn.attempt-update',
     families: ['core'],
     readsOwnerOf: (input: UpdateAttemptInput) =>
-      input.kind === 'close-unsubmitted-authority-denied' ? ({ scope: 'nanohost' } as const) : null,
+      input.kind === 'close-unsubmitted-authority-denied' || input.kind === 'replace-pre-t1'
+        ? ({ scope: 'nanohost' } as const)
+        : null,
     validateInput: (payload: unknown): UpdateAttemptInput =>
       parseInput(UpdateAttemptInputSchema, payload, 'execution.turn.attempt-update'),
     bindSubject: () => 'core',
@@ -3005,11 +3015,96 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         input.kind === 'close-cancelled-queued' ||
         input.kind === 'close-unsubmitted-authority-denied'
           ? input.turnId
-          : input.attemptId,
+          : input.kind === 'replace-pre-t1'
+            ? input.nextAttemptId
+            : input.attemptId,
       key: (value: { readonly attemptId: string }) => value.attemptId,
     },
     receipt: { mode: 'none' },
     handler: (ctx, input: UpdateAttemptInput) => {
+      if (input.kind === 'replace-pre-t1') {
+        const existingNext = ctx.readTx.get<{ readonly phase: string }>(
+          `SELECT phase FROM scheduler_execution_attempts WHERE attempt_id = ?`,
+          input.nextAttemptId
+        );
+        if (existingNext) {
+          return { attemptId: input.nextAttemptId, phase: existingNext.phase };
+        }
+        const prior = ctx.readTx.get<{
+          readonly queueEntryId: string;
+          readonly workspaceId: string;
+          readonly threadId: string;
+          readonly turnId: string;
+          readonly phase: string;
+          readonly disposition: string;
+          readonly operationId: string | null;
+        }>(
+          `SELECT queue_entry_id AS queueEntryId,
+                  workspace_id AS workspaceId,
+                  thread_id AS threadId,
+                  turn_id AS turnId,
+                  phase,
+                  disposition,
+                  operation_id AS operationId
+           FROM scheduler_execution_attempts
+           WHERE attempt_id = ?`,
+          input.attemptId
+        );
+        if (!prior) {
+          refuseExecution('not_found', 'attempt-missing', 'load');
+        }
+        if (
+          prior.phase !== 'open' ||
+          prior.disposition !== 'not_accepted' ||
+          prior.operationId !== null
+        ) {
+          refuseExecution('conflict', 'attempt-replace-not-unsubmitted', 'execute');
+        }
+        if (!ctx.ownerTx) {
+          refuseExecution('recovery_required', 'attempt-replace-nanohost-view', 'load');
+        }
+        const existingBackend = ctx.ownerTx.get<{ readonly present: number }>(
+          `SELECT 1 AS present FROM worker_backend_sessions WHERE attempt_id = ? LIMIT 1`,
+          input.attemptId
+        );
+        if (existingBackend?.present === 1) {
+          refuseExecution('conflict', 'attempt-replace-backend-exists', 'execute');
+        }
+        const openParticipant = ctx.ownerTx.get<{ readonly present: number }>(
+          `SELECT 1 AS present
+           FROM sandbox_participants
+           WHERE attempt_id = ? AND state <> 'disposed'
+           LIMIT 1`,
+          input.attemptId
+        );
+        if (openParticipant?.present === 1) {
+          refuseExecution('conflict', 'attempt-replace-participant-open', 'execute');
+        }
+        ctx.tx.run(
+          `UPDATE scheduler_execution_attempts
+           SET phase = 'closed',
+               terminal_cause = 'placement-refused-pre-t1'
+           WHERE attempt_id = ? AND phase = 'open' AND disposition = 'not_accepted'`,
+          input.attemptId
+        );
+        ctx.tx.run(
+          `INSERT INTO scheduler_execution_attempts (
+             schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
+             launch_id, input_ref, binding_ref, phase, disposition, operation_id,
+             deadline, terminal_cause, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'open', 'not_accepted', NULL, NULL, NULL, ?)`,
+          writeRetainedV1({}).schemaVersion,
+          input.nextAttemptId,
+          prior.queueEntryId,
+          prior.workspaceId,
+          prior.threadId,
+          prior.turnId,
+          input.nextLaunchId,
+          input.nextPackageSnapshotId,
+          ctx.now
+        );
+        return { attemptId: input.nextAttemptId, phase: 'open' };
+      }
       if (input.kind === 'close-unsubmitted-authority-denied') {
         const participantCount = ctx.ownerTx
           ? (ctx.ownerTx.get<{ readonly count: number }>(
@@ -4841,7 +4936,15 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       const requiredMembers = new Map<string, RequiredCleanupMember>();
       for (const member of members.values()) {
         if (member.participant) {
-          if (!member.hasBackend) {
+          // A joiner that committed `join-participant` before admitting a contributor or creating
+          // a backend session and was rejected pre-T1 has no backend row, no collection obligation,
+          // and `attemptDisposition === 'not_accepted'`. Every other participant MUST still have
+          // verified backend lineage and a registered Volume contributor slot.
+          const isUnsubmittedPreT1Joiner =
+            !member.hasBackend &&
+            !member.requiresCollection &&
+            member.attemptDisposition === 'not_accepted';
+          if (!member.hasBackend && !isUnsubmittedPreT1Joiner) {
             refuseExecution(
               'recovery_required',
               'sandbox-complete-stop-missing-backend-lineage',
@@ -4854,7 +4957,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
               member.participant.storageRef !== attachedVolume.storageRef) ||
               (member.participant.attachmentGeneration !== null &&
                 member.participant.attachmentGeneration !== attachedVolume.attachmentGeneration) ||
-              (member.participant.workSlotRef !== null &&
+              (!isUnsubmittedPreT1Joiner &&
+                member.participant.workSlotRef !== null &&
                 volumeContributors !== null &&
                 volumeContributors.size > 0 &&
                 !volumeContributors.has(member.participant.workSlotRef)))
@@ -5485,16 +5589,35 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           row.originPhysicalEpoch,
           row.originPhysicalEpoch
         );
-        const lastMember = latestBackend
-          ? memberMap.get(`${latestBackend.attemptId}:${latestBackend.packageSnapshotId}`)
-          : undefined;
-        const workerDoneAt = lastMember
-          ? (readFinalStatusTime(ownerTx, lastMember) ??
-            readFirstCaptureTime(ctx.tx, row, {
-              ...lastMember,
-              sandboxRuntimeId: row.sandboxRuntimeId,
-            }))
-          : null;
+        const nonDisposedMembers = [...memberMap.values()].filter(
+          (member) => member.participantState !== 'disposed'
+        );
+        let workerDoneAt: string | null = null;
+        if (nonDisposedMembers.length > 0) {
+          let earliestDoneMs = Number.POSITIVE_INFINITY;
+          let earliestDoneIso: string | null = null;
+          let allMembersDone = true;
+          for (const member of nonDisposedMembers) {
+            const memberDoneAt =
+              readFinalStatusTime(ownerTx, member) ??
+              readFirstCaptureTime(ctx.tx, row, {
+                ...member,
+                sandboxRuntimeId: row.sandboxRuntimeId,
+              });
+            if (memberDoneAt === null) {
+              allMembersDone = false;
+              break;
+            }
+            const parsedMs = Date.parse(memberDoneAt);
+            if (Number.isFinite(parsedMs) && parsedMs < earliestDoneMs) {
+              earliestDoneMs = parsedMs;
+              earliestDoneIso = memberDoneAt;
+            } else if (earliestDoneIso === null) {
+              earliestDoneIso = memberDoneAt;
+            }
+          }
+          workerDoneAt = allMembersDone ? earliestDoneIso : null;
+        }
         return {
           ...row,
           drainState:
@@ -5924,6 +6047,13 @@ export async function updateWorkerAttemptOffMain(
         readonly queueEntryId: string;
         readonly terminalCause?: string | null | undefined;
         readonly preserveReservationAsAdmitted?: boolean | undefined;
+      }
+    | {
+        readonly kind: 'replace-pre-t1';
+        readonly attemptId: string;
+        readonly nextAttemptId: string;
+        readonly nextLaunchId: string;
+        readonly nextPackageSnapshotId: string;
       },
   signal?: AbortSignal
 ): Promise<{ readonly attemptId: string; readonly phase: string }> {

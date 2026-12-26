@@ -17,6 +17,7 @@ import {
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
 } from './nanohost-lifecycle.js';
+import { SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE } from './sandbox-sharing-admission.js';
 import { workerInputId } from './turn-command-operations.js';
 import { workspaceHistory } from './work-history.js';
 import { createThread, createTurn, recordTurn } from './work-history-writes.js';
@@ -331,6 +332,36 @@ describe('WorkerTurnRunner placement wait guards', () => {
       expect(ctx.runner.turnExecution.startWait(second.turnId)).toBeNull();
     } finally {
       releaseInspect();
+      await ctx.close();
+    }
+  });
+
+  it('returns 503 with the S-8 approved message when checkSharedSandboxParity sees no live Sandbox (416e6323 #4, #5)', async () => {
+    const ctx = await setupSeededRunner({
+      waitForSessionReady: async () => {},
+      inspectImage: async () => {},
+      slotCount: 1,
+    });
+    try {
+      const result = await ctx.runner.checkSharedSandboxParity({
+        lineage: {
+          workspaceId: seed.team.workspaceId,
+          threadId: allocateEntityId('th'),
+          turnId: allocateEntityId('tu'),
+          launchId: allocateEntityId('launch'),
+          packageSnapshotId: `aep_${randomUUID()}`,
+          requestId: randomUUID(),
+        },
+        sandboxBindingRef: 'sbind_unknown_missing_live',
+        route: '/worker-tools/invoke',
+      });
+      expect(result).toEqual({
+        allowed: false,
+        status: 503,
+        code: 'shared_sandbox_parity_unavailable',
+        message: SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE,
+      });
+    } finally {
       await ctx.close();
     }
   });

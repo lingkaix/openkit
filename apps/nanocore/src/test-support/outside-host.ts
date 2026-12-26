@@ -471,6 +471,8 @@ export class OutsideHost {
   acquireDigest: string = IMAGE_DIGEST;
   /** Whether the Host answers what Core asks about an image. */
   answersImages = true;
+  /** Optional gate allowing tests to hold specific `sandbox.create` requests while other work continues. */
+  mayOpenSandbox: (sandboxId: string) => boolean = () => true;
   /** The image questions that this Host left without an answer. */
   openImages = 0;
   /** Whether the Host answers what Core asks about a storage. */
@@ -767,6 +769,14 @@ export class OutsideHost {
           kind === 'transfer' && spec.operation === 'collect' && spec.mode === 'capture';
         if (isCapture && !this.reads) continue;
         if (kind === 'sandbox' && (await this.#waits(object))) continue;
+        if (
+          kind === 'sandbox' &&
+          object.want === 'run' &&
+          !this.#sandboxes.has(object.id) &&
+          !this.mayOpenSandbox(object.id)
+        ) {
+          continue;
+        }
         if (kind === 'image' && object.want === 'run' && !this.answersImages) {
           this.openImages += 1;
           continue;
