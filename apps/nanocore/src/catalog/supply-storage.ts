@@ -2799,7 +2799,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.catalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Imported Skill version.', expectedInputHash),
+          summary: 'Imported Skill version.',
           now: new Date(ctx.now),
         })
       );
@@ -2927,7 +2927,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: publishedCatalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Selected Skill default.', expectedInputHash),
+          summary: 'Selected Skill default.',
           now: new Date(ctx.now),
         })
       );
@@ -3058,7 +3058,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: publishedCatalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Updated Skill pin.', expectedInputHash),
+          summary: 'Updated Skill pin.',
           now: new Date(ctx.now),
         })
       );
@@ -3184,7 +3184,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: publishedCatalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Removed Skill from active selection.', expectedInputHash),
+          summary: 'Removed Skill from active selection.',
           now: new Date(ctx.now),
         })
       );
@@ -3317,7 +3317,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: publishedCatalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Purged Skill bytes.', expectedInputHash),
+          summary: 'Purged Skill bytes.',
           now: new Date(ctx.now),
         })
       );
@@ -3508,7 +3508,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.catalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Submitted Skill candidate.', expectedInputHash),
+          summary: 'Submitted Skill candidate.',
           now: new Date(ctx.now),
         })
       );
@@ -3700,10 +3700,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: publishedCatalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker(
-            `Human Skill candidate decision: ${input.decision}.`,
-            expectedInputHash
-          ),
+          summary: `Human Skill candidate decision: ${input.decision}.`,
           now: new Date(ctx.now),
         })
       );
@@ -3872,7 +3869,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: publishedCatalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Human Skill candidate withdrawal.', expectedInputHash),
+          summary: 'Human Skill candidate withdrawal.',
           now: new Date(ctx.now),
         })
       );
@@ -4031,7 +4028,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.catalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Catalog mutation completed.', expectedInputHash),
+          summary: 'Catalog mutation completed.',
           now: new Date(ctx.now),
         })
       );
@@ -4196,7 +4193,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.catalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Catalog mutation completed.', expectedInputHash),
+          summary: 'Catalog mutation completed.',
           now: new Date(ctx.now),
         })
       );
@@ -4322,7 +4319,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: catalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Catalog mutation completed.', expectedInputHash),
+          summary: 'Catalog mutation completed.',
           now: new Date(ctx.now),
         })
       );
@@ -4450,7 +4447,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: catalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Catalog mutation completed.', expectedInputHash),
+          summary: 'Catalog mutation completed.',
           now: new Date(ctx.now),
         })
       );
@@ -4614,7 +4611,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: catalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Catalog mutation completed.', expectedInputHash),
+          summary: 'Catalog mutation completed.',
           now: new Date(ctx.now),
         })
       );
@@ -4815,7 +4812,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
             resourceRevision: result.catalog.revision,
             supplyPublication,
             outcome: 'succeeded',
-            summary: withSupplyInputMarker('Catalog mutation completed.', expectedInputHash),
+            summary: 'Catalog mutation completed.',
             now: new Date(ctx.now),
           })
         );
@@ -5202,7 +5199,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: 'Connector command completed.',
           now: new Date(ctx.now),
         })
       );
@@ -5339,7 +5336,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: 'Connector command completed.',
           now: new Date(ctx.now),
         })
       );
@@ -5473,7 +5470,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: 'Connector command completed.',
           now: new Date(ctx.now),
         })
       );
@@ -5607,7 +5604,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: 'Connector command completed.',
           now: new Date(ctx.now),
         })
       );
@@ -5732,7 +5729,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: 'Connector command completed.',
           now: new Date(ctx.now),
         })
       );
@@ -5863,7 +5860,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: 'Connector command completed.',
           now: new Date(ctx.now),
         })
       );
@@ -5991,7 +5988,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: 'Connector command completed.',
           now: new Date(ctx.now),
         })
       );
@@ -6119,7 +6116,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Connector command completed.', expectedInputHash),
+          summary: 'Connector command completed.',
           now: new Date(ctx.now),
         })
       );
@@ -6250,7 +6247,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.catalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Server MCP command completed.', expectedInputHash),
+          summary: 'Server MCP command completed.',
           now: new Date(ctx.now),
         })
       );
@@ -6380,7 +6377,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.catalog.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Server MCP command completed.', expectedInputHash),
+          summary: 'Server MCP command completed.',
           now: new Date(ctx.now),
         })
       );
@@ -6508,7 +6505,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Server MCP command completed.', expectedInputHash),
+          summary: 'Server MCP command completed.',
           now: new Date(ctx.now),
         })
       );
@@ -6680,7 +6677,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Server MCP command completed.', expectedInputHash),
+          summary: 'Server MCP command completed.',
           now: new Date(ctx.now),
         })
       );
@@ -6800,7 +6797,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Server MCP command completed.', expectedInputHash),
+          summary: 'Server MCP command completed.',
           now: new Date(ctx.now),
         })
       );
@@ -6934,7 +6931,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           resourceRevision: result.revision,
           supplyPublication,
           outcome: 'succeeded',
-          summary: withSupplyInputMarker('Server MCP command completed.', expectedInputHash),
+          summary: 'Server MCP command completed.',
           now: new Date(ctx.now),
         })
       );

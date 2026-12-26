@@ -56,6 +56,7 @@ describe('storage layout report', () => {
         'workspace_0003_permission_decision_evaluated_rules',
         'workspace_0004_vault_owner_records',
         'workspace_0005_vault_owner_values',
+        'workspace_0006_drop_unused_fields',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
@@ -64,6 +65,7 @@ describe('storage layout report', () => {
         'core_0003_permission_decision_evaluated_rules',
         'core_0004_vault_owner_records',
         'core_0005_vault_owner_values',
+        'core_0006_drop_unused_fields',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(report.serverDb.appliedMigrations).not.toContain(
@@ -100,6 +102,7 @@ describe('storage layout report', () => {
         'core_0003_permission_decision_evaluated_rules',
         'core_0004_vault_owner_records',
         'core_0005_vault_owner_values',
+        'core_0006_drop_unused_fields',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([
@@ -113,6 +116,7 @@ describe('storage layout report', () => {
                 'user_0002_permission_decision_evaluated_rules',
                 'user_0003_vault_owner_records',
                 'user_0004_vault_owner_values',
+                'user_0005_drop_unused_fields',
               ],
             }),
           },
@@ -131,6 +135,7 @@ describe('storage layout report', () => {
               'workspace_0003_permission_decision_evaluated_rules',
               'workspace_0004_vault_owner_records',
               'workspace_0005_vault_owner_values',
+              'workspace_0006_drop_unused_fields',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),

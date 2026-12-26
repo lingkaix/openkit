@@ -664,16 +664,13 @@ function casUpdateHeadInTx(
   }
 }
 
-function verifyExpiredOrPrunedReceiptInTx(
-  tx: StorageReadTx,
-  input: {
-    readonly commitTimestamp: string;
-    readonly expiredReceipt: StoredIdempotencyReceipt | null;
-    readonly expectedResponseId: string;
-    readonly expectedInputDigest?: string | undefined;
-    readonly checkPrefix: string;
-  }
-): void {
+function verifyExpiredReceipt(input: {
+  readonly commitTimestamp: string;
+  readonly expiredReceipt: StoredIdempotencyReceipt | null;
+  readonly expectedResponseId: string;
+  readonly expectedInputDigest?: string | undefined;
+  readonly checkPrefix: string;
+}): void {
   const commitMs = Date.parse(input.commitTimestamp);
   if (!Number.isFinite(commitMs)) {
     recoveryRequired(`${input.checkPrefix}-invalid-commit-time`, 'replay');
@@ -691,12 +688,6 @@ function verifyExpiredOrPrunedReceiptInTx(
   const expiresMs = commitMs + DEFAULT_IDEMPOTENCY_TTL_MS;
   if (Date.now() < expiresMs) {
     recoveryRequired(`${input.checkPrefix}-live-receipt-missing`, 'replay');
-  }
-  const horizon = tx.get<{ readonly pruned_through_ms: number }>(
-    'SELECT pruned_through_ms FROM receipt_prune_horizon WHERE id = 1'
-  );
-  if (horizon && horizon.pruned_through_ms < expiresMs) {
-    recoveryRequired(`${input.checkPrefix}-receipt-missing-before-prune-horizon`, 'replay');
   }
 }
 
@@ -1785,7 +1776,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             }
           }
 
-          verifyExpiredOrPrunedReceiptInTx(tx, {
+          verifyExpiredReceipt({
             commitTimestamp: admitRow.created_at,
             expiredReceipt,
             expectedResponseId: priorResponseId,
@@ -2026,7 +2017,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             stage: 'replay',
           });
           const expectedResponseId = `${version.proposalId}:v${version.versionNumber}`;
-          verifyExpiredOrPrunedReceiptInTx(tx, {
+          verifyExpiredReceipt({
             commitTimestamp: version.createdAt,
             expiredReceipt,
             expectedResponseId,
@@ -2502,7 +2493,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             });
           }
 
-          verifyExpiredOrPrunedReceiptInTx(tx, {
+          verifyExpiredReceipt({
             commitTimestamp: priorDecision.decidedAt,
             expiredReceipt,
             expectedResponseId: priorDecision.decisionId,
@@ -2993,7 +2984,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             producer: input.actor,
             stage: 'replay',
           });
-          verifyExpiredOrPrunedReceiptInTx(tx, {
+          verifyExpiredReceipt({
             commitTimestamp: prior.decidedAt,
             expiredReceipt,
             expectedResponseId: prior.decisionId,
@@ -3339,7 +3330,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           ) {
             recoveryRequired('suppress-admit-resource-mismatch', 'replay');
           }
-          verifyExpiredOrPrunedReceiptInTx(tx, {
+          verifyExpiredReceipt({
             commitTimestamp: suppressions[0]!.createdAt,
             expiredReceipt,
             expectedResponseId: admission.candidateRevision,
@@ -3580,7 +3571,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             return 'never-happened';
           }
           const lifted = rows.map((row) => decodeNotebookSuppressionRow(row, scopeKind, 'replay'));
-          verifyExpiredOrPrunedReceiptInTx(tx, {
+          verifyExpiredReceipt({
             commitTimestamp: lifted[0]!.liftedAt!,
             expiredReceipt,
             expectedResponseId: input.requestId,

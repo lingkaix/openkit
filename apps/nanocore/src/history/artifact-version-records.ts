@@ -450,14 +450,6 @@ function originOf(
     artifact.version
   );
   if (evidence || isReviewed) return 'accepted';
-  // A receipt that Core no longer keeps says nothing by its absence.
-  const isReceiptGone =
-    !reference.id &&
-    tx.get(
-      'SELECT 1 FROM receipt_prune_horizon WHERE pruned_through_ms >= ?',
-      Date.parse(artifact.updatedAt)
-    );
-  if (isReceiptGone) return 'unknown';
   // A row that names no directory can be the row of this one.
   return tx
     .all<VersionRow>(

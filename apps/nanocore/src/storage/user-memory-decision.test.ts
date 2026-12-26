@@ -172,8 +172,8 @@ function withoutTrigger(db: Database.Database, name: string, change: () => void)
   }
 }
 
-/** Makes one request look as if it was sent at `at`, more than seven days ago, with its receipt kept or pruned. */
-function ageRequest(memory: Memory, requestId: string, at: string, receipt: 'kept' | 'pruned') {
+/** Makes one request look as if it was sent at `at`, more than seven days ago, with its receipt kept or missing. */
+function ageRequest(memory: Memory, requestId: string, at: string, receipt: 'kept' | 'missing') {
   const expires = new Date(Date.parse(at) + 7 * 24 * 60 * 60 * 1000).toISOString();
   memory.onRows((db) => {
     db.prepare('UPDATE audit_events SET created_at = ?, occurred_at = ? WHERE request_id = ?').run(
@@ -194,11 +194,6 @@ function ageRequest(memory: Memory, requestId: string, at: string, receipt: 'kep
       return;
     }
     db.prepare('DELETE FROM idempotency_requests WHERE request_id = ?').run(requestId);
-    db.prepare(
-      `INSERT INTO receipt_prune_horizon (id, pruned_through_seq, pruned_through_ms, prune_generation)
-       VALUES (1, 1, ?, 1)
-       ON CONFLICT(id) DO UPDATE SET pruned_through_ms = MAX(pruned_through_ms, excluded.pruned_through_ms)`
-    ).run(Date.parse(expires));
   });
 }
 
@@ -394,7 +389,7 @@ describe('A failure while a Memory Proposal is accepted', () => {
 });
 
 describe('A Memory request that is sent again after its receipt expired', () => {
-  it.each(['kept', 'pruned'] as const)(
+  it.each(['kept', 'missing'] as const)(
     'gets its first answer and changes nothing, with the receipt %s',
     async (receipt) => {
       const memory = await memoryOfOnePerson();
@@ -506,7 +501,7 @@ describe('A damaged record of an accepted Memory Proposal', () => {
     }
   });
 
-  it.each(['kept', 'pruned'] as const)(
+  it.each(['kept', 'missing'] as const)(
     'asks for recovery when the revision of the Proposal is damaged, also after the receipt expired (%s)',
     async (receipt) => {
       const memory = await memoryWithAcceptedPage();

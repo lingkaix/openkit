@@ -130,4 +130,4 @@ The [Vault](src/vault/README.md) keeps the creator and the first ending of a sec
 1. Read the repository [AGENTS.md](../../AGENTS.md), the local [AGENTS.md](AGENTS.md), and the guide of the directory that you change.
 2. Find the owner module in the [module map](../../docs/core/module-map.md), and the promise that you touch in [Core](../../docs/core/README.md).
 3. A new operation starts with its definition in a schema package; then its owner module offers it, and its storage operation goes to the file of that owner in `src/storage-operations/`.
-4. A new table needs a migration ([drizzle](drizzle/README.md)) and an entry in the copy list of its owner ([Storage](src/storage/README.md#copies-of-a-workspace)).
+4. For a table or column change, append a [migration](drizzle/README.md) and check the [copy list of its owner](src/storage/README.md#copies-of-a-workspace).

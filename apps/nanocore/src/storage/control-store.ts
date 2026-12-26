@@ -161,7 +161,7 @@ const FORBIDDEN_GUARD_IDENTIFIERS = /_openkit_lp_|_openkit_lifecycle_guard|_open
  * - Reserved unbound lifecycle tables (`workspace_registry`, `nanohost_runtime_targets`,
  *   `sandbox_runtime_records`, `sandbox_participants`, `worker_storage_bindings`,
  *   `goals`, `goal_card_tasks`, `control_threads`)
- * - Success evidence & receipt tables (`lifecycle_original_commits`, `idempotency_requests`, `receipt_prune_horizon`)
+ * - Success evidence & receipt tables (`lifecycle_original_commits`, `idempotency_requests`)
  */
 export const PROTECTED_LIFECYCLE_TABLES: readonly string[] = Object.freeze([
   'pending_requests',
@@ -177,7 +177,6 @@ export const PROTECTED_LIFECYCLE_TABLES: readonly string[] = Object.freeze([
   'control_threads',
   'lifecycle_original_commits',
   'idempotency_requests',
-  'receipt_prune_horizon',
 ]);
 
 const PROTECTED_LIFECYCLE_TABLE_SET: ReadonlySet<string> = new Set(PROTECTED_LIFECYCLE_TABLES);

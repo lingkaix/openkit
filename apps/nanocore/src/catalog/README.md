@@ -15,6 +15,8 @@ One file, `catalog.json`, holds the catalog of one scope; the server and each Wo
 
 `catalog-operations.ts` holds the public operations, and `supply-storage.ts` runs them in the storage worker. A file and a database do not change together, so each change has three steps: the Audit event of the admission, the file, and then the Audit event of the completion with the receipt. When the third step is missing, Core cannot know what the change did: the request and each read of this entry answer `recovery_required`, and Core neither repeats nor repairs it. `supply-publication-proof.ts` checks the chain of these events. A repeat of a completed request gets its first result and contacts no source.
 
+The admission summary includes the command input digest. At completion, the publication evidence holds that digest and the Audit summary describes the result.
+
 After a change of an MCP entry Core loads it for the running server. The answer says separately whether the entry is saved and whether it is active.
 
 ## Skills

@@ -60,7 +60,7 @@ const settings: WorkspaceRecords = {
 /** Which requests were carried out, so that the same request does nothing twice. */
 const requests: WorkspaceRecords = {
   name: 'request history',
-  tables: ['idempotency_requests', 'lifecycle_original_commits', 'receipt_prune_horizon'],
+  tables: ['idempotency_requests', 'lifecycle_original_commits'],
   paths: ['db'],
   // Core builds search indexes again, and it keeps no record that rests on a log.
   leftOut: ['indexes', 'logs', 'projections'],
@@ -80,7 +80,6 @@ const requests: WorkspaceRecords = {
     leftOut: {
       idempotency_requests: 'Only this deployment answers a request of its people again.',
       lifecycle_original_commits: 'Only this deployment answers a request of its people again.',
-      receipt_prune_horizon: 'Only this deployment answers a request of its people again.',
       db: 'The export holds the records of the database, and not the database.',
     },
   },

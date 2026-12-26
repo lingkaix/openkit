@@ -1352,6 +1352,21 @@ describe('Supply storage and composition contract', () => {
     );
     expect(v1.revision).toBe(1);
 
+    const audits = await listWorkspaceAuditEvents(
+      fixture.dataRoot,
+      fixture.workspaceId,
+      CORE_CALLER
+    );
+    const imported = audits.filter((event) => event.requestId === importReqId);
+    const admission = imported.find((event) => event.action === 'catalog.skill-import.admit');
+    const completion = imported.find((event) => event.action === 'catalog.skill-import');
+    const digest = completion?.supplyPublication?.commandInputDigest;
+    expect(digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(admission?.summary).toBe(
+      `Admitted catalog.skill-import. [input=${digest?.slice('sha256:'.length)}]`
+    );
+    expect(completion?.summary).toBe('Imported Skill version.');
+
     // Advance the catalog to revision 2 so replay cannot rely on current catalog revision.
     const v2 = await runAs(fixture, ownerId, (ctx) =>
       ops['catalog.skill-import'](

@@ -725,8 +725,8 @@ describe('App store owner guards (scope-moves-1224)', () => {
   });
 });
 
-describe('NanoHost 0003 -> 0004 upgrade drops unused tables and keeps all remaining tables unchanged (scope-moves-1224)', () => {
-  it('opens an existing 0003 Host store populated across all 17 remaining tables with every row preserved', async () => {
+describe('NanoHost upgrade from 0003', () => {
+  it('opens an existing 0003 Host store populated across all 16 remaining tables with every surviving field preserved', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-nh-upgrade-0004-'));
     cleanupFns.push(() => rmSync(dataRoot, { recursive: true, force: true }));
 
@@ -785,7 +785,7 @@ describe('NanoHost 0003 -> 0004 upgrade drops unused tables and keeps all remain
     const attemptId = 'attempt_upg_0004';
     const pkgId = 'pkg_upg_0004';
 
-    // Populate ALL 17 remaining NanoHost tables + both dropped tables.
+    // Populate each surviving NanoHost table and the two tables dropped by 0004.
     nh.prepare(
       `INSERT INTO nanohost_integration_identities (identity_id, deployment_id, status, created_at)
        VALUES (?, 'dep_1', 'active', ?)`
@@ -907,10 +907,6 @@ describe('NanoHost 0003 -> 0004 upgrade drops unused tables and keeps all remain
          receipt_digest, committed_at
        ) VALUES ('orig_1', 'nanohost', 'Sandbox', 'Open', '{}', ?, ?)`
     ).run(digest, NOW);
-    nh.prepare(
-      `INSERT INTO receipt_prune_horizon (id, pruned_through_seq, pruned_through_ms, prune_generation)
-       VALUES (1, 0, 0, 0)`
-    ).run();
 
     // Also populate the two dead tables that migration 0004 drops.
     nh.prepare(
@@ -932,7 +928,6 @@ describe('NanoHost 0003 -> 0004 upgrade drops unused tables and keeps all remain
       'nanohost_physical_epochs',
       'nanohost_runtime_targets',
       'nanohost_transport_tokens',
-      'receipt_prune_horizon',
       'sandbox_participants',
       'sandbox_runtime_records',
       'worker_backend_sessions',
@@ -944,8 +939,35 @@ describe('NanoHost 0003 -> 0004 upgrade drops unused tables and keeps all remain
       'worker_storage_contributors',
     ] as const;
 
+    // Select the columns that must survive before the upgrade. Read every column after it.
+    const retained: Partial<Record<(typeof remainingTables)[number], string>> = {
+      harness_handles: `harness_handle_id, harness_instance_id, launch_id, workspace_id,
+        thread_id, binding_compatibility_key, effective_setup_generation, native_handle_state,
+        native_handle_digest, next_turn_sequence, cleanup_state, created_at,
+        updated_at, image_digest, native_environment_json, native_environment_applied,
+        schema_version`,
+      harness_instance_records: `harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
+        runtime_family, adapter_id, adapter_version, protocol_version,
+        capabilities_json, max_open_sessions, max_active_turns, open_session_count,
+        active_turn_count, lifecycle_state, drain_state, next_sequence,
+        operation_state, operation_id, operation, result_json,
+        result_fingerprint, created_at, updated_at, schema_version`,
+      worker_backend_sessions: `attempt_id, workspace_id, thread_id, turn_id,
+        launch_id, package_snapshot_id, backend_kind, deployment_id,
+        backend_version, worker_image, placement, backend_session_id,
+        staging_directory_ref, transient_provider_instance_id, workspace_handoff_state, state,
+        physical_cleaned_at, created_at, updated_at, runtime_target_id,
+        origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, original_placement_json,
+        worker_route_binding_json, schema_version`,
+      lifecycle_original_commits: `original_key, owner_module, object_name, edge_id,
+        request_id, committed_state, intent_json, receipt_digest,
+        committed_at, acknowledged_at, expires_at`,
+    };
     const beforeRows = Object.fromEntries(
-      remainingTables.map((table) => [table, nh.prepare(`SELECT * FROM ${table}`).all()])
+      remainingTables.map((table) => [
+        table,
+        nh.prepare(`SELECT ${retained[table] ?? '*'} FROM ${table}`).all(),
+      ])
     );
     for (const table of remainingTables) {
       expect(beforeRows[table]!.length, `expected seeded row in ${table}`).toBe(1);
@@ -959,7 +981,7 @@ describe('NanoHost 0003 -> 0004 upgrade drops unused tables and keeps all remain
       coreUpgradeDb.close();
     }
 
-    // Boot preparation upgrades 0003 -> 0004 in place.
+    // Boot preparation applies the remaining journal in place.
     await prepareDatabases(dataRoot, {
       freshInitialization: false,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
