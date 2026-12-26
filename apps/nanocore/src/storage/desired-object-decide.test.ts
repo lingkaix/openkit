@@ -695,6 +695,57 @@ describe('apply-sync', () => {
     ]);
   });
 
+  it.each(['image', 'transfer', 'storage'] as const)(
+    'decides whether to forget the failed %s after withdrawal without changing the failure',
+    (kind) => {
+      // T17b: the Host reports absence after a run-to-completion failure with no residue.
+      const running = target(matrixRow(kind, 'run', 1), sentRevision());
+      const failed = decide(running, syncOf(running, [modelStatus(kind, 'failed', 'none')], 17, 2));
+      const record = written(failed);
+      expect(record.want).toBe('absent');
+      expect(record.stepOutcome).toMatchObject({ state: 'failed', owner: 'host' });
+      const sent = record.meta.absentSentRevision;
+      if (sent === null) throw new Error('Core did not send the withdrawal');
+      const withdrawn = commit(running, failed);
+      const proof = modelStatus(kind, 'absent', 'none');
+      const result = decide(withdrawn, syncOf(withdrawn, [proof], sent, 3));
+      expect(written(result).want).toBe(kind === 'storage' ? 'absent' : 'forget');
+      expect(written(result).stepOutcome).toEqual(record.stepOutcome);
+      expect(result.stepTransitions).toEqual([]);
+      expect(result.outboxOps).toEqual([]);
+    }
+  );
+
+  it('does not accept a failed image withdrawal without the evidence for T17b', () => {
+    const running = target(matrixRow('image', 'run', 1), sentRevision());
+    const failed = decide(
+      running,
+      syncOf(running, [modelStatus('image', 'failed', 'none')], 17, 2)
+    );
+    const record = written(failed);
+    const sent = record.meta.absentSentRevision;
+    if (sent === null || record.stepOutcome.state !== 'failed')
+      throw new Error('Expected a failed image and a sent withdrawal');
+    const refuses = (row: Row, applied = sent) => {
+      const state = target(row, sentRevision(sent));
+      const out = decide(
+        state,
+        syncOf(state, [modelStatus('image', 'absent', 'none')], applied, 3)
+      );
+      expect(written(out).want).toBe('absent');
+      expect(written(out).stepOutcome).toEqual(row.stepOutcome);
+      expect(out.stepTransitions).toEqual([]);
+    };
+    refuses(record, sent - 1);
+    refuses({ ...record, meta: { ...record.meta, absentSentRevision: null } });
+    refuses({ ...record, lastObservedEpoch: successor });
+    refuses({ ...record, obligations: [idleDuty()] });
+    refuses({ ...record, stepOutcome: { ...record.stepOutcome, owner: 'core' } });
+    refuses({ ...record, lastStatus: modelStatus('image', 'failed', 'present') });
+    refuses({ ...record, lastStatus: modelStatus('image', 'failed', 'unknown') });
+    refuses({ ...record, lastStatus: modelStatus('image', 'unknown', 'none') });
+  });
+
   it('never_started does not discharge an open idle-delete obligation', () => {
     const existing = row({
       objectId: imageId,
@@ -2400,6 +2451,49 @@ describe('forget stamp and prepared handoff', () => {
     acquisitionDecisionDigest: null,
   };
 
+  it('keeps the failed image readable until handoff and accepts the repeated withdrawal proof', () => {
+    const state = target(runningPrepared(), sentRevision());
+    const failure = modelStatus('image', 'failed', 'none');
+    const failed = decide(state, syncOf(state, [failure], 17, 2));
+    const insert = failed.outboxOps[0];
+    const sent = written(failed).meta.absentSentRevision;
+    if (insert?.kind !== 'insert' || sent === null)
+      throw new Error('Expected a pending failure and withdrawal');
+    const pending: State = {
+      ...commit(state, failed),
+      pendingOutbox: [
+        {
+          ...pendingOutbox,
+          handoffId: insert.handoffId,
+          resultDigest: insert.resultDigest,
+          projection: insert.projection as ParsedStoredOutboxRow['projection'],
+          rawProjection: insert.projection,
+        },
+      ],
+    };
+    const proof = modelStatus('image', 'absent', 'none');
+    const early = decide(pending, syncOf(pending, [proof], sent, 3));
+    expect(written(early)).toMatchObject({
+      want: 'absent',
+      lastStatus: failure,
+      handoff: { state: 'pending' },
+    });
+    const waiting = commit(pending, early);
+    const completed = decide(waiting, {
+      ...complete('verified'),
+      handoffId: insert.handoffId,
+      resultDigest: insert.resultDigest,
+    });
+    const after = { ...commit(waiting, completed), pendingOutbox: [] };
+    const result = decide(after, syncOf(after, [proof], sent, 4));
+    expect(written(result)).toMatchObject({
+      want: 'forget',
+      lastStatus: failure,
+      handoff: { state: 'completed' },
+    });
+    expect(written(result).stepOutcome).toEqual(written(failed).stepOutcome);
+  });
+
   it('image success inserts one pending outbox and completion does not rewrite it', () => {
     const state = target(runningPrepared(), sentRevision());
     const unknownFirst = decide(
@@ -2737,7 +2831,14 @@ it('executes kind × want × contact × residue × phase and keeps a locked fail
             );
             const next = recordOf(result, objectIds[kind], previous.subject ?? failedRow);
             const exact = kind === 'sandbox' && phase === 'absent';
-            const expected = local || exact ? 'forget' : 'absent';
+            // T17b: only a previously sent withdrawal is covered by revision 17 here.
+            const confirmedWithdrawal =
+              (kind === 'image' || kind === 'transfer') &&
+              want === 'absent' &&
+              contact !== 0 &&
+              residue === 'none' &&
+              phase === 'absent';
+            const expected = local || exact || confirmedWithdrawal ? 'forget' : 'absent';
             if (
               next.want !== expected ||
               result.stepTransitions.length !== 0 ||

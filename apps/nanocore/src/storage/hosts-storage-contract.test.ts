@@ -7,6 +7,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
   canonicalWorkerLiveReport,
+  type HostObjectStatus,
   WORKER_CONTRACT_V2,
   WORKER_LIVE_STEER_FEATURE,
 } from '@openkit/worker-protocol';
@@ -1103,6 +1104,104 @@ describe('Hosts shared off-Main storage contract', () => {
         observedAt: '2026-12-22T05:00:12.000Z',
       })
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
+  });
+
+  it('reopens a failed image before and after the Host forgets it', async () => {
+    // T17b. The Host releases the place, but a lookup by id still returns the original failure.
+    const { dataRoot } = createHostsFixture();
+    const targetId = 'nh_failed_image';
+    const identity = { targetId, identityId: targetId, deploymentId: allocateEntityId('dep') };
+    const session = {
+      physicalEpoch: allocateEntityId('hepoch'),
+      receiptStoreId: 'b'.repeat(64),
+      connectionGeneration: 1,
+    };
+    const pinnedReady = { ...identity, ...session, connectionId: 'conn_failed_image' };
+    const observedAt = '2026-12-22T08:00:00.000Z';
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      ...identity,
+      observedAt,
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      ...identity,
+      ...session,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      hostSequence: 1,
+      slotCount: 1,
+      observedAt,
+    });
+    const id = sha256Hex('image-inspection');
+    const kind = 'image' as const;
+    await mutateNanoHostDesiredObjectsOffMain(dataRoot, {
+      mutation: {
+        kind: 'upsert',
+        targetId,
+        object: {
+          id,
+          kind,
+          want: 'run',
+          spec: { operation: 'inspect', imageDigest: `sha256:${'d'.repeat(64)}` },
+        },
+      },
+      pinnedReady,
+      observedAt,
+    });
+    async function report(seq: number, appliedRevision: number, objects: HostObjectStatus[]) {
+      const reply = await mutateNanoHostDesiredObjectsOffMain(dataRoot, {
+        mutation: {
+          kind: 'apply-sync',
+          targetId,
+          inventory: {
+            schemaVersion: 1,
+            session,
+            seq,
+            appliedRevision,
+            objects,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+          },
+          observer: {
+            identityId: targetId,
+            deploymentId: identity.deploymentId,
+            receiptStoreId: session.receiptStoreId,
+          },
+        },
+        pinnedReady,
+        observedAt,
+      });
+      if (reply.kind !== 'apply-sync') throw new Error('Expected the desired objects');
+      return reply;
+    }
+    const run = await report(1, 0, []);
+    const failure: HostObjectStatus = {
+      id,
+      kind,
+      phase: 'failed',
+      attempt: 1,
+      cause: 'effect_failed',
+      residue: 'none',
+    };
+    const withdraw = await report(2, run.revision, [failure]);
+    expect(withdraw.objects).toMatchObject([{ id, want: 'absent' }]);
+    const forget = await report(3, withdraw.revision, [
+      { id, kind, phase: 'absent', proof: { kind: 'never_started' } },
+    ]);
+    expect(forget.objects).toMatchObject([{ id, want: 'forget' }]);
+    await shutdownAllCoreStorageClients();
+    const read = () => readNanoHostDesiredObjectOffMain(dataRoot, targetId, id);
+    expect(await read()).toMatchObject({ want: 'forget', lastStatus: failure, forgottenAt: null });
+    const omitted = await report(4, forget.revision, []);
+    expect(omitted.objects).toEqual([]);
+    await shutdownAllCoreStorageClients();
+    expect((await readNanoHostDesiredSetOffMain(dataRoot, targetId)).records).toEqual([]);
+    expect(await read()).toMatchObject({
+      want: 'forget',
+      lastStatus: failure,
+      forgottenAt: observedAt,
+    });
   });
 
   it('commits desired image objects, blobs, apply-sync, S8 handoff, and outbox reconciliation off-Main across Core and NanoHost', async () => {

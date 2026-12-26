@@ -695,12 +695,23 @@ type AbsenceProofVerdict =
   | { readonly valid: false; readonly reason: string };
 
 /**
- * Whether what the Host reported so far leaves open that this Sandbox only waited in its queue. The
- * process of the Host that kept it there is the one that can say so. It gives up a Sandbox that waited
- * too long as failed, with nothing left behind.
+ * A Sandbox may only have waited in the Host queue. For a finished image or transfer the same
+ * Host also uses never_started to confirm withdrawal after a failure that left nothing behind
+ * (T17b). A pending image handoff still needs the failed report until the receiver confirms it.
  */
-function mayHaveOnlyWaited({ kind, contactLevel, lastStatus }: DesiredObjectRecordState): boolean {
+function canReportNeverStarted(record: DesiredObjectRecordState, sessionEpoch: string): boolean {
+  const { kind, contactLevel, lastStatus, stepOutcome } = record;
   if (contactLevel < 2) return true;
+  if (kind === 'image' || kind === 'transfer') {
+    return (
+      record.lastObservedEpoch === sessionEpoch &&
+      record.handoff.state !== 'pending' &&
+      stepOutcome.state === 'failed' &&
+      stepOutcome.owner === 'host' &&
+      lastStatus?.phase === 'failed' &&
+      lastStatus.residue === 'none'
+    );
+  }
   if (kind !== 'sandbox' || lastStatus === null) return false;
   return (
     lastStatus.phase === 'queued' ||
@@ -725,7 +736,7 @@ function judgeAbsenceProof(
   const id = existing.objectId;
   const receiptOpen = hasOpenReceiptObligation(existing.obligations);
   if (proof.kind === 'never_started') {
-    if (!mayHaveOnlyWaited(existing)) {
+    if (!canReportNeverStarted(existing, report.sessionEpoch)) {
       return {
         valid: false,
         reason: `never_started refused after the Host reported ${id} as ${existing.lastStatus?.phase}.`,
