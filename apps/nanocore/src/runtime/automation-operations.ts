@@ -3,7 +3,7 @@ import type {
   AutomationHistoryResponse,
   AutomationRecord,
 } from '@openkit/app-api-schemas';
-import { isCanonicalUserActiveOffMain } from '../auth/identity-port.js';
+import { isCanonicalUserActiveOffMain } from '../auth/identity.js';
 import { evaluateTurnStartAuthority, type ThreadAccessOwner } from '../history/thread-access.js';
 import { getThread, getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';

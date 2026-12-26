@@ -1,4 +1,4 @@
-import { listCapabilityCallsOffMain } from '../capability/gateway-storage.js';
+import { listCapabilityCallsOffMain } from '../capability/usage-ledger.js';
 import type { TurnEnding } from '../history/history-turns.js';
 
 /*

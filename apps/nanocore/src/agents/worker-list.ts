@@ -7,7 +7,7 @@ import type {
   WorkspaceWorkerWork,
 } from '@openkit/app-api-schemas';
 import { compareCodeUnits } from '@openkit/protocol';
-import { readLatestCurrentLaunchLlmUsageOffMain } from '../capability/gateway-storage.js';
+import { readLatestCurrentLaunchLlmUsageOffMain } from '../capability/usage-ledger.js';
 import type { CoreServices } from '../composition/core-module.js';
 import {
   getThread,
@@ -26,7 +26,7 @@ import {
   listWorkspaceResidentWorkersOffMain,
   type WorkspaceResidentWorker,
 } from '../runtime/worker-backend-session-storage-ops.js';
-import { getWorkerCheckpointOffMain } from '../runtime/worker-checkpoint-storage-ops.js';
+import { getWorkerCheckpointOffMain } from '../runtime/worker-checkpoints.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 
 /**
