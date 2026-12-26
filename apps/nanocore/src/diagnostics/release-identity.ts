@@ -1,7 +1,30 @@
 import { readFileSync } from 'node:fs';
 import { PresentReleaseIdentitySchema, type ReleaseBuildIdentity } from '@openkit/app-api-schemas';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { z } from 'zod';
 import { BootConfigError } from '../config/mode.js';
+
+const workerImageSchema = z.object({
+  reference: z
+    .string()
+    .regex(/^ghcr\.io\/[a-z0-9][a-z0-9-]*\/openkit-worker-runtimes@sha256:[0-9a-f]{64}$/),
+  platforms: z
+    .array(
+      z.object({
+        platform: z.enum(['linux/amd64', 'linux/arm64']),
+        digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+      })
+    )
+    .length(2)
+    .refine(([a, b]) => a?.platform !== b?.platform),
+});
+export type PairedWorkerImage = z.infer<typeof workerImageSchema> & { releaseTag: string };
+
+// The public build identity is closed. Keep the image from the same read, not a later file.
+const workerImages = new WeakMap<ReleaseBuildIdentity, PairedWorkerImage>();
+export function pairedWorkerImage(identity: ReleaseBuildIdentity): PairedWorkerImage | null {
+  return workerImages.get(identity) ?? null;
+}
 
 /**
  * Image path of the App release identity file.
@@ -73,6 +96,14 @@ export function readReleaseIdentity(
       'invalid_release_identity',
       'Release identity file has an unknown core shape or a value outside the closed release identity.'
     );
+  }
+  if (admitted.data.releaseTag) {
+    const worker = z.object({ workerImage: workerImageSchema }).safeParse(parsed);
+    if (worker.success)
+      workerImages.set(admitted.data, {
+        ...worker.data.workerImage,
+        releaseTag: admitted.data.releaseTag,
+      });
   }
   return admitted.data;
 }

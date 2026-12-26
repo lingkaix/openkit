@@ -451,6 +451,8 @@ export class OutsideHost {
   ) => HarnessAnswer | undefined | Promise<HarnessAnswer | undefined> = () => undefined;
   /** What the Host finds when it looks at the Worker image. */
   image: Json = { digest: IMAGE_DIGEST, ...INSPECTED };
+  /** Per-reference results for a Host with several images. Null holds just this pull open. */
+  readonly imagesByReference = new Map<string, Json | null>();
   /** Whether the Host answers what Core asks about an image. */
   answersImages = true;
   /** The image questions that this Host left without an answer. */
@@ -738,7 +740,13 @@ export class OutsideHost {
           kind === 'transfer' && spec.operation === 'collect' && spec.mode === 'capture';
         if (isCapture && !this.reads) continue;
         if (kind === 'sandbox' && (await this.#waits(object))) continue;
-        if (kind === 'image' && object.want === 'run' && !this.answersImages) {
+        if (
+          kind === 'image' &&
+          object.want === 'run' &&
+          (!this.answersImages ||
+            (object.spec.operation === 'acquire' &&
+              this.imagesByReference.get(object.spec.imageReference) === null))
+        ) {
           this.openImages += 1;
           continue;
         }
@@ -859,7 +867,13 @@ export class OutsideHost {
       if (inspects && !this.#hasImage)
         return this.#fail(object, 'private Docker inspection failed');
       this.#hasImage = true;
-      await done(inspects ? this.image : { digest: IMAGE_DIGEST });
+      const image =
+        object.spec.operation === 'inspect'
+          ? this.imagesByReference.get(object.spec.imageDigest)
+          : object.spec.operation === 'acquire'
+            ? this.imagesByReference.get(object.spec.imageReference)
+            : undefined;
+      await done(inspects ? (image ?? this.image) : { digest: image?.digest ?? IMAGE_DIGEST });
     } else if (object.kind === 'sandbox') {
       if (object.want === 'absent') await this.#remove(object.id, object.spec);
       else await this.#open(object.id, object.spec);

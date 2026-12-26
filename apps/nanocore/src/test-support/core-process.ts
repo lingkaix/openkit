@@ -364,16 +364,24 @@ function compiledCore(identified: boolean): Promise<string> {
  * Returns the compiled Core layout directory, optionally pointing `drizzle/` at a caller-owned
  * directory (for testing upgrades across additive migrations without modifying shipped journals).
  */
-async function compiledCoreWithDrizzle(identified: boolean, drizzleDir?: string): Promise<string> {
+async function compiledCoreWithDrizzle(
+  identified: boolean,
+  drizzleDir?: string,
+  release?: CoreStart['releaseIdentity']
+): Promise<string> {
   const baseApp = await compiledCore(identified);
-  if (!drizzleDir) return baseApp;
+  if (!drizzleDir && !release) return baseApp;
   const root = await fixtureRoot();
   const app = join(root, 'apps', 'nanocore');
   await mkdir(app, { recursive: true });
-  for (const name of ['dist', 'node_modules', 'data-templates'])
+  if (release) {
+    await cp(join(baseApp, 'dist'), join(app, 'dist'), { recursive: true });
+    await writeFile(join(app, 'dist', 'source-build-identity.json'), JSON.stringify(release));
+  } else await symlink(join(baseApp, 'dist'), join(app, 'dist'), 'dir');
+  for (const name of ['node_modules', 'data-templates'])
     await symlink(join(baseApp, name), join(app, name), 'dir');
   await symlink(join(baseApp, 'package.json'), join(app, 'package.json'));
-  await symlink(drizzleDir, join(app, 'drizzle'), 'dir');
+  await symlink(drizzleDir ?? join(baseApp, 'drizzle'), join(app, 'drizzle'), 'dir');
   await symlink(join(dirname(dirname(baseApp)), 'target'), join(root, 'target'), 'dir');
   return app;
 }
@@ -507,6 +515,12 @@ export interface CoreStart {
   readonly mode?: 'local' | 'server';
   /** Runs a build that names its source commit, which backup, restore and deletion need. */
   readonly identified?: boolean;
+  /** A paired App and Worker release in a private build layout for this process. */
+  readonly releaseIdentity?: {
+    releaseTag: string;
+    sourceCommit: string;
+    workerImage: { reference: string; platforms: { platform: string; digest: string }[] };
+  };
   readonly env?: Readonly<Record<string, string>>;
   /** Moves the clock of the process this many days ahead, as when the deployment starts again after that time. */
   readonly daysLater?: number;
@@ -557,7 +571,11 @@ export function coreProcessEnv(
 export async function startCore(options: CoreStart) {
   const port = await freePort(await configuredCorePorts(options.dataRoot));
   const baseUrl = `http://127.0.0.1:${port}`;
-  const app = await compiledCoreWithDrizzle(options.identified ?? false, options.drizzleDir);
+  const app = await compiledCoreWithDrizzle(
+    options.identified ?? false,
+    options.drizzleDir,
+    options.releaseIdentity
+  );
   const entry = join(app, 'dist', 'index.js');
   const report = reportOfProcess(entry);
   const child = spawn(process.execPath, [entry], {

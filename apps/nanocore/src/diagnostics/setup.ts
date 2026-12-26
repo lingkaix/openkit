@@ -17,6 +17,14 @@ type SetupDiagnosticsSecretMarker = SetupDiagnosticsResponse['providers'][number
 type SetupDiagnosticsServerConfig = SetupDiagnosticsResponse['server']['config'];
 type SetupDiagnosticsAgent = SetupDiagnosticsResponse['agents'][number];
 
+type SelectionNotice = { code: string; message: string };
+const imageNotices = new WeakMap<AgentManifest, SelectionNotice>();
+
+/** A notice belongs to this admitted manifest, not to future Agents with the same id. */
+export function reportWorkerImageNotice(agent: AgentManifest, notice: SelectionNotice) {
+  imageNotices.set(agent, notice);
+}
+
 /**
  * Input for creating setup diagnostics.
  */
@@ -128,6 +136,7 @@ function summarizeAgentSetup(
 ): SetupDiagnosticsAgent {
   const readiness = computeReadiness(manifest);
   const setupResult = resolveAgentSetup(manifest, dependencies);
+  const notice = imageNotices.get(manifest);
   // A declared disabled Agent stays disabled. Missing supply is not that state.
   const declaredDisabled = readiness.status === 'disabled';
   const setupStatus = declaredDisabled
@@ -156,7 +165,9 @@ function summarizeAgentSetup(
     },
     setup: {
       deploymentMode: null,
-      diagnostics: setupResult.diagnostics,
+      diagnostics: notice
+        ? [...setupResult.diagnostics, { ...notice, agentId: manifest.id, severity: 'info' }]
+        : setupResult.diagnostics,
       logicalModelId: setupResult.setup?.logicalModels.preferredLogicalModelId ?? null,
       status: setupStatus,
     },
