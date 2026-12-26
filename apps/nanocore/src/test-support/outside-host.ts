@@ -460,6 +460,10 @@ export class OutsideHost {
   answersImages = true;
   /** Optional gate allowing tests to hold specific `sandbox.create` requests while other work continues. */
   mayOpenSandbox: (sandboxId: string) => boolean = () => true;
+  /** What happens before the Host tells Core about a change. */
+  beforeReport: (status: HostObjectStatus) => Promise<void> = async () => {};
+  /** The changes in each exchange that Core answered with 503. */
+  readonly unstoredExchanges: (readonly HostObjectStatus[])[] = [];
   /** The image questions that this Host left without an answer. */
   openImages = 0;
   /** Whether the Host answers what Core asks about a storage. */
@@ -830,6 +834,7 @@ export class OutsideHost {
     for (const update of updates) {
       this.#inventory.set(update.id, update);
       this.reported.push(`${update.kind} ${update.phase}`);
+      await this.beforeReport(update);
     }
     this.#sequence += 1;
     const { status, text } = await this.#post('/api/nanohost/transport/objects/exchange', {
@@ -844,6 +849,12 @@ export class OutsideHost {
       health: { status: 'healthy', ownerReviewLagMs: 0 },
       objects: [...this.#inventory.values()],
     });
+    // Core could not say that it stored this in time. The next exchange carries the full inventory again.
+    if (status === 503) {
+      this.unstoredExchanges.push(updates);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      return [];
+    }
     if (status !== 200) throw new Error(`Core refused the inventory: ${status} ${text}`);
     const wanted = HostDesiredSetSchema.parse(JSON.parse(text));
     this.#applied = wanted.revision;
@@ -1953,7 +1964,7 @@ export const oneWorkerPerSandbox: Author = async (dataRoot) => {
 export async function openBeforeTheHost(
   seed: WorkerSeed,
   author?: Author,
-  start?: Pick<CoreStart, 'shorterWaits'>
+  start?: Pick<CoreStart, 'env' | 'shorterWaits'>
 ): Promise<{ core: Core; host: OutsideHost }> {
   const dataRoot = await copyRoot(seed.team.dataRoot);
   await author?.(dataRoot);
@@ -1966,7 +1977,7 @@ export async function openBeforeTheHost(
 export async function openWorkers(
   seed: WorkerSeed,
   author?: Author,
-  start?: Pick<CoreStart, 'shorterWaits'>
+  start?: Pick<CoreStart, 'env' | 'shorterWaits'>
 ): Promise<{ core: Core; host: OutsideHost }> {
   seed.needHost();
   const opened = await openBeforeTheHost(seed, author, start);

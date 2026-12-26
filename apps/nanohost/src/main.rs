@@ -88,6 +88,16 @@ struct NanoHostSessionInputs {
 /// Delay between failed successor connection attempts.
 const OUTER_SESSION_RECONNECT_DELAY: Duration = contract::Contract::OUTER_SESSION_RECONNECT_DELAY;
 
+/// Longest delay between connection attempts that NanoCore refuses one after another.
+const REFUSED_RECONNECT_DELAY_MAX: Duration = Duration::from_secs(4);
+
+/// Doubles the reconnect delay with each refusal in a row. The first one keeps the ordinary delay.
+fn reconnect_delay(refusals_in_a_row: u32) -> Duration {
+    OUTER_SESSION_RECONNECT_DELAY
+        .saturating_mul(2_u32.saturating_pow(refusals_in_a_row.saturating_sub(1)))
+        .min(REFUSED_RECONNECT_DELAY_MAX)
+}
+
 /// Periodic kernel owner-review tick interval (bounded well below the 5 s R7 review ceiling).
 const OBJECT_EXCHANGE_TICK_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -2442,7 +2452,7 @@ async fn run_object_exchange(
         }
     };
     match exchanged {
-        Ok((desired, canonical_bytes)) => {
+        Ok(session::ExchangeAnswer::Desired(desired, canonical_bytes)) => {
             should_exchange |= session_loop
                 .sync_gateway_health(Some(authority), Some(connected.sender()))
                 .map_err(|failure| {
@@ -2452,7 +2462,7 @@ async fn run_object_exchange(
                 ControlEvent::ExchangeCompleted {
                     generation: result_gen,
                     event: Box::new(ControlEvent::DesiredReceived {
-                        desired,
+                        desired: *desired,
                         canonical_bytes,
                         core_remaining_ms: BTreeMap::new(),
                     }),
@@ -2470,6 +2480,14 @@ async fn run_object_exchange(
                     AttemptExit::Failure(failure.with_reconnect_after(Some(generation)))
                 })?;
             Ok(should_exchange)
+        }
+        // Requests of Workers stay open on this connection, and the next exchange follows as usual.
+        Ok(session::ExchangeAnswer::NotStored) => {
+            session_loop.step_and_dispatch_cleanup(ControlEvent::ExchangeCompleted {
+                generation: result_gen,
+                event: Box::new(ControlEvent::ExchangeFailed),
+            });
+            Ok(false)
         }
         Err(failure) => {
             let failure = failure.with_reconnect_after(Some(generation));
@@ -2563,6 +2581,7 @@ async fn run_sessions(
     );
     let selection_context = session_inputs.selection_context.clone();
     let mut reconnect_after = None;
+    let mut refusals_in_a_row = 0_u32;
     let mut initial_startup_deadline = Some(initial_startup_deadline);
     let mut restart_backoff_reset_done = false;
     let mut quiescent_token = QuiescentSessionToken::initial();
@@ -3210,8 +3229,13 @@ async fn run_sessions(
                     failure.emit_reconnect_diagnostic_off_loop();
                     reconnect_after = failure.reconnect_after();
                     note_outer_session_reconnect_delay();
+                    refusals_in_a_row = if failure.is_admission_refusal() {
+                        refusals_in_a_row.saturating_add(1)
+                    } else {
+                        0
+                    };
                     let reconnect_deadline =
-                        SystemClock::tokio_now() + OUTER_SESSION_RECONNECT_DELAY;
+                        SystemClock::tokio_now() + reconnect_delay(refusals_in_a_row);
                     quiescent_token = match pending_local
                         .drain_and_mint_token(
                             &mut session_loop,
@@ -3436,6 +3460,8 @@ mod tests {
     thread_local! {
         static OUTER_SESSION_RECONNECT_DELAYS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
+    /// Stands for an exchange whose answer is lost, so the Host connects again.
+    const LOST_ANSWER: u16 = 0;
     static READINESS_COMMIT_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
     pub(super) fn note_outer_session_reconnect_delay() {
@@ -4682,10 +4708,9 @@ mod tests {
         nested_server.abort();
     }
 
-    /// R2/R6: 503 now reconnects instead of parking a reply. A lost response
-    /// and two refusals must not cause a second attempt or lose status.
+    /// Lost responses must not cause a second attempt or lose status.
     #[tokio::test]
-    async fn run_sessions_first_successor_inventory_preserves_image_after_close_and_503() {
+    async fn run_sessions_first_successor_inventory_preserves_image_after_lost_responses() {
         use crate::boundary_tests::test_support::session_fixture::{
             CorePeer, Reply, exchange, status,
         };
@@ -4697,7 +4722,7 @@ mod tests {
             if status(s, B3_REQUEST_ID).is_some_and(|entry| entry["phase"] == "failed") {
                 match s.connection {
                     0 => return Reply::Close,
-                    1 | 2 => return Reply::Status(503),
+                    1 | 2 => return Reply::Reset,
                     _ => {}
                 }
             }
@@ -5469,6 +5494,10 @@ mod tests {
                         let _ = arrived_tx.send(());
                         let _ = release_rx.await;
                     }
+                    if exchange_status == LOST_ANSWER {
+                        respond.send_reset(h2::Reason::CANCEL);
+                        continue;
+                    }
                     let mut response = respond
                         .send_response(
                             http::Response::builder()
@@ -5488,7 +5517,7 @@ mod tests {
             }
         }
 
-        // Case 1: reconnectable 503 preserves the Epoch and its live supervised member, then
+        // Case 1: a lost answer preserves the Epoch and its live supervised member, then
         // a post-readiness terminal 400 fences and reaps the member before returning the bounded error.
         let root = fresh_root("post-readiness");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5517,11 +5546,11 @@ mod tests {
             socket_1,
             1,
             physical_epoch.clone(),
-            503,
+            LOST_ANSWER,
             None,
         ));
         let (socket_2, _) = tokio::select! {
-            result = &mut host => panic!("Host failed to reconnect after 503: {}", result.unwrap_err()),
+            result = &mut host => panic!("Host failed to reconnect after a lost answer: {}", result.unwrap_err()),
             accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => accepted.unwrap().unwrap(),
         };
         let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
@@ -5539,11 +5568,11 @@ mod tests {
         };
         assert!(
             !signal.is_failed(),
-            "reconnectable 503 must not fence the coordinator"
+            "a lost answer must not fence the coordinator"
         );
         assert!(
             !marker.exists(),
-            "reconnectable 503 must not write a fence marker"
+            "a lost answer must not write a fence marker"
         );
         member.assert_alive("after-reconnect").await;
         release_tx.send(()).unwrap();
@@ -5859,6 +5888,10 @@ mod tests {
                         let _ = arrived_tx.send(());
                         let _ = release_rx.await;
                     }
+                    if exchange_status == LOST_ANSWER {
+                        respond.send_reset(h2::Reason::CANCEL);
+                        continue;
+                    }
                     respond
                         .send_response(
                             http::Response::builder()
@@ -5907,7 +5940,7 @@ mod tests {
             1,
             physical_epoch.clone(),
             204,
-            503,
+            LOST_ANSWER,
             Arc::clone(&seq1),
             None,
         ));
@@ -5915,7 +5948,7 @@ mod tests {
         let seq2 = Arc::new(AtomicU64::new(0));
         let (s2, _) = tokio::select! {
             result = &mut host => panic!(
-                "Host failed to reconnect after gen 1 exchange 503: {}",
+                "Host failed to reconnect after the lost answer of gen 1: {}",
                 result.unwrap_err()
             ),
             accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => {
@@ -5949,7 +5982,7 @@ mod tests {
             3,
             physical_epoch.clone(),
             204,
-            503,
+            LOST_ANSWER,
             Arc::clone(&seq3),
             Some((arrived_tx, release_rx)),
         ));

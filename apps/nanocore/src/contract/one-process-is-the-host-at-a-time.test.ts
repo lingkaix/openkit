@@ -83,6 +83,10 @@ describe('a Host that connects again before Core sees that its earlier connectio
         await expect(host.secondConnection().connect()).rejects.toThrow(refused);
         await pause(1000); // Core stores the end of the refused connection first.
       }
+      // An operator reads why, and the log does not grow with each call of a refused Host.
+      expect(core.output().match(/^nanohost_transport_admission_refused .*$/gm)).toEqual([
+        'nanohost_transport_admission_refused reason=host_connected',
+      ]);
 
       // Now the earlier connection is closed too. The Host is there within the time that it has.
       await host.disconnect();

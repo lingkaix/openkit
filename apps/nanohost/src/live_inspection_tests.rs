@@ -113,10 +113,6 @@ fn native_session(
                             response.send_data(bytes::Bytes::new(), true).unwrap();
                         }
                     }
-                    "/inspection-transport-proof" => {
-                        assert!(bytes.is_empty());
-                        respond.send_response(http::Response::builder().status(204).body(()).unwrap(), true).unwrap();
-                    }
                     _ => panic!("unexpected native request: {path}"),
                 }
             });
@@ -321,28 +317,15 @@ async fn live_inspection_follows_native_ack_physical_close_reconnect_and_future_
     assert_eq!(observed["physicalEpoch"], EPOCH);
     successor.client.abort();
     assert!((&mut successor.client).await.unwrap_err().is_cancelled());
-    let successor_sender = tokio::time::timeout(Duration::from_secs(2), async {
-        let mut sender = successor_sender.ready().await.unwrap();
-        let request = http::Request::builder()
-            .uri("http://nanocore.test/inspection-transport-proof")
-            .body(())
-            .unwrap();
-        let (response, _) = sender.send_request(request, true).unwrap();
-        let response = response.await.unwrap();
-        assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
-        assert!(response.into_body().data().await.is_none());
-        sender
-    })
-    .await
-    .expect("retained sender must prove the physical connection remains open");
-    assert!(
-        !successor.server.is_finished(),
-        "native peer exited after session cancellation"
-    );
     unavailable(
         &inspect_at(NONCE, &host.endpoint, uid()).await.unwrap(),
         "connection-unavailable",
     );
+    // The retained sender does not keep the connection of an ended session open.
+    tokio::time::timeout(Duration::from_secs(2), &mut successor.server)
+        .await
+        .expect("the physical connection must end with its session")
+        .expect("the native peer must see a clean end of the connection");
     drop(successor_sender);
 }
 

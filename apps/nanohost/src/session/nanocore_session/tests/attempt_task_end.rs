@@ -95,8 +95,10 @@ async fn a_failed_task_ends_its_session_before_its_result_is_released() {
     );
 }
 
-/// One admitted session over a real HTTP/2 connection whose server refuses every later request.
-async fn refusing_session() -> (EstablishedOuterSession, tokio::task::JoinHandle<()>) {
+/// One admitted session over a real HTTP/2 connection whose server gives every later request this status.
+async fn session_answered_with(
+    status: u16,
+) -> (EstablishedOuterSession, tokio::task::JoinHandle<()>) {
     let (client_io, server_io) = tokio::io::duplex(65536);
     let server = tokio::spawn(async move {
         let mut connection = h2::server::handshake(server_io).await.unwrap();
@@ -106,7 +108,7 @@ async fn refusing_session() -> (EstablishedOuterSession, tokio::task::JoinHandle
                 let response = Response::builder().status(200).body(()).unwrap();
                 admission = Some(respond.send_response(response, false).unwrap());
             } else {
-                let response = Response::builder().status(503).body(()).unwrap();
+                let response = Response::builder().status(status).body(()).unwrap();
                 respond.send_response(response, true).unwrap();
             }
         }
@@ -135,9 +137,9 @@ async fn refusing_session() -> (EstablishedOuterSession, tokio::task::JoinHandle
     (session, server)
 }
 
-#[tokio::test]
-async fn a_refused_exchange_ends_its_session() {
-    let (session, server) = refusing_session().await;
+/// Runs one exchange, and tells its result and whether the session ended with it.
+async fn exchange_answered_with(status: u16) -> (ExchangeResult, bool) {
+    let (session, server) = session_answered_with(status).await;
     let sender = SessionSender::new(
         session.sender.clone(),
         session.liveness.state_word(),
@@ -150,14 +152,28 @@ async fn a_refused_exchange_ends_its_session() {
         inventory(1, 1, serde_json::json!([])),
     );
     let (_, result) = result.await.expect("the exchange reports its result");
-    assert!(result.is_err());
-    assert!(session.is_closed());
+    let closed = session.is_closed();
     server.abort();
+    (result, closed)
+}
+
+#[tokio::test]
+async fn a_refused_exchange_ends_its_session() {
+    let (result, closed) = exchange_answered_with(409).await;
+    assert!(result.is_err());
+    assert!(closed);
+}
+
+#[tokio::test]
+async fn an_exchange_that_core_did_not_store_keeps_its_session() {
+    let (result, closed) = exchange_answered_with(503).await;
+    assert!(matches!(result, Ok(ExchangeAnswer::NotStored)));
+    assert!(!closed);
 }
 
 #[tokio::test]
 async fn a_failed_readiness_commit_ends_its_session() {
-    let (session, server) = refusing_session().await;
+    let (session, server) = session_answered_with(409).await;
     let result = session
         .spawn_commit_readiness(|| Err((failure(), ())))
         .await
