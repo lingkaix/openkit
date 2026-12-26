@@ -174,6 +174,8 @@ async fn answer_a_worker_after_core_had_no_storage() {
         while gateway.answered_polls.load(Ordering::SeqCst) < 2 {
             peer.version.changed().await.unwrap();
         }
+        // The Host still runs here. Its Sandboxes end with it.
+        assert!(!gateway.forward_stream_closed.load(Ordering::SeqCst));
     };
     tokio::select! {
         biased;
@@ -200,7 +202,6 @@ async fn answer_a_worker_after_core_had_no_storage() {
     );
     assert_eq!(after.unwrap()["attempt"], 1);
     assert_eq!(gateway.calls_of("CreateSandbox"), 1);
-    assert!(!gateway.forward_stream_closed.load(Ordering::SeqCst));
 }
 
 /// Carries every connection to Core, and forgets the working one when the Host ended it.

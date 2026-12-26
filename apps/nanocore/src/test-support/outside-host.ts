@@ -460,8 +460,10 @@ export class OutsideHost {
   answersImages = true;
   /** Optional gate allowing tests to hold specific `sandbox.create` requests while other work continues. */
   mayOpenSandbox: (sandboxId: string) => boolean = () => true;
-  /** How many exchanges Core answered with 503. */
-  unstoredExchanges = 0;
+  /** What happens before the Host tells Core about a change. */
+  beforeReport: (status: HostObjectStatus) => Promise<void> = async () => {};
+  /** The changes in each exchange that Core answered with 503. */
+  readonly unstoredExchanges: (readonly HostObjectStatus[])[] = [];
   /** The image questions that this Host left without an answer. */
   openImages = 0;
   /** Whether the Host answers what Core asks about a storage. */
@@ -832,6 +834,7 @@ export class OutsideHost {
     for (const update of updates) {
       this.#inventory.set(update.id, update);
       this.reported.push(`${update.kind} ${update.phase}`);
+      await this.beforeReport(update);
     }
     this.#sequence += 1;
     const { status, text } = await this.#post('/api/nanohost/transport/objects/exchange', {
@@ -848,7 +851,7 @@ export class OutsideHost {
     });
     // Core could not say that it stored this in time. The next exchange carries the full inventory again.
     if (status === 503) {
-      this.unstoredExchanges += 1;
+      this.unstoredExchanges.push(updates);
       await new Promise((resolve) => setTimeout(resolve, 500));
       return [];
     }

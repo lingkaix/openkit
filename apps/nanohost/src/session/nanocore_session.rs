@@ -621,7 +621,7 @@ impl EstablishedOuterSession {
         authority: &str,
         sender: &SessionSender,
         inventory: &crate::contract::HostObjectInventory,
-    ) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
+    ) -> ExchangeResult {
         exchange_objects_inner(authority, sender, inventory).await
     }
 
@@ -2294,7 +2294,17 @@ mod session_publish_gate {
     }
 }
 
-pub type ExchangeResult = Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure>;
+/// What Core answered to one complete inventory.
+#[derive(Debug)]
+pub enum ExchangeAnswer {
+    /// The full desired set, and its canonical bytes.
+    Desired(Box<crate::contract::HostDesiredSet>, String),
+    /// Core could not say in time that it stored the inventory (`503`). The session goes on, and the
+    /// next exchange carries the full inventory again.
+    NotStored,
+}
+
+pub type ExchangeResult = Result<ExchangeAnswer, OuterSessionFailure>;
 pub type SpawnedExchange = (
     tokio::sync::oneshot::Receiver<(u64, ExchangeResult)>,
     tokio::task::AbortHandle,
@@ -2317,7 +2327,7 @@ impl EstablishedOuterSession {
     }
 
     /// Spawns `"session.exchange"` through the ONE Rule 2 guarded helper, tripping this session's
-    /// liveness latch on Err (including HTTP 503), panic, or drop strictly BEFORE releasing the
+    /// liveness latch on Err, panic, or drop strictly BEFORE releasing the
     /// result.
     pub fn spawn_exchange(
         &self,
@@ -3634,7 +3644,7 @@ pub(super) async fn exchange_objects_inner(
     authority: &str,
     sender: &SessionSender,
     inventory: &crate::contract::HostObjectInventory,
-) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
+) -> ExchangeResult {
     let deadline = SystemClock::tokio_now() + CORE_ANSWER_LIMIT;
     ExecDeadline::from_std_deadline(deadline.into_std())
         .run_cancellable(exchange_objects_unbounded(authority, sender, inventory))
@@ -3654,7 +3664,7 @@ async fn exchange_objects_unbounded(
     authority: &str,
     sender: &SessionSender,
     inventory: &crate::contract::HostObjectInventory,
-) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
+) -> ExchangeResult {
     let body_value = serde_json::to_value(inventory).map_err(|_| {
         OuterSessionFailure::terminal(
             OuterSessionStage::Poll,
@@ -3765,13 +3775,7 @@ async fn exchange_objects_unbounded(
         bytes.extend_from_slice(&chunk);
     }
     if status == StatusCode::SERVICE_UNAVAILABLE {
-        return Err(OuterSessionFailure::reconnect(
-            OuterSessionStage::Poll,
-            OuterSessionOperation::None,
-            Some(status.as_u16()),
-            "object exchange temporarily unavailable",
-            None,
-        ));
+        return Ok(ExchangeAnswer::NotStored);
     }
     if status != StatusCode::OK {
         return Err(OuterSessionFailure::terminal(
@@ -3813,7 +3817,7 @@ async fn exchange_objects_unbounded(
             ));
         }
     }
-    Ok((desired, canonical_bytes))
+    Ok(ExchangeAnswer::Desired(Box::new(desired), canonical_bytes))
 }
 
 /// Fetches and completely verifies one active `image.build` object's Dockerfile bytes under `ExecCtx` (D5 / R2-4 C2).
@@ -5782,21 +5786,16 @@ mod tests {
             "id":"a".repeat(64), "kind":"image", "phase":"succeeded", "attempt":1,
             "result":{"digest":format!("sha256:{}", "b".repeat(64))},
         }]);
-        for lost in [
-            ExchangeReply::PhysicalClose,
-            ExchangeReply::Rejected(StatusCode::SERVICE_UNAVAILABLE),
-        ] {
-            let failure = exchange_session(1, outcome.clone(), vec![lost])
+        let failure = exchange_session(1, outcome.clone(), vec![ExchangeReply::PhysicalClose])
+            .await
+            .unwrap_err();
+        assert_eq!(failure.disposition(), OuterSessionDisposition::Reconnect);
+        assert_eq!(
+            exchange_session(2, outcome, vec![ExchangeReply::Desired])
                 .await
-                .unwrap_err();
-            assert_eq!(failure.disposition(), OuterSessionDisposition::Reconnect);
-            assert_eq!(
-                exchange_session(2, outcome.clone(), vec![ExchangeReply::Desired])
-                    .await
-                    .unwrap(),
-                2
-            );
-        }
+                .unwrap(),
+            2
+        );
     }
 
     /// A-FLT-39: Core gives a silent Host up after 60 seconds, so the Host leaves a dead link before that.
@@ -7120,12 +7119,15 @@ mod tests {
                 assert_eq!(admitted, generation);
                 for seq in 1..=count {
                     let snapshot = inventory(admitted, seq as u64, objects.clone());
-                    let (desired, canonical) = exchange_objects_inner(
+                    let answer = exchange_objects_inner(
                         "http://nanocore.test",
                         &SessionSender::for_test(sender.clone()),
                         &snapshot,
                     )
                     .await?;
+                    let ExchangeAnswer::Desired(desired, canonical) = answer else {
+                        continue;
+                    };
                     assert_eq!(desired.session.connection_generation, generation);
                     assert_eq!(desired.session.physical_epoch, TEST_PHYSICAL_EPOCH);
                     assert_eq!(desired.revision, 1);
@@ -7338,20 +7340,18 @@ mod tests {
         (client_io, server)
     }
 
+    /// Core could not store the inventory in time. The same session carries the next one.
     #[tokio::test]
-    async fn b4_r2_readiness_then_503_reconnects_without_an_accepted_exchange() {
+    async fn an_exchange_that_core_did_not_store_is_followed_by_the_next_one() {
         for generation in 1..=3 {
-            let failure = exchange_session(
+            let unavailable = || ExchangeReply::Rejected(StatusCode::SERVICE_UNAVAILABLE);
+            let ended = exchange_session(
                 generation,
                 serde_json::json!([]),
-                vec![ExchangeReply::Rejected(StatusCode::SERVICE_UNAVAILABLE)],
+                vec![unavailable(), unavailable(), ExchangeReply::Desired],
             )
-            .await
-            .unwrap_err();
-            assert_eq!(failure.disposition(), OuterSessionDisposition::Reconnect);
-            assert_eq!(failure.status(), Some(503));
-            assert_eq!(failure.reconnect_after(), Some(generation));
-            assert_eq!(failure.reason(), "object exchange temporarily unavailable");
+            .await;
+            assert_eq!(ended.unwrap(), generation);
         }
     }
 
