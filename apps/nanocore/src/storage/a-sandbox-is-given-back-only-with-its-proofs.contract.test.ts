@@ -73,6 +73,24 @@ const inWorkspace = <T>({ dataRoot }: Core, use: (db: Database.Database) => T): 
 const inPlaces = <T>({ dataRoot }: Core, use: (db: Database.Database) => T): T =>
   inDatabase(serverStoragePath(dataRoot, 'nanohost'), use);
 
+/** Takes the Workspace file-capture record out, and gives the way to put it back. */
+function loseRecord(core: Core): () => void {
+  const record = inWorkspace(core, (db) => {
+    const stored = 'FROM workspace_snapshot_collections WHERE candidate IS NOT NULL';
+    const row = db.prepare(`SELECT * ${stored}`).get();
+    db.prepare(`DELETE ${stored}`).run();
+    return row as Record<string, unknown>;
+  });
+  const columns = Object.keys(record);
+  const values = columns.map(() => '?');
+  return () =>
+    inWorkspace(core, (db) =>
+      db
+        .prepare(`INSERT INTO workspace_snapshot_collections (${columns}) VALUES (${values})`)
+        .run(...Object.values(record))
+    );
+}
+
 describe('the record of the files', () => {
   /** Makes the Workspace refuse the files of a Worker, as a full disk does. */
   const refuseFiles = (core: Core) =>
@@ -128,24 +146,6 @@ describe('the record of the files', () => {
     await host.connect();
     await released(again);
   }, 120_000);
-
-  /** Takes it out of the Workspace, and gives the way to put it back. */
-  function loseRecord(core: Core): () => void {
-    const record = inWorkspace(core, (db) => {
-      const stored = 'FROM workspace_snapshot_collections WHERE candidate IS NOT NULL';
-      const row = db.prepare(`SELECT * ${stored}`).get();
-      db.prepare(`DELETE ${stored}`).run();
-      return row as Record<string, unknown>;
-    });
-    const columns = Object.keys(record);
-    const values = columns.map(() => '?');
-    return () =>
-      inWorkspace(core, (db) =>
-        db
-          .prepare(`INSERT INTO workspace_snapshot_collections (${columns}) VALUES (${values})`)
-          .run(...Object.values(record))
-      );
-  }
 
   it.each([
     ['while Core was away', true],
@@ -520,5 +520,358 @@ describe('the end of a Sandbox', () => {
     });
     expect(e2Row?.fencedByEpoch).toBe(epoch3);
     expect(e2Row?.fenceProofRef).toMatch(/^host-readiness-seq:/);
+  }, 180_000);
+
+  it.each([
+    ['period 3 replaces period 2', 'restart'],
+    ['period 2 reconnects at generation 3', 'reconnect'],
+  ] as const)(
+    'settles a period-1 Sandbox after a lost stop answer when cleanup arrives after %s',
+    async (_label, mode) => {
+      // A-FLT-22, A-FLT-50, A-FLT-53
+      const work = await files.filesWithoutStop(seed);
+      const { core, host, task } = work;
+      const { workspaceId, owner, administrator } = seed.team;
+      const firstTurn = host.turns[0]!;
+      const priorSandboxId = firstTurn.place.spec.incarnationId as string;
+      const priorSandboxBindingRef = firstTurn.place.spec.sandboxBindingRef as string;
+      const firstStorageRef = firstTurn.place.spec.storage.storageRef as string;
+      const firstWorkSlot = firstTurn.place.spec.storage.workSlot as string;
+
+      const targetBefore = ok(
+        await core.call('nanohost.runtime-target', {}, administrator.session)
+      );
+      const epoch1 = targetBefore.physicalEpoch as string;
+      const gen1 = targetBefore.connectionGeneration as number;
+      expect(gen1).toBeGreaterThanOrEqual(1);
+
+      const initialSandbox = inPlaces(
+        core,
+        (db) =>
+          db
+            .prepare(
+              `SELECT runtime_target_id AS targetId,
+                      lifecycle_state AS lifecycleState,
+                      stop_request_id AS stopRequestId,
+                      stop_deadline_at AS stopDeadlineAt
+               FROM sandbox_runtime_records
+               WHERE sandbox_runtime_id = ?`
+            )
+            .get(priorSandboxId) as {
+            readonly targetId: string;
+            readonly lifecycleState: string;
+            readonly stopRequestId: string | null;
+            readonly stopDeadlineAt: string | null;
+          }
+      );
+      expect(initialSandbox.lifecycleState).toBe('closing');
+      expect(initialSandbox.stopRequestId).toEqual(expect.any(String));
+      expect(initialSandbox.stopDeadlineAt).toEqual(expect.any(String));
+      const initialDesired = host.desiredObjects.find(({ id }) => id === priorSandboxId);
+      expect(initialDesired).toMatchObject({
+        id: priorSandboxId,
+        want: 'absent',
+        spec: { deleteRequestId: initialSandbox.stopRequestId },
+      });
+
+      // Keep the Sandbox charged with missing file cleanup through period 2 so nothing settles early.
+      const putBack = loseRecord(core);
+      host.holdsPriorEpochClaims = true;
+      await host.restart();
+
+      const targetAtGen2 = ok(
+        await core.call('nanohost.runtime-target', {}, administrator.session)
+      );
+      const epoch2 = targetAtGen2.physicalEpoch as string;
+      const gen2 = gen1 + 1;
+      expect(epoch2).not.toBe(epoch1);
+      expect(targetAtGen2.connectionGeneration).toBe(gen2);
+
+      await expect
+        .poll(async () => (await heldSandboxes(core))[0]?.state.lifecycleState, PATIENCE)
+        .toBe('lost');
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      expect(await heldSandboxes(core)).toHaveLength(1);
+      expect(host.desiredObjects.some(({ id }) => id === priorSandboxId)).toBe(true);
+      expect(
+        inPlaces(
+          core,
+          (db) =>
+            db
+              .prepare('SELECT state FROM worker_storage_bindings WHERE storage_ref = ?')
+              .get(firstStorageRef) as { readonly state: string } | undefined
+        )
+      ).toEqual({ state: 'attached' });
+
+      const epoch1AtGen2 = inPlaces(
+        core,
+        (db) =>
+          db
+            .prepare(
+              `SELECT fenced_by_epoch AS fencedByEpoch, closed_up_to_generation AS closedUpToGeneration
+               FROM nanohost_physical_epochs
+               WHERE runtime_target_id = ? AND physical_epoch = ?`
+            )
+            .get(initialSandbox.targetId, epoch1) as {
+            readonly fencedByEpoch: string | null;
+            readonly closedUpToGeneration: number;
+          }
+      );
+      expect(epoch1AtGen2).toEqual({ fencedByEpoch: epoch2, closedUpToGeneration: gen1 });
+
+      // Advance to generation 3 via a third Host Epoch or a reconnect of Epoch 2.
+      if (mode === 'restart') {
+        await host.restart();
+      } else {
+        await host.disconnect();
+        await host.connect();
+      }
+      const targetAtGen3 = ok(
+        await core.call('nanohost.runtime-target', {}, administrator.session)
+      );
+      const observingEpoch = targetAtGen3.physicalEpoch as string;
+      const gen3 = gen2 + 1;
+      expect(targetAtGen3.connectionGeneration).toBe(gen3);
+      if (mode === 'restart') {
+        expect(observingEpoch).not.toBe(epoch2);
+        expect(observingEpoch).not.toBe(epoch1);
+      } else {
+        expect(observingEpoch).toBe(epoch2);
+      }
+
+      const epoch1AtGen3 = inPlaces(
+        core,
+        (db) =>
+          db
+            .prepare(
+              `SELECT fenced_by_epoch AS fencedByEpoch, closed_up_to_generation AS closedUpToGeneration
+               FROM nanohost_physical_epochs
+               WHERE runtime_target_id = ? AND physical_epoch = ?`
+            )
+            .get(initialSandbox.targetId, epoch1) as {
+            readonly fencedByEpoch: string | null;
+            readonly closedUpToGeneration: number;
+          }
+      );
+      expect(epoch1AtGen3).toEqual({ fencedByEpoch: epoch2, closedUpToGeneration: gen2 });
+
+      // While cleanup is still missing in generation 3, the Sandbox stays held.
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      expect(await heldSandboxes(core)).toHaveLength(1);
+
+      // Once cleanup is present, Core settles the period-1 Sandbox under generation 3.
+      putBack();
+      await released(core);
+      await expect
+        .poll(() => host.desiredObjects.some(({ id }) => id === priorSandboxId), PATIENCE)
+        .toBe(false);
+
+      const finalSandbox = inPlaces(
+        core,
+        (db) =>
+          db
+            .prepare(
+              `SELECT lifecycle_state AS lifecycleState,
+                      stop_request_id AS stopRequestId,
+                      stop_deadline_at AS stopDeadlineAt
+               FROM sandbox_runtime_records
+               WHERE sandbox_runtime_id = ?`
+            )
+            .get(priorSandboxId) as {
+            readonly lifecycleState: string;
+            readonly stopRequestId: string | null;
+            readonly stopDeadlineAt: string | null;
+          }
+      );
+      expect(finalSandbox).toEqual({
+        lifecycleState: 'stopped',
+        stopRequestId: initialSandbox.stopRequestId,
+        stopDeadlineAt: initialSandbox.stopDeadlineAt,
+      });
+
+      const coverageRows = inPlaces(
+        core,
+        (db) =>
+          db
+            .prepare(
+              `SELECT member_key AS memberKey, record_json AS recordJson
+               FROM worker_retirement_coverage
+               WHERE physical_key = ?
+               ORDER BY member_key`
+            )
+            .all(priorSandboxId) as {
+            readonly memberKey: string;
+            readonly recordJson: string;
+          }[]
+      );
+      const originalCoverage = coverageRows.filter(({ memberKey }) => memberKey === 'original');
+      const memberCoverage = coverageRows.filter(({ memberKey }) =>
+        memberKey.startsWith('member:')
+      );
+      expect(originalCoverage).toHaveLength(1);
+      expect(memberCoverage).toHaveLength(1);
+      expect(JSON.parse(originalCoverage[0]!.recordJson)).toMatchObject({
+        sandboxRuntimeId: priorSandboxId,
+        originPhysicalEpoch: epoch1,
+        observingPhysicalEpoch: observingEpoch,
+        stopProofKind: 'epoch-replacement',
+        stopRequestId: initialSandbox.stopRequestId,
+        memberCount: 1,
+      });
+
+      const backendSessions = inPlaces(
+        core,
+        (db) =>
+          db
+            .prepare(
+              `SELECT state, physical_cleaned_at AS physicalCleanedAt
+               FROM worker_backend_sessions
+               WHERE sandbox_binding_ref = ?`
+            )
+            .all(priorSandboxBindingRef) as {
+            readonly state: string;
+            readonly physicalCleanedAt: string | null;
+          }[]
+      );
+      expect(backendSessions).toHaveLength(1);
+      expect(backendSessions[0]!.state).toBe('cleaned');
+      expect(backendSessions[0]!.physicalCleanedAt).toEqual(expect.any(String));
+      expect(await timesTaken(core)).toBe(1);
+      expect(
+        inPlaces(
+          core,
+          (db) =>
+            db
+              .prepare('SELECT state FROM worker_storage_bindings WHERE storage_ref = ?')
+              .get(firstStorageRef) as { readonly state: string } | undefined
+        )
+      ).toEqual({ state: 'idle' });
+
+      // The next Task on the same Thread genuinely reuses the freed place and storage.
+      host.stops = true;
+      host.worker = completeTurn;
+      const next = await startTask(core, workspaceId, owner, task.threadId);
+      expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+      expect(host.turns).toHaveLength(2);
+      expect(host.turns[1]!.place.spec.storage.storageRef).toBe(firstStorageRef);
+      expect(host.turns[1]!.place.spec.storage.workSlot).toBe(firstWorkSlot);
+      expect(host.failure).toBeUndefined();
+    },
+    180_000
+  );
+
+  it('repeats the original stop on its own period without a second stop identity, physical effect, or deadline', async () => {
+    // A-FLT-53
+    const work = await files.filesWithoutStop(seed);
+    const { core, host, task } = work;
+    const { workspaceId, owner } = seed.team;
+    const firstTurn = host.turns[0]!;
+    const priorSandboxId = firstTurn.place.spec.incarnationId as string;
+    const firstStorageRef = firstTurn.place.spec.storage.storageRef as string;
+    const firstWorkSlot = firstTurn.place.spec.storage.workSlot as string;
+
+    const readStopRecord = (running: Core) =>
+      inPlaces(
+        running,
+        (db) =>
+          db
+            .prepare(
+              `SELECT lifecycle_state AS lifecycleState,
+                      stop_request_id AS stopRequestId,
+                      stop_deadline_at AS stopDeadlineAt
+               FROM sandbox_runtime_records
+               WHERE sandbox_runtime_id = ?`
+            )
+            .get(priorSandboxId) as {
+            readonly lifecycleState: string;
+            readonly stopRequestId: string | null;
+            readonly stopDeadlineAt: string | null;
+          }
+      );
+
+    const beforeRestart = readStopRecord(core);
+    expect(beforeRestart.lifecycleState).toBe('closing');
+    expect(beforeRestart.stopRequestId).toEqual(expect.any(String));
+    expect(beforeRestart.stopDeadlineAt).toEqual(expect.any(String));
+
+    await core.stop();
+    await host.disconnect();
+    const again = await restart(core);
+    await host.connect();
+    await expect
+      .poll(
+        () =>
+          host.desiredObjects.find(({ id }) => id === priorSandboxId)?.spec?.deleteRequestId ??
+          null,
+        PATIENCE
+      )
+      .toBe(beforeRestart.stopRequestId);
+    const afterRestart = readStopRecord(again);
+    expect(afterRestart).toEqual(beforeRestart);
+
+    host.stops = true;
+    await released(again);
+    expect(readStopRecord(again)).toEqual({
+      lifecycleState: 'stopped',
+      stopRequestId: beforeRestart.stopRequestId,
+      stopDeadlineAt: beforeRestart.stopDeadlineAt,
+    });
+    const desiredRows = inDatabase(
+      coreDbPath(again.dataRoot),
+      (db) =>
+        db
+          .prepare(
+            `SELECT object_id AS objectId, spec_json AS specJson
+             FROM host_desired_objects
+             WHERE object_id = ?`
+          )
+          .all(priorSandboxId) as { readonly objectId: string; readonly specJson: string }[]
+    );
+    expect(desiredRows).toHaveLength(1);
+    expect(JSON.parse(desiredRows[0]!.specJson)).toMatchObject({
+      deleteRequestId: beforeRestart.stopRequestId,
+    });
+    const coverageRows = inPlaces(
+      again,
+      (db) =>
+        db
+          .prepare(
+            `SELECT member_key AS memberKey, record_json AS recordJson
+             FROM worker_retirement_coverage
+             WHERE physical_key = ?
+             ORDER BY member_key`
+          )
+          .all(priorSandboxId) as {
+          readonly memberKey: string;
+          readonly recordJson: string;
+        }[]
+    );
+    expect(coverageRows.filter(({ memberKey }) => memberKey === 'original')).toHaveLength(1);
+    expect(coverageRows.filter(({ memberKey }) => memberKey.startsWith('member:'))).toHaveLength(1);
+    expect(
+      JSON.parse(coverageRows.find(({ memberKey }) => memberKey === 'original')!.recordJson)
+    ).toMatchObject({
+      sandboxRuntimeId: priorSandboxId,
+      stopProofKind: 'exact-stop',
+      stopRequestId: beforeRestart.stopRequestId,
+      memberCount: 1,
+    });
+    expect(
+      inPlaces(
+        again,
+        (db) =>
+          db
+            .prepare('SELECT state FROM worker_storage_bindings WHERE storage_ref = ?')
+            .get(firstStorageRef) as { readonly state: string } | undefined
+      )
+    ).toEqual({ state: 'idle' });
+
+    host.worker = completeTurn;
+    const next = await startTask(again, workspaceId, owner, task.threadId);
+    expect((await endOfTask(again, host, next, owner)).status).toBe('completed');
+    expect(host.turns).toHaveLength(2);
+    expect(host.turns[1]!.place.spec.storage.storageRef).toBe(firstStorageRef);
+    expect(host.turns[1]!.place.spec.storage.workSlot).toBe(firstWorkSlot);
+    expect(host.failure).toBeUndefined();
   }, 180_000);
 });
