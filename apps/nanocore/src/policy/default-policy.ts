@@ -356,6 +356,7 @@ const ENTRY_CLASS_RULES = [
       'catalog.skill-candidate-decide',
       'workspace.resource-access-apply',
       'administration.configuration-apply',
+      'vault.secret-emergency-revoke',
     ],
     ['human']
   ),
@@ -393,6 +394,7 @@ const ENTRY_CLASS_RULES = [
       'vault.secret-create',
       'vault.secret-rotate',
       'vault.secret-revoke',
+      'vault.withdrawal-preview',
       'vault.grant-create',
       'vault.grant-narrow',
       'vault.grant-revoke',

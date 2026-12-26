@@ -1,4 +1,6 @@
 import {
+  GRANT_VALUE_HANDOUT_DISCLOSURE,
+  handsOutSecretValue,
   type VaultGrantRequestTerms,
   VaultGrantRequestTermsSchema,
   type VaultGrantRequestView,
@@ -287,12 +289,7 @@ export function VaultGrantRequestsPanel({
               if (key !== 'gateway-only') setCapabilityId('');
             }}
           />
-          {visibility !== 'gateway-only' ? (
-            <p>
-              Worker processes can read this material. Existing runtime revocation may require
-              stopping or recycling the environment.
-            </p>
-          ) : null}
+          {handsOutSecretValue(visibility) ? <p>{GRANT_VALUE_HANDOUT_DISCLOSURE}</p> : null}
           <VaultAgent
             label="Requested Agent"
             agents={agents}
@@ -333,6 +330,7 @@ export function VaultGrantRequestsPanel({
               {capabilityId || 'Any capability'} ·{' '}
               {redactSecretShapedText(expiresAt) || 'No expiry'}
             </p>
+            {handsOutSecretValue(visibility) ? <p>{GRANT_VALUE_HANDOUT_DISCLOSURE}</p> : null}
             <p>This submits a request for approval. No grant is issued yet.</p>
           </VaultAction>
           {requests.isLoading ? <Skeleton lines={3} /> : null}
@@ -388,6 +386,9 @@ export function VaultGrantRequestsPanel({
                   Requested {new Date(record.createdAt).toLocaleString()}
                 </h3>
                 {terms}
+                {handsOutSecretValue(record.terms.injectionPath) ? (
+                  <p className="text-sm text-fg-muted">{GRANT_VALUE_HANDOUT_DISCLOSURE}</p>
+                ) : null}
                 <p>
                   {awaiting
                     ? 'Approved, awaiting issue'
@@ -502,6 +503,9 @@ function GrantReview({
   }
   return (
     <>
+      {handsOutSecretValue(record.terms.injectionPath) ? (
+        <p>{GRANT_VALUE_HANDOUT_DISCLOSURE}</p>
+      ) : null}
       {effect ? (
         <section aria-label="Complete exact effect">
           <p className="whitespace-pre-wrap break-all">{effect.text}</p>

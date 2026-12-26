@@ -968,6 +968,36 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'vault',
     },
   },
+  'vault.secret-emergency-revoke': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'vault.withdraw',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.withdrawal-preview': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: false,
+    policyOperation: 'vault.withdraw',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
   'vault.grant-create': {
     binding: 'json',
     scope: {
@@ -3443,21 +3473,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'sync',
-      group: 'sync',
-    },
-  },
-  'sync.backend-handle-list': {
-    binding: 'json',
-    scope: {
-      kind: 'body-workspace',
-      field: 'workspaceId',
-    },
-    mutating: false,
-    policyOperation: 'audit.read',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
@@ -6035,6 +6050,8 @@ export const VAULT_OPERATION_IDS = Object.freeze([
   'vault.secret-create',
   'vault.secret-rotate',
   'vault.secret-revoke',
+  'vault.secret-emergency-revoke',
+  'vault.withdrawal-preview',
   'vault.grant-create',
   'vault.grant-narrow',
   'vault.grant-withdraw',

@@ -1,7 +1,6 @@
 import { dirname, join } from 'node:path';
 import { readRetainedV1 } from '@openkit/protocol';
 import {
-  BackendWorkspaceHandleReaderSchema,
   WorkerOutputManifestReaderSchema,
   WorkspaceInputSnapshotReaderSchema,
   WorkspaceMaterializationRecordReaderSchema,
@@ -41,11 +40,7 @@ import { verifyTranscriptRecord } from './worker-transcript-evidence.js';
 type StoredPayload = Parameters<typeof readPayload>[0];
 
 /** Tables whose rows name the package that a Worker started with. */
-const NAMES_PACKAGE = [
-  'workspace_materialization_records',
-  'backend_workspace_handles',
-  'capability_calls',
-] as const;
+const NAMES_PACKAGE = ['workspace_materialization_records', 'capability_calls'] as const;
 
 /** The packages that Workers started with, without secrets. */
 const packagesOf = (copy: WorkspaceCopy) =>
@@ -65,7 +60,6 @@ const workers: WorkspaceRecords = {
     'worker_output_manifests',
     'workspace_input_snapshots',
     'workspace_materialization_records',
-    'backend_workspace_handles',
   ],
   paths: ['runtime'],
   verify: async (copy) => {
@@ -91,8 +85,6 @@ const workers: WorkspaceRecords = {
       readPayload(row, WorkspaceInputSnapshotReaderSchema);
     for (const row of copy.rows<StoredPayload>('workspace_materialization_records'))
       readPayload(row, WorkspaceMaterializationRecordReaderSchema);
-    for (const row of copy.rows<StoredPayload>('backend_workspace_handles'))
-      readPayload(row, BackendWorkspaceHandleReaderSchema);
 
     const packages = await packagesOf(copy);
     const known = new Set(packages.map(({ snapshotId }) => snapshotId));
@@ -130,7 +122,6 @@ const workers: WorkspaceRecords = {
       'worker_output_manifests',
       'workspace_input_snapshots',
       'workspace_materialization_records',
-      'backend_workspace_handles',
     ],
     written: ['runtime'],
     write: async (copy, out) =>

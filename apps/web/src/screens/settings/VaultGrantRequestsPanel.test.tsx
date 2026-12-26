@@ -56,6 +56,8 @@ const request: VaultGrantRequestView = {
   decidingActorId: null,
   grantId: null,
   createdAt: '2026-10-16T00:00:00.000Z',
+  handsOutSecretValue: false,
+  valueDisclosure: null,
   canApprove: true,
   canIssue: true,
   effect: { status: 'available', summary: 'Review credential-use authority', detail: effectDetail },

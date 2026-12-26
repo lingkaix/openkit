@@ -694,6 +694,7 @@ test('one catalog covers the checked App API and public Core projection', async 
       'token.create',
       'token.rotate',
       'user.registration-invite',
+      'vault.secret-emergency-revoke',
       'workspace.archive-download',
       'workspace.backup-download',
     ]

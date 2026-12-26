@@ -48,7 +48,7 @@ describe('vault backend boundary', () => {
     }
     expect(commit).not.toHaveBeenCalled();
     // A withdrawal is decided without the files. The next unlock erases the material.
-    await expect(backend.erase({ referenceId })).resolves.toBeUndefined();
+    await expect(backend.erase({ referenceId })).resolves.toBe(false);
   });
 
   it.each([

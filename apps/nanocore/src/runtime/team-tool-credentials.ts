@@ -28,6 +28,7 @@ import {
   createVaultInjectionReceiptOffMain,
   getVaultGrantOffMain,
   getVaultReferenceOffMain,
+  hasOpenStopRequestForLaunchOffMain,
 } from '../vault/vault-storage.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
@@ -273,6 +274,15 @@ async function openPlannedVaultGrants(
     if (input.isShared && !responsibleUserIdForActor(input.actor)) {
       throw new Error('Nobody is responsible for this use of a shared credential.');
     }
+    if (
+      input.launchId !== null &&
+      (await hasOpenStopRequestForLaunchOffMain(dataRoot, {
+        workspaceId: input.workspaceId,
+        launchId: input.launchId,
+      }))
+    ) {
+      throw new Error('This Worker was asked to stop and can no longer use credentials.');
+    }
     for (const entry of input.slots) {
       const { grant, reference, backend } = await input.requireCurrent(entry.slot, entry.grantId);
       if (input.requireDistinctReferences) {
@@ -344,6 +354,15 @@ async function openPlannedVaultGrants(
     })),
     check: async () => {
       try {
+        if (
+          input.launchId !== null &&
+          (await hasOpenStopRequestForLaunchOffMain(dataRoot, {
+            workspaceId: input.workspaceId,
+            launchId: input.launchId,
+          }))
+        ) {
+          throw new Error('This Worker was asked to stop and can no longer use credentials.');
+        }
         for (const { slot, grant, version } of opened) {
           const { reference } = await input.requireCurrent(slot, grant.grantId);
           if (reference.currentVersion !== version) {

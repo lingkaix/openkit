@@ -139,7 +139,7 @@ export function createServerMcpVaultOperationImplementations(
       erase,
       closeBindings,
     }: {
-      readonly erase?: () => Promise<void>;
+      readonly erase?: () => Promise<unknown>;
       readonly closeBindings?: () => Promise<void>;
     } = {}
   ): Promise<T> =>

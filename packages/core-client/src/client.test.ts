@@ -1123,6 +1123,9 @@ function workspaceVaultGrantsResponse() {
         status: 'active',
         createdAt: timestamp,
         expiresAt: null,
+        handsOutSecretValue: true,
+        valueDisclosure:
+          'The Worker gets the value itself. If you withdraw the grant later, a Worker that already has the value keeps it until it ends, and a copy outside OpenKit keeps working.',
       },
     ],
   };
@@ -1756,30 +1759,6 @@ describe('createCoreClient', () => {
           ],
         },
       },
-      'POST /api/app/operations/sync.backend-handle-list': {
-        body: {
-          items: [
-            {
-              id: 'bwh_wmr_1',
-              workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-              materializationRecordId: 'wmr_1',
-              backendKind: 'openshell',
-              packageSnapshotId: 'aepsnap_1',
-              workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
-              transportRefs: [
-                {
-                  kind: 'materialized-root',
-                  ref: 'workspace://ws_00000000-0000-7000-8000-000000000001/default',
-                },
-              ],
-              cleanupStatus: 'pending',
-              retention: 'until-reconciliation',
-              createdAt: timestamp,
-              updatedAt: timestamp,
-            },
-          ],
-        },
-      },
       'POST /api/app/operations/sync.output-manifest-list': {
         body: {
           items: [
@@ -2078,13 +2057,6 @@ describe('createCoreClient', () => {
       items: [{ id: 'wmr_1', inputSnapshotId: 'wis_1' }],
     });
     await expect(
-      client.operations['sync.backend-handle-list']({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      })
-    ).resolves.toMatchObject({
-      items: [{ id: 'bwh_wmr_1', materializationRecordId: 'wmr_1' }],
-    });
-    await expect(
       client.operations['sync.output-manifest-list']({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       })
@@ -2185,7 +2157,6 @@ describe('createCoreClient', () => {
       'POST /api/app/operations/sync.recovery-decide',
       'POST /api/app/operations/sync.input-snapshot-list',
       'POST /api/app/operations/sync.materialization-list',
-      'POST /api/app/operations/sync.backend-handle-list',
       'POST /api/app/operations/sync.output-manifest-list',
       'POST /api/app/operations/sync.change-set-list',
       'POST /api/app/operations/sync.staged-review-list',
@@ -5643,18 +5614,29 @@ describe('workspace secret client', () => {
       status: 'active',
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     };
-    const grant = workspaceVaultGrantsResponse().items[0]!;
+    const {
+      handsOutSecretValue: _handsOutSecretValue,
+      valueDisclosure: _valueDisclosure,
+      ...grant
+    } = workspaceVaultGrantsResponse().items[0]!;
+    const emptyHolders = { turns: [], hiddenCount: 0, complete: true };
     const { client, requests } = createFakeClient({
       'POST /api/app/operations/vault.secret-create': { body: reference },
       'POST /api/app/operations/vault.secret-rotate': {
         body: { ...reference, currentVersion: 2 },
       },
       'POST /api/app/operations/vault.secret-revoke': {
-        body: { ...reference, status: 'revoked', keptByTurns: [] },
+        body: {
+          ...reference,
+          status: 'revoked',
+          storedValueErased: true,
+          providerRevocationUrl: 'https://github.com/settings/tokens',
+          keptByTurns: emptyHolders,
+        },
       },
       'POST /api/app/operations/vault.grant-create': { body: grant },
       'POST /api/app/operations/vault.grant-revoke': {
-        body: { ...grant, status: 'revoked', keptByTurns: [] },
+        body: { ...grant, status: 'revoked', keptByTurns: emptyHolders },
       },
     });
     await expect(

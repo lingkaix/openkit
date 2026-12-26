@@ -300,7 +300,7 @@ describe('who can see which secrets were planned', () => {
     const task = await startTask(core, workspaceId, owner);
     await expect.poll(() => host.unprovedSecretFiles, PATIENCE).toBe(1);
     const [plan] = await listed(core, PLAN);
-    ok(await withdrawSecret(core, seed, secret, 'vault.grant-revoke'));
+    ok(await withdrawSecret(core, seed, secret, 'vault.secret-emergency-revoke'));
     expect((await endOfTask(core, host, task, owner)).status).toBe('interrupted');
     expect(await listed(core, RECEIPT)).toEqual([]);
     const exported = ok(

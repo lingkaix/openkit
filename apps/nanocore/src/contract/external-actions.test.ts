@@ -1451,6 +1451,65 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     expect(received).toEqual(['A:approved-write']);
   });
 
+  it('refuses a person external Action immediately after ordinary withdrawal of its bound secret (vault.secret-revoke)', async () => {
+    const received: string[] = [];
+    const personSecret = `fixture-person-secret-${randomUUID()}`;
+    const stub = await createMcpHttpStub({
+      toolNames: ['read_note'],
+      callFaults: true,
+      onCall: (message) => received.push(message),
+    });
+
+    const dataRoot = await copyRoot(team.dataRoot);
+    const core = await startCore({ dataRoot, mode: 'server' });
+    const operator = await openOperator(core, team.administrator);
+    const server = await setupWorkspaceMcpServer(core, operator, {
+      mcpId: 'notes',
+      endpoint: stub.url,
+      personSecret,
+      allowedTools: ['read_note'],
+      personTools: [{ name: 'read_note', effect: 'read' }],
+    });
+    const memberAgent = await agentOf(core, team.member);
+    const readSummary = await findAction(memberAgent, team.workspaceId, 'read_note');
+    expect(readSummary).toBeDefined();
+
+    const readInput = {
+      workspaceId: team.workspaceId,
+      key: readSummary!.key,
+      version: readSummary!.version,
+      bindingRevision: readSummary!.bindingRevision,
+    };
+
+    try {
+      const before = await memberAgent.read('action.read', {
+        ...readInput,
+        arguments: { message: 'before' },
+      });
+      expect(before.refused, before.texts[0]).toBe(false);
+      expect(JSON.stringify(before.answer.result)).toContain('before');
+      expect(received).toEqual(['before']);
+
+      ok(
+        await core.call(
+          'vault.secret-revoke',
+          { workspaceId: team.workspaceId, referenceId: server.personReferenceId },
+          team.administrator.session
+        )
+      );
+
+      const after = await memberAgent.read('action.read', {
+        ...readInput,
+        arguments: { message: 'after' },
+      });
+      expect(after.refused).toBe(true);
+      expect(after.answer.code).toBe('not_found');
+      expect(received).toEqual(['before']);
+    } finally {
+      await stub.close();
+    }
+  });
+
   it('shares one receipt across crash, restart, Policy changes, in-flight approval_running, >16 KiB resultOmitted, and Workspace export stripping', async () => {
     const received: string[] = [];
     let releaseDelayed!: () => void;
