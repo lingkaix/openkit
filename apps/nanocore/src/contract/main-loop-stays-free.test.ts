@@ -10,7 +10,7 @@ import {
   arrangeConversationPolicy,
 } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { askMainLoopProbe, type MainLoopProbeReport } from '../test-support/main-loop-probe.js';
+import { askMainLoopProbe, formatMainLoopReport } from '../test-support/main-loop-probe.js';
 import {
   type ModelProvider,
   startModelProvider,
@@ -59,9 +59,6 @@ afterAll(async () => {
   await disposeCores();
   await provider?.close();
 });
-
-const line = (name: string, seen: MainLoopProbeReport) =>
-  `${name} samples=${seen.samples} raw_p99=${seen.p99Ms.toFixed(3)}ms raw_p99.9=${seen.p999Ms.toFixed(3)}ms raw_max=${seen.maxMs.toFixed(3)}ms lateness_p99=${seen.latenessP99Ms.toFixed(3)}ms lateness_p99.9=${seen.latenessP999Ms.toFixed(3)}ms lateness_max=${seen.latenessMaxMs.toFixed(3)}ms longest_hold_ms=${seen.longestHoldMs.toFixed(3)} over1ms=${seen.over1Ms} causes=${seen.causes.map((cause) => `${cause.kind}:${cause.durationMs}`).join(',') || 'none'}`;
 
 async function waitForProbe(socketPath: string) {
   const deadline = performance.now() + 10_000;
@@ -308,12 +305,8 @@ async function measure(loadName: string, work: () => Promise<void>) {
     const load = loadavg()
       .map((value) => value.toFixed(2))
       .join(' ');
-    const misses = [
-      seen.latenessP99Ms > 5 ? 'lateness p99 over 5 ms budget' : '',
-      seen.latenessP999Ms > 10 ? 'lateness p99.9 over 10 ms budget' : '',
-    ].filter(Boolean);
     process.stdout.write(
-      `main-loop-stays-free case=${loadName} load=${load} duration_ms=${durationMs.toFixed(1)} budget_lateness=5/10ms ${line('core', seen)} ${line('empty', floor)} miss=${misses.join('; ') || 'none'}\n`
+      `main-loop-stays-free case=${loadName} load=${load} duration_ms=${durationMs.toFixed(1)} ${formatMainLoopReport(seen, floor)}\n`
     );
     return { loadName, seen, floor };
   } finally {
