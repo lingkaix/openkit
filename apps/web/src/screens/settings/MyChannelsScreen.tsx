@@ -1,5 +1,5 @@
 import { ApiCallError } from '@openkit/core-client';
-import { useQueries, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import {
@@ -29,17 +29,16 @@ import {
   useAccountIdentity,
 } from '../account/session';
 import {
-  type ChannelDialogMode,
+  type ChannelDialogState,
   ChannelFormDialog,
-  type ConfirmChannelDangerAction,
+  type ConfirmChannelDangerState,
   ConfirmDangerDialog,
-  type ConnectionDialogMode,
+  type ConnectionDialogState,
   ConnectionFormDialog,
   OneTimeSecretDialog,
 } from './MyChannelsDialogs';
 import {
   buildConnectionLabels,
-  buildThreadLabels,
   buildWorkspaceLabels,
   type ChannelConnectionOwner,
   type ChannelConnectionRecord,
@@ -49,9 +48,9 @@ import {
   type ChannelOutsideEnd,
   type ChannelProgramRecord,
   type ChannelRecord,
-  type ChannelThreadOption,
   type ChannelWorkspaceOption,
   challengeDraftKey,
+  channelCloseFingerprint,
   describeChannelActionError,
   describeChannelStatus,
   describeConnectionStatus,
@@ -59,25 +58,37 @@ import {
   formatConnectionDirection,
   formatConnectionOwner,
   formatInsideTarget,
-  formatOutsideEnd,
+  inspectOutsideEnd,
   isChannelExpiringSoon,
+  isOneTimeSecretStillValid,
   isUncertainActionError,
+  type PendingOutcomeCheck,
+  type PendingOutcomeCheckKind,
   programRequiresVaultSetup,
 } from './my-channels-model';
 
 const MY_CHANNELS_SUBTITLE =
-  'Connect your OpenKit inbox or an agent to chat apps and external programs. Approvals and decisions always stay in OpenKit.';
+  'Connect your OpenKit inbox to chat apps and external programs. Approvals and decisions always stay in OpenKit.';
 
 function isUnauthorizedError(error: unknown): boolean {
   return error instanceof ApiCallError && error.status === 401;
 }
 
+function matchesPendingCheck(
+  check: PendingOutcomeCheck | null,
+  kind: PendingOutcomeCheckKind,
+  targetId: string | null = null
+): boolean {
+  if (!check || check.kind !== kind) return false;
+  return check.targetId === null || targetId === null || check.targetId === targetId;
+}
+
 /**
- * Current person's channels and connections (DESIGN.md §9.11–9.15, §12–13).
+ * Current person's inbox channels and connections (DESIGN.md §9.11–9.15, §12–13).
  *
- * All displayed inventory, picker reads, in-flight requests, one-time keys/codes, and typed code
- * drafts belong strictly to one verified account and one live challenge. Changing accounts or
- * losing authorization immediately discards prior state and late replies.
+ * All displayed inventory, open dialogs, in-flight requests, one-time keys/codes, and typed code
+ * drafts belong strictly to one verified account and one live challenge, and reconcile live
+ * against the newest observed `channel.list`.
  */
 export function MyChannelsScreen() {
   const queries = useQueryClient();
@@ -95,7 +106,7 @@ export function MyChannelsScreen() {
     [admission.data]
   );
 
-  // Drop cached channel/picker entries belonging to any other verified account or generation.
+  // Drop cached channel entries belonging to any other verified account or generation.
   useEffect(() => {
     const activeUserId = caller?.userId;
     for (const query of queries.getQueryCache().findAll({ queryKey: accountChannelsKey })) {
@@ -195,6 +206,15 @@ function MyChannelsContent({
   const queries = useQueryClient();
   const { failed: disconnected } = useConnection();
 
+  // Monotonic sequence per successful fresh `channel.list` payload so one-time disclosures and
+  // late replies reconcile reliably even when two fetches settle in the same millisecond.
+  const listSuccessSeqRef = useRef(0);
+  const listSeqByDataRef = useRef(new WeakMap<ChannelInventory, number>());
+  const latestSuccessListRef = useRef<{
+    readonly seq: number;
+    readonly data: ChannelInventory;
+  } | null>(null);
+
   const channelInventoryKey = useMemo(
     () => [...accountChannelsKey, 'list', generation, callerUserId] as const,
     [generation, callerUserId]
@@ -203,7 +223,21 @@ function MyChannelsContent({
   const inventory = useObservedQuery<ChannelInventory>(
     {
       queryKey: channelInventoryKey,
-      queryFn: ({ signal }) => client.operations['channel.list']({}, { signal }),
+      structuralSharing: false,
+      queryFn: async ({ signal }) => {
+        const result = await client.operations['channel.list']({}, { signal });
+        signal.throwIfAborted();
+        const snapshot: ChannelInventory = {
+          channels: [...result.channels],
+          connections: [...result.connections],
+          connectionOwners: [...result.connectionOwners],
+          programs: [...result.programs],
+        };
+        const seq = ++listSuccessSeqRef.current;
+        listSeqByDataRef.current.set(snapshot, seq);
+        latestSuccessListRef.current = { seq, data: snapshot };
+        return snapshot;
+      },
       retry: false,
     },
     {
@@ -232,16 +266,18 @@ function MyChannelsContent({
   const [listCheckNotice, setListCheckNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [dialogError, setDialogError] = useState<string | null>(null);
-  const [uncertainDialogError, setUncertainDialogError] = useState<string | null>(null);
+  // Unknown non-idempotent outcomes live on the page (never cleared by Cancel/reopen) until a fresh list succeeds.
+  const [pendingOutcomeCheck, setPendingOutcomeCheck] = useState<PendingOutcomeCheck | null>(null);
   const [oneTimeSecret, setOneTimeSecret] = useState<ChannelOneTimeSecret | null>(null);
-  const [channelDialog, setChannelDialog] = useState<ChannelDialogMode | null>(null);
-  const [connectionDialog, setConnectionDialog] = useState<ConnectionDialogMode | null>(null);
-  const [dangerDialog, setDangerDialog] = useState<ConfirmChannelDangerAction | null>(null);
+  const [channelDialog, setChannelDialog] = useState<ChannelDialogState | null>(null);
+  const [connectionDialog, setConnectionDialog] = useState<ConnectionDialogState | null>(null);
+  const [dangerDialog, setDangerDialog] = useState<ConfirmChannelDangerState | null>(null);
   // Outgoing confirmation code drafts stay strictly in local state and are bound to one live challenge.
   const [codeDrafts, setCodeDrafts] = useState<Record<string, ScopedCodeDraft>>({});
   const [localChallengeSeq, setLocalChallengeSeq] = useState<Record<string, number>>({});
 
   const data = inventory.kind === 'observed' ? inventory.data : undefined;
+  const currentListSeq = data ? (listSeqByDataRef.current.get(data) ?? 0) : 0;
   const hasCurrentAuthority = inventory.kind === 'observed' && !inventory.retained;
   const channels = data?.channels ?? [];
   const connections = data?.connections ?? [];
@@ -260,7 +296,7 @@ function MyChannelsContent({
       setListCheckNotice(null);
       setActionError(null);
       setDialogError(null);
-      setUncertainDialogError(null);
+      setPendingOutcomeCheck(null);
       setOneTimeSecret(null);
       setCodeDrafts({});
       setChannelDialog(null);
@@ -272,13 +308,40 @@ function MyChannelsContent({
     }
   }, [inventory.kind, deniedError, queries]);
 
-  // Retained observations do not prove current management rights: close open management dialogs.
+  const isRetained = inventory.kind === 'observed' && inventory.retained;
+
+  // Retained observations cannot verify management rights: close open management dialogs
+  // unless they are actively showing a pending unknown-outcome check (whose submit stays disabled).
   useEffect(() => {
-    if (!hasCurrentAuthority) {
-      setConnectionDialog(null);
-      setDangerDialog((current) => (current && current.kind !== 'close-channel' ? null : current));
+    if (isRetained) {
+      setConnectionDialog((current) =>
+        current &&
+        current.kind === 'add' &&
+        matchesPendingCheck(pendingOutcomeCheck, 'add-connection')
+          ? current
+          : null
+      );
+      setDangerDialog((current) => {
+        if (!current || current.kind === 'close-channel') return current;
+        if (
+          current.kind === 'rotate-key' &&
+          matchesPendingCheck(pendingOutcomeCheck, 'rotate-key', current.connectionId)
+        ) {
+          return current;
+        }
+        return null;
+      });
     }
-  }, [hasCurrentAuthority]);
+  }, [isRetained, pendingOutcomeCheck]);
+
+  // Dismiss any open one-time secret when a newer fresh successful list proves its owner ended.
+  useEffect(() => {
+    if (!oneTimeSecret || !data || !hasCurrentAuthority) return;
+    if (currentListSeq <= oneTimeSecret.issuedAfterListSeq) return;
+    if (!isOneTimeSecretStillValid(oneTimeSecret, data)) {
+      setOneTimeSecret(null);
+    }
+  }, [oneTimeSecret, data, hasCurrentAuthority, currentListSeq]);
 
   // Drop any outgoing code draft as soon as its live challenge ends, changes, or disappears.
   useEffect(() => {
@@ -305,46 +368,13 @@ function MyChannelsContent({
     });
   }, [inventory.kind, channels, localChallengeSeq]);
 
-  // Resolve Thread titles for Agent Channels so every inside destination is recognizable.
-  const agentWorkspaceIds = useMemo(() => {
-    const unique = new Set<string>();
-    for (const item of channels) {
-      if (item.inside.kind === 'agent') unique.add(item.inside.workspace);
-    }
-    return [...unique].sort();
-  }, [channels]);
-
-  const channelThreadQueries = useQueries({
-    queries: agentWorkspaceIds.map((workspaceId) => ({
-      queryKey: [...accountChannelsKey, 'channel-threads', generation, callerUserId, workspaceId],
-      enabled: inventory.kind === 'observed',
-      queryFn: ({ signal }: { signal: AbortSignal }) =>
-        client.operations['thread.list']({ workspaceId }, { signal }),
-      retry: false,
-    })),
-  });
-
-  const channelThreads: ChannelThreadOption[] = [];
-  for (const query of channelThreadQueries) {
-    if (query.data?.items) {
-      for (const item of query.data.items) {
-        channelThreads.push({
-          id: item.id,
-          name: item.name,
-          preview: item.preview,
-          updatedAt: item.updatedAt,
-        });
-      }
-    }
-  }
-
   const workspaceLabels = useMemo(() => buildWorkspaceLabels(workspaces), [workspaces]);
-  const threadLabels = buildThreadLabels(channelThreads);
   const connectionLabels = useMemo(
     () => buildConnectionLabels(connections, programs, workspaceLabels, callerUserId),
     [connections, programs, workspaceLabels, callerUserId]
   );
 
+  const channelById = new Map<string, ChannelRecord>(channels.map((item) => [item.id, item]));
   const connectionById = new Map<string, ChannelConnectionRecord>(
     connections.map((item) => [item.id, item])
   );
@@ -367,33 +397,44 @@ function MyChannelsContent({
     });
   }
 
-  function closeDialogsAndResetErrors() {
+  function closeDialogsKeepingPendingCheck() {
     setChannelDialog(null);
     setConnectionDialog(null);
     setDangerDialog(null);
     setDialogError(null);
-    setUncertainDialogError(null);
   }
 
   async function refreshInventory() {
+    if (checkingList) return;
     setActionError(null);
     setListCheckNotice(null);
+    if (pendingOutcomeCheck) {
+      await handleCheckCurrentList();
+      return;
+    }
     await queries.invalidateQueries({ queryKey: channelInventoryKey });
   }
 
-  async function handleCheckCurrentListFromDialog() {
+  async function handleCheckCurrentList() {
     if (checkingList || disconnected) return;
     setCheckingList(true);
     try {
       const result = await inventory.refetch();
       if (!mountedRef.current || inventoryKindRef.current === 'denied') return;
       if (result.isError) {
-        setUncertainDialogError(
-          'Could not refresh the current list yet. Try checking again before repeating this action.'
+        setPendingOutcomeCheck((current) =>
+          current
+            ? {
+                ...current,
+                message:
+                  'Could not refresh the current list yet. Try checking again before repeating this action.',
+              }
+            : null
         );
         return;
       }
-      closeDialogsAndResetErrors();
+      setPendingOutcomeCheck(null);
+      closeDialogsKeepingPendingCheck();
       setListCheckNotice(
         'List refreshed. Check whether your previous change is already shown before trying again.'
       );
@@ -405,21 +446,24 @@ function MyChannelsContent({
   async function runAction<T>(
     operation: () => Promise<T>,
     options: {
-      readonly onSuccess: (result: T) => void;
+      readonly onSuccess: (result: T, startedListSeq: number) => void;
       readonly fallbackError: string;
       readonly inDialog?: boolean;
-      readonly nonIdempotent?: boolean;
+      readonly nonIdempotentCheck?: {
+        readonly kind: PendingOutcomeCheckKind;
+        readonly targetId: string | null;
+      };
     }
   ): Promise<boolean> {
     const isDeniedNow = () => inventoryKindRef.current === 'denied';
     if (busy || disconnected || isDeniedNow()) return false;
     const seq = ++requestSeqRef.current;
+    const startedListSeq = listSuccessSeqRef.current;
     setBusy(true);
     setStatusNotice(null);
     setListCheckNotice(null);
     if (options.inDialog) {
       setDialogError(null);
-      setUncertainDialogError(null);
     } else {
       setActionError(null);
     }
@@ -429,7 +473,7 @@ function MyChannelsContent({
       if (!mountedRef.current || requestSeqRef.current !== seq || isDeniedNow()) {
         return false;
       }
-      options.onSuccess(result);
+      options.onSuccess(result, startedListSeq);
       await queries.invalidateQueries({ queryKey: channelInventoryKey });
       return true;
     } catch (error) {
@@ -439,21 +483,22 @@ function MyChannelsContent({
       if (isUnauthorizedError(error)) {
         void queries.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
       }
-      const isUncertainDialogFailure =
-        Boolean(options.inDialog && options.nonIdempotent) && isUncertainActionError(error);
+      const isUncertainNonIdempotent =
+        Boolean(options.nonIdempotentCheck) && isUncertainActionError(error);
       const message = describeChannelActionError(error, options.fallbackError);
-      if (options.inDialog) {
-        if (isUncertainDialogFailure) {
-          setUncertainDialogError(
-            "We couldn't confirm whether that change finished. Check the current list before trying again so you don't create a duplicate."
-          );
-        } else {
-          setDialogError(message);
-        }
+      if (isUncertainNonIdempotent && options.nonIdempotentCheck) {
+        setPendingOutcomeCheck({
+          kind: options.nonIdempotentCheck.kind,
+          targetId: options.nonIdempotentCheck.targetId,
+          message:
+            "We couldn't confirm whether that change finished. Check the current list before trying again so you don't create a duplicate.",
+        });
+      } else if (options.inDialog) {
+        setDialogError(message);
       } else {
         setActionError(message);
       }
-      if (!isObservedAccessDenied(error) && !isUncertainDialogFailure) {
+      if (!isObservedAccessDenied(error) && !isUncertainNonIdempotent) {
         await queries.invalidateQueries({ queryKey: channelInventoryKey });
       }
       return false;
@@ -464,24 +509,46 @@ function MyChannelsContent({
     }
   }
 
+  function presentSecretIfValid(
+    secret: ChannelOneTimeSecret,
+    startedListSeq: number,
+    existingOwner: boolean
+  ) {
+    const latest = latestSuccessListRef.current;
+    if (existingOwner && latest && latest.seq > startedListSeq) {
+      if (!isOneTimeSecretStillValid(secret, latest.data)) {
+        return;
+      }
+    }
+    setOneTimeSecret(secret);
+  }
+
   async function handleOpenChannel(input: {
     readonly connection: string;
     readonly inside: ChannelInsideTarget;
     readonly place?: string;
   }) {
+    if (matchesPendingCheck(pendingOutcomeCheck, 'open-channel')) return;
     const connLabel = connectionLabels.get(input.connection) ?? 'your connection';
     await runAction(() => client.operations['channel.open'](input), {
       inDialog: true,
-      nonIdempotent: true,
+      nonIdempotentCheck: { kind: 'open-channel', targetId: null },
       fallbackError: 'Could not open this channel.',
-      onSuccess: (result) => {
-        closeDialogsAndResetErrors();
+      onSuccess: (result, startedListSeq) => {
+        closeDialogsKeepingPendingCheck();
         if (result.code) {
-          setOneTimeSecret({
-            kind: 'channel-code',
-            connectionName: connLabel,
-            value: result.code,
-          });
+          presentSecretIfValid(
+            {
+              kind: 'channel-code',
+              channelId: result.channel.id,
+              connectionId: result.channel.connection,
+              connectionName: connLabel,
+              value: result.code,
+              issuedAfterListSeq: listSuccessSeqRef.current,
+            },
+            startedListSeq,
+            false
+          );
           setStatusNotice(`Confirmation started for ${connLabel}.`);
         } else {
           setStatusNotice(
@@ -493,6 +560,14 @@ function MyChannelsContent({
   }
 
   async function handleChangeInside(channelId: string, inside: ChannelInsideTarget) {
+    const liveChannel = channelById.get(channelId);
+    if (!liveChannel) return;
+    if (
+      channelDialog?.kind === 'change-inside' &&
+      liveChannel.connection !== channelDialog.openedConnectionId
+    ) {
+      return;
+    }
     await runAction(
       () =>
         client.operations['channel.update']({ id: channelId, change: { kind: 'inside', inside } }),
@@ -500,7 +575,7 @@ function MyChannelsContent({
         inDialog: true,
         fallbackError: 'Could not update the channel destination.',
         onSuccess: () => {
-          closeDialogsAndResetErrors();
+          closeDialogsKeepingPendingCheck();
           setStatusNotice('Channel destination updated.');
         },
       }
@@ -508,8 +583,9 @@ function MyChannelsContent({
   }
 
   async function handleChangeOutside(channelId: string, connection: string, place?: string) {
+    if (matchesPendingCheck(pendingOutcomeCheck, 'change-outside', channelId)) return;
+    if (!channelById.has(channelId)) return;
     const connLabel = connectionLabels.get(connection) ?? 'your connection';
-    // Invalidate any typed outgoing code draft immediately when restarting confirmation.
     bumpChallengeSeq(channelId);
     await runAction(
       () =>
@@ -523,16 +599,23 @@ function MyChannelsContent({
         }),
       {
         inDialog: true,
-        nonIdempotent: true,
+        nonIdempotentCheck: { kind: 'change-outside', targetId: channelId },
         fallbackError: 'Could not update the outside end of this channel.',
-        onSuccess: (result) => {
-          closeDialogsAndResetErrors();
+        onSuccess: (result, startedListSeq) => {
+          closeDialogsKeepingPendingCheck();
           if (result.code) {
-            setOneTimeSecret({
-              kind: 'channel-code',
-              connectionName: connLabel,
-              value: result.code,
-            });
+            presentSecretIfValid(
+              {
+                kind: 'channel-code',
+                channelId: result.channel.id,
+                connectionId: result.channel.connection,
+                connectionName: connLabel,
+                value: result.code,
+                issuedAfterListSeq: listSuccessSeqRef.current,
+              },
+              startedListSeq,
+              true
+            );
           }
           setStatusNotice(`Confirmation restarted on ${connLabel}.`);
         },
@@ -562,6 +645,7 @@ function MyChannelsContent({
   }
 
   async function handleRequestNewCode(channel: ChannelRecord) {
+    if (matchesPendingCheck(pendingOutcomeCheck, 'change-outside', channel.id)) return;
     const connection = connectionById.get(channel.connection);
     if (!connection?.ready) return;
     const connLabel = connectionLabels.get(channel.connection) ?? 'your connection';
@@ -573,14 +657,22 @@ function MyChannelsContent({
           change: { kind: 'outside', connection: channel.connection },
         }),
       {
+        nonIdempotentCheck: { kind: 'change-outside', targetId: channel.id },
         fallbackError: 'Could not issue a new confirmation code.',
-        onSuccess: (result) => {
+        onSuccess: (result, startedListSeq) => {
           if (result.code) {
-            setOneTimeSecret({
-              kind: 'channel-code',
-              connectionName: connLabel,
-              value: result.code,
-            });
+            presentSecretIfValid(
+              {
+                kind: 'channel-code',
+                channelId: result.channel.id,
+                connectionId: result.channel.connection,
+                connectionName: connLabel,
+                value: result.code,
+                issuedAfterListSeq: listSuccessSeqRef.current,
+              },
+              startedListSeq,
+              true
+            );
           }
           setStatusNotice(`New confirmation code created for ${connLabel}.`);
         },
@@ -589,7 +681,6 @@ function MyChannelsContent({
   }
 
   async function handleConfirmIncoming(channelId: string, seenOutside: ChannelOutsideEnd) {
-    // Submit the exact { place, sender } that was displayed when the person pressed Confirm.
     const answer: ChannelOutsideEnd = { place: seenOutside.place, sender: seenOutside.sender };
     await runAction(() => client.operations['channel.confirm']({ id: channelId, answer }), {
       fallbackError: 'Could not confirm this channel.',
@@ -623,6 +714,8 @@ function MyChannelsContent({
     readonly owner: ChannelConnectionOwner;
     readonly program: string;
   }) {
+    if (!hasCurrentAuthority) return;
+    if (matchesPendingCheck(pendingOutcomeCheck, 'add-connection')) return;
     await runAction(
       () =>
         client.operations['channel.connection-add']({
@@ -633,16 +726,22 @@ function MyChannelsContent({
         }),
       {
         inDialog: true,
-        nonIdempotent: true,
+        nonIdempotentCheck: { kind: 'add-connection', targetId: null },
         fallbackError: 'Could not add this connection.',
-        onSuccess: (result) => {
-          closeDialogsAndResetErrors();
+        onSuccess: (result, startedListSeq) => {
+          closeDialogsKeepingPendingCheck();
           if (result.key) {
-            setOneTimeSecret({
-              kind: 'connection-key',
-              connectionName: result.connection.name,
-              value: result.key,
-            });
+            presentSecretIfValid(
+              {
+                kind: 'connection-key',
+                connectionId: result.connection.id,
+                connectionName: result.connection.name,
+                value: result.key,
+                issuedAfterListSeq: listSuccessSeqRef.current,
+              },
+              startedListSeq,
+              false
+            );
           }
           setStatusNotice(`Connection "${result.connection.name}" added.`);
         },
@@ -655,6 +754,8 @@ function MyChannelsContent({
     readonly name: string;
     readonly enabled: boolean;
   }) {
+    const liveConn = connectionById.get(input.id);
+    if (!hasCurrentAuthority || !liveConn || !liveConn.canManage) return;
     await runAction(
       () =>
         client.operations['channel.connection-update']({
@@ -670,7 +771,7 @@ function MyChannelsContent({
         inDialog: true,
         fallbackError: 'Could not save connection changes.',
         onSuccess: (result) => {
-          closeDialogsAndResetErrors();
+          closeDialogsKeepingPendingCheck();
           setStatusNotice(`Connection "${result.connection.name}" updated.`);
         },
       }
@@ -678,6 +779,7 @@ function MyChannelsContent({
   }
 
   async function handleRetryConnection(connection: ChannelConnectionRecord) {
+    if (!hasCurrentAuthority || !connection.canManage) return;
     await runAction(() => client.operations['channel.connection-retry']({ id: connection.id }), {
       fallbackError: 'Could not retry this connection.',
       onSuccess: () => {
@@ -686,54 +788,106 @@ function MyChannelsContent({
     });
   }
 
+  // Resolve live targets for any currently open dialogs.
+  const activeChannelDialogTarget =
+    channelDialog && channelDialog.kind !== 'open'
+      ? (channelById.get(channelDialog.channelId) ?? null)
+      : null;
+
+  const activeConnectionDialogTarget =
+    connectionDialog && connectionDialog.kind === 'edit'
+      ? (connectionById.get(connectionDialog.connectionId) ?? null)
+      : null;
+
+  const activeDangerChannel =
+    dangerDialog?.kind === 'close-channel'
+      ? (channelById.get(dangerDialog.channelId) ?? null)
+      : null;
+  const activeDangerConnection =
+    dangerDialog && dangerDialog.kind !== 'close-channel'
+      ? (connectionById.get(dangerDialog.connectionId) ?? null)
+      : activeDangerChannel
+        ? (connectionById.get(activeDangerChannel.connection) ?? null)
+        : null;
+
+  const activeDangerConnectionLabel = activeDangerConnection
+    ? (connectionLabels.get(activeDangerConnection.id) ?? activeDangerConnection.name)
+    : 'Unavailable connection';
+  const activeDangerInsideLabel = activeDangerChannel
+    ? formatInsideTarget(activeDangerChannel.inside, workspaceLabels)
+    : '';
+  const activeDangerOutsideDisplay = activeDangerChannel
+    ? inspectOutsideEnd(activeDangerChannel.outside, activeDangerConnection?.input ?? null)
+    : ({ kind: 'none' } as const);
+  const activeDangerCloseFingerprint = activeDangerChannel
+    ? channelCloseFingerprint(
+        activeDangerChannel,
+        activeDangerConnectionLabel,
+        activeDangerInsideLabel,
+        activeDangerOutsideDisplay
+      )
+    : '';
+  const closeTargetChanged =
+    dangerDialog?.kind === 'close-channel' &&
+    activeDangerChannel !== null &&
+    activeDangerCloseFingerprint !== dangerDialog.openedFingerprint;
+
   async function handleConfirmDanger() {
     if (!dangerDialog) return;
-    const current = dangerDialog;
-    if (current.kind === 'close-channel') {
-      bumpChallengeSeq(current.channel.id);
-      await runAction(() => client.operations['channel.close']({ id: current.channel.id }), {
+    if (dangerDialog.kind === 'close-channel') {
+      if (!activeDangerChannel || closeTargetChanged) return;
+      bumpChallengeSeq(activeDangerChannel.id);
+      await runAction(() => client.operations['channel.close']({ id: activeDangerChannel.id }), {
         inDialog: true,
         fallbackError: 'Could not close this channel.',
         onSuccess: () => {
-          closeDialogsAndResetErrors();
+          closeDialogsKeepingPendingCheck();
           setStatusNotice('Channel closed and access revoked.');
         },
       });
       return;
     }
-    if (current.kind === 'remove-connection') {
-      await runAction(
-        () => client.operations['channel.connection-remove']({ id: current.connection.id }),
-        {
-          inDialog: true,
-          fallbackError: 'Could not remove this connection.',
-          onSuccess: () => {
-            closeDialogsAndResetErrors();
-            setStatusNotice(`Connection "${current.connection.name}" removed.`);
-          },
-        }
-      );
+    const liveConn = activeDangerConnection;
+    if (!hasCurrentAuthority || !liveConn || !liveConn.canManage) return;
+
+    if (dangerDialog.kind === 'remove-connection') {
+      await runAction(() => client.operations['channel.connection-remove']({ id: liveConn.id }), {
+        inDialog: true,
+        fallbackError: 'Could not remove this connection.',
+        onSuccess: () => {
+          closeDialogsKeepingPendingCheck();
+          setStatusNotice(`Connection "${liveConn.name}" removed.`);
+        },
+      });
       return;
     }
-    if (current.kind === 'rotate-key') {
+    if (dangerDialog.kind === 'rotate-key') {
+      if (liveConn.program !== 'own') return;
+      if (matchesPendingCheck(pendingOutcomeCheck, 'rotate-key', liveConn.id)) return;
       await runAction(
         () =>
           client.operations['channel.connection-update']({
-            id: current.connection.id,
+            id: liveConn.id,
             change: { kind: 'key' },
           }),
         {
           inDialog: true,
-          nonIdempotent: true,
+          nonIdempotentCheck: { kind: 'rotate-key', targetId: liveConn.id },
           fallbackError: 'Could not replace the connection key.',
-          onSuccess: (result) => {
-            closeDialogsAndResetErrors();
+          onSuccess: (result, startedListSeq) => {
+            closeDialogsKeepingPendingCheck();
             if (result.key) {
-              setOneTimeSecret({
-                kind: 'connection-key',
-                connectionName: result.connection.name,
-                value: result.key,
-              });
+              presentSecretIfValid(
+                {
+                  kind: 'connection-key',
+                  connectionId: result.connection.id,
+                  connectionName: result.connection.name,
+                  value: result.key,
+                  issuedAfterListSeq: listSuccessSeqRef.current,
+                },
+                startedListSeq,
+                true
+              );
             }
             setStatusNotice(`Replaced key for "${result.connection.name}".`);
           },
@@ -744,14 +898,14 @@ function MyChannelsContent({
     await runAction(
       () =>
         client.operations['channel.connection-update']({
-          id: current.connection.id,
+          id: liveConn.id,
           change: { kind: 'account' },
         }),
       {
         inDialog: true,
         fallbackError: 'Could not record the account change.',
         onSuccess: (result) => {
-          closeDialogsAndResetErrors();
+          closeDialogsKeepingPendingCheck();
           setStatusNotice(
             `Account change recorded for "${result.connection.name}". Channels on it now stop until confirmed again.`
           );
@@ -759,6 +913,25 @@ function MyChannelsContent({
       }
     );
   }
+
+  const channelDialogPendingError =
+    channelDialog?.kind === 'open' && matchesPendingCheck(pendingOutcomeCheck, 'open-channel')
+      ? pendingOutcomeCheck!.message
+      : channelDialog?.kind === 'change-outside' &&
+          matchesPendingCheck(pendingOutcomeCheck, 'change-outside', channelDialog.channelId)
+        ? pendingOutcomeCheck!.message
+        : null;
+
+  const connectionDialogPendingError =
+    connectionDialog?.kind === 'add' && matchesPendingCheck(pendingOutcomeCheck, 'add-connection')
+      ? pendingOutcomeCheck!.message
+      : null;
+
+  const dangerDialogPendingError =
+    dangerDialog?.kind === 'rotate-key' &&
+    matchesPendingCheck(pendingOutcomeCheck, 'rotate-key', dangerDialog.connectionId)
+      ? pendingOutcomeCheck!.message
+      : null;
 
   const canOpenChannel =
     !disconnected && !busy && inventory.kind === 'observed' && readyConnections.length > 0;
@@ -777,7 +950,11 @@ function MyChannelsContent({
         subtitle={MY_CHANNELS_SUBTITLE}
         actions={
           <>
-            <ActionButton isQuiet isDisabled={busy} onPress={() => void refreshInventory()}>
+            <ActionButton
+              isQuiet
+              isDisabled={busy || checkingList}
+              onPress={() => void refreshInventory()}
+            >
               Refresh
             </ActionButton>
             <Button
@@ -794,7 +971,6 @@ function MyChannelsContent({
               }
               onPress={() => {
                 setDialogError(null);
-                setUncertainDialogError(null);
                 setChannelDialog({ kind: 'open' });
               }}
             >
@@ -812,6 +988,23 @@ function MyChannelsContent({
         <div role="status" aria-live="polite" className="text-sm font-bold text-fg-strong">
           {statusNotice}
         </div>
+      ) : null}
+
+      {pendingOutcomeCheck ? (
+        <InlineAlert
+          variant="notice"
+          message={pendingOutcomeCheck.message}
+          action={
+            <Button
+              variant="secondary"
+              size="sm"
+              isDisabled={checkingList || disconnected}
+              onPress={() => void handleCheckCurrentList()}
+            >
+              {checkingList ? 'Checking…' : 'Check current list'}
+            </Button>
+          }
+        />
       ) : null}
 
       {listCheckNotice ? <InlineAlert variant="informative" message={listCheckNotice} /> : null}
@@ -890,7 +1083,7 @@ function MyChannelsContent({
                 title="No channels yet"
                 hint={
                   readyConnections.length > 0
-                    ? 'Open a channel to receive notices or talk to an agent from outside OpenKit.'
+                    ? 'Open a channel to receive inbox notices from outside OpenKit.'
                     : connections.length > 0
                       ? 'Start your connection program and wait until it shows Ready below, then open a channel.'
                       : 'Add a connection below, start its program until it shows Ready, then open a channel.'
@@ -902,7 +1095,6 @@ function MyChannelsContent({
                       isDisabled={disconnected || busy}
                       onPress={() => {
                         setDialogError(null);
-                        setUncertainDialogError(null);
                         setChannelDialog({ kind: 'open' });
                       }}
                     >
@@ -920,12 +1112,11 @@ function MyChannelsContent({
                   const connectionLabel =
                     (connection ? connectionLabels.get(connection.id) : undefined) ??
                     'Unavailable connection';
-                  const insideLabel = formatInsideTarget(
-                    channel.inside,
-                    workspaceLabels,
-                    threadLabels
+                  const insideLabel = formatInsideTarget(channel.inside, workspaceLabels);
+                  const outsideDisplay = inspectOutsideEnd(
+                    channel.outside,
+                    connection?.input ?? null
                   );
-                  const outsideLabel = formatOutsideEnd(channel.outside);
                   const expiringSoon = isChannelExpiringSoon(channel.expiresAt);
                   const negotiatedInput = connection?.input ?? null;
                   const isSendOnly = negotiatedInput === false;
@@ -939,8 +1130,17 @@ function MyChannelsContent({
                     codeDrafts[channel.id]?.challengeKey === activeChallengeKey
                       ? codeDrafts[channel.id]!.value
                       : '';
+                  const incomingUnidentifiable =
+                    channel.state === 'waiting' &&
+                    isTwoWay &&
+                    outsideDisplay.kind === 'pair' &&
+                    !outsideDisplay.identifiable;
                   const seenIncomingCandidate =
-                    channel.state === 'waiting' && isTwoWay && channel.outside
+                    channel.state === 'waiting' &&
+                    isTwoWay &&
+                    channel.outside &&
+                    outsideDisplay.kind === 'pair' &&
+                    outsideDisplay.identifiable
                       ? { place: channel.outside.place, sender: channel.outside.sender }
                       : null;
 
@@ -967,15 +1167,40 @@ function MyChannelsContent({
 
                       <p className="text-sm text-fg-muted break-words">{status.guidance}</p>
 
+                      {incomingUnidentifiable ? (
+                        <InlineAlert
+                          variant="notice"
+                          message="This outside account identifier cannot be displayed safely for confirmation. Request a new code or check your connection program."
+                        />
+                      ) : null}
+
                       <dl className="grid grid-cols-1 gap-2 text-xs text-fg-muted min-[640px]:grid-cols-2">
                         <div className="min-w-0">
                           <dt className="font-bold text-fg">Inside OpenKit</dt>
                           <dd className="break-words">{insideLabel}</dd>
                         </div>
-                        <div className="min-w-0">
-                          <dt className="font-bold text-fg">Outside place</dt>
-                          <dd className="break-words">{outsideLabel}</dd>
-                        </div>
+                        {outsideDisplay.kind === 'destination' ? (
+                          <div className="min-w-0">
+                            <dt className="font-bold text-fg">Outside destination</dt>
+                            <dd className="break-words">{outsideDisplay.destination}</dd>
+                          </div>
+                        ) : outsideDisplay.kind === 'pair' ? (
+                          <>
+                            <div className="min-w-0">
+                              <dt className="font-bold text-fg">Outside sender</dt>
+                              <dd className="break-words">{outsideDisplay.sender}</dd>
+                            </div>
+                            <div className="min-w-0">
+                              <dt className="font-bold text-fg">Outside place</dt>
+                              <dd className="break-words">{outsideDisplay.place}</dd>
+                            </div>
+                          </>
+                        ) : (
+                          <div className="min-w-0">
+                            <dt className="font-bold text-fg">Outside place</dt>
+                            <dd>Not confirmed yet</dd>
+                          </div>
+                        )}
                         <div className="min-w-0">
                           <dt className="font-bold text-fg">Updated</dt>
                           <dd>{formatChannelTime(channel.since)}</dd>
@@ -1037,7 +1262,15 @@ function MyChannelsContent({
                             !channel.outside &&
                             connection?.ready ? (
                               <ActionButton
-                                isDisabled={disconnected || busy}
+                                isDisabled={
+                                  disconnected ||
+                                  busy ||
+                                  matchesPendingCheck(
+                                    pendingOutcomeCheck,
+                                    'change-outside',
+                                    channel.id
+                                  )
+                                }
                                 onPress={() => void handleRequestNewCode(channel)}
                               >
                                 Request new code
@@ -1051,8 +1284,10 @@ function MyChannelsContent({
                                 isDisabled={disconnected || busy}
                                 onPress={() => {
                                   setDialogError(null);
-                                  setUncertainDialogError(null);
-                                  setChannelDialog({ kind: 'change-outside', channel });
+                                  setChannelDialog({
+                                    kind: 'change-outside',
+                                    channelId: channel.id,
+                                  });
                                 }}
                               >
                                 Start confirmation
@@ -1097,20 +1332,29 @@ function MyChannelsContent({
                             if (disconnected || busy) return;
                             const action = String(key);
                             setDialogError(null);
-                            setUncertainDialogError(null);
                             if (action === 'renew') {
                               void handleSimpleChannelUpdate(channel, 'renew');
                             } else if (action === 'change-inside') {
-                              setChannelDialog({ kind: 'change-inside', channel });
+                              setChannelDialog({
+                                kind: 'change-inside',
+                                channelId: channel.id,
+                                openedConnectionId: channel.connection,
+                              });
                             } else if (action === 'change-outside') {
-                              setChannelDialog({ kind: 'change-outside', channel });
+                              setChannelDialog({
+                                kind: 'change-outside',
+                                channelId: channel.id,
+                              });
                             } else if (action === 'close') {
                               setDangerDialog({
                                 kind: 'close-channel',
-                                channel,
-                                connectionLabel,
-                                insideLabel,
-                                outsideLabel,
+                                channelId: channel.id,
+                                openedFingerprint: channelCloseFingerprint(
+                                  channel,
+                                  connectionLabel,
+                                  insideLabel,
+                                  outsideDisplay
+                                ),
                               });
                             }
                           }}
@@ -1169,7 +1413,6 @@ function MyChannelsContent({
                 }
                 onPress={() => {
                   setDialogError(null);
-                  setUncertainDialogError(null);
                   setConnectionDialog({ kind: 'add' });
                 }}
               >
@@ -1194,7 +1437,6 @@ function MyChannelsContent({
                       variant="secondary"
                       onPress={() => {
                         setDialogError(null);
-                        setUncertainDialogError(null);
                         setConnectionDialog({ kind: 'add' });
                       }}
                     >
@@ -1210,9 +1452,6 @@ function MyChannelsContent({
                   const status = describeConnectionStatus(connection);
                   const connectionLabel = connectionLabels.get(connection.id) ?? connection.name;
                   const manageable = hasCurrentAuthority && connection.canManage;
-                  const linkedCount = channels.filter(
-                    (item) => item.connection === connection.id
-                  ).length;
                   const supportsKeyReplace = connection.program === 'own';
 
                   return (
@@ -1260,27 +1499,25 @@ function MyChannelsContent({
                               if (disconnected || busy) return;
                               const action = String(key);
                               setDialogError(null);
-                              setUncertainDialogError(null);
                               if (action === 'edit') {
-                                setConnectionDialog({ kind: 'edit', connection });
+                                setConnectionDialog({
+                                  kind: 'edit',
+                                  connectionId: connection.id,
+                                });
                               } else if (action === 'rotate-key' && supportsKeyReplace) {
                                 setDangerDialog({
                                   kind: 'rotate-key',
-                                  connection,
-                                  connectionLabel,
+                                  connectionId: connection.id,
                                 });
                               } else if (action === 'declare-account') {
                                 setDangerDialog({
                                   kind: 'declare-account',
-                                  connection,
-                                  connectionLabel,
+                                  connectionId: connection.id,
                                 });
                               } else if (action === 'remove') {
                                 setDangerDialog({
                                   kind: 'remove-connection',
-                                  connection,
-                                  connectionLabel,
-                                  affectedChannelCount: linkedCount,
+                                  connectionId: connection.id,
                                 });
                               }
                             }}
@@ -1329,7 +1566,7 @@ function MyChannelsContent({
       {channelDialog ? (
         <ChannelFormDialog
           mode={channelDialog}
-          generation={generation}
+          liveChannel={activeChannelDialogTarget}
           callerUserId={callerUserId}
           connections={connections}
           programs={programs}
@@ -1340,18 +1577,20 @@ function MyChannelsContent({
           busy={busy}
           checkingList={checkingList}
           error={dialogError}
-          uncertainError={uncertainDialogError}
-          onCheckCurrentList={handleCheckCurrentListFromDialog}
-          onCancel={closeDialogsAndResetErrors}
+          pendingCheckError={channelDialogPendingError}
+          onCheckCurrentList={handleCheckCurrentList}
+          onCancel={closeDialogsKeepingPendingCheck}
           onSubmitOpen={handleOpenChannel}
           onSubmitInside={handleChangeInside}
           onSubmitOutside={handleChangeOutside}
         />
       ) : null}
 
-      {connectionDialog && hasCurrentAuthority ? (
+      {connectionDialog ? (
         <ConnectionFormDialog
           mode={connectionDialog}
+          liveConnection={activeConnectionDialogTarget}
+          hasCurrentAuthority={hasCurrentAuthority}
           programs={programs}
           connectionOwners={connectionOwners}
           workspaceLabels={workspaceLabels}
@@ -1359,9 +1598,9 @@ function MyChannelsContent({
           busy={busy}
           checkingList={checkingList}
           error={dialogError}
-          uncertainError={uncertainDialogError}
-          onCheckCurrentList={handleCheckCurrentListFromDialog}
-          onCancel={closeDialogsAndResetErrors}
+          pendingCheckError={connectionDialogPendingError}
+          onCheckCurrentList={handleCheckCurrentList}
+          onCancel={closeDialogsKeepingPendingCheck}
           onSubmitAdd={handleAddConnection}
           onSubmitEdit={handleEditConnection}
         />
@@ -1369,14 +1608,35 @@ function MyChannelsContent({
 
       {dangerDialog ? (
         <ConfirmDangerDialog
-          action={dangerDialog}
+          state={dangerDialog}
+          hasCurrentAuthority={hasCurrentAuthority}
+          liveChannel={activeDangerChannel}
+          liveConnection={activeDangerConnection}
+          connectionLabel={activeDangerConnectionLabel}
+          insideLabel={activeDangerInsideLabel}
+          outsideDisplay={activeDangerOutsideDisplay}
+          affectedChannelCount={
+            activeDangerConnection
+              ? channels.filter((item) => item.connection === activeDangerConnection.id).length
+              : 0
+          }
+          closeTargetChanged={closeTargetChanged}
+          onAcknowledgeCloseChange={() => {
+            if (dangerDialog.kind === 'close-channel' && activeDangerChannel) {
+              setDangerDialog({
+                kind: 'close-channel',
+                channelId: activeDangerChannel.id,
+                openedFingerprint: activeDangerCloseFingerprint,
+              });
+            }
+          }}
           disconnected={disconnected}
           busy={busy}
           checkingList={checkingList}
           error={dialogError}
-          uncertainError={uncertainDialogError}
-          onCheckCurrentList={handleCheckCurrentListFromDialog}
-          onCancel={closeDialogsAndResetErrors}
+          pendingCheckError={dangerDialogPendingError}
+          onCheckCurrentList={handleCheckCurrentList}
+          onCancel={closeDialogsKeepingPendingCheck}
           onConfirm={handleConfirmDanger}
         />
       ) : null}

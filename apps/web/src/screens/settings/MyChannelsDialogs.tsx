@@ -1,6 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
-import { useCoreClient } from '../../app/core-client';
 import {
   Button,
   Dialog,
@@ -9,14 +7,10 @@ import {
   Modal,
   Picker,
   RadioGroup,
-  Skeleton,
   Switch,
   TextField,
 } from '../../primitives';
-import { accountChannelsKey } from '../account/session';
 import {
-  buildTargetLabels,
-  buildThreadLabels,
   type ChannelConnectionOwner,
   type ChannelConnectionRecord,
   type ChannelInsideTarget,
@@ -26,7 +20,10 @@ import {
   type ChannelWorkspaceOption,
   formatConnectionDirection,
   formatConnectionOwner,
+  type OutsideEndDisplay,
   programRequiresVaultSetup,
+  resolveDistinctLabels,
+  shortIdentifier,
   workspaceLabelFor,
 } from './my-channels-model';
 
@@ -113,10 +110,14 @@ export function OneTimeSecretDialog({
   );
 }
 
-export type ChannelDialogMode =
+export type ChannelDialogState =
   | { readonly kind: 'open' }
-  | { readonly kind: 'change-inside'; readonly channel: ChannelRecord }
-  | { readonly kind: 'change-outside'; readonly channel: ChannelRecord };
+  | {
+      readonly kind: 'change-inside';
+      readonly channelId: string;
+      readonly openedConnectionId: string;
+    }
+  | { readonly kind: 'change-outside'; readonly channelId: string };
 
 function isConnectionCompatibleForOutside(
   connection: ChannelConnectionRecord,
@@ -137,10 +138,13 @@ function isConnectionCompatibleForOutside(
   return true;
 }
 
-/** Dialog for opening a Channel or changing its inside or outside end without silent substitution. */
+/**
+ * Dialog for opening an inbox Channel or changing its inbox scope or outside end.
+ * Reconciles live against the latest observed list so deleted or moved targets cannot be submitted.
+ */
 export function ChannelFormDialog({
   mode,
-  generation,
+  liveChannel,
   callerUserId,
   connections,
   programs,
@@ -151,15 +155,15 @@ export function ChannelFormDialog({
   busy,
   checkingList,
   error,
-  uncertainError,
+  pendingCheckError,
   onCheckCurrentList,
   onCancel,
   onSubmitOpen,
   onSubmitInside,
   onSubmitOutside,
 }: {
-  readonly mode: ChannelDialogMode;
-  readonly generation: number;
+  readonly mode: ChannelDialogState;
+  readonly liveChannel: ChannelRecord | null;
   readonly callerUserId: string;
   readonly connections: readonly ChannelConnectionRecord[];
   readonly programs: readonly ChannelProgramRecord[];
@@ -170,7 +174,7 @@ export function ChannelFormDialog({
   readonly busy: boolean;
   readonly checkingList: boolean;
   readonly error: string | null;
-  readonly uncertainError: string | null;
+  readonly pendingCheckError: string | null;
   readonly onCheckCurrentList: () => Promise<void>;
   readonly onCancel: () => void;
   readonly onSubmitOpen: (input: {
@@ -185,8 +189,6 @@ export function ChannelFormDialog({
     place?: string
   ) => Promise<void>;
 }) {
-  const client = useCoreClient();
-  const initialChannel = mode.kind === 'open' ? null : mode.channel;
   const showsOutside = mode.kind === 'open' || mode.kind === 'change-outside';
   const showsInside = mode.kind === 'open' || mode.kind === 'change-inside';
 
@@ -195,17 +197,19 @@ export function ChannelFormDialog({
   );
   const selectableConnections =
     mode.kind === 'change-outside'
-      ? readyConnections.filter((item) =>
-          isConnectionCompatibleForOutside(item, mode.channel.inside)
-        )
+      ? liveChannel
+        ? readyConnections.filter((item) =>
+            isConnectionCompatibleForOutside(item, liveChannel.inside)
+          )
+        : []
       : readyConnections;
 
   const initialConnectionId =
     mode.kind === 'change-inside'
-      ? mode.channel.connection
+      ? (liveChannel?.connection ?? mode.openedConnectionId)
       : mode.kind === 'change-outside'
-        ? selectableConnections.some((item) => item.id === mode.channel.connection)
-          ? mode.channel.connection
+        ? liveChannel && selectableConnections.some((item) => item.id === liveChannel.connection)
+          ? liveChannel.connection
           : ''
         : selectableConnections.length === 1
           ? selectableConnections[0]!.id
@@ -213,139 +217,79 @@ export function ChannelFormDialog({
 
   const [connectionId, setConnectionId] = useState<string>(initialConnectionId);
   const [place, setPlace] = useState<string>('');
-  const [insideKind, setInsideKind] = useState<'inbox' | 'agent'>(
-    initialChannel?.inside.kind ?? 'inbox'
-  );
   const [inboxAllWorkspaces, setInboxAllWorkspaces] = useState<boolean>(
-    initialChannel?.inside.kind === 'inbox' ? initialChannel.inside.workspaces === null : true
+    liveChannel?.inside.kind === 'inbox' ? liveChannel.inside.workspaces === null : true
   );
   const [selectedWorkspaceIds, setSelectedWorkspaceIds] = useState<string[]>(
-    initialChannel?.inside.kind === 'inbox' && initialChannel.inside.workspaces
-      ? [...initialChannel.inside.workspaces]
+    liveChannel?.inside.kind === 'inbox' && liveChannel.inside.workspaces
+      ? [...liveChannel.inside.workspaces]
       : []
   );
-  const [agentWorkspaceId, setAgentWorkspaceId] = useState<string>(
-    initialChannel?.inside.kind === 'agent'
-      ? initialChannel.inside.workspace
-      : workspaces.length === 1
-        ? workspaces[0]!.id
-        : ''
+  // If an existing stored Channel points to an agent, require an explicit choice before switching to inbox.
+  const [explicitInboxChoice, setExplicitInboxChoice] = useState<boolean>(
+    mode.kind === 'open' || liveChannel?.inside.kind === 'inbox'
   );
-  const [agentThreadId, setAgentThreadId] = useState<string>(
-    initialChannel?.inside.kind === 'agent' ? initialChannel.inside.thread : ''
-  );
-  const [agentTargetRef, setAgentTargetRef] = useState<string>(
-    initialChannel?.inside.kind === 'agent' ? initialChannel.inside.target : ''
-  );
+
+  const channelGone = mode.kind !== 'open' && liveChannel === null;
+  const insideConnectionMoved =
+    mode.kind === 'change-inside' &&
+    liveChannel !== null &&
+    liveChannel.connection !== mode.openedConnectionId;
 
   // Inside edits always stay bound to the Channel's actual connection, even if disabled.
   const selectedConnection =
     mode.kind === 'change-inside'
-      ? connections.find((item) => item.id === mode.channel.connection)
+      ? liveChannel
+        ? connections.find((item) => item.id === liveChannel.connection)
+        : undefined
       : connections.find((item) => item.id === connectionId);
 
-  const negotiatedInput = selectedConnection?.input ?? null;
-  const isSendOnlyConnection = negotiatedInput === false;
+  const selectedConnectionNoLongerReady =
+    showsOutside &&
+    connectionId.length > 0 &&
+    !selectableConnections.some((item) => item.id === connectionId);
+
+  const isSendOnlyConnection = selectedConnection?.input === false;
   const workspaceScopedConnectionId =
     selectedConnection?.owner.kind === 'workspace' ? selectedConnection.owner.id : null;
-
-  const workspaceOptionsForAgent = workspaceScopedConnectionId
-    ? workspaces.filter((item) => item.id === workspaceScopedConnectionId)
-    : workspaces;
-
-  const agentWorkspaceAvailable =
-    agentWorkspaceId.length > 0 &&
-    workspaceOptionsForAgent.some((item) => item.id === agentWorkspaceId);
-
-  const threadsQuery = useQuery({
-    queryKey: [...accountChannelsKey, 'picker-threads', generation, callerUserId, agentWorkspaceId],
-    enabled: showsInside && insideKind === 'agent' && agentWorkspaceAvailable,
-    queryFn: ({ signal }) =>
-      client.operations['thread.list']({ workspaceId: agentWorkspaceId }, { signal }),
-    retry: false,
-  });
-
-  const threads = (threadsQuery.data?.items ?? []).filter(
-    (item) =>
-      item.status === 'active' && (!workspaceScopedConnectionId || item.visibility !== 'private')
-  );
-  const threadLabels = buildThreadLabels(threads);
-  const threadSelectionValid =
-    threadsQuery.isSuccess &&
-    agentThreadId.length > 0 &&
-    threads.some((item) => item.id === agentThreadId);
-
-  const targetsQuery = useQuery({
-    queryKey: [
-      ...accountChannelsKey,
-      'picker-targets',
-      generation,
-      callerUserId,
-      agentWorkspaceId,
-      agentThreadId,
-    ],
-    enabled: showsInside && insideKind === 'agent' && threadSelectionValid,
-    queryFn: ({ signal }) =>
-      client.operations['conversation.targets'](
-        { workspaceId: agentWorkspaceId, threadId: agentThreadId },
-        { signal }
-      ),
-    retry: false,
-  });
-
-  // Channels connect only to agents that answer in the same Thread.
-  const targets = (targetsQuery.data?.targets ?? []).filter(
-    (item) => item.kind !== 'new-task-worker'
-  );
-  const targetLabels = buildTargetLabels(targets);
-  const targetSelectionValid =
-    targetsQuery.isSuccess &&
-    agentTargetRef.length > 0 &&
-    targets.some((item) => item.targetRef === agentTargetRef);
 
   const availableWorkspaceIdSet = new Set(workspaces.map((item) => item.id));
   const missingSelectedWorkspaces = selectedWorkspaceIds.filter(
     (id) => !availableWorkspaceIdSet.has(id)
   );
-  const agentCannotUseSendOnly = insideKind === 'agent' && isSendOnlyConnection;
-  const originalThreadMissing =
-    mode.kind === 'change-inside' &&
-    insideKind === 'agent' &&
-    agentThreadId.length > 0 &&
-    threadsQuery.isSuccess &&
-    !threads.some((item) => item.id === agentThreadId);
-  const originalTargetMissing =
-    mode.kind === 'change-inside' &&
-    insideKind === 'agent' &&
-    threadSelectionValid &&
-    agentTargetRef.length > 0 &&
-    targetsQuery.isSuccess &&
-    !targets.some((item) => item.targetRef === agentTargetRef);
-  const originalWorkspaceMissing =
-    mode.kind === 'change-inside' &&
-    insideKind === 'agent' &&
-    agentWorkspaceId.length > 0 &&
-    !agentWorkspaceAvailable;
+
+  const connectionPickerLabels = resolveDistinctLabels(
+    selectableConnections,
+    (item) => item.id,
+    (item) => {
+      const prog = programs.find((p) => p.id === item.program);
+      const display = connectionLabels.get(item.id) ?? item.name;
+      const alreadyQualified = display !== item.name;
+      return alreadyQualified
+        ? `${display} · ${formatConnectionDirection(item.input)}`
+        : `${display} · ${prog?.name ?? item.program} · ${formatConnectionDirection(item.input)} · ${formatConnectionOwner(item.owner, workspaceLabels, callerUserId)}`;
+    },
+    (item, stage) => {
+      const display = connectionLabels.get(item.id) ?? item.name;
+      const dir = formatConnectionDirection(item.input);
+      if (stage === 1) return `${display} · ${dir} (${shortIdentifier(item.id, 6)})`;
+      if (stage === 2) return `${display} · ${dir} (${shortIdentifier(item.id, 12)})`;
+      return `${display} · ${dir} [${item.id}]`;
+    }
+  );
 
   function handleConnectionSelect(nextId: string) {
     setConnectionId(nextId);
     const nextConn = connections.find((item) => item.id === nextId);
     if (!nextConn) return;
-    if (mode.kind === 'open') {
-      if (nextConn.input === false && insideKind === 'agent') {
-        setInsideKind('inbox');
-      }
-      if (nextConn.owner.kind === 'workspace') {
-        setInboxAllWorkspaces(false);
-        setSelectedWorkspaceIds([nextConn.owner.id]);
-        setAgentWorkspaceId(nextConn.owner.id);
-        setAgentThreadId('');
-        setAgentTargetRef('');
-      }
+    if (mode.kind === 'open' && nextConn.owner.kind === 'workspace') {
+      setInboxAllWorkspaces(false);
+      setSelectedWorkspaceIds([nextConn.owner.id]);
     }
   }
 
   function toggleWorkspace(id: string) {
+    setExplicitInboxChoice(true);
     setSelectedWorkspaceIds((current) => {
       const cleaned = current.filter((item) => availableWorkspaceIdSet.has(item));
       return cleaned.includes(id) ? cleaned.filter((item) => item !== id) : [...cleaned, id];
@@ -353,26 +297,17 @@ export function ChannelFormDialog({
   }
 
   function buildInside(): ChannelInsideTarget | null {
-    if (insideKind === 'inbox') {
-      if (workspaceScopedConnectionId) {
-        return { kind: 'inbox', workspaces: [workspaceScopedConnectionId] };
-      }
-      if (inboxAllWorkspaces) {
-        return { kind: 'inbox', workspaces: null };
-      }
-      if (missingSelectedWorkspaces.length > 0) return null;
-      return selectedWorkspaceIds.length > 0
-        ? { kind: 'inbox', workspaces: selectedWorkspaceIds }
-        : null;
+    if (!explicitInboxChoice) return null;
+    if (workspaceScopedConnectionId) {
+      return { kind: 'inbox', workspaces: [workspaceScopedConnectionId] };
     }
-    if (agentCannotUseSendOnly) return null;
-    if (!agentWorkspaceAvailable || !threadSelectionValid || !targetSelectionValid) return null;
-    return {
-      kind: 'agent',
-      workspace: agentWorkspaceId,
-      thread: agentThreadId,
-      target: agentTargetRef,
-    };
+    if (inboxAllWorkspaces) {
+      return { kind: 'inbox', workspaces: null };
+    }
+    if (missingSelectedWorkspaces.length > 0) return null;
+    return selectedWorkspaceIds.length > 0
+      ? { kind: 'inbox', workspaces: selectedWorkspaceIds }
+      : null;
   }
 
   const trimmedPlace = place.trim();
@@ -382,8 +317,9 @@ export function ChannelFormDialog({
       selectableConnections.some((item) => item.id === connectionId) &&
       (!isSendOnlyConnection || trimmedPlace.length > 0));
   const builtInside = showsInside ? buildInside() : null;
-  const insideReady = !showsInside || (builtInside !== null && !agentCannotUseSendOnly);
-  const canSubmit = !busy && !disconnected && !uncertainError && outsideReady && insideReady;
+  const insideReady = !showsInside || (!insideConnectionMoved && builtInside !== null);
+  const canSubmit =
+    !busy && !disconnected && !pendingCheckError && !channelGone && outsideReady && insideReady;
 
   async function handleSubmit() {
     if (!canSubmit) return;
@@ -395,13 +331,13 @@ export function ChannelFormDialog({
       });
       return;
     }
-    if (mode.kind === 'change-inside' && builtInside) {
-      await onSubmitInside(mode.channel.id, builtInside);
+    if (mode.kind === 'change-inside' && liveChannel && builtInside) {
+      await onSubmitInside(liveChannel.id, builtInside);
       return;
     }
-    if (mode.kind === 'change-outside') {
+    if (mode.kind === 'change-outside' && liveChannel) {
       await onSubmitOutside(
-        mode.channel.id,
+        liveChannel.id,
         connectionId,
         isSendOnlyConnection ? trimmedPlace : undefined
       );
@@ -438,7 +374,21 @@ export function ChannelFormDialog({
           />
         ) : null}
 
-        {showsOutside ? (
+        {channelGone ? (
+          <InlineAlert
+            variant="notice"
+            message="This channel is no longer available and cannot be updated."
+          />
+        ) : null}
+
+        {insideConnectionMoved ? (
+          <InlineAlert
+            variant="notice"
+            message="This channel moved to another connection while this window was open. Close this window and review the updated channel before making changes."
+          />
+        ) : null}
+
+        {!channelGone && showsOutside ? (
           selectableConnections.length === 0 ? (
             <InlineAlert
               variant="notice"
@@ -446,34 +396,37 @@ export function ChannelFormDialog({
             />
           ) : (
             <>
+              {selectedConnectionNoLongerReady ? (
+                <InlineAlert
+                  variant="notice"
+                  message="The previously selected connection is no longer ready. Choose a ready connection below or wait until it shows Ready."
+                />
+              ) : null}
               <Picker
                 label="Connection"
                 placeholder="Choose a connection…"
-                items={selectableConnections.map((item) => {
-                  const prog = programs.find((p) => p.id === item.program);
-                  const display = connectionLabels.get(item.id) ?? item.name;
-                  const alreadyQualified = display !== item.name;
-                  return {
-                    id: item.id,
-                    label: alreadyQualified
-                      ? `${display} · ${formatConnectionDirection(item.input)}`
-                      : `${display} · ${prog?.name ?? item.program} · ${formatConnectionDirection(item.input)} · ${formatConnectionOwner(item.owner, workspaceLabels, callerUserId)}`,
-                  };
-                })}
-                selectedKey={connectionId || null}
+                items={selectableConnections.map((item) => ({
+                  id: item.id,
+                  label: connectionPickerLabels.get(item.id) ?? item.name,
+                }))}
+                selectedKey={
+                  selectableConnections.some((item) => item.id === connectionId)
+                    ? connectionId
+                    : null
+                }
                 onSelectionChange={(key) => handleConnectionSelect(String(key ?? ''))}
-                isDisabled={busy || disconnected || Boolean(uncertainError)}
+                isDisabled={busy || disconnected || Boolean(pendingCheckError)}
               />
-              {connectionId && isSendOnlyConnection ? (
+              {connectionId && !selectedConnectionNoLongerReady && isSendOnlyConnection ? (
                 <TextField
                   label="Destination address"
                   value={place}
                   onChange={setPlace}
                   placeholder="name@example.com"
                   description="OpenKit will start a confirmation for this destination. Once the code arrives there, enter it within 10 minutes."
-                  isDisabled={busy || disconnected || Boolean(uncertainError)}
+                  isDisabled={busy || disconnected || Boolean(pendingCheckError)}
                 />
-              ) : connectionId ? (
+              ) : connectionId && !selectedConnectionNoLongerReady ? (
                 <p className="text-xs text-fg-muted">
                   OpenKit will show a one-time confirmation code valid for 10 minutes (cleared if
                   the server restarts) for you to send from your outside place.
@@ -489,7 +442,7 @@ export function ChannelFormDialog({
           )
         ) : null}
 
-        {showsInside ? (
+        {!channelGone && showsInside ? (
           <>
             {mode.kind === 'change-inside' && !selectedConnection ? (
               <InlineAlert
@@ -498,219 +451,74 @@ export function ChannelFormDialog({
               />
             ) : null}
 
-            {agentCannotUseSendOnly ? (
+            {mode.kind === 'change-inside' &&
+            liveChannel?.inside.kind === 'agent' &&
+            !explicitInboxChoice ? (
               <InlineAlert
                 variant="notice"
-                message="This connection is send-only and cannot deliver incoming messages to an agent. Choose Inbox instead."
+                message="This channel currently points to an agent. Choose an Inbox option below only if you want to switch it to Inbox."
               />
             ) : null}
 
-            <RadioGroup
-              label="What this channel connects to"
-              value={insideKind}
-              onChange={(value) => {
-                const next = value === 'agent' ? 'agent' : 'inbox';
-                setInsideKind(next);
-                if (next === 'agent' && workspaceScopedConnectionId) {
-                  setAgentWorkspaceId(workspaceScopedConnectionId);
-                  setAgentThreadId('');
-                  setAgentTargetRef('');
-                }
-              }}
-              isDisabled={busy || disconnected || Boolean(uncertainError)}
-              items={[
-                {
-                  id: 'inbox',
-                  label: 'Inbox',
-                  content: (
-                    <>
-                      <span className="font-bold text-fg-strong">Inbox</span>
-                      <span className="text-xs text-fg-muted">
-                        Receive fixed notices and links for items waiting on you.
-                      </span>
-                    </>
-                  ),
-                },
-                ...(!isSendOnlyConnection || insideKind === 'agent'
-                  ? [
-                      {
-                        id: 'agent',
-                        label: 'Agent in a Thread',
-                        content: (
-                          <>
-                            <span className="font-bold text-fg-strong">Agent in a Thread</span>
-                            <span className="text-xs text-fg-muted">
-                              Send messages to one agent in a Thread and receive its replies.
-                            </span>
-                          </>
-                        ),
-                      },
-                    ]
-                  : []),
-              ]}
-            />
+            <p className="text-xs text-fg-muted">
+              Inbox channels deliver fixed notices and links for items waiting on you.
+            </p>
 
-            {insideKind === 'inbox' ? (
-              workspaceScopedConnectionId ? (
-                <p className="text-xs text-fg-muted">
-                  This Workspace connection serves only{' '}
-                  <strong>{workspaceLabelFor(workspaceScopedConnectionId, workspaceLabels)}</strong>
-                  .
-                </p>
-              ) : (
-                <div className="flex flex-col gap-2">
-                  <RadioGroup
-                    label="Workspaces included"
-                    value={inboxAllWorkspaces ? 'all' : 'selected'}
-                    onChange={(value) => setInboxAllWorkspaces(value === 'all')}
-                    isDisabled={busy || disconnected || Boolean(uncertainError)}
-                    items={[
-                      { id: 'all', label: 'All my Workspaces' },
-                      { id: 'selected', label: 'Selected Workspaces only' },
-                    ]}
-                  />
-                  {!inboxAllWorkspaces ? (
-                    <>
-                      {missingSelectedWorkspaces.length > 0 ? (
-                        <InlineAlert
-                          variant="notice"
-                          message="One or more previously selected Workspaces are no longer available. Choose from your current Workspaces below before saving."
-                        />
-                      ) : null}
-                      {workspaces.length === 0 ? (
-                        <p className="text-xs text-fg-muted">No Workspaces are available yet.</p>
-                      ) : (
-                        <div className="flex flex-col gap-1.5 pl-1">
-                          {workspaces.map((ws) => (
-                            <Switch
-                              key={ws.id}
-                              isSelected={selectedWorkspaceIds.includes(ws.id)}
-                              onChange={() => toggleWorkspace(ws.id)}
-                              isDisabled={busy || disconnected || Boolean(uncertainError)}
-                            >
-                              {workspaceLabelFor(ws.id, workspaceLabels)}
-                            </Switch>
-                          ))}
-                        </div>
-                      )}
-                    </>
-                  ) : null}
-                </div>
-              )
+            {workspaceScopedConnectionId ? (
+              <p className="text-xs text-fg-muted">
+                This Workspace connection serves only{' '}
+                <strong>{workspaceLabelFor(workspaceScopedConnectionId, workspaceLabels)}</strong>.
+              </p>
             ) : (
-              <div className="flex flex-col gap-3">
-                {originalWorkspaceMissing ? (
-                  <InlineAlert
-                    variant="notice"
-                    message="The current Workspace is no longer available for this connection. Choose another Workspace below before saving."
-                  />
-                ) : null}
-                <Picker
-                  label="Workspace"
-                  placeholder="Choose a Workspace…"
-                  items={workspaceOptionsForAgent.map((ws) => ({
-                    id: ws.id,
-                    label: workspaceLabelFor(ws.id, workspaceLabels),
-                  }))}
-                  selectedKey={agentWorkspaceAvailable ? agentWorkspaceId : null}
-                  onSelectionChange={(key) => {
-                    const next = String(key ?? '');
-                    setAgentWorkspaceId(next);
-                    setAgentThreadId('');
-                    setAgentTargetRef('');
+              <div className="flex flex-col gap-2">
+                <RadioGroup
+                  label="Workspaces included"
+                  value={explicitInboxChoice ? (inboxAllWorkspaces ? 'all' : 'selected') : ''}
+                  onChange={(value) => {
+                    setExplicitInboxChoice(true);
+                    setInboxAllWorkspaces(value === 'all');
                   }}
-                  isDisabled={
-                    busy ||
-                    disconnected ||
-                    Boolean(uncertainError) ||
-                    workspaceOptionsForAgent.length === 0
-                  }
+                  isDisabled={busy || disconnected || Boolean(pendingCheckError)}
+                  items={[
+                    { id: 'all', label: 'All my Workspaces' },
+                    { id: 'selected', label: 'Selected Workspaces only' },
+                  ]}
                 />
-                {agentWorkspaceAvailable ? (
-                  threadsQuery.isLoading ? (
-                    <Skeleton lines={2} />
-                  ) : threadsQuery.isError ? (
-                    <InlineAlert
-                      message="Couldn't load Threads for this Workspace."
-                      onRetry={() => void threadsQuery.refetch()}
-                    />
-                  ) : (
-                    <>
-                      {originalThreadMissing ? (
-                        <InlineAlert
-                          variant="notice"
-                          message="The current Thread is no longer available here. Choose another Thread below before saving."
-                        />
-                      ) : null}
-                      {threads.length === 0 ? (
-                        <p className="text-xs text-fg-muted">
-                          No active Threads exist in this Workspace yet. Start a Thread first, then
-                          bind a channel to it.
-                        </p>
-                      ) : (
-                        <Picker
-                          label="Thread"
-                          placeholder="Choose a Thread…"
-                          items={threads.map((item) => ({
-                            id: item.id,
-                            label: threadLabels.get(item.id) ?? item.id,
-                          }))}
-                          selectedKey={threadSelectionValid ? agentThreadId : null}
-                          onSelectionChange={(key) => {
-                            setAgentThreadId(String(key ?? ''));
-                            setAgentTargetRef('');
-                          }}
-                          isDisabled={busy || disconnected || Boolean(uncertainError)}
-                        />
-                      )}
-                    </>
-                  )
-                ) : null}
-                {threadSelectionValid ? (
-                  targetsQuery.isLoading ? (
-                    <Skeleton lines={2} />
-                  ) : targetsQuery.isError ? (
-                    <InlineAlert
-                      message="Couldn't load available agents for this Thread."
-                      onRetry={() => void targetsQuery.refetch()}
-                    />
-                  ) : (
-                    <>
-                      {originalTargetMissing ? (
-                        <InlineAlert
-                          variant="notice"
-                          message="The current agent is no longer available in this Thread. Choose another agent below before saving."
-                        />
-                      ) : null}
-                      {targets.length === 0 ? (
-                        <p className="text-xs text-fg-muted">
-                          No agent in this Thread can answer directly through a channel.
-                        </p>
-                      ) : (
-                        <Picker
-                          label="Agent"
-                          placeholder="Choose an agent…"
-                          items={targets.map((item) => ({
-                            id: item.targetRef,
-                            label: targetLabels.get(item.targetRef) ?? item.label,
-                          }))}
-                          selectedKey={targetSelectionValid ? agentTargetRef : null}
-                          onSelectionChange={(key) => setAgentTargetRef(String(key ?? ''))}
-                          isDisabled={busy || disconnected || Boolean(uncertainError)}
-                        />
-                      )}
-                    </>
-                  )
+                {explicitInboxChoice && !inboxAllWorkspaces ? (
+                  <>
+                    {missingSelectedWorkspaces.length > 0 ? (
+                      <InlineAlert
+                        variant="notice"
+                        message="One or more previously selected Workspaces are no longer available. Choose from your current Workspaces below before saving."
+                      />
+                    ) : null}
+                    {workspaces.length === 0 ? (
+                      <p className="text-xs text-fg-muted">No Workspaces are available yet.</p>
+                    ) : (
+                      <div className="flex flex-col gap-1.5 pl-1">
+                        {workspaces.map((ws) => (
+                          <Switch
+                            key={ws.id}
+                            isSelected={selectedWorkspaceIds.includes(ws.id)}
+                            onChange={() => toggleWorkspace(ws.id)}
+                            isDisabled={busy || disconnected || Boolean(pendingCheckError)}
+                          >
+                            {workspaceLabelFor(ws.id, workspaceLabels)}
+                          </Switch>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 ) : null}
               </div>
             )}
           </>
         ) : null}
 
-        {uncertainError ? (
+        {pendingCheckError ? (
           <InlineAlert
             variant="notice"
-            message={uncertainError}
+            message={pendingCheckError}
             action={
               <Button
                 variant="secondary"
@@ -739,13 +547,18 @@ export function ChannelFormDialog({
   );
 }
 
-export type ConnectionDialogMode =
+export type ConnectionDialogState =
   | { readonly kind: 'add' }
-  | { readonly kind: 'edit'; readonly connection: ChannelConnectionRecord };
+  | { readonly kind: 'edit'; readonly connectionId: string };
 
-/** Dialog for adding a new connection (strictly from Core-permitted owners & programs) or editing it. */
+/**
+ * Dialog for adding or editing a connection, reconciled live against current management rights
+ * and page-scoped unknown-outcome verification.
+ */
 export function ConnectionFormDialog({
   mode,
+  liveConnection,
+  hasCurrentAuthority,
   programs,
   connectionOwners,
   workspaceLabels,
@@ -753,13 +566,15 @@ export function ConnectionFormDialog({
   busy,
   checkingList,
   error,
-  uncertainError,
+  pendingCheckError,
   onCheckCurrentList,
   onCancel,
   onSubmitAdd,
   onSubmitEdit,
 }: {
-  readonly mode: ConnectionDialogMode;
+  readonly mode: ConnectionDialogState;
+  readonly liveConnection: ChannelConnectionRecord | null;
+  readonly hasCurrentAuthority: boolean;
   readonly programs: readonly ChannelProgramRecord[];
   readonly connectionOwners: readonly ChannelConnectionOwner[];
   readonly workspaceLabels: ReadonlyMap<string, string>;
@@ -767,7 +582,7 @@ export function ConnectionFormDialog({
   readonly busy: boolean;
   readonly checkingList: boolean;
   readonly error: string | null;
-  readonly uncertainError: string | null;
+  readonly pendingCheckError: string | null;
   readonly onCheckCurrentList: () => Promise<void>;
   readonly onCancel: () => void;
   readonly onSubmitAdd: (input: {
@@ -781,7 +596,6 @@ export function ConnectionFormDialog({
     readonly enabled: boolean;
   }) => Promise<void>;
 }) {
-  const initial = mode.kind === 'edit' ? mode.connection : null;
   const connectablePrograms = programs.filter((item) => !programRequiresVaultSetup(item));
   const unavailablePrograms = programs.filter((item) => programRequiresVaultSetup(item));
 
@@ -802,9 +616,9 @@ export function ConnectionFormDialog({
         ? 'server'
         : '';
 
-  const [name, setName] = useState(initial?.name ?? '');
+  const [name, setName] = useState(liveConnection?.name ?? '');
   const [programId, setProgramId] = useState(
-    initial?.program ?? (connectablePrograms.length === 1 ? connectablePrograms[0]!.id : '')
+    liveConnection?.program ?? (connectablePrograms.length === 1 ? connectablePrograms[0]!.id : '')
   );
   const [ownerKind, setOwnerKind] = useState<'user' | 'workspace' | 'server' | ''>(
     initialOwnerKind
@@ -812,7 +626,13 @@ export function ConnectionFormDialog({
   const [ownerWorkspaceId, setOwnerWorkspaceId] = useState(
     workspaceOwners.length === 1 ? workspaceOwners[0]!.id : ''
   );
-  const [enabled, setEnabled] = useState(initial?.enabled ?? true);
+  const [enabled, setEnabled] = useState(liveConnection?.enabled ?? true);
+
+  const editGone = mode.kind === 'edit' && liveConnection === null;
+  const editUnauthorized =
+    mode.kind === 'edit' &&
+    liveConnection !== null &&
+    (!hasCurrentAuthority || !liveConnection.canManage);
 
   const trimmedName = name.trim();
   const resolvedOwner: ChannelConnectionOwner | null =
@@ -826,13 +646,23 @@ export function ConnectionFormDialog({
           ? (workspaceOwners.find((item) => item.id === ownerWorkspaceId) ?? null)
           : null;
 
+  const ownerNoLongerPermitted =
+    mode.kind === 'add' &&
+    hasCurrentAuthority &&
+    connectionOwners.length > 0 &&
+    ownerKind !== '' &&
+    resolvedOwner === null &&
+    (ownerKind !== 'workspace' || ownerWorkspaceId !== '');
+
   const programValid =
     mode.kind === 'edit' || connectablePrograms.some((item) => item.id === programId);
-  const ownerReady = mode.kind === 'edit' || resolvedOwner !== null;
+  const ownerReady = mode.kind === 'edit' || (hasCurrentAuthority && resolvedOwner !== null);
   const canSubmit =
     !busy &&
     !disconnected &&
-    !uncertainError &&
+    !pendingCheckError &&
+    !editGone &&
+    !editUnauthorized &&
     trimmedName.length > 0 &&
     programValid &&
     ownerReady;
@@ -840,12 +670,16 @@ export function ConnectionFormDialog({
   async function handleSubmit() {
     if (!canSubmit) return;
     if (mode.kind === 'edit') {
-      await onSubmitEdit({ id: mode.connection.id, name: trimmedName, enabled });
+      if (!liveConnection) return;
+      await onSubmitEdit({ id: liveConnection.id, name: trimmedName, enabled });
       return;
     }
     if (!resolvedOwner) return;
     await onSubmitAdd({ name: trimmedName, owner: resolvedOwner, program: programId });
   }
+
+  const fieldsDisabled =
+    busy || disconnected || Boolean(pendingCheckError) || editGone || editUnauthorized;
 
   return (
     <Modal
@@ -863,6 +697,18 @@ export function ConnectionFormDialog({
           />
         ) : null}
 
+        {editGone ? (
+          <InlineAlert
+            variant="notice"
+            message="This connection was removed and can no longer be edited."
+          />
+        ) : editUnauthorized ? (
+          <InlineAlert
+            variant="notice"
+            message="You no longer have permission to manage this connection."
+          />
+        ) : null}
+
         {mode.kind === 'add' ? (
           <p className="text-xs text-fg-muted">
             Whoever runs this program can write messages in the name of each person who confirms a
@@ -875,7 +721,7 @@ export function ConnectionFormDialog({
           value={name}
           onChange={setName}
           placeholder="Team bot or personal bridge"
-          isDisabled={busy || disconnected || Boolean(uncertainError)}
+          isDisabled={fieldsDisabled}
         />
 
         {mode.kind === 'add' ? (
@@ -895,7 +741,7 @@ export function ConnectionFormDialog({
                 }))}
                 selectedKey={programValid && programId ? programId : null}
                 onSelectionChange={(key) => setProgramId(String(key ?? ''))}
-                isDisabled={busy || disconnected || Boolean(uncertainError)}
+                isDisabled={fieldsDisabled}
               />
             )}
 
@@ -906,72 +752,82 @@ export function ConnectionFormDialog({
               </p>
             ) : null}
 
-            {connectionOwners.length === 0 ? (
+            {!hasCurrentAuthority || connectionOwners.length === 0 ? (
               <InlineAlert
                 variant="notice"
                 message="Your account does not currently have permission to add a connection."
               />
             ) : (
-              <RadioGroup
-                label="Who owns this connection"
-                value={ownerKind}
-                onChange={(value) => {
-                  const next =
-                    value === 'server' ? 'server' : value === 'workspace' ? 'workspace' : 'user';
-                  setOwnerKind(next);
-                }}
-                isDisabled={busy || disconnected || Boolean(uncertainError)}
-                items={[
-                  ...(userOwner
-                    ? [
-                        {
-                          id: 'user',
-                          label: 'Personal (only you)',
-                          content: (
-                            <>
-                              <span className="font-bold text-fg-strong">Personal (only you)</span>
-                              <span className="text-xs text-fg-muted">
-                                Only you can open channels on this connection.
-                              </span>
-                            </>
-                          ),
-                        },
-                      ]
-                    : []),
-                  ...(workspaceOwners.length > 0
-                    ? [
-                        {
-                          id: 'workspace',
-                          label: 'Workspace',
-                          content: (
-                            <>
-                              <span className="font-bold text-fg-strong">Workspace</span>
-                              <span className="text-xs text-fg-muted">
-                                Shared inside one Workspace. Can only reach shared Threads there.
-                              </span>
-                            </>
-                          ),
-                        },
-                      ]
-                    : []),
-                  ...(hasServerOwner
-                    ? [
-                        {
-                          id: 'server',
-                          label: 'Server',
-                          content: (
-                            <>
-                              <span className="font-bold text-fg-strong">Server</span>
-                              <span className="text-xs text-fg-muted">
-                                Available to members across this server.
-                              </span>
-                            </>
-                          ),
-                        },
-                      ]
-                    : []),
-                ]}
-              />
+              <>
+                {ownerNoLongerPermitted ? (
+                  <InlineAlert
+                    variant="notice"
+                    message="Your permission to add a connection for that owner has changed. Choose an allowed owner below or close this window."
+                  />
+                ) : null}
+                <RadioGroup
+                  label="Who owns this connection"
+                  value={ownerKind}
+                  onChange={(value) => {
+                    const next =
+                      value === 'server' ? 'server' : value === 'workspace' ? 'workspace' : 'user';
+                    setOwnerKind(next);
+                  }}
+                  isDisabled={fieldsDisabled}
+                  items={[
+                    ...(userOwner
+                      ? [
+                          {
+                            id: 'user',
+                            label: 'Personal (only you)',
+                            content: (
+                              <>
+                                <span className="font-bold text-fg-strong">
+                                  Personal (only you)
+                                </span>
+                                <span className="text-xs text-fg-muted">
+                                  Only you can open channels on this connection.
+                                </span>
+                              </>
+                            ),
+                          },
+                        ]
+                      : []),
+                    ...(workspaceOwners.length > 0
+                      ? [
+                          {
+                            id: 'workspace',
+                            label: 'Workspace',
+                            content: (
+                              <>
+                                <span className="font-bold text-fg-strong">Workspace</span>
+                                <span className="text-xs text-fg-muted">
+                                  Shared inside one Workspace.
+                                </span>
+                              </>
+                            ),
+                          },
+                        ]
+                      : []),
+                    ...(hasServerOwner
+                      ? [
+                          {
+                            id: 'server',
+                            label: 'Server',
+                            content: (
+                              <>
+                                <span className="font-bold text-fg-strong">Server</span>
+                                <span className="text-xs text-fg-muted">
+                                  Available to members across this server.
+                                </span>
+                              </>
+                            ),
+                          },
+                        ]
+                      : []),
+                  ]}
+                />
+              </>
             )}
 
             {ownerKind === 'workspace' && workspaceOwners.length > 0 ? (
@@ -986,24 +842,20 @@ export function ConnectionFormDialog({
                   workspaceOwners.some((ws) => ws.id === ownerWorkspaceId) ? ownerWorkspaceId : null
                 }
                 onSelectionChange={(key) => setOwnerWorkspaceId(String(key ?? ''))}
-                isDisabled={busy || disconnected || Boolean(uncertainError)}
+                isDisabled={fieldsDisabled}
               />
             ) : null}
           </>
         ) : (
-          <Switch
-            isSelected={enabled}
-            onChange={setEnabled}
-            isDisabled={busy || disconnected || Boolean(uncertainError)}
-          >
+          <Switch isSelected={enabled} onChange={setEnabled} isDisabled={fieldsDisabled}>
             Connection enabled
           </Switch>
         )}
 
-        {uncertainError ? (
+        {pendingCheckError ? (
           <InlineAlert
             variant="notice"
-            message={uncertainError}
+            message={pendingCheckError}
             action={
               <Button
                 variant="secondary"
@@ -1032,71 +884,95 @@ export function ConnectionFormDialog({
   );
 }
 
-export type ConfirmChannelDangerAction =
+export type ConfirmChannelDangerState =
   | {
       readonly kind: 'close-channel';
-      readonly channel: ChannelRecord;
-      readonly connectionLabel: string;
-      readonly insideLabel: string;
-      readonly outsideLabel: string;
+      readonly channelId: string;
+      readonly openedFingerprint: string;
     }
-  | {
-      readonly kind: 'remove-connection';
-      readonly connection: ChannelConnectionRecord;
-      readonly connectionLabel: string;
-      readonly affectedChannelCount: number;
-    }
-  | {
-      readonly kind: 'rotate-key';
-      readonly connection: ChannelConnectionRecord;
-      readonly connectionLabel: string;
-    }
-  | {
-      readonly kind: 'declare-account';
-      readonly connection: ChannelConnectionRecord;
-      readonly connectionLabel: string;
-    };
+  | { readonly kind: 'remove-connection'; readonly connectionId: string }
+  | { readonly kind: 'rotate-key'; readonly connectionId: string }
+  | { readonly kind: 'declare-account'; readonly connectionId: string };
 
-/** Explicit confirmation dialog for ending or resetting channels and connections. */
+/**
+ * Explicit live-reconciled confirmation dialog for ending or resetting channels and connections.
+ */
 export function ConfirmDangerDialog({
-  action,
+  state,
+  hasCurrentAuthority,
+  liveChannel,
+  liveConnection,
+  connectionLabel,
+  insideLabel,
+  outsideDisplay,
+  affectedChannelCount,
+  closeTargetChanged,
+  onAcknowledgeCloseChange,
   disconnected,
   busy,
   checkingList,
   error,
-  uncertainError,
+  pendingCheckError,
   onCheckCurrentList,
   onCancel,
   onConfirm,
 }: {
-  readonly action: ConfirmChannelDangerAction;
+  readonly state: ConfirmChannelDangerState;
+  readonly hasCurrentAuthority: boolean;
+  readonly liveChannel: ChannelRecord | null;
+  readonly liveConnection: ChannelConnectionRecord | null;
+  readonly connectionLabel: string;
+  readonly insideLabel: string;
+  readonly outsideDisplay: OutsideEndDisplay;
+  readonly affectedChannelCount: number;
+  readonly closeTargetChanged: boolean;
+  readonly onAcknowledgeCloseChange: () => void;
   readonly disconnected: boolean;
   readonly busy: boolean;
   readonly checkingList: boolean;
   readonly error: string | null;
-  readonly uncertainError: string | null;
+  readonly pendingCheckError: string | null;
   readonly onCheckCurrentList: () => Promise<void>;
   readonly onCancel: () => void;
   readonly onConfirm: () => Promise<void>;
 }) {
-  const destructive = action.kind === 'close-channel' || action.kind === 'remove-connection';
+  const destructive = state.kind === 'close-channel' || state.kind === 'remove-connection';
   const title =
-    action.kind === 'close-channel'
+    state.kind === 'close-channel'
       ? 'Close channel?'
-      : action.kind === 'remove-connection'
+      : state.kind === 'remove-connection'
         ? 'Remove connection?'
-        : action.kind === 'rotate-key'
+        : state.kind === 'rotate-key'
           ? 'Replace connection key?'
           : 'Confirm account change?';
 
   const confirmLabel =
-    action.kind === 'close-channel'
+    state.kind === 'close-channel'
       ? 'Close channel'
-      : action.kind === 'remove-connection'
+      : state.kind === 'remove-connection'
         ? 'Remove connection'
-        : action.kind === 'rotate-key'
+        : state.kind === 'rotate-key'
           ? 'Replace key'
           : 'Confirm account change';
+
+  const channelGone = state.kind === 'close-channel' && liveChannel === null;
+  const connGone = state.kind !== 'close-channel' && liveConnection === null;
+  const connUnauthorized =
+    state.kind !== 'close-channel' &&
+    liveConnection !== null &&
+    (!hasCurrentAuthority || !liveConnection.canManage);
+  const rotateUnsupported =
+    state.kind === 'rotate-key' && liveConnection !== null && liveConnection.program !== 'own';
+
+  const canConfirm =
+    !busy &&
+    !disconnected &&
+    !pendingCheckError &&
+    !channelGone &&
+    !connGone &&
+    !connUnauthorized &&
+    !rotateUnsupported &&
+    !(state.kind === 'close-channel' && closeTargetChanged);
 
   return (
     <Modal
@@ -1114,7 +990,23 @@ export function ConfirmDangerDialog({
           />
         ) : null}
 
-        {action.kind === 'close-channel' ? (
+        {channelGone ? (
+          <InlineAlert variant="notice" message="This channel is already closed." />
+        ) : connGone ? (
+          <InlineAlert variant="notice" message="This connection was already removed." />
+        ) : connUnauthorized ? (
+          <InlineAlert
+            variant="notice"
+            message="You no longer have permission to manage this connection."
+          />
+        ) : rotateUnsupported ? (
+          <InlineAlert
+            variant="notice"
+            message="Key replacement is not supported for this connection program."
+          />
+        ) : null}
+
+        {state.kind === 'close-channel' && !channelGone ? (
           <>
             <p>
               Closing this channel ends it immediately and revokes its access. You will need to open
@@ -1123,50 +1015,79 @@ export function ConfirmDangerDialog({
             <dl className="flex flex-col gap-1.5 rounded-ok border border-separator bg-sunken p-3 text-xs text-fg-muted">
               <div>
                 <dt className="font-bold text-fg">Connection</dt>
-                <dd className="break-words">{action.connectionLabel}</dd>
+                <dd className="break-words">{connectionLabel}</dd>
               </div>
               <div>
                 <dt className="font-bold text-fg">Inside OpenKit</dt>
-                <dd className="break-words">{action.insideLabel}</dd>
+                <dd className="break-words">{insideLabel}</dd>
               </div>
-              <div>
-                <dt className="font-bold text-fg">Outside place</dt>
-                <dd className="break-words">{action.outsideLabel}</dd>
-              </div>
+              {outsideDisplay.kind === 'destination' ? (
+                <div>
+                  <dt className="font-bold text-fg">Outside destination</dt>
+                  <dd className="break-words">{outsideDisplay.destination}</dd>
+                </div>
+              ) : outsideDisplay.kind === 'pair' ? (
+                <>
+                  <div>
+                    <dt className="font-bold text-fg">Outside sender</dt>
+                    <dd className="break-words">{outsideDisplay.sender}</dd>
+                  </div>
+                  <div>
+                    <dt className="font-bold text-fg">Outside place</dt>
+                    <dd className="break-words">{outsideDisplay.place}</dd>
+                  </div>
+                </>
+              ) : (
+                <div>
+                  <dt className="font-bold text-fg">Outside place</dt>
+                  <dd>Not confirmed yet</dd>
+                </div>
+              )}
             </dl>
+            {closeTargetChanged ? (
+              <InlineAlert
+                variant="notice"
+                message="This channel changed while this window was open. Review the updated details above and confirm before closing it."
+                action={
+                  <Button variant="secondary" size="sm" onPress={onAcknowledgeCloseChange}>
+                    Confirm updated details
+                  </Button>
+                }
+              />
+            ) : null}
           </>
-        ) : action.kind === 'remove-connection' ? (
+        ) : state.kind === 'remove-connection' && !connGone ? (
           <>
             <p>
-              Removing <strong>{action.connectionLabel}</strong> disconnects it and closes every
-              channel that uses it.
+              Removing <strong>{connectionLabel}</strong> disconnects it and closes every channel
+              that uses it.
             </p>
-            {action.affectedChannelCount > 0 ? (
+            {affectedChannelCount > 0 ? (
               <p className="text-xs text-fg-muted">
-                {action.affectedChannelCount === 1
+                {affectedChannelCount === 1
                   ? '1 of your channels currently uses this connection and will close.'
-                  : `${action.affectedChannelCount} of your channels currently use this connection and will close.`}
+                  : `${affectedChannelCount} of your channels currently use this connection and will close.`}
               </p>
             ) : null}
           </>
-        ) : action.kind === 'rotate-key' ? (
+        ) : state.kind === 'rotate-key' && !connGone ? (
           <p>
-            Replacing the key for <strong>{action.connectionLabel}</strong> invalidates the previous
-            key, ends its active session immediately, and shows a new key once for you to supply to
-            your program. Existing channel confirmations stay in place and do not move accounts.
+            Replacing the key for <strong>{connectionLabel}</strong> invalidates the previous key,
+            ends its active session immediately, and shows a new key once for you to supply to your
+            program. Existing channel confirmations stay in place and do not move accounts.
           </p>
-        ) : (
+        ) : state.kind === 'declare-account' && !connGone ? (
           <p>
-            When <strong>{action.connectionLabel}</strong> speaks through another account than
-            before — or names an account for the first time — every channel on this connection stops
-            until its owner confirms their outside account again.
+            When <strong>{connectionLabel}</strong> speaks through another account than before — or
+            names an account for the first time — every channel on this connection stops until its
+            owner confirms their outside account again.
           </p>
-        )}
+        ) : null}
 
-        {uncertainError ? (
+        {pendingCheckError ? (
           <InlineAlert
             variant="notice"
-            message={uncertainError}
+            message={pendingCheckError}
             action={
               <Button
                 variant="secondary"
@@ -1188,7 +1109,7 @@ export function ConfirmDangerDialog({
           </Button>
           <Button
             variant={destructive ? 'negative' : 'primary'}
-            isDisabled={busy || disconnected || Boolean(uncertainError)}
+            isDisabled={!canConfirm}
             onPress={() => void onConfirm()}
           >
             {busy ? 'Working…' : confirmLabel}

@@ -23,31 +23,46 @@ export interface ChannelWorkspaceOption {
   readonly name: string;
 }
 
-/** Thread summary projected for distinguishable labels across cards and pickers. */
-export interface ChannelThreadOption {
-  readonly id: string;
-  readonly name: string | null;
-  readonly preview: string;
-  readonly updatedAt: string;
-}
-
-/** Conversation target option projected for distinguishable agent labels. */
-export interface ChannelTargetOption {
-  readonly targetRef: string;
-  readonly label: string;
-}
-
-/** One-time secret shown once in a dedicated modal and cleared on close. */
+/** One-time secret bound to its owning Channel or connection and cleared when that owner ends. */
 export type ChannelOneTimeSecret =
   | {
       readonly kind: 'connection-key';
+      readonly connectionId: string;
       readonly connectionName: string;
       readonly value: string;
+      readonly issuedAfterListSeq: number;
     }
   | {
       readonly kind: 'channel-code';
+      readonly channelId: string;
+      readonly connectionId: string;
       readonly connectionName: string;
       readonly value: string;
+      readonly issuedAfterListSeq: number;
+    };
+
+/** Page-scoped unresolved outcome that blocks duplicate non-idempotent submits until a fresh list succeeds. */
+export type PendingOutcomeCheckKind =
+  | 'add-connection'
+  | 'open-channel'
+  | 'change-outside'
+  | 'rotate-key';
+
+export interface PendingOutcomeCheck {
+  readonly kind: PendingOutcomeCheckKind;
+  readonly targetId: string | null;
+  readonly message: string;
+}
+
+/** Safe display projection for a Channel's outside end. */
+export type OutsideEndDisplay =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'destination'; readonly destination: string }
+  | {
+      readonly kind: 'pair';
+      readonly sender: string;
+      readonly place: string;
+      readonly identifiable: boolean;
     };
 
 /** Plain-language status projection for a Channel or connection. */
@@ -60,10 +75,10 @@ export interface PlainStatusDescription {
 /** Thirty-day window in which a Channel expiry notice is shown. */
 const EXPIRY_SOON_MS = 30 * 24 * 60 * 60 * 1000;
 
-/** Compact trailing disambiguator used when display names collide or are untitled. */
-export function shortIdentifier(id: string): string {
+/** Compact trailing disambiguator used when display labels collide. */
+export function shortIdentifier(id: string, length = 6): string {
   const trimmed = id.trim();
-  return trimmed.length <= 6 ? trimmed : trimmed.slice(-6);
+  return trimmed.length <= length ? trimmed : trimmed.slice(-length);
 }
 
 /** Formats an ISO timestamp for calm human reading. */
@@ -74,29 +89,77 @@ export function formatChannelTime(iso: string): string {
 }
 
 /**
+ * Resolves a set of final displayed labels guaranteed to be pairwise distinct
+ * (case-insensitively) across all provided items, even under crafted name collisions
+ * or shared trailing ID suffixes.
+ */
+export function resolveDistinctLabels<T>(
+  items: readonly T[],
+  getId: (item: T) => string,
+  formatBase: (item: T) => string,
+  formatQualified: (item: T, stage: number) => string
+): ReadonlyMap<string, string> {
+  const labels = new Map<string, string>();
+  const stageById = new Map<string, number>();
+  for (const item of items) {
+    const id = getId(item);
+    labels.set(id, formatBase(item));
+    stageById.set(id, 0);
+  }
+
+  for (let pass = 0; pass < 6; pass += 1) {
+    const groups = new Map<string, string[]>();
+    for (const item of items) {
+      const id = getId(item);
+      const norm = (labels.get(id) ?? '').trim().toLowerCase();
+      const bucket = groups.get(norm);
+      if (bucket) bucket.push(id);
+      else groups.set(norm, [id]);
+    }
+    const collidingIds = new Set<string>();
+    for (const ids of groups.values()) {
+      if (ids.length > 1) {
+        for (const id of ids) collidingIds.add(id);
+      }
+    }
+    if (collidingIds.size === 0) break;
+
+    for (const item of items) {
+      const id = getId(item);
+      if (!collidingIds.has(id)) continue;
+      const nextStage = (stageById.get(id) ?? 0) + 1;
+      stageById.set(id, nextStage);
+      if (nextStage <= 3) {
+        labels.set(id, formatQualified(item, nextStage));
+      } else {
+        labels.set(id, `${formatBase(item)} · ${id}`);
+      }
+    }
+  }
+  return labels;
+}
+
+/**
  * Builds unique human- and screen-reader-distinguishable labels for Workspaces.
- * Duplicate or empty names include a compact trailing discriminator.
+ * Final displayed strings are rechecked after formatting so crafted names cannot collide.
  */
 export function buildWorkspaceLabels(
   workspaces: readonly ChannelWorkspaceOption[]
 ): ReadonlyMap<string, string> {
-  const counts = new Map<string, number>();
-  for (const item of workspaces) {
-    const key = item.name.trim().toLowerCase();
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  const labels = new Map<string, string>();
-  for (const item of workspaces) {
-    const name = item.name.trim();
-    if (!name) {
-      labels.set(item.id, `Unnamed workspace (${shortIdentifier(item.id)})`);
-    } else if ((counts.get(name.toLowerCase()) ?? 0) > 1) {
-      labels.set(item.id, `${name} (${shortIdentifier(item.id)})`);
-    } else {
-      labels.set(item.id, name);
+  return resolveDistinctLabels(
+    workspaces,
+    (item) => item.id,
+    (item) => {
+      const name = item.name.trim();
+      return name.length > 0 ? name : `Unnamed workspace (${shortIdentifier(item.id)})`;
+    },
+    (item, stage) => {
+      const base = item.name.trim() || 'Unnamed workspace';
+      if (stage === 1) return `${base} (${shortIdentifier(item.id, 6)})`;
+      if (stage === 2) return `${base} (${shortIdentifier(item.id, 12)})`;
+      return `${base} [${item.id}]`;
     }
-  }
-  return labels;
+  );
 }
 
 /** Resolves a distinguishable Workspace display label from the label map. */
@@ -105,68 +168,6 @@ export function workspaceLabelFor(
   workspaceLabels: ReadonlyMap<string, string>
 ): string {
   return workspaceLabels.get(workspaceId) ?? `Workspace (${shortIdentifier(workspaceId)})`;
-}
-
-/**
- * Builds unique labels for Threads.
- * Untitled Threads and duplicate titles include preview/time and a trailing discriminator
- * so two Threads are never indistinguishable by eye or screen reader.
- */
-export function buildThreadLabels(
-  threads: readonly ChannelThreadOption[]
-): ReadonlyMap<string, string> {
-  const baseById = new Map<string, { readonly base: string; readonly untitled: boolean }>();
-  const counts = new Map<string, number>();
-  for (const item of threads) {
-    const named = item.name?.trim() ?? '';
-    if (named.length > 0) {
-      baseById.set(item.id, { base: named, untitled: false });
-      const key = named.toLowerCase();
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    } else {
-      const snippet = item.preview.trim().replace(/\s+/g, ' ');
-      const clipped = snippet.length > 40 ? `${snippet.slice(0, 39)}…` : snippet;
-      const base = clipped.length > 0 ? `Untitled · ${clipped}` : 'Untitled Thread';
-      baseById.set(item.id, { base, untitled: true });
-      const key = base.toLowerCase();
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-  }
-  const labels = new Map<string, string>();
-  for (const item of threads) {
-    const info = baseById.get(item.id)!;
-    const isDuplicate = (counts.get(info.base.toLowerCase()) ?? 0) > 1;
-    if (info.untitled || isDuplicate) {
-      labels.set(
-        item.id,
-        `${info.base} · ${formatChannelTime(item.updatedAt)} (${shortIdentifier(item.id)})`
-      );
-    } else {
-      labels.set(item.id, info.base);
-    }
-  }
-  return labels;
-}
-
-/** Builds unique labels for conversation targets within one Thread. */
-export function buildTargetLabels(
-  targets: readonly ChannelTargetOption[]
-): ReadonlyMap<string, string> {
-  const counts = new Map<string, number>();
-  for (const item of targets) {
-    const key = item.label.trim().toLowerCase();
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  const labels = new Map<string, string>();
-  for (const item of targets) {
-    const label = item.label.trim() || item.targetRef;
-    if ((counts.get(label.toLowerCase()) ?? 0) > 1) {
-      labels.set(item.targetRef, `${label} (${item.targetRef})`);
-    } else {
-      labels.set(item.targetRef, label);
-    }
-  }
-  return labels;
 }
 
 /** Describes who runs a connection so people know who can read its messages. */
@@ -183,7 +184,7 @@ export function formatConnectionOwner(
 }
 
 /**
- * Builds unique labels for connections when two connections share the same display name.
+ * Builds unique final displayed labels for connections, rechecking collisions after qualification.
  */
 export function buildConnectionLabels(
   connections: readonly ChannelConnectionRecord[],
@@ -192,23 +193,19 @@ export function buildConnectionLabels(
   callerUserId?: string
 ): ReadonlyMap<string, string> {
   const programNameById = new Map(programs.map((item) => [item.id, item.name]));
-  const nameCounts = new Map<string, number>();
-  for (const item of connections) {
-    const key = item.name.trim().toLowerCase();
-    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
-  }
-  const labels = new Map<string, string>();
-  for (const item of connections) {
-    const name = item.name.trim() || 'Unnamed connection';
-    if ((nameCounts.get(name.toLowerCase()) ?? 0) > 1) {
+  return resolveDistinctLabels(
+    connections,
+    (item) => item.id,
+    (item) => item.name.trim() || `Unnamed connection (${shortIdentifier(item.id)})`,
+    (item, stage) => {
+      const name = item.name.trim() || 'Unnamed connection';
       const prog = programNameById.get(item.program) ?? item.program;
       const owner = formatConnectionOwner(item.owner, workspaceLabels, callerUserId);
-      labels.set(item.id, `${name} · ${prog} · ${owner} (${shortIdentifier(item.id)})`);
-    } else {
-      labels.set(item.id, name);
+      if (stage === 1) return `${name} · ${prog} · ${owner} (${shortIdentifier(item.id, 6)})`;
+      if (stage === 2) return `${name} · ${prog} · ${owner} (${shortIdentifier(item.id, 12)})`;
+      return `${name} · ${prog} · ${owner} [${item.id}]`;
     }
-  }
-  return labels;
+  );
 }
 
 /** Describes a connection's negotiated direction from Core (`connection.input`). */
@@ -218,11 +215,13 @@ export function formatConnectionDirection(input: boolean | null): string {
   return 'Direction not known yet';
 }
 
-/** Describes the OpenKit destination of a Channel in plain, distinguishable words. */
+/**
+ * Describes the OpenKit destination of a Channel in plain, distinguishable words.
+ * Part A supports inbox destinations only and performs no Thread reads.
+ */
 export function formatInsideTarget(
   inside: ChannelInsideTarget,
-  workspaceLabels: ReadonlyMap<string, string>,
-  threadLabels: ReadonlyMap<string, string>
+  workspaceLabels: ReadonlyMap<string, string>
 ): string {
   if (inside.kind === 'inbox') {
     if (!inside.workspaces || inside.workspaces.length === 0) {
@@ -231,21 +230,76 @@ export function formatInsideTarget(
     const names = inside.workspaces.map((id) => workspaceLabelFor(id, workspaceLabels));
     return `Inbox · ${names.join(', ')}`;
   }
-  const wsLabel = workspaceLabelFor(inside.workspace, workspaceLabels);
-  const threadLabel =
-    threadLabels.get(inside.thread) ?? `Thread (${shortIdentifier(inside.thread)})`;
-  return `Agent · ${wsLabel} · ${threadLabel} · ${inside.target}`;
+  return `Agent · ${workspaceLabelFor(inside.workspace, workspaceLabels)}`;
 }
 
 /**
- * Formats a confirmed or live-challenge outside end without leaking secret patterns.
- * Send-only destinations (`place === sender`) are displayed once rather than duplicated.
+ * Projects a Channel's outside end safely.
+ * Send-only destinations (`place === sender`) are displayed once as a single destination;
+ * two-way channels always keep sender and place as two separate fields and mark the pair
+ * unidentifiable whenever secret redaction altered either value.
  */
-export function formatOutsideEnd(outside: ChannelRecord['outside']): string {
-  if (!outside) return 'Not confirmed yet';
-  const place = redactSecretShapedText(outside.place);
-  const sender = redactSecretShapedText(outside.sender);
-  return place === sender ? place : `${sender} (${place})`;
+export function inspectOutsideEnd(
+  outside: ChannelRecord['outside'],
+  negotiatedInput: boolean | null
+): OutsideEndDisplay {
+  if (!outside) return { kind: 'none' };
+  const redactedPlace = redactSecretShapedText(outside.place);
+  const redactedSender = redactSecretShapedText(outside.sender);
+  if (negotiatedInput === false && outside.place === outside.sender) {
+    return { kind: 'destination', destination: redactedPlace };
+  }
+  const identifiable =
+    redactedSender === outside.sender &&
+    redactedPlace === outside.place &&
+    redactedSender.trim().length > 0 &&
+    redactedPlace.trim().length > 0;
+  return {
+    kind: 'pair',
+    sender: redactedSender,
+    place: redactedPlace,
+    identifiable,
+  };
+}
+
+/**
+ * Stable fingerprint of what Close channel would actually end, used to detect live changes
+ * while the Close confirmation dialog is open.
+ */
+export function channelCloseFingerprint(
+  channel: ChannelRecord,
+  connectionLabel: string,
+  insideLabel: string,
+  outsideDisplay: OutsideEndDisplay
+): string {
+  return JSON.stringify({
+    id: channel.id,
+    connection: channel.connection,
+    inside: channel.inside,
+    outside: channel.outside,
+    connectionLabel,
+    insideLabel,
+    outsideDisplay,
+  });
+}
+
+/**
+ * Checks whether an open one-time disclosure still belongs to a valid live owner
+ * in a newer successful `channel.list` snapshot.
+ */
+export function isOneTimeSecretStillValid(
+  secret: ChannelOneTimeSecret,
+  inventory: ChannelInventory
+): boolean {
+  if (secret.kind === 'connection-key') {
+    const conn = inventory.connections.find((item) => item.id === secret.connectionId);
+    return Boolean(conn && conn.canManage);
+  }
+  const ch = inventory.channels.find((item) => item.id === secret.channelId);
+  if (!ch || ch.state !== 'waiting' || ch.connection !== secret.connectionId) {
+    return false;
+  }
+  return inventory.connections.some((item) => item.id === secret.connectionId);
 }
 
 /**
