@@ -3,6 +3,7 @@ import path from 'node:path';
 
 import { z } from 'zod';
 
+import { ChannelRequestSchema, ChannelResponseSchema } from '../src/channel.js';
 import {
   ActorRefSchema,
   ApiErrorSchema,
@@ -46,6 +47,8 @@ async function main(): Promise<void> {
   await mkdir(outputDir, { recursive: true });
 
   const schemaMap = {
+    'channel-request-v1.schema.json': ChannelRequestSchema,
+    'channel-response-v1.schema.json': ChannelResponseSchema,
     'policy-document-v1.schema.json': PolicyDocumentV1Schema,
     'policy-decision-v1.schema.json': PolicyDecisionV1Schema,
     'policy-invocation-v1.schema.json': PolicyInvocationV1Schema,
@@ -69,7 +72,11 @@ async function main(): Promise<void> {
   } as const;
 
   for (const [filename, schema] of Object.entries(schemaMap)) {
-    const jsonSchema = z.toJSONSchema(schema);
+    // Describe what a program may send, before descriptive extension fields are stripped.
+    const jsonSchema = z.toJSONSchema(
+      schema,
+      schema === ChannelRequestSchema ? { io: 'input' } : {}
+    );
     await writeFile(path.join(outputDir, filename), JSON.stringify(jsonSchema, null, 2));
   }
 }

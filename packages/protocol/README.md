@@ -14,6 +14,7 @@ What the records mean is defined in [Protocol](../../docs/core/protocol.md) and 
 ## Entry points
 
 - `.`: records, commands, events, errors, entity ids, references, canonical JSON and the lifecycle contract.
+- `./channel`: the versioned request, response and error schemas for an external [Channel](../../docs/core/communication.md#common-channel-contract) program. The examples in `conformance/channel-v1.json` cover all four methods. A message that exceeds the work limit can still be a valid request. The receiver checks the frame size in bytes before parsing and checks the negotiated capabilities and session before any effect.
 - `./digest`: SHA-256 over canonical JSON, exact text or bytes.
 - `./operations`: static metadata of every operation, without schemas. Policy and Vault code uses it so that it does not load the App API package.
 - `./retained`: the codecs of retained records that storage reads and writes.
@@ -32,7 +33,8 @@ What the records mean is defined in [Protocol](../../docs/core/protocol.md) and 
 - Use a discriminated union with a stable field such as `type`, `kind`, `status` or `event`. Give a record, its command and its event separate named schemas. Write timestamps as strings.
 - Import enums, id checks and reference codecs from `src/common/`.
 - Run `pnpm --filter @openkit/protocol generate:schema` after a schema change and commit the result. `node scripts/check-generated-files.mjs` in the repository root fails when a committed file differs from what the schemas give.
-- When the wire contract changes, `PROTOCOL_VERSION` in `src/common/version.ts` changes with it. Clients refuse a server with another version.
+- The Channel protocol has its own `CHANNEL_PROTOCOL_VERSION`. A breaking change to that contract needs a new version and new examples. It does not change the Core wire version.
+- When the Core wire contract changes, `PROTOCOL_VERSION` in `src/common/version.ts` changes with it. Clients refuse a server with another version.
 
 ## Commands
 
