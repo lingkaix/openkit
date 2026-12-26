@@ -223,12 +223,39 @@ describe('a stored switch of a group that Core cannot turn off', () => {
   });
 });
 
+describe('a stored switch of the retired discord group', () => {
+  it('stays readable and shown, keeps other entries open, refuses edits, and can be removed', async () => {
+    const root = await copyRoot(seed.team.dataRoot);
+    await arrangeSwitchedOff(root, administrator.userId, 'discord');
+    const core = await startCore({ dataRoot: root, mode: 'server', identified: true });
+    expect(await switchedOff(core)).toEqual(['discord']);
+
+    // Adding an unrelated switch keeps the stored discord switch intact.
+    const added = switchOf(administrator.userId, 'thread');
+    await change(core, (statements) => [...statements, added]);
+    expect(await switchedOff(core)).toEqual(['discord', 'thread']);
+
+    // Modifying the retired discord switch is refused.
+    const editRefusal = await refusalOf(core, (statements) =>
+      statements.map((one) => (groupOf(one) === 'discord' ? { ...one, state: 'inactive' } : one))
+    );
+    const { id } = switchOf(administrator.userId, 'discord');
+    for (const told of ['policy_switch_not_offered', 'discord', id])
+      expect(editRefusal).toContain(told);
+
+    // Removing the retired discord switch succeeds.
+    await change(core, (statements) => statements.filter((one) => groupOf(one) !== 'discord'));
+    expect(await switchedOff(core)).toEqual(['thread']);
+  });
+});
+
 describe('a new switch', () => {
   it.each<[group: string, told: string[]]>([
     ...NOT_OFFERED.map((group): [string, string[]] => [
       group,
       ['policy_switch_not_offered', group, 'night-rest'],
     ]),
+    ['discord', ['policy_switch_not_offered', 'discord', 'night-rest']],
     ['no-such-group', ['configuration_request_rejected']],
   ])('is refused for the group %s, which Core cannot turn off', async (group, told) => {
     const { core } = open;
