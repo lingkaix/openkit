@@ -30,6 +30,8 @@ import { invalidateWorkspaceLifecycleProjection, listDataRootEntitiesReadOnly } 
 import { readDataRootLayoutMarker } from './fs-layout.js';
 
 const STOPPED_HOLD_GUIDE = 'See Recover A Stopped Restore Hold in the NanoCore operations guide.';
+const UNREADABLE_REPLACED_INVENTORY_NOTE =
+  'The Workspaces and Users that exist only in the replaced Data Root could not be listed; inspect the kept directory before you remove it.';
 
 /** Workspace that existed in the replaced Data Root and is absent from the restored Data Root. */
 export interface ReplacedDataRootWorkspace {
@@ -163,7 +165,12 @@ function describeRestoreHoldState(
       return 'State: target absent, replaced Data Root present (move the replaced Data Root back to target or restore to a fresh sibling, then remove the marker).';
     }
     if (targetExists && replacedExists) {
-      return 'State: target present, replaced Data Root present (restore was published; verify the target, then remove only the marker).';
+      const stagingExists = pathEntryExists(marker.stagingRoot);
+      if (stagingExists === null) return null;
+      if (stagingExists) {
+        return 'State: target present, replaced Data Root present, staging tree still present (the restore was not published; the target is not the restored deployment—leave the marker, move the target aside, and treat the hold as target absent / replaced Data Root present).';
+      }
+      return 'State: target present, replaced Data Root present, staging tree absent (restore was published; verify the target, then remove only the marker).';
     }
     return 'State: target absent, replaced Data Root absent (inspect both paths and the staging tree before proceeding).';
   }
@@ -516,41 +523,33 @@ async function buildReplacedDataRootInfo(
   const sizeBytes = measureRegularTreeBytes(replacedRoot);
   const removeCommand = `rm -rf -- ${shellQuotePosix(replacedRoot)}`;
   try {
-    const [replacedResult, restoredResult] = await Promise.all([
+    const [replacedListing, restoredListing] = await Promise.all([
       listDataRootEntitiesReadOnly(replacedRoot),
       listDataRootEntitiesReadOnly(restoredRoot),
     ]);
-    if (!replacedResult.ok || !restoredResult.ok) {
-      const tempFailed =
-        (!replacedResult.ok && replacedResult.reason === 'temp-unavailable') ||
-        (!restoredResult.ok && restoredResult.reason === 'temp-unavailable');
-      const inventoryNote = tempFailed
-        ? 'Could not prepare a private temporary copy to list Workspaces and Users; inspect the kept directory manually before removing it.'
-        : !replacedResult.ok
-          ? 'Could not read the replaced deployment to list its Workspaces and Users; inspect the kept directory manually before removing it.'
-          : 'Could not read the restored deployment to compare Workspaces and Users; inspect the kept directory manually before removing it.';
+    if (!replacedListing || !restoredListing) {
       return {
         path: replacedRoot,
         sizeBytes,
         removeCommand,
         inventoryStatus: 'unreadable',
-        inventoryNote,
+        inventoryNote: UNREADABLE_REPLACED_INVENTORY_NOTE,
         workspacesOnlyInReplaced: [],
         usersOnlyInReplaced: [],
       };
     }
-    const restoredWorkspaceIds = new Set(restoredResult.workspaces.map((entry) => entry.id));
-    const restoredUserIds = new Set(restoredResult.users.map((entry) => entry.id));
+    const restoredWorkspaceIds = new Set(restoredListing.workspaces.map((entry) => entry.id));
+    const restoredUserIds = new Set(restoredListing.users.map((entry) => entry.id));
     return {
       path: replacedRoot,
       sizeBytes,
       removeCommand,
       inventoryStatus: 'listed',
       inventoryNote: null,
-      workspacesOnlyInReplaced: replacedResult.workspaces.filter(
+      workspacesOnlyInReplaced: replacedListing.workspaces.filter(
         (entry) => !restoredWorkspaceIds.has(entry.id)
       ),
-      usersOnlyInReplaced: replacedResult.users.filter((entry) => !restoredUserIds.has(entry.id)),
+      usersOnlyInReplaced: replacedListing.users.filter((entry) => !restoredUserIds.has(entry.id)),
     };
   } catch {
     return {
@@ -558,8 +557,7 @@ async function buildReplacedDataRootInfo(
       sizeBytes,
       removeCommand,
       inventoryStatus: 'unreadable',
-      inventoryNote:
-        'Could not list Workspaces and Users after restore; inspect the kept directory manually before removing it.',
+      inventoryNote: UNREADABLE_REPLACED_INVENTORY_NOTE,
       workspacesOnlyInReplaced: [],
       usersOnlyInReplaced: [],
     };
