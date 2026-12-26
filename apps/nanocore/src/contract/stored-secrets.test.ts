@@ -197,7 +197,7 @@ describe('a stored secret', () => {
     await expectUsable(grantId, secret);
   });
 
-  it('is managed by an administrator only', async () => {
+  it('keeps Server Vault administration and lock with an administrator', async () => {
     // A-POL-60
     const { referenceId, secret } = await storeSecret();
     const grantId = await grant(referenceId);
@@ -211,18 +211,27 @@ describe('a stored secret', () => {
         ['vault.server-mcp-grant-revoke', { grantId }],
         ['vault.server-mcp-reference-list', {}],
         ['vault.server-mcp-grant-list', {}],
-        ['vault.secret-create', { workspaceId, secretKind: 'api-key', material: newSecret() }],
         ['vault.lock', {}],
       ] as const) {
         const reply = await core.call(operation, input, caller);
         expect([401, 403], `${operation}: ${reply.raw}`).toContain(reply.status);
       }
+    for (const caller of [owner.session, member.session]) {
+      const created = ok(
+        await core.call(
+          'vault.secret-create',
+          { workspaceId, secretKind: 'api-key', material: newSecret() },
+          caller
+        )
+      );
+      expect(created.referenceId).toEqual(expect.any(String));
+    }
     await expectUsable(grantId, secret);
   });
 
-  it('rebinds an unbound Workspace reference for an administrator only', async () => {
+  it('lets an active member rebind an unbound Workspace reference', async () => {
     // A-POL-60
-    const { administrator, owner, member } = team;
+    const { administrator, owner, member, outsider } = team;
     const createdWorkspace = ok(
       await core.call('workspace.create', { name: 'Rebind check' }, owner.session)
     );
@@ -261,16 +270,16 @@ describe('a stored secret', () => {
       'unbound'
     );
 
-    const memberReply = await core.call(
+    const outsiderReply = await core.call(
       'vault.reference-rebind',
       {
         workspaceId,
         referenceId,
         materialBase64: Buffer.from(newSecret()).toString('base64'),
       },
-      member.session
+      outsider.session
     );
-    expect(memberReply.status, memberReply.raw).toBe(403);
+    expect(outsiderReply.status, outsiderReply.raw).toBe(403);
     const afterRefusal = ok(
       await core.call('vault.reference-list', { workspaceId }, administrator.session)
     ) as { items: { referenceId: string; status: string }[] };
@@ -278,7 +287,7 @@ describe('a stored secret', () => {
       'unbound'
     );
 
-    const adminRebound = ok(
+    const memberRebound = ok(
       await core.call(
         'vault.reference-rebind',
         {
@@ -286,14 +295,14 @@ describe('a stored secret', () => {
           referenceId,
           materialBase64: Buffer.from(newSecret()).toString('base64'),
         },
-        administrator.session
+        member.session
       )
     );
-    expect(adminRebound.status).toBe('active');
-    const afterAdmin = ok(
+    expect(memberRebound.status).toBe('active');
+    const afterMember = ok(
       await core.call('vault.reference-list', { workspaceId }, administrator.session)
     ) as { items: { referenceId: string; status: string }[] };
-    expect(afterAdmin.items.find((entry) => entry.referenceId === referenceId)?.status).toBe(
+    expect(afterMember.items.find((entry) => entry.referenceId === referenceId)?.status).toBe(
       'active'
     );
   });
@@ -350,32 +359,65 @@ describe('a stored secret', () => {
       )
     );
 
-    // Plain member (who also owns memberOwnedWs) and outsider (who owns outsiderOwnedWs) cannot withdraw or administer Workspace secrets.
-    for (const caller of [member.session, outsider.session]) {
-      for (const [operation, input] of [
-        ['vault.secret-create', { workspaceId, secretKind: 'api-key', material: newSecret() }],
-        [
-          'vault.secret-rotate',
-          { workspaceId, referenceId: secretForOwner.referenceId, material: newSecret() },
-        ],
-        [
-          'vault.grant-create',
-          { workspaceId, referenceId: secretForOwner.referenceId, injectionPath: 'gateway-only' },
-        ],
-        [
-          'vault.grant-narrow',
-          {
-            workspaceId,
-            grantId: grantForOwner.grantId,
-            constraints: { targetCapabilityId: 'mcp.list-tools' },
-          },
-        ],
-        ['vault.grant-revoke', { workspaceId, grantId: grantForOwner.grantId }],
-        ['vault.secret-revoke', { workspaceId, referenceId: secretForOwner.referenceId }],
-      ] as const) {
-        const reply = await core.call(operation, input, caller);
-        expect(reply.status, `${operation}: ${reply.raw}`).toBe(403);
-      }
+    // The owner of another Workspace cannot administer this Workspace vault.
+    for (const [operation, input] of [
+      ['vault.secret-create', { workspaceId, secretKind: 'api-key', material: newSecret() }],
+      [
+        'vault.secret-rotate',
+        { workspaceId, referenceId: secretForOwner.referenceId, material: newSecret() },
+      ],
+      [
+        'vault.grant-create',
+        { workspaceId, referenceId: secretForOwner.referenceId, injectionPath: 'gateway-only' },
+      ],
+      [
+        'vault.grant-narrow',
+        {
+          workspaceId,
+          grantId: grantForOwner.grantId,
+          constraints: { targetCapabilityId: 'mcp.list-tools' },
+        },
+      ],
+      ['vault.grant-revoke', { workspaceId, grantId: grantForOwner.grantId }],
+      ['vault.secret-revoke', { workspaceId, referenceId: secretForOwner.referenceId }],
+    ] as const) {
+      const reply = await core.call(operation, input, outsider.session);
+      expect(reply.status, `${operation}: ${reply.raw}`).toBe(403);
+    }
+
+    // An active member may add and replace items, and still cannot approve grants or withdraw an item another person added.
+    ok(
+      await core.call(
+        'vault.secret-create',
+        { workspaceId, secretKind: 'api-key', material: newSecret() },
+        member.session
+      )
+    );
+    ok(
+      await core.call(
+        'vault.secret-rotate',
+        { workspaceId, referenceId: secretForOwner.referenceId, material: newSecret() },
+        member.session
+      )
+    );
+    for (const [operation, input] of [
+      [
+        'vault.grant-create',
+        { workspaceId, referenceId: secretForOwner.referenceId, injectionPath: 'gateway-only' },
+      ],
+      [
+        'vault.grant-narrow',
+        {
+          workspaceId,
+          grantId: grantForOwner.grantId,
+          constraints: { targetCapabilityId: 'mcp.list-tools' },
+        },
+      ],
+      ['vault.grant-revoke', { workspaceId, grantId: grantForOwner.grantId }],
+      ['vault.secret-revoke', { workspaceId, referenceId: secretForOwner.referenceId }],
+    ] as const) {
+      const reply = await core.call(operation, input, member.session);
+      expect(reply.status, `${operation}: ${reply.raw}`).toBe(403);
     }
 
     // Plain member loses nothing readable or personal: lists and own login inventory stay available.
@@ -386,13 +428,22 @@ describe('a stored secret', () => {
     expect((await core.call('vault.use-list', { workspaceId }, member.session)).status).toBe(200);
     expect((await core.call('vault.login-list', {}, member.session)).status).toBe(200);
 
-    // Workspace owner cannot create, rotate, grant, or narrow Workspace secrets (admin-only).
-    for (const [operation, input] of [
-      ['vault.secret-create', { workspaceId, secretKind: 'api-key', material: newSecret() }],
-      [
+    // The Workspace owner may add and replace items, and still cannot approve grants.
+    ok(
+      await core.call(
+        'vault.secret-create',
+        { workspaceId, secretKind: 'api-key', material: newSecret() },
+        owner.session
+      )
+    );
+    ok(
+      await core.call(
         'vault.secret-rotate',
         { workspaceId, referenceId: secretForOwner.referenceId, material: newSecret() },
-      ],
+        owner.session
+      )
+    );
+    for (const [operation, input] of [
       [
         'vault.grant-create',
         { workspaceId, referenceId: secretForOwner.referenceId, injectionPath: 'gateway-only' },
