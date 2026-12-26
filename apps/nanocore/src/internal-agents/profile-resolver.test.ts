@@ -174,17 +174,18 @@ describe('internal role profile resolution', () => {
     });
     expect(kmFallback?.logicalModel.id).toBe('core');
 
-    // A server-authored defaultLogicalModelId ('flash') with no profile is an operator choice -> stays refused.
-    expect(
-      resolveInternalRoleProfile({
-        roleId: 'goal-orchestrator',
-        workspaceId: wsId,
-        gatewayConfig: shippedGateway,
-        providerRegistry: coreOnlyProviders,
-        providerCredentialConfigured: connected,
-        profilesConfig: { schemaVersion: 1, defaultLogicalModelId: 'flash', profiles: [] },
-      })
-    ).toBeNull();
+    // A server-authored defaultLogicalModelId ('flash') with no profile is an operator choice:
+    // it stays on empty `flash` and never silently switches to `core`.
+    const serverAuthoredDefault = resolveInternalRoleProfile({
+      roleId: 'goal-orchestrator',
+      workspaceId: wsId,
+      gatewayConfig: shippedGateway,
+      providerRegistry: coreOnlyProviders,
+      providerCredentialConfigured: connected,
+      profilesConfig: { schemaVersion: 1, defaultLogicalModelId: 'flash', profiles: [] },
+    });
+    expect(serverAuthoredDefault?.logicalModel.id).toBe('flash');
+    expect(serverAuthoredDefault?.logicalModel.routes).toEqual([]);
 
     // A server-authored sole Assistant profile (`operator-only`) preferring `flash` with `core` compatible
     // never silently switches to `core`.
