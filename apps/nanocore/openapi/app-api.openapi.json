@@ -3129,8 +3129,11 @@
         "tags": [
           "vault"
         ],
-        "summary": "Emergency withdrawal of a Workspace secret and its dependent grants. Stops every Worker that has or may have the value and reports stopped and remaining holders. Signed-in human session only.",
+        "summary": "Emergency withdrawal of a Workspace secret and its dependent grants. Stops every Worker that has or may have the value and reports stopped and remaining holders. Needs a signed-in person or an administrator Token with the operations delegation.",
         "security": [
+          {
+            "bearerAuth": []
+          },
           {
             "sessionCookie": []
           }
@@ -3147,7 +3150,7 @@
         },
         "responses": {
           "200": {
-            "description": "Emergency withdrawal of a Workspace secret and its dependent grants. Stops every Worker that has or may have the value and reports stopped and remaining holders. Signed-in human session only.",
+            "description": "Emergency withdrawal of a Workspace secret and its dependent grants. Stops every Worker that has or may have the value and reports stopped and remaining holders. Needs a signed-in person or an administrator Token with the operations delegation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -200923,5 +200926,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:bbd7a7b614e7d1b07ac1a57f97645f72810930f6079e4d68fcb430a319a07f8b"
+  "x-openkit-source-digest": "sha256:c30ba28dc59a1f069ea9ca7f1c2991707881a4a050a7ed74de9ad64dd8d9df76"
 }

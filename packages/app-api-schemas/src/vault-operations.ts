@@ -433,7 +433,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
   'vault.secret-emergency-revoke': {
     stability: 'release-coupled',
     description:
-      'Emergency withdrawal of a Workspace secret and its dependent grants. Stops every Worker that has or may have the value and reports stopped and remaining holders. Signed-in human session only.',
+      'Emergency withdrawal of a Workspace secret and its dependent grants. Stops every Worker that has or may have the value and reports stopped and remaining holders. Needs a signed-in person or an administrator Token with the operations delegation.',
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
@@ -441,7 +441,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
       .object({ workspaceId: WorkspaceIdSchema, referenceId: VaultReferenceIdSchema })
       .strict(),
     outputSchema: EmergencyRevokeWorkspaceVaultSecretResponseSchema,
-    credentials: ['local-user', 'user-session'],
+    credentials: ['local-user', 'user-session', 'deployment-administrator'],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
     policyOperation: 'vault.withdraw',

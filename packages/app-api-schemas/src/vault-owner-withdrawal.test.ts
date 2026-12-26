@@ -83,11 +83,9 @@ describe('User owner grant withdrawal contract', () => {
       });
     expect(OPERATION_DEFINITIONS['vault.secret-emergency-revoke']).toMatchObject({
       mutating: true,
-      credentials: ['local-user', 'user-session'],
+      credentials: ['local-user', 'user-session', 'deployment-administrator'],
     });
-    expect(operationMcpEligible(OPERATION_DEFINITIONS['vault.secret-emergency-revoke'])).toBe(
-      false
-    );
+    expect(operationMcpEligible(OPERATION_DEFINITIONS['vault.secret-emergency-revoke'])).toBe(true);
     expect(OPERATION_DEFINITIONS['vault.withdrawal-preview'].mutating).toBe(false);
     const previewInput = OPERATION_DEFINITIONS['vault.withdrawal-preview'].inputSchema;
     const workspaceId = allocateEntityId('ws');
