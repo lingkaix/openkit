@@ -130,9 +130,23 @@ export class ChannelFiles {
     }
   }
 
-  configure(next: Configuration) {
+  configure(next: Configuration, now = Date.now()) {
     const config = ConfigurationSchema.parse(next);
     if (config.set !== this.header.set) throw new Error('Channel configuration set changed');
+    const accounts = new Map(config.connections.map((c) => [c.id, c.account]));
+    const changed = new Set(
+      this.config.connections.filter((c) => accounts.get(c.id) !== c.account).map((c) => c.id)
+    );
+    // Close before publishing: a repeat after restart must not recreate a reply for a different account.
+    if (changed.size) {
+      const at = new Date(now).toISOString();
+      for (const { receipt, settlement } of this.history.inputs.values()) {
+        if (settlement || receipt.do !== 'fixed' || now - Date.parse(receipt.at) > 300_000)
+          continue;
+        if (changed.has(receipt.in.slice(0, receipt.in.indexOf('/'))))
+          this.append({ in: receipt.in, state: 'refused', at });
+      }
+    }
     this.commit(() => {
       ensureCanonicalDirectory(this.directory);
       const first = !lstatSync(this.configPath, { throwIfNoEntry: false });

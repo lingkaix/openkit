@@ -155,15 +155,24 @@ export class Sessions {
     if (!connection) throw new Error('Channel session has no connection');
     if (connection.account === account) return;
     this.closeUnreported(session, now);
-    this.files.configure({
-      ...config,
-      connections: config.connections.map((c) => (c.id === id ? { ...c, account } : c)),
-      channels: config.channels.map((c) =>
-        c.connection === id
-          ? { ...c, binding: randomUUID(), outside: null, state: 'waiting', since: timestamp(now) }
-          : c
-      ),
-    });
+    this.files.configure(
+      {
+        ...config,
+        connections: config.connections.map((c) => (c.id === id ? { ...c, account } : c)),
+        channels: config.channels.map((c) =>
+          c.connection === id
+            ? {
+                ...c,
+                binding: randomUUID(),
+                outside: null,
+                state: 'waiting',
+                since: timestamp(now),
+              }
+            : c
+        ),
+      },
+      now
+    );
   }
 
   poll(connection: string, params: Params<'next'>, now: number): Session | ChannelError {

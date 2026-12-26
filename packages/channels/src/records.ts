@@ -150,6 +150,7 @@ export const HistoryEntrySchema = z.union([
     at,
   }),
   z.strictObject({ in: incoming, state: z.literal('started'), answer: id, at }),
+  // For a fixed input, refused means no reply is owed; it says nothing about any send outcome.
   z.strictObject({ in: incoming, state: z.enum(['refused', 'unknown']), at }),
   z.strictObject({
     out,

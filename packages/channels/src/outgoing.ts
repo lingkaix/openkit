@@ -43,6 +43,24 @@ export class Outgoing {
     this.waiting.delete(JSON.stringify([channel, item]));
   }
 
+  /** The queue can outlive a change of account. Re-read the original receipt after the claim. */
+  private closedReply(item: string, now: number): boolean {
+    const input = this.files.history.inputs.get(item);
+    if (!input) return false;
+    const { receipt, settlement } = input;
+    if (!item.startsWith(`${this.connection}/`)) return true;
+    if (receipt.do === 'fixed')
+      return settlement !== undefined || now - Date.parse(receipt.at) > 300_000;
+    if (receipt.do !== 'work' || receipt.state !== 'arrived') return false;
+    return !this.files.configuration.channels.some(
+      (c) =>
+        c.connection === this.connection &&
+        c.id === receipt.channel &&
+        c.binding === receipt.binding &&
+        c.state === 'open'
+    );
+  }
+
   /** The caller has checked the outcome with Sessions.poll. Only Core may perform the final release. */
   async attempt(session: string, now: number, release: (claim: Claim) => Promise<Release>) {
     const current = this.sessions.current(this.connection, session, now);
@@ -72,7 +90,7 @@ export class Outgoing {
     this.checking = session;
     let decision: Release;
     try {
-      decision = await release(claim);
+      decision = this.closedReply(claim.for, now) ? 'refused' : await release(claim);
     } finally {
       if (this.checking === session) this.checking = undefined;
     }

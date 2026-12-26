@@ -10,6 +10,7 @@ import { channelList } from './channel-list.js';
 import { Confirmations } from './confirmation.js';
 import { ChannelFiles } from './files.js';
 import { Incoming } from './incoming.js';
+import { Outgoing } from './outgoing.js';
 import { programRequest } from './program-endpoint.js';
 import { parseProgramRequest } from './program-request.js';
 import type { Channel, Connection } from './records.js';
@@ -89,7 +90,7 @@ function setup(connection = bot) {
     if ('error' in parsed) throw new Error('Invalid test request');
     return programRequest('bot', parsed, now, { files, sessions, incoming, next });
   };
-  return { directory, files, sessions, submit, proofs, next, call };
+  return { directory, files, sessions, submit, proofs, incoming, next, call };
 }
 
 it('blocks input and polling in each new session until ready for the same account', async () => {
@@ -189,6 +190,36 @@ it('changes every binding of that connection before acknowledging a new account 
   expect(files.configuration).toEqual(restarted.configuration);
   await call({ method: 'message', params: message(session) });
   expect(submit).not.toHaveBeenCalled();
+});
+
+it('does not release a fixed reply to a new account or recover it from a repeat after restart', async () => {
+  const { directory, files, sessions, incoming, call } = setup();
+  const session = randomUUID();
+  const picture = { ...message(session), text: '' };
+  await call({ method: 'initialize', params: start(session) });
+  await call({ method: 'status', params: ready(session, 'first') });
+  await call({ method: 'message', params: picture });
+  const [key] = incoming.replies.keys();
+  if (!key) throw new Error('Expected a fixed reply');
+  const unclaimed = { ...picture, id: 'unclaimed' };
+  await call({ method: 'message', params: unclaimed });
+  expect(incoming.replies.size).toBe(2);
+  await incoming.receive('other', picture, now);
+  const queue = new Outgoing('bot', files, sessions);
+  queue.offer(key, null);
+  await call({ method: 'status', params: ready(session, 'second', 2) });
+  const release = vi.fn().mockResolvedValue('released');
+  expect(await queue.attempt(session, now + 1, release)).toBe(false);
+  expect(release).not.toHaveBeenCalled();
+  expect(files.history.attempts.get(key)?.[0]?.result?.state).toBe('withheld');
+  const reopened = new ChannelFiles(directory, now + 2);
+  const copy = new Incoming(reopened, new Confirmations(), async () => 1, vi.fn());
+  await copy.receive('bot', unclaimed, now + 2);
+  expect(copy.replies.size).toBe(0);
+  await copy.receive('bot', { ...picture, id: 'fresh' }, now + 3);
+  expect(copy.replies.size).toBe(1);
+  await copy.receive('other', picture, now + 4);
+  expect(copy.replies.size).toBe(2);
 });
 
 it('holds a poll across an account change without releasing the old destination', async () => {
