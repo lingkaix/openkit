@@ -8,6 +8,7 @@ import { readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import ts from 'typescript6';
 
 import { admit, readRepoFile } from './lib/repo-reader.mjs';
 
@@ -20,102 +21,80 @@ const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 
 const scriptPath = fileURLToPath(import.meta.url);
 
-/** Reads a quoted or template string that starts at `index`. */
-function readString(text, index) {
-  const quote = text[index];
-  if (quote !== "'" && quote !== '"' && quote !== '`') return null;
-  let value = '';
-  for (let i = index + 1; i < text.length; i += 1) {
-    if (text[i] === '\\') {
-      value += text[i + 1] ?? '';
-      i += 1;
-      continue;
-    }
-    if (text[i] === quote) return { value, end: i + 1 };
-    value += text[i];
+/** @param {string} path Test file path. */
+function scriptKind(path) {
+  if (path.endsWith('.tsx')) return ts.ScriptKind.TSX;
+  if (path.endsWith('.jsx')) return ts.ScriptKind.JSX;
+  if (path.endsWith('.ts') || path.endsWith('.mts') || path.endsWith('.cts')) {
+    return ts.ScriptKind.TS;
+  }
+  return ts.ScriptKind.JS;
+}
+
+/** True when `expr` is `it`, `test`, or a modifier such as `it.skip`, but not `it.each`. */
+function isTestCallee(expr) {
+  if (ts.isIdentifier(expr) && (expr.text === 'it' || expr.text === 'test')) return true;
+  return (
+    ts.isPropertyAccessExpression(expr) &&
+    ts.isIdentifier(expr.expression) &&
+    (expr.expression.text === 'it' || expr.expression.text === 'test') &&
+    expr.name.text !== 'each'
+  );
+}
+
+/** True when `expr` is `it.each` or `test.each`. */
+function isEachProperty(expr) {
+  return (
+    ts.isPropertyAccessExpression(expr) &&
+    ts.isIdentifier(expr.expression) &&
+    (expr.expression.text === 'it' || expr.expression.text === 'test') &&
+    expr.name.text === 'each'
+  );
+}
+
+/** True when `expr` is the table call or tagged table of `it.each` or `test.each`. */
+function isEachTable(expr) {
+  if (ts.isCallExpression(expr)) return isEachProperty(expr.expression);
+  if (ts.isTaggedTemplateExpression(expr)) return isEachProperty(expr.tag);
+  return false;
+}
+
+/**
+ * The source spelling of a case title. A template expression keeps `${...}` as written.
+ *
+ * @param {import('typescript6').Node | undefined} node Title argument.
+ * @param {import('typescript6').SourceFile} source Parsed file.
+ */
+function titleSpelling(node, source) {
+  if (!node) return null;
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
+  if (ts.isTemplateExpression(node)) {
+    const raw = node.getText(source);
+    return raw.startsWith('`') && raw.endsWith('`') ? raw.slice(1, -1) : raw;
   }
   return null;
 }
 
-/** Skips a balanced `(...)` or `` `...` `` that starts at `index`. */
-function skipGroup(text, index) {
-  const open = text[index];
-  if (open === '`') {
-    for (let i = index + 1; i < text.length; i += 1) {
-      if (text[i] === '\\') {
-        i += 1;
-        continue;
-      }
-      if (text[i] === '`') return i + 1;
-    }
-    return text.length;
-  }
-  if (open !== '(') return index;
-  let depth = 0;
-  for (let i = index; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === "'" || ch === '"' || ch === '`') {
-      const str = readString(text, i);
-      if (!str) return text.length;
-      i = str.end - 1;
-      continue;
-    }
-    if (ch === '(') depth += 1;
-    else if (ch === ')') {
-      depth -= 1;
-      if (depth === 0) return i + 1;
-    }
-  }
-  return text.length;
-}
-
-function skipWs(text, index) {
-  let i = index;
-  while (i < text.length && /\s/u.test(text[i])) i += 1;
-  return i;
-}
-
-/** Skips TypeScript type arguments that start at `index`. */
-function skipAngles(text, index) {
-  if (text[index] !== '<') return index;
-  let depth = 0;
-  for (let i = index; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === "'" || ch === '"' || ch === '`') {
-      const str = readString(text, i);
-      if (!str) return text.length;
-      i = str.end - 1;
-      continue;
-    }
-    if (ch === '<') depth += 1;
-    else if (ch === '>') {
-      depth -= 1;
-      if (depth === 0) return i + 1;
-    }
-  }
-  return text.length;
-}
-
-/** Collects the titles of `it` and `test` calls, including `it.each`. */
-export function testTitles(source) {
+/**
+ * Collects the titles of `it` and `test` calls, including `it.each`.
+ *
+ * @param {string} text Test file source.
+ * @param {string} [path] File path, used only to choose the parser kind.
+ */
+export function testTitles(text, path = 'file.ts') {
   const titles = new Set();
-  const start = /\b(?:it|test)(?:\.[A-Za-z_$][\w$]*)*/gu;
-  for (const match of source.matchAll(start)) {
-    let i = skipWs(source, match.index + match[0].length);
-    if (source[i] === '<') i = skipWs(source, skipAngles(source, i));
-    // `it.each(...)` and `it.each\`...\`` take the table first; the title is the next call.
-    if (source[i] === '`') i = skipWs(source, skipGroup(source, i));
-    else if (source[i] === '(') {
-      const after = skipWs(source, i + 1);
-      if (source[after] !== "'" && source[after] !== '"' && source[after] !== '`') {
-        i = skipWs(source, skipGroup(source, i));
-      }
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
+  const visit = (node) => {
+    if (
+      ts.isCallExpression(node) &&
+      (isTestCallee(node.expression) || isEachTable(node.expression))
+    ) {
+      const title = titleSpelling(node.arguments[0], source);
+      if (title !== null) titles.add(title);
     }
-    if (source[i] !== '(') continue;
-    i = skipWs(source, i + 1);
-    const title = readString(source, i);
-    if (title) titles.add(title.value);
-  }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
   return titles;
 }
 
@@ -165,7 +144,7 @@ export function findings(repoRoot) {
           continue;
         }
         if (!titlesOf.has(path)) {
-          titlesOf.set(path, testTitles(readRepoFile(repoRoot, path) ?? ''));
+          titlesOf.set(path, testTitles(readRepoFile(repoRoot, path) ?? '', path));
         }
         const titles = titlesOf.get(path);
         for (const title of cases) {

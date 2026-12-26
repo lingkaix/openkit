@@ -59,6 +59,20 @@ test('a missing test file fails', () => {
   assert.match(result.stderr, /missing test file apps\/nanocore\/src\/storage\/gone\.test\.ts/);
 });
 
+test('a commented-out case does not count as a named test', () => {
+  const result = check({
+    'docs/core/storage.md':
+      '- A store MUST stay. (`A-STO-1`; tier 1; enforced by: `apps/nanocore/src/storage/one.test.ts` case "keeps the store", review)\n',
+    'apps/nanocore/src/storage/one.test.ts':
+      "// it('keeps the store', () => {});\nit('other case', () => {});\n",
+  });
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stderr,
+    /missing test case apps\/nanocore\/src\/storage\/one\.test\.ts "keeps the store"/
+  );
+});
+
 test('namedTests reads quoted cases after each test path', () => {
   assert.deepEqual(
     namedTests(
@@ -73,7 +87,30 @@ test('namedTests reads quoted cases after each test path', () => {
 
 test('testTitles reads it, test and it.each', () => {
   const titles = testTitles(
-    "it('plain', () => {});\ntest(\"node\", () => {});\nit.each(['x'])(\n  'holds %s',\n  () => {}\n);\nit.each<[string]>([['x']])('typed %s', () => {});\n"
+    [
+      "it('plain', () => {});",
+      'test("node", () => {});',
+      "it.each(['x'])(",
+      "  'holds %s',",
+      '  () => {}',
+      ');',
+      "it.each<[string]>([['x']])('typed %s', () => {});",
+      'it(`keeps ${' + 'name} as written`, () => {});',
+      '',
+    ].join('\n')
   );
-  assert.deepEqual([...titles].sort(), ['holds %s', 'node', 'plain', 'typed %s']);
+  assert.deepEqual([...titles].sort(), [
+    'holds %s',
+    'keeps ${' + 'name} as written',
+    'node',
+    'plain',
+    'typed %s',
+  ]);
+});
+
+test('testTitles ignores comments, strings and non-test calls', () => {
+  const titles = testTitles(
+    "// it('retired', () => {});\nconst note = \"it('retired', () => {})\";\n/yes/.test('retired');\n"
+  );
+  assert.deepEqual([...titles], []);
 });
