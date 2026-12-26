@@ -23,6 +23,11 @@ import {
   type WorkerSeed,
   type WorkerTask,
 } from '../test-support/outside-host.js';
+import {
+  countOpenSandboxes,
+  openWorkersWithSecrets,
+  SECRET_FILE,
+} from '../test-support/worker-secret.js';
 
 const READ_AND_WORK_ACTIONS = ['thread.read', 'workspace.write', 'network.egress', 'vault.use'];
 const AGENT_ACTIONS = ['thread.read', 'workspace.write', 'network.egress', 'vault.use'];
@@ -373,6 +378,86 @@ describe('a Turn starts under the current Policy', () => {
       .toBe(0);
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     expect(host.turns).toHaveLength(1);
+    expect(host.failure).toBeUndefined();
+  }, 120_000);
+
+  it('releases the Sandbox, lease, and secret files on a refusal right before launch, and lets the next Turn start', async () => {
+    // A-POL-67, A-POL-104
+    const secretMaterial = 'runtime-secret-file-value-7c31';
+    const { core, host } = await openWorkersWithSecrets(seed, [
+      {
+        id: 'github-token',
+        material: secretMaterial,
+        way: { visibility: 'runtime-file', targetPath: SECRET_FILE },
+      },
+    ]);
+    const { workspaceId, owner, member, administrator } = seed.team;
+    const threadId = await createSharedThread(
+      core,
+      workspaceId,
+      'Post-placement cleanup',
+      member.session
+    );
+
+    let restrictedAtBaseline = false;
+    host.beforeChecks = async (mode) => {
+      if (mode !== 'baseline' || restrictedAtBaseline) return;
+      restrictedAtBaseline = true;
+      await restrictThread(core, workspaceId, owner, {
+        target: threadId,
+        readers: [owner, member],
+        actions: READ_AND_WORK_ACTIONS,
+        agent: { agentId: WORKER_AGENT, actions: AGENT_ACTIONS },
+      });
+    };
+
+    const refusedTask = await queueDirectTurn(core, workspaceId, threadId, member.session);
+    const endedRefused = await endOfTask(core, host, refusedTask, owner);
+
+    expect(restrictedAtBaseline).toBe(true);
+    expect(host.turns).toHaveLength(0);
+    expect(host.commands.map(({ operation }) => operation)).toContain('session.open');
+    expect(host.commands.map(({ operation }) => operation)).toContain('session.close');
+    expect(host.commands.map(({ operation }) => operation)).not.toContain('turn.start');
+    const receipts = ok(
+      await core.call('vault.injection-receipt-list', { workspaceId }, owner.session)
+    ).items as readonly { status?: string }[];
+    expect(receipts.length).toBeGreaterThanOrEqual(1);
+    assertPlainPolicyRefusal(endedRefused, ['boundary-', 'reader-', 'agent-', threadId]);
+
+    await expect.poll(() => countOpenSandboxes(core, seed), { timeout: 30_000 }).toBe(0);
+    const cleanup = ok(await core.call('administration.cleanup-read', {}, administrator.session))
+      .items as readonly { source?: string }[];
+    const heldPlaceOrLease = cleanup.filter(({ source }) =>
+      ['sandbox-runtime', 'execution-attempt', 'backend-session', 'harness-handle'].includes(
+        source ?? ''
+      )
+    );
+    expect(heldPlaceOrLease).toHaveLength(0);
+    expect(
+      host.desiredObjects.filter(({ kind, want }) => kind === 'sandbox' && want === 'run')
+    ).toHaveLength(0);
+    expect(
+      host.desiredObjects.some(({ kind, want }) => kind === 'sandbox' && want === 'absent')
+    ).toBe(true);
+    expect(host.failure).toBeUndefined();
+
+    await restrictThread(core, workspaceId, owner, {
+      target: threadId,
+      readers: [owner, member],
+      actions: [...READ_AND_WORK_ACTIONS, 'turn.run'],
+      agent: { agentId: WORKER_AGENT, actions: AGENT_ACTIONS },
+    });
+    const nextTask = await queueDirectTurn(
+      core,
+      workspaceId,
+      threadId,
+      member.session,
+      'Run after cleanup.'
+    );
+    expect((await endOfTask(core, host, nextTask, owner)).status).toBe('completed');
+    expect(host.turns.map(({ lineage }) => lineage.turnId)).toEqual([nextTask.turnId]);
+    expect(host.turns[0]?.place.secretFiles.get(SECRET_FILE)).toBe(secretMaterial);
     expect(host.failure).toBeUndefined();
   }, 120_000);
 });

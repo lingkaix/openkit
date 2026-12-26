@@ -55,8 +55,6 @@ afterAll(async () => {
 async function setupSeededRunner(options: {
   readonly readWorkspacePolicyCount: () => number;
   readonly hideWorkspacePolicy: () => boolean;
-  readonly budgetMs: number;
-  readonly intervalMs: number;
 }) {
   seed.needHost();
   const dataRoot = await copyRoot(seed.team.dataRoot);
@@ -194,10 +192,6 @@ async function setupSeededRunner(options: {
     },
     broker,
     vault: {} as never,
-    launchAuthorityRetry: {
-      intervalMs: options.intervalMs,
-      budgetMs: options.budgetMs,
-    },
     shutdown: shutdown.signal,
   });
 
@@ -294,13 +288,11 @@ describe('a Turn waits and retries when launch authority facts are unreadable', 
         hiddenReads += 1;
         return hiddenReads;
       },
-      intervalMs: 25,
-      budgetMs: 2_000,
     });
 
     try {
       const turn = await ctx.enqueueTurn('Temporary unreadable facts');
-      await expect.poll(() => hiddenReads, { timeout: 3_000 }).toBeGreaterThanOrEqual(2);
+      await expect.poll(() => hiddenReads, { timeout: 5_000 }).toBeGreaterThanOrEqual(2);
       expect(ctx.inspectImageSpy).not.toHaveBeenCalled();
       const waitingMeta = await getTurnMetadata(ctx.scope, turn.turnId);
       expect(waitingMeta?.status).toBe('pending');
@@ -323,15 +315,13 @@ describe('a Turn waits and retries when launch authority facts are unreadable', 
         hiddenReads += 1;
         return hiddenReads;
       },
-      intervalMs: 20,
-      budgetMs: 120,
     });
 
     try {
       const first = await ctx.enqueueTurn('Persistent unreadable facts');
       await expect
         .poll(async () => (await getTurnMetadata(ctx.scope, first.turnId))?.status, {
-          timeout: 5_000,
+          timeout: 25_000,
         })
         .toBe('failed');
       expect(hiddenReads).toBeGreaterThanOrEqual(2);
@@ -346,5 +336,5 @@ describe('a Turn waits and retries when launch authority facts are unreadable', 
     } finally {
       await ctx.close();
     }
-  });
+  }, 45_000);
 });

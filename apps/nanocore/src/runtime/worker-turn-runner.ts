@@ -211,8 +211,11 @@ function createDeferred<T>(): {
 
 const DEFAULT_SUPPORTED_FEATURES = ['turn.steer'] as const;
 const SLOT_POLL_INTERVAL_MS = 100;
-const LAUNCH_AUTHORITY_RETRY_INTERVAL_MS = 1_000;
-const LAUNCH_AUTHORITY_RETRY_BUDGET_MS = 30_000;
+const LAUNCH_AUTHORITY_RETRY_INTERVAL_MS = 500;
+/** How long a waiting Turn retries unreadable authority facts before holding a Host place. */
+const BEFORE_PLACE_AUTHORITY_RETRY_BUDGET_MS = 15_000;
+/** Short fixed bound for retrying unreadable authority facts while a Host place or Sandbox is held. */
+const HELD_PLACE_AUTHORITY_RETRY_BUDGET_MS = 3_000;
 const HOST_END_TEXT = { replaced: 'The Host restarted', lost: 'The Host was lost' } as const;
 const RECONCILE_RETRY_MS = 200;
 const SESSION_CLOSE_TIMEOUT_MS = 3_000;
@@ -480,10 +483,6 @@ export function createWorkerTurnRunner(deps: {
   readonly broker: WorkerHarnessBroker;
   readonly vault: CoreServices['vault'];
   readonly automationStore?: AutomationStore | undefined;
-  readonly launchAuthorityRetry?: {
-    readonly intervalMs?: number | undefined;
-    readonly budgetMs?: number | undefined;
-  };
   readonly shutdown: AbortSignal;
 }): WorkerTurnRunner {
   const {
@@ -495,13 +494,8 @@ export function createWorkerTurnRunner(deps: {
     broker,
     vault,
     automationStore,
-    launchAuthorityRetry,
     shutdown,
   } = deps;
-  const launchAuthorityRetryIntervalMs =
-    launchAuthorityRetry?.intervalMs ?? LAUNCH_AUTHORITY_RETRY_INTERVAL_MS;
-  const launchAuthorityRetryBudgetMs =
-    launchAuthorityRetry?.budgetMs ?? LAUNCH_AUTHORITY_RETRY_BUDGET_MS;
   const workerFiles = createWorkerFiles(dataRoot, COLLECT_MS);
 
   const queue: QueuedWorkerJob[] = [];
@@ -1710,14 +1704,15 @@ export function createWorkerTurnRunner(deps: {
      * retried until they recover, the Turn is stopped, or the retry bound expires.
      */
     async function awaitLaunchPermission(
-      signal: AbortSignal
+      signal: AbortSignal,
+      budgetMs: number
     ): Promise<
       | { readonly kind: 'allowed' }
       | { readonly kind: 'refused'; readonly refusal: LaunchRefusal }
       | { readonly kind: 'unavailable' }
       | { readonly kind: 'stopped' }
     > {
-      const deadline = deadlineFromTimeoutMs(launchAuthorityRetryBudgetMs);
+      const deadline = deadlineFromTimeoutMs(budgetMs);
       for (;;) {
         const result = await readLaunchPermission();
         if (shutdown.aborted || signal.aborted) return { kind: 'stopped' };
@@ -1732,7 +1727,7 @@ export function createWorkerTurnRunner(deps: {
           });
           return { kind: 'unavailable' };
         }
-        await delay(Math.min(launchAuthorityRetryIntervalMs, leftMs), signal);
+        await delay(Math.min(LAUNCH_AUTHORITY_RETRY_INTERVAL_MS, leftMs), signal);
         if (shutdown.aborted || signal.aborted) return { kind: 'stopped' };
         if (await hasTurnEnded()) return { kind: 'stopped' };
       }
@@ -1740,7 +1735,10 @@ export function createWorkerTurnRunner(deps: {
 
     /** Ends a job that holds nothing yet, when what admitted its Turn does not allow it any more. */
     async function closeIfRefused(): Promise<boolean> {
-      const permission = await awaitLaunchPermission(untilStopped);
+      const permission = await awaitLaunchPermission(
+        untilStopped,
+        BEFORE_PLACE_AUTHORITY_RETRY_BUDGET_MS
+      );
       if (shutdown.aborted) {
         job.queueWait.finish('unknown');
         return true;
@@ -1791,7 +1789,10 @@ export function createWorkerTurnRunner(deps: {
 
     /** Throws a clean refusal or unavailability error once the job holds a Sandbox reservation. */
     async function requireLaunchAllowed(): Promise<void> {
-      const permission = await awaitLaunchPermission(placementController.signal);
+      const permission = await awaitLaunchPermission(
+        placementController.signal,
+        HELD_PLACE_AUTHORITY_RETRY_BUDGET_MS
+      );
       if (permission.kind === 'allowed') return;
       if (permission.kind === 'stopped') {
         if (shutdown.aborted) return;
@@ -2223,7 +2224,6 @@ export function createWorkerTurnRunner(deps: {
     }
 
     if (await closeIfTurnAlreadyEnded()) return;
-    if (await closeIfRefused()) return;
 
     // 5. Begin checkpoint + reserve Volume and Sandbox(Allocating) atomically in nanohost.sqlite.
     await beginWorkerCheckpointOffMain(dataRoot, {
@@ -2498,7 +2498,6 @@ export function createWorkerTurnRunner(deps: {
       // the job holds a reservation, so a stop takes the way of every other end, which gives it back.
       if (await hasTurnEnded())
         throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
-      await requireLaunchAllowed();
 
       // Durably record backend materialization BEFORE any Host Sandbox effect (A1: never swallow).
       await mutateWorkerBackendSessionOffMain(dataRoot, {
@@ -2817,7 +2816,6 @@ export function createWorkerTurnRunner(deps: {
         assertSameSource(source, await readSource());
         // The secret files are there before the program starts. Opening the session gives the Worker its
         // other secrets and starts its program.
-        await requireLaunchAllowed();
         requireNoPause();
         await workerSecrets.deliverFiles(
           sendSecretFile(placementController.signal, placementDeadlineAt)
