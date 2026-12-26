@@ -36,7 +36,7 @@ export function createEnvironmentOperationImplementations(dependencies: {
       try {
         const scope = await recordsOf(input.workspaceId, context.caller, context.signal);
         const items = await listExportableAgentEnvironmentPackageSnapshotsOffMain(
-          scope,
+          { ...scope, turnId: input.turnId },
           context.signal
         );
         return { items };

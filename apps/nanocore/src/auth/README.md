@@ -41,6 +41,7 @@ A Token never does more than its person may do now, and every issuer before it m
 
 `identity-storage.ts` and `identity-tx.ts` run the reads and writes of identity in the storage worker. The files with `codecs` in their name describe what crosses to the worker; it never gets a password or a Token, only a hash. Each change is stored in one transaction with its Audit event.
 
+- The exchange in `../mcp-oauth.ts` uses the same Token transaction for a person's own client. It requires current membership in each selected Workspace and gives the client an integration identity.
 - `credential-operations.ts` lists, issues, rotates and withdraws credentials.
 - `user-lifecycle.ts` disables a person: the sessions and the Tokens end in the same transaction.
 - `bootstrap-*.ts` own the first setup. Core gives out a setup Token only while no person exists, and stores its hash. The Token works once and expires after a day; when it has expired unused, the next start gives out a new one. After the first setup only `admin-recovery.ts` can repair a lost administrator access. The first owner, their password and their first administrator Token are created in one transaction. The file with the setup Token is removed first, because a file and a transaction do not change together. When the answer is lost, Core shows no secret and does not try again.

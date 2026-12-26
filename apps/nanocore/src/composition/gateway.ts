@@ -46,8 +46,10 @@ import {
   resolveEnvSecretRef,
 } from '../providers/registry.js';
 import {
+  createProviderCredentialAuthorityChecker,
   createProviderCredentialConfigured,
   createVaultProviderCredentialResolver,
+  type ProviderCredentialAuthorityChecker,
 } from '../providers/vault-credential-resolver.js';
 import { isRouteOn } from '../route-exposure.js';
 import {
@@ -90,6 +92,7 @@ export interface GatewayModule extends CoreModule {
   readonly gatewayUsageTracker: GatewayUsageTracker;
   readonly providerSubscriptionAccountManager: ProviderSubscriptionAccountManager;
   readonly workerMcpGateway: WorkerMcpGateway;
+  readonly providerCredentialAuthority: ProviderCredentialAuthorityChecker;
   readonly providerCredentialConfigured: ProviderCredentialConfigured;
   readonly observeSupply: (snapshot?: RuntimeConfigSnapshot) => Promise<ObservedGatewaySupply>;
   readonly resolveGatewayProvider: RegistryGatewayProviderResolver;
@@ -114,6 +117,11 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
   const localAiSupervisor = createLocalAiSupervisor({ dataRoot });
   let codexResetTimer: NodeJS.Timeout | undefined;
 
+  const providerCredentialAuthority = createProviderCredentialAuthorityChecker({
+    coreDb: { dataRoot },
+    vaultBackend: () => vault.backend(),
+    fallback: (secretRef) => resolveEnvSecretRef(secretRef),
+  });
   const providerCredentialConfigured = createProviderCredentialConfigured({
     coreDb: { dataRoot },
     vaultBackend: () => vault.backend(),
@@ -264,11 +272,13 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
     gatewayUsageTracker,
     providerSubscriptionAccountManager,
     workerMcpGateway,
+    providerCredentialAuthority,
     providerCredentialConfigured,
     observeSupply,
     resolveGatewayProvider,
     nameNewThread: createThreadNames(services, {
       dispatcher,
+      providerCredentialAuthority,
       providerCredentialConfigured,
       providerSubscriptionAccountManager,
       resolveGatewayProvider,
@@ -383,6 +393,7 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
         coreDb: { dataRoot },
         isOn: () => isRouteOn(services.admission, 'POST /v1/responses'),
         serverWork: { dataRoot },
+        providerCredentialAuthority,
         providerCredentialConfigured,
         llmGatewayDispatcher: dispatcher,
         providerSubscriptionAccountManager,

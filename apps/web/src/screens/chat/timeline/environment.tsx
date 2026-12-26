@@ -1,10 +1,12 @@
 import type { ThreadDashboardResponse, TimelineRunEntry } from '@openkit/app-api-schemas';
 import { QueryClientContext } from '@tanstack/react-query';
 import { useContext } from 'react';
+import { Link } from 'react-router-dom';
 import { useOptionalCoreClient } from '../../../app/core-client';
 import { useThreadDashboard } from '../data';
+import { linkClass } from './BackLink';
 import { fillCopy, lintCopyText, timelineCopy } from './copy';
-import { formatAgeSeconds } from './time';
+import { hrefOf, resolve } from './resolve';
 
 type Usage = NonNullable<TimelineRunEntry['usage']>;
 type Fallback = NonNullable<TimelineRunEntry['fallback']>;
@@ -82,10 +84,6 @@ export function environmentLines(
   return lines;
 }
 
-const UNAVAILABLE = 'unavailable';
-
-type DashboardEnvironment = NonNullable<ThreadDashboardResponse['environment']>;
-
 /** A plain word. "running", a banned word, or an identifier is not shown. */
 function plainFact(value: string): string | null {
   const text = value.trim();
@@ -93,50 +91,17 @@ function plainFact(value: string): string | null {
   return text;
 }
 
-function observationLine(environment: DashboardEnvironment): string {
-  if (
-    environment.observationAvailability === 'restricted' ||
-    environment.observationAvailability === 'unavailable'
-  ) {
-    return UNAVAILABLE;
-  }
-  const observation = environment.observation;
-  if (!observation) return UNAVAILABLE;
-  const phase = plainFact(observation.phase);
-  if (!phase) return UNAVAILABLE;
-  const outcome = plainFact(observation.outcome);
-  const placement =
-    observation.placement === 'local' || observation.placement === 'remote'
-      ? observation.placement
-      : null;
-  const extra = [outcome, placement].filter((part): part is string => part != null);
-  const lead = `${phase} ${formatAgeSeconds(observation.ageSeconds)}`;
-  return extra.length > 0 ? `${lead} · ${extra.join(' · ')}` : lead;
-}
-
-function modelLine(environment: DashboardEnvironment): string {
-  if (!environment.model) return UNAVAILABLE;
-  return plainFact(environment.model.id) ?? UNAVAILABLE;
-}
-
-/**
- * Observation and model for this run only.
- * The dashboard sample belongs to its current run. Any other run stays unavailable.
- */
-export function currentRunFactLines(
+/** The model that this run was admitted with. The dashboard tells it for its current run only. */
+export function currentRunModel(
   turnId: string,
   dashboard: ThreadDashboardResponse | undefined
-): readonly string[] {
-  const currentId = dashboard?.turns[0]?.id ?? null;
-  const environment =
-    currentId === turnId && dashboard?.environment?.visibility === 'available'
-      ? dashboard.environment
-      : null;
-  if (!environment) return [UNAVAILABLE, UNAVAILABLE];
-  return [observationLine(environment), modelLine(environment)];
+): string | null {
+  const environment = dashboard?.turns[0]?.id === turnId ? dashboard.environment : null;
+  if (environment?.visibility !== 'available' || !environment.model) return null;
+  return plainFact(environment.model.id);
 }
 
-function CurrentRunFacts({
+function CurrentRunModel({
   turnId,
   workspaceId,
   threadId,
@@ -150,17 +115,26 @@ function CurrentRunFacts({
   const dashboard = useThreadDashboard(workspaceId, threadId, true);
   if (!dashboard.isFetched) return null;
   // A failed current read keeps the last success in `data`. That answer is no longer admitted.
-  const factLines = currentRunFactLines(turnId, dashboard.isError ? undefined : dashboard.data);
-  if (facts === 'wait' && factLines.every((line) => line === UNAVAILABLE)) return null;
+  const model = currentRunModel(turnId, dashboard.isError ? undefined : dashboard.data);
+  if (facts === 'wait' && !model) return null;
   return (
-    <>
-      <p key="observation">{factLines[0]}</p>
-      <p key="model">{factLines[1]}</p>
-    </>
+    <p>
+      {timelineCopy.runModel}: <span>{model ?? timelineCopy.runModelUnavailable}</span>
+    </p>
   );
 }
 
-/** Recorded usage, fallback, and the current run's observation and model. */
+/** Opens what Core recorded when it started this run. */
+export function RunStartLink(run: { workspaceId: string; threadId: string; turnId: string }) {
+  const href = hrefOf(resolve({ kind: 'environment', ...run }));
+  return href ? (
+    <Link to={href} className={linkClass}>
+      {timelineCopy.runStart}
+    </Link>
+  ) : null;
+}
+
+/** Recorded usage, fallback, the current run's model, and the way to the environment of the run. */
 export function RunEnvironment({
   usage = null,
   fallback = null,
@@ -175,7 +149,7 @@ export function RunEnvironment({
   turnId?: string | null;
   workspaceId?: string | null;
   threadId?: string | null;
-  /** Standing lines stay in Full. A wait shows a fact only when one was admitted. */
+  /** A run that waits has no environment yet, so it shows only a model that was admitted. */
   facts?: 'standing' | 'wait';
 }) {
   const client = useOptionalCoreClient();
@@ -199,12 +173,17 @@ export function RunEnvironment({
         <p key={row.key}>{row.line}</p>
       ))}
       {canRead && turnId && workspaceId && threadId ? (
-        <CurrentRunFacts
-          turnId={turnId}
-          workspaceId={workspaceId}
-          threadId={threadId}
-          facts={facts}
-        />
+        <>
+          <CurrentRunModel
+            turnId={turnId}
+            workspaceId={workspaceId}
+            threadId={threadId}
+            facts={facts}
+          />
+          {facts === 'standing' ? (
+            <RunStartLink turnId={turnId} workspaceId={workspaceId} threadId={threadId} />
+          ) : null}
+        </>
       ) : null}
     </section>
   );

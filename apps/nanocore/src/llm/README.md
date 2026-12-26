@@ -14,7 +14,7 @@ All provider calls go through the library pi-ai (`PiAiGatewayClient`), whose ver
 
 - `../capability/` owns durable capability-call and usage ledger operations; LLM code records observations through that owner.
 
-- Consume resolved credentials without serializing secret-bearing configuration or creating a second provider vocabulary.
+- Consume resolved credentials without serializing secret-bearing configuration or creating a second provider vocabulary. Each invocation keeps the selected endpoint, adapter, account, model limits and capabilities for every route member, including backups. Before provider contact and before releasing a reply, the Gateway checks that the member still meets the admitted contract. Live authority checks verify the current provider profile and uncached non-decrypting credential reference status without decrypting secrets or writing per-chunk Vault use records; changing a provider key lets an in-flight call finish while revoking a key, locking the Vault, or deleting or disabling the profile stops it, and every later attempt or retry resolves the live key fresh with its own ModelCapture secret set.
 
 - Provider-native payloads remain private while public responses preserve the documented OpenAI-compatible contract and redaction rules.
 - `provider-subscription-account-store.ts` holds what Core last read of each account record, and `provider-subscription-account-steps.ts` uses the files on the file worker. The held records only answer whether an account can serve now; each use of an account reads its record again. A change waits while a copy of the whole deployment is made, and a change that failed is read again before Core says anything about it.

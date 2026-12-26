@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { resolveProviderProfileToLLMConfig } from './llm-config.js';
+import {
+  resolveLiveProviderProfileAuthority,
+  resolveProviderProfileToLLMConfig,
+} from './llm-config.js';
 
 describe('resolveProviderProfileToLLMConfig', () => {
   it('projects runtime instances directly onto their adapter identity', async () => {
@@ -275,4 +278,54 @@ describe('resolveProviderProfileToLLMConfig', () => {
       expect(credentialResolver).toHaveBeenCalledOnce();
     }
   );
+});
+
+describe('resolveLiveProviderProfileAuthority', () => {
+  it('returns non-secret live binding facts for dispatchable profiles and refuses disabled or unconfigured models', () => {
+    const active = resolveLiveProviderProfileAuthority(
+      {
+        baseUrl: 'https://api.openai.com/v1',
+        displayName: 'OpenAI',
+        id: 'openai',
+        kind: 'direct',
+        models: ['gpt-5.1'],
+        secretRef: 'vault://vault_00000000-0000-7f4f-89a1-f9a4db9f7d9d',
+        vendor: 'openai',
+      },
+      'gpt-5.1'
+    );
+    expect(active).toEqual({
+      ok: true,
+      baseUrl: 'https://api.openai.com/v1',
+      requiresApiKey: true,
+      secretRef: 'vault://vault_00000000-0000-7f4f-89a1-f9a4db9f7d9d',
+    });
+
+    expect(
+      resolveLiveProviderProfileAuthority(
+        {
+          displayName: 'Disabled',
+          id: 'openai',
+          kind: 'direct',
+          models: ['gpt-5.1'],
+          readiness: { status: 'disabled' },
+          secretRef: 'vault://vault_00000000-0000-7f4f-89a1-f9a4db9f7d9d',
+        },
+        'gpt-5.1'
+      )
+    ).toEqual({ ok: false, reason: 'provider_not_dispatchable' });
+
+    expect(
+      resolveLiveProviderProfileAuthority(
+        {
+          displayName: 'OpenAI',
+          id: 'openai',
+          kind: 'direct',
+          models: ['gpt-5.1'],
+          secretRef: 'vault://vault_00000000-0000-7f4f-89a1-f9a4db9f7d9d',
+        },
+        'other-model'
+      )
+    ).toEqual({ ok: false, reason: 'model_not_configured' });
+  });
 });

@@ -22,7 +22,6 @@ type Answer = 'admitted' | 'refused' | 'null' | 'omitted' | 'restricted';
 const at = '2026-11-08T12:00:00.000Z';
 const endedAt = '2026-11-08T12:31:00.000Z';
 const modelName = 'Northwind';
-const observationText = 'heartbeat 20 s ago · local';
 const caches: QueryClient[] = [];
 const transportErrors: string[] = [];
 const originalMatchMedia = window.matchMedia;
@@ -349,7 +348,6 @@ it('C2 S1 a refused current dashboard retracts the previously admitted facts', a
   const cache = mount(f);
   const run = await ready(cache, f);
   await waitFor(() => expect(run().getByText(modelName)).toBeInTheDocument());
-  expect(run().getByText(observationText)).toBeInTheDocument();
   f.setAnswer('refused');
   await act(async () => {
     await cache.refetchQueries({
@@ -369,17 +367,13 @@ it('C2 S1 a refused current dashboard retracts the previously admitted facts', a
       'A refused source cannot authorize the cached model'
     ).not.toBeInTheDocument();
     expect(
-      run().queryByText(observationText),
-      'A refused source cannot authorize the cached observation'
-    ).not.toBeInTheDocument();
-    expect(
-      run().queryAllByText('unavailable'),
-      'Full must state that both current facts are unavailable'
-    ).toHaveLength(2);
+      run().queryByText('unavailable'),
+      'Full must state that the current model is unavailable'
+    ).toBeInTheDocument();
   });
 });
 
-it('C2 S2 an empty matching run shows its admitted observation and model', async () => {
+it('C2 S2 an empty matching run shows its admitted model', async () => {
   const f = fixture(true);
   const run = await ready(mount(f), f);
   await waitFor(() => {
@@ -387,14 +381,10 @@ it('C2 S2 an empty matching run shows its admitted observation and model', async
       run().queryByText(modelName),
       'A run need not contain a transcript Item to own its model'
     ).toBeInTheDocument();
-    expect(
-      run().queryByText(observationText),
-      'A run need not contain a transcript Item to own its observation'
-    ).toBeInTheDocument();
   });
 });
 
-it('C2 S2 an empty historical run states both facts are unavailable', async () => {
+it('C2 S2 an empty historical run states that its model is unavailable', async () => {
   const f = fixture(true);
   const run = await ready(mount(f, true), f);
   await waitFor(() => {
@@ -403,13 +393,9 @@ it('C2 S2 an empty historical run states both facts are unavailable', async () =
       'The current run model cannot fill history'
     ).not.toBeInTheDocument();
     expect(
-      run().queryByText(observationText),
-      'The current run observation cannot fill history'
-    ).not.toBeInTheDocument();
-    expect(
-      run().queryAllByText('unavailable'),
-      'Unknown historical facts must be stated, not hidden'
-    ).toHaveLength(2);
+      run().queryByText('unavailable'),
+      'An unknown historical model must be stated, not hidden'
+    ).toBeInTheDocument();
   });
 });
 
@@ -419,7 +405,6 @@ for (const answer of ['null', 'omitted', 'restricted'] as const) {
     const cache = mount(f);
     const run = await ready(cache, f);
     await waitFor(() => expect(run().getByText(modelName)).toBeInTheDocument());
-    expect(run().getByText(observationText)).toBeInTheDocument();
     f.setAnswer(answer);
     await act(async () => {
       await cache.refetchQueries({
@@ -430,8 +415,7 @@ for (const answer of ['null', 'omitted', 'restricted'] as const) {
     await waitFor(() => expect(cache.isFetching()).toBe(0));
     await waitFor(() => {
       expect(run().queryByText(modelName)).not.toBeInTheDocument();
-      expect(run().queryByText(observationText)).not.toBeInTheDocument();
-      expect(run().getAllByText('unavailable')).toHaveLength(2);
+      expect(run().getByText('unavailable')).toBeInTheDocument();
     });
   });
 }

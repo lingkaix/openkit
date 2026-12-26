@@ -567,6 +567,13 @@ export async function prepareOperation(
                 mayReadActions,
                 mayCallActions,
               });
+              // Only schedule mutations consume the refreshed Thread restrictions at their write.
+              if (
+                id === 'automation.create' ||
+                id === 'automation.update' ||
+                id === 'automation.delete'
+              )
+                Object.assign(context, { caller });
             }
           );
         const context: AdmittedOperationContext = { ...admitted, recheckAdmission };

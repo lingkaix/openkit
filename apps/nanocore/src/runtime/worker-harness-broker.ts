@@ -443,6 +443,7 @@ export function createWorkerHarnessBroker(deps: {
     coreDb: { dataRoot: deps.dataRoot },
     isOn: () => isRouteOn(deps, 'POST /inference/v1/responses'),
     llmGatewayDispatcher: deps.gateway.dispatcher,
+    providerCredentialAuthority: deps.gateway.providerCredentialAuthority,
     providerCredentialConfigured: deps.gateway.providerCredentialConfigured,
     providerSubscriptionAccountManager: deps.gateway.providerSubscriptionAccountManager,
     readWorkerAdmission: deps.readWorkerAdmission,

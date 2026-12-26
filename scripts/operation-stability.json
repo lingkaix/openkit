@@ -479,7 +479,7 @@
     "environment.snapshot-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:c4253715da7a0b41689cdc32a23b13b0cde29668b7fe785aa28a47e7c51d9ed9"
+      "digest": "sha256:1ba555769e326f4f051264c83d84195b4519310fa7fdf81b0550112b9a4f036c"
     },
     "environment.snapshot-read": {
       "stability": "release-coupled",
@@ -877,6 +877,14 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "mcp.oauth-approve": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "mcp.oauth-preview": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "memory.ask": {
       "stability": "release-coupled",
       "state": "active"
@@ -1004,6 +1012,10 @@
       "state": "active"
     },
     "pending-request.withdraw": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "permission.decision-read": {
       "stability": "release-coupled",
       "state": "active"
     },
