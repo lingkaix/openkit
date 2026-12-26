@@ -29,11 +29,11 @@ const root = () => mkdtempSync(join(tmpdir(), 'channel-worker-'));
 const add = { owner: { kind: 'server' }, program: 'own', by: 'person', name: 'Chat' } as const;
 const frame = (method: string, params: object) =>
   Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }));
-const start = (session: string, input = true) =>
+const start = (session: string, input = true, replaces: string | null = null) =>
   frame('initialize', {
     protocolVersion: 1,
     session,
-    replaces: null,
+    replaces,
     program: { name: 'example', version: '1' },
     capabilities: { input, textLimit: 2000 },
   });
@@ -105,6 +105,91 @@ it('shares the worker between management and authenticated requests, including r
     await damaged.close();
   }
 });
+
+it.each([true, false])(
+  'ends only old-direction confirmations on a successful takeover (initial input: %s)',
+  async (input) => {
+    const host = createHost(root(), { reconcile: async () => {}, allowed: async () => true });
+    try {
+      const { connection, key } = await host.manage('connection-add', add);
+      if (!key) throw new Error('Expected an own key');
+      const owner = 'person';
+      const inside = { kind: 'inbox', workspaces: null } as const;
+      const session = randomUUID();
+      const initialize = (id: string, direction: boolean, replaces: string | null) =>
+        host.request(key, start(id, direction, replaces));
+      expect(await initialize(session, input, null)).toHaveProperty('result');
+      const open = async (place: string, after: number) => {
+        const waiting = await host.manage('open', {
+          owner,
+          connection,
+          inside,
+          ...(!input && { place }),
+        });
+        if ('refused' in waiting) throw new Error('Expected a waiting Channel');
+        const pair = { place, sender: place };
+        if (input) {
+          const params = {
+            session,
+            id: place,
+            ...pair,
+            text: waiting.code,
+            time: new Date().toISOString(),
+          };
+          expect(await host.request(key, frame('message', params))).toHaveProperty('result');
+          return { id: waiting.channel, owner, answer: pair };
+        }
+        const outcome = after ? { result: 'sent', text: null } : null;
+        const reply = await host.request(key, frame('next', { session, after, outcome }));
+        const send =
+          reply && 'result' in reply && 'send' in reply.result ? reply.result.send : null;
+        const code = send?.text.match(/okc_[\w-]+/u)?.[0];
+        if (!code || send?.place !== place)
+          throw new Error('Expected a confirmation for this destination');
+        return { id: waiting.channel, owner, answer: code };
+      };
+      const first = await open('first', 0);
+      const second = await open('second', 1);
+      const read = async () =>
+        (
+          await host.manage('list', {
+            user: owner,
+            owners: [],
+            access: { [connection]: 'use' },
+            status: {},
+          })
+        ).channels;
+      const before = await read();
+      expect(before[1]?.outside).toEqual({ place: 'second', sender: 'second' });
+      expect(before[1]?.expiresAt).toEqual(expect.any(String));
+      expect(await initialize(randomUUID(), !input, null)).toHaveProperty('error');
+      const same = randomUUID();
+      expect(await initialize(same, input, session)).toHaveProperty('result');
+      expect(await read()).toEqual(before);
+      const confirmed = await host.manage('confirm', first);
+      if ('refused' in confirmed) throw new Error('Same direction must keep the proof');
+      expect(
+        await host.manage('commit', {
+          current: confirmed.current,
+          next: confirmed.next,
+          account: null,
+        })
+      ).toBe(true);
+      const opened = (await read())[0];
+      expect(opened?.state).toBe('open');
+      const opposite = randomUUID();
+      expect(await initialize(opposite, !input, same)).toHaveProperty('result');
+      expect((await read())[1]).toMatchObject({ state: 'waiting', outside: null, expiresAt: null });
+      expect(await initialize(randomUUID(), input, opposite)).toHaveProperty('result');
+      const after = await read();
+      expect(after[0]).toEqual(opened);
+      expect(after[1]).toMatchObject({ state: 'waiting', outside: null, expiresAt: null });
+      expect(await host.manage('confirm', second)).toEqual({ refused: 'wrong-answer' });
+    } finally {
+      await host.close();
+    }
+  }
+);
 
 it('refuses a key replaced during the owner check and never releases a cancelled confirmation', async () => {
   const allowed = vi.fn(async () => true);

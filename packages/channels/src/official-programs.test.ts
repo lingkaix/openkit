@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import { imitateDiscord } from '../test-support/programs/imitated-discord.js';
-import { Confirmations } from './confirmation.js';
 import { ChannelFiles } from './files.js';
 import { Incoming } from './incoming.js';
 import { OfficialPrograms } from './official-programs.js';
@@ -17,7 +16,7 @@ function serve(files: ChannelFiles) {
   const sessions = new Sessions(files, Date.now());
   const incoming = new Incoming(
     files,
-    new Confirmations(),
+    sessions.confirmations,
     async () => null,
     async () => 'later'
   );

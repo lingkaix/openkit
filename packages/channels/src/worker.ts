@@ -1,7 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { parentPort, workerData } from 'node:worker_threads';
 import type { ChannelSend } from '@openkit/protocol/channel';
-import { Confirmations } from './confirmation.js';
 import { ChannelFiles } from './files.js';
 import type { Session } from './history.js';
 import { Incoming } from './incoming.js';
@@ -15,7 +14,7 @@ if (!parentPort || typeof workerData !== 'string') throw new Error('Missing Chan
 const core = parentPort;
 const files = new ChannelFiles(workerData, Date.now());
 const sessions = new Sessions(files, Date.now());
-const confirmations = new Confirmations();
+const { confirmations } = sessions;
 // Inbox connections cannot submit work, even if an agent record is present in the files.
 const incoming = new Incoming(
   files,
@@ -107,7 +106,6 @@ const runtime = new ProgramRuntime(
     next,
     reconcile: () => ask<void>(core, { op: 'reconcile' }, 20_000),
   },
-  confirmations,
   allowed
 );
 

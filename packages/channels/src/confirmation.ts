@@ -114,6 +114,14 @@ export class Confirmations {
     return proof.outside;
   }
 
+  /** A new session must not ask a person for the wrong kind of answer. */
+  acceptDirection(connection: string, input: boolean) {
+    const direction = input ? 'incoming' : 'outgoing';
+    for (const [id, proof] of this.pending) {
+      if (proof.connection === connection && proof.direction !== direction) this.pending.delete(id);
+    }
+  }
+
   cancel(channel: string) {
     this.pending.delete(channel);
   }

@@ -70,6 +70,22 @@ it('cancelling, replacing, restarting or reaching ten minutes invalidates a wait
   expect(confirmations.outgoing(channel, now + 600000) === null).toBe(true);
 });
 
+it('a direction change cancels unpresented codes only on that connection, even after a change back', () => {
+  const proofs = new Confirmations();
+  const other = { ...channel, id: 'two', connection: 'other' };
+  const old = proofs.issue(channel, now);
+  const peer = proofs.issue(other, now);
+  if (!old || !peer) throw new Error('Expected incoming confirmations');
+  proofs.acceptDirection(channel.connection, false);
+  proofs.acceptDirection(channel.connection, true);
+  expect(proofs.receive(channel.connection, outside, old, now)).toBe(false);
+  expect(proofs.receive(other.connection, outside, peer, now)).toBe(true);
+  expect(proofs.confirm(other, other.owner, outside, now)).toEqual(outside);
+  const fresh = proofs.issue(channel, now);
+  if (!fresh) throw new Error('Expected a fresh code');
+  expect(proofs.receive(channel.connection, outside, fresh, now)).toBe(true);
+});
+
 it('limits outgoing confirmations by person across destinations', () => {
   const confirmations = new Confirmations();
   for (let n = 0; n < 5; n++) confirmations.issue(channel, now, String(n));

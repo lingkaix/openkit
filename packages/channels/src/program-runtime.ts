@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
 import { sha256Hex } from '@openkit/protocol/digest';
-import type { Confirmations } from './confirmation.js';
 import { type Manage, runManagement } from './management.js';
 import { OfficialPrograms } from './official-programs.js';
 import { type ProgramServices, programRequest } from './program-endpoint.js';
@@ -20,7 +19,6 @@ export class ProgramRuntime {
 
   constructor(
     services: ProgramServices,
-    private readonly confirmations: Confirmations,
     private readonly allowed: (connection: Connection) => Promise<boolean>
   ) {
     this.services = {
@@ -44,7 +42,7 @@ export class ProgramRuntime {
         {
           files,
           sessions,
-          confirmations: this.confirmations,
+          confirmations: sessions.confirmations,
           now: Date.now,
           observe: (id) => this.observations.get(id) ?? { problem: null, lastRequestAt: null },
           stop: async (id) => {

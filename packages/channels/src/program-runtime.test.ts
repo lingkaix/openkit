@@ -5,7 +5,6 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { Confirmations } from './confirmation.js';
 import { ChannelFiles } from './files.js';
 import { Incoming } from './incoming.js';
 import { ProgramRuntime } from './program-runtime.js';
@@ -23,7 +22,6 @@ const initialize = (session: string, replaces: string | null) =>
   });
 async function openSend() {
   const files = new ChannelFiles(mkdtempSync(join(tmpdir(), 'channel-runtime-')), Date.now());
-  const confirmations = new Confirmations();
   const sessions = new Sessions(files, Date.now());
   const next = vi.fn().mockResolvedValue(null);
   const runtime = new ProgramRuntime(
@@ -33,12 +31,11 @@ async function openSend() {
       next,
       incoming: new Incoming(
         files,
-        confirmations,
+        sessions.confirmations,
         async () => null,
         async () => 'later'
       ),
     },
-    confirmations,
     async () => true
   );
   const { connection: id, key } = await runtime.manage('connection-add', {

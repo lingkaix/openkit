@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
-import { Confirmations } from './confirmation.js';
 import { ChannelFiles } from './files.js';
 import { Incoming } from './incoming.js';
 import { OfficialPrograms } from './official-programs.js';
@@ -31,12 +30,13 @@ function startPair() {
       held: null,
     })),
   });
+  const sessions = new Sessions(files, now);
   const programs = new OfficialPrograms({
     files,
-    sessions: new Sessions(files, now),
+    sessions,
     incoming: new Incoming(
       files,
-      new Confirmations(),
+      sessions.confirmations,
       async () => null,
       async () => 'later'
     ),

@@ -78,7 +78,7 @@ function setup(connection = bot) {
     ],
   });
   const sessions = new Sessions(files, now);
-  const proofs = new Confirmations();
+  const proofs = sessions.confirmations;
   const submit = vi.fn().mockResolvedValue({ started: 'turn' });
   const incoming = new Incoming(files, proofs, async () => 1, submit);
   const next = vi.fn().mockResolvedValue(null);

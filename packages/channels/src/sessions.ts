@@ -6,6 +6,7 @@ import {
   type ChannelRequest,
 } from '@openkit/protocol/channel';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { Confirmations } from './confirmation.js';
 import type { ChannelFiles } from './files.js';
 import type { Session } from './history.js';
 import { terminalProblem } from './programs/terminal-problem.js';
@@ -40,6 +41,7 @@ function recordResult(
 }
 
 export class Sessions {
+  readonly confirmations = new Confirmations();
   private readonly seen = new Map<string, number>();
   private readonly waiting = new Map<string, () => void>();
 
@@ -131,6 +133,8 @@ export class Sessions {
     } as const;
     this.end(connection, now);
     this.files.append({ session, connection, replaces, digest: proof, agreed, at: timestamp(now) });
+    if (previous && previous.start.agreed.input !== agreed.input)
+      this.confirmations.acceptDirection(connection, agreed.input);
     this.seen.set(session, now);
     return agreed;
   }
