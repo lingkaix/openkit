@@ -48,10 +48,15 @@ export function openConnection() {
   const stop = new AbortController();
   const ended: AbortSignal = stop.signal;
 
-  async function call(method: string, params: object): Promise<unknown> {
+  /**
+   * One request, repeated until it has an answer. When the program ends, only its last reports go on.
+   * Every other request then starts nothing more, and its answer cannot end the process before them.
+   */
+  async function call(method: string, params: object, isLast = false): Promise<unknown> {
+    // The last reports stand behind the earlier ones, so an earlier one may not hold them back.
+    const giveWay = () => (method === 'status' ? undefined : ending);
     for (let pause = 1; ; pause = Math.min(pause * 2, 30)) {
-      // A program that ends takes no other message and no other login, also not with a repeated request.
-      if (ending && (method === 'next' || method === 'login')) return ending;
+      if (ending && !isLast) return giveWay();
       const id = randomUUID();
       const reply = await new Promise<Reply>((resolve) => {
         waiting.set(id, resolve);
@@ -62,8 +67,10 @@ export function openConnection() {
       });
       if ('result' in reply) return reply.result;
       const { error } = reply;
-      if (error.code === -32004) await wait(error.data.retryAfterSeconds * 1000);
-      else if (error.code === -32603) await wait(pause * 1000);
+      if (error.code === -32004 || error.code === -32603) {
+        const seconds = error.code === -32004 ? error.data.retryAfterSeconds : pause;
+        await wait(seconds * 1000, undefined, isLast ? {} : { signal: ended }).catch(() => {});
+      } else if (ending) return giveWay();
       // OpenKit starts a new process for a new session.
       else if (error.code === -32001 || error.code === -32006) process.exit();
       else throw new Refused(error.message);
@@ -76,12 +83,13 @@ export function openConnection() {
     state:
       | { state: 'ready'; account: object }
       | { state: 'problem'; text: string }
-      | ({ state: 'stopped' } & Params<'next'>)
+      | ({ state: 'stopped' } & Params<'next'>),
+    isLast = false
   ) => {
     report += 1;
     const params = { report, ...state };
     // A lower report is refused after a higher one, so they go out one after the other.
-    reported = reported.then(() => call('status', params));
+    reported = reported.then(() => call('status', params, isLast));
     return reported;
   };
   let isWorking = false;
@@ -183,8 +191,9 @@ export function openConnection() {
       clearInterval(reminder);
       ending = (async () => {
         await sending;
-        await status({ state: 'problem', text });
-        await status({ state: 'stopped', ...last });
+        // OpenKit can refuse the reason, because the connection is off already. The result still counts.
+        await status({ state: 'problem', text }, true);
+        await status({ state: 'stopped', ...last }, true);
         process.exit();
       })();
       stop.abort();

@@ -257,6 +257,72 @@ it('repeats no request for a login or a message after it decided to end', async 
   expect(await run.exit).toBe('exited');
 });
 
+const connectionOff = { error: { code: -32006, message: 'connection_off' } };
+
+it.each([
+  ['a login', 'before'],
+  ['a login', 'after'],
+  ['a message', 'before'],
+  ['a message', 'after'],
+] as const)(
+  'reports its last result when %s is refused right %s the reason of its end',
+  async (work, order) => {
+    await using discord = await imitateDiscord();
+    await using run = await start(discord);
+    const gateway = await accept(discord);
+    await run.request('status', ({ state }) => state === 'ready');
+    const answerProblems = holdProblems(run);
+    const refused = Promise.withResolvers<typeof connectionOff>();
+    if (work === 'a login') {
+      run.answers.login = () => refused.promise;
+      gateway.say({ op: 9, d: false });
+      await expect.poll(() => count(run, 'login')).toBe(2);
+    } else {
+      run.answers.message = () => refused.promise;
+      gateway.say({ op: 0, s: 2, t: 'MESSAGE_CREATE', d: written });
+      // The second message of this place waits behind the first one.
+      gateway.say({ op: 0, s: 3, t: 'MESSAGE_CREATE', d: { ...written, id: '501' } });
+      await run.request('message');
+    }
+    discord.answer = () => ({ status: 401 });
+    const sent = run.send({ place: '700', text: 'Done', link: null });
+    await run.request('status', ({ state }) => state === 'problem');
+    // Both answers are written at once, so the program can read them together.
+    if (order === 'after') answerProblems();
+    refused.resolve(connectionOff);
+    if (order === 'before') answerProblems();
+    const notSent = { result: 'not-sent', text: null };
+    expect(await sent).toEqual(notSent);
+    expect(await run.exit).toBe('exited');
+    expect(run.requests.slice(-2)).toMatchObject(endedFor('login refused', 1, notSent));
+    expect(count(run, work === 'a login' ? 'login' : 'message')).toBe(work === 'a login' ? 2 : 1);
+  }
+);
+
+it('reports its last result when the connection was turned off before the reason of its end', async () => {
+  await using discord = await imitateDiscord();
+  await using run = await start(discord);
+  await accept(discord);
+  await run.request('status', ({ state }) => state === 'ready');
+  run.answers.status = ({ state }) => (state === 'problem' ? connectionOff : undefined);
+  discord.answer = () => ({ status: 401 });
+  const notSent = { result: 'not-sent', text: null };
+  expect(await run.send({ place: '700', text: 'Done', link: null })).toEqual(notSent);
+  expect(await run.exit).toBe('exited');
+  expect(run.requests.slice(-2)).toMatchObject(endedFor('login refused', 1, notSent));
+});
+
+it('ends at once when OpenKit turns the connection off while it works', async () => {
+  await using discord = await imitateDiscord();
+  await using run = await start(discord);
+  const gateway = await accept(discord);
+  await run.request('status', ({ state }) => state === 'ready');
+  run.answers.message = () => connectionOff;
+  gateway.say({ op: 0, s: 2, t: 'MESSAGE_CREATE', d: written });
+  expect(await run.exit).toBe('exited');
+  expect(count(run, 'status', 'problem') + count(run, 'status', 'stopped')).toBe(0);
+});
+
 it('asks for no message after its end when OpenKit had repeated a number', async () => {
   await using discord = await imitateDiscord();
   await using run = await start(discord);
