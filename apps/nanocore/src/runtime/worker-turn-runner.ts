@@ -3405,9 +3405,12 @@ export function createWorkerTurnRunner(deps: {
             } catch {
               preT1ParityAllowed = false;
             }
-            const preT1Refusal = await whyRefused();
+            const preT1Permission = await awaitLaunchPermission(
+              placementController.signal,
+              HELD_PLACE_AUTHORITY_RETRY_BUDGET_MS
+            );
             let preT1Readable = true;
-            if (!preT1Refusal && preT1ParityAllowed) {
+            if (preT1Permission.kind === 'allowed' && preT1ParityAllowed) {
               try {
                 await workerContext.assertReadable();
               } catch {
@@ -3415,16 +3418,50 @@ export function createWorkerTurnRunner(deps: {
               }
             }
             const preT1TurnEnded = await hasTurnEnded();
-            if (!preT1ParityAllowed || preT1Refusal || !preT1Readable || preT1TurnEnded) {
+            if (
+              !preT1ParityAllowed ||
+              preT1Permission.kind !== 'allowed' ||
+              !preT1Readable ||
+              preT1TurnEnded
+            ) {
               waitedInStep5a = true;
               await releaseRefusedJoiner(candidate, joinParticipantId, true);
-              if (preT1Refusal || !preT1Readable || preT1TurnEnded) {
+              if (preT1Permission.kind === 'stopped' || preT1TurnEnded) {
                 if (await closeIfTurnAlreadyEnded()) return;
+                if (!shutdown.aborted) {
+                  await updateWorkerAttemptOffMain(dataRoot, {
+                    kind: 'close',
+                    attemptId,
+                    terminalCause: 'worker_deadline_exceeded',
+                  }).catch(() => {});
+                  await safeEndTurn(workspaceId, turnId, {
+                    outcome: 'failed',
+                    completedAt: new Date().toISOString(),
+                    error: {
+                      code: 'worker_deadline_exceeded',
+                      message: 'Worker startup did not complete within its placement budget.',
+                    },
+                    requestId: start.requestId,
+                  });
+                }
+                return;
+              }
+              if (
+                preT1Permission.kind === 'refused' ||
+                preT1Permission.kind === 'unavailable' ||
+                !preT1Readable
+              ) {
+                if (await closeIfTurnAlreadyEnded()) return;
+                const unavailable = preT1Permission.kind === 'unavailable';
                 await updateWorkerAttemptOffMain(dataRoot, {
                   kind: 'close',
                   attemptId,
-                  terminalCause: preT1Refusal ? 'authority_denied' : 'work_place_refused',
-                  ...(storedTurn.triggerActor.kind === 'automation'
+                  terminalCause: unavailable
+                    ? 'authority_unavailable'
+                    : preT1Permission.kind === 'refused'
+                      ? 'authority_denied'
+                      : 'work_place_refused',
+                  ...(unavailable || storedTurn.triggerActor.kind === 'automation'
                     ? {}
                     : {
                         admissionStatus: 'denied' as const,
@@ -3434,10 +3471,18 @@ export function createWorkerTurnRunner(deps: {
                 await safeEndTurn(workspaceId, turnId, {
                   outcome: 'failed',
                   completedAt: new Date().toISOString(),
-                  error: preT1Refusal ?? {
-                    code: 'access_denied',
-                    message: 'Access to the work of this Turn changed before the Worker started.',
-                  },
+                  error: unavailable
+                    ? {
+                        code: 'operation_unavailable',
+                        message: 'Core could not verify current access for this Turn. Try again.',
+                      }
+                    : preT1Permission.kind === 'refused'
+                      ? preT1Permission.refusal
+                      : {
+                          code: 'access_denied',
+                          message:
+                            'Access to the work of this Turn changed before the Worker started.',
+                        },
                   requestId: start.requestId,
                 });
                 return;
