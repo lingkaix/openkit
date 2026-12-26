@@ -2700,6 +2700,38 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     expect((await readTurnView(core, taskA)).sandboxDrain).toBeUndefined();
     expect((await readDashboardNow(core, taskA)).sandboxDrain).toBeUndefined();
 
+    // Keep B running during both reads. After a final report, recovery can end the Turn when
+    // the damaged intent prevents Core from holding the Sandbox for its files.
+    const drainKey = `sbx-drain:${sharedSandboxId}`;
+    const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
+    nh.pragma('busy_timeout = 5000');
+    try {
+      const row = nh
+        .prepare(
+          `SELECT intent_json AS intentJson FROM lifecycle_original_commits WHERE original_key = ?`
+        )
+        .get(drainKey) as { readonly intentJson: string } | undefined;
+      const originalDrainJson = row?.intentJson;
+      expect(typeof originalDrainJson).toBe('string');
+      const updateDrain = nh.prepare(
+        `UPDATE lifecycle_original_commits SET intent_json = ? WHERE original_key = ?`
+      );
+      updateDrain.run('{damaged-drain', drainKey);
+      try {
+        const damagedTurnB = await readTurnView(core, taskB);
+        const damagedDashB = await readDashboardNow(core, taskB);
+        expect(damagedTurnB.status).toBe('running');
+        expect(damagedTurnB.sandboxDrain).toEqual({ state: 'draining', cutoffAt: null });
+        expect(damagedDashB.turnId).toBe(taskB.turnId);
+        expect(damagedDashB.status).toBe('running');
+        expect(damagedDashB.sandboxDrain).toEqual({ state: 'draining', cutoffAt: null });
+      } finally {
+        updateDrain.run(originalDrainJson!, drainKey);
+      }
+    } finally {
+      nh.close();
+    }
+
     // Hold export of B's transcript so Core accepts B's final report and keeps Turn B live across
     // a real Core stop and restart while the Sandbox remains open and draining.
     const originalExported = host.exported;
@@ -2744,45 +2776,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       cutoffAt: cutoffBeforeRestart,
     });
 
-    // Damage the stored sbx-drain: intent_json; neither turn.read nor thread.dashboard may fail or
-    // hide the Turn, and both must report { state: 'draining', cutoffAt: null }.
-    const drainKey = `sbx-drain:${sharedSandboxId}`;
-    const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
-    nh.pragma('busy_timeout = 5000');
-    let originalDrainJson: string | undefined;
-    try {
-      const row = nh
-        .prepare(
-          `SELECT intent_json AS intentJson FROM lifecycle_original_commits WHERE original_key = ?`
-        )
-        .get(drainKey) as { readonly intentJson: string } | undefined;
-      originalDrainJson = row?.intentJson;
-      expect(typeof originalDrainJson).toBe('string');
-      nh.prepare(
-        `UPDATE lifecycle_original_commits SET intent_json = '{damaged-drain' WHERE original_key = ?`
-      ).run(drainKey);
-    } finally {
-      nh.close();
-    }
-
-    const damagedTurnB = await readTurnView(restarted, taskB);
-    const damagedDashB = await readDashboardNow(restarted, taskB);
-    expect(damagedTurnB.status).toBe('running');
-    expect(damagedTurnB.sandboxDrain).toEqual({ state: 'draining', cutoffAt: null });
-    expect(damagedDashB.turnId).toBe(taskB.turnId);
-    expect(damagedDashB.sandboxDrain).toEqual({ state: 'draining', cutoffAt: null });
-
-    // Restore the valid drain intent, reconnect Host with normal export, let B finish, and verify
-    // sandboxDrain disappears once Turn B ends.
-    const nhRestore = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
-    nhRestore.pragma('busy_timeout = 5000');
-    try {
-      nhRestore
-        .prepare(`UPDATE lifecycle_original_commits SET intent_json = ? WHERE original_key = ?`)
-        .run(originalDrainJson!, drainKey);
-    } finally {
-      nhRestore.close();
-    }
+    // Reconnect with normal export and verify that sandboxDrain disappears when B ends.
     host.exported = originalExported;
     host.answer = prevAnswer;
     await host.connect();
