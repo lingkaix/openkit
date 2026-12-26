@@ -23,6 +23,7 @@ impl Contract {
     pub const OBJECT_SCHEMA_VERSION: u32 = super::object_contract::OBJECT_SCHEMA_VERSION;
     pub const MAX_SNAPSHOT_BYTES: usize = super::object_contract::MAX_SNAPSHOT_BYTES;
     pub const MAX_OBJECTS: usize = super::object_contract::MAX_OBJECTS;
+    pub const MAX_SANDBOX_SLOTS: usize = super::object_contract::MAX_SANDBOX_SLOTS;
     pub const EXCHANGE_INTERVAL_MS: u64 = super::object_contract::EXCHANGE_INTERVAL_MS;
     pub const CANCEL_JOIN_GRACE_MS: u64 = super::object_contract::CANCEL_JOIN_GRACE_MS;
     pub const DEADLINE_SANDBOX_RELEASE_MS: u64 =

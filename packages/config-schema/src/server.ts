@@ -198,6 +198,8 @@ export const OpenKitNanoHostConfigSchema = z
     identityId: z.string().min(1),
     /** Positive backend-private Sandbox bound; omission uses the current default. */
     maxActiveTurnsPerSandbox: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+    /** Positive concurrent Sandbox bound on the configured NanoHost; omission uses the Host machine default. */
+    maxSandboxes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     rendezvousUrl: HttpOriginSchema,
   })
   .strict()

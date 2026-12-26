@@ -8,8 +8,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const OBJECT_SCHEMA_VERSION: u32 = 1;
-pub const MAX_SNAPSHOT_BYTES: usize = 524_288;
-pub const MAX_OBJECTS: usize = 64;
+pub const MAX_SNAPSHOT_BYTES: usize = 1_048_576;
+pub const MAX_OBJECTS: usize = 256;
+pub const OBJECTS_PER_SANDBOX_BUDGET: usize = 4;
+pub const MAX_SANDBOX_SLOTS: usize = MAX_OBJECTS / OBJECTS_PER_SANDBOX_BUDGET;
 pub const EXCHANGE_INTERVAL_MS: u64 = 5_000;
 pub const CANCEL_JOIN_GRACE_MS: u64 = 15_000;
 

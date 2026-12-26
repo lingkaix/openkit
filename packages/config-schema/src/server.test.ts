@@ -220,6 +220,26 @@ describe('server config schema', () => {
         }).success
       ).toBe(false);
     }
+    expect(
+      OpenKitConfigSchema.parse({ schemaVersion: RETAINED_FORMAT_VERSION, nanohost }).nanohost
+        ?.maxSandboxes
+    ).toBeUndefined();
+    for (const maxSandboxes of [1, 2, 8, 32]) {
+      expect(
+        OpenKitConfigSchema.parse({
+          schemaVersion: RETAINED_FORMAT_VERSION,
+          nanohost: { ...nanohost, maxSandboxes },
+        }).nanohost?.maxSandboxes
+      ).toBe(maxSandboxes);
+    }
+    for (const maxSandboxes of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(
+        OpenKitConfigSchema.safeParse({
+          schemaVersion: RETAINED_FORMAT_VERSION,
+          nanohost: { ...nanohost, maxSandboxes },
+        }).success
+      ).toBe(false);
+    }
   });
 
   it('RET Native Transcripts And Runtime Logs defaults the bound to 16 MiB and capture on (#732)', () => {

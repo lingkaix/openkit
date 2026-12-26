@@ -282,6 +282,13 @@ export const SetupDiagnosticsResponseSchema = z
           effective: z.number().int().positive().nullable(),
         })
         .optional(),
+      nanoHostSandboxCapacity: z
+        .object({
+          desired: z.number().int().positive().nullable(),
+          effective: z.number().int().positive().nullable(),
+          machineMax: z.number().int().positive().nullable(),
+        })
+        .optional(),
     }),
   })
   .superRefine((value, ctx) => {
