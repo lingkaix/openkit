@@ -681,4 +681,147 @@ describe('createBetterAuth', () => {
       await shutdownAllCoreStorageClients();
     }
   });
+
+  it('keeps steady traffic below the stated interval rate available and recovers bursts on fixed windows with a simulated clock', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-better-auth-window-'));
+    const coreDb = openCoreDb(dataRoot);
+    const startMs = Date.parse('2026-12-26T15:00:00.000Z');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(startMs);
+    try {
+      applyMigrations(coreDb);
+      const baseURL = 'http://127.0.0.1:3000';
+      const auth = createBetterAuth(coreDb, {
+        mode: 'server',
+        env: {
+          BETTER_AUTH_SECRET: randomBytes(32).toString('hex'),
+          BETTER_AUTH_URL: baseURL,
+        },
+        openKitConfig: {
+          auth: { signup: { enabled: false }, trustedProxyHops: 1 },
+        },
+      });
+      const sendFrom = (
+        source: string,
+        path: string,
+        method: 'GET' | 'POST',
+        body?: Record<string, unknown>
+      ) =>
+        auth.handler(
+          new Request(`${baseURL}${path}`, {
+            method,
+            headers: {
+              'x-forwarded-for': source,
+              ...(body ? { 'content-type': 'application/json' } : {}),
+            },
+            ...(body ? { body: JSON.stringify(body) } : {}),
+          }),
+          '127.0.0.1'
+        );
+
+      // 1. Steady /get-session traffic: 1 req/s for 310s stays well under 300/10s and never hits 429.
+      for (let sec = 0; sec < 310; sec += 1) {
+        vi.setSystemTime(startMs + sec * 1_000);
+        const res = await sendFrom('198.51.100.81', '/api/auth/get-session', 'GET');
+        expect(res.status, `steady get-session at ${sec}s`).toBe(200);
+      }
+
+      // 2. Steady /registration/complete, /sign-up/email, and /sign-in/email traffic: 1 req/min for 55m stays under 50/15m.
+      for (let min = 0; min < 55; min += 1) {
+        vi.setSystemTime(startMs + min * 60_000);
+        const reg = await sendFrom('198.51.100.82', '/api/auth/registration/complete', 'POST', {
+          code: 'C'.repeat(43),
+          name: 'Steady',
+          password: 'short',
+        });
+        expect(reg.status, `steady registration at ${min}m`).not.toBe(429);
+        const signUp = await sendFrom('198.51.100.83', '/api/auth/sign-up/email', 'POST', {
+          email: `steady-${min}@example.invalid`,
+          name: 'Steady',
+          password: 'short',
+        });
+        expect(signUp.status, `steady sign-up at ${min}m`).not.toBe(429);
+        const signIn = await sendFrom('198.51.100.86', '/api/auth/sign-in/email', 'POST', {
+          email: `steady-${min}@example.invalid`,
+          password: 'wrong-steady-password',
+        });
+        expect(signIn.status, `steady sign-in at ${min}m`).not.toBe(429);
+      }
+
+      // 3. Burst on /get-session refuses at 301 within 10s and recovers right at 10s elapsed.
+      const burstStart = startMs + 10 * 3_600_000;
+      vi.setSystemTime(burstStart);
+      for (let i = 1; i <= 300; i += 1) {
+        const res = await sendFrom('198.51.100.84', '/api/auth/get-session', 'GET');
+        expect(res.status, `burst get-session ${i}`).toBe(200);
+      }
+      const sessionLimited = await sendFrom('198.51.100.84', '/api/auth/get-session', 'GET');
+      expect(sessionLimited.status).toBe(429);
+      expect(Number(sessionLimited.headers.get('retry-after'))).toBe(10);
+
+      vi.setSystemTime(burstStart + 9_000);
+      const stillLimited = await sendFrom('198.51.100.84', '/api/auth/get-session', 'GET');
+      expect(stillLimited.status).toBe(429);
+      expect(Number(stillLimited.headers.get('retry-after'))).toBe(1);
+
+      vi.setSystemTime(burstStart + 10_000);
+      const recoveredSession = await sendFrom('198.51.100.84', '/api/auth/get-session', 'GET');
+      expect(recoveredSession.status).toBe(200);
+
+      // 4. Burst on /registration/complete refuses at 51 within 15m and recovers right at 15m elapsed.
+      vi.setSystemTime(burstStart);
+      for (let i = 1; i <= 50; i += 1) {
+        const res = await sendFrom('198.51.100.85', '/api/auth/registration/complete', 'POST', {
+          code: 'C'.repeat(43),
+          name: 'Burst',
+          password: 'short',
+        });
+        expect(res.status, `burst registration ${i}`).not.toBe(429);
+      }
+      const regLimited = await sendFrom(
+        '198.51.100.85',
+        '/api/auth/registration/complete',
+        'POST',
+        {
+          code: 'C'.repeat(43),
+          name: 'Burst',
+          password: 'short',
+        }
+      );
+      expect(regLimited.status).toBe(429);
+      expect(Number(regLimited.headers.get('retry-after'))).toBe(900);
+
+      vi.setSystemTime(burstStart + 899_000);
+      const regStillLimited = await sendFrom(
+        '198.51.100.85',
+        '/api/auth/registration/complete',
+        'POST',
+        {
+          code: 'C'.repeat(43),
+          name: 'Burst',
+          password: 'short',
+        }
+      );
+      expect(regStillLimited.status).toBe(429);
+      expect(Number(regStillLimited.headers.get('retry-after'))).toBe(1);
+
+      vi.setSystemTime(burstStart + 900_000);
+      const regRecovered = await sendFrom(
+        '198.51.100.85',
+        '/api/auth/registration/complete',
+        'POST',
+        {
+          code: 'C'.repeat(43),
+          name: 'Burst',
+          password: 'short',
+        }
+      );
+      expect(regRecovered.status).not.toBe(429);
+    } finally {
+      vi.useRealTimers();
+      coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
 });

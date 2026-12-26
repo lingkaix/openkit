@@ -22,7 +22,12 @@ import {
   isServerBootstrapCompleteOffMain,
 } from './identity-storage.js';
 import type { BetterAuthServer } from './middleware.js';
-import { createSignInLimiter, SIGN_IN_SOURCE_HEADER, signInSource } from './sign-in-limiter.js';
+import {
+  type AuthRouteRateLimitStorage,
+  createSignInLimiter,
+  SIGN_IN_SOURCE_HEADER,
+  signInSource,
+} from './sign-in-limiter.js';
 
 const LOCAL_DEVELOPMENT_SECRET = 'openkit-local-development-secret-at-least-32-characters';
 
@@ -138,7 +143,16 @@ export function createBetterAuth(
   const requests = new AsyncLocalStorage<ReturnType<typeof snapshot>>();
   const current = () => requests.getStore() ?? snapshot(options.currentOpenKitConfig?.() ?? config);
   const create = (view: ReturnType<typeof snapshot>) =>
-    createSdk(coreDb, mode, secret, options, view.baseURL, view.trustedOrigins, current);
+    createSdk(
+      coreDb,
+      mode,
+      secret,
+      options,
+      view.baseURL,
+      view.trustedOrigins,
+      current,
+      limiter.routeStorage
+    );
   let sdk = create(current());
   function select(view = current()) {
     // Cookie security and URL construction are fixed by the SDK at initialization.
@@ -221,13 +235,14 @@ function createSdk(
   options: CreateBetterAuthOptions,
   baseURL: string,
   trustedOrigins: string[],
-  current: () => { signup: boolean; browserOrigins: string[] }
+  current: () => { signup: boolean; browserOrigins: string[] },
+  routeStorage: AuthRouteRateLimitStorage
 ) {
   const auth = betterAuth({
     baseURL,
     rateLimit: {
       enabled: true,
-      storage: 'memory',
+      customStorage: routeStorage,
       // Every authentication route is limited regardless of NODE_ENV; the SDK default would
       // restrict sign-in, sign-up, and password change to 3 per 10 seconds.
       customRules: {

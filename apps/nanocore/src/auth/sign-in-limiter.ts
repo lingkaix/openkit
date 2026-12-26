@@ -44,13 +44,23 @@ export function signInSource(
 
 type Bucket = { startedAt: number; attempts: number; failures: number; published: boolean };
 type KindBuckets = { accounts: Map<string, Bucket>; sources: Map<string, Bucket> };
+type RouteBucket = { startedAt: number; expiresAt: number; count: number };
 
-/** Complements the SDK's source limiter with per-account admission and native threshold Audit, without durable counters. */
+/** Fixed-window route storage contract consumed by Better Auth's rate limiter. */
+export interface AuthRouteRateLimitStorage {
+  consume(
+    key: string,
+    rule: { readonly window: number; readonly max: number }
+  ): Promise<{ allowed: boolean; retryAfter: number | null }>;
+}
+
+/** Complements the SDK's source limiter with fixed-window route storage, per-account admission, and native threshold Audit. */
 export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
   const kinds: Record<AuthAttemptKind, KindBuckets> = {
     'sign-in': { accounts: new Map(), sources: new Map() },
     'change-password': { accounts: new Map(), sources: new Map() },
   };
+  const routes = new Map<string, RouteBucket>();
   const bucket = (entries: Map<string, Bucket>, key: string): Bucket | null => {
     const now = Date.now();
     const current = entries.get(key);
@@ -66,7 +76,41 @@ export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
     entries.set(key, next);
     return next;
   };
+  const routeStorage: AuthRouteRateLimitStorage = {
+    /** Fixed-window counter anchored at window start so steady traffic below the stated rate never stalls. */
+    async consume(key, rule) {
+      const now = Date.now();
+      const windowSeconds = Math.max(1, Math.ceil(rule.window));
+      const windowMs = windowSeconds * 1000;
+      const current = routes.get(key);
+      if (current && now >= current.startedAt && now - current.startedAt < windowMs) {
+        if (current.count >= rule.max) {
+          return {
+            allowed: false,
+            retryAfter: Math.max(1, Math.ceil((current.startedAt + windowMs - now) / 1000)),
+          };
+        }
+        current.count++;
+        current.expiresAt = Math.max(current.expiresAt, current.startedAt + windowMs);
+        return { allowed: true, retryAfter: null };
+      }
+      if (routes.size >= 10_000) {
+        for (const [id, entry] of routes)
+          if (now < entry.startedAt || now >= entry.expiresAt) routes.delete(id);
+        // Saturation refuses new keys rather than evicting a live source's rate limit.
+        if (routes.size >= 10_000 && !current) {
+          return { allowed: false, retryAfter: windowSeconds };
+        }
+      }
+      if (rule.max <= 0) {
+        return { allowed: false, retryAfter: windowSeconds };
+      }
+      routes.set(key, { startedAt: now, expiresAt: now + windowMs, count: 1 });
+      return { allowed: true, retryAfter: null };
+    },
+  };
   return {
+    routeStorage,
     /** Does not keep account identifiers or passwords in limiter state. */
     async account(request: Request): Promise<string | null> {
       try {
