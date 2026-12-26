@@ -39,6 +39,7 @@ import type { CoreServices } from '../composition/core-module.js';
 import { createHostsModule } from '../composition/hosts.js';
 import { createModules } from '../composition/modules.js';
 import {
+  ControlRuntimeTargetInputSchema,
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostFencingTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
@@ -56,6 +57,7 @@ import {
   remainingTimeMs,
 } from './core-write-time.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
+import { HOST_BINDING } from './lifecycle-bindings-hosts.js';
 import { applyNativeScopeMigrations, applyServerOwnerJournal } from './migrate.js';
 import {
   mutateNanoHostDesiredObjectsOffMain,
@@ -387,6 +389,7 @@ describe('Hosts shared off-Main storage contract', () => {
         physicalEpoch: epoch1,
         receiptStoreId: receiptStore,
         hostSequence: 1,
+        slotCount: 1,
         observedAt: '2026-12-22T01:01:30.000Z',
       })
     ).rejects.toMatchObject({ code: 'nanohost_stale_host_sequence', status: 409 });
@@ -418,6 +421,7 @@ describe('Hosts shared off-Main storage contract', () => {
         physicalEpoch: epoch2,
         receiptStoreId: receiptStore,
         hostSequence: 1,
+        slotCount: 1,
         observedAt: '2026-12-22T01:02:15.000Z',
       })
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
@@ -434,6 +438,7 @@ describe('Hosts shared off-Main storage contract', () => {
       physicalEpoch: epoch2,
       receiptStoreId: receiptStore,
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T01:03:00.000Z',
     });
     expect(ready2).toMatchObject({
@@ -502,6 +507,7 @@ describe('Hosts shared off-Main storage contract', () => {
         physicalEpoch: epoch2,
         receiptStoreId: receiptStore,
         hostSequence: 2,
+        slotCount: 1,
         observedAt: '2026-12-22T01:06:30.000Z',
       })
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
@@ -625,6 +631,7 @@ describe('Hosts shared off-Main storage contract', () => {
       physicalEpoch: epoch,
       receiptStoreId: 'd'.repeat(64),
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T02:00:05.000Z',
     });
 
@@ -707,6 +714,7 @@ describe('Hosts shared off-Main storage contract', () => {
       physicalEpoch: epoch1,
       receiptStoreId,
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T03:00:01.000Z',
     });
     expect(ready1?.ready).toBe(true);
@@ -735,6 +743,7 @@ describe('Hosts shared off-Main storage contract', () => {
         physicalEpoch: epoch1,
         receiptStoreId,
         hostSequence: 2,
+        slotCount: 1,
         observedAt: '2026-12-22T03:00:03.000Z',
       })
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
@@ -752,6 +761,7 @@ describe('Hosts shared off-Main storage contract', () => {
         physicalEpoch: epoch2,
         receiptStoreId,
         hostSequence: 2,
+        slotCount: 1,
         observedAt: '2026-12-22T03:00:04.000Z',
       })
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
@@ -806,6 +816,7 @@ describe('Hosts shared off-Main storage contract', () => {
       physicalEpoch: epoch2,
       receiptStoreId,
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T03:00:06.000Z',
     });
     expect(ready2?.ready).toBe(true);
@@ -853,6 +864,7 @@ describe('Hosts shared off-Main storage contract', () => {
         physicalEpoch: epoch1,
         receiptStoreId,
         hostSequence: 1,
+        slotCount: 1,
         observedAt: '2026-12-22T04:00:02.000Z',
       })
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
@@ -905,6 +917,7 @@ describe('Hosts shared off-Main storage contract', () => {
       physicalEpoch: epoch2,
       receiptStoreId,
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T04:00:04.000Z',
     });
     expect(ready2?.ready).toBe(true);
@@ -961,6 +974,7 @@ describe('Hosts shared off-Main storage contract', () => {
         physicalEpoch: epoch1,
         receiptStoreId,
         hostSequence: 20,
+        slotCount: 1,
         observedAt: '2026-12-22T05:00:01.000Z',
       })
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
@@ -978,6 +992,7 @@ describe('Hosts shared off-Main storage contract', () => {
       physicalEpoch: epoch1,
       receiptStoreId,
       hostSequence: 20,
+      slotCount: 1,
       observedAt: '2026-12-22T05:00:02.000Z',
     });
 
@@ -1046,6 +1061,7 @@ describe('Hosts shared off-Main storage contract', () => {
         physicalEpoch: epoch1,
         receiptStoreId,
         hostSequence: 19,
+        slotCount: 1,
         observedAt: '2026-12-22T05:00:08.000Z',
       })
     ).rejects.toMatchObject({ code: 'nanohost_stale_host_sequence', status: 409 });
@@ -1065,6 +1081,7 @@ describe('Hosts shared off-Main storage contract', () => {
       physicalEpoch: epoch1,
       receiptStoreId,
       hostSequence: 21,
+      slotCount: 1,
       observedAt: '2026-12-22T05:00:09.000Z',
     });
     expect(returned?.ready).toBe(true);
@@ -1100,6 +1117,7 @@ describe('Hosts shared off-Main storage contract', () => {
         physicalEpoch: epoch2,
         receiptStoreId,
         hostSequence: 1,
+        slotCount: 1,
         observedAt: '2026-12-22T05:00:12.000Z',
       })
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
@@ -1195,6 +1213,7 @@ describe('Hosts shared off-Main storage contract', () => {
       physicalEpoch: epoch,
       receiptStoreId,
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T08:00:02.000Z',
     });
 
@@ -1365,6 +1384,7 @@ describe('Hosts shared off-Main storage contract', () => {
       physicalEpoch: epoch1,
       receiptStoreId,
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-25T06:00:01.000Z',
     });
     await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
@@ -1393,6 +1413,7 @@ describe('Hosts shared off-Main storage contract', () => {
       physicalEpoch: epoch2,
       receiptStoreId,
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-25T06:00:04.000Z',
     });
 
@@ -1441,6 +1462,7 @@ describe('Hosts shared off-Main storage contract', () => {
         physicalEpoch: epoch1,
         receiptStoreId,
         hostSequence: 2,
+        slotCount: 1,
         observedAt: '2026-12-25T06:01:07.000Z',
       })
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
@@ -1458,6 +1480,7 @@ describe('Hosts shared off-Main storage contract', () => {
       physicalEpoch: epoch3,
       receiptStoreId,
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-25T06:01:08.000Z',
     });
     const nhRead = new Database(nhPath, { readonly: true });
@@ -1821,5 +1844,40 @@ describe('Hosts shared off-Main storage contract', () => {
         server.close((error) => (error ? reject(error) : resolve()))
       );
     }
+  });
+
+  it('requires explicit positive slotCount on internal Host ready and create records without defaulting to one', () => {
+    const omittedReady = ControlRuntimeTargetInputSchema.safeParse({
+      kind: 'ready',
+      targetId: 'nh_req',
+      identityId: 'nh_req',
+      deploymentId: 'dep_req',
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: allocateEntityId('hepoch'),
+      receiptStoreId: 'a'.repeat(64),
+      hostSequence: 1,
+      observedAt: '2026-12-26T00:00:00.000Z',
+    });
+    expect(omittedReady.success).toBe(false);
+
+    expect(() =>
+      HOST_BINDING.buildCreateStatement({} as never, { targetId: 'nh_req' }, 'Unreachable', {
+        identityId: 'nh_req',
+        deploymentId: 'dep_req',
+        observedAt: '2026-12-26T00:00:00.000Z',
+        slotCount: undefined as unknown as number,
+      })
+    ).toThrow(/positive integer slotCount/);
+    expect(() =>
+      HOST_BINDING.buildCreateStatement({} as never, { targetId: 'nh_req' }, 'Unreachable', {
+        identityId: 'nh_req',
+        deploymentId: 'dep_req',
+        observedAt: '2026-12-26T00:00:00.000Z',
+        slotCount: 0,
+      })
+    ).toThrow(/positive integer slotCount/);
   });
 });

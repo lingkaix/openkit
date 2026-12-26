@@ -607,7 +607,9 @@ export function registerNanoHostTransportAdmissionRoutes({
       });
     }
 
-    const configuredMaxSandboxes = readConfiguredMaxSandboxes?.() ?? nanoHostConfig?.maxSandboxes;
+    const configuredMaxSandboxes = readConfiguredMaxSandboxes
+      ? readConfiguredMaxSandboxes()
+      : nanoHostConfig?.maxSandboxes;
     c.header('x-openkit-nanohost-transport-revision', String(transportRevision));
     return c.json({
       tokenId: admitted.tokenId,

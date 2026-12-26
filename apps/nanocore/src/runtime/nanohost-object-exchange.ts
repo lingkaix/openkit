@@ -2896,6 +2896,7 @@ export function createNanoHostObjectExchange(
         isProvedNotCommittedStorageError(error) ||
         (error instanceof NanoHostObjectExchangeError &&
           (error.code === 'sandbox_allocation_authority_closed' ||
+            error.code === 'nanohost_object_set_bound_exceeded' ||
             error.message.includes('Sandbox allocation authority')))
       ) {
         throw new NanoHostEffectNotEnqueuedError(
@@ -3097,6 +3098,33 @@ export function createNanoHostObjectExchange(
     return { targetId, objectId: frozen.incarnationId, revision };
   }
 
+  const HOST_PRESSURE_REASON_TOKENS = ['host:memory', 'host:disk'] as const;
+  type HostPressureReasonToken = (typeof HOST_PRESSURE_REASON_TOKENS)[number];
+
+  function extractHostPressureTokens(tokens: unknown): HostPressureReasonToken[] {
+    if (!Array.isArray(tokens)) return [];
+    const found: HostPressureReasonToken[] = [];
+    for (const token of HOST_PRESSURE_REASON_TOKENS) {
+      if (tokens.includes(token)) found.push(token);
+    }
+    return found;
+  }
+
+  function describeHostResourcePressure(tokens: readonly HostPressureReasonToken[]): string | null {
+    const hasMemory = tokens.includes('host:memory');
+    const hasDisk = tokens.includes('host:disk');
+    if (hasMemory && hasDisk) {
+      return 'NanoHost could not start this Sandbox because the Host is low on memory and disk space. Wait for running work or free space and try again.';
+    }
+    if (hasMemory) {
+      return 'NanoHost could not start this Sandbox because the Host is low on memory. Wait for running work to finish and try again.';
+    }
+    if (hasDisk) {
+      return 'NanoHost could not start this Sandbox because the Host is low on disk space. Free space on the Host and try again.';
+    }
+    return null;
+  }
+
   async function startSandboxObject(
     request: HostSandboxStartRequest
   ): Promise<Record<string, unknown>> {
@@ -3104,11 +3132,15 @@ export function createNanoHostObjectExchange(
     const admitted = await admitSandboxObject(request);
     const readiness = deps.readCurrentReadiness();
     const spec = request.spec;
+    let lastQueuedPressure: HostPressureReasonToken[] = [];
 
     const status = await waitForObjectStatus(
       admitted.targetId,
       admitted.objectId,
       (observed) => {
+        if (observed.phase === 'queued') {
+          lastQueuedPressure = extractHostPressureTokens(observed.waitsFor);
+        }
         if (
           observed.phase === 'attempting' &&
           observed.facts?.state === 'created' &&
@@ -3173,6 +3205,15 @@ export function createNanoHostObjectExchange(
               ? detail.receiptPhysicalEpoch
               : (readiness?.physicalEpoch ?? spec.originPhysicalEpoch),
         });
+      }
+      if (status.cause === 'deadline_exceeded_before_start') {
+        const pressureTokens = Array.isArray(detail.waitsFor)
+          ? extractHostPressureTokens(detail.waitsFor)
+          : lastQueuedPressure;
+        const pressureMessage = describeHostResourcePressure(pressureTokens);
+        if (pressureMessage !== null) {
+          throw new NanoHostObjectExchangeError(409, 'host_resource_pressure', pressureMessage);
+        }
       }
       throw new NanoHostObjectExchangeError(
         409,

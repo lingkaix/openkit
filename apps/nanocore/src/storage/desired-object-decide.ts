@@ -7,6 +7,7 @@ import {
   HostObjectStatusSchema,
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
   NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS,
+  NANOHOST_OBJECTS_PER_SANDBOX_BUDGET,
 } from '@openkit/worker-protocol';
 import type { z } from 'zod';
 import {
@@ -429,6 +430,44 @@ function toDesiredWireObject(rec: DesiredObjectRecordState): HostDesiredObject {
     want: rec.want,
     spec: rec.spec,
   });
+}
+
+/**
+ * Checks whether a Host desired-object set has room to admit one more Sandbox while reserving
+ * `NANOHOST_OBJECTS_PER_SANDBOX_BUDGET` desired objects for every running or allocating Sandbox
+ * (accounting for removing objects that still count against the single-snapshot object bound).
+ */
+export function sandboxDesiredObjectHeadroomError(
+  activeObjects: readonly Pick<DesiredObjectRecordState, 'kind' | 'want'>[],
+  unAdmittedAllocatingSandboxes = 0
+): string | null {
+  let runningSandboxes = 0;
+  let removingObjects = 0;
+  let nonSandboxNonTransferRunning = 0;
+  for (const record of activeObjects) {
+    if (record.want !== 'run') {
+      removingObjects += 1;
+    } else if (record.kind === 'sandbox') {
+      runningSandboxes += 1;
+    } else if (record.kind !== 'transfer') {
+      nonSandboxNonTransferRunning += 1;
+    }
+  }
+  const allocating = Math.max(0, unAdmittedAllocatingSandboxes);
+  const totalSandboxesAfterAdmit = runningSandboxes + allocating + 1;
+  const reservedObjects =
+    totalSandboxesAfterAdmit * NANOHOST_OBJECTS_PER_SANDBOX_BUDGET +
+    removingObjects +
+    nonSandboxNonTransferRunning;
+  const projectedActiveObjects =
+    activeObjects.length +
+    allocating * NANOHOST_OBJECTS_PER_SANDBOX_BUDGET +
+    NANOHOST_OBJECTS_PER_SANDBOX_BUDGET;
+  const requiredObjects = Math.max(reservedObjects, projectedActiveObjects);
+  if (requiredObjects > NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS) {
+    return `Host desired-object capacity requires ${requiredObjects} slots for ${totalSandboxesAfterAdmit} Sandbox(es) alongside ${removingObjects} removing object(s), exceeding the single-snapshot bound (${NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS}).`;
+  }
+  return null;
 }
 
 function checkSnapshotBounds(objects: readonly HostDesiredObject[]): string | null {
@@ -1606,7 +1645,10 @@ function decideAdmit(
   const nextActiveWire = [...state.activeObjects, newRecord]
     .sort((left, right) => compareCodeUnits(left.objectId, right.objectId))
     .map(toDesiredWireObject);
-  const boundError = checkSnapshotBounds(nextActiveWire);
+  const boundError =
+    (event.replyKind === 'admit-sandbox-allocation'
+      ? sandboxDesiredObjectHeadroomError(state.activeObjects)
+      : null) ?? checkSnapshotBounds(nextActiveWire);
   if (boundError !== null) {
     return refusedOutput(
       state,

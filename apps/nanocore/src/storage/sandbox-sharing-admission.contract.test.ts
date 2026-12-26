@@ -1842,6 +1842,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       physicalEpoch: PHYSICAL_EPOCH,
       receiptStoreId: RECEIPT_STORE_ID,
       hostSequence: 1,
+      slotCount: 1,
       observedAt: BASE_TIME,
     });
     const fenceContributor = prepareWorkerStorageContributor(

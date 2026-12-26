@@ -379,8 +379,9 @@ export function registerNanoHostTransportReadinessRoute(input: {
         );
       }
       const machineMaxSandboxes = rawMachineMax ?? advertisedSlots;
-      const configuredMaxSandboxes =
-        input.readConfiguredMaxSandboxes?.() ?? input.nanoHostConfig.maxSandboxes;
+      const configuredMaxSandboxes = input.readConfiguredMaxSandboxes
+        ? input.readConfiguredMaxSandboxes()
+        : input.nanoHostConfig.maxSandboxes;
       const effectiveSlotCount =
         configuredMaxSandboxes !== undefined
           ? Math.min(configuredMaxSandboxes, advertisedSlots, NANOHOST_MAX_SANDBOX_SLOTS)

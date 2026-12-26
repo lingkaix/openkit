@@ -393,6 +393,7 @@ async function configureHost(
     JSON.stringify({
       ...authored,
       nanohost: {
+        ...authored.nanohost,
         bind: { host: '127.0.0.1', port },
         credentialRef: 'nanohost-transport:stand-in',
         credentialSlots: { A: slot('A'), B: slot('B') },
@@ -502,6 +503,8 @@ export class OutsideHost {
   holdsPriorEpochClaims = false;
   /** The first want that Core sent for each prior-Epoch Sandbox seen by this Host process. */
   readonly priorEpochFirstWants = new Map<string, HostDesiredObject['want']>();
+  /** The `maxSandboxes` value Core offered on the most recent `/session/admit` reply, if any. */
+  lastAdmittedMaxSandboxes: number | undefined;
   /** The first thing that Core refused, or the loss of the connection; both end the work of the Host. */
   failure: unknown;
 
@@ -614,6 +617,7 @@ export class OutsideHost {
       readonly maxSandboxes?: number;
     };
     this.#generation = admittedBody.connectionGeneration;
+    this.lastAdmittedMaxSandboxes = admittedBody.maxSandboxes;
     if (!this.reportsReady) return;
     this.#readiness += 1;
     const live = [...this.#sandboxes.values()].map(({ sandboxId }) => sandboxId);

@@ -38,6 +38,7 @@ import {
   remainingTimeMs,
   scheduleMonotonicTimer,
 } from '../storage/core-write-time.js';
+import { sandboxDesiredObjectHeadroomError } from '../storage/desired-object-decide.js';
 import {
   type CollectedWorker,
   claimWorkerTurnOffMain,
@@ -55,6 +56,7 @@ import {
   type WorkerTurnClaimResult,
 } from '../storage/execution-turn-storage-ops.js';
 import {
+  readNanoHostDesiredSetOffMain,
   readWorkerImageEnvironmentOffMain,
   withdrawClosedSandboxDesiredObjectsOffMain,
 } from '../storage/nanohost-desired-objects-storage-ops.js';
@@ -98,6 +100,7 @@ import {
   NanoHostEffectNotEnqueuedError,
 } from './nanohost-effect-identity.js';
 import { readNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
+import { NanoHostObjectExchangeError } from './nanohost-object-exchange.js';
 import {
   createTurnSandbox,
   deriveTurnSandboxCreate,
@@ -1569,14 +1572,29 @@ export function createWorkerTurnRunner(deps: {
         const slotCount = Math.max(1, target?.slotCount ?? 1);
         const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, signal);
         const onTarget = openSandboxes.filter((row) => row.runtimeTargetId === readiness.targetId);
+        let blockedByObjectHeadroom = false;
         if (onTarget.length < slotCount) {
-          return {
-            targetId: readiness.targetId,
-            deploymentId: readiness.deploymentId,
-            physicalEpoch: readiness.physicalEpoch,
-            receiptStoreId: readiness.receiptStoreId,
-            slotCount,
-          };
+          const desiredSet = await readNanoHostDesiredSetOffMain(dataRoot, readiness.targetId, {
+            signal,
+          }).catch(() => null);
+          const desiredIds = new Set(desiredSet?.records.map((row) => row.objectId) ?? []);
+          const unAdmittedAllocating = onTarget.filter(
+            (row) => row.lifecycleState === 'Allocating' && !desiredIds.has(row.sandboxRuntimeId)
+          ).length;
+          const headroomError =
+            desiredSet === null
+              ? 'desired_set_unavailable'
+              : sandboxDesiredObjectHeadroomError(desiredSet.records, unAdmittedAllocating);
+          if (headroomError === null) {
+            return {
+              targetId: readiness.targetId,
+              deploymentId: readiness.deploymentId,
+              physicalEpoch: readiness.physicalEpoch,
+              receiptStoreId: readiness.receiptStoreId,
+              slotCount,
+            };
+          }
+          blockedByObjectHeadroom = true;
         }
         noteStartWait(turnId, 'host_places_in_use');
         // Only a Turn that found no place asks a Sandbox to end without its files.
@@ -1587,8 +1605,10 @@ export function createWorkerTurnRunner(deps: {
         if (hasUnowned) {
           void triggerReconcileUnreleasedSandboxes();
         }
-        // While Turns at work have every place, only the end of one of them, or another Host, gives one.
-        const ends = hasUnowned ? [] : [...threadHolds].map(({ end }) => end);
+        // While Turns at work have every place, only the end of one of them, or another Host, gives one;
+        // when waiting on removing desired objects to be forgotten, poll promptly for Host sync progress.
+        const ends =
+          hasUnowned || blockedByObjectHeadroom ? [] : [...threadHolds].map(({ end }) => end);
         await Promise.race([delay(ends.length ? 1_000 : SLOT_POLL_INTERVAL_MS, signal), ...ends]);
       }
     } finally {
@@ -3418,6 +3438,12 @@ export function createWorkerTurnRunner(deps: {
         finalOutcome = 'failed';
         finalError = { code, message, ...(explanation ? { explanation } : {}) };
       } else if (error instanceof OperationError) {
+        finalOutcome = 'failed';
+        finalError = { code: error.code, message: error.message };
+      } else if (
+        error instanceof NanoHostObjectExchangeError &&
+        error.code === 'host_resource_pressure'
+      ) {
         finalOutcome = 'failed';
         finalError = { code: error.code, message: error.message };
       } else {

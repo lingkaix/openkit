@@ -166,4 +166,68 @@ describe('many Sandboxes on one NanoHost', () => {
     ).toEqual({ desired: null, effective: 6, machineMax: 6 });
     expect(host.failure).toBeUndefined();
   }, 180_000);
+
+  it('restores the Host machine default through Ready when an explicit startup nanohost.maxSandboxes is cleared via safe reload', async () => {
+    const { core, host } = await openWorkers(seed, async (dataRoot) => {
+      const path = join(dataRoot, 'config', 'server.jsonc');
+      const current = JSON.parse(await readFile(path, 'utf8')) as {
+        nanohost?: Record<string, unknown>;
+        [key: string]: unknown;
+      };
+      await writeFile(
+        path,
+        JSON.stringify({ ...current, nanohost: { ...current.nanohost, maxSandboxes: 2 } })
+      );
+    });
+    const { workspaceId, owner, administrator } = seed.team;
+
+    await host.disconnect();
+    host.capacity = 6;
+    const ends = new Map<string, () => void>();
+    host.worker = async (turn) => {
+      const mayEnd = new Promise<void>((resolve) => ends.set(turn.lineage.turnId, resolve));
+      await turn.start();
+      await mayEnd;
+      turn.say('The work is done.');
+      await turn.finish(COMPLETED);
+    };
+    await host.connect();
+
+    // Startup limit 2 is offered at admission and applied at Ready.
+    expect(host.lastAdmittedMaxSandboxes).toBe(2);
+    expect(
+      ok(await core.call('diagnostics.setup', {}, administrator.session)).runtimeConfig
+        .nanoHostSandboxCapacity
+    ).toEqual({ desired: 2, effective: 2, machineMax: 6 });
+
+    // Clear the explicit startup limit via safe reload without restarting Core, then reconnect.
+    await writeMaxSandboxes(core, undefined);
+    const reloaded = ok(
+      await core.call('runtime.reload', { mode: 'safe', dryRun: false }, administrator.session)
+    );
+    expect(reloaded.plan.requiresRestart).toEqual([]);
+    await host.disconnect();
+    await host.connect();
+
+    // Offer MUST omit maxSandboxes and both Core and Host MUST adopt the machine default (6).
+    expect(host.lastAdmittedMaxSandboxes).toBeUndefined();
+    expect(
+      ok(await core.call('diagnostics.setup', {}, administrator.session)).runtimeConfig
+        .nanoHostSandboxCapacity
+    ).toEqual({ desired: null, effective: 6, machineMax: 6 });
+
+    // Prove more than the cleared startup limit (2) now run concurrently.
+    const four: WorkerTask[] = [
+      await startTask(core, workspaceId, owner),
+      await startTask(core, workspaceId, owner),
+      await startTask(core, workspaceId, owner),
+      await startTask(core, workspaceId, owner),
+    ];
+    for (const task of four) await workerTurn(host, task);
+    for (const task of four) ends.get(task.turnId)?.();
+    for (const task of four) {
+      expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+    }
+    expect(host.failure).toBeUndefined();
+  }, 120_000);
 });

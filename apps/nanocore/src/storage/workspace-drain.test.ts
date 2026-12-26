@@ -629,6 +629,7 @@ async function seedSandbox(dataRoot: string, workspaceId: string, userId: string
     physicalEpoch,
     receiptStoreId: 'a'.repeat(64),
     hostSequence: 1,
+    slotCount: 1,
     observedAt: '2026-12-22T01:00:05.000Z',
   });
   const work = {

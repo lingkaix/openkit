@@ -212,6 +212,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       physicalEpoch: epoch,
       receiptStoreId: 'a'.repeat(64),
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T01:00:05.000Z',
     });
 
@@ -682,6 +683,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       physicalEpoch: epoch,
       receiptStoreId: 'b'.repeat(64),
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T01:00:05.000Z',
     });
     await shutdownAllCoreStorageClients();
@@ -1074,6 +1076,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       physicalEpoch: epoch,
       receiptStoreId: 'f'.repeat(64),
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T01:00:05.000Z',
     });
 
@@ -1520,6 +1523,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       physicalEpoch: epoch,
       receiptStoreId: receiptStore,
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T01:00:05.000Z',
     });
 
@@ -1812,6 +1816,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       physicalEpoch: epoch,
       receiptStoreId: 'e'.repeat(64),
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T01:00:05.000Z',
     });
 

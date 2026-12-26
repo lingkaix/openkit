@@ -2346,6 +2346,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       physicalEpoch,
       receiptStoreId: 'a'.repeat(64),
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T01:00:05.000Z',
     });
     const work = {
