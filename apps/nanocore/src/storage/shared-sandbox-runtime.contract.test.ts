@@ -2838,4 +2838,149 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
 
     expect(host.failure).toBeUndefined();
   }, 180_000);
+
+  it('ordinary withdrawal of a shared mediated SSH grant keeps both co-resident Workers running while refusing their next uses', async () => {
+    // A-VLT-21, A-VLT-22, A-SBX-46: revoking a shared external-handle grant stops neither Worker
+    // because both retain equal live reach and no secret value was handed out, while both lose
+    // mediated SSH access on their very next call.
+    const { workspaceId, owner } = seed.team;
+    const sshRoot = await copyRoot(seed.team.dataRoot);
+    const sshSeed: WorkerSeed = {
+      ...seed,
+      team: { ...seed.team, dataRoot: sshRoot },
+    };
+    const sshKey = generateKeyPairSync('ed25519');
+    const privatePem = sshKey.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
+    const { grantId } = await storeApprovedSecretGrant(sshSeed, privatePem, 'external-handle');
+    const sshDecl = {
+      id: 'ssh',
+      requirementId: 'ssh-key',
+      required: true,
+      visibility: 'external-handle',
+      consumer: 'ssh-agent',
+      purpose: 'Shared mediated SSH agent key for ordinary withdrawal check.',
+    };
+    const { core, host } = await openMultiHarnessWorkers(
+      sshSeed,
+      async (dataRoot) => {
+        for (const file of ['agents/codex.agent.jsonc', 'agents/pi.agent.jsonc']) {
+          await editJsonFile(join(dataRoot, 'config', file), (agent) => {
+            const sbx = (agent.sandbox as Record<string, unknown> | undefined) ?? {};
+            agent.sandbox = { ...sbx, credentialDeclarations: [sshDecl] };
+          });
+        }
+        await editJsonFile(
+          join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
+          (doc) => {
+            const ws = doc.workspace as Record<string, unknown>;
+            ws.agents = [
+              {
+                agentId: WORKER_AGENT,
+                credentialBindings: [{ requirementId: 'ssh-key', vaultGrantId: grantId }],
+              },
+              {
+                agentId: PI_AGENT,
+                credentialBindings: [{ requirementId: 'ssh-key', vaultGrantId: grantId }],
+              },
+            ];
+          }
+        );
+      },
+      1
+    );
+    const ctrl = makeControlledWorker(host);
+
+    const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+    const turnA = await workerTurn(host, taskA);
+    const taskB = await startAgentTask(core, workspaceId, owner.session, PI_AGENT);
+    const turnB = await workerTurn(host, taskB);
+    expect(turnA.place.spec.sandboxId).toBe(turnB.place.spec.sandboxId);
+
+    // Both Workers sign with the shared mediated SSH key before withdrawal.
+    const challenge = Buffer.from('shared-sandbox-ordinary-revoke-challenge-1226');
+    const listA = await askCredentialHelper(turnA, 'ssh', {
+      protocol: 'ssh-agent',
+      operation: 'identities',
+    });
+    expect(listA.status).toBe(200);
+    const keyBlob = (listA.body.identities as readonly { readonly keyBlob: string }[])[0]!.keyBlob;
+    for (const turn of [turnA, turnB]) {
+      const signed = await askCredentialHelper(turn, 'ssh', {
+        protocol: 'ssh-agent',
+        operation: 'sign',
+        flags: 0,
+        keyBlob,
+        data: challenge.toString('base64'),
+      });
+      expect(signed.status).toBe(200);
+      expect(
+        verify(
+          null,
+          challenge,
+          createPublicKey(sshKey.privateKey),
+          Buffer.from(String(signed.body.signature), 'base64').subarray(-64)
+        )
+      ).toBe(true);
+    }
+
+    // Ordinary grant revocation stops neither Worker and reports no value-bearing holders.
+    const revoked = ok(
+      await core.call('vault.grant-revoke', { workspaceId, grantId }, owner.session)
+    ) as {
+      readonly keptByTurns: {
+        readonly turns: readonly unknown[];
+        readonly hiddenCount: number;
+        readonly complete: boolean;
+      };
+    };
+    expect(revoked.keptByTurns).toEqual({
+      turns: [],
+      hiddenCount: 0,
+      complete: true,
+    });
+
+    // Both Workers' next SSH agent uses are refused immediately.
+    for (const turn of [turnA, turnB]) {
+      const refusedList = await askCredentialHelper(turn, 'ssh', {
+        protocol: 'ssh-agent',
+        operation: 'identities',
+      });
+      expect(refusedList).toEqual({
+        status: 403,
+        body: { code: 'credential_helper_unavailable', message: 'Credential unavailable.' },
+      });
+      const refusedSign = await askCredentialHelper(turn, 'ssh', {
+        protocol: 'ssh-agent',
+        operation: 'sign',
+        flags: 0,
+        keyBlob,
+        data: challenge.toString('base64'),
+      });
+      expect(refusedSign).toEqual({
+        status: 403,
+        body: { code: 'credential_helper_unavailable', message: 'Credential unavailable.' },
+      });
+    }
+
+    // Both co-resident Workers remain alive, unfenced, non-draining, and continue inference cleanly.
+    expect((await turnA.infer('Worker A continues after ordinary SSH revocation.')).status).toBe(
+      200
+    );
+    expect((await turnB.infer('Worker B continues after ordinary SSH revocation.')).status).toBe(
+      200
+    );
+    const open = await listOpenExecutionSandboxesOffMain(core.dataRoot);
+    expect(open).toHaveLength(1);
+    expect(open[0]!.drainState).toBe('accepting');
+    expect(open[0]!.tokenFenced).toBe(false);
+
+    ctrl.finish(taskA.turnId);
+    ctrl.finish(taskB.turnId);
+    expect((await endOfTask(core, host, taskA, owner)).status).toBe('completed');
+    expect((await endOfTask(core, host, taskB, owner)).status).toBe('completed');
+    await expect.poll(() => countOpenSandboxes(core, sshSeed), PATIENCE).toBe(0);
+    expect(host.failure).toBeUndefined();
+    await host.disconnect();
+    await core.stop();
+  }, 180_000);
 });
