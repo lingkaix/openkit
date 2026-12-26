@@ -4361,7 +4361,6 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             kind: 'participant-dispose',
             sandboxIncarnation: input.sandboxRuntimeId,
             participantId: participant.participantId,
-            closeRef: input.closeRef,
             workspaceCleanupVerified: true,
             proof:
               input.proof.kind === 'never-sent-pre-t1'
