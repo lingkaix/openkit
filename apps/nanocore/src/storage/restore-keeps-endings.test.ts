@@ -632,8 +632,8 @@ describe('whole-deployment restore preserves access endings', () => {
         ownerSymbol: 'pauseRestoredAutomations',
       },
       catalog: {
-        status: 'documented-exception',
-        reason: 'Reconciled by the tools/connectors commit (A-FLT-71).',
+        status: 'invoked',
+        ownerSymbol: 'disableCatalogToolsOnRestore',
       },
     };
     const endingsSource = await readFile(

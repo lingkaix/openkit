@@ -1,11 +1,14 @@
 import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
+  type CatalogTargetKey,
   OpenKitConfigSchema,
   parseWorkspacePolicyDocument,
+  type ResourceCatalogDocument,
   WORKSPACE_RESOURCE_POLICY_FEATURE,
   WorkspaceConfigSchema,
 } from '@openkit/config-schema';
+import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
 import { compareCodeUnits, type PolicyDocumentV1 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { readCanonicalTextFileAsync, readLayoutDirectory } from '@openkit/storage';
@@ -26,6 +29,17 @@ import {
   readWorkspaceMembershipForRestoreInTx,
   reconcileWorkspaceMembershipOnRestoreInTx,
 } from '../auth/membership-copy.js';
+import {
+  type CatalogTargetRef,
+  catalogTargetKey,
+  computeCatalogTargetDigest,
+  prepareCatalogDigestView,
+  resourceCatalogDocumentPath,
+} from '../catalog/resource-catalog.js';
+import {
+  disableCatalogToolsOnRestore,
+  inspectConfirmedEnabledSupplyDigestsInTx,
+} from '../catalog/supply-copy.js';
 import {
   type RestoreChannelBindingsSnapshot,
   readChannelBindingsForRestoreInTx,
@@ -86,6 +100,15 @@ export interface ResolvedReplacesSource {
   readonly notices: readonly string[];
 }
 
+/** One tool or connector binding switched off by whole-deployment restore (`A-FLT-71`). */
+export interface DisabledSupplyTarget {
+  readonly scope: 'server' | 'workspace';
+  readonly workspaceId: string | null;
+  readonly workspaceName: string | null;
+  readonly targetKind: 'mcp' | 'connector';
+  readonly targetId: string;
+}
+
 /** Counts of access endings and reconciliations recorded by whole-deployment restore. */
 export interface RestoreReconciliationCounts {
   readonly endedSessions: number;
@@ -110,6 +133,7 @@ export interface RestoreReconciliationCounts {
   readonly settledSchedulerAttempts: number;
   readonly cancelledSchedulerAdmissions: number;
   readonly pausedAutomations: number;
+  readonly disabledSupplyTargets: number;
 }
 
 /** Operator-visible reconciliation report returned alongside the restore result. */
@@ -120,6 +144,7 @@ export interface RestoreReconciliationReport {
   readonly operatorAcceptedBackupAccess: boolean;
   readonly acceptedBackupAccessOwners: readonly string[];
   readonly disabledUsersMissingInReplaced: readonly string[];
+  readonly disabledSupplyTargets: readonly DisabledSupplyTarget[];
   readonly counts: RestoreReconciliationCounts;
   readonly notices: readonly string[];
 }
@@ -140,6 +165,7 @@ interface ReplacedCoreInspection {
   readonly workspaceRegistry: ReadonlyMap<string, WorkspaceRegistryRestoreRow>;
   readonly serverPolicyAdmissions: RestoreServerPolicyAdmissionsSnapshot;
   readonly hasRecordedNanoHostOwner: boolean;
+  readonly confirmedServerSupplyDigests: ReadonlyMap<CatalogTargetKey, string> | null;
 }
 
 interface ValidatedServerPolicy {
@@ -682,6 +708,25 @@ function passwordBackupNotice(backupCreatedAt: string): string {
   return `Core database endings were not compared: passwords are those of ${backupCreatedAt}; whoever changed theirs after it signs in with the old password and changes it again. For a password that leaked, keep the server closed to others, run openkit-operator admin recover-access to restore an active server-admin Token for an administrator, start Core, sign in as that administrator, and disable the affected person with user.disable. Nobody can enable a disabled person again.`;
 }
 
+/** Keeps an enabled supply target on only when it is enabled and identical in the replaced catalog. */
+function keepSupplyTargetWhenUnchanged(
+  confirmedDigests: ReadonlyMap<CatalogTargetKey, string> | null,
+  owner: ResourceCatalogOwner
+): (target: CatalogTargetRef, currentCatalog: ResourceCatalogDocument) => boolean {
+  if (!confirmedDigests || confirmedDigests.size === 0) return () => false;
+  let cachedCatalog: ResourceCatalogDocument | undefined;
+  let cachedView: ReturnType<typeof prepareCatalogDigestView> | undefined;
+  return (target, currentCatalog) => {
+    const replacedDigest = confirmedDigests.get(catalogTargetKey(target));
+    if (!replacedDigest) return false;
+    if (cachedCatalog !== currentCatalog || !cachedView) {
+      cachedCatalog = currentCatalog;
+      cachedView = prepareCatalogDigestView(currentCatalog);
+    }
+    return computeCatalogTargetDigest(currentCatalog, owner, target, cachedView) === replacedDigest;
+  };
+}
+
 function credentialsTemporaryWarning(backupCreatedAt: string): string {
   return `Credentials and their permissions are those of the backup from ${backupCreatedAt} and have to be checked.`;
 }
@@ -731,6 +776,7 @@ export async function reconcileStagedRestoreEndings(input: {
     let replacedNanoHost: RestoreNanoHostCredentialsSnapshot | null = null;
     let presentServerPolicy: ValidatedServerPolicy | null = null;
     const workspaceMemberships = new Map<string, RestoreWorkspaceMembershipSnapshot>();
+    const workspaceSupplyDigests = new Map<string, ReadonlyMap<CatalogTargetKey, string> | null>();
     const workspacePolicies = new Map<string, ValidatedWorkspacePolicy>();
     const deletedWorkspaces = new Set<string>();
 
@@ -753,6 +799,11 @@ export async function reconcileStagedRestoreEndings(input: {
             const hasRecordedNanoHostOwner = Boolean(
               tx.get('SELECT 1 FROM server_settings WHERE key = ?', 'storage.server-owner:nanohost')
             );
+            const confirmedServerSupplyDigests = inspectConfirmedEnabledSupplyDigestsInTx(
+              tx,
+              resourceCatalogDocumentPath(replacedPath, { kind: 'server' }),
+              { kind: 'server' }
+            );
             return {
               betterAuth,
               accessTokens,
@@ -760,6 +811,7 @@ export async function reconcileStagedRestoreEndings(input: {
               workspaceRegistry: new Map(registryRows.map((row) => [row.workspace_id, row])),
               serverPolicyAdmissions,
               hasRecordedNanoHostOwner,
+              confirmedServerSupplyDigests,
             };
           },
           scratchParentDir
@@ -863,12 +915,23 @@ export async function reconcileStagedRestoreEndings(input: {
             replacedWsRow.active_db_generation
           );
           try {
-            const membership = await withPrivateReadOnlyDatabase(
+            const inspectedWs = await withPrivateReadOnlyDatabase(
               replacedWsDbPath,
-              (tx) => readWorkspaceMembershipForRestoreInTx(tx, wsId),
+              (tx) => ({
+                membership: readWorkspaceMembershipForRestoreInTx(tx, wsId),
+                confirmedSupplyDigests: inspectConfirmedEnabledSupplyDigestsInTx(
+                  tx,
+                  resourceCatalogDocumentPath(replacedPath, {
+                    kind: 'workspace',
+                    workspaceId: wsId,
+                  }),
+                  { kind: 'workspace', workspaceId: wsId }
+                ),
+              }),
               scratchParentDir
             );
-            workspaceMemberships.set(wsId, membership);
+            workspaceMemberships.set(wsId, inspectedWs.membership);
+            workspaceSupplyDigests.set(wsId, inspectedWs.confirmedSupplyDigests);
           } catch (error) {
             if (!(error instanceof RestoreSourceUnreadableError)) throw error;
             unreadableOwners.set(
@@ -925,7 +988,13 @@ export async function reconcileStagedRestoreEndings(input: {
       }
     }
 
-    // 1. Reconcile staged Core database (Better Auth, Workspace owners, Access Tokens, Channels, Policy admissions).
+    // 1. Reconcile staged Core database (Better Auth, Workspace owners, Access Tokens, Channels, Policy admissions, Scheduler claims, Server Supply).
+    const restoreSystemActor = {
+      kind: 'system' as const,
+      id: 'openkit-restore',
+      responsibleUserId: null,
+    };
+    const disabledSupplyTargets: DisabledSupplyTarget[] = [];
     let updatedWorkspaceOwners = 0;
     const coreOutcome = withStagedDatabaseWrite(coreDbPath(input.stagingRoot), 'core', (tx) => {
       const betterAuthResult = reconcileBetterAuthOnRestoreInTx(
@@ -974,6 +1043,19 @@ export async function reconcileStagedRestoreEndings(input: {
       }
 
       const schedulerResult = settleRestoredSchedulerClaimsInTx(tx, now);
+      const disabledServerTargets = disableCatalogToolsOnRestore({
+        tx,
+        catalogPath: resourceCatalogDocumentPath(input.stagingRoot, { kind: 'server' }),
+        owner: { kind: 'server' },
+        now: nowIso,
+        actor: restoreSystemActor,
+        requestId: `backup-restore:${input.backupId}:server`,
+        keepTarget: keepSupplyTargetWhenUnchanged(
+          replacedCore?.confirmedServerSupplyDigests ?? null,
+          { kind: 'server' }
+        ),
+        actionPrefix: 'backup.restore.supply-deactivate',
+      });
 
       const activeUsers = tx.all<{ readonly id: string }>(
         "SELECT id FROM users WHERE status = 'active'"
@@ -983,9 +1065,29 @@ export async function reconcileStagedRestoreEndings(input: {
         tokenResult,
         channelResult,
         schedulerResult,
+        disabledServerTargets,
         activeUserIds: new Set(activeUsers.map((row) => row.id)),
       };
     });
+
+    if (coreOutcome.disabledServerTargets.length > 0) {
+      for (const target of coreOutcome.disabledServerTargets) {
+        if (target.targetKind !== 'mcp' && target.targetKind !== 'connector') continue;
+        disabledSupplyTargets.push({
+          scope: 'server',
+          workspaceId: null,
+          workspaceName: null,
+          targetKind: target.targetKind,
+          targetId: target.targetId,
+        });
+      }
+      const names = coreOutcome.disabledServerTargets
+        .map((target) => `${target.targetKind}:${target.targetId}`)
+        .join(', ');
+      notices.push(
+        `Switched off server tools/connectors that were changed, disabled, or could not be compared (enable again as needed): ${names}.`
+      );
+    }
 
     if (coreOutcome.betterAuthResult.disabledUsersMissingInReplaced.length > 0) {
       notices.push(
@@ -1005,18 +1107,13 @@ export async function reconcileStagedRestoreEndings(input: {
         )
       : { endedHostEnrolments: 0, endedHostTokens: 0 };
 
-    // 4. Reconcile each non-deleted staged Workspace (memberships, invitations, waiting work, schedules, Policy).
+    // 4. Reconcile each non-deleted staged Workspace (memberships, invitations, waiting work, schedules, tools/connectors, Policy).
     let removedWorkspaceMembers = 0;
     let revokedWorkspaceInvitations = 0;
     let updatedWorkspacePolicies = 0;
     let restrictedDeletedWorkspacePolicies = 0;
     let settledRestoredTurns = 0;
     let pausedAutomations = 0;
-    const restoreSystemActor = {
-      kind: 'system' as const,
-      id: 'openkit-restore',
-      responsibleUserId: null,
-    };
 
     for (const stagedWs of stagedWorkspaces) {
       const wsId = stagedWs.workspace_id;
@@ -1036,9 +1133,26 @@ export async function reconcileStagedRestoreEndings(input: {
         if (existsSync(stagedWsDbPath)) {
           const wsResult = withStagedDatabaseWrite(stagedWsDbPath, 'workspace', (tx) => {
             const paused = pauseRestoredAutomations(tx, nowIso);
+            const disabledWsTargets = disableCatalogToolsOnRestore({
+              tx,
+              catalogPath: resourceCatalogDocumentPath(input.stagingRoot, {
+                kind: 'workspace',
+                workspaceId: wsId,
+              }),
+              owner: { kind: 'workspace', workspaceId: wsId },
+              now: nowIso,
+              actor: restoreSystemActor,
+              requestId: `backup-restore:${input.backupId}:${wsId}`,
+              keepTarget: keepSupplyTargetWhenUnchanged(
+                isDeleted ? null : (workspaceSupplyDigests.get(wsId) ?? null),
+                { kind: 'workspace', workspaceId: wsId }
+              ),
+              actionPrefix: 'backup.restore.supply-deactivate',
+            });
             if (isDeleted) {
               return {
                 paused,
+                disabledWsTargets,
                 ...reconcileWorkspaceMembershipOnRestoreInTx(tx, {
                   mode: 'deleted',
                   workspaceId: wsId,
@@ -1052,6 +1166,7 @@ export async function reconcileStagedRestoreEndings(input: {
             if (membership && replacedCore) {
               return {
                 paused,
+                disabledWsTargets,
                 ...reconcileWorkspaceMembershipOnRestoreInTx(tx, {
                   mode: 'compare',
                   workspaceId: wsId,
@@ -1064,6 +1179,7 @@ export async function reconcileStagedRestoreEndings(input: {
             }
             return {
               paused,
+              disabledWsTargets,
               ...reconcileWorkspaceMembershipOnRestoreInTx(tx, {
                 mode: 'unreadable-backup-accepted',
                 workspaceId: wsId,
@@ -1076,6 +1192,24 @@ export async function reconcileStagedRestoreEndings(input: {
           removedWorkspaceMembers += wsResult.removedWorkspaceMembers;
           revokedWorkspaceInvitations += wsResult.revokedWorkspaceInvitations;
           pausedAutomations += wsResult.paused;
+          if (wsResult.disabledWsTargets.length > 0) {
+            for (const target of wsResult.disabledWsTargets) {
+              if (target.targetKind !== 'mcp' && target.targetKind !== 'connector') continue;
+              disabledSupplyTargets.push({
+                scope: 'workspace',
+                workspaceId: wsId,
+                workspaceName: wsName,
+                targetKind: target.targetKind,
+                targetId: target.targetId,
+              });
+            }
+            const names = wsResult.disabledWsTargets
+              .map((target) => `${target.targetKind}:${target.targetId}`)
+              .join(', ');
+            notices.push(
+              `Switched off tools/connectors in ${wsLabel} that were changed, disabled, or could not be compared (enable again as needed): ${names}.`
+            );
+          }
 
           // Settle captured open/queued Turns, Items, Gates, Agents, Goals, and Tasks in their own
           // History-owned transaction so restored snapshots never re-launch old work (A-STO-32).
@@ -1146,6 +1280,7 @@ export async function reconcileStagedRestoreEndings(input: {
       settledSchedulerAttempts: coreOutcome.schedulerResult.settledSchedulerAttempts,
       cancelledSchedulerAdmissions: coreOutcome.schedulerResult.cancelledSchedulerAdmissions,
       pausedAutomations,
+      disabledSupplyTargets: disabledSupplyTargets.length,
     };
 
     // 5. Record one Audit event in the restored Core database with backup ID, counts, and operator statement.
@@ -1180,6 +1315,7 @@ export async function reconcileStagedRestoreEndings(input: {
       operatorAcceptedBackupAccess,
       acceptedBackupAccessOwners,
       disabledUsersMissingInReplaced: coreOutcome.betterAuthResult.disabledUsersMissingInReplaced,
+      disabledSupplyTargets,
       counts,
       notices,
     };

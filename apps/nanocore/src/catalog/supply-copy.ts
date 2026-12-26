@@ -1,7 +1,15 @@
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { digestOpenKitTree, type ResourceCatalogDocument } from '@openkit/config-schema';
+import {
+  type CatalogTargetKey,
+  digestOpenKitTree,
+  type ResourceCatalogDocument,
+} from '@openkit/config-schema';
+import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
+import type { ActorRef } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { WorkspaceRecords, WorkspaceRestore } from '../storage/workspace-copy.js';
 import {
   AGENT_RESOURCE_CATALOG_EXPORT_PATH,
@@ -10,6 +18,9 @@ import {
 } from './catalog-portability.js';
 import {
   type CatalogTargetRef,
+  catalogTargetKey,
+  computeCatalogTargetDigest,
+  prepareCatalogDigestView,
   publishResourceCatalogAt,
   readResourceCatalogAt,
   verifySkillSnapshotAt,
@@ -41,51 +52,120 @@ const switchedOff = <T extends { readonly enabled: boolean; readonly revision: n
   binding.enabled ? { ...binding, enabled: false, revision: binding.revision + 1 } : binding;
 
 /**
- * Switches off every tool and connector that the backup had on. Somebody may have taken one away
- * since, so a person authorizes each again. The catalog changes as with any other command: an
- * admission, the next revision, and a completion that continues the history of each target.
+ * Reads a replaced catalog together with its DB confirmation proof and returns the canonical
+ * `computeCatalogTargetDigest` of every currently enabled tool or connector target, or `null` when
+ * the catalog or its proof cannot be read or verified.
  */
-function disableTools({ copy, now, restoredBy }: WorkspaceRestore): void {
-  const { tx, workspaceId } = copy;
-  const owner = { kind: 'workspace' as const, workspaceId };
-  const path = join(copy.root, ...CATALOG.split('/'));
-  const current = readResourceCatalogAt(path, owner);
-  const targets = enabledTargets(current);
-  if (targets.length === 0) return;
-  const { previousCompletionByTargetKey } = prepareTargetsAt(tx, path, {
+export function inspectConfirmedEnabledSupplyDigestsInTx(
+  tx: StorageReadTx,
+  catalogPath: string,
+  owner: ResourceCatalogOwner
+): ReadonlyMap<CatalogTargetKey, string> | null {
+  if (!existsSync(catalogPath)) return null;
+  let catalog: ResourceCatalogDocument;
+  try {
+    catalog = readResourceCatalogAt(catalogPath, owner);
+  } catch {
+    return null;
+  }
+  const enabled = enabledTargets(catalog);
+  if (enabled.length === 0) return new Map();
+  try {
+    assertCatalogTargetsConfirmed(tx, {
+      owner,
+      catalog,
+      catalogExists: true,
+      targetKeys: new Set(enabled.map((target) => catalogTargetKey(target))),
+      check: 'restore-compare',
+    });
+  } catch {
+    return null;
+  }
+  const view = prepareCatalogDigestView(catalog);
+  const digests = new Map<CatalogTargetKey, string>();
+  for (const target of enabled) {
+    digests.set(catalogTargetKey(target), computeCatalogTargetDigest(catalog, owner, target, view));
+  }
+  return digests;
+}
+
+/**
+ * Switches off the enabled tools and connectors of a Workspace or Server catalog that a restore
+ * must not keep on (`A-FLT-71`). Uses the same admission, revision bump, and confirmed completion
+ * Audit lineage as every other Supply command, and returns the targets that were switched off.
+ */
+export function disableCatalogToolsOnRestore(input: {
+  readonly tx: StorageWriteTx;
+  readonly catalogPath: string;
+  readonly owner: ResourceCatalogOwner;
+  readonly now: string;
+  readonly actor: ActorRef;
+  readonly requestId: string;
+  readonly keepTarget?:
+    | ((target: CatalogTargetRef, currentCatalog: ResourceCatalogDocument) => boolean)
+    | undefined;
+  readonly actionPrefix?:
+    | 'workspace.restore.supply-deactivate'
+    | 'backup.restore.supply-deactivate'
+    | undefined;
+}): readonly CatalogTargetRef[] {
+  const { tx, catalogPath, owner, now, actor, requestId } = input;
+  if (!existsSync(catalogPath)) return [];
+  const current = readResourceCatalogAt(catalogPath, owner);
+  const allEnabled = enabledTargets(current);
+  if (allEnabled.length === 0) return [];
+  const targets = input.keepTarget
+    ? allEnabled.filter((target) => !input.keepTarget!(target, current))
+    : allEnabled;
+  if (targets.length === 0) return [];
+
+  const disableKeys = new Set(targets.map((target) => catalogTargetKey(target)));
+  const actionPrefix = input.actionPrefix ?? 'workspace.restore.supply-deactivate';
+  const { previousCompletionByTargetKey } = prepareTargetsAt(tx, catalogPath, {
     owner,
     targets,
     check: 'restore-deactivation',
   });
   const audit = {
-    workspaceId,
-    actor: { kind: 'user' as const, id: restoredBy.userId },
-    requestId: restoredBy.requestId,
+    workspaceId: owner.kind === 'workspace' ? owner.workspaceId : null,
+    actor,
+    requestId,
     category: 'command' as const,
-    resource: `workspace:${workspaceId}`,
+    resource: owner.kind === 'workspace' ? `workspace:${owner.workspaceId}` : 'server:catalog',
     resourceRevision: current.revision + 1,
     outcome: 'succeeded' as const,
     now: new Date(now),
   };
   const admission = prepareAuditEvent({
     ...audit,
-    action: 'workspace.restore.supply-deactivate.admit',
+    action: `${actionPrefix}.admit`,
     summary: 'The restore switches off the tools and connectors of the backup.',
   });
   appendAuditEvent(tx, admission);
-  const published = publishResourceCatalogAt(path, {
+  const published = publishResourceCatalogAt(catalogPath, {
     owner,
     expectedRevision: current.revision,
     catalog: {
       ...current,
-      mcp: { ...current.mcp, bindings: current.mcp.bindings.map(switchedOff) },
+      mcp: {
+        ...current.mcp,
+        bindings: current.mcp.bindings.map((binding) =>
+          disableKeys.has(catalogTargetKey({ targetKind: 'mcp', targetId: binding.entryId }))
+            ? switchedOff(binding)
+            : binding
+        ),
+      },
       ...(current.connectors
         ? {
             connectors: {
               ...current.connectors,
               entries: current.connectors.entries.map((entry) => ({
                 ...entry,
-                binding: entry.binding && switchedOff(entry.binding),
+                binding:
+                  entry.binding &&
+                  disableKeys.has(catalogTargetKey({ targetKind: 'connector', targetId: entry.id }))
+                    ? switchedOff(entry.binding)
+                    : entry.binding,
               })),
             },
           }
@@ -97,11 +177,11 @@ function disableTools({ copy, now, restoredBy }: WorkspaceRestore): void {
     tx,
     prepareAuditEvent({
       ...audit,
-      action: 'workspace.restore.supply-deactivate',
+      action: actionPrefix,
       supplyPublication: buildSupplyPublicationEvidence({
         owner,
         admissionAuditEventId: admission.id,
-        expectedInputHash: sha256CanonicalJson({ workspaceId, restoredBy, targets }),
+        expectedInputHash: sha256CanonicalJson({ owner, actor, requestId, targets }),
         baseRevision: current.revision,
         publishedCatalog: published,
         targets,
@@ -111,6 +191,24 @@ function disableTools({ copy, now, restoredBy }: WorkspaceRestore): void {
       summary: 'The restore switched off the tools and connectors of the backup.',
     })
   );
+  return targets;
+}
+
+/**
+ * Switches off every tool and connector that the backup had on. Somebody may have taken one away
+ * since, so a person authorizes each again. The catalog changes as with any other command: an
+ * admission, the next revision, and a completion that continues the history of each target.
+ */
+function disableTools({ copy, now, restoredBy }: WorkspaceRestore): void {
+  disableCatalogToolsOnRestore({
+    tx: copy.tx,
+    catalogPath: join(copy.root, ...CATALOG.split('/')),
+    owner: { kind: 'workspace', workspaceId: copy.workspaceId },
+    now,
+    actor: { kind: 'user', id: restoredBy.userId },
+    requestId: restoredBy.requestId,
+    actionPrefix: 'workspace.restore.supply-deactivate',
+  });
 }
 
 /** The tools, Skills, plugins and connectors that a Workspace offers, and who switched them on. */
