@@ -725,7 +725,7 @@ function keepSupplyTargetWhenUnchanged(
 }
 
 function credentialsTemporaryWarning(backupCreatedAt: string): string {
-  return `Credentials and their permissions are those of the backup from ${backupCreatedAt} and have to be checked.`;
+  return `Credentials and their permissions are those of the backup from ${backupCreatedAt} and have to be checked. Emergency credential stops requested after that backup are not known to the restored Core, so Sandboxes from that time have to be checked and removed on the Host.`;
 }
 
 /**

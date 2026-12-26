@@ -654,7 +654,7 @@ describe('whole-deployment restore preserves access endings', () => {
       'Vault history': {
         status: 'documented-exception',
         reason:
-          'Vault restore reconciliation lands separately; restore output warns that backup credentials remain as backed up.',
+          'Vault restore reconciliation and open emergency stop carry-over land separately because older launches require proof from the Host; restore output warns that backup credentials and post-backup emergency stops have to be checked on the Host.',
       },
     };
     const endingsSource = await readFile(
@@ -711,7 +711,9 @@ describe('whole-deployment restore preserves access endings', () => {
     expect(summary.notices.some((n) => n.includes(seeded.missingUserId))).toBe(true);
     expect(
       summary.notices.some((n) =>
-        /Credentials and their permissions are those of the backup.*have to be checked/i.test(n)
+        /Credentials and their permissions are those of the backup.*have to be checked.*Emergency credential stops requested after that backup are not known to the restored Core.*checked and removed on the Host/i.test(
+          n
+        )
       )
     ).toBe(true);
     expect(summary.reconciliation.counts.endedSessions).toBeGreaterThan(0);
