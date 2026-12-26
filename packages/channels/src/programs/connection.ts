@@ -66,7 +66,10 @@ export function openConnection() {
   let report = 0;
   let reported: Promise<unknown> = Promise.resolve();
   const status = (
-    state: { state: 'ready'; account: object } | { state: 'problem'; text: string }
+    state:
+      | { state: 'ready'; account: object }
+      | { state: 'problem'; text: string }
+      | ({ state: 'stopped' } & Params<'next'>)
   ) => {
     report += 1;
     const params = { report, ...state };
@@ -78,6 +81,18 @@ export function openConnection() {
   let continueSending = () => {};
   let reminder: NodeJS.Timeout | undefined;
   const places = new Map<string, Promise<void>>();
+  /** The last message that this program sent, and the one that it is sending now. */
+  let last: Params<'next'> = { after: 0, outcome: null };
+  let sending: Promise<void> | undefined;
+  let ending: Promise<never> | undefined;
+
+  /** The platform does not work now. The text is fixed, and holds nothing that the platform sent. */
+  async function problem(text: string) {
+    clearInterval(reminder);
+    reminder = setInterval(() => void status({ state: 'problem', text }), REPORT_MS);
+    isWorking = false;
+    await status({ state: 'problem', text });
+  }
 
   return {
     session,
@@ -106,13 +121,7 @@ export function openConnection() {
       isWorking = true;
       continueSending();
     },
-    /** The platform does not work now. The text is fixed, and holds nothing that the platform sent. */
-    async problem(text: string) {
-      clearInterval(reminder);
-      reminder = setInterval(() => void status({ state: 'problem', text }), REPORT_MS);
-      isWorking = false;
-      await status({ state: 'problem', text });
-    },
+    problem,
     /** Hands in a message of a person. Those of one place keep their order. */
     receive(message: Params<'message'>) {
       const { place } = message;
@@ -131,8 +140,7 @@ export function openConnection() {
       places.set(place, done);
     },
     /** Sends what OpenKit hands out, one message at a time, and reports each result at once. */
-    async sendMessages(send: (message: ChannelSend) => Promise<ChannelOutcome>): Promise<never> {
-      let last: Params<'next'> = { after: 0, outcome: null };
+    async sendMessages(send: (message: ChannelSend) => Promise<ChannelOutcome>) {
       let isReported = true;
       for (;;) {
         if (isReported && !isWorking)
@@ -140,9 +148,33 @@ export function openConnection() {
             continueSending = resolve;
           });
         const { send: message } = (await call('next', last)) as { send: ChannelSend | null };
-        if (message) last = { after: message.number, outcome: await send(message) };
+        if (ending) return;
         isReported = message === null;
+        if (!message) continue;
+        if (message.number <= last.after) {
+          // A number is sent at most once. The next question says again how it went.
+          await wait(1000);
+          continue;
+        }
+        sending = send(message).then((outcome) => {
+          last = { after: message.number, outcome };
+        });
+        await sending;
+        if (ending) return;
       }
+    },
+    /**
+     * Ends the program for a reason that only a person can change. The open message is finished first,
+     * and its result goes out with the last report, so that no other message is handed out for it.
+     */
+    end(text: string): Promise<never> {
+      ending ??= (async () => {
+        await sending;
+        await problem(text);
+        await status({ state: 'stopped', ...last });
+        process.exit();
+      })();
+      return ending;
     },
   };
 }
