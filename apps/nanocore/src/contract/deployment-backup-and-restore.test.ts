@@ -21,6 +21,7 @@ import {
   runRestoreCommand,
   seedTeam,
   startCore,
+  WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import {
   lastToolResult,
@@ -403,7 +404,7 @@ describe('a backup of the whole deployment', () => {
       const { session } = administrator;
       const id = 'server.jsonc';
       const { content, file: state } = ok(await core.call('runtime.file-read', { id }, session));
-      const server = { ...JSON.parse(content).server, cors: { origins: [origin] } };
+      const server = { ...JSON.parse(content).server, cors: { origins: [WEB_ORIGIN, origin] } };
       const next = JSON.stringify({ ...JSON.parse(content), server });
       const change = { id, kind: 'server', content: next, expectedRevision: state.revision };
       ok(await core.call('runtime.file-update', change, session));

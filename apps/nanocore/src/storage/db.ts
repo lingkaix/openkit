@@ -42,6 +42,7 @@ import {
   ServerOwnerAdmissionError,
   type SplitStorageOwner,
   type StorageMigrationScope,
+  withPrivateReadOnlyDatabase,
 } from './migrate.js';
 import * as schema from './schema/index.js';
 import { closeVaultReaders } from './vault-home-readers.js';
@@ -689,112 +690,71 @@ export interface DataRootEntityListing {
   }[];
 }
 
-/** Copies one SQLite database and any committed WAL/journal sidecars into a private inspection directory. */
-async function copySqliteFamilyForInspection(
-  sourcePath: string,
-  destinationPath: string
-): Promise<boolean> {
-  const baseStat = await lstat(sourcePath).catch(() => undefined);
-  if (!baseStat || baseStat.isSymbolicLink() || !baseStat.isFile()) return false;
-  await copyFileForCut({ sourcePath, destinationPath, maxBytes: baseStat.size });
-  for (const suffix of ['-wal', '-journal']) {
-    const sidecarPath = `${sourcePath}${suffix}`;
-    const sidecarStat = await lstat(sidecarPath).catch(() => undefined);
-    if (!sidecarStat) continue;
-    if (sidecarStat.isSymbolicLink() || !sidecarStat.isFile()) return false;
-    await copyFileForCut({
-      sourcePath: sidecarPath,
-      destinationPath: `${destinationPath}${suffix}`,
-      maxBytes: sidecarStat.size,
-    });
-  }
-  return true;
-}
-
 /** Reads non-deleted Workspaces and Users from a private copy of a Data Root without writing to it. */
 export async function listDataRootEntitiesReadOnly(
   dataRoot: string
 ): Promise<DataRootEntityListing | null> {
-  let inspectionRoot: string;
   try {
-    inspectionRoot = await createPrivateTree(tmpdir(), 'openkit-restore-inspect-');
-  } catch {
-    return null;
-  }
-  let coreSqlite: Database.Database | undefined;
-  try {
-    const copiedCorePath = join(inspectionRoot, 'core.sqlite');
-    if (!(await copySqliteFamilyForInspection(coreDbPath(dataRoot), copiedCorePath))) {
-      return null;
-    }
-    coreSqlite = new Database(copiedCorePath, { fileMustExist: true, readonly: true });
-    coreSqlite.pragma('query_only = ON');
-
-    const workspaceRows = coreSqlite
-      .prepare(
-        `SELECT workspace_id AS id,
-                lifecycle_state AS lifecycleState
-         FROM workspace_registry
-         WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'
-         ORDER BY workspace_id`
-      )
-      .all() as {
-      readonly id: string;
-      readonly lifecycleState: string;
-    }[];
-
-    const userRows = coreSqlite
-      .prepare(
-        `SELECT id, display_name AS displayName, status
-         FROM users
-         ORDER BY id`
-      )
-      .all() as {
-      readonly id: string;
-      readonly displayName: string;
-      readonly status: string;
-    }[];
-
-    const workspaces: Array<{
-      readonly id: string;
-      readonly name: string | null;
-      readonly lifecycleState: string;
-    }> = [];
-    for (const row of workspaceRows) {
-      let name: string | null = null;
-      try {
-        const configPath = resolveDataRootPath(
-          dataRoot,
-          'workspaces',
-          row.id,
-          'config',
-          'workspace.jsonc'
+    return await withPrivateReadOnlyDatabase(
+      coreDbPath(dataRoot),
+      async (tx) => {
+        const workspaceRows = tx.all<{
+          readonly id: string;
+          readonly lifecycleState: string;
+        }>(
+          `SELECT workspace_id AS id,
+                  lifecycle_state AS lifecycleState
+           FROM workspace_registry
+           WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'
+           ORDER BY workspace_id`
         );
-        const parsed = parseJsonc(await readCanonicalTextFileAsync(configPath)) as {
-          readonly workspace?: { readonly name?: unknown };
-        } | null;
-        if (
-          typeof parsed?.workspace?.name === 'string' &&
-          parsed.workspace.name.trim().length > 0
-        ) {
-          name = parsed.workspace.name.trim();
-        }
-      } catch {
-        name = null;
-      }
-      workspaces.push({ id: row.id, name, lifecycleState: row.lifecycleState });
-    }
 
-    return { workspaces, users: userRows };
+        const userRows = tx.all<{
+          readonly id: string;
+          readonly displayName: string;
+          readonly status: string;
+        }>(
+          `SELECT id, display_name AS displayName, status
+           FROM users
+           ORDER BY id`
+        );
+
+        const workspaces: Array<{
+          readonly id: string;
+          readonly name: string | null;
+          readonly lifecycleState: string;
+        }> = [];
+        for (const row of workspaceRows) {
+          let name: string | null = null;
+          try {
+            const configPath = resolveDataRootPath(
+              dataRoot,
+              'workspaces',
+              row.id,
+              'config',
+              'workspace.jsonc'
+            );
+            const parsed = parseJsonc(await readCanonicalTextFileAsync(configPath)) as {
+              readonly workspace?: { readonly name?: unknown };
+            } | null;
+            if (
+              typeof parsed?.workspace?.name === 'string' &&
+              parsed.workspace.name.trim().length > 0
+            ) {
+              name = parsed.workspace.name.trim();
+            }
+          } catch {
+            name = null;
+          }
+          workspaces.push({ id: row.id, name, lifecycleState: row.lifecycleState });
+        }
+
+        return { workspaces, users: userRows };
+      },
+      tmpdir()
+    );
   } catch {
     return null;
-  } finally {
-    try {
-      coreSqlite?.close();
-    } catch {
-      // Closing the temporary read-only copy must never fail post-publication reporting.
-    }
-    await removePrivateTree(inspectionRoot).catch(() => undefined);
   }
 }
 

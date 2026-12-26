@@ -32,10 +32,12 @@ import {
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
+import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { restoreDataRootBackup } from './data-root-restore.js';
-import { RESTORE_ACCESS_RECONCILIATION_COVERAGE } from './data-root-restore-endings.js';
+import { reconcileStagedRestoreEndings } from './data-root-restore-endings.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
+import { withPrivateReadOnlyDatabase } from './migrate.js';
 
 const SRC_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const DEFAULT_PASSWORD = PASSWORD;
@@ -530,7 +532,26 @@ afterAll(async () => {
 });
 
 describe('whole-deployment restore preserves access endings', () => {
-  it('completeness guard: every SQL table read by access evaluation is explicitly covered by restore reconciliation', async () => {
+  it('completeness guard: every Core access table and every Workspace record family with a restore step is explicitly covered', async () => {
+    const coreAccessCoverage = {
+      session: 'auth/better-auth-native.ts (ended)',
+      verification: 'auth/better-auth-native.ts (ended)',
+      users: 'auth/better-auth-native.ts (reconciled)',
+      account: 'auth/better-auth-native.ts (reconciled)',
+      openkit_access_tokens: 'auth/identity-tx.ts (reconciled / ended on unreadable Core)',
+      server_settings: 'auth/identity-tx.ts (default server admin token reconciled)',
+      channel_account_bindings: 'channels/discord-storage.ts (reconciled)',
+      channel_pairing_challenges: 'channels/discord-storage.ts (ended)',
+      channel_disclosures: 'channels/discord-storage.ts (ended)',
+      workspace_registry: 'storage/data-root-restore-endings.ts (present owner carried)',
+      workspace_members: 'auth/membership-copy.ts (reconciled)',
+      workspace_invitations: 'auth/membership-copy.ts (reconciled)',
+      permission_decisions: 'policy/policy-storage.ts (admitted Server policy.write carried)',
+      audit_events: 'audit-events.ts (admitted Server policy.write carried + backup.restore)',
+      nanohost_integration_identities: 'storage/nanohost-transport-storage-ops.ts (reconciled)',
+      nanohost_transport_tokens: 'storage/nanohost-transport-storage-ops.ts (reconciled)',
+    } as const;
+
     const accessFiles = [
       'auth/identity-tx.ts',
       'auth/identity-storage.ts',
@@ -558,7 +579,7 @@ describe('whole-deployment restore preserves access endings', () => {
       'vault_injection_receipts',
       'vault_use_records',
     ]);
-    const covered = new Set(Object.keys(RESTORE_ACCESS_RECONCILIATION_COVERAGE));
+    const covered = new Set(Object.keys(coreAccessCoverage));
     const tableRefRe = /\b(?:FROM|JOIN)\s+[`"]?([a-z][a-z0-9_]*)[`"]?/gi;
     const uncovered: string[] = [];
 
@@ -581,8 +602,60 @@ describe('whole-deployment restore preserves access endings', () => {
         }
       }
     }
-
     expect([...new Set(uncovered)].sort()).toEqual([]);
+
+    // Workspace record owners with a `restore` step are the authoritative list of Workspace state
+    // that must not come back unchanged after a restore. Every such family must either invoke its
+    // owner step in deployment restore or state its accepted reason for omission here.
+    const workspaceRestoreSteps: Readonly<
+      Record<
+        string,
+        | { readonly status: 'invoked'; readonly ownerSymbol: string }
+        | { readonly status: 'documented-exception'; readonly reason: string }
+      >
+    > = {
+      'members and invitations': {
+        status: 'invoked',
+        ownerSymbol: 'reconcileWorkspaceMembershipOnRestoreInTx',
+      },
+      'Knowledge masks': {
+        status: 'documented-exception',
+        reason:
+          'A-KNW-28 allows whole-deployment restore to report mask loss without carrying masks.',
+      },
+      conversations: {
+        status: 'documented-exception',
+        reason: 'Settled by the next commit (AUDIT-SEAMS A1).',
+      },
+      Automations: {
+        status: 'documented-exception',
+        reason: 'Paused by the next commit (AUDIT-SEAMS A3).',
+      },
+      catalog: {
+        status: 'documented-exception',
+        reason: 'Reconciled by the tools/connectors commit (A-FLT-71).',
+      },
+    };
+    const endingsSource = await readFile(
+      join(SRC_ROOT, 'storage', 'data-root-restore-endings.ts'),
+      'utf8'
+    );
+    const missingWorkspaceFamilies: string[] = [];
+    for (const family of WORKSPACE_RECORDS) {
+      if (!family.restore) continue;
+      const entry = workspaceRestoreSteps[family.name];
+      if (!entry) {
+        missingWorkspaceFamilies.push(family.name);
+        continue;
+      }
+      if (entry.status === 'invoked') {
+        expect(
+          endingsSource.includes(entry.ownerSymbol),
+          `Expected data-root-restore-endings.ts to invoke ${entry.ownerSymbol} for Workspace family "${family.name}"`
+        ).toBe(true);
+      }
+    }
+    expect(missingWorkspaceFamilies).toEqual([]);
   });
 
   it('keeps ended sessions, passwords, Tokens, delegations, Users, Host enrolments, pairings, memberships, invitations, Policies, and deleted Workspaces ended through the public interface', async () => {
@@ -627,6 +700,14 @@ describe('whole-deployment restore preserves access endings', () => {
     expect(summary.reconciliation.counts.revokedWorkspaceInvitations).toBeGreaterThanOrEqual(1);
     expect(summary.reconciliation.counts.serverPolicyApplied).toBe(true);
     expect(summary.reconciliation.counts.restrictedDeletedWorkspacePolicies).toBe(1);
+
+    // No private read-only DB inspection directories may remain beside dataRoot or inside published dataRoot.
+    expect(
+      (await readdir(dirname(dataRoot))).filter((name) => name.startsWith('.openkit-restore-ro'))
+    ).toEqual([]);
+    expect(
+      (await readdir(dataRoot)).filter((name) => name.startsWith('.openkit-restore-ro'))
+    ).toEqual([]);
 
     // Inspect stored rows directly for tables without read endpoints (verification, channel bindings/challenges/disclosures, nanohost, restore audit).
     {
@@ -961,6 +1042,7 @@ describe('whole-deployment restore preserves access endings', () => {
     );
     expect(refusedCore.code).not.toBe(0);
     expect(refusedCore.output).toContain('core');
+    expect(refusedCore.output).toMatch(/SQLite/i);
     expect(refusedCore.output).toContain('--allow-backup-access-for');
     // Target untouched on refusal.
     expect(await readFile(coreDbPath(coreUnreadableRoot), 'utf8')).toBe('not-a-sqlite-db');
@@ -982,6 +1064,11 @@ describe('whole-deployment restore preserves access endings', () => {
       reconciliation: { operatorAcceptedBackupAccess: boolean };
     };
     expect(acceptedSummary.reconciliation.operatorAcceptedBackupAccess).toBe(true);
+    expect(
+      acceptedSummary.notices.some((n) =>
+        /Users disabled and Workspace members removed after .* have access again/i.test(n)
+      )
+    ).toBe(true);
     expect(
       acceptedSummary.notices.some(
         (n) => n.includes('recover-access') && n.includes('user.disable') && /enable/i.test(n)
@@ -1051,29 +1138,34 @@ describe('whole-deployment restore preserves access endings', () => {
       expect((await signInWithPassword(coreA, seeded.team.member.email, DEFAULT_PASSWORD)).ok).toBe(
         false
       );
-      // Even with all Tokens ended on operator acceptance, a backup Workspace restriction still holds!
+      // Even with all Tokens ended on operator acceptance, a backup Workspace restriction still holds
+      // against an active member of that Workspace whom the restriction excludes!
       const ownerSignInA = await signInWithPassword(
         coreA,
         seeded.team.owner.email,
         DEFAULT_PASSWORD
       );
       expect(ownerSignInA.ok).toBe(true);
-      const outsiderSignInA = await signInWithPassword(
-        coreA,
-        seeded.team.outsider.email,
-        DEFAULT_PASSWORD
-      );
-      expect(outsiderSignInA.ok).toBe(true);
-      if (outsiderSignInA.ok) {
+      if (ownerSignInA.ok) {
+        expect(
+          (
+            await coreA.call(
+              'workspace.read',
+              { workspaceId: seeded.deletedWorkspaceId },
+              ownerSignInA.session
+            )
+          ).status
+        ).toBe(200);
+        // deletedThreadId was restricted to readers: [team.member], excluding active owner (non-disclosure 404).
         expect(
           (
             await coreA.call(
               'thread.read',
               { workspaceId: seeded.deletedWorkspaceId, threadId: seeded.deletedThreadId },
-              outsiderSignInA.session
+              ownerSignInA.session
             )
           ).status
-        ).toBe(403);
+        ).toBe(404);
       }
     } finally {
       await coreA.stop();
@@ -1112,9 +1204,10 @@ describe('whole-deployment restore preserves access endings', () => {
     );
     expect(refusedPolicy.code).not.toBe(0);
     expect(refusedPolicy.output).toContain('server-policy');
+    expect(refusedPolicy.output).toMatch(/no admitted policy\.write decision/i);
 
-    // Part C: Single unreadable Workspace DB while Core is readable -> refuses ONLY that Workspace,
-    // and with --allow-backup-access-for workspace:<id>, Core still keeps outsider disabled!
+    // Part C: Single unreadable Workspace DB while Core is readable -> refuses ONLY that Workspace
+    // naming the SQLite reason, emits a removed-members notice on acceptance, and still keeps outsider disabled!
     const wsUnreadableRoot = await copyRoot(seeded.afterBackupRoot);
     const wsDbDir = join(wsUnreadableRoot, 'workspaces', seeded.team.workspaceId, 'db');
     for (const file of await readdir(wsDbDir)) {
@@ -1130,6 +1223,7 @@ describe('whole-deployment restore preserves access endings', () => {
     );
     expect(refusedWs.code).not.toBe(0);
     expect(refusedWs.output).toContain(`workspace:${seeded.team.workspaceId}`);
+    expect(refusedWs.output).toMatch(/SQLite/i);
     expect(refusedWs.output).not.toContain('- core:');
 
     const acceptedWs = await runRestoreCommand(
@@ -1141,6 +1235,14 @@ describe('whole-deployment restore preserves access endings', () => {
       `workspace:${seeded.team.workspaceId}`
     );
     expect(acceptedWs.code, acceptedWs.output).toBe(0);
+    const acceptedWsSummary = JSON.parse(acceptedWs.output) as { notices: string[] };
+    expect(
+      acceptedWsSummary.notices.some(
+        (n) =>
+          n.includes(seeded.team.workspaceId) &&
+          /Workspace members removed from .* after .* have access again/i.test(n)
+      )
+    ).toBe(true);
 
     const coreC = await startCore({ dataRoot: wsUnreadableRoot, mode: 'server' });
     try {
@@ -1360,8 +1462,211 @@ describe('whole-deployment restore preserves access endings', () => {
     expect(noneResult.reconciliation.notices.some((n) => n.includes('recover-access'))).toBe(true);
     expect(
       noneResult.reconciliation.notices.some((n) =>
+        /Users disabled and Workspace members removed after .* have access again/i.test(n)
+      )
+    ).toBe(true);
+    expect(
+      noneResult.reconciliation.notices.some((n) =>
         /Credentials and their permissions are those of the backup/i.test(n)
       )
     ).toBe(true);
+  });
+
+  it('aborts on local copy/staging errors instead of reporting an unreadable source owner and offering --allow-backup-access-for', async () => {
+    const stagingCopy = await copyRoot(seeded.backupRoot);
+    const replacedCopy = await copyRoot(seeded.afterBackupRoot);
+    // Pre-create `.openkit-restore-ro` inside stagingCopy as an unwritable directory so creating
+    // the private copy fails on the copy side (EACCES) while the replaced source DBs are healthy.
+    const scratchDir = join(stagingCopy, '.openkit-restore-ro');
+    await mkdir(scratchDir, { mode: 0o500 });
+    try {
+      let thrown: unknown;
+      try {
+        await reconcileStagedRestoreEndings({
+          stagingRoot: stagingCopy,
+          replacesSource: {
+            mode: 'target',
+            replacedPath: replacedCopy,
+            lockDistinctPath: null,
+            notices: [],
+          },
+          backupId: seeded.backupId,
+          backupCreatedAt: '2026-12-26T00:00:00.000Z',
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(Error);
+      expect((thrown as Error).message).not.toContain('--allow-backup-access-for');
+      expect((thrown as Error).message).not.toContain('unreadable owner');
+    } finally {
+      await chmod(scratchDir, 0o700).catch(() => undefined);
+    }
+
+    // Also verify withPrivateReadOnlyDatabase does NOT misclassify a programming TypeError inside the reader callback.
+    const scratchOk = await fixtureRoot();
+    await expect(
+      withPrivateReadOnlyDatabase(
+        coreDbPath(replacedCopy),
+        () => {
+          throw new TypeError('simulated internal reader fault');
+        },
+        scratchOk
+      )
+    ).rejects.toThrow(TypeError);
+  });
+
+  it('carries a post-backup new Workspace owner, post-backup Workspace Policy changes, and Server Policy prohibitions for post-backup and existing members', async () => {
+    const team = await seedTeam();
+    let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    await joinWorkspace(core, team.workspaceId, team.owner, team.outsider);
+
+    // Pre-backup Thread that will be restricted AFTER backup.
+    const preBackupThreadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId: team.workspaceId, name: 'Pre-backup Thread', visibility: 'workspace' },
+        team.owner.session
+      )
+    ).id as string;
+
+    const { backupId } = ok(await core.call('backup.create', {}, team.administrator.session));
+    const backupRoot = join(`${team.dataRoot}.backups`, backupId);
+
+    // After backup: a brand-new person signs up, joins, and becomes owner of team.workspaceId.
+    const newcomer = await openSession(core, 'newowner', 'sign-up');
+    await joinWorkspace(core, team.workspaceId, team.owner, newcomer);
+    const listedForTransfer = ok(await core.call('workspace.list', {}, team.owner.session)) as {
+      items: Array<{ workspace: { id: string }; registryRevision: number }>;
+    };
+    const wsSummary = listedForTransfer.items.find(
+      (entry) => entry.workspace.id === team.workspaceId
+    );
+    expect(wsSummary).toBeDefined();
+    ok(
+      await callBound(
+        core,
+        'workspace.ownership-transfer',
+        {
+          workspaceId: team.workspaceId,
+          targetUserId: newcomer.userId,
+          expectedRegistryRevision: wsSummary!.registryRevision,
+        },
+        team.owner.session
+      )
+    );
+
+    // New owner changes Workspace Policy after backup: restricts preBackupThreadId AND a post-backup Thread to [newcomer, member].
+    const postBackupThreadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId: team.workspaceId, name: 'Post-backup Thread', visibility: 'workspace' },
+        newcomer.session
+      )
+    ).id as string;
+    await restrictThread(core, team.workspaceId, newcomer, {
+      target: preBackupThreadId,
+      readers: [newcomer, team.member],
+    });
+    await restrictThread(core, team.workspaceId, newcomer, {
+      target: postBackupThreadId,
+      readers: [newcomer],
+    });
+    await core.stop();
+
+    // Server Policy prohibits a post-backup User AND existing member on workspace.write.
+    await installAdmittedServerPolicy(team.dataRoot, team.administrator.userId, [
+      serverProhibitUserStatement(
+        'prohibit-post-backup-user',
+        team.administrator.userId,
+        newcomer.userId,
+        ['backup.create']
+      ),
+      serverProhibitUserStatement(
+        'prohibit-member-write',
+        team.administrator.userId,
+        team.member.userId,
+        ['workspace.write']
+      ),
+    ]);
+
+    const restoreRun = await runRestoreCommand(
+      '--backup-root',
+      backupRoot,
+      '--data-root',
+      team.dataRoot
+    );
+    expect(restoreRun.code, restoreRun.output).toBe(0);
+
+    core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    try {
+      const newcomerAfter = await openSession(core, 'newowner', 'sign-in');
+      const formerOwnerAfter = await openSession(core, 'owner', 'sign-in');
+      const outsiderAfter = await openSession(core, 'outsider', 'sign-in');
+      const memberAfter = await openSession(core, 'member', 'sign-in');
+
+      // New owner owns the Workspace, opens Threads, and can change Workspace Policy.
+      const wsAfter = ok(
+        await core.call('workspace.read', { workspaceId: team.workspaceId }, newcomerAfter.session)
+      ) as { ownerUserId: string };
+      expect(wsAfter.ownerUserId).toBe(newcomer.userId);
+      expect(
+        (
+          await core.call(
+            'thread.read',
+            { workspaceId: team.workspaceId, threadId: preBackupThreadId },
+            newcomerAfter.session
+          )
+        ).status
+      ).toBe(200);
+
+      // Former owner and outsider do NOT see the post-backup restricted Thread (404).
+      expect(
+        (
+          await core.call(
+            'thread.read',
+            { workspaceId: team.workspaceId, threadId: preBackupThreadId },
+            formerOwnerAfter.session
+          )
+        ).status
+      ).toBe(404);
+      expect(
+        (
+          await core.call(
+            'thread.read',
+            { workspaceId: team.workspaceId, threadId: preBackupThreadId },
+            outsiderAfter.session
+          )
+        ).status
+      ).toBe(404);
+
+      // Prohibited member gets 403 on write.
+      expect(
+        (
+          await core.call(
+            'thread.create',
+            { workspaceId: team.workspaceId, name: 'Blocked Write', visibility: 'workspace' },
+            memberAfter.session
+          )
+        ).status
+      ).toBe(403);
+
+      // New owner can change Workspace Policy cleanly after restore.
+      await restrictThread(core, team.workspaceId, newcomerAfter, {
+        target: preBackupThreadId,
+        readers: [newcomerAfter, team.member, formerOwnerAfter],
+      });
+      expect(
+        (
+          await core.call(
+            'thread.read',
+            { workspaceId: team.workspaceId, threadId: preBackupThreadId },
+            formerOwnerAfter.session
+          )
+        ).status
+      ).toBe(200);
+    } finally {
+      await core.stop();
+    }
   });
 });

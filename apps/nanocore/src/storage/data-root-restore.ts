@@ -283,9 +283,19 @@ export async function restoreDataRootBackup(
     if (stagingParent !== targetParent)
       ensureCanonicalDirectory(stagingParent, 0o777, 'retry-creation');
 
+    // Resolve --replaces before copying so bad sources fail fast and free-space checks include private inspection copies.
+    const replacesSource = resolveReplacesSource({
+      backupRoot,
+      dataRoot: input.dataRoot,
+      stagingRoot,
+      replaceExistingTarget,
+      sourceDeploymentId: verified.manifest.sourceDeploymentId,
+      replaces: input.replaces,
+    });
+
     // Remove any leftover staging tree from an interrupted copy before measuring free disk space.
     fsSync.rmSync(stagingRoot, { recursive: true, force: true });
-    await assertRestoreFreeSpace(stagingParent, backupRoot, verified);
+    await assertRestoreFreeSpace(stagingParent, backupRoot, verified, replacesSource.replacedPath);
     copyBackupTree(backupRoot, stagingRoot);
 
     try {
@@ -294,14 +304,6 @@ export async function restoreDataRootBackup(
       )
         throw new Error('Backup manifest deployment does not match the staged Data Root.');
       await assertDatabasesAdmitted(stagingRoot, verified.manifest.contentInventory);
-      const replacesSource = resolveReplacesSource({
-        backupRoot,
-        dataRoot: input.dataRoot,
-        stagingRoot,
-        replaceExistingTarget,
-        sourceDeploymentId: verified.manifest.sourceDeploymentId,
-        replaces: input.replaces,
-      });
       if (replacesSource.mode === 'target') {
         await assertTargetOwnersCovered(verified.manifest.contentInventory, input.dataRoot);
       }
@@ -456,18 +458,70 @@ export async function restoreDataRootBackup(
   }
 }
 
-/** Verifies destination free space before copying or moving any files. */
+/** Measures the largest SQLite database family (base + WAL/journal sidecars) in a Data Root. */
+function measurePeakSqliteFamilyBytes(root: string | null): bigint {
+  if (!root) return 0n;
+  let peak = 0n;
+  const familyBytes = (sqlitePath: string): bigint => {
+    let total = 0n;
+    for (const candidate of [sqlitePath, `${sqlitePath}-wal`, `${sqlitePath}-journal`]) {
+      try {
+        const stat = fsSync.lstatSync(candidate);
+        if (stat.isFile()) total += BigInt(stat.size);
+      } catch {
+        // Missing or unreadable sidecar/database is handled during reconciliation.
+      }
+    }
+    return total;
+  };
+  const scan = (dir: string): void => {
+    let entries: fsSync.Dirent[];
+    try {
+      entries = fsSync.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        scan(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith('.sqlite')) {
+        const bytes = familyBytes(fullPath);
+        if (bytes > peak) peak = bytes;
+      }
+    }
+  };
+  for (const sub of ['server', 'workspaces']) {
+    scan(join(root, sub));
+  }
+  return peak;
+}
+
+/** Verifies destination free space before copying or moving any files, including private inspection copies. */
 async function assertRestoreFreeSpace(
   stagingParent: string,
   backupRoot: string,
-  verified: VerifiedDataRootBackup
+  verified: VerifiedDataRootBackup,
+  replacedRoot: string | null
 ): Promise<void> {
   const manifestPath = join(backupRoot, DATA_ROOT_BACKUP_MANIFEST_FILE);
   const manifestBytes = BigInt(fsSync.lstatSync(manifestPath).size);
-  const requiredBytes = verified.manifest.contentInventory.reduce(
+  const backupBytes = verified.manifest.contentInventory.reduce(
     (sum, entry) => sum + BigInt(entry.bytes),
     manifestBytes
   );
+  const backupPeakDbBytes = verified.manifest.contentInventory.reduce(
+    (max, entry) =>
+      entry.path.endsWith('.sqlite') && BigInt(entry.bytes) > max ? BigInt(entry.bytes) : max,
+    0n
+  );
+  const replacedPeakDbBytes = measurePeakSqliteFamilyBytes(replacedRoot);
+  let peakPrivateCopyBytes = backupPeakDbBytes;
+  if (replacedPeakDbBytes > peakPrivateCopyBytes) {
+    peakPrivateCopyBytes = replacedPeakDbBytes;
+  }
+  const requiredBytes = backupBytes + peakPrivateCopyBytes;
   const stats = await fsPromises.statfs(stagingParent, { bigint: true });
   const availableBytes = stats.bsize > 0n && stats.bavail >= 0n ? stats.bavail * stats.bsize : 0n;
   if (stats.bsize <= 0n || stats.bavail < 0n || availableBytes < requiredBytes) {
