@@ -131,6 +131,7 @@ export function createNanoHostSessionAuthorityExtensions<RecordType extends Sess
   sessionsByConnection: WeakMap<object, RecordType>
 ) {
   let publicationBarrier: TargetPublicationBarrier | undefined;
+  let lastAuthoritativeClosedAtMs: number | null = null;
   const toTenureBinding = (record: RecordType): HostTenureBinding => ({
     targetId: record.targetId,
     deploymentId: record.deploymentId,
@@ -169,7 +170,13 @@ export function createNanoHostSessionAuthorityExtensions<RecordType extends Sess
 
   return {
     revokeRecordSynchronously,
+    noteAuthoritativeDisconnected(): void {
+      lastAuthoritativeClosedAtMs = performance.now();
+    },
     methods: {
+      lastDisconnectedAtMs(): number | null {
+        return lastAuthoritativeClosedAtMs;
+      },
       authoritativeConnection(identityId: string): object | null {
         for (const record of sessions.values())
           if (record.role === 'authoritative' && record.identityId === identityId)

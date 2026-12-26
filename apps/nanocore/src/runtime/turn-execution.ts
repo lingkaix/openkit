@@ -92,6 +92,11 @@ export interface TurnExecution {
   /** Why a pending Turn waits to start on an execution Host and since when, or null when not waiting. */
   readonly startWait: (turnId: string) => TurnStartWait | null;
   /**
+   * True while this Core process holds a live Turn in queue or pre-placement preparation before
+   * Sandbox reservation/join, so optional live Host reads can be skipped cleanly.
+   */
+  readonly isPreparingBeforePlacement?: (turnId: string) => boolean;
+  /**
    * Sends one instruction into a running Worker, at most once.
    *
    * It refuses with a reason before it calls `open` when the Worker cannot take the instruction now.

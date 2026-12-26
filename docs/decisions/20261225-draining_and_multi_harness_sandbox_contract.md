@@ -41,6 +41,7 @@ Migration `0003_multi_harness_sandbox` drops `harness_instance_records_compatibi
 - `docs/core/lifecycle-contract.json`: `PM4` aligns individual-session physical proof with the Shim per-Worker subreaper report and whole-Sandbox Host stop fallback; `S7` (`trigger`, `guard`, `exit`), `J2` (`exit`), and `participant_contract.disposal.unresolved` align with `docs/core/sandbox.md` `A-SBX-34` through `A-SBX-40`.
 - `apps/nanocore/drizzle/extensions/nanohost/0003_multi_harness_sandbox.sql`, `apps/nanocore/drizzle/extensions/nanohost/meta/_journal.json`, and `apps/nanocore/drizzle/extensions/nanohost/README.md`: replace unique `harness_instance_records_compatibility_idx` with non-unique `harness_instance_records_sandbox_idx` on `sandbox_runtime_id` and document per-participant slots and versioned `intent_json` records.
 - `docs/core/retained-format-register.json`: records migration `0003_multi_harness_sandbox` and closed `schemaVersion: 1` `intent_json` readers for `sbx-drain:`, `sbx-fence:`, `sp-j1:`, and `sp-j2:`.
+- `packages/app-api-schemas/src/turn-operations.ts` (`turn.read.sandboxDrain`) and `packages/app-api-schemas/src/dashboard.ts` (`thread.dashboard.now.sandboxDrain`): expose the optional derived live draining state and cutoff (`{ state: 'draining', cutoffAt: Timestamp | null }`) for `A-SBX-34` without storing duplicate fields or revealing neighbour identities.
 
 ## Reasoning
 

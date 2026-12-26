@@ -921,7 +921,18 @@ export function createExecutionModule(
   };
 
   const readTurnSandboxDrain = (input: LiveTurnSandboxDrainInput, signal?: AbortSignal) =>
-    readLiveTurnSandboxDrainOffMain(dataRoot, input, signal);
+    readLiveTurnSandboxDrainOffMain(
+      dataRoot,
+      {
+        ...input,
+        preparingBeforePlacement:
+          input.preparingBeforePlacement ??
+          Boolean(
+            input.turn && turnRunner.turnExecution.isPreparingBeforePlacement?.(input.turn.id)
+          ),
+      },
+      signal
+    );
 
   const readTurnFacts: ReadTurnExecutionFacts = async (input, context, found) => {
     const [contextPackageDigest, prepared] = await Promise.all([

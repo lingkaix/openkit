@@ -72,6 +72,7 @@ export interface HostsCoreModule extends CoreModule {
   /** What this process heard of its Hosts. */
   readonly calls: NanoHostCalls;
   readonly readCurrentReadiness: () => NanoHostLiveReadiness | null;
+  readonly readLastDisconnectedAtMs?: () => number | null;
   /**
    * Tells once how the time of this Epoch ended: a new one took its place, or Core gave the Host up. The
    * same Epoch can come back after that, but nothing of its earlier work goes on. Returns how to stop
@@ -534,6 +535,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     configured: nanoHostConfig,
     calls,
     readCurrentReadiness: () => readinessController?.readCurrentReadiness() ?? null,
+    readLastDisconnectedAtMs: () => readinessController?.readLastDisconnectedAtMs() ?? null,
     watchEpochEnd: (targetId, physicalEpoch, onEnd) => {
       const lease = readinessController?.readHostLease(targetId);
       if (!lease) return () => {};

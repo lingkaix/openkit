@@ -776,6 +776,8 @@ export function createWorkerTurnRunner(deps: {
   const startWaits = new Map<string, TurnStartWait>();
   /** When this Turn first started waiting before placement; fixed across reason changes. */
   const waitStartedAt = new Map<string, string>();
+  /** Turns owned by this process in queue or preparation before Sandbox reservation/join. */
+  const preparingBeforePlacementTurns = new Set<string>();
 
   function noteStartWait(turnId: string, reason: StartWaitReason): void {
     let since = waitStartedAt.get(turnId);
@@ -829,6 +831,7 @@ export function createWorkerTurnRunner(deps: {
         : null;
     const queuedAt = existing ?? parsedInitial ?? new Date().toISOString();
     waitStartedAt.set(job.turn.turnId, queuedAt);
+    preparingBeforePlacementTurns.add(job.turn.turnId);
     const queueWait = startTurnQueueWaitTelemetry({
       turnId: job.turn.turnId,
       threadId: job.turn.threadId,
@@ -847,21 +850,42 @@ export function createWorkerTurnRunner(deps: {
       }
     }
   }
+  function isJobSharingCandidate(job: Pick<QueuedWorkerJob, 'start' | 'storedTurn'>): boolean {
+    return (
+      job.storedTurn.triggerActor.kind !== 'automation' &&
+      job.start.storageChoice?.kind !== 'fresh' &&
+      !(
+        job.start.storageChoice?.kind === 'selected' &&
+        job.start.storageChoice.purpose === 'independent-review'
+      )
+    );
+  }
+
   function pickNextQueuedJob(
-    canStartWorkspace: (workspaceId: string) => boolean
+    canStartJob: (job: QueuedWorkerJob, isHeadOfWorkspace: boolean) => boolean
   ): QueuedWorkerJob | null {
     for (let i = 0; i < workspaceRing.length; ) {
       const ws = workspaceRing[i]!;
-      const jobIndex = queue.findIndex((item) => item.turn.workspaceId === ws);
-      if (jobIndex < 0) {
+      const headIndex = queue.findIndex((item) => item.turn.workspaceId === ws);
+      if (headIndex < 0) {
         workspaceRing.splice(i, 1);
         continue;
       }
-      if (!canStartWorkspace(ws)) {
+      let pickedIndex = canStartJob(queue[headIndex]!, true) ? headIndex : -1;
+      if (pickedIndex < 0) {
+        for (let idx = headIndex + 1; idx < queue.length; idx += 1) {
+          const candidate = queue[idx]!;
+          if (candidate.turn.workspaceId === ws && canStartJob(candidate, false)) {
+            pickedIndex = idx;
+            break;
+          }
+        }
+      }
+      if (pickedIndex < 0) {
         i += 1;
         continue;
       }
-      const [picked] = queue.splice(jobIndex, 1);
+      const [picked] = queue.splice(pickedIndex, 1);
       workspaceRing.splice(i, 1);
       if (queue.some((item) => item.turn.workspaceId === ws)) {
         workspaceRing.push(ws);
@@ -1437,10 +1461,13 @@ export function createWorkerTurnRunner(deps: {
         const readiness = observeHostReadiness();
         if (!readiness) {
           const nowMs = performance.now();
+          const disconnectedAtMs = hosts.readLastDisconnectedAtMs
+            ? hosts.readLastDisconnectedAtMs()
+            : lastHostReadyAtMs;
           const withinReconnectGrace =
             nowMs - runnerStartedAtMs < POST_BOOT_HOST_GRACE_MS ||
-            (lastHostReadyAtMs !== null &&
-              nowMs - lastHostReadyAtMs < FRESH_DISCONNECT_HOST_GRACE_MS);
+            (disconnectedAtMs !== null &&
+              nowMs - disconnectedAtMs < FRESH_DISCONNECT_HOST_GRACE_MS);
           if (!withinReconnectGrace) return claimed;
           reconnectDeadline ??= deadlineFromTimeoutMs(
             Math.min(THREAD_RELEASE_HOST_RECONNECT_WAIT_MS, remainingTimeMs(deadline))
@@ -3067,6 +3094,7 @@ export function createWorkerTurnRunner(deps: {
     }
     const { turn, start, workerInput, claim, storedTurn } = job;
     const { workspaceId, threadId, turnId } = turn;
+    preparingBeforePlacementTurns.add(turnId);
     let { attemptId, launchId, packageSnapshotId } = claim;
     // Known before anything waits, so that a person can stop the Turn while it is prepared.
     let backendSessionId: string = allocateEntityId('sbxi');
@@ -3391,13 +3419,7 @@ export function createWorkerTurnRunner(deps: {
         NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS
     );
     const allowSharingCandidate =
-      maxActiveTurnsPerSandbox > 1 &&
-      storedTurn.triggerActor.kind !== 'automation' &&
-      start.storageChoice?.kind !== 'fresh' &&
-      !(
-        start.storageChoice?.kind === 'selected' &&
-        start.storageChoice.purpose === 'independent-review'
-      );
+      maxActiveTurnsPerSandbox > 1 && isJobSharingCandidate({ start, storedTurn });
     let slot: Awaited<ReturnType<typeof waitForAvailableHostSlot>>;
     try {
       slot = await whileYieldingPlacement(() =>
@@ -4208,6 +4230,7 @@ export function createWorkerTurnRunner(deps: {
             const joinAttemptWork = (async () => {
               candidate.joiningParticipantIds.add(joinParticipantId);
               candidate.knownParticipants.set(joinParticipantId, joinCandidateContext);
+              preparingBeforePlacementTurns.delete(turnId);
               try {
                 await mutateExecutionSandboxLifecycleOffMain(
                   dataRoot,
@@ -4604,6 +4627,7 @@ export function createWorkerTurnRunner(deps: {
             if (openOnTarget.length >= slot.slotCount) {
               throw new RetryableSandboxSlotUnavailableError();
             }
+            preparingBeforePlacementTurns.delete(turnId);
             return commit();
           });
 
@@ -6482,14 +6506,13 @@ export function createWorkerTurnRunner(deps: {
       const freeSlots = Math.max(0, slotCount - onTarget.length);
       const maxConcurrentPlacements = Math.max(4, slotCount * 2);
 
-      const hasJoinableSharedSandboxForWorkspace = (ws: string): boolean => {
-        const queuedForWs = queue.filter((item) => item.turn.workspaceId === ws);
-        if (queuedForWs.length === 0) return false;
+      const canJobJoinOpenSharedSandbox = (item: QueuedWorkerJob): boolean => {
+        if (!isJobSharingCandidate(item)) return false;
         for (const live of liveSandboxes.values()) {
           if (
             !live.ready ||
             live.runtimeTargetId !== readiness.targetId ||
-            live.workspaceId !== ws ||
+            live.workspaceId !== item.turn.workspaceId ||
             live.draining ||
             live.fenced ||
             live.wholeStopping ||
@@ -6499,11 +6522,8 @@ export function createWorkerTurnRunner(deps: {
             continue;
           }
           if (
-            queuedForWs.some(
-              (item) =>
-                ![...live.storedOpenParticipants.values()].some(
-                  (w) => w.threadId === item.turn.threadId
-                )
+            ![...live.storedOpenParticipants.values()].some(
+              (w) => w.threadId === item.turn.threadId
             )
           ) {
             return true;
@@ -6512,10 +6532,14 @@ export function createWorkerTurnRunner(deps: {
         return false;
       };
 
-      const next = pickNextQueuedJob((ws) => {
+      const next = pickNextQueuedJob((job, isHeadOfWorkspace) => {
         if (placingCount >= maxConcurrentPlacements) return false;
-        if (hasJoinableSharedSandboxForWorkspace(ws)) return true;
-        return freeSlots > activePlacementSlots && (placingWorkspaces.get(ws) ?? 0) === 0;
+        if (canJobJoinOpenSharedSandbox(job)) return true;
+        return (
+          isHeadOfWorkspace &&
+          freeSlots > activePlacementSlots &&
+          (placingWorkspaces.get(job.turn.workspaceId) ?? 0) === 0
+        );
       });
 
       if (!next) {
@@ -6539,8 +6563,8 @@ export function createWorkerTurnRunner(deps: {
       const onPlaced = () => {
         if (placedCalled) return;
         placedCalled = true;
-        placingCount = Math.max(0, placingCount - 1);
         if (!yieldedSlot) {
+          placingCount = Math.max(0, placingCount - 1);
           activePlacementSlots = Math.max(0, activePlacementSlots - 1);
         }
         const remainingWs = (placingWorkspaces.get(ws) ?? 1) - 1;
@@ -6552,12 +6576,14 @@ export function createWorkerTurnRunner(deps: {
         yieldNow: () => {
           if (placedCalled || yieldedSlot) return;
           yieldedSlot = true;
+          placingCount = Math.max(0, placingCount - 1);
           activePlacementSlots = Math.max(0, activePlacementSlots - 1);
           notifyPump();
         },
         reclaim: () => {
           if (placedCalled || !yieldedSlot) return;
           yieldedSlot = false;
+          placingCount += 1;
           activePlacementSlots += 1;
         },
       };
@@ -6593,6 +6619,7 @@ export function createWorkerTurnRunner(deps: {
     } finally {
       queueWait.finish('unknown');
       clearStartWait(turn.turnId);
+      preparingBeforePlacementTurns.delete(turn.turnId);
       interruptRequested.delete(turn.turnId);
       endRun(turn.turnId);
       // A job can end without knowing that its reservation was stored. The next look gives that back.
@@ -6616,6 +6643,7 @@ export function createWorkerTurnRunner(deps: {
     steer,
     endedAt: (turnId) => waitingEndings.get(turnId)?.since ?? null,
     startWait: readStartWait,
+    isPreparingBeforePlacement: (turnId) => preparingBeforePlacementTurns.has(turnId),
 
     async begin(turn, start) {
       const history = workspaceHistory(dataRoot, turn.workspaceId, CORE_CALLER);
@@ -6723,6 +6751,7 @@ export function createWorkerTurnRunner(deps: {
     if (queuedIndex >= 0) {
       const [removed] = queue.splice(queuedIndex, 1);
       clearStartWait(turn.turnId);
+      preparingBeforePlacementTurns.delete(turn.turnId);
       interruptRequested.delete(turn.turnId);
       if (removed) {
         removed.queueWait.finish('cancelled');

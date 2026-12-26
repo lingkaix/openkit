@@ -316,7 +316,111 @@ mod fixtures;
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct RendezvousState {
+        arrived: usize,
+        aborted: bool,
+    }
+
+    /// Bounded two-party rendezvous whose `RendezvousGuard` wakes the peer immediately on panic or
+    /// early return so a failing assertion never deadlocks the test.
+    struct BoundedRendezvous {
+        state: Mutex<RendezvousState>,
+        cvar: Condvar,
+    }
+
+    impl BoundedRendezvous {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(RendezvousState {
+                    arrived: 0,
+                    aborted: false,
+                }),
+                cvar: Condvar::new(),
+            })
+        }
+
+        fn abort(&self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.aborted = true;
+            self.cvar.notify_all();
+        }
+
+        fn wait_pair(&self, timeout: Duration) -> Result<(), &'static str> {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.aborted {
+                return Err("peer aborted rendezvous");
+            }
+            guard.arrived += 1;
+            if guard.arrived >= 2 {
+                self.cvar.notify_all();
+                return Ok(());
+            }
+            let deadline = Instant::now() + timeout;
+            while guard.arrived < 2 && !guard.aborted {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    guard.aborted = true;
+                    self.cvar.notify_all();
+                    return Err("rendezvous timed out");
+                }
+                let (next, _) = self
+                    .cvar
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next;
+            }
+            if guard.aborted {
+                return Err("peer aborted rendezvous");
+            }
+            Ok(())
+        }
+    }
+
+    struct RendezvousGuard {
+        enter: Arc<BoundedRendezvous>,
+        leave: Arc<BoundedRendezvous>,
+        completed: bool,
+    }
+
+    impl RendezvousGuard {
+        fn new(enter: &Arc<BoundedRendezvous>, leave: &Arc<BoundedRendezvous>) -> Self {
+            Self {
+                enter: Arc::clone(enter),
+                leave: Arc::clone(leave),
+                completed: false,
+            }
+        }
+
+        fn disarm(&mut self) {
+            self.completed = true;
+        }
+    }
+
+    impl Drop for RendezvousGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                self.enter.abort();
+                self.leave.abort();
+            }
+        }
+    }
+
+    fn join_probe_rethrow(handle: std::thread::JoinHandle<()>) {
+        if let Err(payload) = handle.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
 
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -457,37 +561,50 @@ mod tests {
                 let v1 = carrier.stage_secret(SecretBuf::new(b"vault-loan-secret-v1".to_vec()));
                 let v1_observer = v1.wipe_observer();
                 let d1 = format!("sha256:{:x}", Sha256::digest(b"vault-loan-secret-v1"));
-                let enter = Arc::new(Barrier::new(2));
-                let leave = Arc::new(Barrier::new(2));
+                let enter = BoundedRendezvous::new();
+                let leave = BoundedRendezvous::new();
                 let enter_probe = Arc::clone(&enter);
                 let leave_probe = Arc::clone(&leave);
                 let vault_probe = vault_worker.clone();
                 let lent_probe = Arc::clone(&handle_a_worker);
                 let sibling_probe = Arc::clone(&handle_b_worker);
                 let probe = std::thread::spawn(move || {
-                    enter_probe.wait();
+                    let mut guard = RendezvousGuard::new(&enter_probe, &leave_probe);
+                    enter_probe
+                        .wait_pair(RENDEZVOUS_TIMEOUT)
+                        .expect("import probe enter rendezvous");
                     assert_vault_unheld_for_sibling(
                         &vault_probe,
                         &lent_probe,
                         &sibling_probe,
                         "import_secret",
                     );
-                    leave_probe.wait();
+                    leave_probe
+                        .wait_pair(RENDEZVOUS_TIMEOUT)
+                        .expect("import probe leave rendezvous");
+                    guard.disarm();
                 });
                 let addr_p1 = address_for_worker.clone();
                 let v1_for_io = v1.clone();
                 let (carrier, import_res) = attempt_handle
                     .run_blocking_with_loan("test.carrier.import", carrier, move |c| {
-                        enter.wait();
+                        let mut guard = RendezvousGuard::new(&enter, &leave);
+                        let entered = enter.wait_pair(RENDEZVOUS_TIMEOUT);
                         let res = c.import_secret("sbx-loan-a", &addr_p1, &v1_for_io, &d1);
-                        leave.wait();
-                        res
+                        let left = if entered.is_ok() {
+                            leave.wait_pair(RENDEZVOUS_TIMEOUT)
+                        } else {
+                            Ok(())
+                        };
+                        guard.disarm();
+                        (entered, left, res)
                     })
                     .await;
-                probe.join().expect("import probe thread");
-                let mount = import_res
-                    .expect("blocking loan import ok")
-                    .expect("import_secret succeeded");
+                join_probe_rethrow(probe);
+                let (entered, left, import_res) = import_res.expect("blocking loan import ok");
+                entered.expect("import worker enter rendezvous");
+                left.expect("import worker leave rendezvous");
+                let mount = import_res.expect("import_secret succeeded");
                 let source_path = mount.source().expect("source verified").to_path_buf();
                 assert_eq!(
                     std::fs::read(&source_path).expect("read imported secret"),
@@ -504,29 +621,36 @@ mod tests {
                 let v2 = carrier.stage_secret(SecretBuf::new(b"vault-loan-secret-v2".to_vec()));
                 let v2_observer = v2.wipe_observer();
                 let d2 = format!("sha256:{:x}", Sha256::digest(b"vault-loan-secret-v2"));
-                let enter = Arc::new(Barrier::new(2));
-                let leave = Arc::new(Barrier::new(2));
+                let enter = BoundedRendezvous::new();
+                let leave = BoundedRendezvous::new();
                 let enter_probe = Arc::clone(&enter);
                 let leave_probe = Arc::clone(&leave);
                 let vault_probe = vault_worker.clone();
                 let lent_probe = Arc::clone(&handle_a_worker);
                 let sibling_probe = Arc::clone(&handle_b_worker);
                 let probe = std::thread::spawn(move || {
-                    enter_probe.wait();
+                    let mut guard = RendezvousGuard::new(&enter_probe, &leave_probe);
+                    enter_probe
+                        .wait_pair(RENDEZVOUS_TIMEOUT)
+                        .expect("replace probe enter rendezvous");
                     assert_vault_unheld_for_sibling(
                         &vault_probe,
                         &lent_probe,
                         &sibling_probe,
                         "replace_secret",
                     );
-                    leave_probe.wait();
+                    leave_probe
+                        .wait_pair(RENDEZVOUS_TIMEOUT)
+                        .expect("replace probe leave rendezvous");
+                    guard.disarm();
                 });
                 let addr_p2 = address_for_worker.clone();
                 let rcpt_p2 = receipt_for_worker.clone();
                 let v2_for_io = v2.clone();
                 let (carrier, replace_res) = attempt_handle
                     .run_blocking_with_loan("test.carrier.replace", carrier, move |c| {
-                        enter.wait();
+                        let mut guard = RendezvousGuard::new(&enter, &leave);
+                        let entered = enter.wait_pair(RENDEZVOUS_TIMEOUT);
                         let res = c.replace_secret(
                             "sbx-loan-a",
                             &addr_p2,
@@ -535,14 +659,20 @@ mod tests {
                             &v2_for_io,
                             &d2,
                         );
-                        leave.wait();
-                        res
+                        let left = if entered.is_ok() {
+                            leave.wait_pair(RENDEZVOUS_TIMEOUT)
+                        } else {
+                            Ok(())
+                        };
+                        guard.disarm();
+                        (entered, left, res)
                     })
                     .await;
-                probe.join().expect("replace probe thread");
-                let replaced_mount = replace_res
-                    .expect("blocking loan replace ok")
-                    .expect("replace_secret succeeded");
+                join_probe_rethrow(probe);
+                let (entered, left, replace_res) = replace_res.expect("blocking loan replace ok");
+                entered.expect("replace worker enter rendezvous");
+                left.expect("replace worker leave rendezvous");
+                let replaced_mount = replace_res.expect("replace_secret succeeded");
                 assert_eq!(
                     std::fs::read(replaced_mount.source().expect("replaced source"))
                         .expect("read replaced secret"),
@@ -559,35 +689,49 @@ mod tests {
                 let staged_v3 =
                     carrier.stage_secret(SecretBuf::new(b"vault-loan-secret-v3".to_vec()));
                 let staged_v3_observer = staged_v3.wipe_observer();
-                let enter = Arc::new(Barrier::new(2));
-                let leave = Arc::new(Barrier::new(2));
+                let enter = BoundedRendezvous::new();
+                let leave = BoundedRendezvous::new();
                 let enter_probe = Arc::clone(&enter);
                 let leave_probe = Arc::clone(&leave);
                 let vault_probe = vault_worker.clone();
                 let lent_probe = Arc::clone(&handle_a_worker);
                 let sibling_probe = Arc::clone(&handle_b_worker);
                 let probe = std::thread::spawn(move || {
-                    enter_probe.wait();
+                    let mut guard = RendezvousGuard::new(&enter_probe, &leave_probe);
+                    enter_probe
+                        .wait_pair(RENDEZVOUS_TIMEOUT)
+                        .expect("withdraw probe enter rendezvous");
                     assert_vault_unheld_for_sibling(
                         &vault_probe,
                         &lent_probe,
                         &sibling_probe,
                         "withdraw_sources",
                     );
-                    leave_probe.wait();
+                    leave_probe
+                        .wait_pair(RENDEZVOUS_TIMEOUT)
+                        .expect("withdraw probe leave rendezvous");
+                    guard.disarm();
                 });
                 let (carrier, withdraw_res) = attempt_handle
                     .run_blocking_with_loan("test.carrier.withdraw", carrier, move |c| {
-                        enter.wait();
+                        let mut guard = RendezvousGuard::new(&enter, &leave);
+                        let entered = enter.wait_pair(RENDEZVOUS_TIMEOUT);
                         let res = c.withdraw_sources();
-                        leave.wait();
-                        res
+                        let left = if entered.is_ok() {
+                            leave.wait_pair(RENDEZVOUS_TIMEOUT)
+                        } else {
+                            Ok(())
+                        };
+                        guard.disarm();
+                        (entered, left, res)
                     })
                     .await;
-                probe.join().expect("withdraw probe thread");
-                withdraw_res
-                    .expect("blocking loan withdraw ok")
-                    .expect("withdraw_sources succeeded");
+                join_probe_rethrow(probe);
+                let (entered, left, withdraw_res) =
+                    withdraw_res.expect("blocking loan withdraw ok");
+                entered.expect("withdraw worker enter rendezvous");
+                left.expect("withdraw worker leave rendezvous");
+                withdraw_res.expect("withdraw_sources succeeded");
                 assert!(staged_v3_observer.is_wiped());
                 assert!(!source_path.exists());
                 vault_worker.restore_carrier(&handle_a_worker, carrier);
@@ -596,35 +740,48 @@ mod tests {
                 let carrier = vault_worker
                     .take_carrier(&handle_a_worker)
                     .expect("take carrier for remove_after_absence");
-                let enter = Arc::new(Barrier::new(2));
-                let leave = Arc::new(Barrier::new(2));
+                let enter = BoundedRendezvous::new();
+                let leave = BoundedRendezvous::new();
                 let enter_probe = Arc::clone(&enter);
                 let leave_probe = Arc::clone(&leave);
                 let vault_probe = vault_worker.clone();
                 let lent_probe = Arc::clone(&handle_a_worker);
                 let sibling_probe = Arc::clone(&handle_b_worker);
                 let probe = std::thread::spawn(move || {
-                    enter_probe.wait();
+                    let mut guard = RendezvousGuard::new(&enter_probe, &leave_probe);
+                    enter_probe
+                        .wait_pair(RENDEZVOUS_TIMEOUT)
+                        .expect("remove probe enter rendezvous");
                     assert_vault_unheld_for_sibling(
                         &vault_probe,
                         &lent_probe,
                         &sibling_probe,
                         "remove_after_absence",
                     );
-                    leave_probe.wait();
+                    leave_probe
+                        .wait_pair(RENDEZVOUS_TIMEOUT)
+                        .expect("remove probe leave rendezvous");
+                    guard.disarm();
                 });
                 let (carrier, remove_res) = attempt_handle
                     .run_blocking_with_loan("test.carrier.remove", carrier, move |c| {
-                        enter.wait();
+                        let mut guard = RendezvousGuard::new(&enter, &leave);
+                        let entered = enter.wait_pair(RENDEZVOUS_TIMEOUT);
                         let res = c.remove_after_absence();
-                        leave.wait();
-                        res
+                        let left = if entered.is_ok() {
+                            leave.wait_pair(RENDEZVOUS_TIMEOUT)
+                        } else {
+                            Ok(())
+                        };
+                        guard.disarm();
+                        (entered, left, res)
                     })
                     .await;
-                probe.join().expect("remove probe thread");
-                remove_res
-                    .expect("blocking loan remove ok")
-                    .expect("remove_after_absence succeeded");
+                join_probe_rethrow(probe);
+                let (entered, left, remove_res) = remove_res.expect("blocking loan remove ok");
+                entered.expect("remove worker enter rendezvous");
+                left.expect("remove worker leave rendezvous");
+                remove_res.expect("remove_after_absence succeeded");
                 drop(carrier);
 
                 AttemptWorkResult::simple(
@@ -650,5 +807,43 @@ mod tests {
         let _ = stage_a.remove_now();
         let _ = stage_b.remove_now();
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn bounded_rendezvous_releases_peer_on_assertion_failure() {
+        let enter = BoundedRendezvous::new();
+        let leave = BoundedRendezvous::new();
+        let enter_probe = Arc::clone(&enter);
+        let leave_probe = Arc::clone(&leave);
+
+        let started = Instant::now();
+        let probe = std::thread::spawn(move || {
+            let _guard = RendezvousGuard::new(&enter_probe, &leave_probe);
+            enter_probe
+                .wait_pair(RENDEZVOUS_TIMEOUT)
+                .expect("probe enter");
+            panic!("vault mutex must stay unheld during carrier negative_control");
+        });
+
+        let mut worker_guard = RendezvousGuard::new(&enter, &leave);
+        enter.wait_pair(RENDEZVOUS_TIMEOUT).expect("worker enter");
+        let leave_result = leave.wait_pair(RENDEZVOUS_TIMEOUT);
+        worker_guard.disarm();
+
+        assert_eq!(leave_result, Err("peer aborted rendezvous"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "failing assertion must wake peer immediately instead of hanging"
+        );
+        let panic_err = probe.join().expect_err("probe panic must be reported");
+        let message = panic_err
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic_err.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(
+            message.contains("vault mutex must stay unheld during carrier negative_control"),
+            "unexpected panic message: {message}"
+        );
     }
 }

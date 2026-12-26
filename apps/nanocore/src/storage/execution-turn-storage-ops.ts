@@ -16,6 +16,7 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   type HostTransferObjectSpec,
   NativeEnvironmentRecordSchema,
@@ -6451,12 +6452,15 @@ export interface LiveTurnSandboxDrainInput {
   } | null;
   readonly isWorkerTurn: boolean;
   readonly startWait: TurnStartWait | null;
+  /** True when the live runner still prepares this Turn before Sandbox reservation/join. */
+  readonly preparingBeforePlacement?: boolean | undefined;
 }
 
 /**
  * Shared live Sandbox draining reader for both `turn.read` and `thread.dashboard` (A-SBX-34).
- * Performs no Host storage read when the Turn is absent, ended, not a Worker Turn, or still
- * waiting to start, and never hides a Turn or dashboard when a drain record cannot be read.
+ * Performs no Host storage read when the Turn is absent, ended, not a Worker Turn, still waiting
+ * to start, or preparing before Sandbox placement, and never hides a Turn or dashboard when the
+ * optional Host read fails.
  */
 export async function readLiveTurnSandboxDrainOffMain(
   dataRoot: string,
@@ -6468,7 +6472,8 @@ export async function readLiveTurnSandboxDrainOffMain(
     input.turn.completedAt !== null ||
     (input.turn.status !== 'pending' && input.turn.status !== 'running') ||
     !input.isWorkerTurn ||
-    input.startWait !== null
+    input.startWait !== null ||
+    input.preparingBeforePlacement
   ) {
     return null;
   }
@@ -6490,7 +6495,16 @@ export async function readLiveTurnSandboxDrainOffMain(
     if (isExecutionRecoveryRequiredError(error)) {
       return { state: 'draining', cutoffAt: null };
     }
-    throw error;
+    try {
+      logRedactedErrorCause('turn_sandbox_drain_read_failed', error, {
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        turnId: input.turn.id,
+      });
+    } catch {
+      // A cause log cannot hide the Turn or dashboard.
+    }
+    return null;
   }
 }
 

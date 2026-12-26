@@ -62,6 +62,11 @@ export interface NanoHostTransportReadinessController {
     readonly physicalEpoch: string;
   }): void;
   readCurrentReadiness(): NanoHostLiveReadiness | null;
+  /**
+   * Monotonic timestamp (`performance.now()`) when a previously ready Host last became unavailable
+   * (socket close, session fence, or lease expiry), or `null` when currently ready or never ready.
+   */
+  readLastDisconnectedAtMs(): number | null;
   readConnectionReadiness(physicalConnection: object): NanoHostLiveReadiness | null;
   readHostLease(
     targetId: string
@@ -110,6 +115,8 @@ export function registerNanoHostTransportReadinessRoute(input: {
   const readyByConnection = new WeakMap<object, NanoHostLiveReadiness>();
   const hostLeaseTtlMs = input.hostLeaseTtlMs ?? DEFAULT_HOST_LEASE_TTL_MS;
   let currentReadiness: NanoHostLiveReadiness | null = null;
+  let hadReadySession = false;
+  let lastReadinessClearedAtMs: number | null = null;
   let hostLease: HostLease | null = null;
   let hostLeaseTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
@@ -146,7 +153,10 @@ export function registerNanoHostTransportReadinessRoute(input: {
           retryAfterFailure();
           return;
         }
-        if (currentReadiness?.physicalEpoch === lease.physicalEpoch) currentReadiness = null;
+        if (currentReadiness?.physicalEpoch === lease.physicalEpoch) {
+          currentReadiness = null;
+          lastReadinessClearedAtMs = performance.now();
+        }
         lease.loss.abort();
       }, retryAfterFailure);
     }, delayMs);
@@ -453,11 +463,13 @@ export function registerNanoHostTransportReadinessRoute(input: {
       }
       readyByConnection.set(physicalConnection, accepted);
       currentReadiness = accepted;
+      hadReadySession = true;
       const conn = physicalConnection as { once?(event: 'close', listener: () => void): unknown };
       conn.once?.('close', () => {
         readyByConnection.delete(physicalConnection);
         if (currentReadiness?.physicalConnection === physicalConnection) {
           currentReadiness = null;
+          lastReadinessClearedAtMs = performance.now();
         }
       });
 
@@ -527,9 +539,26 @@ export function registerNanoHostTransportReadinessRoute(input: {
       if (!currentReadiness) return null;
       if (!input.sessionAuthority.mayCarryWork(currentReadiness.physicalConnection)) {
         currentReadiness = null;
+        lastReadinessClearedAtMs =
+          input.sessionAuthority.lastDisconnectedAtMs?.() ?? performance.now();
         return null;
       }
       return currentReadiness;
+    },
+    readLastDisconnectedAtMs: () => {
+      if (currentReadiness) {
+        if (input.sessionAuthority.mayCarryWork(currentReadiness.physicalConnection)) {
+          return null;
+        }
+        currentReadiness = null;
+        lastReadinessClearedAtMs =
+          input.sessionAuthority.lastDisconnectedAtMs?.() ?? performance.now();
+      }
+      if (!hadReadySession) return null;
+      const authorityClosedAt = input.sessionAuthority.lastDisconnectedAtMs?.() ?? null;
+      if (authorityClosedAt === null) return lastReadinessClearedAtMs;
+      if (lastReadinessClearedAtMs === null) return authorityClosedAt;
+      return Math.max(authorityClosedAt, lastReadinessClearedAtMs);
     },
     readConnectionReadiness: (physicalConnection) => {
       const readiness = readyByConnection.get(physicalConnection);
