@@ -6,7 +6,6 @@ import {
   mkdtemp,
   readdir,
   readFile,
-  rename,
   rm,
   stat,
   symlink,
@@ -17,7 +16,6 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as treeStorage from './local.js';
-import { removeDurableFile } from './local.js';
 
 const mutation = vi.hoisted(() => ({
   afterPath: undefined as undefined | ((path: string) => Promise<void>),
@@ -71,68 +69,6 @@ afterEach(async () => {
 });
 
 /** Private metadata retirement acknowledges the exact parent directory's durable entry change. */
-describe('trusted durable file removal', () => {
-  it('refuses failed parent sync after unlink and synchronizes both missing-entry retry and present removal', async () => {
-    const f = await fixture();
-    const destinationPath = join(f.root, f.locator.path);
-    const parent = await stat(join(f.root, 'docs'));
-    const syncFailure = new Error('Injected removal parent synchronization failure.');
-    let failSync = true;
-    let synchronized = false;
-    mutation.opened = (handle) => {
-      const sync = handle.sync.bind(handle);
-      handle.sync = async () => {
-        const current = await handle.stat();
-        const selected = current.dev === parent.dev && current.ino === parent.ino;
-        if (selected && failSync) throw syncFailure;
-        await sync();
-        if (selected) synchronized = true;
-      };
-    };
-    await expect(removeDurableFile({ destinationPath })).rejects.toBe(syncFailure);
-    await expect(lstat(destinationPath)).rejects.toMatchObject({ code: 'ENOENT' });
-    // An absent entry cannot acknowledge a prior uncertain unlink without syncing its parent.
-    await expect(removeDurableFile({ destinationPath })).rejects.toBe(syncFailure);
-    failSync = false;
-    await expect(removeDurableFile({ destinationPath })).resolves.toBeUndefined();
-    expect(synchronized).toBe(true);
-    await writeFile(destinationPath, f.bytes);
-    synchronized = false;
-    await expect(removeDurableFile({ destinationPath })).resolves.toBeUndefined();
-    expect(synchronized).toBe(true);
-    await expect(lstat(destinationPath)).rejects.toMatchObject({ code: 'ENOENT' });
-  });
-
-  it('refuses final, parent and concurrently substituted symlinks without removing outside or parked bytes', async () => {
-    const f = await fixture();
-    const outside = join(f.directory, 'outside');
-    await mkdir(outside);
-    const outsideFile = join(outside, 'original.bin');
-    await writeFile(outsideFile, 'Unselected outside bytes.');
-    const finalLink = join(f.root, 'docs', 'link.bin');
-    await symlink(outsideFile, finalLink);
-    await expect(removeDurableFile({ destinationPath: finalLink })).rejects.toThrow();
-    await symlink(outside, join(f.root, 'alias'));
-    await expect(
-      removeDurableFile({ destinationPath: join(f.root, 'alias', 'original.bin') })
-    ).rejects.toThrow();
-    let replaced = false;
-    mutation.afterPath = async (path) => {
-      if (replaced || !path.endsWith('/docs')) return;
-      replaced = true;
-      await rename(join(f.root, 'docs'), join(f.root, 'parked-docs'));
-      await symlink(outside, join(f.root, 'docs'));
-    };
-    await expect(
-      removeDurableFile({ destinationPath: join(f.root, f.locator.path) })
-    ).rejects.toThrow();
-    expect(replaced).toBe(true);
-    expect(await readFile(outsideFile, 'utf8')).toBe('Unselected outside bytes.');
-    expect(await readFile(join(f.root, 'parked-docs', 'original.bin'))).toEqual(f.bytes);
-  });
-});
-
-/** Canonical directory MOVE retains path refusal, durable parent ordering and descriptor cleanup. */
 describe('trusted canonical directory ensure and sync', () => {
   it('creates missing parents and synchronizes each published entry before creating its child', async () => {
     const f = await fixture();

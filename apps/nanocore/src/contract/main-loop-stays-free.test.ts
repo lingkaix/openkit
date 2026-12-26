@@ -81,8 +81,9 @@ it('reports the Core main loop against the 5/10 ms lateness budget, and fails on
   const notebook = await measure('notebook', editAndExport);
   const conversation = await measureConversation();
   const { reports, turns } = await measureTools();
+  const pages = await measureNotebookImport();
   const policy = await measurePolicy();
-  for (const { loadName, seen, floor } of [notebook, conversation, ...reports, policy]) {
+  for (const { loadName, seen, floor } of [notebook, conversation, ...reports, pages, policy]) {
     expect(seen.samples, loadName).toBeGreaterThan(0);
     expect(floor.samples, loadName).toBeGreaterThan(0);
     expect(seen.intervalMs, loadName).toBe(1);
@@ -237,6 +238,27 @@ async function measureTools() {
     );
   }
   return { reports, turns };
+}
+
+/** A quarterly batch for twenty people. One long callback can be invisible at p99.9. */
+async function measureNotebookImport() {
+  const { workspaceId, owner } = team;
+  const { notebookRevision: baseRevision } = ok(
+    await core.call('knowledge.notebook.list', { workspaceId, limit: 1 }, owner.session)
+  );
+  const changes = Array.from({ length: 250 }, (_, index) => ({
+    path: `report-${index}.md`,
+    content: page(`Report ${index}`, notes.repeat(12), { kind: 'workspace', workspaceId }),
+  }));
+  return measure('import', async () => {
+    ok(
+      await core.call(
+        'knowledge.notebook.update',
+        { workspaceId, baseRevision, summary: 'Import quarterly reports', changes },
+        owner.session
+      )
+    );
+  });
 }
 
 async function measurePolicy() {

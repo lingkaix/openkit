@@ -109,9 +109,7 @@ export type ControlWorkerDomainRefusal =
 export type ControlInitializationScope = 'core' | 'user' | 'workspace';
 
 /** Trusted composition data sent to the fixed journal/file for a split Server owner. */
-export interface ServerOwnerDescriptor<
-  Owner extends Exclude<SplitStorageOwner, 'discord'> = Exclude<SplitStorageOwner, 'discord'>,
-> {
+export interface ServerOwnerDescriptor<Owner extends SplitStorageOwner = SplitStorageOwner> {
   readonly owner: Owner;
 }
 

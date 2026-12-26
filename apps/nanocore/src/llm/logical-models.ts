@@ -14,7 +14,10 @@ import {
 } from '@openkit/config-schema';
 import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '@openkit/protocol';
 import type { ProviderProfile } from '../config/providers-loader.js';
-import { modelOutputReserveTokens } from '../context/model-request-admission.js';
+import {
+  modelOutputReserveTokens,
+  UNSTATED_MODEL_OUTPUT_TOKENS,
+} from '../context/model-request-admission.js';
 import { type LocalBackendId, probeLocalSupply } from '../local-ai/supply.js';
 import {
   gatewayCapabilitiesForProfile,
@@ -539,9 +542,10 @@ function resolveLogicalModelCatalogForConnection(
       knownContracts.every((contract) => contract.inputModalities !== undefined)
         ? intersectCapabilities(knownContracts.map((contract) => contract.inputModalities!))
         : undefined;
+    const limits = combineMemberLimits(knownContracts, contextManagement.compactThreshold);
     const modelParameters = AgentEnvironmentLlmModelParametersSchema.safeParse({
-      contextWindow: minimumKnownLimit(knownContracts.map((contract) => contract.contextLimit)),
-      maxOutputTokens: minimumKnownLimit(knownContracts.map((contract) => contract.outputLimit)),
+      contextWindow: limits.context,
+      maxOutputTokens: limits.output,
       inputModalities,
       reasoning:
         knownContracts.length > 0 &&
@@ -656,8 +660,8 @@ function resolveLogicalModelCatalogForConnection(
       capabilities: intersectCapabilities(knownContracts.map((contract) => contract.capabilities)),
       contextManagement,
       contract: {
-        context: minimumKnownLimit(knownContracts.map((contract) => contract.contextLimit)) ?? null,
-        output: minimumKnownLimit(knownContracts.map((contract) => contract.outputLimit)) ?? null,
+        context: limits.context ?? null,
+        output: limits.output ?? null,
         inputModalities: inputModalities ?? null,
         reasoning:
           knownContracts.length > 0 &&
@@ -908,7 +912,12 @@ export function resolveEffectiveModelMetadata(
 
   const limit: { context?: number; output?: number } = {};
   assignLeaf(limit, 'context', pickLeaf(authored?.limit?.context, catalogModel?.limit?.context));
-  assignLeaf(limit, 'output', pickLeaf(authored?.limit?.output, catalogModel?.limit?.output));
+  // The catalog writes 0 where it knows no output limit; authored limits are positive.
+  assignLeaf(
+    limit,
+    'output',
+    pickLeaf(authored?.limit?.output, catalogModel?.limit?.output || undefined)
+  );
   if (limit.context !== undefined || limit.output !== undefined) {
     effective.limit = limit;
   }
@@ -1316,6 +1325,55 @@ function credentialUnavailableReason(
   return accounts
     ? accounts.gatewayUnavailableReason({ subscriptionProviderId: family, accountSlotId: slot })
     : null;
+}
+
+/**
+ * Derives the one context and output contract that every member can serve.
+ *
+ * A single member keeps its own limits. Of several, context is the smallest one. A member whose output
+ * limit reaches its own context window shares that window between input and output, so its limit says
+ * nothing about a separate answer size. When every member shares its window and
+ * reserves the same, the contract shares its window too. Otherwise output is the smallest separate limit,
+ * or the adapter's default when no such limit is stated.
+ * It yields only when it would take the input room of the member with the smallest window: input keeps the
+ * compaction threshold and three quarters of that window, but no more than every member keeps alone.
+ */
+function combineMemberLimits(
+  members: readonly Pick<LeafContract, 'contextLimit' | 'outputLimit'>[],
+  compactThreshold: number
+): { readonly context: number | undefined; readonly output: number | undefined } {
+  const context = minimumKnownLimit(members.map((member) => member.contextLimit));
+  const output = minimumKnownLimit(members.map((member) => member.outputLimit));
+  if (context === undefined || members.length === 1) return { context, output };
+  const separate = members.filter(
+    ({ contextLimit, outputLimit }) =>
+      contextLimit === null || outputLimit === null || outputLimit < contextLimit
+  );
+  const sharedReserve = modelOutputReserveTokens(context, context) ?? 0;
+  // A larger shared window can reserve more than a small one has; then the contract needs a number too.
+  if (
+    separate.length === 0 &&
+    members.every(
+      ({ contextLimit }) =>
+        contextLimit === null ||
+        modelOutputReserveTokens(contextLimit, contextLimit) === sharedReserve
+    )
+  )
+    return { context, output: context };
+  const separateOutput =
+    minimumKnownLimit(separate.map((member) => member.outputLimit)) ?? UNSTATED_MODEL_OUTPUT_TOKENS;
+  const inputOfEachMember = members.flatMap(({ contextLimit, outputLimit }) =>
+    contextLimit === null
+      ? []
+      : [contextLimit - (modelOutputReserveTokens(contextLimit, outputLimit) ?? 0)]
+  );
+  // Some output always remains, also when a member that states no output limit has a threshold as large as its window.
+  const input = Math.min(
+    ...inputOfEachMember,
+    context - sharedReserve,
+    Math.max(compactThreshold, context - Math.floor(context / 4))
+  );
+  return { context, output: Math.min(separateOutput, context - input) };
 }
 
 /** Returns the minimum sourced limit without inventing values for missing supply. */

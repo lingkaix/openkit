@@ -20,17 +20,13 @@ export function createCommunicationCredentials(dataRoot: string): CommunicationC
   return {
     async readBinding(userId) {
       const binding = await db().read(target, discordStorage.ops.mine, { caller: caller(userId) });
-      return {
-        state: 'ready',
-        value: binding && { revision: binding.revision, pairedAt: binding.pairedAt },
-      };
+      return binding && { revision: binding.revision, pairedAt: binding.pairedAt };
     },
     async unbind({ actor, bindingRevision }) {
       await db().write(target, discordStorage.ops.revoke, {
         caller: caller(actor.userId),
         revision: bindingRevision,
       });
-      return { state: 'ready', value: undefined };
     },
   };
 }

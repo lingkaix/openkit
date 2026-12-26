@@ -65,6 +65,11 @@ export type ProviderHttpErrorDiagnostic = {
 export interface LLMGatewayTransportContext {
   /** Bound Responses callers consume the attempt on a stock transport failure. */
   readonly singleAttempt?: true;
+  /**
+   * Output limit of the logical model's contract, when it is separate from the context window. A request
+   * without a limit of its own is sent with this one when the selected model could write more.
+   */
+  readonly contractOutputTokens?: number | undefined;
   /** Trusted local admission after stock serialization and native overlays, before HTTP. */
   readonly finalRequestAdmission?: (
     request: {

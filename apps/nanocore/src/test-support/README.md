@@ -5,15 +5,16 @@ This directory holds what several tests of NanoCore share. No production code us
 ## A running Core and what surrounds it
 
 - `core-process.ts` starts the compiled Core. `stop` is the shutdown that an operator asks for, and `kill` ends the process at once, for a case about a crash. A Core that does not stop in time is killed and fails the case.
+- `reserveHostPort` in `host-port.ts` reserves the Host port number across test processes and Core restarts until `disposeCores`. A UDP socket holds the number while Core alone listens on TCP.
 - `outside-host.ts` stands in for a NanoHost, and `outside-agent.ts` is an agent that calls `/mcp`. `model-provider-stub.ts` answers inference requests, `mcp-http-stub.ts` is an MCP server, and `discord-sender.ts` signs messages as Discord does.
 - `older-data-roots/` holds Data Roots that earlier releases wrote.
 - `main-loop-probe.ts` measures the main thread of a running Core.
 
 ## Arrangements
 
-- Workers: `worker-files.ts`, `worker-secret.ts`, `worker-tools.ts`, `host-storage.ts`.
+- Workers: `worker-files.ts`, `worker-secret.ts`, `worker-tools.ts`.
 - Conversations and Goals: `administration-conversation.ts`, `conversation-policy.ts`, `goals.ts`, `goal-work.ts`, `governed-change.ts`, `agent-work-pause.ts`.
-- Content: `notebook.ts`, `three-notebooks.ts` (Workspace Knowledge, Memory and Server Knowledge in the same words), `knowledge-page.ts`, `workspace-content.ts`, `workspace-skills.ts`, `app-actions.ts`, `git-repository.ts`.
+- Content: `notebook.ts`, `three-notebooks.ts` (Workspace Knowledge, Memory and Server Knowledge in the same words), `knowledge-page.ts`, `workspace-content.ts`, `workspace-skills.ts`, `app-actions.ts`.
 - Secrets: `stored-credentials.ts`, `vault-files.ts`.
 - Damage: `damaged-turn-record.ts`.
 - Workspace fixtures: `workspace-fixture.ts` creates canonical Users, one Workspace and its active memberships through identity, provisioning and invitation owner operations. It exposes no database handle. `createLocalWorkspaceFixture` uses the production local-identity initializer.
