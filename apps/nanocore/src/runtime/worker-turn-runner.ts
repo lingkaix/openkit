@@ -4233,7 +4233,6 @@ export function createWorkerTurnRunner(deps: {
             const joinAttemptWork = (async () => {
               candidate.joiningParticipantIds.add(joinParticipantId);
               candidate.knownParticipants.set(joinParticipantId, joinCandidateContext);
-              preparingBeforePlacementTurns.delete(turnId);
               try {
                 await mutateExecutionSandboxLifecycleOffMain(
                   dataRoot,
@@ -4630,7 +4629,6 @@ export function createWorkerTurnRunner(deps: {
             if (openOnTarget.length >= slot.slotCount) {
               throw new RetryableSandboxSlotUnavailableError();
             }
-            preparingBeforePlacementTurns.delete(turnId);
             return commit();
           });
 
@@ -4733,6 +4731,8 @@ export function createWorkerTurnRunner(deps: {
       liveSandboxes.set(incarnationId, liveSandbox);
       liveSandboxByBindingRef.set(sandboxBindingRef, liveSandbox);
     }
+    // A provisional join can still fall back to waiting for a separate Sandbox.
+    preparingBeforePlacementTurns.delete(turnId);
     clearStartWait(turnId);
     placed();
     let turnStartDispatched = false;
