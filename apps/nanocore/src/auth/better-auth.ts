@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { isProduction as betterAuthProduction } from '@better-auth/core/env';
 import { CompleteRegistrationRequestSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import {
@@ -26,6 +25,22 @@ import type { BetterAuthServer } from './middleware.js';
 import { createSignInLimiter, SIGN_IN_SOURCE_HEADER, signInSource } from './sign-in-limiter.js';
 
 const LOCAL_DEVELOPMENT_SECRET = 'openkit-local-development-secret-at-least-32-characters';
+
+/** True only when Better Auth rejected password change for a wrong current password. */
+async function isInvalidPasswordResponse(response: Response): Promise<boolean> {
+  if (response.status !== 400) return false;
+  try {
+    const body: unknown = await response.clone().json();
+    return (
+      typeof body === 'object' &&
+      body !== null &&
+      'code' in body &&
+      (body as { code?: unknown }).code === 'INVALID_PASSWORD'
+    );
+  } catch {
+    return false;
+  }
+}
 
 /** Today's refusal while server bootstrap has not been consumed. */
 function refuseIncompleteServerBootstrap(): never {
@@ -145,7 +160,8 @@ export function createBetterAuth(
     },
     handler(request: Request, peerAddress?: string) {
       const view = current();
-      const handle = select(view).handler;
+      const currentSdk = select(view);
+      const handle = currentSdk.handler;
       return requests.run(view, async () => {
         const source = signInSource(request, peerAddress, view.hops);
         const headers = new Headers(request.headers);
@@ -156,17 +172,39 @@ export function createBetterAuth(
         // An unavailable transport peer shares a conservative bucket, never an SDK limiter bypass.
         headers.set(SIGN_IN_SOURCE_HEADER, source ?? '0.0.0.0');
         const trusted = new Request(request, { headers });
-        const signIn =
-          new URL(trusted.url).pathname.replace(/\/+$/, '') === '/api/auth/sign-in/email';
-        const account = signIn ? await limiter.account(trusted) : null;
-        const retryAfter = signIn ? limiter.admit(account) : null;
+        const pathname = new URL(trusted.url).pathname.replace(/\/+$/, '');
+        const signIn = trusted.method === 'POST' && pathname === '/api/auth/sign-in/email';
+        const changePassword =
+          trusted.method === 'POST' && pathname === '/api/auth/change-password';
+        let account: string | null = null;
+        if (signIn) {
+          account = await limiter.account(trusted);
+        } else if (changePassword) {
+          const verified = await currentSdk.api.getSession({
+            headers: new Headers(trusted.headers),
+            query: { disableRefresh: true },
+          });
+          const userId =
+            verified?.user && verified.user.status !== 'disabled' ? verified.user.id : null;
+          account =
+            typeof userId === 'string' && userId.length > 0 ? limiter.userKey(userId) : null;
+        }
+        const retryAfter = signIn
+          ? limiter.admit(account, 'sign-in')
+          : changePassword
+            ? limiter.admit(account, 'change-password')
+            : null;
         if (retryAfter !== null)
           return Response.json(
             { message: 'Too many requests. Please try again later.' },
             { status: 429, headers: { 'Retry-After': String(retryAfter) } }
           );
         const response = await handle(trusted);
-        if (signIn && response.status === 401) await limiter.failure(account, source);
+        if (signIn && response.status === 401) {
+          await limiter.failure(account, source, 'sign-in');
+        } else if (changePassword && (await isInvalidPasswordResponse(response))) {
+          await limiter.failure(account, source, 'change-password');
+        }
         if (response.status === 429 && !response.headers.has('retry-after')) {
           response.headers.set('Retry-After', response.headers.get('x-retry-after') ?? '900');
         }
@@ -190,12 +228,15 @@ function createSdk(
     rateLimit: {
       enabled: true,
       storage: 'memory',
-      // The SDK otherwise enables only in production and limits sign-in and password change to 3 per 10 seconds.
+      // Every authentication route is limited regardless of NODE_ENV; the SDK default would
+      // restrict sign-in, sign-up, and password change to 3 per 10 seconds.
       customRules: {
         '/sign-in/*': { window: 900, max: 50 },
         '/change-password': { window: 900, max: 50 },
-        // Preserve the SDK's production limits on other authentication routes.
-        ...(!betterAuthProduction ? { '/**': false as const } : {}),
+        '/sign-up/*': { window: 900, max: 50 },
+        '/registration/complete': { window: 900, max: 50 },
+        // Read-only session checks stay clear for a 50-person team behind one unconfigured proxy.
+        '/get-session': { window: 10, max: 300 },
       },
     },
     advanced: {

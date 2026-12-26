@@ -8,6 +8,9 @@ export const SIGN_IN_WINDOW_MS = 15 * 60 * 1000;
 /** Header supplied exclusively by the transport-aware auth facade. */
 export const SIGN_IN_SOURCE_HEADER = 'x-openkit-auth-source';
 
+/** Authentication operation bucket tracked by the process-local limiter. */
+export type AuthAttemptKind = 'sign-in' | 'change-password';
+
 /** Canonicalizes one literal peer without accepting a Host, port, list or arbitrary header text. */
 function address(value: string | undefined): string | null {
   if (!value || value.includes('%') || !isIP(value)) return null;
@@ -40,11 +43,14 @@ export function signInSource(
 }
 
 type Bucket = { startedAt: number; attempts: number; failures: number; published: boolean };
+type KindBuckets = { accounts: Map<string, Bucket>; sources: Map<string, Bucket> };
 
 /** Complements the SDK's source limiter with per-account admission and native threshold Audit, without durable counters. */
 export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
-  const accounts = new Map<string, Bucket>();
-  const sources = new Map<string, Bucket>();
+  const kinds: Record<AuthAttemptKind, KindBuckets> = {
+    'sign-in': { accounts: new Map(), sources: new Map() },
+    'change-password': { accounts: new Map(), sources: new Map() },
+  };
   const bucket = (entries: Map<string, Bucket>, key: string): Bucket | null => {
     const now = Date.now();
     const current = entries.get(key);
@@ -83,10 +89,14 @@ export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
         return null;
       }
     },
+    /** Hashes a verified canonical user id so limiter state keeps no raw account identifiers. */
+    userKey(userId: string): string {
+      return createHash('sha256').update(userId).digest('hex');
+    },
     /** Reserves an attempt synchronously, so concurrent requests cannot exceed the account allowance. */
-    admit(account: string | null): number | null {
+    admit(account: string | null, kind: AuthAttemptKind = 'sign-in'): number | null {
       if (!account) return null;
-      const entry = bucket(accounts, account);
+      const entry = bucket(kinds[kind].accounts, account);
       if (!entry) return SIGN_IN_WINDOW_MS / 1000;
       if (entry.attempts >= 10)
         return Math.max(1, Math.ceil((entry.startedAt + SIGN_IN_WINDOW_MS - Date.now()) / 1000));
@@ -94,10 +104,15 @@ export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
       return null;
     },
     /** Emits one original event at each account/source crossing, including concurrent failures. */
-    async failure(account: string | null, source: string | null): Promise<void> {
+    async failure(
+      account: string | null,
+      source: string | null,
+      kind: AuthAttemptKind = 'sign-in'
+    ): Promise<void> {
+      const store = kinds[kind];
       for (const [keyKind, entry, threshold] of [
-        ['account', account ? bucket(accounts, account) : null, 10],
-        ['source', bucket(sources, source ?? 'unknown'), 50],
+        ['account', account ? bucket(store.accounts, account) : null, 10],
+        ['source', bucket(store.sources, source ?? 'unknown'), 50],
       ] as const) {
         if (!entry) continue;
         entry.failures = Math.min(threshold, entry.failures + 1);
@@ -110,7 +125,7 @@ export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
             outcome: 'failed',
             severity: 'warning',
             summary: JSON.stringify({
-              kind: 'sign-in',
+              kind,
               keyKind,
               window: SIGN_IN_WINDOW_MS,
               count: threshold,
@@ -118,7 +133,11 @@ export function createSignInLimiter(coreDb: Pick<CoreDb, 'dataRoot'>) {
           });
         } catch {
           // Never turn refused credentials into admission or repost an uncertain Audit.
-          console.error('Sign-in failure threshold Audit unavailable.');
+          console.error(
+            kind === 'change-password'
+              ? 'Password-change failure threshold Audit unavailable.'
+              : 'Sign-in failure threshold Audit unavailable.'
+          );
         }
       }
     },
