@@ -3852,6 +3852,301 @@ describe('Worker Harness loop', () => {
     await expect(runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT })).rejects.toThrow(/401/u);
   });
 
+  it('retires closed and acknowledged Harnesses from the poll roster so sequential replacements never hit the 64 KiB poll ceiling, refuses replay of retired instances and launches, and keeps a sibling running', async () => {
+    const controller = new AbortController();
+    const keepId = 'hinst_00000000-0000-7000-8000-000000000001';
+    const keepCmd0 = { ...command('harness.drain', 0, {}), harnessInstanceId: keepId };
+    const keepCmd1 = {
+      ...command('session.inspect', 1, {
+        launchId: 'launch_00000000-0000-75b0-a387-3019b80ed6d1',
+        harnessHandleId: 'hnd-keep',
+      }),
+      harnessInstanceId: keepId,
+    };
+    const totalReplacements = 820;
+    const replacementIdOf = (index: number) =>
+      `hinst_${String(index).padStart(8, '0')}-0000-7000-8000-000000000002`;
+    const launchIdOf = (index: number) =>
+      `launch_${String(index).padStart(8, '0')}-0000-7000-8000-000000000002`;
+    const firstRetiredId = replacementIdOf(0);
+    const firstRetiredLaunchId = launchIdOf(0);
+    const replayRetiredCmd = {
+      ...command('session.inspect', 0, {
+        launchId: firstRetiredLaunchId,
+        harnessHandleId: 'hnd-0',
+      }),
+      harnessInstanceId: firstRetiredId,
+    };
+    const sessionOpenBody = (launchId: string, harnessHandleId: string, threadId: string) => ({
+      adapterId: 'codex',
+      bindingCompatibilityKey: 'a'.repeat(64),
+      capabilityLoopbackCredential: 'A'.repeat(43),
+      effectiveSetupGeneration: 1,
+      harnessHandleId,
+      inferenceLoopbackCredential: 'B'.repeat(43),
+      launchId,
+      openAllowanceMs: 5_000,
+      resume: null,
+      threadId,
+      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    });
+    const reuseRetiredLaunchId = 'hinst_ffffffff-0000-7000-8000-000000000099';
+    const reuseRetiredLaunchCmd = {
+      ...command(
+        'session.open',
+        0,
+        sessionOpenBody(
+          firstRetiredLaunchId,
+          'hnd-reuse-retired',
+          'th_00000000-0000-7000-8000-000000000099'
+        )
+      ),
+      harnessInstanceId: reuseRetiredLaunchId,
+    };
+
+    const originalHandle = WorkerHarness.prototype.handle;
+    const handledPairs: Array<[string, string, number]> = [];
+    const handleSpy = vi
+      .spyOn(WorkerHarness.prototype, 'handle')
+      .mockImplementation(async function (this: WorkerHarness, cmd) {
+        handledPairs.push([cmd.harnessInstanceId, cmd.operation, cmd.sequence]);
+        if (cmd.harnessInstanceId === keepId || cmd.harnessInstanceId === reuseRetiredLaunchId) {
+          return originalHandle.call(this, cmd);
+        }
+        if (cmd.operation === 'session.open') {
+          return {
+            body: {
+              maxActiveTurns: 2,
+              nativeHandleDigest: null,
+              nativeHandleState: 'pending',
+              state: 'open',
+            },
+            disposition: 'succeeded',
+            harnessInstanceId: cmd.harnessInstanceId,
+            operationId: cmd.operationId,
+            schemaVersion: 2,
+            sequence: cmd.sequence,
+          };
+        }
+        return {
+          body: { childState: 'absent', privateState: 'absent', state: 'closed' },
+          disposition: 'succeeded',
+          harnessInstanceId: cmd.harnessInstanceId,
+          operationId: cmd.operationId,
+          schemaVersion: 2,
+          sequence: cmd.sequence,
+        };
+      });
+
+    let stage: 'keep0' | 'open' | 'close' | 'replay-retired' | 'reuse-launch' | 'keep1' | 'done' =
+      'keep0';
+    let currentIndex = 0;
+    let lastClosingId: string | null = null;
+    let keep0Settled = false;
+    let openSettled = false;
+    let closeSettled = false;
+    let reuseResult: HarnessResultEnvelope | null = null;
+    let keep1Settled = false;
+    let maxPollBytes = 0;
+    let maxRosterLen = 0;
+
+    loopFixture.client = {
+      close: async () => undefined,
+      ready: Promise.resolve(),
+      harnessControlFetch: async (path: string, init: { body: string }) => {
+        if (path.endsWith('/result')) {
+          const posted = JSON.parse(init.body) as HarnessResultEnvelope;
+          if (posted.harnessInstanceId === keepId && posted.sequence === 0) keep0Settled = true;
+          if (posted.harnessInstanceId === keepId && posted.sequence === 1) keep1Settled = true;
+          if (posted.harnessInstanceId === replacementIdOf(currentIndex) && posted.sequence === 0) {
+            openSettled = true;
+          }
+          if (
+            lastClosingId !== null &&
+            posted.harnessInstanceId === lastClosingId &&
+            posted.sequence === 1
+          ) {
+            closeSettled = true;
+          }
+          if (posted.harnessInstanceId === reuseRetiredLaunchId) {
+            reuseResult = posted;
+          }
+          return { ok: true, status: 204, text: async () => '' };
+        }
+        const pollBytes = Buffer.byteLength(init.body);
+        maxPollBytes = Math.max(maxPollBytes, pollBytes);
+        // Enforce Core's real 65,536-byte WORKER_CONTROL_REQUEST_MAX_BYTES ceiling.
+        if (pollBytes > 65_536) {
+          return { ok: false, status: 413, text: async () => '' };
+        }
+        const harnesses = JSON.parse(init.body).harnesses as Array<{
+          harnessInstanceId: string;
+          nextSequence: number;
+          busy?: boolean;
+        }>;
+        maxRosterLen = Math.max(maxRosterLen, harnesses.length);
+
+        if (stage === 'keep0') {
+          stage = 'open';
+          return { ok: true, status: 200, text: async () => JSON.stringify(keepCmd0) };
+        }
+        if (!keep0Settled) return { ok: true, status: 204, text: async () => '' };
+
+        if (stage === 'open') {
+          if (lastClosingId !== null && !closeSettled) {
+            return { ok: true, status: 204, text: async () => '' };
+          }
+          openSettled = false;
+          closeSettled = false;
+          stage = 'close';
+          const openCmd = {
+            ...command(
+              'session.open',
+              0,
+              sessionOpenBody(
+                launchIdOf(currentIndex),
+                `hnd-${currentIndex}`,
+                'th_00000000-0000-7000-8000-000000000002'
+              )
+            ),
+            harnessInstanceId: replacementIdOf(currentIndex),
+          };
+          return { ok: true, status: 200, text: async () => JSON.stringify(openCmd) };
+        }
+        if (stage === 'close') {
+          if (!openSettled) return { ok: true, status: 204, text: async () => '' };
+          const closingId = replacementIdOf(currentIndex);
+          lastClosingId = closingId;
+          const closeCmd = {
+            ...command('session.close', 1, {
+              harnessHandleId: `hnd-${currentIndex}`,
+              launchId: launchIdOf(currentIndex),
+            }),
+            harnessInstanceId: closingId,
+          };
+          stage = 'open';
+          const closingIndex = currentIndex;
+          currentIndex += 1;
+          if (closingIndex === totalReplacements - 1) {
+            stage = 'replay-retired';
+          }
+          return { ok: true, status: 200, text: async () => JSON.stringify(closeCmd) };
+        }
+        if (stage === 'replay-retired') {
+          if (!closeSettled) return { ok: true, status: 204, text: async () => '' };
+          stage = 'reuse-launch';
+          return { ok: true, status: 200, text: async () => JSON.stringify(replayRetiredCmd) };
+        }
+        if (stage === 'reuse-launch') {
+          stage = 'keep1';
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify(reuseRetiredLaunchCmd),
+          };
+        }
+        if (stage === 'keep1') {
+          if (!reuseResult) return { ok: true, status: 204, text: async () => '' };
+          stage = 'done';
+          return { ok: true, status: 200, text: async () => JSON.stringify(keepCmd1) };
+        }
+        if (keep1Settled && harnesses.every((entry) => !entry.busy)) {
+          controller.abort(new Error('fixture-complete'));
+        }
+        return { ok: true, status: 204, text: async () => '' };
+      },
+    } as unknown as SandboxIntegrationClient;
+
+    try {
+      await expect(
+        runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT, signal: controller.signal })
+      ).rejects.toThrow('fixture-complete');
+    } finally {
+      handleSpy.mockRestore();
+    }
+
+    expect(maxPollBytes).toBeLessThan(2_048);
+    expect(maxRosterLen).toBeLessThanOrEqual(3);
+    expect(handledPairs.filter(([id]) => id === firstRetiredId)).toEqual([
+      [firstRetiredId, 'session.open', 0],
+      [firstRetiredId, 'session.close', 1],
+    ]);
+    expect(reuseResult).toMatchObject({
+      disposition: 'refused',
+      body: { reasonCode: 'conflict' },
+      harnessInstanceId: reuseRetiredLaunchId,
+      sequence: 0,
+    });
+    expect(handledPairs.filter(([id]) => id === keepId)).toEqual([
+      [keepId, 'harness.drain', 0],
+      [keepId, 'session.inspect', 1],
+    ]);
+  }, 30_000);
+
+  it('coalesces simultaneous command completions into at most one early poll and enforces the full 250 ms minimum on subsequent empty polls', async () => {
+    const controller = new AbortController();
+    const cmdA = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-a' };
+    const cmdB = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-b' };
+    let releaseBoth!: () => void;
+    const bothGate = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+    const originalHandle = WorkerHarness.prototype.handle;
+    const handleSpy = vi
+      .spyOn(WorkerHarness.prototype, 'handle')
+      .mockImplementation(async function (this: WorkerHarness, cmd) {
+        await bothGate;
+        return originalHandle.call(this, cmd);
+      });
+    const pollTimes: number[] = [];
+    let settledCount = 0;
+    let pollIndex = 0;
+    loopFixture.client = {
+      close: async () => undefined,
+      ready: Promise.resolve(),
+      harnessControlFetch: async (path: string) => {
+        if (path.endsWith('/result')) {
+          settledCount += 1;
+          return { ok: true, status: 204, text: async () => '' };
+        }
+        pollIndex += 1;
+        pollTimes.push(performance.now());
+        if (pollIndex === 1) {
+          return { ok: true, status: 200, text: async () => JSON.stringify(cmdA) };
+        }
+        if (pollIndex === 2) {
+          return { ok: true, status: 200, text: async () => JSON.stringify(cmdB) };
+        }
+        if (pollIndex === 3) {
+          // Empty poll enters waitPollGap(); 15 ms later both commands finish simultaneously.
+          setTimeout(() => releaseBoth(), 15);
+          return { ok: true, status: 204, text: async () => '' };
+        }
+        if (pollIndex === 6) {
+          controller.abort(new Error('cadence-overlap-complete'));
+        }
+        return { ok: true, status: 204, text: async () => '' };
+      },
+    } as unknown as SandboxIntegrationClient;
+
+    try {
+      await expect(
+        runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT, signal: controller.signal })
+      ).rejects.toThrow('cadence-overlap-complete');
+    } finally {
+      releaseBoth();
+      handleSpy.mockRestore();
+    }
+
+    expect(settledCount).toBe(2);
+    expect(pollTimes).toHaveLength(6);
+    // Poll 3 -> Poll 4 woke early on the coalesced completion of A and B (< 200 ms).
+    expect(pollTimes[3]! - pollTimes[2]!).toBeLessThan(200);
+    // Subsequent empty polls (4 -> 5 and 5 -> 6) with no new completion MUST wait the full >= 250 ms minimum.
+    expect(pollTimes[4]! - pollTimes[3]!).toBeGreaterThanOrEqual(245);
+    expect(pollTimes[5]! - pollTimes[4]!).toBeGreaterThanOrEqual(245);
+  });
+
   it.each(['collected', 'text'] as const)(
     'refuses an abandoned %s command without parsing or handling it',
     async (phase) => {

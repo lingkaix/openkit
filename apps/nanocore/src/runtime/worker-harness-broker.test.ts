@@ -60,6 +60,7 @@ function openHarness() {
     });
   return {
     broker,
+    harnessInstanceId,
     sandboxBindingRef,
     /** Sends one command that the Harness can always carry out. */
     close: (
@@ -71,7 +72,7 @@ function openHarness() {
         'session.close',
         { launchId: allocateEntityId('launch'), harnessHandleId },
         signal,
-        record && { record }
+        { harnessInstanceId, ...(record ? { record } : {}) }
       ),
     /**
      * The Harness asks for its next command, and gets null when there is none.
@@ -98,7 +99,7 @@ function openHarness() {
 }
 
 it('confirms a result only after its owner stored exactly this result', async () => {
-  const { broker, sandboxBindingRef, close, poll, report } = openHarness();
+  const { broker, harnessInstanceId, sandboxBindingRef, close, poll, report } = openHarness();
   let store = () => {};
   const isStored = new Promise<void>((resolve) => {
     store = resolve;
@@ -128,7 +129,7 @@ it('confirms a result only after its owner stored exactly this result', async ()
   const lateCommand = (await poll(1))!;
   patience.abort();
   await expect(late).rejects.toThrow('Aborted');
-  const isBusy = () => broker.isWorkingOn(sandboxBindingRef, 'session.close');
+  const isBusy = () => broker.isWorkingOn(sandboxBindingRef, 'session.close', harnessInstanceId);
   expect(await report(lateCommand)).toBe(503);
   expect(isBusy()).toBe(true);
   expect(await report(lateCommand)).toBe(204);
@@ -146,10 +147,12 @@ it('confirms a result only after its owner stored exactly this result', async ()
 });
 
 it('sends no instruction when nobody records what becomes of it', async () => {
-  const { broker, sandboxBindingRef } = openHarness();
+  const { broker, harnessInstanceId, sandboxBindingRef } = openHarness();
   const body = vi.fn();
   await expect(
-    broker.sendHarnessCommand(sandboxBindingRef, 'turn.steer', body)
+    broker.sendHarnessCommand(sandboxBindingRef, 'turn.steer', body, undefined, {
+      harnessInstanceId,
+    })
   ).rejects.toBeInstanceOf(HarnessCommandUnsentError);
   expect(body).not.toHaveBeenCalled();
 });
@@ -197,10 +200,12 @@ it('repeats the same command until its result arrives, takes a repeated result, 
 });
 
 it('refuses a command and a result that do not fit the contract, fails the caller as unknown, and never runs the command twice', async () => {
-  const { broker, sandboxBindingRef, close, poll, report } = openHarness();
+  const { broker, harnessInstanceId, sandboxBindingRef, close, poll, report } = openHarness();
   const invalid = { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_1' };
   await expect(
-    broker.sendHarnessCommand(sandboxBindingRef, 'session.open', invalid as never)
+    broker.sendHarnessCommand(sandboxBindingRef, 'session.open', invalid as never, undefined, {
+      harnessInstanceId,
+    })
   ).rejects.toBeInstanceOf(HarnessCommandUnsentError);
 
   const sent = close('hnd_1');
@@ -404,14 +409,18 @@ it('dispatches and settles multiple Harnesses concurrently on one Sandbox withou
     requiredAdapterKind: 'pi',
   });
 
-  // Ambiguous calls without harnessInstanceId fail closed when multiple Harnesses share a Sandbox.
+  // Unknown Harness instances fail closed even when other Harnesses are registered for the Sandbox.
   await expect(
-    broker.sendHarnessCommand(sandboxBindingRef, 'harness.drain', {})
+    broker.sendHarnessCommand(sandboxBindingRef, 'harness.drain', {}, undefined, {
+      harnessInstanceId: 'hinst_unknown',
+    })
   ).rejects.toBeInstanceOf(HarnessCommandUnsentError);
-  await expect(broker.waitForCompatiblePoll(sandboxBindingRef)).rejects.toThrow(
-    /harnessInstanceId/u
-  );
-  expect(broker.hasFeature(sandboxBindingRef, 'turn.steer')).toBe(false);
+  await expect(
+    broker.waitForCompatiblePoll(sandboxBindingRef, undefined, {
+      harnessInstanceId: 'hinst_unknown',
+    })
+  ).rejects.toThrow(/not registered/u);
+  expect(broker.hasFeature(sandboxBindingRef, 'turn.steer', 'hinst_unknown')).toBe(false);
 
   const waitA = broker.waitForCompatiblePoll(sandboxBindingRef, undefined, {
     harnessInstanceId: 'hinst_a',

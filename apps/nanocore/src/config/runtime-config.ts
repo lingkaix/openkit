@@ -18,6 +18,7 @@ import {
   InternalRoleProfilesConfigSchema,
   isGatewayConcreteRouteMember,
   type ModelCatalog,
+  NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS,
   parseWorkspaceDataSourceCatalog,
   type ResourceCatalogDocument,
   resolveProviderSubscriptionFamily,
@@ -35,10 +36,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import {
-  type CaptureCoverageBinding,
-  HARNESS_DEFAULT_MAX_ACTIVE_TURNS,
-} from '@openkit/worker-protocol';
+import type { CaptureCoverageBinding } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import type { AgentManifest } from '../agents/manifest.js';
 import { assertAppUpdateSecretPath } from '../app-update/host-transport.js';
@@ -1241,7 +1239,7 @@ export function createRuntimeConfigManager(
 /** Returns the admission owner's configured default only when NanoHost is enabled. */
 function configuredNanoHostTurnLimit(snapshot: RuntimeConfigSnapshot): number | undefined {
   const host = snapshot.openKitConfig.nanohost;
-  return host ? (host.maxActiveTurnsPerSandbox ?? HARNESS_DEFAULT_MAX_ACTIVE_TURNS) : undefined;
+  return host ? (host.maxActiveTurnsPerSandbox ?? NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS) : undefined;
 }
 
 /** Rejects a catalog edit that removes the last context source for a still-listed model; new unknown models keep their warning. */

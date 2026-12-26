@@ -274,11 +274,11 @@ export interface WorkerHarnessBroker {
   ): void;
   waitForCompatiblePoll(
     sandboxBindingRef: string,
-    signal?: AbortSignal,
-    options?: { readonly harnessInstanceId?: string | undefined }
+    signal: AbortSignal | undefined,
+    options: { readonly harnessInstanceId: string }
   ): Promise<void>;
   /** Whether the running adapter has this optional feature, in a version that this release supports. */
-  hasFeature(sandboxBindingRef: string, feature: string, harnessInstanceId?: string): boolean;
+  hasFeature(sandboxBindingRef: string, feature: string, harnessInstanceId: string): boolean;
   /**
    * Queues one command and answers with its result. It rejects with `HarnessCommandUnsentError` when
    * the Harness never got the command. After any other rejection the effect is unknown.
@@ -293,9 +293,9 @@ export interface WorkerHarnessBroker {
     body:
       | z.input<(typeof HarnessCommandBodySchemas)[Op]>
       | ((place: HarnessCommandPlace) => Promise<z.input<(typeof HarnessCommandBodySchemas)[Op]>>),
-    signal?: AbortSignal,
-    options?: {
-      readonly harnessInstanceId?: string | undefined;
+    signal: AbortSignal | undefined,
+    options: {
+      readonly harnessInstanceId: string;
       readonly operationId?: string | undefined;
       /** Takes the command back while it is still queued. It changes nothing after that. */
       readonly whileQueued?: AbortSignal | undefined;
@@ -311,7 +311,7 @@ export interface WorkerHarnessBroker {
   isWorkingOn(
     sandboxBindingRef: string,
     operation: HarnessOperation,
-    harnessInstanceId?: string
+    harnessInstanceId: string
   ): boolean;
   registerWorkerSession(
     environmentPackage: AgentEnvironmentPackage,
@@ -521,21 +521,9 @@ export function createWorkerHarnessBroker(deps: {
 
   function resolveSession(
     sandboxBindingRef: string,
-    harnessInstanceId: string | undefined
-  ):
-    | { readonly ok: true; readonly session: LiveHarnessSession }
-    | { readonly ok: false; readonly reason: 'missing' | 'ambiguous' } {
-    const sandbox = sandboxesByBinding.get(sandboxBindingRef);
-    if (!sandbox || sandbox.sessions.size === 0) return { ok: false, reason: 'missing' };
-    if (harnessInstanceId !== undefined) {
-      const session = sandbox.sessions.get(harnessInstanceId);
-      return session ? { ok: true, session } : { ok: false, reason: 'missing' };
-    }
-    if (sandbox.sessions.size === 1) {
-      const sole = sandbox.sessions.values().next().value;
-      return sole ? { ok: true, session: sole } : { ok: false, reason: 'missing' };
-    }
-    return { ok: false, reason: 'ambiguous' };
+    harnessInstanceId: string
+  ): LiveHarnessSession | null {
+    return sandboxesByBinding.get(sandboxBindingRef)?.sessions.get(harnessInstanceId) ?? null;
   }
 
   function findControlSessionByToken(token: string): LiveControlSession | null {
@@ -861,17 +849,10 @@ export function createWorkerHarnessBroker(deps: {
     },
 
     waitForCompatiblePoll(sandboxBindingRef, signal, options) {
-      const resolved = resolveSession(sandboxBindingRef, options?.harnessInstanceId);
-      if (!resolved.ok) {
-        return Promise.reject(
-          new Error(
-            resolved.reason === 'ambiguous'
-              ? 'Multiple Harnesses are registered for this Sandbox; harnessInstanceId is required.'
-              : 'Harness session is not registered.'
-          )
-        );
+      const session = resolveSession(sandboxBindingRef, options.harnessInstanceId);
+      if (!session) {
+        return Promise.reject(new Error('Harness session is not registered.'));
       }
-      const { session } = resolved;
       if (session.incompatibleError) {
         return Promise.reject(session.incompatibleError);
       }
@@ -903,27 +884,20 @@ export function createWorkerHarnessBroker(deps: {
     },
 
     hasFeature(sandboxBindingRef, feature, harnessInstanceId) {
-      const resolved = resolveSession(sandboxBindingRef, harnessInstanceId);
-      return resolved.ok ? resolved.session.features.includes(feature) : false;
+      const session = resolveSession(sandboxBindingRef, harnessInstanceId);
+      return session ? session.features.includes(feature) : false;
     },
 
     isWorkingOn(sandboxBindingRef, operation, harnessInstanceId) {
-      const resolved = resolveSession(sandboxBindingRef, harnessInstanceId);
-      return resolved.ok ? resolved.session.inflight?.command.operation === operation : false;
+      const session = resolveSession(sandboxBindingRef, harnessInstanceId);
+      return session ? session.inflight?.command.operation === operation : false;
     },
 
-    sendHarnessCommand(sandboxBindingRef, operation, body, signal, options = {}) {
-      const resolved = resolveSession(sandboxBindingRef, options.harnessInstanceId);
-      if (!resolved.ok) {
-        return Promise.reject(
-          new HarnessCommandUnsentError(
-            resolved.reason === 'ambiguous'
-              ? 'Multiple Harnesses are registered for this Sandbox; harnessInstanceId is required.'
-              : 'Harness session is not registered.'
-          )
-        );
+    sendHarnessCommand(sandboxBindingRef, operation, body, signal, options) {
+      const session = resolveSession(sandboxBindingRef, options.harnessInstanceId);
+      if (!session) {
+        return Promise.reject(new HarnessCommandUnsentError('Harness session is not registered.'));
       }
-      const { session } = resolved;
       if (session.incompatibleError) {
         return Promise.reject(session.incompatibleError);
       }
