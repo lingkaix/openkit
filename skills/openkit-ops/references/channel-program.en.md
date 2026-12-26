@@ -32,7 +32,7 @@ These words have one meaning on this page:
 
 1. In the App, open **My channels** and add a connection of your own program. Give it a name. A personal connection serves only you. A connection for a Workspace needs the permission to configure that Workspace, and one for the Server needs an administrator.
 2. OpenKit shows the **key** of the connection once. Put it where only your program can read it, see [Keep the key](#keep-the-key).
-3. Start your program with the web address of OpenKit and the key.
+3. Start your program with the web address of OpenKit and the key, and wait until the App shows that it is ready. **Do this before you ask for a code:** when the program names its account for the first time or names another one, a code from before is no longer valid.
 4. In **My channels**, open a channel on this connection. Choose whether it leads to an agent in a Thread or brings you notices.
 5. OpenKit shows a code that is valid for ten minutes. Send the code to the account on the platform, as a normal message and with nothing else in it. Your program hands it in like every other message. The App then shows which place and sender it came from, and you accept them.
 
@@ -412,7 +412,7 @@ So an error leads to one of four acts: start a new session, wait, drop one messa
 
 ## Another Account
 
-When the program speaks through another account than before, every channel of the connection waits until its owner confirms it again. This is needed, because the same place can reach another person there. With `status`, OpenKit sees the change by itself. If your program does not report `status`, press **Another account** on the page of the connection.
+When the program speaks through another account than before, every channel of the connection waits until its owner confirms it again. This is needed, because the same place can reach another person there. The same holds when a connection that worked without naming an account names one for the first time. With `status`, OpenKit sees the change by itself. If your program does not report `status`, press **Another account** on the page of the connection.
 
 ## Whom You Trust
 

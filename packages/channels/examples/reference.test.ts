@@ -22,7 +22,7 @@ it('prints the example program as it is', () => {
 it('shows every stored request, each answer beside its own request, and only stored errors', () => {
   const { requests, responses } = JSON.parse(read('../../protocol/conformance/channel-v1.json'));
   const shown = blocks('json').map((text) => JSON.parse(text));
-  expect(shown.filter(({ method }) => method)).toHaveLength(requests.length);
+  for (const request of requests) expect(shown).toContainEqual(request);
   for (const [index, example] of shown.entries()) {
     if (example.method) expect(requests).toContainEqual(example);
     else expect(responses).toContainEqual(example);
