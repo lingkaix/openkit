@@ -14,7 +14,11 @@ import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
 import { createKnowledgeUpkeepOperations } from '../knowledge/knowledge-upkeep.js';
 import { createMemoryMaintenanceOperations } from '../knowledge/memory-maintenance.js';
 import { closeRetrievalServices } from '../knowledge/retrieval-service.js';
-import { createServerKnowledgeOperations } from '../knowledge/server-knowledge.js';
+import {
+  createServerKnowledgeOperations,
+  createServerKnowledgeOperationsFindingSubmitter,
+  type SubmitServerKnowledgeFinding,
+} from '../knowledge/server-knowledge.js';
 import { listServerKnowledgeAttentionRowsAsync } from '../knowledge/server-knowledge-service.js';
 import {
   createUserMemoryOperationImplementations,
@@ -34,7 +38,8 @@ export function createKnowledgeModule(
   services: CoreServices,
   gateway: GatewayModule,
   turns: AssistantTurns,
-  bindKnowledgeScan: (scan: (() => void) | null) => void
+  bindKnowledgeScan: (scan: (() => void) | null) => void,
+  bindOperationsFinding?: (submit: SubmitServerKnowledgeFinding | null) => void
 ): CoreModule {
   const notebook = createKnowledgeOperationImplementations({
     dataRoot: services.dataRoot,
@@ -46,6 +51,10 @@ export function createKnowledgeModule(
   });
   turns.bindMaintenanceRecovery((turn) => recoverKnowledgeMaintenance(services.dataRoot, turn));
   const maintain = createNotebookMaintenance(services, gateway, turns);
+  const submitOperationsFinding = createServerKnowledgeOperationsFindingSubmitter(
+    services,
+    maintain
+  );
   const daily = createDailyKnowledgeMaintenance(services, gateway);
   const workspaceAttention = createKnowledgeReviewAttentionSource(services.dataRoot);
   const attention: AttentionSource = async (request) => {
@@ -100,10 +109,12 @@ export function createKnowledgeModule(
     recover: daily.recover,
     start: () => {
       bindKnowledgeScan(daily.scan);
+      bindOperationsFinding?.(submitOperationsFinding);
       daily.scan();
     },
     stop: async () => {
       bindKnowledgeScan(null);
+      bindOperationsFinding?.(null);
       await daily.stop();
       await closeRetrievalServices();
     },

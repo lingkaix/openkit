@@ -106,6 +106,21 @@ import {
  * the database names them. A read never creates the store.
  */
 
+/** Minimal admitted context required for Server Knowledge writes (supports both human callers and autonomous operations handoff). */
+export type ServerKnowledgeWriteContext = Pick<
+  AdmittedOperationContext,
+  'actorRef' | 'authentication' | 'caller' | 'delegatedBy' | 'recheckAdmission' | 'signal'
+>;
+
+/** Server Knowledge edit copy accepted by publish and propose without requiring a human credential. */
+export type ServerNotebookCopy = Omit<NotebookCopy, 'context'> & {
+  readonly context: ServerKnowledgeWriteContext;
+};
+
+/** Context for registering a Server Knowledge Source (human caller or autonomous operations handoff). */
+export type ServerSourceRegistrationContext = ServerKnowledgeWriteContext &
+  Pick<SourceRegistrationContext, 'busyTell' | 'toldFromInfluencedTurn'>;
+
 /** Who reads the server notebook. Storage admits deployment administrators and Core only. */
 export type ServerKnowledgeScope = Pick<HistoryScope, 'dataRoot' | 'caller' | 'signal'>;
 
@@ -424,13 +439,13 @@ export async function readServerNotebookPages(scope: ServerKnowledgeScope): Prom
 
 const scopeOf = (
   dataRoot: string,
-  { caller, signal }: Pick<AdmittedOperationContext, 'caller' | 'signal'>
+  { caller, signal }: Pick<ServerKnowledgeWriteContext, 'caller' | 'signal'>
 ): ServerKnowledgeScope => ({ dataRoot, caller, signal });
 
 /** Publishes a finished commit, together with the evidence for it. */
 async function publish(
   dataRoot: string,
-  context: AdmittedOperationContext,
+  context: ServerKnowledgeWriteContext,
   { head, notebook }: LoadedNotebook,
   admission: KnowledgeNotebookAdmission & { readonly baseRevision: string },
   commandName: 'knowledge.source.register' | 'knowledge.notebook.maintain',
@@ -500,7 +515,7 @@ async function publish(
 export async function keepServerSource(
   dataRoot: string,
   given: { readonly requestId: string; readonly title: string; readonly content: string },
-  context: SourceRegistrationContext
+  context: ServerSourceRegistrationContext
 ): Promise<{ readonly id: string; readonly contentDigest: string }> {
   const { busyTell } = context;
   const { requestId, title, content } = given;
@@ -626,7 +641,7 @@ export async function keepServerSource(
 /** Checks an edit of the Knowledge Manager and makes a commit of it. Nothing refers to it yet. */
 async function prepareEdit(
   loaded: LoadedNotebook,
-  edit: NotebookCopy,
+  edit: ServerNotebookCopy,
   authority: NotebookCommitMetadata['authority'],
   suppressionsInput: readonly NotebookSuppressionRecord[]
 ) {
@@ -692,7 +707,7 @@ async function prepareEdit(
 /** Publishes an edit of the Knowledge Manager on the authority that the server gave in advance. */
 export async function publishMaintainedServerNotebook(
   dataRoot: string,
-  edit: NotebookCopy,
+  edit: ServerNotebookCopy,
   { assertCurrent, authority }: NotebookDelegation
 ): Promise<{ readonly notebookRevision: string }> {
   const { baseRevision, context, requestId, summary } = edit;
@@ -747,7 +762,7 @@ export async function publishMaintainedServerNotebook(
 /** Keeps an edit of the Knowledge Manager for an administrator, who decides it exactly as it is. */
 export async function proposeMaintainedServerNotebook(
   dataRoot: string,
-  edit: NotebookCopy
+  edit: ServerNotebookCopy
 ): Promise<{
   readonly proposalId: string;
   readonly versionNumber: number;

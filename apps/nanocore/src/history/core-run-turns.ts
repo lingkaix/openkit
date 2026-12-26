@@ -40,6 +40,11 @@ export function knowledgeWorkItemId(turnId: string): string {
   return deriveEntityId('it', ['knowledge-work', turnId]);
 }
 
+/** The Item that tells why an autonomous administration Turn started. */
+export function operationsWorkItemId(turnId: string): string {
+  return deriveEntityId('it', ['operations-work', turnId]);
+}
+
 /** The Item that holds the answer of a Turn that Core runs. */
 export function conversationAnswerId(turnId: string): string {
   return deriveEntityId('it', ['assistant-answer', turnId]);
@@ -58,9 +63,13 @@ export function hasAssistantAnswer(tx: StorageReadTx, turns: readonly TurnRow[])
   );
 }
 
-/** Whether a Turn has no Agent of its Thread: Core answers a message or a request for Knowledge. */
+/** Whether a Turn has no Agent of its Thread: Core answers a message, Knowledge request, or operations run. */
 export function isAnsweredByCore(tx: StorageReadTx, turnId: string): boolean {
-  return hasItem(tx, conversationMessageId(turnId)) || hasItem(tx, knowledgeWorkItemId(turnId));
+  return (
+    hasItem(tx, conversationMessageId(turnId)) ||
+    hasItem(tx, knowledgeWorkItemId(turnId)) ||
+    hasItem(tx, operationsWorkItemId(turnId))
+  );
 }
 
 /** Whether a Turn is the Coordinator of the Goal that owns the Thread. It holds the Goal's Agent. */

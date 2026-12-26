@@ -1,6 +1,6 @@
 # Administration
 
-This directory has two parts: the private conversation in which an administrator inspects the server and prepares changes, and the operations on the MCP servers of the whole server.
+This directory has three parts: the private conversation in which an administrator inspects the server and prepares changes, the autonomous Server administration entry started for maintenance cases that need judgment, and the operations on the MCP servers of the whole server.
 
 ## The conversation
 
@@ -12,6 +12,14 @@ This directory has two parts: the private conversation in which an administrator
 - Activating or purging a Worker environment stays with a person.
 - `administration.conversation-submit` waits up to 50 seconds for the answer and otherwise returns `202` with `outcome: 'accepted'` and the running Turn while the work continues.
 - `nanohost.runtime-target` gives the last stored state of the Host with its time. It does not ask the Host.
+
+## Autonomous Server administration entry
+
+`operations-agent.ts` and `operations-work-operations.ts` start the same administration agent role (`assistant`) in one Server-owned `administration` Thread (`SERVER_ADMINISTRATION_THREAD_ID`, visible only to current deployment administrators) when mechanical Worker-image maintenance ends with a typed case needing judgment (`defaults_or_layout_changed`, or two consecutive audited `worker_environment.maintenance.applied` failures for the same Agent and target image).
+
+- It holds no Token and no administrator credential. Every read and Server Knowledge finding handoff asks the single Policy Kernel (`../policy/operations-agent-policy.ts`) under the active Server Policy statement (`agentOperations`) and stops immediately if that statement is withdrawn or its author loses administrator authority (`A-POL-64`).
+- It uses five bounded read-and-propose Tools (`operations.worker-image.{status,diff,failed-step}` and `operations.server-knowledge.{read,propose}`), redacts secrets from all outputs, marks recommendations drawn from untrusted external image/error text, and always hands operational findings to the Server Knowledge Manager as a Proposal for administrator review.
+- Turn and receipt identities derive from `(agentId, targetDigest, reason)` without administrator identity so the same case starts at most one Turn across restarts and administrator changes.
 
 ## MCP servers of the server
 

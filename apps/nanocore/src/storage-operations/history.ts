@@ -1,3 +1,4 @@
+import { operationsWorkOperations } from '../administration/operations-work-operations.js';
 import { evaluationStorageOperations } from '../evaluation/evaluation-storage.js';
 import { presentationWrites } from '../generative-ui/presentations.js';
 import { goalOperations } from '../goals/goal-commands.js';
@@ -62,6 +63,7 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   presentationWrites,
   knowledgeLearningReadOperations,
   knowledgeWorkOperations,
+  operationsWorkOperations,
   readableCountOperations,
   sourceLineageOperations,
   threadCommandOperations,

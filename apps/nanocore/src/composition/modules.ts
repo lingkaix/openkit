@@ -120,7 +120,13 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createAgentsModule(services),
     createGoalsModule(services, gateway, assistant.turns, admission),
     createFilesModule(services),
-    createKnowledgeModule(services, gateway, assistant.turns, execution.bindKnowledgeScan),
+    createKnowledgeModule(
+      services,
+      gateway,
+      assistant.turns,
+      execution.bindKnowledgeScan,
+      assistant.operationsAgent.bindServerKnowledgeFinding
+    ),
     hosts,
     execution,
     createLightAppsModule(services, actions),
