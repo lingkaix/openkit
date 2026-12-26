@@ -800,8 +800,10 @@ describe('NanoHost 0003 -> 0004 upgrade drops unused tables and keeps all remain
     nh.prepare(
       `INSERT INTO nanohost_transport_tokens (
          token_id, token_hash, owner_nanohost_identity_id, token_type, scope,
-         deployment_id, status, issued_at, expires_at, responsible_server_admin_actor_id
-       ) VALUES ('tok_1', ?, ?, 'nanohost-transport', 'gateway', 'dep_1', 'active', ?, ?, 'usr_admin')`
+         deployment_id, status, issued_at, expires_at, responsible_server_admin_actor_id,
+         last_used_channel
+       ) VALUES ('tok_1', ?, ?, 'nanohost-transport', 'gateway', 'dep_1', 'active', ?, ?, 'usr_admin',
+         'used-entry')`
     ).run(digest, targetId, NOW, NOW);
     nh.prepare(
       `INSERT INTO sandbox_runtime_records (
@@ -954,8 +956,14 @@ describe('NanoHost 0003 -> 0004 upgrade drops unused tables and keeps all remain
       coreUpgradeDb.close();
     }
 
-    // Boot preparation upgrades 0003 -> 0004 in place.
+    // Boot preparation upgrades the Host store in place. 0004 drops the dead tables.
     await prepareDatabases(dataRoot, { freshInitialization: false });
+
+    // 0005 renames one column and keeps its value.
+    beforeRows.nanohost_transport_tokens = beforeRows.nanohost_transport_tokens!.map((row) => {
+      const { last_used_channel: last_used_entry, ...kept } = row as Record<string, unknown>;
+      return { ...kept, last_used_entry };
+    });
 
     const upgraded = new Database(nhPath, { readonly: true });
     try {
