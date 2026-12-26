@@ -999,11 +999,7 @@ describe('Pi resume proof', () => {
         await adapter.openSession({
           launchId: 'session-a',
           controlRoot: join(dirs.root, 'control'),
-          environment: {
-            HOME: dirs.home,
-            PATH: process.env.PATH ?? '',
-            PI_PEER_PARENT_PID: String(process.pid),
-          },
+          environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
           loopback: {
             capabilityBaseUrl: 'http://127.0.0.1:9/capabilities',
             capabilityCredential: credential(),
@@ -1503,7 +1499,6 @@ describe('Pi controlled channel faults', () => {
           HOME: dirs.home,
           PATH: process.env.PATH ?? '',
           PI_PEER_MODE: mode,
-          PI_PEER_PARENT_PID: String(process.pid),
           ...(marker ? { PI_PEER_MARKER: marker } : {}),
         },
         loopback,
