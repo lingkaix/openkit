@@ -10,15 +10,23 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { lstat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { copyFileForCut, createPrivateTree, removePrivateTree } from '@openkit/storage';
 import Database from 'better-sqlite3';
 import { BetterSQLiteSession } from 'drizzle-orm/better-sqlite3';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { BootConfigError } from '../config/mode.js';
-import { controlStoreFor, type StorageReadTx, type StorageWriteTx } from './control-store.js';
+import {
+  controlStoreFor,
+  type StorageReadTx,
+  type StorageWriteTx,
+  type SyncValue,
+} from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import type { StorageOwner, StorageUnavailable } from './storage-owner.js';
@@ -1364,6 +1372,104 @@ export function readWorkspaceMemberStatusInGenerationReadOnly(
       | { readonly status: 'active' | 'removed'; readonly revision: number }
       | undefined;
     return row ?? null;
+  } finally {
+    sqlite.close();
+  }
+}
+
+/**
+ * Copies one SQLite database and any committed WAL/journal sidecars into a private temporary
+ * directory, verifies SQLite integrity without ever writing to the source directory (so read-only
+ * disks are accepted), and runs `read` inside a `query_only = ON` read view.
+ */
+export async function withPrivateReadOnlyDatabase<T>(
+  sourceDbPath: string,
+  read: (tx: StorageReadTx) => T | Promise<T>,
+  scratchParentDir: string = tmpdir()
+): Promise<T> {
+  const baseStat = await lstat(sourceDbPath).catch(() => undefined);
+  if (!baseStat || baseStat.isSymbolicLink() || !baseStat.isFile() || baseStat.size === 0) {
+    throw new Error(`SQLite database is missing, empty, or not a regular file: ${sourceDbPath}`);
+  }
+  const inspectionRoot = await createPrivateTree(scratchParentDir, '.openkit-restore-ro-');
+  const copiedPath = join(inspectionRoot, basename(sourceDbPath));
+  let sqlite: Database.Database | undefined;
+  try {
+    await copyFileForCut({
+      sourcePath: sourceDbPath,
+      destinationPath: copiedPath,
+      maxBytes: baseStat.size,
+    });
+    let hasSidecar = false;
+    for (const suffix of ['-wal', '-journal']) {
+      const sidecarPath = `${sourceDbPath}${suffix}`;
+      const sidecarStat = await lstat(sidecarPath).catch(() => undefined);
+      if (!sidecarStat) continue;
+      if (sidecarStat.isSymbolicLink() || !sidecarStat.isFile()) {
+        throw new Error(`SQLite sidecar is not a regular file: ${sidecarPath}`);
+      }
+      hasSidecar = true;
+      await copyFileForCut({
+        sourcePath: sidecarPath,
+        destinationPath: `${copiedPath}${suffix}`,
+        maxBytes: sidecarStat.size,
+      });
+    }
+    // Open read-write on the private copy when a WAL/journal sidecar exists so SQLite recovers
+    // committed frames before switching to query_only; otherwise open strictly readonly.
+    sqlite = new Database(copiedPath, { fileMustExist: true, readonly: !hasSidecar });
+    if (sqlite.pragma('integrity_check', { simple: true }) !== 'ok') {
+      throw new Error(`SQLite integrity check failed for ${sourceDbPath}`);
+    }
+    sqlite.pragma('query_only = ON');
+    return await read(createStagingReadTx(sqlite));
+  } finally {
+    try {
+      sqlite?.close();
+    } finally {
+      await removePrivateTree(inspectionRoot).catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Runs one atomic `ControlStore.write` transaction against a staged, stopped-server SQLite
+ * database without altering its migration ledger, then checkpoints and returns it to clean
+ * `DELETE` journal mode.
+ */
+export function withStagedDatabaseWrite<T>(
+  stagedDbPath: string,
+  scope: 'core' | 'workspace' | 'nanohost',
+  write: (tx: StorageWriteTx) => SyncValue<T>
+): SyncValue<T> {
+  const sqlite = new Database(stagedDbPath, { fileMustExist: true });
+  try {
+    const store = controlStoreFor(sqlite);
+    const binding =
+      scope === 'core'
+        ? ({ ownerModule: 'Workspace', scope: 'core', allowedObjects: ['Workspace'] } as const)
+        : undefined;
+    const result = store.write(write, binding ? { binding } : undefined);
+    const checkpoint = sqlite.pragma('wal_checkpoint(TRUNCATE)') as Array<{
+      readonly busy: number;
+      readonly log: number;
+      readonly checkpointed: number;
+    }>;
+    if (
+      !Array.isArray(checkpoint) ||
+      checkpoint.length !== 1 ||
+      checkpoint[0]!.busy !== 0 ||
+      checkpoint[0]!.log !== checkpoint[0]!.checkpointed
+    ) {
+      throw new Error(`Staged ${scope} database failed truncating WAL checkpoint.`);
+    }
+    if (sqlite.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+      throw new Error(`Staged ${scope} database requires clean DELETE journal closure.`);
+    }
+    if (sqlite.pragma('integrity_check', { simple: true }) !== 'ok') {
+      throw new Error(`Staged ${scope} database failed integrity check.`);
+    }
+    return result;
   } finally {
     sqlite.close();
   }

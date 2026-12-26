@@ -995,3 +995,219 @@ export function applyControlBetterAuthInTx(
     }
   }
 }
+
+/** Read-only snapshot of canonical users and sign-in accounts from one Core database for restore reconciliation. */
+export interface RestoreBetterAuthSnapshot {
+  readonly users: readonly RawUserRow[];
+  readonly accounts: readonly RawAccountRow[];
+}
+
+/** Result counts and named missing users from reconciling Better Auth tables during whole-deployment restore. */
+export interface ReconcileBetterAuthOnRestoreResult {
+  readonly endedSessions: number;
+  readonly endedVerificationCodes: number;
+  readonly disabledUsers: readonly string[];
+  readonly disabledUsersMissingInReplaced: readonly string[];
+  readonly reconciledUserAccounts: number;
+  readonly importedWorkspaceOwners: readonly string[];
+}
+
+/** Reads canonical users and sign-in accounts from one read-only Core database for restore comparison. */
+export function readBetterAuthSnapshotForRestoreInTx(tx: StorageReadTx): RestoreBetterAuthSnapshot {
+  const users = tx.all<RawUserRow>('SELECT * FROM users ORDER BY id');
+  const accounts = tx.all<RawAccountRow>('SELECT * FROM account ORDER BY user_id, id');
+  return { users, accounts };
+}
+
+function accountRowsEqual(
+  left: readonly RawAccountRow[],
+  right: readonly RawAccountRow[]
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!;
+    const b = right[i]!;
+    if (
+      a.id !== b.id ||
+      a.account_id !== b.account_id ||
+      a.provider_id !== b.provider_id ||
+      a.user_id !== b.user_id ||
+      a.access_token !== b.access_token ||
+      a.refresh_token !== b.refresh_token ||
+      a.id_token !== b.id_token ||
+      a.access_token_expires_at !== b.access_token_expires_at ||
+      a.refresh_token_expires_at !== b.refresh_token_expires_at ||
+      a.scope !== b.scope ||
+      a.password !== b.password ||
+      a.created_at !== b.created_at ||
+      a.updated_at !== b.updated_at
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Reconciles sessions, verification codes, canonical users, and sign-in accounts in a staged Core
+ * restore database against the replaced Core snapshot (or null when Core could not be read / none).
+ */
+export function reconcileBetterAuthOnRestoreInTx(
+  stagedTx: StorageWriteTx,
+  replaced: RestoreBetterAuthSnapshot | null,
+  requiredOwnerUserIds: readonly string[],
+  now: Date
+): ReconcileBetterAuthOnRestoreResult {
+  const nowIso = now.toISOString();
+  const nowMs = now.getTime();
+  const endedSessions = stagedTx.run('DELETE FROM session').changes;
+  const endedVerificationCodes = stagedTx.run('DELETE FROM verification').changes;
+
+  if (!replaced) {
+    return {
+      endedSessions,
+      endedVerificationCodes,
+      disabledUsers: [],
+      disabledUsersMissingInReplaced: [],
+      reconciledUserAccounts: 0,
+      importedWorkspaceOwners: [],
+    };
+  }
+
+  const replacedUsersById = new Map(replaced.users.map((row) => [row.id, row]));
+  const replacedAccountsByUser = new Map<string, RawAccountRow[]>();
+  for (const row of replaced.accounts) {
+    const existing = replacedAccountsByUser.get(row.user_id);
+    if (existing) existing.push(row);
+    else replacedAccountsByUser.set(row.user_id, [row]);
+  }
+
+  const stagedUsers = stagedTx.all<RawUserRow>('SELECT * FROM users ORDER BY id');
+  const stagedUsersById = new Map(stagedUsers.map((row) => [row.id, row]));
+  const disabledUsers: string[] = [];
+  const disabledUsersMissingInReplaced: string[] = [];
+  let reconciledUserAccounts = 0;
+
+  for (const stagedUser of stagedUsers) {
+    if (stagedUser.status !== 'active') continue;
+    const presentUser = replacedUsersById.get(stagedUser.id);
+    if (!presentUser) {
+      stagedTx.run(
+        `UPDATE users
+         SET status = 'disabled', disabled_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'active'`,
+        nowIso,
+        nowMs,
+        stagedUser.id
+      );
+      disabledUsers.push(stagedUser.id);
+      disabledUsersMissingInReplaced.push(stagedUser.id);
+      continue;
+    }
+    if (presentUser.status !== 'active') {
+      stagedTx.run(
+        `UPDATE users
+         SET status = 'disabled', disabled_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'active'`,
+        presentUser.disabled_at ?? nowIso,
+        Math.max(stagedUser.updated_at, presentUser.updated_at),
+        stagedUser.id
+      );
+      disabledUsers.push(stagedUser.id);
+      continue;
+    }
+    const stagedAccounts = stagedTx.all<RawAccountRow>(
+      'SELECT * FROM account WHERE user_id = ? ORDER BY id',
+      stagedUser.id
+    );
+    const presentAccounts = replacedAccountsByUser.get(stagedUser.id) ?? [];
+    if (!accountRowsEqual(stagedAccounts, presentAccounts)) {
+      stagedTx.run('DELETE FROM account WHERE user_id = ?', stagedUser.id);
+      for (const acc of presentAccounts) {
+        stagedTx.run(
+          `INSERT INTO account (
+             id, account_id, provider_id, user_id,
+             access_token, refresh_token, id_token,
+             access_token_expires_at, refresh_token_expires_at,
+             scope, password, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          acc.id,
+          acc.account_id,
+          acc.provider_id,
+          acc.user_id,
+          acc.access_token,
+          acc.refresh_token,
+          acc.id_token,
+          acc.access_token_expires_at,
+          acc.refresh_token_expires_at,
+          acc.scope,
+          acc.password,
+          acc.created_at,
+          acc.updated_at
+        );
+      }
+      reconciledUserAccounts += 1;
+    }
+  }
+
+  // Ensure any post-backup Workspace owner referenced by replaced workspace_registry exists in staged users.
+  const importedWorkspaceOwners: string[] = [];
+  for (const ownerUserId of requiredOwnerUserIds) {
+    if (stagedUsersById.has(ownerUserId)) continue;
+    const presentOwner = replacedUsersById.get(ownerUserId);
+    if (!presentOwner) continue;
+    stagedTx.run(
+      `INSERT INTO users (
+         id, display_name, email, email_verified, image,
+         created_at, updated_at, kind, last_seen_at, status, disabled_at, personal_workspace_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      presentOwner.id,
+      presentOwner.display_name,
+      presentOwner.email,
+      presentOwner.email_verified,
+      presentOwner.image,
+      presentOwner.created_at,
+      presentOwner.updated_at,
+      presentOwner.kind,
+      presentOwner.last_seen_at,
+      presentOwner.status,
+      presentOwner.disabled_at
+    );
+    stagedUsersById.set(ownerUserId, presentOwner);
+    importedWorkspaceOwners.push(ownerUserId);
+    if (presentOwner.status === 'active') {
+      for (const acc of replacedAccountsByUser.get(ownerUserId) ?? []) {
+        stagedTx.run(
+          `INSERT INTO account (
+             id, account_id, provider_id, user_id,
+             access_token, refresh_token, id_token,
+             access_token_expires_at, refresh_token_expires_at,
+             scope, password, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          acc.id,
+          acc.account_id,
+          acc.provider_id,
+          acc.user_id,
+          acc.access_token,
+          acc.refresh_token,
+          acc.id_token,
+          acc.access_token_expires_at,
+          acc.refresh_token_expires_at,
+          acc.scope,
+          acc.password,
+          acc.created_at,
+          acc.updated_at
+        );
+      }
+    }
+  }
+
+  return {
+    endedSessions,
+    endedVerificationCodes,
+    disabledUsers,
+    disabledUsersMissingInReplaced,
+    reconciledUserAccounts,
+    importedWorkspaceOwners,
+  };
+}

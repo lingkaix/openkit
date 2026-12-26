@@ -6,7 +6,7 @@ const argv = process.argv.slice(2);
 
 if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) {
   process.stdout.write(
-    'Usage: openkit-restore --backup-root <absolute-path> --data-root <absolute-path> [--staging-root <absolute-path>]\n'
+    'Usage: openkit-restore --backup-root <absolute-path> --data-root <absolute-path> [--staging-root <absolute-path>] [--replaces <absolute-path|none>] [--allow-backup-access-for <owners>]\n'
   );
 } else {
   try {

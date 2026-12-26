@@ -110,28 +110,33 @@ let upgradedV2: string;
 async function call(
   core: Core,
   operation: string,
-  input: Readonly<Record<string, unknown>>
+  input: Readonly<Record<string, unknown>>,
+  caller = team.administrator.session
 ): Promise<Reply> {
   const deadline = Date.now() + 30_000;
   for (;;) {
-    const reply = await core.call(operation, input, team.administrator.session);
+    const reply = await core.call(operation, input, caller);
     if (reply.body?.code !== 'workspace_frozen' || Date.now() > deadline) return reply;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
 
-async function readContent(core: Core): Promise<unknown[]> {
+async function readContent(core: Core, caller = team.administrator.session): Promise<unknown[]> {
   const bodies: unknown[] = [];
   for (const { operation, input, marker } of content) {
-    const reply = await call(core, operation, input);
+    const reply = await call(core, operation, input, caller);
     expect(ok(reply) && reply.raw).toContain(marker);
     bodies.push(reply.body);
   }
   return bodies;
 }
 
-async function assertTeamAndContent(core: Core, expectPostBackupWorkspace: boolean): Promise<void> {
-  expect(await readContent(core)).toEqual(original);
+async function assertTeamAndContent(
+  core: Core,
+  expectPostBackupWorkspace: boolean,
+  caller = team.administrator.session
+): Promise<void> {
+  expect(await readContent(core, caller)).toEqual(original);
   const { workspaceId, owner, member, outsider } = team;
   for (const [name, person] of Object.entries({ owner, member, outsider })) {
     const { userId, session } = await openSession(core, name);
@@ -139,7 +144,7 @@ async function assertTeamAndContent(core: Core, expectPostBackupWorkspace: boole
     const { status } = await core.call('workspace.read', { workspaceId }, session);
     expect(status, name).toBe(name === 'outsider' ? 403 : 200);
   }
-  const listed = await call(core, 'workspace.list', {});
+  const listed = await call(core, 'workspace.list', {}, caller);
   expect(ok(listed)).toBeDefined();
   if (expectPostBackupWorkspace) {
     expect(listed.raw).toContain('Created after the backup');
@@ -232,7 +237,7 @@ describe('upgrading across additive Core and Server-owner migrations (DA-1, A-ST
 
     // Real openkit-restore under the newer release admits the earlier backup.
     const restored = await runRestoreCommandWith(
-      ['--backup-root', backupCopy, '--data-root', restoredRoot],
+      ['--backup-root', backupCopy, '--data-root', restoredRoot, '--replaces', versionN.dataRoot],
       { drizzleDir: upgradedV1 }
     );
     expect(restored.code, restored.output).toBe(0);
@@ -243,7 +248,8 @@ describe('upgrading across additive Core and Server-owner migrations (DA-1, A-ST
       mode: 'server',
       drizzleDir: upgradedV1,
     });
-    await assertTeamAndContent(core, false);
+    const restoredAdmin = await openSession(core, 'administrator', 'sign-in');
+    await assertTeamAndContent(core, false, restoredAdmin.session);
 
     // A running newer release can also verify a backup made before the update.
     const backupId = basename(versionN.backupRoot);
@@ -251,7 +257,7 @@ describe('upgrading across additive Core and Server-owner migrations (DA-1, A-ST
       recursive: true,
       preserveTimestamps: true,
     });
-    ok(await call(core, 'backup.verify', { backupId }));
+    ok(await call(core, 'backup.verify', { backupId }, restoredAdmin.session));
     await core.stop();
   });
 

@@ -828,3 +828,210 @@ export function applyControlAccessTokenLifecycleInTx(
   }
   return { kind: 'rotate', value: rotated };
 }
+
+/** Read-only snapshot of OpenKit access tokens and admin default settings for restore reconciliation. */
+export interface RestoreAccessTokenSnapshot {
+  readonly tokens: readonly OpenKitAccessTokenRow[];
+  readonly usableTokenIds: ReadonlySet<string>;
+  readonly defaultAdminSettings: readonly {
+    readonly key: string;
+    readonly value: string;
+    readonly updated_at: string;
+    readonly schema_version: number;
+  }[];
+}
+
+/** Result counts from reconciling OpenKit access tokens during whole-deployment restore. */
+export interface ReconcileAccessTokensOnRestoreResult {
+  readonly endedAccessTokens: number;
+  readonly narrowedAccessTokens: number;
+}
+
+/** Reads all OpenKit access tokens and computes which ones are currently in force inside `tx`. */
+export function readAccessTokenSnapshotForRestoreInTx(
+  tx: StorageReadTx,
+  now: Date
+): RestoreAccessTokenSnapshot {
+  const tokens = tx.all<OpenKitAccessTokenRow>(
+    'SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens ORDER BY token_id'
+  );
+  const reader = txAuthorityReader(tx);
+  const usableTokenIds = new Set<string>();
+  for (const row of tokens) {
+    const record = readOpenKitAccessTokenRow(row);
+    if (
+      !record.runSubject &&
+      evaluateOpenKitAccessTokenUsability(record, now).usable &&
+      readTokenLineage(reader, record, now) !== null
+    ) {
+      usableTokenIds.add(record.tokenId);
+    }
+  }
+  const defaultAdminSettings = tx.all<{
+    readonly key: string;
+    readonly value: string;
+    readonly updated_at: string;
+    readonly schema_version: number;
+  }>(
+    `SELECT key, value, updated_at, schema_version
+     FROM server_settings
+     WHERE key LIKE ?`,
+    `${DEFAULT_SERVER_ADMIN_TOKEN_SETTING_KEY_PREFIX}%`
+  );
+  return { tokens, usableTokenIds, defaultAdminSettings };
+}
+
+/**
+ * Reconciles OpenKit access tokens in a staged Core restore database against the replaced Core
+ * snapshot. Tokens stay in force only when usable on both sides, taking the present record so
+ * narrowing (scope, Workspaces, delegation, expiry) stays in force. When `replaced` is null, all
+ * tokens are revoked per A-FLT-74.
+ */
+export function reconcileAccessTokensOnRestoreInTx(
+  stagedTx: StorageWriteTx,
+  replaced: RestoreAccessTokenSnapshot | null,
+  now: Date
+): ReconcileAccessTokensOnRestoreResult {
+  const nowIso = now.toISOString();
+  if (!replaced) {
+    const endedAccessTokens = stagedTx.run(
+      `UPDATE openkit_access_tokens
+       SET status = 'revoked', revoked_at = ?
+       WHERE status <> 'revoked'`,
+      nowIso
+    ).changes;
+    stagedTx.run(
+      'DELETE FROM server_settings WHERE key LIKE ?',
+      `${DEFAULT_SERVER_ADMIN_TOKEN_SETTING_KEY_PREFIX}%`
+    );
+    return { endedAccessTokens, narrowedAccessTokens: 0 };
+  }
+
+  const stagedSnapshot = readAccessTokenSnapshotForRestoreInTx(stagedTx, now);
+  const replacedById = new Map(replaced.tokens.map((row) => [row.token_id, row]));
+  let endedAccessTokens = 0;
+  let narrowedAccessTokens = 0;
+
+  for (const stagedRow of stagedSnapshot.tokens) {
+    const presentRow = replacedById.get(stagedRow.token_id);
+    const inForceOnBoth =
+      stagedSnapshot.usableTokenIds.has(stagedRow.token_id) &&
+      presentRow !== undefined &&
+      replaced.usableTokenIds.has(presentRow.token_id) &&
+      presentRow.token_hash === stagedRow.token_hash &&
+      presentRow.owner_user_id === stagedRow.owner_user_id;
+
+    if (inForceOnBoth) {
+      const narrowed =
+        presentRow.scope !== stagedRow.scope ||
+        presentRow.workspace_ids_json !== stagedRow.workspace_ids_json ||
+        presentRow.principal_ref_json !== stagedRow.principal_ref_json ||
+        presentRow.expires_at !== stagedRow.expires_at ||
+        presentRow.status !== stagedRow.status ||
+        presentRow.rotated_grace_expires_at !== stagedRow.rotated_grace_expires_at;
+      stagedTx.run(
+        `UPDATE openkit_access_tokens
+         SET scope = ?,
+             workspace_ids_json = ?,
+             status = ?,
+             expires_at = ?,
+             revoked_at = ?,
+             rotated_grace_expires_at = ?,
+             issuer_ref_json = ?,
+             principal_ref_json = ?,
+             run_subject_json = ?,
+             last_used_at = ?,
+             last_used_channel = ?,
+             last_used_source = ?
+         WHERE token_id = ?`,
+        presentRow.scope,
+        presentRow.workspace_ids_json,
+        presentRow.status,
+        presentRow.expires_at,
+        presentRow.revoked_at,
+        presentRow.rotated_grace_expires_at,
+        presentRow.issuer_ref_json,
+        presentRow.principal_ref_json,
+        presentRow.run_subject_json,
+        presentRow.last_used_at,
+        presentRow.last_used_channel,
+        presentRow.last_used_source,
+        stagedRow.token_id
+      );
+      if (narrowed) narrowedAccessTokens += 1;
+    } else if (stagedRow.status !== 'revoked') {
+      stagedTx.run(
+        `UPDATE openkit_access_tokens
+         SET status = 'revoked', revoked_at = ?
+         WHERE token_id = ?`,
+        presentRow?.revoked_at ?? nowIso,
+        stagedRow.token_id
+      );
+      endedAccessTokens += 1;
+    }
+  }
+
+  // Fixed-point lineage pass: revoke any surviving token whose issuer lineage broke after updates.
+  for (;;) {
+    const remaining = stagedTx.all<OpenKitAccessTokenRow>(
+      `SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens
+       WHERE status <> 'revoked'`
+    );
+    const reader = txAuthorityReader(stagedTx);
+    let newlyRevoked = 0;
+    for (const row of remaining) {
+      const record = readOpenKitAccessTokenRow(row);
+      if (
+        record.runSubject ||
+        !evaluateOpenKitAccessTokenUsability(record, now).usable ||
+        readTokenLineage(reader, record, now) === null
+      ) {
+        stagedTx.run(
+          `UPDATE openkit_access_tokens
+           SET status = 'revoked', revoked_at = ?
+           WHERE token_id = ?`,
+          nowIso,
+          row.token_id
+        );
+        endedAccessTokens += 1;
+        newlyRevoked += 1;
+      }
+    }
+    if (newlyRevoked === 0) break;
+  }
+
+  const finalSnapshot = readAccessTokenSnapshotForRestoreInTx(stagedTx, now);
+  for (const setting of replaced.defaultAdminSettings) {
+    try {
+      const parsed = DefaultServerAdminTokenV1Schema.safeParse(JSON.parse(setting.value));
+      if (parsed.success && finalSnapshot.usableTokenIds.has(parsed.data.tokenId)) {
+        stagedTx.run(
+          `INSERT INTO server_settings (key, value, updated_at, schema_version)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value = excluded.value,
+             updated_at = excluded.updated_at,
+             schema_version = excluded.schema_version`,
+          setting.key,
+          setting.value,
+          setting.updated_at,
+          setting.schema_version
+        );
+      }
+    } catch {
+      // Ignore malformed default setting in replaced Core.
+    }
+  }
+  for (const setting of finalSnapshot.defaultAdminSettings) {
+    try {
+      const parsed = DefaultServerAdminTokenV1Schema.safeParse(JSON.parse(setting.value));
+      if (!parsed.success || !finalSnapshot.usableTokenIds.has(parsed.data.tokenId)) {
+        stagedTx.run('DELETE FROM server_settings WHERE key = ?', setting.key);
+      }
+    } catch {
+      stagedTx.run('DELETE FROM server_settings WHERE key = ?', setting.key);
+    }
+  }
+
+  return { endedAccessTokens, narrowedAccessTokens };
+}

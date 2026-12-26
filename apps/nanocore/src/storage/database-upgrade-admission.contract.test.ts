@@ -197,7 +197,7 @@ describe('database upgrade admission at start, restore, and serving boundaries (
       // Backup made one migration earlier verifies and restores under version N+1.
       await expect(verifyDataRootBackup(backupRoot)).resolves.toBeDefined();
       await expect(
-        restoreDataRootBackup({ backupRoot, dataRoot: restoredRoot })
+        restoreDataRootBackup({ backupRoot, dataRoot: restoredRoot, replaces: 'none' })
       ).resolves.toBeDefined();
 
       // Starting on both the original deployment and the restored backup brings Core and NanoHost up to date.

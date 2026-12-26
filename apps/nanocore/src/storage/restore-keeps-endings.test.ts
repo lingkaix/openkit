@@ -1,0 +1,1356 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import fsSync from 'node:fs';
+import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { allocateEntityId } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
+import Database from 'better-sqlite3';
+import { applyEdits, modify, parse as parseJsonc } from 'jsonc-parser';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { recordServerAuditEvent } from '../audit-events.js';
+import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
+import { readAdmittedPolicyRevisionsOffMain } from '../policy/admitted-document.js';
+import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
+import {
+  type Core,
+  configuredCorePorts,
+  copyRoot,
+  disposeCores,
+  fixtureRoot,
+  freePort,
+  joinWorkspace,
+  ok,
+  openSession,
+  PASSWORD,
+  type Person,
+  removeMember,
+  runRestoreCommand,
+  seedTeam,
+  startCore,
+  WEB_ORIGIN,
+} from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
+import { restoreDataRootBackup } from './data-root-restore.js';
+import { RESTORE_ACCESS_RECONCILIATION_COVERAGE } from './data-root-restore-endings.js';
+import { coreDbPath, serverStoragePath } from './fs-layout.js';
+
+const SRC_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const DEFAULT_PASSWORD = PASSWORD;
+const NEW_PASSWORD = 'openkit-rotated-password-456';
+
+interface SeedFixture {
+  readonly team: Awaited<ReturnType<typeof seedTeam>>;
+  readonly backupRoot: string;
+  readonly backupId: string;
+  readonly afterBackupRoot: string;
+  readonly deletedWorkspaceId: string;
+  readonly deletedThreadId: string;
+  readonly missingUserId: string;
+  readonly revokedTokenSecret: string;
+  readonly narrowedAdminTokenId: string;
+  readonly narrowedAdminTokenSecret: string;
+  readonly keptTokenSecret: string;
+  readonly hostIdentityId: string;
+  readonly hostTokenId: string;
+  readonly discordBindingRevision: string;
+  readonly pendingInvitationId: string;
+}
+
+let seeded: SeedFixture;
+
+async function signInWithPassword(core: Core, email: string, password: string) {
+  const response = await core.send('/api/auth/sign-in/email', {
+    headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+    body: JSON.stringify({ email, password }),
+  });
+  if (!response.ok) {
+    return { ok: false as const, status: response.status, body: await response.text() };
+  }
+  const cookie = response.headers
+    .getSetCookie()
+    .map((value) => value.split(';')[0])
+    .join('; ');
+  const json = (await response.json()) as { user: { id: string } };
+  return { ok: true as const, status: response.status, userId: json.user.id, session: { cookie } };
+}
+
+async function changePassword(
+  core: Core,
+  person: Person,
+  currentPassword: string,
+  newPassword: string
+): Promise<void> {
+  const response = await core.send('/api/auth/change-password', {
+    headers: {
+      'content-type': 'application/json',
+      origin: WEB_ORIGIN,
+      cookie: person.session.cookie,
+    },
+    body: JSON.stringify({
+      currentPassword,
+      newPassword,
+      revokeOtherSessions: false,
+    }),
+  });
+  expect(response.ok, `change-password failed: ${response.status} ${await response.text()}`).toBe(
+    true
+  );
+}
+
+/** Records an admitted Server Policy document directly on a stopped deployment for test setup. */
+async function installAdmittedServerPolicy(
+  dataRoot: string,
+  administratorId: string,
+  statements: readonly Record<string, unknown>[]
+): Promise<void> {
+  const document = { schemaVersion: 1 as const, statements: [...statements] };
+  const configPath = join(dataRoot, 'config', 'server.jsonc');
+  const before = await readFile(configPath, 'utf8');
+  const after = applyEdits(
+    before,
+    modify(before, ['policy', 'mediation'], document, {
+      formattingOptions: { insertSpaces: true, tabSize: 2 },
+    })
+  );
+  await writeFile(configPath, after, 'utf8');
+  const policyRevision = policyDigest(document);
+  const decisionId = allocateEntityId('pd');
+  await recordProductPermissionDecision({
+    coreDb: { dataRoot },
+    decisionId,
+    ownerScope: 'server',
+    policyEngineVersion: 'openkit-policy-kernel:v1',
+    policySnapshotId: policyRevision,
+    subjectSummary: { kind: 'human', id: administratorId },
+    action: 'workspace.configure',
+    resourceSummary: { kind: 'policy-document', policyRevision },
+    contextSummary: { operation: 'policy.write' },
+    result: 'allow',
+    reasonCode: 'policy_write_admitted',
+    enforcementPoint: 'administration.configuration.apply',
+  } as Parameters<typeof recordProductPermissionDecision>[0]);
+  const nowIso = new Date().toISOString();
+  await recordServerAuditEvent(dataRoot, {
+    action: 'policy.write',
+    actor: { kind: 'user', id: administratorId },
+    category: 'system',
+    outcome: 'succeeded',
+    permissionDecisionId: decisionId,
+    resource: 'policy:server',
+    policyWriteOutcome: {
+      candidate: {
+        artifactId: allocateEntityId('ar'),
+        version: 1,
+        digest: policyRevision,
+      },
+      decider: { kind: 'human', id: administratorId },
+      decidedAt: nowIso,
+      approval: {
+        proposalDigest: policyRevision,
+        policyRevision,
+        authorizationRevision: policyRevision,
+      },
+      validation: 'valid',
+      persistedRevision: policyRevision,
+      activeRevision: policyRevision,
+      outcome: 'active',
+    },
+    summary: 'Admitted Server Policy applied.',
+  });
+  await shutdownCoreStorageClient(dataRoot, { drain: true });
+}
+
+function serverProhibitUserStatement(
+  id: string,
+  authorId: string,
+  targetUserId: string,
+  actions: readonly string[]
+) {
+  return {
+    id,
+    kind: 'permission',
+    state: 'active',
+    effect: 'prohibit',
+    grant: { kind: 'ordinary' },
+    author: { kind: 'human', id: authorId },
+    authority: { kind: 'human', userId: authorId },
+    authoredAt: '2026-12-26T00:00:00.000Z',
+    scope: {
+      subjects: [{ kind: 'human', id: targetUserId }],
+      actions: [...actions],
+      resources: [
+        {
+          kind: 'container',
+          container: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+        },
+      ],
+    },
+    lifetime: {
+      anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+    },
+  };
+}
+
+/** Recursively chmods a directory tree (files and directories) for read-only disk testing. */
+async function setTreeReadOnly(root: string, readOnly: boolean): Promise<void> {
+  const dirs: string[] = [];
+  const files: string[] = [];
+  const walk = async (dir: string) => {
+    dirs.push(dir);
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (!readOnly) await chmod(full, 0o700);
+        await walk(full);
+      } else if (entry.isFile()) {
+        files.push(full);
+      }
+    }
+  };
+  if (!readOnly) await chmod(root, 0o700);
+  await walk(root);
+  if (readOnly) {
+    for (const file of files) await chmod(file, 0o444);
+    for (const dir of dirs.reverse()) await chmod(dir, 0o555);
+  } else {
+    for (const file of files) await chmod(file, 0o600);
+    for (const dir of dirs) await chmod(dir, 0o700);
+  }
+}
+
+/** Builds an HTTP Authorization Bearer header caller from a raw OpenKit access token secret. */
+function bearer(token: string) {
+  return { authorization: `Bearer ${token}` };
+}
+
+/** Calls a public operation whose body carries a bound `requestId`, passing the same ID in the header. */
+function callBound(
+  core: Core,
+  operation: string,
+  input: Readonly<Record<string, unknown>>,
+  caller: Parameters<Core['call']>[2]
+) {
+  const requestId = randomUUID();
+  return core.call(operation, { ...input, requestId }, caller, requestId);
+}
+
+/** Configures NanoHost transport slots in server.jsonc so nanohost.enroll and decommission run end-to-end. */
+async function configureNanoHostSlots(dataRoot: string): Promise<void> {
+  const port = await freePort(await configuredCorePorts(dataRoot));
+  const slots = join(dirname(dataRoot), `host-credentials-${randomUUID().slice(0, 8)}`);
+  await mkdir(slots, { recursive: true });
+  const { deploymentId } = JSON.parse(
+    await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
+  ) as { deploymentId: string };
+  const configPath = join(dataRoot, 'config', 'server.jsonc');
+  const authored = parseJsonc(await readFile(configPath, 'utf8')) as Record<string, unknown>;
+  await writeFile(
+    configPath,
+    JSON.stringify(
+      {
+        ...authored,
+        nanohost: {
+          bind: { host: '127.0.0.1', port },
+          credentialRef: 'nanohost-transport:restore-endings-test',
+          credentialSlots: {
+            A: { secretPath: join(slots, 'A.token'), companionPath: join(slots, 'A.meta') },
+            B: { secretPath: join(slots, 'B.token'), companionPath: join(slots, 'B.meta') },
+          },
+          deploymentId,
+          identityId: 'stand-in-host',
+          rendezvousUrl: `http://127.0.0.1:${port}`,
+        },
+      },
+      null,
+      2
+    )
+  );
+}
+
+beforeAll(async () => {
+  const team = await seedTeam();
+  await configureNanoHostSlots(team.dataRoot);
+  let core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+
+  // Extra active user that will be absent from the replaced deployment to test missing-user disablement.
+  const vanished = await openSession(core, 'vanished', 'sign-up');
+
+  // Create a second Workspace that will be deleted after backup, with a restricted Thread allowing member.
+  const deletedWorkspaceId = ok(
+    await core.call('workspace.create', { name: 'To Be Deleted' }, team.owner.session)
+  ).id as string;
+  await joinWorkspace(core, deletedWorkspaceId, team.owner, team.member);
+  const deletedThreadId = ok(
+    await core.call(
+      'thread.create',
+      {
+        workspaceId: deletedWorkspaceId,
+        name: 'Restricted Before Delete',
+        visibility: 'workspace',
+      },
+      team.owner.session
+    )
+  ).id as string;
+  await restrictThread(core, deletedWorkspaceId, team.owner, {
+    target: deletedThreadId,
+    readers: [team.member],
+  });
+
+  // Issue Tokens: one to revoke, one server-admin Token with operations delegation to narrow, one to keep.
+  const revokedToken = ok(
+    await core.call(
+      'token.create',
+      {
+        ownerUserId: team.owner.userId,
+        scope: 'workspace',
+        workspaceIds: [team.workspaceId],
+        expiresAt: '2027-01-20T00:00:00.000Z',
+      },
+      team.administrator.session
+    )
+  ) as { token: string; record: { tokenId: string } };
+
+  const narrowedAdmin = ok(
+    await core.call(
+      'token.create',
+      {
+        ownerUserId: team.administrator.userId,
+        scope: 'server-admin',
+        workspaceIds: [],
+        expiresAt: '2027-01-20T00:00:00.000Z',
+      },
+      team.administrator.session
+    )
+  ) as { token: string; record: { tokenId: string } };
+  ok(
+    await core.call(
+      'token.set-delegation',
+      { tokenId: narrowedAdmin.record.tokenId, enabled: true },
+      team.administrator.session
+    )
+  );
+
+  const keptToken = ok(
+    await core.call(
+      'token.create',
+      {
+        ownerUserId: team.owner.userId,
+        scope: 'workspace',
+        workspaceIds: [team.workspaceId],
+        expiresAt: '2027-01-20T00:00:00.000Z',
+      },
+      team.administrator.session
+    )
+  ) as { token: string; record: { tokenId: string } };
+
+  // Create a pending Workspace invitation (invite outsider to team.workspaceId) that will be revoked after backup.
+  const pendingInv = ok(
+    await callBound(
+      core,
+      'workspace.invitation-create',
+      {
+        workspaceId: team.workspaceId,
+        inviteeEmail: team.outsider.email,
+      },
+      team.owner.session
+    )
+  ) as { invitation: { invitationId: string; revision: number } };
+  const pendingInvitationId = pendingInv.invitation.invitationId;
+
+  // Enroll a NanoHost so nanohost_integration_identities & nanohost_transport_tokens exist in backup.
+  const enrolledHost = ok(
+    await core.call(
+      'nanohost.enroll',
+      { targetSlot: 'A', expiresAt: '2027-01-20T00:00:00.000Z' },
+      team.administrator.session
+    )
+  ) as { identityId: string; record: { tokenId: string } };
+  const hostIdentityId = enrolledHost.identityId;
+
+  await core.stop();
+
+  // Seed one active Discord binding, one open pairing challenge, one disclosure, and one verification code before backup.
+  const discordBindingRevision = randomUUID();
+  {
+    const db = new Database(coreDbPath(team.dataRoot), { fileMustExist: true });
+    try {
+      const nowMs = Date.now();
+      db.prepare(
+        `INSERT INTO channel_account_bindings (revision, channel_kind, external_account_id, user_id, paired_at, revoked_at)
+         VALUES (?, 'discord', '123456789012345678', ?, ?, NULL)`
+      ).run(discordBindingRevision, team.member.userId, nowMs);
+      db.prepare(
+        `INSERT INTO channel_pairing_challenges (digest, channel_kind, user_id, expires_at, consumed_at)
+         VALUES (?, 'discord', ?, ?, NULL)`
+      ).run('a'.repeat(64), team.member.userId, nowMs + 600_000);
+      db.prepare(
+        `INSERT INTO channel_disclosures (token_digest, channel_kind, external_account_id, binding_revision, workspace_id, thread_id, pending_request_id, kind, content_digest, expires_at)
+         VALUES (?, 'discord', '123456789012345678', ?, ?, ?, 'apr_00000000-0000-7000-8000-000000000001', 'approval', ?, ?)`
+      ).run(
+        'b'.repeat(64),
+        discordBindingRevision,
+        team.workspaceId,
+        deletedThreadId,
+        'c'.repeat(64),
+        nowMs + 600_000
+      );
+      db.prepare(
+        `INSERT INTO verification (id, identifier, value, expires_at, created_at, updated_at)
+         VALUES ('ver_open_1', 'email:owner', 'secret-code', ?, ?, ?)`
+      ).run(nowMs + 600_000, nowMs, nowMs);
+    } finally {
+      db.close();
+    }
+  }
+
+  // Create backup of the deployment.
+  core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  const { backupId } = ok(await core.call('backup.create', {}, team.administrator.session));
+  ok(await core.call('backup.verify', { backupId }, team.administrator.session));
+  const backupRoot = join(`${team.dataRoot}.backups`, backupId);
+
+  // --- Post-backup endings and changes in the live deployment ---
+  // 1. Owner changes password.
+  await changePassword(core, team.owner, DEFAULT_PASSWORD, NEW_PASSWORD);
+  // 2. Revoke revokedToken; narrow narrowedAdmin (revoke operations delegation).
+  ok(
+    await core.call(
+      'credential.revoke',
+      { kind: 'access-token', id: revokedToken.record.tokenId },
+      team.administrator.session
+    )
+  );
+  ok(
+    await core.call(
+      'token.set-delegation',
+      { tokenId: narrowedAdmin.record.tokenId, enabled: false },
+      team.administrator.session
+    )
+  );
+  // 3. Disable outsider.
+  ok(
+    await callBound(
+      core,
+      'user.disable',
+      { targetUserId: team.outsider.userId },
+      team.administrator.session
+    )
+  );
+  // 4. Remove member from team.workspaceId.
+  await removeMember(core, team.workspaceId, team.owner, team.member);
+  // 5. Revoke pending invitation.
+  ok(
+    await callBound(
+      core,
+      'workspace.invitation-revoke',
+      {
+        workspaceId: team.workspaceId,
+        invitationId: pendingInvitationId,
+        expectedRevision: pendingInv.invitation.revision,
+      },
+      team.owner.session
+    )
+  );
+  // 6. Decommission NanoHost.
+  ok(await core.call('nanohost.decommission', {}, team.administrator.session));
+  // 7. Archive and permanently delete deletedWorkspaceId.
+  ok(await core.call('workspace.archive', { workspaceId: deletedWorkspaceId }, team.owner.session));
+  const listedBeforeDelete = ok(await core.call('workspace.list', {}, team.owner.session)) as {
+    items: Array<{ workspace: { id: string }; registryRevision: number }>;
+  };
+  const deletedSummary = listedBeforeDelete.items.find(
+    (entry) => entry.workspace.id === deletedWorkspaceId
+  );
+  expect(deletedSummary).toBeDefined();
+  ok(
+    await callBound(
+      core,
+      'workspace.delete',
+      {
+        workspaceId: deletedWorkspaceId,
+        expectedRegistryRevision: deletedSummary!.registryRevision,
+        confirmation: `permanently-delete-workspace:${deletedWorkspaceId}:${deletedSummary!.registryRevision}`,
+      },
+      team.owner.session
+    )
+  );
+  await core.stop();
+
+  // 8. Unbind Discord binding & remove vanished user from replaced Core (simulating absent user)
+  //    & add an admitted Server Policy prohibiting owner from workspace.write.
+  {
+    const db = new Database(coreDbPath(team.dataRoot), { fileMustExist: true });
+    try {
+      db.prepare('UPDATE channel_account_bindings SET revoked_at = ? WHERE revision = ?').run(
+        Date.now(),
+        discordBindingRevision
+      );
+      db.prepare('DELETE FROM workspace_registry WHERE owner_user_id = ?').run(vanished.userId);
+      db.prepare('DELETE FROM session WHERE user_id = ?').run(vanished.userId);
+      db.prepare('DELETE FROM account WHERE user_id = ?').run(vanished.userId);
+      db.prepare('DELETE FROM users WHERE id = ?').run(vanished.userId);
+    } finally {
+      db.close();
+    }
+  }
+  await installAdmittedServerPolicy(team.dataRoot, team.administrator.userId, [
+    serverProhibitUserStatement(
+      'prohibit-owner-write',
+      team.administrator.userId,
+      team.owner.userId,
+      ['workspace.write']
+    ),
+  ]);
+
+  seeded = {
+    team,
+    backupRoot,
+    backupId,
+    afterBackupRoot: team.dataRoot,
+    deletedWorkspaceId,
+    deletedThreadId,
+    missingUserId: vanished.userId,
+    revokedTokenSecret: revokedToken.token,
+    narrowedAdminTokenId: narrowedAdmin.record.tokenId,
+    narrowedAdminTokenSecret: narrowedAdmin.token,
+    keptTokenSecret: keptToken.token,
+    hostIdentityId,
+    hostTokenId: enrolledHost.record.tokenId,
+    discordBindingRevision,
+    pendingInvitationId,
+  };
+});
+
+afterAll(async () => {
+  await disposeCores();
+});
+
+describe('whole-deployment restore keeps access endings (restore-keeps-endings-1225)', () => {
+  it('completeness guard: every SQL table read by access evaluation is explicitly covered by restore reconciliation', async () => {
+    const accessFiles = [
+      'auth/identity-tx.ts',
+      'auth/identity-storage.ts',
+      'auth/better-auth-native.ts',
+      'auth/identity-port.ts',
+      'auth/authority-evaluator.ts',
+      'policy/admitted-document.ts',
+      'policy/policy-storage.ts',
+      'channels/discord-storage.ts',
+      'storage/nanohost-transport-storage-ops.ts',
+    ];
+    // Tables read by those files that are NOT access-granting state (or explicitly deferred to vault-2b).
+    const nonGrantingOrDeferred = new Set([
+      'sqlite_master',
+      'json_each',
+      'rotation_family',
+      'idempotency_requests',
+      'control_threads',
+      'control_turns',
+      'lifecycle_original_commits',
+      'nanohost_runtime_targets',
+      'vault_references',
+      'vault_grants',
+      'vault_injection_plans',
+      'vault_injection_receipts',
+      'vault_use_records',
+    ]);
+    const covered = new Set(Object.keys(RESTORE_ACCESS_RECONCILIATION_COVERAGE));
+    const tableRefRe = /\b(?:FROM|JOIN)\s+[`"]?([a-z][a-z0-9_]*)[`"]?/gi;
+    const uncovered: string[] = [];
+
+    for (const rel of accessFiles) {
+      const text = (await readFile(join(SRC_ROOT, rel), 'utf8')).replace(
+        /\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm,
+        ''
+      );
+      for (const match of text.matchAll(tableRefRe)) {
+        const table = match[1]!.toLowerCase();
+        // Skip English prose words inside error strings (only real snake_case / known SQL tables matter).
+        if (
+          !table.includes('_') &&
+          !['session', 'verification', 'users', 'account'].includes(table)
+        ) {
+          continue;
+        }
+        if (!covered.has(table) && !nonGrantingOrDeferred.has(table)) {
+          uncovered.push(`${rel}:${table}`);
+        }
+      }
+    }
+
+    expect([...new Set(uncovered)].sort()).toEqual([]);
+  });
+
+  it('keeps ended sessions, passwords, Tokens, delegations, Users, Host enrolments, pairings, memberships, invitations, Policies, and deleted Workspaces ended through the public interface', async () => {
+    const dataRoot = await copyRoot(seeded.afterBackupRoot);
+    const localBackup = await copyRoot(seeded.backupRoot);
+
+    const run = await runRestoreCommand('--backup-root', localBackup, '--data-root', dataRoot);
+    expect(run.code, run.output).toBe(0);
+    const summary = JSON.parse(run.output) as {
+      restored: boolean;
+      notices: string[];
+      reconciliation: {
+        replacesMode: string;
+        auditEventId: string;
+        operatorAcceptedBackupAccess: boolean;
+        disabledUsersMissingInReplaced: string[];
+        counts: Record<string, number | boolean>;
+      };
+    };
+
+    expect(summary.restored).toBe(true);
+    expect(summary.reconciliation.replacesMode).toBe('target');
+    expect(summary.reconciliation.operatorAcceptedBackupAccess).toBe(false);
+    expect(summary.reconciliation.disabledUsersMissingInReplaced).toEqual([seeded.missingUserId]);
+    expect(summary.notices.some((n) => n.includes(seeded.missingUserId))).toBe(true);
+    expect(
+      summary.notices.some((n) =>
+        /Credentials and their permissions are those of the backup.*have to be checked/i.test(n)
+      )
+    ).toBe(true);
+    expect(summary.reconciliation.counts.endedSessions).toBeGreaterThan(0);
+    expect(summary.reconciliation.counts.endedVerificationCodes).toBe(1);
+    expect(summary.reconciliation.counts.reconciledUserAccounts).toBeGreaterThanOrEqual(1);
+    expect(summary.reconciliation.counts.endedAccessTokens).toBeGreaterThanOrEqual(1);
+    expect(summary.reconciliation.counts.narrowedAccessTokens).toBeGreaterThanOrEqual(1);
+    expect(summary.reconciliation.counts.endedHostEnrolments).toBe(1);
+    expect(summary.reconciliation.counts.endedHostTokens).toBeGreaterThanOrEqual(1);
+    expect(summary.reconciliation.counts.endedChannelBindings).toBe(1);
+    expect(summary.reconciliation.counts.endedChannelChallenges).toBe(1);
+    expect(summary.reconciliation.counts.endedChannelDisclosures).toBe(1);
+    expect(summary.reconciliation.counts.removedWorkspaceMembers).toBeGreaterThanOrEqual(2);
+    expect(summary.reconciliation.counts.revokedWorkspaceInvitations).toBeGreaterThanOrEqual(1);
+    expect(summary.reconciliation.counts.serverPolicyApplied).toBe(true);
+    expect(summary.reconciliation.counts.restrictedDeletedWorkspacePolicies).toBe(1);
+
+    // Inspect stored rows directly for tables without read endpoints (verification, channel bindings/challenges/disclosures, nanohost, restore audit).
+    {
+      const coreDb = new Database(coreDbPath(dataRoot), { fileMustExist: true, readonly: true });
+      try {
+        expect(coreDb.prepare('SELECT COUNT(*) AS n FROM session').get()).toEqual({ n: 0 });
+        expect(coreDb.prepare('SELECT COUNT(*) AS n FROM verification').get()).toEqual({ n: 0 });
+        expect(
+          coreDb
+            .prepare('SELECT revoked_at FROM channel_account_bindings WHERE revision = ?')
+            .get(seeded.discordBindingRevision)
+        ).toEqual({ revoked_at: expect.any(Number) });
+        expect(
+          coreDb
+            .prepare(
+              'SELECT COUNT(*) AS n FROM channel_pairing_challenges WHERE consumed_at IS NULL'
+            )
+            .get()
+        ).toEqual({ n: 0 });
+        expect(coreDb.prepare('SELECT COUNT(*) AS n FROM channel_disclosures').get()).toEqual({
+          n: 0,
+        });
+        expect(
+          coreDb
+            .prepare('SELECT principal_ref_json FROM openkit_access_tokens WHERE token_id = ?')
+            .get(seeded.narrowedAdminTokenId)
+        ).toEqual({ principal_ref_json: null });
+        const audit = coreDb
+          .prepare(
+            'SELECT action, resource, outcome, summary FROM audit_events WHERE audit_event_id = ?'
+          )
+          .get(summary.reconciliation.auditEventId) as {
+          action: string;
+          resource: string;
+          outcome: string;
+          summary: string;
+        };
+        expect(audit.action).toBe('backup.restore');
+        expect(audit.resource).toBe(`backup:${seeded.backupId}`);
+        expect(audit.outcome).toBe('succeeded');
+        const auditSummary = JSON.parse(audit.summary) as {
+          backupId: string;
+          operatorAcceptedBackupAccess: boolean;
+          counts: Record<string, number | boolean>;
+        };
+        expect(auditSummary.backupId).toBe(seeded.backupId);
+        expect(auditSummary.operatorAcceptedBackupAccess).toBe(false);
+        expect(auditSummary.counts.endedSessions).toBe(summary.reconciliation.counts.endedSessions);
+      } finally {
+        coreDb.close();
+      }
+      const nhDb = new Database(serverStoragePath(dataRoot, 'nanohost'), {
+        fileMustExist: true,
+        readonly: true,
+      });
+      try {
+        expect(
+          nhDb
+            .prepare('SELECT status FROM nanohost_integration_identities WHERE identity_id = ?')
+            .get(seeded.hostIdentityId)
+        ).toEqual({ status: 'decommissioned' });
+        expect(
+          nhDb
+            .prepare('SELECT status FROM nanohost_transport_tokens WHERE token_id = ?')
+            .get(seeded.hostTokenId)
+        ).toEqual({ status: 'revoked' });
+      } finally {
+        nhDb.close();
+      }
+    }
+
+    // Boot real Core and prove every ending through the public interface!
+    const core = await startCore({ dataRoot, mode: 'server' });
+    try {
+      // 1. Pre-backup sessions are ended (401).
+      const oldSessionReply = await core.call('workspace.list', {}, seeded.team.owner.session);
+      expect(oldSessionReply.status).toBe(401);
+
+      // 2. Owner's old password is refused, rotated password works.
+      const oldPwAttempt = await signInWithPassword(
+        core,
+        seeded.team.owner.email,
+        DEFAULT_PASSWORD
+      );
+      expect(oldPwAttempt.ok).toBe(false);
+      const newPwAttempt = await signInWithPassword(core, seeded.team.owner.email, NEW_PASSWORD);
+      expect(newPwAttempt.ok).toBe(true);
+      const ownerSession = newPwAttempt.ok ? newPwAttempt.session : seeded.team.owner.session;
+
+      // 3. Disabled outsider and missing vanished user cannot sign in.
+      expect(
+        (await signInWithPassword(core, seeded.team.outsider.email, DEFAULT_PASSWORD)).ok
+      ).toBe(false);
+      expect(
+        (await signInWithPassword(core, 'vanished@example.invalid', DEFAULT_PASSWORD)).ok
+      ).toBe(false);
+
+      // 4. Revoked Token is refused (401); unchanged active Token still works; narrowed admin Token works without delegation.
+      const revokedReply = await core.call(
+        'workspace.read',
+        { workspaceId: seeded.team.workspaceId },
+        bearer(seeded.revokedTokenSecret)
+      );
+      expect(revokedReply.status).toBe(401);
+      const keptReply = await core.call(
+        'workspace.read',
+        { workspaceId: seeded.team.workspaceId },
+        bearer(seeded.keptTokenSecret)
+      );
+      expect(keptReply.status).toBe(200);
+      const adminTokenRead = await core.call(
+        'workspace.list',
+        {},
+        bearer(seeded.narrowedAdminTokenSecret)
+      );
+      expect(adminTokenRead.status).toBe(200);
+
+      // 5. Removed member still has no access to team.workspaceId AND no access to deletedWorkspaceId (owner only!).
+      const memberSignIn = await signInWithPassword(
+        core,
+        seeded.team.member.email,
+        DEFAULT_PASSWORD
+      );
+      expect(memberSignIn.ok).toBe(true);
+      const memberSession = memberSignIn.ok ? memberSignIn.session : seeded.team.member.session;
+      expect(
+        (await core.call('workspace.read', { workspaceId: seeded.team.workspaceId }, memberSession))
+          .status
+      ).toBe(403);
+      expect(
+        (
+          await core.call(
+            'workspace.read',
+            { workspaceId: seeded.deletedWorkspaceId },
+            memberSession
+          )
+        ).status
+      ).toBe(403);
+      // Owner still has access to deletedWorkspaceId, and Core accepted the restricted Workspace Policy
+      // (allow permission dropped, managed-boundary restriction kept!).
+      expect(
+        (
+          await core.call(
+            'workspace.read',
+            { workspaceId: seeded.deletedWorkspaceId },
+            ownerSession
+          )
+        ).status
+      ).toBe(200);
+      const deletedWsConfig = parseJsonc(
+        await readFile(
+          join(dataRoot, 'workspaces', seeded.deletedWorkspaceId, 'config', 'workspace.jsonc'),
+          'utf8'
+        )
+      ) as {
+        workspace: {
+          policy?: { mediation?: { statements: Array<{ kind: string; effect?: string }> } };
+        };
+      };
+      const remainingStatements = deletedWsConfig.workspace.policy?.mediation?.statements ?? [];
+      expect(remainingStatements.some((s) => s.kind === 'managed-boundary')).toBe(true);
+      expect(remainingStatements.some((s) => s.kind === 'permission' && s.effect === 'allow')).toBe(
+        false
+      );
+
+      // 6. Server Policy prohibition on owner (`workspace.write`) is enforced through BOTH session and Token!
+      const blockedBySession = await core.call(
+        'workspace.create',
+        { name: 'Blocked By Server Policy' },
+        ownerSession
+      );
+      expect(blockedBySession.status).toBe(403);
+      const blockedByToken = await core.call(
+        'thread.create',
+        {
+          workspaceId: seeded.team.workspaceId,
+          name: 'Blocked Token Thread',
+          visibility: 'workspace',
+        },
+        bearer(seeded.keptTokenSecret)
+      );
+      expect(blockedByToken.status).toBe(403);
+    } finally {
+      await core.stop();
+    }
+  });
+
+  it('keeps an emptied decided Server Policy decided (shipped defaults do not return), carries present Workspace ownership, and keeps restrictions authored by a disabled user usable by the present owner', async () => {
+    const team = await seedTeam();
+    let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    await joinWorkspace(core, team.workspaceId, team.owner, team.outsider);
+
+    // Owner authors a Workspace Policy restricting a Thread to member only.
+    const restrictedThreadId = ok(
+      await core.call(
+        'thread.create',
+        {
+          workspaceId: team.workspaceId,
+          name: 'Authored Before Transfer',
+          visibility: 'workspace',
+        },
+        team.owner.session
+      )
+    ).id as string;
+    const openThreadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId: team.workspaceId, name: 'Open Thread', visibility: 'workspace' },
+        team.owner.session
+      )
+    ).id as string;
+    await restrictThread(core, team.workspaceId, team.owner, {
+      target: restrictedThreadId,
+      readers: [team.member],
+    });
+
+    // Take backup BEFORE any Server Policy write and BEFORE ownership transfer + disable.
+    const { backupId } = ok(await core.call('backup.create', {}, team.administrator.session));
+    const backupRoot = join(`${team.dataRoot}.backups`, backupId);
+
+    // Transfer Workspace ownership from owner -> member, then disable the original owner (who authored the Policy!).
+    const listedForTransfer = ok(await core.call('workspace.list', {}, team.owner.session)) as {
+      items: Array<{ workspace: { id: string }; registryRevision: number }>;
+    };
+    const wsSummary = listedForTransfer.items.find(
+      (entry) => entry.workspace.id === team.workspaceId
+    );
+    expect(wsSummary).toBeDefined();
+    ok(
+      await callBound(
+        core,
+        'workspace.ownership-transfer',
+        {
+          workspaceId: team.workspaceId,
+          targetUserId: team.member.userId,
+          expectedRegistryRevision: wsSummary!.registryRevision,
+        },
+        team.owner.session
+      )
+    );
+    ok(
+      await callBound(
+        core,
+        'user.disable',
+        { targetUserId: team.owner.userId },
+        team.administrator.session
+      )
+    );
+    await core.stop();
+
+    // Write a Server Policy and then empty it so policyWriteEffect === 'took-effect' with empty statements.
+    await installAdmittedServerPolicy(team.dataRoot, team.administrator.userId, [
+      serverProhibitUserStatement('temp-rule', team.administrator.userId, team.outsider.userId, [
+        'workspace.write',
+      ]),
+    ]);
+    await installAdmittedServerPolicy(team.dataRoot, team.administrator.userId, []);
+
+    const restoreRun = await runRestoreCommand(
+      '--backup-root',
+      backupRoot,
+      '--data-root',
+      team.dataRoot
+    );
+    expect(restoreRun.code, restoreRun.output).toBe(0);
+
+    // 1. Emptied Server Policy stays decided (`policyWriteEffect === 'took-effect'`), so shipped defaults do NOT return.
+    const admission = await readAdmittedPolicyRevisionsOffMain(team.dataRoot);
+    await shutdownCoreStorageClient(team.dataRoot, { drain: true });
+    expect(admission.policyWriteEffect).toBe('took-effect');
+
+    // 2. Present owner (member) still owns the Workspace, can open Threads, and can change the Policy
+    //    authored by the now-disabled former owner (A-POL-93), while the restriction holds against outsider.
+    core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    try {
+      const presentOwner = await openSession(core, 'member', 'sign-in');
+      const outsiderSession = (await openSession(core, 'outsider', 'sign-in')).session;
+      const wsAfter = ok(
+        await core.call('workspace.read', { workspaceId: team.workspaceId }, presentOwner.session)
+      ) as { ownerUserId: string };
+      expect(wsAfter.ownerUserId).toBe(team.member.userId);
+      expect(
+        (
+          await core.call(
+            'thread.read',
+            { workspaceId: team.workspaceId, threadId: openThreadId },
+            presentOwner.session
+          )
+        ).status
+      ).toBe(200);
+      // Restriction authored by disabled former owner still closes restrictedThreadId for outsider (non-disclosure 404).
+      expect(
+        (
+          await core.call(
+            'thread.read',
+            { workspaceId: team.workspaceId, threadId: restrictedThreadId },
+            outsiderSession
+          )
+        ).status
+      ).toBe(404);
+      // Present owner can update that Policy cleanly.
+      await restrictThread(core, team.workspaceId, presentOwner, {
+        target: restrictedThreadId,
+        readers: [team.member, team.outsider],
+      });
+      expect(
+        (
+          await core.call(
+            'thread.read',
+            { workspaceId: team.workspaceId, threadId: restrictedThreadId },
+            outsiderSession
+          )
+        ).status
+      ).toBe(200);
+    } finally {
+      await core.stop();
+    }
+  });
+
+  it('handles unreadable owners separately: Core unreadable ends all Tokens and supports recover-access -> user.disable; single unreadable Workspace DB still keeps disabled users disabled', async () => {
+    // Part A: Core DB unreadable -> refuses without statement, succeeds with statement, keeps backup passwords,
+    // ends all sessions & Tokens (A-FLT-74), and proves recover-access Token can run user.disable.
+    const coreUnreadableRoot = await copyRoot(seeded.afterBackupRoot);
+    const localBackup = await copyRoot(seeded.backupRoot);
+    await writeFile(coreDbPath(coreUnreadableRoot), 'not-a-sqlite-db');
+
+    const refusedCore = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      coreUnreadableRoot
+    );
+    expect(refusedCore.code).not.toBe(0);
+    expect(refusedCore.output).toContain('core');
+    expect(refusedCore.output).toContain('--allow-backup-access-for');
+    // Target untouched on refusal.
+    expect(await readFile(coreDbPath(coreUnreadableRoot), 'utf8')).toBe('not-a-sqlite-db');
+
+    const allowMatch = /--allow-backup-access-for\s+([^\s.]+)/.exec(refusedCore.output);
+    expect(allowMatch, refusedCore.output).not.toBeNull();
+
+    const acceptedCore = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      coreUnreadableRoot,
+      '--allow-backup-access-for',
+      allowMatch![1]!
+    );
+    expect(acceptedCore.code, acceptedCore.output).toBe(0);
+    const acceptedSummary = JSON.parse(acceptedCore.output) as {
+      notices: string[];
+      reconciliation: { operatorAcceptedBackupAccess: boolean };
+    };
+    expect(acceptedSummary.reconciliation.operatorAcceptedBackupAccess).toBe(true);
+    expect(
+      acceptedSummary.notices.some(
+        (n) => n.includes('recover-access') && n.includes('user.disable') && /enable/i.test(n)
+      )
+    ).toBe(true);
+
+    // Issue recovery admin Token with openkit-operator while Core is stopped.
+    const recoveryOutputPath = join(await fixtureRoot(), 'recovery-envelope.json');
+    const recoveryExpiresAt = new Date(Date.now() + 3_600_000).toISOString();
+    await runOpenKitOperatorCli(
+      [
+        'admin',
+        'recover-access',
+        '--data-root',
+        coreUnreadableRoot,
+        '--owner-user-id',
+        seeded.team.administrator.userId,
+        '--expires-at',
+        recoveryExpiresAt,
+        '--output',
+        recoveryOutputPath,
+        '--confirm',
+        `issue-server-admin-token:${seeded.team.administrator.userId}:${recoveryExpiresAt}`,
+      ],
+      { write: () => undefined }
+    );
+    const envelope = JSON.parse(await readFile(recoveryOutputPath, 'utf8')) as { token: string };
+
+    const coreA = await startCore({ dataRoot: coreUnreadableRoot, mode: 'server' });
+    try {
+      // Pre-backup session AND pre-backup active Token are BOTH ended (401)!
+      expect((await coreA.call('workspace.list', {}, seeded.team.owner.session)).status).toBe(401);
+      expect(
+        (
+          await coreA.call(
+            'workspace.read',
+            { workspaceId: seeded.team.workspaceId },
+            bearer(seeded.keptTokenSecret)
+          )
+        ).status
+      ).toBe(401);
+      // Backup password still works on sign-in.
+      expect((await signInWithPassword(coreA, seeded.team.owner.email, DEFAULT_PASSWORD)).ok).toBe(
+        true
+      );
+      // Recovery Token disables a user via public user.disable before anyone else acts.
+      const disabled = ok(
+        await callBound(
+          coreA,
+          'user.disable',
+          { targetUserId: seeded.team.member.userId },
+          bearer(envelope.token)
+        )
+      );
+      expect(disabled).toBeDefined();
+      expect((await signInWithPassword(coreA, seeded.team.member.email, DEFAULT_PASSWORD)).ok).toBe(
+        false
+      );
+      // Even with all Tokens ended on operator acceptance, a backup Workspace restriction still holds!
+      const ownerSignInA = await signInWithPassword(
+        coreA,
+        seeded.team.owner.email,
+        DEFAULT_PASSWORD
+      );
+      expect(ownerSignInA.ok).toBe(true);
+      const outsiderSignInA = await signInWithPassword(
+        coreA,
+        seeded.team.outsider.email,
+        DEFAULT_PASSWORD
+      );
+      expect(outsiderSignInA.ok).toBe(true);
+      if (outsiderSignInA.ok) {
+        expect(
+          (
+            await coreA.call(
+              'thread.read',
+              { workspaceId: seeded.deletedWorkspaceId, threadId: seeded.deletedThreadId },
+              outsiderSignInA.session
+            )
+          ).status
+        ).toBe(403);
+      }
+    } finally {
+      await coreA.stop();
+    }
+
+    // Part B: Tampered unadmitted Server Policy in replaced refuses naming server-policy.
+    const unadmittedRoot = await copyRoot(seeded.afterBackupRoot);
+    await writeFile(
+      join(unadmittedRoot, 'config', 'server.jsonc'),
+      applyEdits(
+        await readFile(join(unadmittedRoot, 'config', 'server.jsonc'), 'utf8'),
+        modify(
+          await readFile(join(unadmittedRoot, 'config', 'server.jsonc'), 'utf8'),
+          ['policy', 'mediation'],
+          {
+            schemaVersion: 1,
+            statements: [
+              serverProhibitUserStatement(
+                'forged-unadmitted',
+                seeded.team.administrator.userId,
+                seeded.team.member.userId,
+                ['workspace.write']
+              ),
+            ],
+          },
+          { formattingOptions: { insertSpaces: true, tabSize: 2 } }
+        )
+      ),
+      'utf8'
+    );
+    const refusedPolicy = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      unadmittedRoot
+    );
+    expect(refusedPolicy.code).not.toBe(0);
+    expect(refusedPolicy.output).toContain('server-policy');
+
+    // Part C: Single unreadable Workspace DB while Core is readable -> refuses ONLY that Workspace,
+    // and with --allow-backup-access-for workspace:<id>, Core still keeps outsider disabled!
+    const wsUnreadableRoot = await copyRoot(seeded.afterBackupRoot);
+    const wsDbDir = join(wsUnreadableRoot, 'workspaces', seeded.team.workspaceId, 'db');
+    for (const file of await readdir(wsDbDir)) {
+      if (file.endsWith('.sqlite')) {
+        await writeFile(join(wsDbDir, file), 'corrupted-workspace-db');
+      }
+    }
+    const refusedWs = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      wsUnreadableRoot
+    );
+    expect(refusedWs.code).not.toBe(0);
+    expect(refusedWs.output).toContain(`workspace:${seeded.team.workspaceId}`);
+    expect(refusedWs.output).not.toContain('- core:');
+
+    const acceptedWs = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      wsUnreadableRoot,
+      '--allow-backup-access-for',
+      `workspace:${seeded.team.workspaceId}`
+    );
+    expect(acceptedWs.code, acceptedWs.output).toBe(0);
+
+    const coreC = await startCore({ dataRoot: wsUnreadableRoot, mode: 'server' });
+    try {
+      // Disabled outsider STILL cannot sign in because Core WAS compared!
+      expect(
+        (await signInWithPassword(coreC, seeded.team.outsider.email, DEFAULT_PASSWORD)).ok
+      ).toBe(false);
+    } finally {
+      await coreC.stop();
+    }
+  });
+
+  it('enforces --replaces rules: missing/other-deployment refusal, none beside sibling refusal, kept-root ordering across both dirs and .restore-previous, repaired kept-root notice, running Core lock, and read-only disk', async () => {
+    const localBackup = await copyRoot(seeded.backupRoot);
+
+    // 1. Missing/empty target without --replaces is refused and leaves target empty.
+    const emptyTarget = join(await fixtureRoot(), 'empty-target');
+    const missingReplaces = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      emptyTarget
+    );
+    expect(missingReplaces.code).not.toBe(0);
+    expect(missingReplaces.output).toContain('--replaces');
+
+    // 2. Target of another deployment (an empty deployment Core just created) requires --replaces.
+    const otherDeploymentDir = join(await fixtureRoot(), 'other-deployment');
+    const otherCore = await startCore({ dataRoot: otherDeploymentDir, mode: 'server' });
+    await otherCore.stop();
+    const otherRefused = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      otherDeploymentDir
+    );
+    expect(otherRefused.code).not.toBe(0);
+    expect(otherRefused.output).toContain('--replaces');
+
+    // 3. --replaces naming another deployment or missing path is refused.
+    const wrongReplaces = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      emptyTarget,
+      '--replaces',
+      otherDeploymentDir
+    );
+    expect(wrongReplaces.code).not.toBe(0);
+    expect(wrongReplaces.output).toMatch(/does not match backup deployment/i);
+
+    // 4. --replaces none beside a kept root of the same deployment is refused naming that sibling.
+    const siblingDir = await fixtureRoot();
+    const siblingKept = join(siblingDir, 'any-kept-name');
+    await fsSync.promises.cp(seeded.afterBackupRoot, siblingKept, { recursive: true });
+    const siblingTarget = join(siblingDir, 'fresh-sibling');
+    const noneBesideKept = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      siblingTarget,
+      '--replaces',
+      'none'
+    );
+    expect(noneBesideKept.code).not.toBe(0);
+    expect(noneBesideKept.output).toContain(siblingKept);
+
+    // 5. Two kept roots (.replaced-T1 and .replaced-T2): older refused naming later, both on old target
+    //    and on a fresh target in ANOTHER directory, even when T2's core.sqlite is unreadable!
+    const keptDir = await fixtureRoot();
+    const olderKept = join(keptDir, 'data.replaced-20261226T000001Z-aaaaaaaa');
+    const newerKept = join(keptDir, 'data.replaced-20261226T000002Z-bbbbbbbb');
+    await fsSync.promises.cp(seeded.afterBackupRoot, olderKept, { recursive: true });
+    await fsSync.promises.cp(seeded.afterBackupRoot, newerKept, { recursive: true });
+    // Corrupt newerKept's core.sqlite to prove kept-root order does not read databases!
+    await writeFile(coreDbPath(newerKept), 'unreadable-core-bytes');
+
+    // Refused with fresh target in a DIFFERENT directory!
+    const otherDirTarget = join(await fixtureRoot(), 'recovered-in-other-dir');
+    const olderRefusedOtherDir = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      otherDirTarget,
+      '--replaces',
+      olderKept
+    );
+    expect(olderRefusedOtherDir.code).not.toBe(0);
+    expect(olderRefusedOtherDir.output).toContain(newerKept);
+
+    // Refused with the old target path too!
+    const olderRefusedOldTarget = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      join(keptDir, 'data'),
+      '--replaces',
+      olderKept
+    );
+    expect(olderRefusedOldTarget.code).not.toBe(0);
+    expect(olderRefusedOldTarget.output).toContain(newerKept);
+
+    // Restore newerKept's core.sqlite and verify newerKept IS accepted!
+    await fsSync.promises.copyFile(coreDbPath(seeded.afterBackupRoot), coreDbPath(newerKept));
+    const newerAccepted = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      otherDirTarget,
+      '--replaces',
+      newerKept
+    );
+    expect(newerAccepted.code, newerAccepted.output).toBe(0);
+
+    // 6. .restore-previous counts as later than every .replaced-* of the same path.
+    const restorePrev = join(keptDir, 'data.restore-previous');
+    await fsSync.promises.cp(seeded.afterBackupRoot, restorePrev, { recursive: true });
+    const freshAfterPrev = join(await fixtureRoot(), 'recovered-after-prev');
+    const refusedBehindPrev = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      freshAfterPrev,
+      '--replaces',
+      newerKept
+    );
+    expect(refusedBehindPrev.code).not.toBe(0);
+    expect(refusedBehindPrev.output).toContain(restorePrev);
+
+    const acceptedPrev = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      freshAfterPrev,
+      '--replaces',
+      restorePrev
+    );
+    expect(acceptedPrev.code, acceptedPrev.output).toBe(0);
+
+    // 7. Repaired kept root named while the present Data Root lies at the old path: ACCEPTED with notice!
+    const repairedDir = await fixtureRoot();
+    const presentOldPath = join(repairedDir, 'data');
+    const repairedKept = join(repairedDir, 'data.replaced-20261226T000010Z-cccccccc');
+    await fsSync.promises.cp(seeded.afterBackupRoot, presentOldPath, { recursive: true });
+    await fsSync.promises.cp(seeded.afterBackupRoot, repairedKept, { recursive: true });
+    const repairedTarget = join(await fixtureRoot(), 'repaired-fresh');
+    const repairedRun = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      repairedTarget,
+      '--replaces',
+      repairedKept
+    );
+    expect(repairedRun.code, repairedRun.output).toBe(0);
+    const repairedSummary = JSON.parse(repairedRun.output) as { notices: string[] };
+    expect(
+      repairedSummary.notices.some(
+        (n) =>
+          n.includes(presentOldPath) &&
+          /later/i.test(n) &&
+          /endings are not carried/i.test(n) &&
+          /backup of the kept root/i.test(n)
+      )
+    ).toBe(true);
+
+    // 8. --replaces naming a Data Root held by a running Core is REFUSED.
+    const liveRoot = await copyRoot(seeded.afterBackupRoot);
+    const liveCore = await startCore({ dataRoot: liveRoot, mode: 'server' });
+    try {
+      const targetBesideLive = join(await fixtureRoot(), 'target-for-live-replaces');
+      const liveRefused = await runRestoreCommand(
+        '--backup-root',
+        localBackup,
+        '--data-root',
+        targetBesideLive,
+        '--replaces',
+        liveRoot
+      );
+      expect(liveRefused.code).not.toBe(0);
+      expect(liveRefused.output).toMatch(/in use by NanoCore|locked/i);
+    } finally {
+      await liveCore.stop();
+    }
+
+    // 9. --replaces naming a kept root on a read-only (0555/0444) directory tree is ACCEPTED without writing to it!
+    const roRoot = await copyRoot(seeded.afterBackupRoot);
+    const roTarget = join(await fixtureRoot(), 'target-from-ro');
+    await setTreeReadOnly(roRoot, true);
+    try {
+      const roRun = await runRestoreCommand(
+        '--backup-root',
+        localBackup,
+        '--data-root',
+        roTarget,
+        '--replaces',
+        roRoot
+      );
+      expect(roRun.code, roRun.output).toBe(0);
+      expect(fsSync.existsSync(join(roRoot, 'server', 'runtime', 'nanocore.lock'))).toBe(false);
+    } finally {
+      await setTreeReadOnly(roRoot, false);
+      await rm(roRoot, { recursive: true, force: true });
+    }
+
+    // 10. Direct API restoreDataRootBackup with replaces: 'none' on an isolated empty directory succeeds
+    //     and emits both password-backup notice and temporary credentials notice.
+    const isolatedEmpty = join(await fixtureRoot(), 'isolated-empty-none');
+    const noneResult = await restoreDataRootBackup({
+      backupRoot: localBackup,
+      dataRoot: isolatedEmpty,
+      replaces: 'none',
+    });
+    expect(noneResult.replacedDataRoot).toBeNull();
+    expect(noneResult.reconciliation.replacesMode).toBe('none');
+    expect(noneResult.reconciliation.operatorAcceptedBackupAccess).toBe(true);
+    expect(noneResult.reconciliation.notices.some((n) => n.includes('recover-access'))).toBe(true);
+    expect(
+      noneResult.reconciliation.notices.some((n) =>
+        /Credentials and their permissions are those of the backup/i.test(n)
+      )
+    ).toBe(true);
+  });
+});

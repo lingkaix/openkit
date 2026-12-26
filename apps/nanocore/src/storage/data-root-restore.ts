@@ -12,7 +12,9 @@ import {
 } from '@openkit/storage';
 import {
   acquireDataRootLock,
+  acquireReadOnlyDataRootLock,
   type DataRootLock,
+  DataRootLockError,
   dataRootLockPath,
   rebindDataRootLock,
   releaseReplacedDataRootLock,
@@ -26,6 +28,11 @@ import {
   type VerifiedDataRootBackup,
   verifyDataRootInventory,
 } from './data-root-backup.js';
+import {
+  type RestoreReconciliationReport,
+  reconcileStagedRestoreEndings,
+  resolveReplacesSource,
+} from './data-root-restore-endings.js';
 import { invalidateWorkspaceLifecycleProjection, listDataRootEntitiesReadOnly } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 
@@ -58,10 +65,12 @@ export interface ReplacedDataRootInfo {
   readonly usersOnlyInReplaced: readonly ReplacedDataRootUser[];
 }
 
-/** Verified restore result including the kept replaced Data Root when one existed. */
+/** Verified restore result including the kept replaced Data Root and access reconciliation report. */
 export interface RestoreDataRootBackupResult extends VerifiedDataRootBackup {
   /** Kept copy of the replaced Data Root beside the target, or null when restoring onto an empty target. */
   readonly replacedDataRoot: ReplacedDataRootInfo | null;
+  /** Access-ending reconciliation counts, Audit event ID, and operator notices. */
+  readonly reconciliation: RestoreReconciliationReport;
 }
 
 /** Input for restoring one verified data-root backup. */
@@ -76,6 +85,10 @@ export interface RestoreDataRootBackupInput {
   targetLock?: DataRootLock;
   /** Whether the target held existing deployment data before the CLI created its lock directory. */
   replaceExistingTarget?: boolean;
+  /** Explicit replaced Data Root path or `'none'` when the target does not identify the same deployment. */
+  replaces?: string;
+  /** Unreadable owner identifiers explicitly accepted for backup access by the operator. */
+  allowBackupAccessFor?: readonly string[];
 }
 
 interface RestoreInProgressMarker {
@@ -253,8 +266,10 @@ export async function restoreDataRootBackup(
   let predecessor: 'original' | 'unacknowledged' | 'moved' = 'original';
   let published = false;
   let publicationLock: DataRootLock | undefined;
+  let replacesLock: DataRootLock | undefined;
   let releaseTargetLockRetention: (() => void) | undefined;
   let targetLockReleased = false;
+  let reconciliation: RestoreReconciliationReport;
   const moveAsidePath = replaceExistingTarget ? replacedRoot : emptyLockShell;
 
   try {
@@ -278,8 +293,54 @@ export async function restoreDataRootBackup(
         readDataRootLayoutMarker(stagingRoot).deploymentId !== verified.manifest.sourceDeploymentId
       )
         throw new Error('Backup manifest deployment does not match the staged Data Root.');
-      await assertTargetOwnersCovered(verified.manifest.contentInventory, input.dataRoot);
       await assertDatabasesAdmitted(stagingRoot, verified.manifest.contentInventory);
+      const replacesSource = resolveReplacesSource({
+        backupRoot,
+        dataRoot: input.dataRoot,
+        stagingRoot,
+        replaceExistingTarget,
+        sourceDeploymentId: verified.manifest.sourceDeploymentId,
+        replaces: input.replaces,
+      });
+      if (replacesSource.mode === 'target') {
+        await assertTargetOwnersCovered(verified.manifest.contentInventory, input.dataRoot);
+      }
+      if (replacesSource.lockDistinctPath) {
+        assertPathOutsideRoot(
+          replacesSource.lockDistinctPath,
+          stagingRoot,
+          'Replaced data root must be outside the restore staging root.'
+        );
+        assertPathOutsideRoot(
+          replacesSource.lockDistinctPath,
+          backupRoot,
+          'Replaced data root must be outside the backup root.'
+        );
+        assertPathOutsideRoot(
+          replacesSource.lockDistinctPath,
+          replacedRoot,
+          'Replaced data root must be separate from the newly kept replaced data root.'
+        );
+        try {
+          replacesLock = acquireReadOnlyDataRootLock(replacesSource.lockDistinctPath);
+        } catch (lockError) {
+          if (lockError instanceof DataRootLockError) {
+            throw new Error(
+              `Refusing to restore because the replaced Data Root appears to be in use by NanoCore: ${replacesSource.lockDistinctPath}`,
+              { cause: lockError }
+            );
+          }
+          throw lockError;
+        }
+      }
+      const backupCreatedAt = verified.manifest.backupCompletedAt ?? verified.manifest.createdAt;
+      reconciliation = await reconcileStagedRestoreEndings({
+        stagingRoot,
+        replacesSource,
+        backupId: verified.manifest.id,
+        backupCreatedAt,
+        allowBackupAccessFor: input.allowBackupAccessFor,
+      });
       if (input.targetLock) {
         const publicationLockPath = dataRootLockPath(stagingRoot);
         ensureCanonicalDirectory(dirname(publicationLockPath), 0o777, 'retry-creation');
@@ -381,12 +442,16 @@ export async function restoreDataRootBackup(
         ? await buildReplacedDataRootInfo(resolve(replacedRoot), resolve(input.dataRoot))
         : null;
 
-    return { ...verified, replacedDataRoot };
+    return { ...verified, replacedDataRoot, reconciliation };
   } finally {
     try {
-      if (publicationLock) releaseReplacedDataRootLock(publicationLock);
+      if (replacesLock) replacesLock.release();
     } finally {
-      releaseTargetLockRetention?.();
+      try {
+        if (publicationLock) releaseReplacedDataRootLock(publicationLock);
+      } finally {
+        releaseTargetLockRetention?.();
+      }
     }
   }
 }

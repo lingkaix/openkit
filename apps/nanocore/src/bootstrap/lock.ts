@@ -202,6 +202,60 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
 }
 
 /**
+ * Holds the kernel-backed whole-data-root lock without writing any files, so a stopped or
+ * read-only Data Root (for example a kept replaced root on a read-only disk) stays fenced against
+ * concurrent NanoCore starts until release.
+ *
+ * @param dataRoot NanoCore data root to hold read-only.
+ * @returns Lock handle whose release closes the kernel flock descriptor without touching disk.
+ */
+export function acquireReadOnlyDataRootLock(dataRoot: string): DataRootLock {
+  const lockPath = dataRootLockPath(dataRoot);
+  const runtimeDir = dirname(lockPath);
+  const runtimeStat = statDirectoryIfPresent(runtimeDir);
+  const lockTargetDir = runtimeStat?.isDirectory() ? runtimeDir : dataRoot;
+  const targetStat = runtimeStat?.isDirectory() ? runtimeStat : statDirectoryIfPresent(dataRoot);
+  if (!targetStat?.isDirectory()) {
+    throw new Error(`Replaced Data Root directory does not exist: ${dataRoot}`);
+  }
+  const fd = openSync(lockTargetDir, 'r');
+  try {
+    const attempt = spawnSync(
+      'flock',
+      ['--exclusive', '--nonblock', '--conflict-exit-code', String(LOCK_CONFLICT_EXIT_CODE), '3'],
+      { stdio: ['ignore', 'ignore', 'pipe', fd], env: { PATH: process.env.PATH } }
+    );
+    if (attempt.error) throw attempt.error;
+    if (attempt.status === LOCK_CONFLICT_EXIT_CODE) {
+      throw new DataRootLockError(lockPath, readLockRecord(lockPath));
+    }
+    if (attempt.status !== 0) {
+      throw new Error(`NanoCore data-root kernel locking failed (flock exit ${attempt.status}).`);
+    }
+    if (!sameDirectoryInode(fd, lockTargetDir)) {
+      throw new DataRootLockError(lockPath, readLockRecord(lockPath));
+    }
+    let released = false;
+    return {
+      acquisition: {
+        status: 'acquired',
+        lockPath,
+        staleHolder: null,
+      },
+      path: lockPath,
+      release() {
+        if (released) return;
+        released = true;
+        closeSync(fd);
+      },
+    };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+/**
  * Releases a lock after whole-root replacement may have moved or removed its diagnostic entry.
  *
  * @param lock Acquired lock to close.

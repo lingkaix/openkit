@@ -396,7 +396,14 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
     // Restore whole deployment backup onto an empty target using openkit-restore CLI.
     const backupRoot = join(`${team.dataRoot}.backups`, backupId);
     const restoredTarget = join(dirname(team.dataRoot), `restored-${randomUUID()}`);
-    const cli = await runRestoreCommand('--backup-root', backupRoot, '--data-root', restoredTarget);
+    const cli = await runRestoreCommand(
+      '--backup-root',
+      backupRoot,
+      '--data-root',
+      restoredTarget,
+      '--replaces',
+      team.dataRoot
+    );
     expect(cli.code, cli.output).toBe(0);
 
     const restoredCore = await startCore({ dataRoot: restoredTarget, mode: 'server' });

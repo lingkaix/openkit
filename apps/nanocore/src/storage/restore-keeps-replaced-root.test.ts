@@ -169,28 +169,21 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
 
     // Second restore after new work keeps BOTH replaced roots under distinct names.
     const core = await startCore({ dataRoot, mode: 'server' });
+    const restoredAdmin = await openSession(core, 'administrator', 'sign-in');
     const secondWorkspace = ok(
       await core.call(
         'workspace.create',
         { name: 'Created before second restore' },
-        team.administrator.session
+        restoredAdmin.session
       )
     );
     // Core never reads, changes, or deletes the first kept root during normal operations and backup.
-    const listedBeforeSecond = ok(
-      await core.call('workspace.list', {}, team.administrator.session)
-    );
+    const listedBeforeSecond = ok(await core.call('workspace.list', {}, restoredAdmin.session));
     expect(JSON.stringify(listedBeforeSecond)).not.toContain(afterBackupWorkspaceId);
     const { backupId: postRestoreBackupId } = ok(
-      await core.call('backup.create', {}, team.administrator.session)
+      await core.call('backup.create', {}, restoredAdmin.session)
     );
-    ok(
-      await core.call(
-        'backup.verify',
-        { backupId: postRestoreBackupId },
-        team.administrator.session
-      )
-    );
+    ok(await core.call('backup.verify', { backupId: postRestoreBackupId }, restoredAdmin.session));
     await core.stop();
 
     expect(await digestTree(firstKept.path)).toEqual(beforeSnapshot);
@@ -233,20 +226,39 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
     const localBackup = await copyRoot(backupRoot);
     const emptyTarget = join(dirname(localBackup), 'fresh-target');
 
-    const run = await runRestoreCommand('--backup-root', localBackup, '--data-root', emptyTarget);
+    const run = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      emptyTarget,
+      '--replaces',
+      'none'
+    );
     expect(run.code, run.output).toBe(0);
     const summary = JSON.parse(run.output) as { replacedDataRoot: unknown };
     expect(summary.replacedDataRoot).toBeNull();
     expect(await keptReplacedSiblings(emptyTarget)).toEqual([]);
   });
 
-  it('still completes and keeps the replaced root when the replaced Core database cannot be read', async () => {
+  it('still completes and keeps the replaced root when the replaced Core database cannot be read and backup access is accepted', async () => {
     const dataRoot = await copyRoot(afterBackupRoot);
     const localBackup = await copyRoot(backupRoot);
     await writeFile(join(dataRoot, 'server', 'db', 'core.sqlite'), 'corrupted-bytes-not-sqlite');
     const beforeSnapshot = await digestTree(dataRoot);
 
-    const run = await runRestoreCommand('--backup-root', localBackup, '--data-root', dataRoot);
+    const refused = await runRestoreCommand('--backup-root', localBackup, '--data-root', dataRoot);
+    expect(refused.code).not.toBe(0);
+    const allowMatch = /--allow-backup-access-for\s+([^\s.]+)/.exec(refused.output);
+    expect(allowMatch, refused.output).not.toBeNull();
+
+    const run = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      dataRoot,
+      '--allow-backup-access-for',
+      allowMatch![1]!
+    );
     expect(run.code, run.output).toBe(0);
     const summary = JSON.parse(run.output) as {
       replacedDataRoot: {
@@ -471,7 +483,9 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
       '--backup-root',
       localBackup,
       '--data-root',
-      freshTarget
+      freshTarget,
+      '--replaces',
+      'none'
     );
     expect(goodRun.code, goodRun.output).toBe(0);
     const summary = JSON.parse(goodRun.output) as { replacedDataRoot: unknown };
@@ -591,9 +605,8 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
     fsSync.rmSync(stateCMarker, { force: true });
     expect(existsSync(stateCReplaced)).toBe(true);
     const coreAfterC = await startCore({ dataRoot: stateCRoot, mode: 'server' });
-    const workspacesAfterC = ok(
-      await coreAfterC.call('workspace.list', {}, team.administrator.session)
-    );
+    const adminAfterC = await openSession(coreAfterC, 'administrator', 'sign-in');
+    const workspacesAfterC = ok(await coreAfterC.call('workspace.list', {}, adminAfterC.session));
     expect(JSON.stringify(workspacesAfterC)).toContain(team.workspaceId);
     await coreAfterC.stop();
   });

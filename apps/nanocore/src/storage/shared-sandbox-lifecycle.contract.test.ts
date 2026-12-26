@@ -2289,7 +2289,9 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       '--backup-root',
       backupCopy,
       '--data-root',
-      restoredRoot
+      restoredRoot,
+      '--replaces',
+      'none'
     );
     expect(restoreRes.code, restoreRes.output).toBe(0);
 
@@ -2300,11 +2302,12 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       mode: 'server',
       identified: true,
     });
+    const restoredOwner = await openSession(restoredCore, 'owner');
     const freshThread = ok(
       await restoredCore.call(
         'thread.create',
         { workspaceId, name: 'After Restore', visibility: 'workspace' },
-        owner.session
+        restoredOwner.session
       )
     );
     expect(freshThread.id).toBeTruthy();
@@ -2313,7 +2316,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     const blockedByDrainingArchive = await restoredCore.call(
       'workspace.archive',
       { workspaceId },
-      owner.session
+      restoredOwner.session
     );
     expect(blockedByDrainingArchive.status).toBe(409);
 

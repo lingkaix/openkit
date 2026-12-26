@@ -1612,3 +1612,119 @@ export async function finishConfigApplyOffMain(
     { signal }
   );
 }
+
+/** Read-only snapshot of admitted Server Policy writes and their linked Audit rows for restore. */
+export interface RestoreServerPolicyAdmissionsSnapshot {
+  readonly decisionRows: readonly PermissionDecisionRow[];
+  readonly admittedRevisions: ReadonlySet<string>;
+  readonly policyWriteEffect: PolicyWriteEffect;
+  readonly auditEvents: readonly ReturnType<typeof readAuditEventRowV1>[];
+}
+
+/** Reads admitted Server `policy.write` decisions, write effect, and linked Audits from one Core DB. */
+export function inspectServerPolicyAdmissionsInTx(
+  tx: StorageReadTx
+): RestoreServerPolicyAdmissionsSnapshot {
+  const decisionRows = tx.all<PermissionDecisionRow>(
+    `SELECT ${PERMISSION_DECISION_COLUMNS}
+     FROM permission_decisions
+     WHERE owner_scope = 'server'
+       AND action = 'workspace.configure'
+       AND result = 'allow'
+       AND json_extract(context_summary_json, '$.operation') = 'policy.write'
+     ORDER BY created_at ASC, decision_id ASC`
+  );
+  const admittedRevisions = new Set<string>();
+  const auditRowsById = new Map<string, ReturnType<typeof readAuditEventRowV1>>();
+
+  for (const row of decisionRows) {
+    const decision = readPermissionDecisionRowV1(row);
+    const summary = decision.resourceSummary;
+    const revision =
+      summary && typeof summary === 'object' && 'policyRevision' in summary
+        ? (summary as { policyRevision?: unknown }).policyRevision
+        : undefined;
+    if (typeof revision === 'string' && revision.length > 0) {
+      admittedRevisions.add(revision);
+    }
+    if (row.audit_event_id) {
+      const linked = tx.get<Record<string, unknown>>(
+        'SELECT * FROM audit_events WHERE audit_event_id = ?',
+        row.audit_event_id
+      );
+      if (linked) {
+        const event = readAuditEventRowV1(linked);
+        auditRowsById.set(event.id, event);
+      }
+    }
+    const finishRows = tx.all<Record<string, unknown>>(
+      `SELECT * FROM audit_events
+       WHERE permission_decision_id = ? AND action = 'policy.write'`,
+      row.decision_id
+    );
+    for (const auditRow of finishRows) {
+      const event = readAuditEventRowV1(auditRow);
+      auditRowsById.set(event.id, event);
+    }
+    const { requestId } = decision.contextSummary as { readonly requestId?: unknown };
+    if (typeof requestId === 'string') {
+      const startRows = tx.all<Record<string, unknown>>(
+        `SELECT * FROM audit_events
+         WHERE request_id = ? AND action = 'administration.configuration.apply.start'
+           AND resource = 'policy:server'`,
+        requestId
+      );
+      for (const auditRow of startRows) {
+        const event = readAuditEventRowV1(auditRow);
+        auditRowsById.set(event.id, event);
+      }
+    }
+  }
+
+  return {
+    decisionRows,
+    admittedRevisions,
+    policyWriteEffect: readPolicyWriteEffectInTx(tx, []),
+    auditEvents: [...auditRowsById.values()],
+  };
+}
+
+/** Copies admitted Server `policy.write` decisions and linked Audit records into a staged Core DB. */
+export function reconcileServerPolicyAdmissionsOnRestoreInTx(
+  stagedTx: StorageWriteTx,
+  admissions: RestoreServerPolicyAdmissionsSnapshot
+): void {
+  for (const row of admissions.decisionRows) {
+    stagedTx.run(
+      `INSERT OR IGNORE INTO permission_decisions (
+         decision_id, schema_version, owner_scope, workspace_id,
+         policy_engine_version, policy_snapshot_id, subject_summary_json,
+         action, resource_summary_json, context_summary_json, result,
+         reason_code, enforcement_point, mediation_json,
+         required_approval_kind, approval_id, audit_event_id, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      row.decision_id,
+      row.schema_version,
+      row.owner_scope,
+      row.workspace_id,
+      row.policy_engine_version,
+      row.policy_snapshot_id,
+      row.subject_summary_json,
+      row.action,
+      row.resource_summary_json,
+      row.context_summary_json,
+      row.result,
+      row.reason_code,
+      row.enforcement_point,
+      row.mediation_json,
+      row.required_approval_kind,
+      row.approval_id,
+      row.audit_event_id,
+      row.created_at
+    );
+  }
+  for (const event of admissions.auditEvents) {
+    if (stagedTx.get('SELECT 1 FROM audit_events WHERE audit_event_id = ?', event.id)) continue;
+    appendAuditEvent(stagedTx, event);
+  }
+}

@@ -1190,3 +1190,158 @@ export async function recordNanoHostTransportAuditOffMain(
     summary,
   });
 }
+
+interface NanoHostIdentityRow {
+  readonly identity_id: string;
+  readonly deployment_id: string;
+  readonly status: string;
+  readonly created_at: string;
+  readonly decommissioned_at: string | null;
+}
+
+/** Read-only snapshot of NanoHost enrolments and transport tokens for restore reconciliation. */
+export interface RestoreNanoHostCredentialsSnapshot {
+  readonly identities: readonly NanoHostIdentityRow[];
+  readonly tokens: readonly NanoHostTransportTokenRow[];
+  readonly usableTokenIds: ReadonlySet<string>;
+}
+
+/** Result counts from reconciling NanoHost enrolments and transport tokens during whole-deployment restore. */
+export interface ReconcileNanoHostCredentialsOnRestoreResult {
+  readonly endedHostEnrolments: number;
+  readonly endedHostTokens: number;
+}
+
+/** Reads NanoHost enrolments and transport tokens from one read-only NanoHost database. */
+export function readNanoHostCredentialsForRestoreInTx(
+  tx: StorageReadTx,
+  now: Date
+): RestoreNanoHostCredentialsSnapshot {
+  const identities = tx.all<NanoHostIdentityRow>(
+    `SELECT identity_id, deployment_id, status, created_at, decommissioned_at
+     FROM nanohost_integration_identities`
+  );
+  const tokens = tx.all<NanoHostTransportTokenRow>(
+    `SELECT token_id, token_hash, owner_nanohost_identity_id, token_type, scope, deployment_id,
+            status, issued_at, expires_at, revoked_at, predecessor_token_id,
+            rotation_overlap_expires_at, responsible_server_admin_actor_id,
+            last_used_at, last_used_channel, last_used_source
+     FROM nanohost_transport_tokens`
+  );
+  const usableTokenIds = new Set<string>();
+  for (const row of tokens) {
+    if (
+      row.token_type === NANOHOST_TRANSPORT_TOKEN_TYPE &&
+      row.scope === NANOHOST_TRANSPORT_TOKEN_SCOPE &&
+      isIdentityActiveInTx(tx, row.owner_nanohost_identity_id, row.deployment_id) &&
+      evaluateNanoHostTransportTokenUsability(
+        {
+          expiresAt: row.expires_at,
+          rotationOverlapExpiresAt: row.rotation_overlap_expires_at,
+          status: row.status,
+        },
+        now
+      ).usable
+    ) {
+      usableTokenIds.add(row.token_id);
+    }
+  }
+  return { identities, tokens, usableTokenIds };
+}
+
+/**
+ * Reconciles NanoHost enrolments and transport tokens in a staged NanoHost database against the
+ * replaced NanoHost snapshot. When `replaced` is null (unreadable or `--replaces none`), every
+ * active enrolment is decommissioned and every non-revoked token is revoked (A-FLT-74).
+ */
+export function reconcileNanoHostCredentialsOnRestoreInTx(
+  stagedTx: StorageWriteTx,
+  replaced: RestoreNanoHostCredentialsSnapshot | null,
+  now: Date
+): ReconcileNanoHostCredentialsOnRestoreResult {
+  const nowIso = now.toISOString();
+  if (!replaced) {
+    const endedHostTokens = stagedTx.run(
+      `UPDATE nanohost_transport_tokens
+       SET status = 'revoked', revoked_at = ?
+       WHERE status <> 'revoked'`,
+      nowIso
+    ).changes;
+    const endedHostEnrolments = stagedTx.run(
+      `UPDATE nanohost_integration_identities
+       SET status = 'decommissioned', decommissioned_at = ?
+       WHERE status = 'active'`,
+      nowIso
+    ).changes;
+    return { endedHostEnrolments, endedHostTokens };
+  }
+
+  const stagedSnapshot = readNanoHostCredentialsForRestoreInTx(stagedTx, now);
+  const replacedIdentities = new Map(
+    replaced.identities.map((row) => [`${row.identity_id}\0${row.deployment_id}`, row])
+  );
+  const replacedTokens = new Map(replaced.tokens.map((row) => [row.token_id, row]));
+
+  let endedHostEnrolments = 0;
+  for (const row of stagedSnapshot.identities) {
+    if (row.status !== 'active') continue;
+    const present = replacedIdentities.get(`${row.identity_id}\0${row.deployment_id}`);
+    if (!present || present.status !== 'active') {
+      stagedTx.run(
+        `UPDATE nanohost_integration_identities
+         SET status = 'decommissioned', decommissioned_at = ?
+         WHERE identity_id = ? AND deployment_id = ? AND status = 'active'`,
+        present?.decommissioned_at ?? nowIso,
+        row.identity_id,
+        row.deployment_id
+      );
+      endedHostEnrolments += 1;
+    }
+  }
+
+  let endedHostTokens = 0;
+  for (const row of stagedSnapshot.tokens) {
+    const present = replacedTokens.get(row.token_id);
+    const inForceOnBoth =
+      stagedSnapshot.usableTokenIds.has(row.token_id) &&
+      present !== undefined &&
+      replaced.usableTokenIds.has(present.token_id) &&
+      present.token_hash === row.token_hash &&
+      present.owner_nanohost_identity_id === row.owner_nanohost_identity_id &&
+      present.deployment_id === row.deployment_id &&
+      isIdentityActiveInTx(stagedTx, row.owner_nanohost_identity_id, row.deployment_id);
+
+    if (inForceOnBoth) {
+      stagedTx.run(
+        `UPDATE nanohost_transport_tokens
+         SET status = ?,
+             expires_at = ?,
+             revoked_at = ?,
+             rotation_overlap_expires_at = ?,
+             last_used_at = ?,
+             last_used_channel = ?,
+             last_used_source = ?
+         WHERE token_id = ?`,
+        present.status,
+        present.expires_at,
+        present.revoked_at,
+        present.rotation_overlap_expires_at,
+        present.last_used_at,
+        present.last_used_channel,
+        present.last_used_source,
+        row.token_id
+      );
+    } else if (row.status !== 'revoked') {
+      stagedTx.run(
+        `UPDATE nanohost_transport_tokens
+         SET status = 'revoked', revoked_at = ?
+         WHERE token_id = ?`,
+        present?.revoked_at ?? nowIso,
+        row.token_id
+      );
+      endedHostTokens += 1;
+    }
+  }
+
+  return { endedHostEnrolments, endedHostTokens };
+}
