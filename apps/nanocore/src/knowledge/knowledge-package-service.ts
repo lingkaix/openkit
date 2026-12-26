@@ -26,7 +26,7 @@ import {
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
-import { permitsEntry } from '../policy/operation-authorizer.js';
+import { isCurrentDeploymentAdministrator, permitsEntry } from '../policy/operation-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   FileWorkerError,
@@ -990,6 +990,7 @@ export function registerKnowledgePackageRoutesOffMain(
               actor: context.actor,
               modelRole: context.modelRole,
               principal: `${context.actorRef.kind}:${context.actorRef.id}`,
+              administrator: isCurrentDeploymentAdministrator(admission, context.actor),
               delegated: false,
             });
             const result = await importKnowledgePackageOffMain({

@@ -47,6 +47,7 @@ describe('entryClasses cascade caller & confirmation rules', () => {
           modelRole: null,
           actor: { kind: 'session' },
           principal: 'user:usr_1',
+          administrator: false,
           delegated: false,
         })
       ).toBe(true);
@@ -58,6 +59,7 @@ describe('entryClasses cascade caller & confirmation rules', () => {
           modelRole: null,
           actor: { kind: 'local' },
           principal: 'user:usr_1',
+          administrator: true,
           delegated: false,
         })
       ).toBe(true);
@@ -72,6 +74,7 @@ describe('entryClasses cascade caller & confirmation rules', () => {
             modelRole: null,
             actor: { kind: 'token', tokenScope },
             principal: 'user:usr_1',
+            administrator: tokenScope === 'server-admin',
             delegated: tokenScope === 'server-admin',
           })
         ).toBe(false);
@@ -87,6 +90,7 @@ describe('entryClasses cascade caller & confirmation rules', () => {
             modelRole,
             actor: modelRole === 'other' ? { kind: 'session' } : null,
             principal: 'agent:test',
+            administrator: false,
             delegated: false,
           })
         ).toBe(false);
@@ -105,6 +109,7 @@ describe('entryClasses cascade caller & confirmation rules', () => {
             modelRole,
             actor: modelRole === 'other' ? { kind: 'session' } : null,
             principal: 'agent:test',
+            administrator: false,
             delegated: false,
           })
         ).toBe(false);
@@ -120,6 +125,7 @@ describe('entryClasses cascade caller & confirmation rules', () => {
         modelRole: null,
         actor: { kind: 'token', tokenScope: 'user' },
         principal: 'user:usr_1',
+        administrator: false,
         delegated: false,
       })
     ).toBe(true);

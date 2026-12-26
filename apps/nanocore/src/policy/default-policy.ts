@@ -196,6 +196,7 @@ export interface EntryFacts {
   readonly policyOperation: OperationPolicy;
   readonly input: Readonly<Record<string, unknown>>;
   readonly modelRole: 'coordinator' | 'worker' | 'other' | null;
+  readonly administrator: boolean;
   readonly delegated: boolean;
   readonly actor: PresentedCredential | null;
   readonly principal: string;
@@ -232,7 +233,8 @@ function entryClassRule<const Ops extends readonly ApiOperationId[]>(
   } as const;
 }
 
-const SUPPLY_OPERATION_IDS = [
+export const SUPPLY_OPERATION_IDS = [
+  'runtime.file-delete',
   'vault.provider-api-key-set',
   'administration.connector-stage',
   'administration.connector-select',
@@ -400,11 +402,14 @@ const ENTRY_CLASS_RULES = [
   entryClassRule('owner-entry', ['token.set-delegation'], ['session-or-admin-bearer']),
 ] as const;
 
-/** Operations whose entry-class rules depend on input fields inside `entryClasses`. */
-const CONDITIONAL_ENTRY_CLASS_OPERATION_IDS = [
+export const RUNTIME_FILE_SUPPLY_BY_KIND = [
   'runtime.file-create',
   'runtime.file-update',
-  'runtime.file-delete',
+] as const satisfies readonly ApiOperationId[];
+
+/** Operations whose entry-class rules depend on input fields inside `entryClasses`. */
+const CONDITIONAL_ENTRY_CLASS_OPERATION_IDS = [
+  ...RUNTIME_FILE_SUPPLY_BY_KIND,
   'goal.cancel',
   'goal.card.cancel',
   'token.create',
@@ -553,6 +558,7 @@ export function entryClasses({
   operationId,
   input,
   modelRole,
+  administrator,
   delegated,
   actor,
   ceremony,
@@ -575,12 +581,10 @@ export function entryClasses({
   const classes: [string, boolean][] = [];
   if (operationId !== null) {
     const runtimeSupply =
-      (operationId === 'runtime.file-create' ||
-        operationId === 'runtime.file-update' ||
-        operationId === 'runtime.file-delete') &&
+      RUNTIME_FILE_SUPPLY_BY_KIND.some((id) => id === operationId) &&
       (input.kind === 'gateway' || input.kind === 'provider');
     if (SUPPLY_OPERATIONS.has(operationId) || runtimeSupply)
-      classes.push(['administrator', serverAdmin], ['supply', delegated]);
+      classes.push(['administrator', administrator], ['supply', human || delegatedAdmin]);
     if (IDENTITY_ENTRY_OPERATIONS.has(operationId)) {
       const bootstrapEnrollment =
         operationId === 'nanohost.enroll' &&

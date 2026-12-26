@@ -86,13 +86,17 @@ function authorizeSupply(ctx: StorageReadContext, request: SupplyWrite<Scope>) {
   if (!membership.allowed) return membership;
   const admin = authorizeServerCaller(request.caller);
   const { delegatedCredentialId, sender } = request;
-  if (
-    !admin.allowed ||
-    !delegatedCredentialId ||
-    sender.authentication?.credentialKind !== 'token' ||
-    sender.authentication.credentialId !== delegatedCredentialId
-  )
-    throw new StorageOperationRefusalError('forbidden');
+  const { authentication } = sender;
+  const token =
+    delegatedCredentialId !== null &&
+    authentication?.credentialKind === 'token' &&
+    authentication.credentialId === delegatedCredentialId;
+  const person =
+    delegatedCredentialId === null &&
+    request.caller.kind === 'user' &&
+    sender.actor.kind === 'user' &&
+    (authentication?.credentialKind === 'session' || authentication?.credentialKind === 'local');
+  if (!admin.allowed || !(person || token)) throw new StorageOperationRefusalError('forbidden');
   return admin;
 }
 

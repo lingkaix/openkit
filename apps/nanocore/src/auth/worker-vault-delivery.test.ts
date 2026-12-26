@@ -8,6 +8,7 @@ it('allows a Worker to deliver a binding without taking control of the binding o
     modelRole: 'worker',
     actor: null,
     principal: 'worker',
+    administrator: false,
     delegated: false,
     input: {},
   } as const;
@@ -40,6 +41,7 @@ it('allows a Worker to deliver a binding without taking control of the binding o
         policyOperation,
         actor: { kind: 'token', tokenScope },
         modelRole: null,
+        administrator: tokenScope === 'server-admin',
         delegated: true,
       })
     ).toBe(false);

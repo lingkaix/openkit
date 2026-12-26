@@ -620,6 +620,7 @@ export function permitsNativeEntryInTx(
     actor,
     modelRole: null,
     principal: actor.tokenId ?? actor.userId,
+    administrator: isCurrentDeploymentAdministratorInTx(tx, actor),
     delegated:
       source?.principalRef?.delegation === 'operations' && source.ownerUserId === actor.userId,
     ...(ceremony ? { ceremony } : {}),

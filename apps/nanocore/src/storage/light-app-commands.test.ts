@@ -310,3 +310,74 @@ it('A-PRT-106: a failed receipt after publication is unknown and retry cannot pu
       .get(proposal.requestId)
   ).toBe(0);
 });
+
+it('records the signed-in administrator and checks authority again on replay', async () => {
+  const sessionId = allocateEntityId('auth');
+  const session: AdmittedOperationContext = {
+    ...caller,
+    kind: 'public',
+    actor: { kind: 'session', userId, sessionId },
+    authentication: { credentialKind: 'session', credentialId: sessionId },
+  };
+  const publish = (context: AdmittedOperationContext) =>
+    ops['catalog.light-app-import'](proposal, context);
+  const first = await publish(session);
+  expect(first.revision).toBe(1);
+  expect(await publish(session)).toEqual(first);
+  const row = fixture.workspace
+    .prepare(
+      'SELECT actor_json, authentication_json, delegated_by_json FROM audit_events WHERE request_id=?'
+    )
+    .get(proposal.requestId) as {
+    actor_json: string;
+    authentication_json: string;
+    delegated_by_json: string | null;
+  };
+  expect(JSON.parse(row.actor_json)).toEqual(session.actorRef);
+  expect(JSON.parse(row.authentication_json)).toEqual(session.authentication);
+  expect(row.delegated_by_json).toBeNull();
+
+  await expect(
+    publish({
+      ...session,
+      caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+    })
+  ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+  expect(
+    fixture.workspace
+      .prepare('SELECT count(*) FROM audit_events WHERE request_id=?')
+      .pluck()
+      .get(proposal.requestId)
+  ).toBe(1);
+});
+
+it('requires matching authentication for a Light App catalog write', async () => {
+  const sessionId = allocateEntityId('auth');
+  const actor = { kind: 'session', userId, sessionId } as const;
+  const authentication = { credentialKind: 'session', credentialId: sessionId } as const;
+  const { authentication: token, ...rest } = caller;
+  const publish = (context: AdmittedOperationContext) =>
+    ops['catalog.light-app-import'](proposal, context);
+  await expect(publish({ ...rest, kind: 'public', actor })).rejects.toMatchObject({
+    code: 'forbidden',
+  });
+  await expect(
+    publish({ ...caller, kind: 'public', actor, authentication: token })
+  ).rejects.toMatchObject({ code: 'forbidden' });
+  await expect(publish({ ...caller, authentication })).rejects.toMatchObject({ code: 'forbidden' });
+  await expect(
+    publish({
+      ...caller,
+      authentication: { credentialKind: 'token', credentialId: allocateEntityId('tok') },
+    })
+  ).rejects.toMatchObject({ code: 'forbidden' });
+  await expect(
+    publish({
+      ...caller,
+      kind: 'public',
+      actor,
+      authentication,
+      actorRef: { kind: 'agent', id: 'worker', responsibleUserId: userId },
+    })
+  ).rejects.toMatchObject({ code: 'forbidden' });
+});

@@ -539,7 +539,7 @@ export async function signInStandInOwner(stack: IsolatedWebStack, page: Page): P
   await workspace.waitFor();
 }
 
-/** Browser actions use an owner session. Only the Node client has the delegated supply credential. */
+/** The browser acts as the signed-in administrator. The separate client only reads persisted state. */
 export async function signInWithSupplyOperator(stack: IsolatedWebStack, page: Page) {
   const owner = {
     name: 'Supply owner',
@@ -547,16 +547,30 @@ export async function signInWithSupplyOperator(stack: IsolatedWebStack, page: Pa
     password: randomUUID(),
   };
   const issued = await bootstrapOwner(stack, owner);
-  const operator = createCoreClient({
+  const reader = createCoreClient({
     baseUrl: stack.coreUrl,
     headers: { authorization: `Bearer ${issued.token}` },
   });
-  await operator.operations['token.set-delegation']({ tokenId: issued.tokenId, enabled: true });
   const session = await page.request.post(`${stack.coreUrl}/api/auth/sign-in/email`, {
     data: { email: owner.email, password: owner.password },
   });
   if (!session.ok()) throw new Error(`Fixture owner sign-in failed with HTTP ${session.status()}.`);
-  return operator;
+  const client = createCoreClient({
+    baseUrl: stack.coreUrl,
+    fetch: async (url, init) => {
+      const request = new Request(url, init);
+      const response = await page.request.fetch(request.url, {
+        method: request.method,
+        headers: { ...Object.fromEntries(request.headers), origin: stack.webUrl },
+        ...(request.body ? { data: await request.text() } : {}),
+      });
+      return new Response(await response.body(), {
+        status: response.status(),
+        headers: response.headers(),
+      });
+    },
+  });
+  return { client, reader };
 }
 
 async function bootstrapOwner(stack: IsolatedWebStack, owner: ServerBootstrapOwner) {

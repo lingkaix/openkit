@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { RuntimeConfigFileWriteResponseSchema } from '@openkit/app-api-schemas';
 import { expect, type Page, type Response, test } from '@playwright/test';
 import {
   type IsolatedWebStack,
@@ -41,7 +43,7 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   trackOperations(page, counts);
 
   stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true, withGateway: true });
-  const operator = await signInWithSupplyOperator(stack, page);
+  const { reader } = await signInWithSupplyOperator(stack, page);
   await page.goto(stack.webUrl);
   await expect(page.getByRole('main', { name: 'Workspace' })).toBeVisible();
 
@@ -151,27 +153,26 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   await strategyPicker.click();
   await page.getByRole('listbox').getByRole('option', { name: 'Manual', exact: true }).click();
   await expect(strategyPicker).toContainText('Manual');
+  const prior = await reader.operations['runtime.file-read']({ id: 'gateway.jsonc' });
   const validated = page.waitForResponse(operation('runtime.validate'));
   const updated = page.waitForResponse(operation('runtime.file-update'));
   await dialog.getByRole('button', { name: 'Save routes', exact: true }).click();
   const validateResponse = await validated;
   const updateResponse = await updated;
   expect(validateResponse.status()).toBe(200);
-  expect(updateResponse.status()).toBe(403);
+  expect(updateResponse.status()).toBe(200);
   expect(fileIds(validateResponse)).toEqual(['gateway.jsonc']);
   expect(wroteStrategyManual(updateResponse)).toBe(true);
-  await expect(dialog.getByRole('status').filter({ hasText: 'Persisted revision:' })).toHaveCount(
-    0
-  );
   const update = updateResponse.request().postDataJSON();
-  const prior = await operator.operations['runtime.file-read']({ id: update.id });
   expect(prior.file.revision).toBe(update.expectedRevision);
-  const saved = await operator.operations['runtime.file-update'](update);
+  const saved = RuntimeConfigFileWriteResponseSchema.parse(await updateResponse.json());
   expect(saved.file.revision).toBeTruthy();
   expect(saved.file.revision).not.toBe(prior.file.revision);
-  // The browser lost its editing context on refusal. Reopen the source the operator saved.
-  await page.reload();
-  await reasoning.getByRole('button', { name: 'Edit route', exact: true }).click();
+  const persisted = await reader.operations['runtime.file-read']({ id: update.id });
+  expect(persisted.file.revision).toBe(saved.file.revision);
+  await expect(dialog.getByRole('status').filter({ hasText: 'Persisted revision:' })).toHaveText(
+    `Persisted revision: ${saved.file.revision}`
+  );
   await expect(
     dialog.getByText(
       'Persisting routes does not apply them. Use Reload configuration to apply them.',
@@ -206,15 +207,17 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   const created = page.waitForResponse(operation('runtime.file-create'));
   await page.getByRole('button', { name: 'Create provider profile', exact: true }).click();
   const createResponse = await created;
-  expect(createResponse.status()).toBe(403);
+  expect(createResponse.status()).toBe(200);
   expect(createdLocalProfile(createResponse)).toBe(true);
-  await expect(page.getByText(/Provider persisted revision:/)).toHaveCount(0);
   const create = createResponse.request().postDataJSON();
-  const createdProfile = await operator.operations['runtime.file-create'](create);
+  const createdProfile = RuntimeConfigFileWriteResponseSchema.parse(await createResponse.json());
   expect(createdProfile.file.id).toBe(create.id);
   expect(createdProfile.file.revision).toBeTruthy();
+  await expect(page.getByText(/Provider persisted revision:/)).toContainText(
+    `Provider persisted revision: ${createdProfile.file.revision}`
+  );
   const checkActiveProviders = async () => {
-    const diagnostics = await operator.operations['diagnostics.app']({});
+    const diagnostics = await reader.operations['diagnostics.app']({});
     const profiles = diagnostics.providers.registry.map((profile) => profile.id);
     expect(profiles).toContain('agent-openrouter');
     expect(profiles).not.toContain(LOCAL_PROFILE_ID);
@@ -222,6 +225,9 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   await checkActiveProviders();
   await expect(page.getByRole('region', { name: LOCAL_PROFILE_NAME })).toHaveCount(0);
 
+  const existing = await reader.operations['runtime.file-read']({
+    id: 'providers/agent-openrouter.provider.jsonc',
+  });
   let removalConfirmed = false;
   page.once('dialog', (dialogEvent) => {
     removalConfirmed = dialogEvent
@@ -232,16 +238,18 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   const removed = page.waitForResponse(operation('runtime.file-delete'));
   await seeded.getByRole('button', { name: 'Remove Provider', exact: true }).click();
   const removeResponse = await removed;
-  expect(removeResponse.status()).toBe(403);
+  expect(removeResponse.status()).toBe(204);
   expect(removalConfirmed).toBe(true);
   expect(removedSeededProfile(removeResponse)).toBe(true);
   const remove = removeResponse.request().postDataJSON();
-  const existing = await operator.operations['runtime.file-read']({ id: remove.id });
   expect(existing.file.revision).toBe(remove.expectedRevision);
-  expect(await operator.operations['runtime.file-delete'](remove)).toBeNull();
-  const inventory = await operator.operations['runtime.file-list']({});
+  await expect(seeded.getByText(/Profile removed from persisted configuration/)).toBeVisible();
+  const inventory = await reader.operations['runtime.file-list']({});
   expect(inventory.files.some((file) => file.id === remove.id && file.exists)).toBe(false);
-  expect(inventory.files.some((file) => file.id === create.id && file.exists)).toBe(true);
+  expect(inventory.files.find((file) => file.id === create.id)).toMatchObject({
+    exists: true,
+    revision: createdProfile.file.revision,
+  });
   await checkActiveProviders();
   await expect(reasoning.getByText('Strategy: manual', { exact: true })).toBeVisible();
   await expect(
@@ -252,7 +260,7 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   ).toBeVisible();
 
   expect(counts.validate).toBe(1);
-  expect(counts.update).toBe(0);
+  expect(counts.update).toBe(1);
   expect(counts.reload).toBe(1);
   expect(counts.vault).toBe(0);
   expect(counts.login).toBe(0);
@@ -279,6 +287,43 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   expect(counts.vault).toBe(0);
   expect(counts.login).toBe(0);
   expect(counts.usage).toBe(0);
+});
+
+// A-POL-60: a signed-in person without administrator authority cannot remove a Provider.
+test('only a signed-in administrator can manage supply from the browser', async ({ page }) => {
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true, withGateway: true });
+  const { reader } = await signInWithSupplyOperator(stack, page);
+  const id = 'providers/agent-openrouter.provider.jsonc';
+  const { file } = await reader.operations['runtime.file-read']({ id });
+  expect(file.revision).toBeTruthy();
+
+  await page.context().clearCookies();
+  const signup = await page.request.post(`${stack.coreUrl}/api/auth/sign-up/email`, {
+    headers: { origin: stack.webUrl },
+    data: { name: 'Member', email: `${randomUUID()}@example.test`, password: randomUUID() },
+  });
+  expect(signup.status()).toBe(200);
+  await page.goto(stack.webUrl);
+  await expect(page.getByRole('main', { name: 'Workspace' })).toBeVisible();
+  const status = await page.evaluate(
+    async (input) => {
+      const response = await fetch('/api/app/operations/runtime.file-delete', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-openkit-request-id': crypto.randomUUID(),
+        },
+        body: JSON.stringify(input),
+      });
+      return response.status;
+    },
+    { id, kind: 'provider', expectedRevision: file.revision }
+  );
+  expect(status).toBe(403);
+  const after = await reader.operations['runtime.file-read']({ id });
+  expect(after.file.revision).toBe(file.revision);
+  const active = await reader.operations['diagnostics.app']({});
+  expect(active.providers.registry.some((profile) => profile.id === 'agent-openrouter')).toBe(true);
 });
 
 function trackOperations(

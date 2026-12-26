@@ -20,7 +20,7 @@ const administration = {
   stability: 'release-coupled',
   returnsOneTimeSecret: false,
   successStatus: 200,
-  credentials: ['local-user', 'deployment-administrator'],
+  credentials: ['local-user', 'user-session', 'deployment-administrator'],
   scope: { kind: 'server' },
   target: { kind: 'server', family: 'mcp' },
   policyOperation: 'api.call',

@@ -197,7 +197,7 @@ type Written<T> = Omit<T, 'state' | 'grant' | 'author' | 'authority' | 'authored
  *
  * A case about the administrator's own steps uses the public operations instead.
  */
-async function arrangePolicy(
+export async function arrangePolicy(
   dataRoot: string,
   administratorId: string,
   written: readonly (Omit<Written<Permission>, 'kind'> | Written<Binding>)[],

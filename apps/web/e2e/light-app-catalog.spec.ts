@@ -2,7 +2,7 @@ import {
   LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS,
   OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
-import { createCoreClient, createRequestId } from '@openkit/core-client';
+import { createRequestId } from '@openkit/core-client';
 import { GetLightAppResponseSchema, LightAppSchemaInputSchema } from '@openkit/protocol/retained';
 import { expect, test } from '@playwright/test';
 import {
@@ -24,7 +24,7 @@ test('imports a definition, creates and activates a Light App, then restores its
   page,
 }) => {
   stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true });
-  const operator = await signInWithSupplyOperator(stack, page);
+  const { client } = await signInWithSupplyOperator(stack, page);
   await page.goto(`${stack.webUrl}/settings/workspaces/new`);
   await page.getByRole('textbox', { name: 'Name', exact: true }).fill('Light App recovery');
   const creation = page.waitForResponse(
@@ -39,22 +39,6 @@ test('imports a definition, creates and activates a Light App, then restores its
     await created.json()
   );
   await expect(page.getByRole('heading', { name: 'Needs you', exact: true })).toBeVisible();
-  const client = createCoreClient({
-    baseUrl: stack.coreUrl,
-    // Keep business data operations in the signed-in browser's request context.
-    fetch: async (url, init) => {
-      const request = new Request(url, init);
-      const response = await page.request.fetch(request.url, {
-        method: request.method,
-        headers: Object.fromEntries(request.headers),
-        ...(request.body ? { data: await request.text() } : {}),
-      });
-      return new Response(await response.body(), {
-        status: response.status(),
-        headers: response.headers(),
-      });
-    },
-  });
   const definition = LightAppSchemaInputSchema.parse({
     format: 'openkit.light-app',
     schemaVersion: 1,
@@ -90,7 +74,7 @@ test('imports a definition, creates and activates a Light App, then restores its
   );
   await page.getByRole('button', { name: 'Import definition', exact: true }).click();
   const importedResponse = await importing;
-  expect(importedResponse.status()).toBe(403);
+  expect(importedResponse.status()).toBe(201);
   const importInput = LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS[
     'catalog.light-app-import'
   ].inputSchema.parse({
@@ -107,7 +91,7 @@ test('imports a definition, creates and activates a Light App, then restores its
   expect(importInput.parentDigest).toBeUndefined();
   const imported = LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS[
     'catalog.light-app-import'
-  ].outputSchema.parse(await operator.operations['catalog.light-app-import'](importInput));
+  ].outputSchema.parse(await importedResponse.json());
   await page.reload();
   await page
     .getByRole('button', { name: 'Inspect definition Recovery notes', exact: true })
@@ -156,7 +140,7 @@ test('imports a definition, creates and activates a Light App, then restores its
   );
   await page.getByRole('button', { name: 'Import definition', exact: true }).click();
   const revisionResponse = await revising;
-  expect(revisionResponse.status()).toBe(403);
+  expect(revisionResponse.status()).toBe(201);
   const revisionInput = LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS[
     'catalog.light-app-import'
   ].inputSchema.parse({
@@ -173,7 +157,7 @@ test('imports a definition, creates and activates a Light App, then restores its
   });
   const revision = LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS[
     'catalog.light-app-import'
-  ].outputSchema.parse(await operator.operations['catalog.light-app-import'](revisionInput));
+  ].outputSchema.parse(await revisionResponse.json());
   await page.reload();
   await page
     .getByRole('button', { name: 'Inspect definition Recovery notes', exact: true })

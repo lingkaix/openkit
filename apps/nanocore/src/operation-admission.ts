@@ -672,6 +672,7 @@ async function permitsCaller(
     actor: entry.kind === 'public' ? entry.actor : null,
     modelRole: modelRoleOf(entry),
     principal: `${actorRef.kind}:${actorRef.id}`,
+    administrator: entry.kind === 'public' && isCurrentDeploymentAdministrator(owner, entry.actor),
     delegated: token?.principalRef?.delegation === 'operations',
     ...(id === 'nanohost.enroll' && entry.kind === 'public' && entry.actor.kind === 'token'
       ? { ceremony: await requireReader(owner, 'bootstrapAuthority')(entry.actor) }

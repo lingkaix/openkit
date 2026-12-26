@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { CATALOG_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { createRequestId } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
 import {
@@ -16,11 +17,11 @@ test.afterEach(async () => {
 });
 
 /** Retained inspection preserves exact bytes and leaves selection to an explicit catalog command. */
-test('inspects retained Skill bytes and shows selection only after a delegated change', async ({
+test('a signed-in administrator can manage supply: inspect and select a Skill version', async ({
   page,
 }) => {
   stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true });
-  const client = await signInWithSupplyOperator(stack, page);
+  const { client, reader } = await signInWithSupplyOperator(stack, page);
   await page.goto(`${stack.webUrl}/settings/workspaces/new`);
   await page.getByRole('textbox', { name: 'Name', exact: true }).fill('Skill inspection');
   const creation = page.waitForResponse(
@@ -42,7 +43,7 @@ test('inspects retained Skill bytes and shows selection only after a delegated c
     workspaceId,
     activate: true,
     displayName: 'Browser inspection',
-    expectedRevision: (await client.operations['catalog.read']({ workspaceId })).revision,
+    expectedRevision: (await reader.operations['catalog.read']({ workspaceId })).revision,
     requestId: createRequestId(),
     tree: [
       { kind: 'file', path: 'SKILL.md', contentBase64: Buffer.from(firstText).toString('base64') },
@@ -89,11 +90,11 @@ test('inspects retained Skill bytes and shows selection only after a delegated c
     })
     .click();
   await expect(page.getByText('Changed: SKILL.md', { exact: true })).toBeVisible();
-  expect(
-    (await client.operations['catalog.read']({ workspaceId })).skills.find(
-      (skill) => skill.id === first.entry.id
-    )?.currentDigest
-  ).toBe(first.version.digest);
+  const unchanged = await reader.operations['catalog.read']({ workspaceId });
+  expect(unchanged.revision).toBe(second.revision);
+  expect(unchanged.skills.find((entry) => entry.id === first.entry.id)?.currentDigest).toBe(
+    first.version.digest
+  );
 
   const selection = page.waitForResponse(
     (response) =>
@@ -103,28 +104,27 @@ test('inspects retained Skill bytes and shows selection only after a delegated c
   await page
     .getByRole('button', { name: `Use ${second.version.digest.slice(7, 15)}`, exact: true })
     .click();
-  expect((await selection).status()).toBe(403);
-  const unchanged = await client.operations['catalog.read']({ workspaceId });
-  expect(unchanged.revision).toBe(second.revision);
-  expect(unchanged.skills.find((entry) => entry.id === first.entry.id)?.currentDigest).toBe(
-    first.version.digest
-  );
-  await client.operations['catalog.skill-select']({
+  const selected = await selection;
+  expect(selected.status()).toBe(200);
+  expect(selected.request().postDataJSON()).toMatchObject({
     workspaceId,
     skillId: first.entry.id,
     digest: second.version.digest,
     expectedCurrentDigest: first.version.digest,
     expectedRevision: second.revision,
-    requestId: createRequestId(),
   });
+  const { revision } = CATALOG_OPERATION_DEFINITIONS['catalog.skill-select'].outputSchema.parse(
+    await selected.json()
+  );
+  expect(revision).toBeGreaterThan(second.revision);
   await page.reload();
   await page.getByRole('button', { name: 'Inspect Skill history', exact: true }).click();
   await expect(
     page.getByRole('button', { name: `Current ${second.version.digest.slice(7, 15)}`, exact: true })
   ).toBeDisabled();
-  expect(
-    (await client.operations['catalog.read']({ workspaceId })).skills.find(
-      (skill) => skill.id === first.entry.id
-    )?.currentDigest
-  ).toBe(second.version.digest);
+  const persisted = await reader.operations['catalog.read']({ workspaceId });
+  expect(persisted.revision).toBe(revision);
+  expect(persisted.skills.find((entry) => entry.id === first.entry.id)?.currentDigest).toBe(
+    second.version.digest
+  );
 });

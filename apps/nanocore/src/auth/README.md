@@ -24,7 +24,7 @@ This directory finds out who calls, and whether that caller may do what they ask
 | `workspace` | the listed ones | yes | yes |
 | `workspace-readonly` | the listed ones | no | yes |
 
-A Token never does more than its person may do now, and every issuer before it must still be valid. An administrator Token counts as an agent, also when a person owns it: it cannot answer an approval, and it can manage supply only after the server owner allowed that with `token.set-delegation`. A session of a person can manage people and Tokens, and cannot install supply.
+A Token never does more than its person may do now, and every issuer before it must still be valid. An administrator Token counts as an agent, also when a person owns it: it cannot answer an approval, and it can manage supply only after the server owner allowed that with `token.set-delegation`. A signed-in administrator can manage people, Tokens and supply directly. In local mode the local user is the administrator.
 
 ## What a caller may do
 

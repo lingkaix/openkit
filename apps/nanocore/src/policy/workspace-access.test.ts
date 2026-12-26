@@ -790,6 +790,7 @@ function registerServerAccessTests() {
             policyOperation: definition.policyOperation,
             input: {},
             modelRole: null,
+            administrator: false,
             delegated: false,
             actor: { kind: 'session' },
             principal: 'user:test',
@@ -808,6 +809,7 @@ function registerServerAccessTests() {
         policyOperation: OPERATION_DEFINITIONS[operationId].policyOperation,
         input: {},
         modelRole: null,
+        administrator: true,
         delegated: true,
         principal: 'user:admin',
       };
@@ -840,6 +842,7 @@ function registerServerAccessTests() {
         policyOperation: OPERATION_DEFINITIONS[operationId].policyOperation,
         input: {},
         modelRole: null,
+        administrator: true,
         delegated: true,
         principal: 'user:owner',
       };
@@ -862,6 +865,7 @@ function registerServerAccessTests() {
         operationId: 'workspace.backup-remove' as const,
         policyOperation: OPERATION_DEFINITIONS['workspace.backup-remove'].policyOperation,
         input: {},
+        administrator: true,
         delegated: false,
         principal: 'user:admin',
       };
