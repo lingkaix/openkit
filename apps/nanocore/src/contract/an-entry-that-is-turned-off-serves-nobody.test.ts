@@ -10,8 +10,9 @@ import {
   openSession,
   type Person,
   startCore,
+  WEB_ORIGIN,
 } from '../test-support/core-process.js';
-import { connection, registerClient } from '../test-support/mcp-sign-in.js';
+import { configureSignIn, connection, registerClient } from '../test-support/mcp-sign-in.js';
 import {
   type ModelProvider,
   proposePolicy,
@@ -67,6 +68,7 @@ beforeAll(async () => {
   seed = await seedWorkers(provider);
   // What a person cannot make any more when the entries are off.
   const { dataRoot, owner: seeded, workspaceId } = seed.team;
+  await configureSignIn(dataRoot, WEB_ORIGIN);
   const before = await startCore({ dataRoot, mode: 'server' });
   const owner = await openSession(before, 'owner');
   administrator = await openSession(before, 'administrator');
