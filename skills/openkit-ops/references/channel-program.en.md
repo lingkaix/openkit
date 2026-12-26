@@ -135,7 +135,9 @@ The examples belong together: one session, from its start to its end.
 
 - `report` is a whole number that is higher for each new report of the session, beginning with 1.
 - Report `ready` with the account after each start, as soon as the platform works. `account.id` has at most 256 characters and never changes for the same account.
-- `status` is optional. But a connection that has named its account once must name it in each session. Before that, OpenKit hands out nothing and answers `later` to a message.
+- A connection that has never named its account can use `message` and `next` directly after `initialize`, without any `status`.
+- A connection that has named its account once must name it again in each session, with `ready`. Until then `next` answers with `null` and `message` with the error `later`.
+- So `ready` before the first `message` and the first `next` is always right. It is also the only way in which OpenKit sees by itself that the account has changed.
 
 When the platform does not work, say so once a minute, each time with a higher `report`, and do not ask for messages meanwhile. They then wait in OpenKit and not in your program. The text is shown in the App: use a fixed sentence without secrets and without words of a person.
 
@@ -264,6 +266,7 @@ Then report the result with the next question. `after` is the number of the mess
 | `unknown` | Perhaps it went out, for example because the connection broke after the request | It shows this to the person and never sends the message again |
 
 - **Send each number once.** Never repeat a message by yourself, also not after an error. If you are not certain that nothing went out, the result is `unknown`.
+- Decide by what the answer of the platform means, not by its HTTP status alone. Some platforms answer with status 200 and say inside that they refused the message.
 - `outcome.text` is `null` or a short reason for the person. OpenKit shows the first 500 characters.
 - At the start `after` is 0 and `outcome` is `null`. Later, both stay as they are until the next message is finished.
 - Numbers grow, but there can be gaps.
@@ -425,6 +428,8 @@ The program says who wrote a message. So whoever runs it, or has its key, can wr
 ## A Complete Example
 
 This program connects a bot of Telegram. It needs Node.js 24 or newer and no other package. Save it as `telegram.mjs`.
+
+It is also the form for every other platform. The parts "OpenKit", "One session" and "Sessions" follow the rules of this page and stay the same, with three exceptions: the name of the program and its `textLimit` in `start`, and the functions `ask` and `receive`. These, and the part "Telegram", belong to the platform. [For another platform](#for-another-platform) says what to put there.
 
 It was tested against imitations of Telegram and of the OpenKit address, not against Telegram itself.
 
@@ -735,7 +740,9 @@ node --env-file=telegram.env telegram.mjs
 
 End it with Ctrl+C or `SIGTERM`: it finishes the open message and reports `stopped`. To replace a copy that still works, add `--take-over` once.
 
-**For another platform,** keep the parts "OpenKit", "One session" and "Sessions", and replace the part "Telegram" and the function `ask`:
+### For Another Platform
+
+Replace what belongs to the platform and keep the rest. In `receive`, keep how it treats an error of `message`. You need answers to four questions:
 
 - **Who am I:** the ID and the name of the account, asked at each start.
 - **What came in:** how you get messages, and how you confirm one after OpenKit has answered. Telegram takes an `offset` for this. A platform that pushes messages over an open connection often has no confirmation. Then keep a message until OpenKit has answered, and ask the platform after a new start for what came meanwhile, if it can tell.
