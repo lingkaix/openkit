@@ -472,7 +472,10 @@ describe('the Coordinator of a Goal', () => {
         const planning = planFirst(view);
         if (planning) return planning;
         const [task] = view.results;
-        if (!task) return dispatchFor(view.record, 'Write the guide.');
+        if (!task)
+          return given.length < 2
+            ? dispatchFor(view.record, 'Write the guide.')
+            : { text: 'Given.' };
         given.push(task);
         // Core stops while the Coordinator still works with the answer.
         return given.length === 1 ? { text: 'Given', hold: true as const } : { text: 'Given.' };
