@@ -46,7 +46,7 @@ export const vaultUseRecords = sqliteTable(
     auditEventId: text('audit_event_id'),
     /** ISO timestamp when use was attempted. */
     usedAt: text('used_at').notNull(),
-    /** ISO timestamp when emergency withdrawal requested stopping this holder; cleared once stop is proved. */
+    /** ISO timestamp when emergency withdrawal requested stopping this holder; preserved when holder_ended_at is proved. */
     stopRequestedAt: text('stop_requested_at'),
     consumerWorkspaceId: text('consumer_workspace_id'),
     shareId: text('share_id'),
@@ -82,6 +82,6 @@ export const vaultUseRecords = sqliteTable(
     index('vault_use_records_actor_idx').on(table.launchId, table.capabilityCallId),
     index('vault_use_records_open_stop_wish_idx')
       .on(table.launchId)
-      .where(sql`${table.stopRequestedAt} IS NOT NULL`),
+      .where(sql`${table.stopRequestedAt} IS NOT NULL AND ${table.holderEndedAt} IS NULL`),
   ]
 );

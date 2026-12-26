@@ -584,10 +584,10 @@ describe('durable emergency withdrawal stop wishes', () => {
         .run(new Date().toISOString(), useId, launchId);
       expect(updated.changes).toBeGreaterThan(0);
 
-      // Verify both stop-wish queries use the partial index on the real migrated Workspace DB.
+      // Verify both open stop-wish queries use the partial index on the real migrated Workspace DB.
       const listPlan = wsDb
         .prepare(
-          'EXPLAIN QUERY PLAN SELECT * FROM vault_use_records WHERE stop_requested_at IS NOT NULL ORDER BY used_at ASC, use_id ASC'
+          'EXPLAIN QUERY PLAN SELECT * FROM vault_use_records WHERE stop_requested_at IS NOT NULL AND holder_ended_at IS NULL ORDER BY used_at ASC, use_id ASC'
         )
         .all() as { detail: string }[];
       expect(
@@ -595,7 +595,7 @@ describe('durable emergency withdrawal stop wishes', () => {
       ).toBe(true);
       const deliveryPlan = wsDb
         .prepare(
-          'EXPLAIN QUERY PLAN SELECT * FROM vault_use_records WHERE launch_id = ? AND stop_requested_at IS NOT NULL ORDER BY used_at ASC, use_id ASC'
+          'EXPLAIN QUERY PLAN SELECT * FROM vault_use_records WHERE launch_id = ? AND stop_requested_at IS NOT NULL AND holder_ended_at IS NULL ORDER BY used_at ASC, use_id ASC'
         )
         .all(launchId) as { detail: string }[];
       expect(

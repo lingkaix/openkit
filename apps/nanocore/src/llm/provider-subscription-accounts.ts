@@ -2276,9 +2276,11 @@ export class ProviderSubscriptionAccountManager {
       });
     } catch (error) {
       if (error instanceof VaultClaimError) {
-        throw (
-          error.toBackendError() ??
-          new VaultBackendError('backend-unavailable', error.message, { cause: error })
+        const mapped = error.toBackendError();
+        throw new VaultBackendError(
+          mapped?.code ?? 'backend-unavailable',
+          mapped?.message ?? error.message,
+          { cause: error }
         );
       }
       throw error;

@@ -3,20 +3,14 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { OpenAICompatibleProviderError } from '../llm/openai-compatible-client.js';
 import { createVaultProviderCredentialResolver } from '../providers/vault-credential-resolver.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
-import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   encodeHolderEndProof,
   isHolderEndProofKnown,
   type ProgramHolderPlace,
   parseHolderEndProof,
   type WorkerHolderPlace,
-} from './program-place.js';
-import { VaultBackendError } from './vault-backend.js';
+} from '../vault/program-place.js';
+import { VaultBackendError } from '../vault/vault-backend.js';
 import {
   claimVaultValue,
   closeProgramHoldersByPlaceOffMain,
@@ -26,7 +20,7 @@ import {
   recordVaultUseDeliveredOffMain,
   resetLegacyHolderBackfillCacheForTest,
   VaultClaimError,
-} from './vault-claim.js';
+} from '../vault/vault-claim.js';
 import {
   advanceVaultReferenceOffMain,
   clearStopRequestedUsesOffMain,
@@ -42,8 +36,11 @@ import {
   listVaultUseRecordsOffMain,
   markUseIdsStopRequestedOffMain,
   revokeVaultReferenceOffMain,
-} from './vault-storage.js';
-import { createVaultUnlockState } from './vault-unlock-state.js';
+} from '../vault/vault-storage.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { userTarget, workspaceTarget } from './workspace-target.js';
 
 const ADMIN_ACTOR = {
   kind: 'user' as const,

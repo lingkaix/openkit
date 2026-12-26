@@ -2,21 +2,15 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { disableCanonicalUserOffMain } from '../auth/identity-storage.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
 import {
   type ConnectionSecretEndingNotice,
   createVaultConnectionSecretsPort,
   listOpenConnectionProgramHoldersOffMain,
   type ManagedVaultConnectionSecretsPort,
-} from './connection-secrets.js';
-import { findCredentialHolders } from './credential-holders.js';
-import type { ProgramHolderPlace } from './program-place.js';
-import { claimVaultValue } from './vault-claim.js';
+} from '../vault/connection-secrets.js';
+import { findCredentialHolders } from '../vault/credential-holders.js';
+import type { ProgramHolderPlace } from '../vault/program-place.js';
+import { claimVaultValue } from '../vault/vault-claim.js';
 import {
   createVaultGrantOffMain,
   createVaultReferenceOffMain,
@@ -24,8 +18,11 @@ import {
   listVaultUseRecordsOffMain,
   revokeVaultReferenceOffMain,
   sealWorkspaceVaultOffMain,
-} from './vault-storage.js';
-import { createVaultUnlockState } from './vault-unlock-state.js';
+} from '../vault/vault-storage.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const ADMIN_ACTOR = {
   kind: 'user' as const,

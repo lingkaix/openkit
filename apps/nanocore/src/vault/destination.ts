@@ -72,8 +72,8 @@ export function normalizeExactOrigin(raw: string): string {
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
-  } catch {
-    throw new Error(`Invalid destination origin "${trimmed}".`);
+  } catch (cause) {
+    throw new Error(`Invalid destination origin "${trimmed}".`, { cause });
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Destination origin must use http or https.');
@@ -99,8 +99,8 @@ export function originOfEndpoint(endpoint: string): string {
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
-  } catch {
-    throw new Error(`Invalid endpoint URL "${trimmed}".`);
+  } catch (cause) {
+    throw new Error(`Invalid endpoint URL "${trimmed}".`, { cause });
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Endpoint URL must use http or https.');
@@ -232,8 +232,13 @@ export class VaultGrantLimitError extends Error {
   public readonly status: 400 | 409;
   public readonly code: string;
 
-  public constructor(code: string, message: string, status: 400 | 409 = 400) {
-    super(message);
+  public constructor(
+    code: string,
+    message: string,
+    status: 400 | 409 = 400,
+    options?: ErrorOptions
+  ) {
+    super(message, options);
     this.name = 'VaultGrantLimitError';
     this.code = code;
     this.status = status;
@@ -272,11 +277,12 @@ export function validateGrantFieldAndDestination(input: {
       vaultReferenceFieldsOf(reference),
       input.field ?? null
     );
-  } catch (error) {
+  } catch (cause) {
     throw new VaultGrantLimitError(
       'invalid_request',
-      error instanceof Error ? error.message : 'Vault field selection is invalid.',
-      400
+      cause instanceof Error ? cause.message : 'Vault field selection is invalid.',
+      400,
+      { cause }
     );
   }
   if (!isKnownVaultFieldType(resolvedField.type)) {
@@ -304,22 +310,24 @@ export function validateGrantFieldAndDestination(input: {
     let origin: string;
     try {
       origin = originOfEndpoint(input.actionMcpEndpoint);
-    } catch (error) {
+    } catch (cause) {
       throw new VaultGrantLimitError(
         'invalid_request',
-        error instanceof Error ? error.message : 'Action MCP endpoint is invalid.',
-        400
+        cause instanceof Error ? cause.message : 'Action MCP endpoint is invalid.',
+        400,
+        { cause }
       );
     }
     if (input.destination != null) {
       let normalizedInput: string;
       try {
         normalizedInput = normalizeExactOrigin(input.destination);
-      } catch (error) {
+      } catch (cause) {
         throw new VaultGrantLimitError(
           'invalid_request',
-          error instanceof Error ? error.message : 'Grant destination is invalid.',
-          400
+          cause instanceof Error ? cause.message : 'Grant destination is invalid.',
+          400,
+          { cause }
         );
       }
       if (normalizedInput !== origin) {
@@ -355,11 +363,12 @@ export function validateGrantFieldAndDestination(input: {
     let origin: string;
     try {
       origin = normalizeExactOrigin(input.destination);
-    } catch (error) {
+    } catch (cause) {
       throw new VaultGrantLimitError(
         'invalid_request',
-        error instanceof Error ? error.message : 'Grant destination origin is invalid.',
-        400
+        cause instanceof Error ? cause.message : 'Grant destination origin is invalid.',
+        400,
+        { cause }
       );
     }
     if (itemDestinations !== null && !isDestinationAllowedByItem(itemDestinations, origin)) {
