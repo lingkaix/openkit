@@ -203,8 +203,12 @@ it('gives the new key to a member who still has the right after a change of the 
 
 it('makes no key for a member whose stay in the Workspace cannot be proved', async () => {
   const { manage, invoke } = setup(shared());
-  fixture.workspace.prepare("UPDATE workspace_members SET membership_id = ''").run();
   const { owner } = shared();
+  const owners = async () => (await invoke('channel.list', {}, as)).connectionOwners;
+  expect(await owners()).toContainEqual(owner);
+  fixture.workspace.prepare("UPDATE workspace_members SET membership_id = ''").run();
+  // The list offers only the owners for which Add gives a key.
+  expect(await owners()).toEqual([{ kind: 'user', id: MEMBER }]);
   const added = { name: 'Bridge', owner, program: 'own', settings: {} };
   for (const refused of [
     invoke('channel.connection-update', { id, change: { kind: 'key' } }, as),
@@ -213,6 +217,25 @@ it('makes no key for a member whose stay in the Workspace cannot be proved', asy
     await expect(refused).rejects.toMatchObject({ status: 400, message: /made no key/u });
   const calls = manage.mock.calls.map(([op]) => op);
   expect(calls.filter((op) => op.startsWith('connection-'))).toEqual([]);
+});
+
+it('never shows the new end of a Channel with the Token of the earlier end', async () => {
+  const { list, renew, move, during } = setup();
+  await renew();
+  const expired = '2024-01-01T00:00:00.000Z';
+  fixture.core.prepare('UPDATE openkit_access_tokens SET expires_at = ?').run(expired);
+  expect(await list()).toMatchObject({ state: 'paused', expiresAt: expired });
+  // The list has read the Token of the earlier end when the change comes.
+  let isMoved = false;
+  during('list', async () => {
+    if (isMoved) return;
+    isMoved = true;
+    await move();
+  });
+  const seen = await list();
+  expect(isMoved).toBe(true);
+  expect(seen).toMatchObject({ state: 'open', problem: null });
+  expect(seen).toEqual(await list());
 });
 
 it('answers a list with the rights that hold after everything was read', async () => {

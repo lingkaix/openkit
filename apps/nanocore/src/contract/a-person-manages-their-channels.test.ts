@@ -387,8 +387,12 @@ describe('a person who has left', () => {
     ok(await core.call('workspace.ownership-transfer', transfer, owner.session));
     // Another role is not another stay.
     expect((await channelOf(core, member, id))?.problem).toBeNull();
+    const seen = async () => (await list(core, member)).connections;
+    expect(await seen()).toMatchObject([{ ready: true, problem: null }]);
     await removeMember(core, workspaceId, member, owner);
     expect((await channelOf(core, member, id))?.problem).toBe(NEEDS_KEY);
+    // The program still runs, but it cannot take a code.
+    expect(await seen()).toMatchObject([{ ready: false, input: true, problem: NEEDS_KEY }]);
     return { core, shared, id };
   }
 
@@ -416,6 +420,7 @@ describe('a person who has left', () => {
     const key = await newKey(core, member, shared.id);
     const program = await startProgram(core, key, { replaces: shared.program.session });
     expect(await channelOf(core, member, id)).toMatchObject({ state: 'open', problem: null });
+    expect((await list(core, member)).connections).toMatchObject([{ ready: true, problem: null }]);
 
     await joinWorkspace(core, workspaceId, member, owner);
     expect(await channelOf(core, member, id)).toMatchObject({ state: 'open', problem: null });

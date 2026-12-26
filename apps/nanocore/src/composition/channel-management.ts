@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { OperationOutput } from '@openkit/app-api-schemas';
 import type { Channel, Connection, Manage, ManagementCalls } from '@openkit/channels';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
@@ -216,10 +217,9 @@ export function createChannelManagementModule(
   /** Reads the records and, after them, what the person may do with them now. */
   async function withRights<T>(
     context: AdmittedOperationContext,
-    use: (rights: ReturnType<typeof rightsOf>) => Promise<T> | T,
-    known?: Records
+    use: (rights: ReturnType<typeof rightsOf>) => Promise<T> | T
   ): Promise<T> {
-    const records = known ?? (await ask('configuration', null));
+    const records = await ask('configuration', null);
     const actor = publicOperationActor(context);
     const authority = workspaceAuthority(admission, actor);
     const holders = records.connections.flatMap(({ owner, by }) =>
@@ -284,6 +284,15 @@ export function createChannelManagementModule(
     /** Who gets the key of a Workspace connection must be one of its members. */
     const mayHoldKey = (owner: Owner) =>
       mayManage(owner) && (owner.kind !== 'workspace' || readable.has(owner.id));
+    /** Names the stay in the Workspace for which this person gets a key, or says why there is none. */
+    function holderOf(owner: Owner): Pick<Connection, 'by' | 'membership'> | OperationError {
+      if (!mayHoldKey(owner)) return denied();
+      if (owner.kind !== 'workspace') return { by: userId };
+      const membership = currentMembershipId(admission, owner.id, userId);
+      // Such a key could never work, so nothing is stored and an earlier key stays as it is.
+      return membership ? { by: userId, membership } : invalid(NO_STAY);
+    }
+
     const accessTo = ({ owner }: Connection): 'manage' | 'use' | null => {
       if (mayManage(owner)) return 'manage';
       if (owner.kind === 'server') return 'use';
@@ -307,16 +316,12 @@ export function createChannelManagementModule(
           { kind: 'user', id: userId } as const,
           ...[...readable].map((id) => ({ kind: 'workspace', id }) as const),
           { kind: 'server' } as const,
-        ].filter((owner) => actor.kind !== 'token' && mayHoldKey(owner)),
+        ].filter((owner) => actor.kind !== 'token' && !(holderOf(owner) instanceof OperationError)),
 
-      /** Names the stay in the Workspace for which this person gets the key. */
       keyHolder(owner: Owner): Pick<Connection, 'by' | 'membership'> {
-        if (!mayHoldKey(owner)) throw denied();
-        if (owner.kind !== 'workspace') return { by: userId };
-        const membership = currentMembershipId(admission, owner.id, userId);
-        // Such a key could never work, so nothing is stored and an earlier key stays as it is.
-        if (!membership) throw invalid(NO_STAY);
-        return { by: userId, membership };
+        const holder = holderOf(owner);
+        if (holder instanceof OperationError) throw holder;
+        return holder;
       },
 
       /** A connection of somebody else does not exist for this person. */
@@ -363,7 +368,8 @@ export function createChannelManagementModule(
 
   /**
    * Lists for one person: first every fact, then the rights of that moment, and then the answer
-   * without another wait. `isUnfinished` can also mean that another change runs at this moment.
+   * without another wait. The records are read before and after the Tokens. If they differ, the
+   * facts can belong to different ends. `isUnfinished` then asks for a read between the changes.
    */
   async function read(
     context: AdmittedOperationContext
@@ -384,49 +390,46 @@ export function createChannelManagementModule(
       )
     );
     const listed = await ask('list', { user: userId });
-    return withRights(
-      context,
-      (rights) => {
-        let isUnfinished = false;
-        const connections = listed.connections.flatMap(
-          ({ account, problem, lastRequestAt, ...shown }) => {
-            const connection = records.connections.find(({ id }) => id === shown.id);
-            const access = connection && rights.accessTo(connection);
-            if (!access) return [];
-            const canManage = access === 'manage';
-            const seen = hasOwner(connection) ? problem : NEEDS_KEY;
-            const forManager = { account, problem: seen, lastRequestAt };
-            return [
-              {
-                ...{ ...shown, canManage },
-                ...(canManage ? forManager : { account: null, problem: null, lastRequestAt: null }),
-              },
-            ];
-          }
-        );
-        const channels = listed.channels.flatMap((shown) => {
-          const connection = records.connections.find(({ id }) => id === shown.connection);
-          const token = authority.get(shown.id);
-          // The record changed while Core read the Tokens.
-          if (!connection || !token !== (shown.state === 'waiting')) isUnfinished = true;
-          if (!connection) return [];
-          if (token?.problem === UNFINISHED) isUnfinished = true;
-          const problem =
-            token?.problem ??
-            rights.insideProblem(shown.inside) ??
-            rights.connectionProblem(connection);
-          // Without a Token the Channel cannot act, whatever its record says.
-          const state = shown.state === 'open' && !token?.isUsable ? 'paused' : shown.state;
-          return [{ ...shown, state, expiresAt: token?.expiresAt ?? shown.expiresAt, problem }];
-        });
-        const connectionOwners = rights.connectionOwners();
-        return {
-          inventory: { channels, connections, connectionOwners, programs: PROGRAMS },
-          isUnfinished,
-        };
-      },
-      records
-    );
+    return withRights(context, (rights) => {
+      const { connections: known } = rights.records;
+      let isUnfinished = !isDeepStrictEqual(records, rights.records);
+      const connections = listed.connections.flatMap(
+        ({ account, problem, lastRequestAt, ...shown }) => {
+          const connection = known.find(({ id }) => id === shown.id);
+          const access = connection && rights.accessTo(connection);
+          if (!access) return [];
+          const canManage = access === 'manage';
+          // A program can still run with the key of a member who has left. It cannot take a code.
+          const hasHolder = hasOwner(connection);
+          const seen = hasHolder ? problem : NEEDS_KEY;
+          const forManager = { account, problem: seen, lastRequestAt };
+          return [
+            {
+              ...{ ...shown, ready: shown.ready && hasHolder, canManage },
+              ...(canManage ? forManager : { account: null, problem: null, lastRequestAt: null }),
+            },
+          ];
+        }
+      );
+      const channels = listed.channels.flatMap((shown) => {
+        const connection = known.find(({ id }) => id === shown.connection);
+        if (!connection) return [];
+        const token = shown.state === 'waiting' ? undefined : authority.get(shown.id);
+        if (token?.problem === UNFINISHED) isUnfinished = true;
+        const problem =
+          token?.problem ??
+          rights.insideProblem(shown.inside) ??
+          rights.connectionProblem(connection);
+        // Without a Token the Channel cannot act, whatever its record says.
+        const state = shown.state === 'open' && !token?.isUsable ? 'paused' : shown.state;
+        return [{ ...shown, state, expiresAt: token?.expiresAt ?? shown.expiresAt, problem }];
+      });
+      const connectionOwners = rights.connectionOwners();
+      return {
+        inventory: { channels, connections, connectionOwners, programs: PROGRAMS },
+        isUnfinished,
+      };
+    });
   }
 
   async function channelView(context: AdmittedOperationContext, id: string) {
