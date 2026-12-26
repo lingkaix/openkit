@@ -217,6 +217,11 @@ export const KnowledgeRetrievalTraceSchema = RetrievalSelectionMetadataSchema.ex
   selected: z.array(
     KnowledgeRetrievalCandidateSchema.omit({ score: true }).extend({
       reference: GivenKnowledgePageReferenceSchema,
+      /**
+       * Omitted when the page was delivered in full; `'navigation-overview'` when only its
+       * Assistant navigation-overview entry was shown. Unknown values fail closed.
+       */
+      delivery: z.literal('navigation-overview').optional(),
     })
   ),
   excluded: z.array(KnowledgeRetrievalExclusionSchema),

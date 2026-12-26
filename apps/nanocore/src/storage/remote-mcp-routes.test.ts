@@ -229,7 +229,9 @@ describe('an outside agent of a person', () => {
     const chatSection = guide.match(/## Talk in a Chat\s+([\s\S]*?)(?=\n## |$)/)?.[1] ?? '';
     expect(chatSection.length).toBeGreaterThan(0);
     const liveChatOutcomes = new Set(['answered', 'clarification-needed', 'accepted']);
-    const namedOutcomes = [...chatSection.matchAll(/"([a-z-]+)"/g)].map(([, value]) => value);
+    const namedOutcomes = [...chatSection.matchAll(/"([a-z-]+)"/g)]
+      .map(([, value]) => value)
+      .filter((value): value is string => value !== undefined);
     expect(namedOutcomes.length).toBeGreaterThan(0);
     for (const outcome of namedOutcomes) {
       expect(

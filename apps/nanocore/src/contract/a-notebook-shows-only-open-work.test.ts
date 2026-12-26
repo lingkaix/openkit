@@ -361,7 +361,7 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
         { proposalId: proposal.proposalId },
         team.member
       );
-      const decided = [];
+      const decided: Reply[] = [];
       for (const decision of ['accepted', 'rejected', 'deferred'] as const)
         decided.push(await notebook.decide(proposal, decision, team.member));
       return [shown, ...decided].map((reply) => ({

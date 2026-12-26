@@ -808,7 +808,7 @@ describe('knowledge package off-Main export and import', () => {
     tarPack.entry({ name: 'manifest.json' }, '{}');
     tarPack.finalize();
     for await (const chunk of tarPack) {
-      validTarChunks.push(Buffer.from(chunk));
+      validTarChunks.push(Buffer.from(chunk as Uint8Array));
     }
     const enospc = Object.assign(new Error('No space left on device'), {
       code: 'ENOSPC',
@@ -896,7 +896,7 @@ describe('knowledge package off-Main export and import', () => {
     noManifestPack.entry({ name: 'pages/index.md' }, '# Orphan');
     noManifestPack.finalize();
     for await (const chunk of noManifestPack) {
-      noManifestChunks.push(Buffer.from(chunk));
+      noManifestChunks.push(Buffer.from(chunk as Uint8Array));
     }
     const noManifestRes = await app.request(
       new Request(url, {
@@ -947,7 +947,7 @@ describe('knowledge package off-Main export and import', () => {
     tarPack.finalize();
     const chunks: Buffer[] = [];
     for await (const chunk of tarPack) {
-      chunks.push(Buffer.from(chunk));
+      chunks.push(Buffer.from(chunk as Uint8Array));
     }
     const res = await app.request(
       new Request(url, {

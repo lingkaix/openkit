@@ -17,6 +17,11 @@ import {
   TextField,
 } from '../../primitives';
 import { useWorkspaceStore } from '../workspace-store';
+import {
+  type ChangePasswordIdentityState,
+  ChangePasswordSection,
+  useChangePasswordController,
+} from './ChangePasswordSection';
 import { useMyWorkspaceInvitations } from './data';
 import { InvitationsPanel } from './InvitationsPanel';
 import { MembersScreen } from './MembersScreen';
@@ -452,6 +457,13 @@ export function AccountScreen({
     initialSection === 'my-admin-access' ? 'access-tokens' : (initialSection ?? 'workspace')
   );
   const [showAdmin, setShowAdmin] = useState(initialSection === 'my-admin-access');
+  const passwordIdentity: ChangePasswordIdentityState =
+    caller?.kind === 'session'
+      ? { status: 'verified-session', userId: caller.userId }
+      : caller !== null || isUnauthenticated(identity.error) || isUnauthenticated(admission.error)
+        ? { status: 'departed' }
+        : { status: 'unverified' };
+  const passwordChange = useChangePasswordController(passwordIdentity);
   function disclosure(id: string) {
     return { open: section === id, toggle: () => setSection(section === id ? null : id) };
   }
@@ -473,14 +485,19 @@ export function AccountScreen({
         <Button
           variant="secondary"
           isDisabled={mutation.isPending}
-          onPress={() =>
-            mutation.mutate({
-              operation: 'signOut',
-              email: '',
-              name: '',
-              password: '',
-            })
-          }
+          onPress={() => {
+            mutation.mutate(
+              {
+                operation: 'signOut',
+                email: '',
+                name: '',
+                password: '',
+              },
+              {
+                onSuccess: () => passwordChange.reset(),
+              }
+            );
+          }}
         >
           Sign out
         </Button>
@@ -514,6 +531,18 @@ export function AccountScreen({
             <Skeleton lines={3} />
           )}
         </AccountSection>
+        {caller?.kind === 'session' ? (
+          <AccountSection title="Password" {...disclosure('password')}>
+            <ChangePasswordSection
+              key={caller.userId}
+              controller={passwordChange}
+              onOpenAccessTokens={() => {
+                setShowAdmin(false);
+                setSection('access-tokens');
+              }}
+            />
+          </AccountSection>
+        ) : null}
         <AccountSection
           title="Access tokens"
           summary={owned ? `${owned.length} active` : undefined}

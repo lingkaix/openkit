@@ -2058,6 +2058,55 @@ describe('protocol schemas', () => {
         .success
     ).toBe(false);
 
+    const keptOutcome = {
+      threadId: outcome.threadId,
+      outcome: 'kept' as const,
+      keptReason: 'busy' as const,
+      sourceId: 'ks_00000000-0000-7000-8000-000000000001',
+      notebookRevision: revBase,
+      waitingMessages: 3,
+      summary: 'Kept while another maintenance run is active.',
+    };
+    expect(KnowledgeMaintenanceOutcomeSchema.parse(keptOutcome)).toEqual(keptOutcome);
+    expect(
+      KnowledgeMaintenanceOutcomeSchema.parse({
+        ...outcome,
+        sourceId: keptOutcome.sourceId,
+        waitingMessages: 0,
+      })
+    ).toEqual({
+      ...outcome,
+      sourceId: keptOutcome.sourceId,
+      waitingMessages: 0,
+    });
+    expect(
+      KnowledgeMaintenanceOutcomeSchema.safeParse({ ...keptOutcome, turnId: outcome.turnId })
+        .success
+    ).toBe(false);
+    expect(
+      KnowledgeMaintenanceOutcomeSchema.safeParse({ ...keptOutcome, keptReason: undefined }).success
+    ).toBe(false);
+    expect(
+      KnowledgeMaintenanceOutcomeSchema.safeParse({ ...keptOutcome, sourceId: undefined }).success
+    ).toBe(false);
+    expect(
+      KnowledgeMaintenanceOutcomeSchema.safeParse({ ...outcome, turnId: undefined }).success
+    ).toBe(false);
+    expect(
+      KnowledgeMaintenanceOutcomeSchema.safeParse({ ...outcome, keptReason: 'busy' }).success
+    ).toBe(false);
+    expect(RetainedKnowledgeMaintenanceOutcomeSchema.safeParse(keptOutcome).success).toBe(false);
+    expect(
+      RetainedKnowledgeMaintenanceOutcomeSchema.safeParse({ ...outcome, waitingMessages: 1 })
+        .success
+    ).toBe(false);
+    expect(
+      RetainedKnowledgeMaintenanceOutcomeSchema.safeParse({
+        ...outcome,
+        sourceId: keptOutcome.sourceId,
+      }).success
+    ).toBe(false);
+
     // Retained StatusItem, Turn, and RetrievalTraceReader keep historical 40-hex revisions readable
     // while still rejecting non-hex/corrupt revision strings (Committee K3 / Case 28).
     const sha1Rev = 'a'.repeat(40);

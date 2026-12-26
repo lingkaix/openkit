@@ -1975,6 +1975,13 @@ export async function runWorkerHarness(
         owner.busy = false;
         wakePoll();
       } catch (error) {
+        if (error instanceof HarnessResultRecordOutageError) {
+          // Core did not record this Harness's result before its outage budget expired.
+          // Hold only this Harness under recovery without advancing or re-running it, so
+          // sibling Harnesses continue over the shared Integration.
+          holdHarness(owner);
+          return;
+        }
         owner.busy = false;
         if (!options.signal?.aborted) failLoop(error);
       }
@@ -2071,6 +2078,22 @@ export async function runWorkerHarness(
 }
 
 /**
+ * Signals that a single Harness's `/result` submission exhausted its outage budget while Core
+ * kept answering HTTP 503 (result not yet recorded) rather than failing the shared Integration.
+ */
+class HarnessResultRecordOutageError extends Error {
+  constructor(cause: unknown) {
+    super(
+      cause instanceof Error
+        ? cause.message
+        : 'Harness result was not recorded before the outage budget expired.',
+      { cause }
+    );
+    this.name = 'HarnessResultRecordOutageError';
+  }
+}
+
+/**
  * Sends one immutable private request and retries exactly that request, on a transport failure or
  * a retryable HTTP status, under the bounded monotonic outage budget. Other statuses return to
  * the caller for disposition. A retry resends the original bytes without re-executing the command.
@@ -2083,10 +2106,18 @@ async function requestWithOutageBudget(
 ) {
   const deadline = new LifecycleDeadline(HARNESS_OUTAGE_BUDGET_MS);
   let failure: unknown = new Error('Harness request outage budget expired.');
+  let sawResultRecord503 = false;
+  let gotNonRetryableHeaders = false;
+  const throwOutageExhausted = (): never => {
+    if (path === HARNESS_RESULT_PATH && sawResultRecord503 && !gotNonRetryableHeaders) {
+      throw new HarnessResultRecordOutageError(failure);
+    }
+    throw failure;
+  };
   for (;;) {
     signal?.throwIfAborted();
     const remaining = deadline.remainingMs();
-    if (remaining <= 0) throw failure;
+    if (remaining <= 0) throwOutageExhausted();
     const timeout = new AbortController();
     // A committed command may still be awaiting headers. Keep its carriage alive, but never
     // renew the enclosing allowance across headers, body collection or immutable retries.
@@ -2095,6 +2126,7 @@ async function requestWithOutageBudget(
       remaining
     );
     const requestSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+    gotNonRetryableHeaders = false;
     try {
       const response = await integration.harnessControlFetch(path, {
         body,
@@ -2104,6 +2136,11 @@ async function requestWithOutageBudget(
       });
       // Collection may resolve despite an abort. Do not inspect an abandoned body.
       requestSignal.throwIfAborted();
+      if (!isRetryableHttpStatus(response.status)) {
+        gotNonRetryableHeaders = true;
+      } else {
+        sawResultRecord503 = response.status === 503;
+      }
       const text = await response.text();
       requestSignal.throwIfAborted();
       if (!isRetryableHttpStatus(response.status)) {
@@ -2112,13 +2149,16 @@ async function requestWithOutageBudget(
       failure = new Error(`Harness request failed with retryable HTTP ${response.status}.`);
     } catch (error) {
       signal?.throwIfAborted();
+      if (!timeout.signal.aborted) {
+        sawResultRecord503 = false;
+      }
       failure = error;
     } finally {
       clearTimeout(timer);
     }
     const retryRemaining = deadline.remainingMs(LIFECYCLE_DEFAULTS.harnessPollMinimumMs);
     if (retryRemaining <= 0) {
-      throw failure;
+      throwOutageExhausted();
     }
     await delay(retryRemaining, undefined, { signal });
   }

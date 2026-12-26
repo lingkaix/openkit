@@ -4,6 +4,7 @@ import { disposeCores, ok, type Person, startCore } from '../test-support/core-p
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
+  oneWorkerPerSandbox,
   openWorkers,
   readTask,
   seedWorkers,
@@ -33,7 +34,7 @@ describe('the place of a Worker on the Host', () => {
   it('goes to other work only after the Host proved that the first Worker is gone', async () => {
     // A-FLT-16, A-FLT-28
     const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
     host.stops = false;
     const first = await startTask(core, workspaceId, owner);
     await workerTurn(host, first);

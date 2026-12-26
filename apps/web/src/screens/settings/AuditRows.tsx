@@ -3,7 +3,8 @@ import { ListRow, StatusLight, type StatusTone } from '../../primitives';
 import { type ThreadActivity, threadPath, threadRouteState } from '../chat/data';
 import type { ThreadAudience } from '../chat/timeline/audience';
 import { useThreadAudience } from '../chat/timeline/audience';
-import { BackLink } from '../chat/timeline/BackLink';
+import { BackLink, linkClass } from '../chat/timeline/BackLink';
+import { hrefOf, resolve } from '../chat/timeline/resolve';
 import type { AuditEventDisplayRow, PermissionDecisionDisplayRow } from './data';
 
 /**
@@ -165,22 +166,36 @@ export function AuditEventRow({
 /**
  * Renders one whitelisted permission-decision row.
  *
- * @param props Safe decision metadata.
+ * @param props Safe decision metadata, and the Workspace whose decision page it opens. A decision of
+ *   the Server has no page.
  */
-export function PermissionDecisionRow({ decision }: { decision: PermissionDecisionDisplayRow }) {
+export function PermissionDecisionRow({
+  decision,
+  workspaceId = null,
+}: {
+  decision: PermissionDecisionDisplayRow;
+  workspaceId?: string | null;
+}) {
+  const href = workspaceId
+    ? hrefOf(resolve({ kind: 'decision', workspaceId, decisionId: decision.decisionId }))
+    : null;
   const status = evidenceStatus(decision.result);
   return (
-    <div id={`decision-${decision.decisionId}`} tabIndex={-1}>
-      <ListRow>
-        <div className="min-w-0 flex-1">
+    <ListRow>
+      <div className="min-w-0 flex-1">
+        {href ? (
+          <Link to={href} className={linkClass}>
+            {decision.action}
+          </Link>
+        ) : (
           <p className="text-sm font-bold text-fg-strong">{decision.action}</p>
-          {decision.createdAt ? (
-            <p className="break-all text-xs text-fg-muted">{decision.createdAt}</p>
-          ) : null}
-          <RecordedTime value={decision.createdAt} />
-        </div>
-        <StatusLight tone={status.tone}>{status.label}</StatusLight>
-      </ListRow>
-    </div>
+        )}
+        {decision.createdAt ? (
+          <p className="break-all text-xs text-fg-muted">{decision.createdAt}</p>
+        ) : null}
+        <RecordedTime value={decision.createdAt} />
+      </div>
+      <StatusLight tone={status.tone}>{status.label}</StatusLight>
+    </ListRow>
   );
 }
