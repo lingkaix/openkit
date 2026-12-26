@@ -972,3 +972,19 @@ export function isWorkspaceMember(
   const authority = requireAuthoritySnapshot(owner);
   return resolveMembershipRelationFromAuthority(owner, authority, workspaceId, userId) !== null;
 }
+
+/** Names the present stay of a person in a Workspace, or `null` when no stay can be proved. */
+export function currentMembershipId(
+  owner: AuthorityDataRoot,
+  workspaceId: string,
+  userId: string
+): string | null {
+  if (!isWorkspaceMember(owner, workspaceId, userId)) return null;
+  const row = workspaceRegistryRowFromAuthority(requireAuthoritySnapshot(owner), workspaceId);
+  const snapshot = resolveWorkspaceMembershipSnapshot(
+    owner.dataRoot,
+    workspaceId,
+    row?.generation ?? null
+  );
+  return snapshot?.members.find((entry) => entry.user_id === userId)?.membership_id ?? null;
+}

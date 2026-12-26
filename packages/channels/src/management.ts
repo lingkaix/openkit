@@ -3,7 +3,13 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { channelList } from './channel-list.js';
 import type { Confirmations } from './confirmation.js';
 import type { ChannelFiles } from './files.js';
-import { type Channel, type Configuration, type Connection, waitAgain } from './records.js';
+import {
+  type Channel,
+  type Configuration,
+  type Connection,
+  sinceNow,
+  waitAgain,
+} from './records.js';
 import type { Sessions } from './sessions.js';
 
 type Inside = Channel['inside'];
@@ -41,16 +47,8 @@ export interface ManagementCalls {
     /** Without the hashes of the program keys. */
     output: Pick<Configuration, 'connections' | 'channels'>;
   };
-  list: {
-    input: {
-      user: string;
-      owners: Connection['owner'][];
-      /** A connection that is missing here does not exist for the caller. */
-      access: Record<string, 'manage' | 'use'>;
-      status: Record<string, { expiresAt: string | null; problem: string | null }>;
-    };
-    output: ReturnType<typeof channelList>;
-  };
+  /** What the records and the programs say at this moment. Core decides what the caller sees of it. */
+  list: { input: { user: string }; output: ReturnType<typeof channelList> };
   open: {
     input: { owner: string; connection: string; inside: Inside; place?: string | undefined };
     output: Started | Refusal;
@@ -73,16 +71,25 @@ export interface ManagementCalls {
   pause: { input: Owned; output: true | Refusal };
   close: { input: Owned; output: true | Refusal };
   'connection-add': {
-    input: Pick<Connection, 'name' | 'owner' | 'program' | 'by'>;
+    input: Pick<Connection, 'name' | 'owner' | 'program' | 'by' | 'membership'>;
     output: { connection: string; key: string | null };
   };
+  /**
+   * Hands nothing more out, waits for an open result and ends the session. The program gets no new
+   * session before `connection-go`, so Core can check the rights after the wait and then store.
+   */
+  'connection-stop': { input: { id: string }; output: true | Refusal };
+  'connection-go': { input: { id: string }; output: true };
   'connection-settings': {
     input: Pick<Connection, 'id' | 'name' | 'enabled'>;
     output: true | Refusal;
   };
   /** The connection will speak through another account, so each of its Channels is confirmed again. */
   'connection-account': { input: { id: string }; output: true | Refusal };
-  'connection-key': { input: Pick<Connection, 'id' | 'by'>; output: { key: string } | Refusal };
+  'connection-key': {
+    input: Pick<Connection, 'id' | 'by' | 'membership'>;
+    output: { key: string } | Refusal;
+  };
   'connection-retry': { input: { id: string }; output: true | Refusal };
   'connection-remove': { input: { id: string }; output: true | Refusal };
 }
@@ -99,6 +106,8 @@ export interface ManagementContext {
   readonly sessions: Sessions;
   /** Hands nothing more out, waits for an open result, and ends the session and an own process. */
   stop(connection: string): Promise<void>;
+  isStopped(connection: string): boolean;
+  go(connection: string): void;
   /** What the person who runs the connection sees about its program. */
   observe(connection: string): { problem: string | null; lastRequestAt: string | null };
   now(): number;
@@ -195,16 +204,15 @@ function prepared(context: ManagementContext, current: Channel, next: Channel) {
   return { current, next, connection: withoutKey(connection) };
 }
 
-/** Changes a connection after its session has ended. The record is read again after the wait. */
-async function change(
+/** Changes a connection whose session has ended. Core has waited for this before it came here. */
+function change(
   context: ManagementContext,
   id: string,
   next: (connection: Connection) => Connection
-): Promise<true | Refusal> {
-  if (!connectionOf(context, id)) return refuse('not-found');
-  await context.stop(id);
+): true | Refusal {
   const connection = connectionOf(context, id);
   if (!connection) return refuse('not-found');
+  if (!context.isStopped(id)) return refuse('changed');
   replaceConnection(context, next(connection));
   return true;
 }
@@ -214,24 +222,8 @@ const commands: Commands = {
     connections: files.configuration.connections.map(withoutKey),
     channels: files.configuration.channels,
   }),
-  list: ({ files, confirmations, sessions, observe, now }, { user, owners, access, status }) =>
-    channelList(
-      files.configuration,
-      confirmations,
-      {
-        userId: user,
-        connectionOwners: owners,
-        sessions,
-        channelStatus: ({ id }) => status[id] ?? { expiresAt: null, problem: null },
-        connectionAccess: ({ id, held }) => {
-          const kind = access[id];
-          if (kind !== 'manage') return kind ? { kind } : null;
-          const seen = observe(id);
-          return { kind, ...seen, problem: held ?? seen.problem };
-        },
-      },
-      now()
-    ),
+  list: ({ files, confirmations, sessions, observe, now }, { user }) =>
+    channelList(files.configuration, confirmations, { user, sessions, observe }, now()),
   open: (context, { owner, connection, inside, place }) => {
     const { files, now } = context;
     const channel: Channel = {
@@ -258,7 +250,7 @@ const commands: Commands = {
       binding: randomUUID(),
       outside,
       state: 'open',
-      since: timestamp(now()),
+      since: sinceNow(channel, now()),
     });
     // A place that is taken does not use the code up, so the person can close the other Channel first.
     const candidate = confirmations.candidate(channel, now());
@@ -270,7 +262,7 @@ const commands: Commands = {
     const { sessions, now } = context;
     const channel = channelOf(context, owned);
     if (!channel) return refuse('not-found');
-    const since = timestamp(now());
+    const since = sinceNow(channel, now());
     if (!('inside' in change)) {
       if (channel.state === 'waiting') return refuse('waiting');
       // A renewal changes no end, so what is owed at this end stays owed.
@@ -322,7 +314,7 @@ const commands: Commands = {
     confirmations.cancel(owned.id);
     return true;
   },
-  'connection-add': ({ files, now }, { name, owner, program, by }) => {
+  'connection-add': ({ files, now }, { name, owner, program, by, membership }) => {
     const id = randomUUID();
     const own = program === 'own' ? newKey() : null;
     const connection: Connection = {
@@ -331,6 +323,7 @@ const commands: Commands = {
       owner,
       program,
       by,
+      ...(membership && { membership }),
       settings: {},
       account: null,
       ...(own && { keyHash: own.keyHash }),
@@ -341,6 +334,15 @@ const commands: Commands = {
     files.configure({ ...config, connections: [...config.connections, connection] }, now());
     return { connection: id, key: own?.key ?? null };
   },
+  'connection-stop': async (context, { id }) => {
+    if (!connectionOf(context, id)) return refuse('not-found');
+    await context.stop(id);
+    return true;
+  },
+  'connection-go': (context, { id }) => {
+    context.go(id);
+    return true;
+  },
   'connection-settings': (context, { id, name, enabled }) => {
     const connection = connectionOf(context, id);
     if (!connection) return refuse('not-found');
@@ -349,9 +351,9 @@ const commands: Commands = {
     if (connection.name !== name) replaceConnection(context, { ...connection, name });
     return true;
   },
-  'connection-account': async (context, { id }) => {
+  'connection-account': (context, { id }) => {
     if (!connectionOf(context, id)) return refuse('not-found');
-    await context.stop(id);
+    if (!context.isStopped(id)) return refuse('changed');
     const { files, confirmations, now } = context;
     const config = files.configuration;
     files.configure(
@@ -371,10 +373,15 @@ const commands: Commands = {
     );
     return true;
   },
-  'connection-key': async (context, { id, by }) => {
+  'connection-key': (context, { id, by, membership }) => {
     if (connectionOf(context, id)?.program !== 'own') return refuse('not-found');
     const { key, keyHash } = newKey();
-    const changed = await change(context, id, (current) => ({ ...current, keyHash, by }));
+    const changed = change(context, id, (current) => ({
+      ...current,
+      keyHash,
+      by,
+      membership,
+    }));
     return changed === true ? { key } : changed;
   },
   'connection-retry': (context, { id }) => {
@@ -383,9 +390,9 @@ const commands: Commands = {
     if (connection.held === null) return true;
     return change(context, id, (current) => ({ ...current, held: null }));
   },
-  'connection-remove': async (context, { id }) => {
+  'connection-remove': (context, { id }) => {
     if (!connectionOf(context, id)) return refuse('not-found');
-    await context.stop(id);
+    if (!context.isStopped(id)) return refuse('changed');
     const { files, confirmations, now } = context;
     const { channels, connections, ...config } = files.configuration;
     files.configure(

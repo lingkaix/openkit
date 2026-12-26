@@ -4,6 +4,8 @@ import { createChannelManagementModule } from '../composition/channel-management
 import type { CoreServices } from '../composition/core-module.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
+import { compileServerPolicy } from '../policy/admitted-document.js';
+import { admitPolicy, restrictionOf } from '../test-support/conversation-policy.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 /** What the extension answers between the two steps of a change. The public path cannot arrange it. */
@@ -24,10 +26,11 @@ beforeEach(() => {
 });
 afterEach(() => fixture.close());
 
-function setup() {
+function setup(shared: Partial<Connection> = {}) {
   const connection: Connection = {
     ...{ id: 'connection', name: 'Bridge', program: 'own', settings: {}, by: MEMBER },
     ...{ owner: { kind: 'user', id: MEMBER }, account: 'account', enabled: true, held: null },
+    ...shared,
   };
   let channel: Channel = {
     ...{ id: 'channel', binding: 'first', owner: MEMBER, connection: connection.id },
@@ -41,15 +44,21 @@ function setup() {
   });
   const answers: { [K in keyof ManagementCalls]?: (input: never) => unknown } = {
     configuration: () => ({ connections: [connection], channels: [channel] }),
-    list: ({ status }: ManagementCalls['list']['input']) => {
-      const { id, connection, inside, outside, state, since } = channel;
-      const { expiresAt, problem } = status[id]!;
+    list: () => {
+      const { id, connection: on, inside, outside, state, since } = channel;
+      const { settings: _, by: _by, held: problem, ...shown } = connection;
       return {
-        channels: [{ id, connection, inside, outside, state, since, expiresAt, problem }],
-        connections: [],
-        connectionOwners: [],
+        channels: [{ id, connection: on, inside, outside, state, since, expiresAt: null }],
+        connections: [{ ...shown, ready: true, input: true, problem, lastRequestAt: TIME }],
       };
     },
+    'connection-stop': () => true,
+    'connection-go': () => true,
+    'connection-key': () => ({ key: 'new-key' }),
+    'connection-account': () => true,
+    'connection-settings': () => true,
+    'connection-retry': () => true,
+    'connection-remove': () => true,
     prepare: ({ change }: ManagementCalls['prepare']['input']) => ({
       current: channel,
       next: change.kind === 'inside' ? { ...channel, binding: crypto.randomUUID() } : channel,
@@ -58,10 +67,11 @@ function setup() {
     commit,
   };
   const manage = vi.fn(async (op: keyof ManagementCalls, input: never) => answers[op]!(input));
+  let compiledServerPolicy = compileServerPolicy(null);
   const admission = {
     dataRoot: fixture.dataRoot,
     runtimeConfig: {
-      current: () => ({ openKitConfig: {}, workspaceConfigs: [] }) as never,
+      current: () => ({ openKitConfig: {}, workspaceConfigs: [], compiledServerPolicy }) as never,
       refusesChannels: () => false,
     },
     readers: {},
@@ -72,8 +82,21 @@ function setup() {
   );
   const invoke = createOperationEngine(module.operations!, admission);
   const inside = channel.inside;
+  /** Lets something happen while the extension carries out one call, before its answer. */
+  function during(moment: keyof ManagementCalls, act: () => unknown) {
+    const answer = manage.getMockImplementation()!;
+    manage.mockImplementation(async (op, input) => {
+      if (op === moment) await act();
+      return answer(op, input);
+    });
+  }
+  /** An administrator takes the right to configure from the member, who stays in the Workspace. */
+  async function withdraw() {
+    const rule = restrictionOf(MEMBER, ['workspace.configure']);
+    compiledServerPolicy = compileServerPolicy(await admitPolicy(fixture.dataRoot, OWNER, [rule]));
+  }
   return {
-    ...{ manage, commit, module },
+    ...{ manage, commit, module, invoke, during, withdraw },
     list: async () => (await invoke('channel.list', {}, as)).channels[0]!,
     renew: () => invoke('channel.update', { id: 'channel', change: { kind: 'renew' } }, as),
     move: () => invoke('channel.update', { id: 'channel', change: { kind: 'inside', inside } }, as),
@@ -108,17 +131,12 @@ it('a damaged Token stops only its Channel, and a renewal ends it', async () => 
 });
 
 it('gives no Token to a person who left while the extension prepared the change', async () => {
-  const { renew, manage, commit } = setup();
-  const answer = manage.getMockImplementation()!;
-  manage.mockImplementation(async (op, input) => {
-    if (op === 'prepare')
-      fixture.workspace
-        .prepare(
-          "UPDATE workspace_members SET status = 'removed', removed_at = ? WHERE user_id = ?"
-        )
-        .run(TIME, MEMBER);
-    return answer(op, input);
-  });
+  const { renew, during, commit } = setup();
+  during('prepare', () =>
+    fixture.workspace
+      .prepare("UPDATE workspace_members SET status = 'removed', removed_at = ? WHERE user_id = ?")
+      .run(TIME, MEMBER)
+  );
   await expect(renew()).rejects.toMatchObject({ status: 403 });
   expect(tokens()).toEqual([]);
   expect(commit).not.toHaveBeenCalled();
@@ -143,4 +161,56 @@ it('makes no change before Core has compared the Tokens with the records', async
   expect(commit).not.toHaveBeenCalled();
   expect(tokens()).toEqual(['active']);
   expect(await list()).toMatchObject({ state: 'open', problem: null });
+});
+
+const id = 'connection';
+const shared = () => ({ owner: { kind: 'workspace' as const, id: fixture.workspaceId } });
+const settings = { kind: 'settings', name: 'Bridge', settings: {}, enabled: false } as const;
+
+it.each([
+  ['connection-key', 'channel.connection-update', { id, change: { kind: 'key' } }, null],
+  ['connection-account', 'channel.connection-update', { id, change: { kind: 'account' } }, null],
+  ['connection-settings', 'channel.connection-update', { id, change: settings }, null],
+  ['connection-retry', 'channel.connection-retry', { id }, 'It stopped.'],
+  ['connection-remove', 'channel.connection-remove', { id }, null],
+] as const)(
+  'does not carry out %s for a member who lost the right while its program stopped',
+  async (stored, operation, input, held) => {
+    const { manage, invoke, during, withdraw } = setup({ ...shared(), held });
+    during('connection-stop', withdraw);
+    await expect(invoke(operation, input as never, as)).rejects.toMatchObject({ status: 403 });
+    const calls = manage.mock.calls.map(([op]) => op);
+    expect(calls).toContain('connection-stop');
+    expect(calls).not.toContain(stored);
+    // The program goes on with the connection as it was.
+    expect(calls.at(-1)).toBe('connection-go');
+  }
+);
+
+it('gives the new key to a member who still has the right after a change of the owner', async () => {
+  const { manage, invoke, during } = setup(shared());
+  fixture.core.prepare('UPDATE workspace_registry SET owner_user_id = ?').run(MEMBER);
+  during('connection-stop', () =>
+    fixture.core.prepare('UPDATE workspace_registry SET owner_user_id = ?').run(OWNER)
+  );
+  const input = { id, change: { kind: 'key' } } as const;
+  expect(await invoke('channel.connection-update', input, as)).toMatchObject({
+    ...{ key: 'new-key', connection: { canManage: true } },
+  });
+  const calls = manage.mock.calls.map(([op]) => op);
+  expect(calls.indexOf('connection-go')).toBeGreaterThan(calls.indexOf('connection-key'));
+});
+
+it('answers a list with the rights that hold after everything was read', async () => {
+  const { invoke, during, withdraw } = setup(shared());
+  const { workspaceId } = fixture;
+  const before = await invoke('channel.list', {}, as);
+  expect(before.connections).toMatchObject([{ canManage: true, account: 'account' }]);
+  expect(before.connectionOwners).toContainEqual({ kind: 'workspace', id: workspaceId });
+  during('list', withdraw);
+  const after = await invoke('channel.list', {}, as);
+  expect(after.connections).toMatchObject([
+    { canManage: false, account: null, problem: null, lastRequestAt: null },
+  ]);
+  expect(after.connectionOwners).toEqual([{ kind: 'user', id: MEMBER }]);
 });

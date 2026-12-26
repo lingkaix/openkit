@@ -29,6 +29,8 @@ type Owner = Listed['connectionOwners'][number];
 const inbox = { kind: 'inbox', workspaces: null } as const;
 const place = 'room-one';
 const YEAR = 365 * 24 * 60 * 60_000;
+const NEEDS_KEY =
+  'This connection needs a new key. The member who received the last one has left the Workspace, or a restore could not confirm their membership. A present member who may change the Workspace must make the new key.';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 beforeAll(async () => {
@@ -364,46 +366,62 @@ describe('a management change ends what it replaces before it answers', () => {
 });
 
 describe('a person who has left', () => {
-  it('cannot use a Channel into the Workspace, and the shared key needs a present member', async () => {
+  const inside = () => ({ kind: 'inbox', workspaces: [team.workspaceId] });
+  const newKey = async (core: Core, { session }: Person, id: string): Promise<string> =>
+    ok(await core.call('channel.connection-update', { id, change: { kind: 'key' } }, session)).key;
+
+  /** The owner gets the key of a shared connection, hands the Workspace over and leaves it. */
+  async function holderLeaves() {
     const core = await start();
     const { owner, member, administrator, workspaceId } = team;
-    const inside = { kind: 'inbox', workspaces: [workspaceId] };
     const shared = await connect(core, owner, { kind: 'workspace', id: workspaceId });
-    const id = await openChannel(core, member, shared, inside);
-
-    // The owner who received the key hands the Workspace over and leaves it.
+    const id = await openChannel(core, member, shared, inside());
     const { items } = ok(await core.call('workspace.list', {}, administrator.session));
     const { registryRevision } = items.find(
       (item: { workspace: { id: string } }) => item.workspace.id === workspaceId
     );
-    ok(
-      await core.call(
-        'workspace.ownership-transfer',
-        {
-          workspaceId,
-          targetUserId: member.userId,
-          expectedRegistryRevision: registryRevision,
-        },
-        owner.session
-      )
-    );
+    const transfer = {
+      ...{ workspaceId, targetUserId: member.userId },
+      expectedRegistryRevision: registryRevision,
+    };
+    ok(await core.call('workspace.ownership-transfer', transfer, owner.session));
+    // Another role is not another stay.
+    expect((await channelOf(core, member, id))?.problem).toBeNull();
     await removeMember(core, workspaceId, member, owner);
-    const held =
-      'The person who received the key of this connection has left the Workspace. A present member must make a new key.';
-    expect((await channelOf(core, member, id))?.problem).toBe(held);
-    expect((await list(core, owner)).connections).toEqual([]);
-    expect(refused(await update(core, member, id, { kind: 'renew' }))).toEqual([400, held]);
+    expect((await channelOf(core, member, id))?.problem).toBe(NEEDS_KEY);
+    return { core, shared, id };
+  }
 
-    const change = { kind: 'key' };
-    const { key } = ok(
-      await core.call('channel.connection-update', { id: shared.id, change }, member.session)
-    );
-    const successor = await startProgram(core, key, { replaces: shared.program.session });
+  it('does not bring the shared connection back by returning, but with a new key', async () => {
+    const left = await holderLeaves();
+    const { shared, id } = left;
+    let { core } = left;
+    const { owner, member, workspaceId } = team;
+    await joinWorkspace(core, workspaceId, member, owner);
+    core = await restart(core);
+    expect((await channelOf(core, member, id))?.problem).toBe(NEEDS_KEY);
+    expect((await list(core, owner)).connections).toMatchObject([{ problem: NEEDS_KEY }]);
+    expect(refused(await update(core, member, id, { kind: 'renew' }))).toEqual([400, NEEDS_KEY]);
+
+    const key = await newKey(core, owner, shared.id);
+    await startProgram(core, key, { replaces: shared.program.session });
+    expect(await channelOf(core, member, id)).toMatchObject({ state: 'open', problem: null });
+    ok(await update(core, member, id, { kind: 'renew' }));
+  });
+
+  it('changes nothing by returning after a present member has made a new key', async () => {
+    const { core, shared, id } = await holderLeaves();
+    const { owner, member, workspaceId } = team;
+    expect((await list(core, owner)).connections).toEqual([]);
+    const key = await newKey(core, member, shared.id);
+    const program = await startProgram(core, key, { replaces: shared.program.session });
+    expect(await channelOf(core, member, id)).toMatchObject({ state: 'open', problem: null });
+
+    await joinWorkspace(core, workspaceId, member, owner);
     expect(await channelOf(core, member, id)).toMatchObject({ state: 'open', problem: null });
 
     // A member who has left keeps the record, so that they can close it, and no access.
-    await joinWorkspace(core, workspaceId, member, owner);
-    const other = await openChannel(core, owner, { id: shared.id, program: successor }, inside);
+    const other = await openChannel(core, owner, { id: shared.id, program }, inside());
     await removeMember(core, workspaceId, member, owner);
     expect(await channelOf(core, owner, other)).toMatchObject({
       problem: 'You have no access to the Workspace of this Channel now.',
@@ -496,11 +514,78 @@ describe('a Workspace that refuses Channels', () => {
     expect((await channelOf(core, member, id))?.problem).toBeNull();
   });
 
+  it('keeps a refusal that could not be stored, also through a restore, and other Workspaces work', async () => {
+    const core = await start();
+    const { owner, member, administrator, workspaceId } = team;
+    const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const id = await openChannel(core, member, own, { kind: 'inbox', workspaces: [workspaceId] });
+    const { id: elsewhere } = ok(
+      await core.call('workspace.create', { name: 'Elsewhere' }, member.session)
+    );
+    const second = { kind: 'inbox', workspaces: [elsewhere] };
+    const other = ok(
+      await core.call('channel.open', { connection: own.id, inside: second }, member.session)
+    ).channel.id;
+    const backupId = allocateEntityId('wsbak');
+    const backup = { workspaceId, backupId };
+    await dailyBackupIsMade(core, team);
+    ok(
+      await core.call(
+        'workspace.backup-capture',
+        { ...backup, purpose: 'backup' },
+        administrator.session
+      )
+    );
+    const summaries = async (): Promise<string[]> =>
+      ok(
+        await core.call('audit.workspace-list', { workspaceId, limit: 100 }, owner.session)
+      ).auditEvents.map((event: { summary: string }) => event.summary);
+    const config = join(core.dataRoot, 'workspaces', workspaceId, 'config');
+    const fails = async (channels: 'on' | 'off') => {
+      await chmod(config, 0o500);
+      try {
+        const reply = await core.call('workspace.update', { workspaceId, channels }, owner.session);
+        expect([reply.status, reply.body.code]).toEqual([409, 'recovery_required']);
+      } finally {
+        await chmod(config, 0o700);
+      }
+    };
+
+    await fails('off');
+    expect(await readFile(join(config, 'workspace.jsonc'), 'utf8')).not.toContain('channels');
+    expect((await channelOf(core, member, id))?.problem).toBe(REFUSED);
+    expect((await channelOf(core, member, other))?.problem).toBeNull();
+    expect(await summaries()).toContain('Workspace update requested: refuse Channels.');
+    expect((await summaries()).join()).not.toContain('Channels are refused');
+
+    ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+    ok(
+      await core.call(
+        'workspace.backup-restore',
+        { ...backup, acknowledgeLostSafety: true },
+        administrator.session
+      )
+    );
+    expect(ok(await core.call('workspace.read', { workspaceId }, owner.session))).toMatchObject({
+      channels: 'off',
+    });
+    expect((await summaries()).join()).toContain('The backup allowed Channels.');
+
+    // A permission that fails says only what was asked for, and changes nothing.
+    await fails('on');
+    expect((await channelOf(core, member, id))?.problem).toBe(REFUSED);
+    expect(await summaries()).toContain('Workspace update requested: allow Channels.');
+    expect((await summaries()).join()).not.toContain('Channels are allowed');
+    await refuseChannels(core, 'on');
+    expect(await summaries()).toContain('Workspace settings synchronized. Channels are allowed.');
+  });
+
   it.each([false, true])(
-    'refuses them also after the restore of a backup that allowed them (damaged database: %s)',
+    'refuses them also after the restore of a backup that allowed them, and keeps only a proved key holder (damaged database: %s)',
     async (isDamaged) => {
       let core = await start();
       const { owner, administrator, workspaceId } = team;
+      await connect(core, owner, { kind: 'workspace', id: workspaceId });
       await dailyBackupIsMade(core, team);
       const backupId = allocateEntityId('wsbak');
       ok(
@@ -533,6 +618,10 @@ describe('a Workspace that refuses Channels', () => {
       expect(ok(await core.call('workspace.read', { workspaceId }, owner.session))).toMatchObject({
         channels: 'off',
       });
+      // The copy names the same stay of the member who got the key. Damaged records name none.
+      expect((await list(core, owner)).connections).toMatchObject([
+        { problem: isDamaged ? NEEDS_KEY : null },
+      ]);
     }
   );
 });

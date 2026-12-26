@@ -15,8 +15,10 @@ import type { Actor } from '../auth/identity.js';
 import {
   authorizedWorkspaceSet,
   authorizeWorkspace,
+  currentMembershipId,
   evaluateOwnedUserOperation,
   evaluateProductAuthorization,
+  isCanonicalUserActive,
   isCurrentDeploymentAdministrator,
   isWorkspaceMember,
 } from '../auth/operation-authorizer.js';
@@ -49,8 +51,8 @@ const ENDED = 'The access of this Channel was ended. Resume the Channel to use i
 const ONLY_INBOX = 'A Channel can lead to your inbox. It cannot lead to an agent yet.';
 const REFUSED = 'This Workspace does not allow Channels.';
 const NO_ACCESS = 'You have no access to the Workspace of this Channel now.';
-const HOLDER_LEFT =
-  'The person who received the key of this connection has left the Workspace. A present member must make a new key.';
+const NEEDS_KEY =
+  'This connection needs a new key. The member who received the last one has left the Workspace, or a restore could not confirm their membership. A present member who may change the Workspace must make the new key.';
 
 /** What the extension did not do, in words for the person. Only a real conflict asks for a new look. */
 const REFUSALS: Record<Refusal['refused'], [status: 400 | 404 | 409, message: string]> = {
@@ -134,7 +136,11 @@ function authorityOf(
 export function createChannelManagementModule(
   { admission, dataRoot, runtimeConfig }: CoreServices,
   manage: Manage
-): CoreModule & { reconcile(): Promise<void> } {
+): CoreModule & {
+  reconcile(): Promise<void>;
+  /** Whether the owner of the connection still stands behind it. Without readable facts it rejects. */
+  allowed(connection: Connection): Promise<boolean>;
+} {
   let last: Promise<unknown> = Promise.resolve();
   /** Whether Core has compared every Token with the records, and no later ending has failed. */
   let isSettled = false;
@@ -191,12 +197,27 @@ export function createChannelManagementModule(
     });
   }
 
+  /** A-COM-40: the access of a Workspace connection ends with the stay of the member who got its key. */
+  function hasOwner({ owner, by, membership }: Connection): boolean {
+    switch (owner.kind) {
+      case 'user':
+        return isCanonicalUserActive(admission, owner.id);
+      case 'workspace':
+        return (
+          membership !== undefined && membership === currentMembershipId(admission, owner.id, by)
+        );
+      case 'server':
+        return true;
+    }
+  }
+
   /** Reads the records and, after them, what the person may do with them now. */
   async function withRights<T>(
     context: AdmittedOperationContext,
-    use: (rights: ReturnType<typeof rightsOf>) => Promise<T> | T
+    use: (rights: ReturnType<typeof rightsOf>) => Promise<T> | T,
+    known?: Records
   ): Promise<T> {
-    const records = await ask('configuration', null);
+    const records = known ?? (await ask('configuration', null));
     const actor = publicOperationActor(context);
     const authority = workspaceAuthority(admission, actor);
     const holders = records.connections.flatMap(({ owner, by }) =>
@@ -261,8 +282,6 @@ export function createChannelManagementModule(
     /** Who gets the key of a Workspace connection must be one of its members. */
     const mayHoldKey = (owner: Owner) =>
       mayManage(owner) && (owner.kind !== 'workspace' || readable.has(owner.id));
-    const isHolderPresent = ({ owner, by }: Connection) =>
-      owner.kind !== 'workspace' || isWorkspaceMember(admission, owner.id, by);
     const accessTo = ({ owner }: Connection): 'manage' | 'use' | null => {
       if (mayManage(owner)) return 'manage';
       if (owner.kind === 'server') return 'use';
@@ -273,7 +292,6 @@ export function createChannelManagementModule(
     return {
       records,
       accessTo,
-      isHolderPresent,
 
       ownChannel(id: string): Channel {
         const channel = records.channels.find((c) => c.id === id && c.owner === userId);
@@ -289,8 +307,14 @@ export function createChannelManagementModule(
           { kind: 'server' } as const,
         ].filter((owner) => actor.kind !== 'token' && mayHoldKey(owner)),
 
-      requireKeyHolder(owner: Owner): void {
+      /** Names the stay in the Workspace for which this person gets the key. */
+      keyHolder(owner: Owner): Pick<Connection, 'by' | 'membership'> {
         if (!mayHoldKey(owner)) throw denied();
+        if (owner.kind !== 'workspace') return { by: userId };
+        return {
+          by: userId,
+          membership: currentMembershipId(admission, owner.id, userId) ?? undefined,
+        };
       },
 
       /** A connection of somebody else does not exist for this person. */
@@ -310,12 +334,21 @@ export function createChannelManagementModule(
         return mine.every(runtimeConfig.refusesChannels) ? REFUSED : null;
       },
 
+      /** What stops a connection, in words for a person who can only use it. */
+      connectionProblem(connection: Connection): string | null {
+        if (accessTo(connection) && !hasOwner(connection)) return NEEDS_KEY;
+        if (!connection.enabled) return 'The connection of this Channel is turned off.';
+        return connection.held === null
+          ? null
+          : 'The connection of this Channel has stopped. The person who manages it sees why.';
+      },
+
       /** Both ends of a Channel must be open to its owner now. */
       requireRoute(connectionId: string, inside: Inside): void {
         if (inside.kind === 'agent') throw invalid(ONLY_INBOX);
         const connection = connectionOf(connectionId);
         if (!connection || !accessTo(connection)) throw refusal('not-found');
-        if (!isHolderPresent(connection)) throw invalid(HOLDER_LEFT);
+        if (!hasOwner(connection)) throw invalid(NEEDS_KEY);
         const { owner } = connection;
         const ids = inside.workspaces;
         if (owner.kind === 'workspace' && (ids?.length !== 1 || ids[0] !== owner.id))
@@ -326,68 +359,72 @@ export function createChannelManagementModule(
     };
   }
 
-  /** Lists for one person. `isUnfinished` can also mean that another change runs at this moment. */
-  function read(
+  /**
+   * Lists for one person: first every fact, then the rights of that moment, and then the answer
+   * without another wait. `isUnfinished` can also mean that another change runs at this moment.
+   */
+  async function read(
     context: AdmittedOperationContext
   ): Promise<{ readonly inventory: Inventory; readonly isUnfinished: boolean }> {
-    return withRights(context, async (rights) => {
-      const { userId } = publicOperationActor(context);
-      const { channels, connections } = rights.records;
-      const access: Record<string, 'manage' | 'use'> = {};
-      const orphaned = new Set<string>();
-      for (const connection of connections) {
-        const kind = rights.accessTo(connection);
-        if (kind) access[connection.id] = kind;
-        if (!rights.isHolderPresent(connection)) orphaned.add(connection.id);
-      }
-      const stopped = new Set<string>();
-      let isUnfinished = false;
-      const status: ManagementCalls['list']['input']['status'] = {};
-      const own = channels.filter(({ owner }) => owner === userId);
+    const { userId } = publicOperationActor(context);
+    const records = await ask('configuration', null);
+    const authority = new Map(
       await Promise.all(
-        own.map(async (channel) => {
-          const connection = connections.find(({ id }) => id === channel.connection)!;
-          const blocked =
-            rights.insideProblem(channel.inside) ??
-            (orphaned.has(connection.id) ? HOLDER_LEFT : null) ??
-            (connection.enabled ? null : 'The connection of this Channel is turned off.') ??
-            (connection.held === null
-              ? null
-              : 'The connection of this Channel has stopped. The person who manages it sees why.');
-          if (channel.state === 'waiting') {
-            status[channel.id] = { expiresAt: null, problem: blocked };
-            return;
-          }
-          const tokens = await readChannelTokens(dataRoot, { owner: userId, channel: channel.id });
-          const { isUsable, expiresAt, problem } = authorityOf(channel, connection, tokens);
-          if (!isUsable) stopped.add(channel.id);
-          if (problem === UNFINISHED) isUnfinished = true;
-          status[channel.id] = { expiresAt, problem: problem ?? blocked };
+        records.channels.flatMap((channel) => {
+          const connection = records.connections.find(({ id }) => id === channel.connection)!;
+          if (channel.owner !== userId || channel.state === 'waiting') return [];
+          return [
+            readChannelTokens(dataRoot, { owner: userId, channel: channel.id }).then(
+              (tokens) => [channel.id, authorityOf(channel, connection, tokens)] as const
+            ),
+          ];
         })
-      );
-      const listed = await ask('list', {
-        user: userId,
-        owners: rights.connectionOwners(),
-        access,
-        status,
-      });
-      const inventory: Inventory = {
-        ...listed,
-        // Without a Token the Channel cannot act, whatever its record says.
-        channels: listed.channels.map((channel) =>
-          channel.state === 'open' && stopped.has(channel.id)
-            ? { ...channel, state: 'paused' }
-            : channel
-        ),
-        connections: listed.connections.map((connection) =>
-          connection.canManage && orphaned.has(connection.id)
-            ? { ...connection, problem: HOLDER_LEFT }
-            : connection
-        ),
-        programs: PROGRAMS,
-      };
-      return { inventory, isUnfinished };
-    });
+      )
+    );
+    const listed = await ask('list', { user: userId });
+    return withRights(
+      context,
+      (rights) => {
+        let isUnfinished = false;
+        const connections = listed.connections.flatMap(
+          ({ account, problem, lastRequestAt, ...shown }) => {
+            const connection = records.connections.find(({ id }) => id === shown.id);
+            const access = connection && rights.accessTo(connection);
+            if (!access) return [];
+            const canManage = access === 'manage';
+            const seen = hasOwner(connection) ? problem : NEEDS_KEY;
+            const forManager = { account, problem: seen, lastRequestAt };
+            return [
+              {
+                ...{ ...shown, canManage },
+                ...(canManage ? forManager : { account: null, problem: null, lastRequestAt: null }),
+              },
+            ];
+          }
+        );
+        const channels = listed.channels.flatMap((shown) => {
+          const connection = records.connections.find(({ id }) => id === shown.connection);
+          const token = authority.get(shown.id);
+          // The record changed while Core read the Tokens.
+          if (!connection || !token !== (shown.state === 'waiting')) isUnfinished = true;
+          if (!connection) return [];
+          if (token?.problem === UNFINISHED) isUnfinished = true;
+          const problem =
+            token?.problem ??
+            rights.insideProblem(shown.inside) ??
+            rights.connectionProblem(connection);
+          // Without a Token the Channel cannot act, whatever its record says.
+          const state = shown.state === 'open' && !token?.isUsable ? 'paused' : shown.state;
+          return [{ ...shown, state, expiresAt: token?.expiresAt ?? shown.expiresAt, problem }];
+        });
+        const connectionOwners = rights.connectionOwners();
+        return {
+          inventory: { channels, connections, connectionOwners, programs: PROGRAMS },
+          isUnfinished,
+        };
+      },
+      records
+    );
   }
 
   async function channelView(context: AdmittedOperationContext, id: string) {
@@ -438,6 +475,39 @@ export function createChannelManagementModule(
     }
   }
 
+  /** The key leaves Core only for a person who still manages the connection. */
+  async function withKey(context: AdmittedOperationContext, id: string, key: string | null) {
+    const connection = await connectionView(context, id);
+    if (key !== null && !connection.canManage) throw denied();
+    return { connection, key };
+  }
+
+  /**
+   * Every change of a connection has one order: its program stops if `check` says so, which can wait
+   * for an open message; then Core reads the rights of that moment; then `store` runs. If the rights
+   * ended during the wait, nothing has changed and the program goes on with its key.
+   */
+  async function changeConnection<T>(
+    context: AdmittedOperationContext,
+    id: string,
+    check: (rights: ReturnType<typeof rightsOf>, connection: Connection) => boolean,
+    store: (rights: ReturnType<typeof rightsOf>, connection: Connection) => Promise<T>
+  ): Promise<T> {
+    const act = async () => {
+      await context.recheckAdmission?.();
+      return withRights(context, (rights) => store(rights, rights.managed(id)));
+    };
+    if (!(await withRights(context, (rights) => check(rights, rights.managed(id))))) return act();
+    accepted(await ask('connection-stop', { id }));
+    try {
+      return await act();
+    } finally {
+      await ask('connection-go', { id }).catch((cause) =>
+        logRedactedErrorCause('channel_connection_not_released', cause)
+      );
+    }
+  }
+
   const channelsOn = ({ channels }: Records, connection: string) =>
     channels.flatMap((channel) => (channel.connection === connection ? [channel.id] : []));
 
@@ -454,10 +524,10 @@ export function createChannelManagementModule(
     'channel.open': ({ connection, place, ...input }, context) =>
       change(context, async ({ userId }) => {
         const inside = distinct(input.inside);
-        await withRights(context, (rights) => rights.requireRoute(connection, inside));
-        const { channel, code } = accepted(
-          await ask('open', { owner: userId, connection, inside, place })
-        );
+        const { channel, code } = await withRights(context, async (rights) => {
+          rights.requireRoute(connection, inside);
+          return accepted(await ask('open', { owner: userId, connection, inside, place }));
+        });
         return { channel: await channelView(context, channel), code };
       }),
 
@@ -485,10 +555,10 @@ export function createChannelManagementModule(
             break;
           case 'outside': {
             const { connection, place } = wanted;
-            await withRights(context, (rights) =>
-              rights.requireRoute(connection, rights.ownChannel(id).inside)
-            );
-            ({ code } = accepted(await ask('move', { ...owned, connection, place })));
+            ({ code } = await withRights(context, async (rights) => {
+              rights.requireRoute(connection, rights.ownChannel(id).inside);
+              return accepted(await ask('move', { ...owned, connection, place }));
+            }));
             await settle(actor, [id]);
             break;
           }
@@ -521,57 +591,97 @@ export function createChannelManagementModule(
       }),
 
     'channel.connection-add': ({ name, owner, program }, context) =>
-      change(context, async ({ userId }) => {
-        await withRights(context, (rights) => rights.requireKeyHolder(owner));
+      change(context, async () => {
         if (!PROGRAMS.some(({ id }) => id === program))
           throw invalid('This server does not offer this program.');
-        const added = await ask('connection-add', { name, owner, program, by: userId });
-        return { connection: await connectionView(context, added.connection), key: added.key };
+        const added = await withRights(context, (rights) =>
+          ask('connection-add', { name, owner, program, ...rights.keyHolder(owner) })
+        );
+        return withKey(context, added.connection, added.key);
       }),
 
     'channel.connection-update': ({ id, change: wanted }, context) =>
       change(context, async (actor) => {
-        const { connection, records } = await withRights(context, (rights) => {
-          const connection = rights.managed(id);
-          if (wanted.kind === 'key') rights.requireKeyHolder(connection.owner);
-          return { connection, records: rights.records };
-        });
         let key: string | null = null;
         switch (wanted.kind) {
           case 'settings': {
             const { name, enabled } = wanted;
-            accepted(await ask('connection-settings', { id, name, enabled }));
+            await changeConnection(
+              context,
+              id,
+              (_rights, connection) => connection.enabled !== enabled,
+              async () => accepted(await ask('connection-settings', { id, name, enabled }))
+            );
             break;
           }
-          case 'account':
-            accepted(await ask('connection-account', { id }));
-            await settle(actor, channelsOn(records, id));
+          case 'account': {
+            const channels = await changeConnection(
+              context,
+              id,
+              () => true,
+              async ({ records }) => {
+                accepted(await ask('connection-account', { id }));
+                return channelsOn(records, id);
+              }
+            );
+            await settle(actor, channels);
             break;
+          }
           case 'key':
-            if (connection.program !== 'own')
-              throw invalid('OpenKit runs this program itself, so it has no key.');
-            ({ key } = accepted(await ask('connection-key', { id, by: actor.userId })));
+            ({ key } = await changeConnection(
+              context,
+              id,
+              (rights, { owner, program }) => {
+                rights.keyHolder(owner);
+                if (program !== 'own')
+                  throw invalid('OpenKit runs this program itself, so it has no key.');
+                return true;
+              },
+              async (rights, { owner }) =>
+                accepted(await ask('connection-key', { id, ...rights.keyHolder(owner) }))
+            ));
         }
-        return { connection: await connectionView(context, id), key };
+        return withKey(context, id, key);
       }),
 
     'channel.connection-retry': ({ id }, context) =>
       change(context, async () => {
-        await withRights(context, (rights) => rights.managed(id));
-        accepted(await ask('connection-retry', { id }));
+        await changeConnection(
+          context,
+          id,
+          (_rights, { held }) => held !== null,
+          async () => accepted(await ask('connection-retry', { id }))
+        );
         return connectionView(context, id);
       }),
 
     'channel.connection-remove': ({ id }, context) =>
       change(context, async (actor) => {
-        const channels = await withRights(context, (rights) => {
-          rights.managed(id);
-          return channelsOn(rights.records, id);
-        });
-        accepted(await ask('connection-remove', { id }));
+        const channels = await changeConnection(
+          context,
+          id,
+          () => true,
+          async ({ records }) => {
+            accepted(await ask('connection-remove', { id }));
+            return channelsOn(records, id);
+          }
+        );
         await settle(actor, channels);
         return { id };
       }),
+  };
+
+  const allowed = (connection: Connection) => {
+    const { owner, by } = connection;
+    const users = owner.kind === 'user' ? [owner.id] : [by];
+    const facts = { memberUserIds: users, extraUserIds: users };
+    return withWorkerWorkspaceMembership(
+      admission,
+      owner.kind === 'workspace'
+        ? { mode: 'workspace', workspaceId: owner.id, ...facts }
+        : { mode: 'none', ...facts },
+      () => hasOwner(connection)
+    );
   };
 
   const reconcile = () => inTurn(() => settle(null, null));
@@ -579,6 +689,7 @@ export function createChannelManagementModule(
     owner: 'Channels',
     operations,
     reconcile,
+    allowed,
     // Sign-in and work go on without Channels. Every later call tries again and tells the reason.
     recover: () =>
       reconcile().catch((error) => logRedactedErrorCause('channels_reconcile_failed', error)),

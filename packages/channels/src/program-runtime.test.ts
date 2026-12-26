@@ -57,7 +57,7 @@ async function openSend() {
 it('blocks a takeover with the old key during a change, but accepts the outstanding result', async () => {
   const { id, key, session, runtime, files, next } = await openSend();
   const takeover = initialize(randomUUID(), session);
-  const replacement = runtime.manage('connection-key', { id, by: 'admin' });
+  const waited = runtime.manage('connection-stop', { id });
   expect(await runtime.request(key, takeover)).toMatchObject({
     error: { code: -32004, message: 'later' },
   });
@@ -69,7 +69,11 @@ it('blocks a takeover with the old key during a change, but accepts the outstand
     )
   ).toMatchObject({ result: { send: null } });
   expect(next).not.toHaveBeenCalled();
-  const changed = await replacement;
+  await waited;
+  // The old key stays blocked until Core has checked the rights and stored or refused the change.
+  expect(await runtime.request(key, takeover)).toMatchObject({ error: { code: -32004 } });
+  const changed = await runtime.manage('connection-key', { id, by: 'admin' });
+  await runtime.manage('connection-go', { id });
   if (!('key' in changed)) throw new Error('Expected a replacement');
   expect(files.history.last.get(id)?.sends.get(1)?.result?.state).toBe('sent');
   expect(await runtime.request(key, takeover)).toBeNull();
@@ -86,6 +90,7 @@ it('answers a pending poll when a key is replaced without waiting for discovery'
     frame('next', { session, after: 1, outcome: { result: 'sent', text: null } })
   );
   expect(next).toHaveBeenCalledOnce();
+  await runtime.manage('connection-stop', { id });
   await runtime.manage('connection-key', { id, by: 'admin' });
   try {
     expect(
@@ -100,14 +105,16 @@ it('ends an unreported send as unknown after five seconds without admitting anot
   vi.useFakeTimers();
   try {
     const { id, key, session, runtime, files } = await openSend();
-    const disabled = runtime.manage('connection-settings', { id, name: 'Chat', enabled: false });
+    const waited = runtime.manage('connection-stop', { id });
     await vi.advanceTimersByTimeAsync(4999);
     expect(files.history.last.get(id)?.open).toBeDefined();
     expect(await runtime.request(key, initialize(randomUUID(), session))).toMatchObject({
       error: { code: -32004 },
     });
     await vi.advanceTimersByTimeAsync(1);
-    expect(await disabled).toBe(true);
+    expect(await waited).toBe(true);
+    await runtime.manage('connection-settings', { id, name: 'Chat', enabled: false });
+    await runtime.manage('connection-go', { id });
     expect(files.history.last.get(id)?.sends.get(1)?.result?.state).toBe('unknown');
     expect(await runtime.request(key, initialize(randomUUID(), session))).toMatchObject({
       error: { code: -32006 },

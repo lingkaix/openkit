@@ -23,15 +23,31 @@ function setup() {
   const files = new ChannelFiles(directory, now);
   const sessions = new Sessions(files, now);
   const confirmations = new Confirmations();
+  const stopped = new Set<string>();
   const context: ManagementContext = {
     files,
     confirmations,
     sessions,
-    stop: async (connection) => sessions.end(connection, now),
+    stop: async (connection) => {
+      stopped.add(connection);
+      sessions.end(connection, now);
+    },
+    isStopped: (connection) => stopped.has(connection),
+    go: (connection) => stopped.delete(connection),
     observe: () => ({ problem: null, lastRequestAt: null }),
     now: () => now,
   };
   const manage: Manage = (op, input) => runManagement(context, op, input);
+  /** The three steps in which Core changes a connection. */
+  const changed: Manage = async (op, input) => {
+    const { id } = input as { id: string };
+    await manage('connection-stop', { id });
+    try {
+      return await manage(op, input);
+    } finally {
+      await manage('connection-go', { id });
+    }
+  };
 
   /** Adds a connection of the person and lets its program start, as with its first request. */
   async function connect(input = true) {
@@ -88,8 +104,8 @@ function setup() {
     return last !== undefined && !last.end;
   };
   return {
-    ...{ directory, context, files, sessions, confirmations, manage, connect, startProgram },
-    ...{ openWaiting, open, stored, connectionOf, isRunning },
+    ...{ directory, context, files, sessions, confirmations, manage, changed, connect },
+    ...{ startProgram, openWaiting, open, stored, connectionOf, isRunning },
   };
 }
 
@@ -211,41 +227,57 @@ it('one outside place leads to one open agent, and a refused confirmation keeps 
 });
 
 it('shows a key once, stores its hash, and a new key ends the session of the old one', async () => {
-  const { manage, connect, connectionOf, isRunning } = setup();
+  const { manage, changed, connect, connectionOf, isRunning } = setup();
   const { connection, key } = await connect();
   expect(key).toMatch(/^okk_[\w-]{43}$/u);
   expect(connectionOf(connection)?.keyHash).toBe(`sha256:${sha256Hex(key ?? '')}`);
   const { connections } = await manage('configuration', null);
   expect(connections[0]).not.toHaveProperty('keyHash');
 
-  const replaced = await manage('connection-key', { id: connection, by: 'successor' });
+  const successor = { by: 'successor', membership: 'stay' };
+  const replaced = await changed('connection-key', { id: connection, ...successor });
   if ('refused' in replaced) throw new Error(replaced.refused);
   expect(replaced.key).not.toBe(key);
   expect(isRunning(connection)).toBe(false);
   expect(connectionOf(connection)).toMatchObject({
-    by: 'successor',
+    ...successor,
     keyHash: `sha256:${sha256Hex(replaced.key)}`,
   });
+  // Core compares the stay of the person who got the key with the present one.
+  expect((await manage('configuration', null)).connections[0]).toMatchObject(successor);
+});
+
+it('changes no connection whose program still runs', async () => {
+  const { manage, connect, connectionOf, isRunning } = setup();
+  const { connection: id } = await connect();
+  const before = connectionOf(id);
+  const changed = { refused: 'changed' };
+  expect(await manage('connection-key', { id, by: 'successor' })).toEqual(changed);
+  expect(await manage('connection-account', { id })).toEqual(changed);
+  expect(await manage('connection-remove', { id })).toEqual(changed);
+  expect(await manage('connection-settings', { id, name: 'New', enabled: false })).toEqual(changed);
+  expect(connectionOf(id)).toEqual(before);
+  expect(isRunning(id)).toBe(true);
 });
 
 it('a connection that is turned off ends its session, and a new name does not', async () => {
-  const { manage, connect, connectionOf, isRunning } = setup();
+  const { manage, changed, connect, connectionOf, isRunning } = setup();
   const { connection: id } = await connect();
   await manage('connection-settings', { id, name: 'New name', enabled: true });
   expect(isRunning(id)).toBe(true);
-  await manage('connection-settings', { id, name: 'New name', enabled: false });
+  await changed('connection-settings', { id, name: 'New name', enabled: false });
   expect(isRunning(id)).toBe(false);
   expect(connectionOf(id)).toMatchObject({ name: 'New name', enabled: false });
 });
 
 it('another account makes every Channel of the connection wait for a new confirmation', async () => {
-  const { manage, connect, open, openWaiting, confirmations, stored, connectionOf } = setup();
+  const { changed, connect, open, openWaiting, confirmations, stored, connectionOf } = setup();
   const { connection } = await connect();
   const other = await connect();
   const id = await open(connection);
   const waiting = await openWaiting(connection);
   const untouched = await open(other.connection);
-  await manage('connection-account', { id: connection });
+  await changed('connection-account', { id: connection });
   expect(connectionOf(connection)).toMatchObject({ account: null, held: null });
   expect(stored(id)).toMatchObject({ state: 'waiting', outside: null });
   expect(confirmations.receive(connection, person, waiting.code, now)).toBe(false);
@@ -267,37 +299,82 @@ it('a new inside end goes on with the same confirmation, its start and its code'
   expect(confirmations.receive(connection, person, code, now)).toBe(true);
 });
 
-it('each new confirmation starts later than the one before, also in one tick of the clock', async () => {
-  const { manage, connect, open, stored, sessions, files } = setup();
-  const { connection } = await connect();
-  const id = await open(connection);
-  const starts = [stored(id)!.since];
-  const session = files.history.last.get(connection)!.start.session;
-  for (const again of [
-    () => manage('move', { id, owner, connection }),
-    () => manage('move', { id, owner, connection }),
-    async () =>
-      sessions.status(
-        connection,
-        { session, report: 1, state: 'ready', account: { id: 'one', name: 'One' } },
-        now
-      ),
-    () => manage('connection-account', { id: connection }),
-  ]) {
-    await again();
-    expect(stored(id)?.state).toBe('waiting');
-    starts.push(stored(id)!.since);
+it.each([0, -60_000])(
+  'each new confirmation starts later than every earlier start of its Channel (clock moves by %s ms)',
+  async (step) => {
+    const { context, manage, changed, connect, openWaiting, confirmations, stored, ...rest } =
+      setup();
+    let clock = now;
+    Object.assign(context, { now: () => clock });
+    const { connection } = await connect();
+    let { id, code } = await openWaiting(connection);
+    const owned = { id, owner };
+    const starts = [stored(id)!.since];
+    const session = rest.files.history.last.get(connection)!.start.session;
+    const agree = async (next: Awaited<ReturnType<typeof manage<'confirm'>>>) => {
+      if ('refused' in next) throw new Error(next.refused);
+      const { account } = next.connection;
+      expect(await manage('commit', { current: next.current, next: next.next, account })).toBe(
+        true
+      );
+    };
+    const confirm = async () => {
+      confirmations.receive(connection, person, code, clock);
+      await agree(await manage('confirm', { ...owned, answer: person }));
+    };
+    const move = async () => {
+      const moved = await manage('move', { ...owned, connection });
+      if ('refused' in moved || !moved.code) throw new Error('Expected a new code');
+      code = moved.code;
+    };
+    const resume = async () => {
+      await manage('pause', owned);
+      await agree(await manage('prepare', { ...owned, change: { kind: 'resume' } }));
+    };
+    const inside = { kind: 'inbox', workspaces: ['space'] } as const;
+    const turn = async () =>
+      agree(await manage('prepare', { ...owned, change: { kind: 'inside', inside } }));
+    const bind = async () => {
+      const account = { id: 'one', name: 'One' };
+      rest.sessions.status(connection, { session, report: 1, state: 'ready', account }, clock);
+    };
+    const other = () => changed('connection-account', { id: connection });
+    for (const [act, state] of [
+      ...([
+        [move, 'waiting'],
+        [confirm, 'open'],
+        [move, 'waiting'],
+        [confirm, 'open'],
+      ] as const),
+      ...([
+        [resume, 'open'],
+        [move, 'waiting'],
+        [confirm, 'open'],
+        [turn, 'open'],
+      ] as const),
+      ...([
+        [move, 'waiting'],
+        [bind, 'waiting'],
+        [other, 'waiting'],
+      ] as const),
+    ]) {
+      clock += step;
+      await act();
+      const { since, ...channel } = stored(id)!;
+      expect(channel.state).toBe(state);
+      if (state === 'waiting') expect(starts.every((earlier) => earlier < since)).toBe(true);
+      else expect(since >= starts.at(-1)!).toBe(true);
+      starts.push(since);
+    }
   }
-  expect(new Set(starts).size).toBe(5);
-  expect([...starts].sort()).toEqual(starts);
-});
+);
 
 it('a removed connection takes its Channels, their codes and its session with it', async () => {
-  const { manage, connect, open, openWaiting, confirmations, files, isRunning } = setup();
+  const { changed, connect, open, openWaiting, confirmations, files, isRunning } = setup();
   const { connection } = await connect();
   await open(connection);
   const { code } = await openWaiting(connection);
-  await manage('connection-remove', { id: connection });
+  await changed('connection-remove', { id: connection });
   expect(files.configuration).toMatchObject({ connections: [], channels: [] });
   expect(confirmations.receive(connection, person, code, now)).toBe(false);
   expect(isRunning(connection)).toBe(false);
@@ -306,7 +383,8 @@ it('a removed connection takes its Channels, their codes and its session with it
 /** A connection with one reply in the queue and one that only a repeat of its message can recreate. */
 async function withOpenReplies(account: string | null) {
   const state = setup();
-  const { directory, files, sessions, confirmations, connect, manage, startProgram } = state;
+  const { directory, files, sessions, confirmations, connect, manage, changed, startProgram } =
+    state;
   const { connection: id } = await connect();
   if (account !== null)
     sessions.status(
@@ -337,6 +415,7 @@ async function withOpenReplies(account: string | null) {
   return {
     id,
     manage,
+    changed,
     /** What still goes out: from the queue in a new session, and for a repeat after a restart. */
     async sent() {
       const release = vi.fn(async () => 'released' as const);
@@ -361,8 +440,8 @@ async function withOpenReplies(account: string | null) {
 it.each([null, 'account'])(
   'sends no earlier reply after the person says that the account changed (account before: %s)',
   async (account) => {
-    const { id, manage, sent, besides } = await withOpenReplies(account);
-    expect(await besides(() => manage('connection-account', { id }))).toBe(1);
+    const { id, changed, sent, besides } = await withOpenReplies(account);
+    expect(await besides(() => changed('connection-account', { id }))).toBe(1);
     expect(await sent()).toEqual({ queued: 0, repeated: 0 });
   }
 );
