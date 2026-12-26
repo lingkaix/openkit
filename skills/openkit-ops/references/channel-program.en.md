@@ -136,7 +136,7 @@ The examples belong together: one session, from its start to its end.
 - `report` is a whole number that is higher for each new report of the session, beginning with 1.
 - Report `ready` with the account after each start, as soon as the platform works. `account.id` has at most 256 characters and never changes for the same account.
 - A connection that has never named its account can use `message` and `next` directly after `initialize`, without any `status`.
-- A connection that has named its account once must name it again in each session, with `ready`. Until then `next` answers with `null` and `message` with the error `later`.
+- A connection that has named its account once must name it again in each session, with `ready`. Until then `next` answers with `{ "send": null }` and `message` with the error `later`.
 - So `ready` before the first `message` and the first `next` is always right. It is also the only way in which OpenKit sees by itself that the account has changed.
 
 When the platform does not work, say so once a minute, each time with a higher `report`, and do not ask for messages meanwhile. They then wait in OpenKit and not in your program. The text is shown in the App: use a fixed sentence without secrets and without words of a person.
@@ -155,7 +155,7 @@ When the platform does not work, say so once a minute, each time with a higher `
 }
 ```
 
-If the platform refuses the login, report it and do not try again by yourself. Repeated attempts can lock the account.
+If the platform refuses the login, whether you ask it for messages or send one, finish the open message, report the problem once, and then [end in order](#the-orderly-end). Do not try again by yourself. Repeated attempts can lock the account.
 
 ### `message`: Hand In What A Person Wrote
 
@@ -190,11 +190,11 @@ If the platform refuses the login, report it and do not try again by yourself. R
 - `time` is when the message was written, as the platform says it, in UTC with `Z` at the end. Never use the time at which your program got it.
 - Fill in only what the platform sent, so that two copies of your program build the same request for the same message.
 
-The answer `{}` says that OpenKit has decided about the message. It does not say that work has started. If it has not, the person gets one sentence with the reason, for example because the agent is still busy or because the message was written before the channel was opened. Your program does nothing about that.
+The answer `{}` says that OpenKit has decided about the message. It does not say that work has started. The agent can still be busy, or the message can be older than the channel. OpenKit then usually sends the person one sentence with the reason, but not for each message: some of these sentences come at most once an hour for one place. Your program does nothing about that.
 
 **Confirm a message to the platform only after this answer.** A message that you confirm before can be lost. If the platform wants a confirmation earlier, store the message first.
 
-OpenKit reads only text. When a person sends a picture without words, hand it in with an empty `text`, so that OpenKit can tell them. When a picture has words, hand in the words. The picture is left out.
+OpenKit reads only text. When a person sends a picture without words, hand it in with an empty `text`. OpenKit then tells a person with an open channel that it reads only text. When a picture has words, hand in the words. The picture is left out.
 
 ### `next`: Get What To Send
 
@@ -265,8 +265,8 @@ Then report the result with the next question. `after` is the number of the mess
 | `refused` | The platform will not take this message or this place | It pauses the channel and shows `outcome.text` as the reason |
 | `unknown` | Perhaps it went out, for example because the connection broke after the request | It shows this to the person and never sends the message again |
 
-- **Send each number once.** Never repeat a message by yourself, also not after an error. If you are not certain that nothing went out, the result is `unknown`.
-- Decide by what the answer of the platform means, not by its HTTP status alone. Some platforms answer with status 200 and say inside that they refused the message.
+- **Send each number at most once.** If `next` brings a number again, do not send it: report its known result with the next question. Never send a number that is lower than the last one. Never repeat a message by yourself, also not after an error. If you are not certain that nothing went out, the result is `unknown`.
+- Decide by what the answer of the platform means, not by its HTTP status alone. Some platforms answer with status 200 and say inside that they refused the message. `sent` needs an answer that clearly says so, and `refused` too. An answer that is incomplete or not readable is `unknown`.
 - `outcome.text` is `null` or a short reason for the person. OpenKit shows the first 500 characters.
 - At the start `after` is 0 and `outcome` is `null`. Later, both stay as they are until the next message is finished.
 - Numbers grow, but there can be gaps.
@@ -294,8 +294,10 @@ A copy that does not know the last session sends `null`. If there was one before
 }
 ```
 
-- If `active` is `false`, the other copy is gone. Send `initialize` again with the same `session`, and with `data.session` in `replaces`.
+- If `active` is `false`, the other copy has said `stopped` or has been silent for a while. You may replace it. Send `initialize` again with the same `session`, and with `data.session` in `replaces`.
 - If `active` is `true`, another copy works. Wait 30 seconds and ask again, or stop. Replace it only when the person who runs the program says so, and only once.
+
+`active` is advice and no proof. A copy that was silent for too long can still run. When it asks again, it hears that another copy works now, and gets nothing more.
 
 A copy that ends without a word counts as active for about 90 seconds more. A session goes on when OpenKit restarts.
 
@@ -303,9 +305,14 @@ A copy that ends without a word counts as active for about 90 seconds more. A se
 
 If no answer came, send **exactly the same request again**, as often as needed and with growing pauses. It has one effect. This is also right after a restart of OpenKit.
 
-What makes a request the same is the session for `initialize`, the `report` for `status`, the `id` for `message`, and `after` for `next`. The same one with other content is refused with `id_conflict`, and nothing is done.
+| Method | What names the request | The same again |
+|---|---|---|
+| `initialize` | `session` | The same answer, as long as the session is not over |
+| `status` | `report`, within its session | `{}`, if it was the last report. A lower number is refused, also with the same content. |
+| `message` | `id`, for the whole connection and across all its sessions | `{}`, and no second effect. The `session` may be another one, everything else must be the same. |
+| `next` | `after`, within its session | The open message again. If none is open, it can be a new message. |
 
-If your program gets a message with a number that it has already sent, it reports the known result again and does not send.
+The same name with other content is refused with `id_conflict`, and nothing is done.
 
 ## The Orderly End
 
@@ -389,7 +396,7 @@ An error stands in `error` of the answer. It has a `code`, a `message`, and for 
 | -32003 | `version_not_supported` | OpenKit does not speak this `protocolVersion`. `data.supported` names the ones that it speaks. | Stop. The program has to be changed. |
 | -32004 | `later` | OpenKit cannot decide now, or the account is not named yet | Send the same request again after `data.retryAfterSeconds` |
 | -32005 | `id_conflict` | This ID already stands for something else. `data.field` names the field. | After `message`: write the code to the log, confirm the message to the platform and go on. After another method the program has a fault: start a new session. |
-| -32006 | `connection_off` | A person has switched the connection off | Wait 30 seconds, then start a new session |
+| -32006 | `connection_off` | A person has switched the connection off, or it is no longer permitted | Wait 30 seconds, then start a new session |
 | -32700 | Free text | The body is not JSON | Do not repeat it. After `message`: write the code to the log, confirm the message to the platform and go on. After another method the program has a fault. |
 | -32600 | Free text | The form of the request is wrong, or it is larger than 64 KiB | As after -32700 |
 | -32601 | Free text | There is no such method, or `message` without `input` | As after -32700 |
@@ -415,7 +422,7 @@ The program says who wrote a message. So whoever runs it, or has its key, can wr
 
 - The key opens only the four methods of this connection, nothing else in OpenKit. That is enough to write in the name of others, so treat it like a password.
 - OpenKit shows it once and keeps only a digest of it. Put it into a file that only the account of the program can read, or into the secret store of your platform. Do not put it on a command line, in an address, in the source code or in a chat.
-- Write neither a key nor the text of a message to a log. Take care with errors of an HTTP library: some print the address, and some platforms want their token in it.
+- Write neither a key nor the text of a message to a log. Of an error of OpenKit write only the `code`, because `message` and `field` can hold free text. Take care with errors of an HTTP library: some print the address, and some platforms want their token in it.
 - **If the key is lost or somebody else has seen it,** make a new key on the page of the connection. The old key ends at once, together with the session and a waiting question. The running program gets HTTP status 401 and stops. Enter the new key and start it again. The channels stay confirmed.
 - A new key also locks out a forgotten old copy of the program. Switching the connection off does not: after it is on again, an old copy goes on.
 
@@ -423,7 +430,7 @@ The program says who wrote a message. So whoever runs it, or has its key, can wr
 
 - OpenKit cannot call back a message that a copy has already got. If another copy takes over at that moment, the first one can still send it. OpenKit then shows `unknown` and does not give it to the new copy.
 - A message can be `unknown` although nobody sent it, when the answer was lost and the program crashed. OpenKit prefers this to a double message.
-- An old deployment of your program that is started again takes over when the newer one has been silent for 90 seconds. If you cannot stop it, make a new key.
+- An old deployment of your program that is started again takes over when the newer one has been silent for about 90 seconds. If you cannot stop it, make a new key.
 
 ## A Complete Example
 
@@ -460,8 +467,9 @@ const pause = (seconds) =>
 
 /** OpenKit answered with an error, and the same request would get it again. */
 class Refused extends Error {
-  constructor({ code, message, data }) {
-    super(`${code} ${message}`);
+  constructor({ code, data }) {
+    // The rest of an error is free text, which does not belong into a log.
+    super(`OpenKit answered with the error ${Number(code)}.`);
     this.code = code;
     this.data = data ?? {};
   }
@@ -469,9 +477,12 @@ class Refused extends Error {
 /** Only a person can go on from here. */
 class Stop extends Error {}
 
-/** Sends one request until there is an answer. A repetition is exactly the same request. */
+/** The request as it goes out. A repetition has the same bytes. */
+const encode = (method, params) => JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+
+/** Sends one request until there is an answer. */
 async function call(method, params, signal = new AbortController().signal) {
-  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+  const body = encode(method, params);
   for (let seconds = 1; ; seconds = Math.min(seconds * 2, 30)) {
     let answer = null;
     try {
@@ -531,9 +542,18 @@ async function start() {
   return null;
 }
 
+/** A request has at most 64 KiB. A text that makes it larger is too long for OpenKit in any case. */
+function fitting(message) {
+  if (Buffer.byteLength(encode('message', message)) <= 64 * 1024) return message;
+  return { ...message, text: Array.from(message.text).slice(0, 4001).join('') };
+}
+
 // ---- Telegram ----
 
-/** One request to Telegram. Status 0 says that no answer came, and `fault` then says why. */
+/**
+ * One request to Telegram. It has a `result` only if Telegram says that it did it, and `refused` with a
+ * code only if Telegram says that it did not. Without both, nobody knows. `fault` can say why.
+ */
 async function telegram(method, body, signal = new AbortController().signal) {
   try {
     const response = await fetch(`${TELEGRAM_URL}/bot${TELEGRAM_TOKEN}/${method}`, {
@@ -543,11 +563,20 @@ async function telegram(method, body, signal = new AbortController().signal) {
       redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(40_000)]),
     });
-    return { status: response.status, answer: await response.json().catch(() => null) };
+    const answer = await response.json();
+    if (answer?.ok === true) return { result: answer.result };
+    if (answer?.ok === false && Number.isInteger(answer.error_code))
+      return { refused: answer.error_code, retryAfter: answer.parameters?.retry_after };
+    return {};
   } catch (error) {
-    return { status: 0, answer: null, fault: error.cause?.code };
+    return { fault: error.cause?.code };
   }
 }
+
+/** Telegram does not take the token. Another attempt with it could lock the account. */
+class LoginRefused extends Stop {}
+const LOGIN_REFUSED = [401, 404];
+const NO_LOGIN = 'Telegram refused the token.';
 
 /** Without a connection Telegram cannot have the message. */
 const NEVER_CONNECTED = [
@@ -561,17 +590,17 @@ const NEVER_CONNECTED = [
 
 /** Sends one message once, and says what is certain about it. */
 async function deliver({ place, text, link }) {
-  const { status, fault } = await telegram('sendMessage', {
+  const { result, refused, fault } = await telegram('sendMessage', {
     chat_id: place,
     text: link ? `${text}\n${link}` : text,
     link_preview_options: { is_disabled: true },
   });
-  if (status === 200) return { result: 'sent', text: null };
-  // Too many requests, or a token that Telegram does not take: nothing went out.
-  if ([401, 404, 429].includes(status) || NEVER_CONNECTED.includes(fault))
-    return { result: 'not-sent', text: null };
-  if (status >= 400 && status < 500)
-    return { result: 'refused', text: `Telegram refused the message with status ${status}.` };
+  if (Number.isInteger(result?.message_id)) return { result: 'sent', text: null };
+  if (LOGIN_REFUSED.includes(refused)) return { result: 'not-sent', text: NO_LOGIN };
+  // Too many requests, or no connection: nothing went out.
+  if (refused === 429 || NEVER_CONNECTED.includes(fault)) return { result: 'not-sent', text: null };
+  if (refused >= 400 && refused < 500)
+    return { result: 'refused', text: `Telegram refused the message with code ${refused}.` };
   // Telegram may have it. Never send it again.
   return { result: 'unknown', text: null };
 }
@@ -583,10 +612,8 @@ function incoming(bot, { message_id, chat, from, date, text, caption }) {
     id: `${bot.id}/${chat.id}/${message_id}`,
     place: String(chat.id),
     sender: String(from.id),
-    // A picture without words has an empty text. OpenKit tells the person that it reads only text.
-    text: Array.from(text ?? caption ?? '')
-      .slice(0, 4001)
-      .join(''),
+    // A picture without words has an empty text. OpenKit decides what the person then hears.
+    text: text ?? caption ?? '',
     time: new Date(date * 1000).toISOString(),
   };
 }
@@ -598,67 +625,60 @@ async function work(session) {
   const over = new AbortController();
   const signal = AbortSignal.any([over.signal, stopping.signal]);
   let report = 0;
-  const status = (params) => {
+  const status = (params, until) => {
     report += 1;
-    return call('status', { session, report, ...params }, signal);
+    return call('status', { session, report, ...params }, until);
   };
 
   let bot = null;
   let isWorking = false;
   let reportedAt = 0;
   /** Asks Telegram until it answers. As long as it does not, OpenKit hears that once a minute. */
-  async function ask(method, body) {
+  async function ask(method, body, isComplete) {
     for (let seconds = 1; ; seconds = Math.min(seconds * 2, 60)) {
       // After a fault the first answer comes at once, so that OpenKit soon hears that it is over.
       const question = isWorking ? body : { ...body, timeout: 0 };
-      const { status: code, answer } = await telegram(method, question, signal);
+      const { result, refused, retryAfter } = await telegram(method, question, signal);
       signal.throwIfAborted();
-      if (code === 200 && answer) {
+      if (isComplete(result)) {
         // The first question is who this bot is. OpenKit has to know that in each session.
-        bot ??= answer.result;
+        bot ??= result;
         if (!isWorking) {
           const name = bot.username ?? bot.first_name;
-          await status({ state: 'ready', account: { id: String(bot.id), name } });
+          await status({ state: 'ready', account: { id: String(bot.id), name } }, signal);
           log('Telegram works.');
         }
         isWorking = true;
-        return answer.result;
+        return result;
       }
       isWorking = false;
-      if (code === 401 || code === 404) {
-        await status({ state: 'problem', text: 'Telegram refused the token.' });
-        // Another attempt with the same token could lock the account.
-        throw new Stop('Telegram refused the token.');
-      }
+      if (LOGIN_REFUSED.includes(refused)) throw new LoginRefused(NO_LOGIN);
       if (Date.now() - reportedAt > 55_000) {
         reportedAt = Date.now();
-        log(`Telegram does not work, status ${code}.`);
-        await status({ state: 'problem', text: `Telegram does not work, status ${code}.` });
+        const text = `Telegram does not work${refused ? `, code ${refused}` : ''}.`;
+        log(text);
+        await status({ state: 'problem', text }, signal);
       }
-      const asked = answer?.parameters?.retry_after ?? seconds;
-      await wait(Math.min(asked, 60) * 1000, undefined, { signal });
+      await wait(Math.min(retryAfter ?? seconds, 60) * 1000, undefined, { signal });
     }
   }
 
   async function receive() {
-    await ask('getMe', {});
+    await ask('getMe', {}, (result) => Number.isInteger(result?.id));
     let offset = 0;
     for (;;) {
       // This also confirms every update below the offset. Telegram hands out the others again.
-      const updates = await ask('getUpdates', {
-        offset,
-        timeout: 25,
-        allowed_updates: ['message'],
-      });
+      const question = { offset, timeout: 25, allowed_updates: ['message'] };
+      const updates = await ask('getUpdates', question, Array.isArray);
       for (const { update_id, message } of updates) {
         // A place must reach one person, so messages of groups and of other bots stay out.
         if (message?.chat.type === 'private' && !message.from.is_bot) {
           try {
-            await call('message', { session, ...incoming(bot, message) }, signal);
+            await call('message', fitting({ session, ...incoming(bot, message) }), signal);
           } catch (error) {
             // OpenKit has decided about this one message, and the next one still counts.
-            if (![-32005, -32600, -32601, -32602].includes(error.code)) throw error;
-            log(`OpenKit refused a message: ${error.message} ${error.data.field ?? ''}`);
+            if (![-32005, -32700, -32600, -32601, -32602].includes(error.code)) throw error;
+            log(`A message was not taken. ${error.message}`);
           }
         }
         offset = update_id + 1;
@@ -679,10 +699,15 @@ async function work(session) {
       }
       const { send: message } = await call('next', { session, after, outcome }, signal);
       isReported = message === null;
-      if (message) {
-        outcome = await deliver(message);
-        after = message.number;
+      if (!message) continue;
+      if (message.number <= after) {
+        // This copy has tried that number already. The next question says again how it went.
+        await wait(1000, undefined, { signal });
+        continue;
       }
+      outcome = await deliver(message);
+      after = message.number;
+      if (outcome.text === NO_LOGIN) throw new LoginRefused(NO_LOGIN);
     }
   }
 
@@ -693,10 +718,15 @@ async function work(session) {
   };
   // A message that is being sent is finished first, so its result is known.
   await Promise.all([receive().catch(end), send().catch(end)]);
+  if (reason && !(reason instanceof LoginRefused)) throw reason;
+  try {
+    if (reason) await status({ state: 'problem', text: reason.message });
+    // The orderly end: the last result, and the promise that this copy sends nothing more.
+    await status({ state: 'stopped', after, outcome });
+  } catch (error) {
+    throw reason ?? error;
+  }
   if (reason) throw reason;
-  // The orderly end: the last result, and the promise that this copy sends nothing more.
-  report += 1;
-  await call('status', { session, report, state: 'stopped', after, outcome });
 }
 
 // ---- Sessions, one after the other ----
@@ -712,7 +742,7 @@ while (!stopping.signal.aborted) {
       break;
     }
     if (!(error instanceof Refused)) throw error;
-    log(`OpenKit ended the session: ${error.message}`);
+    log(`The session is over. ${error.message}`);
     if (error.code === -32001 && error.data.replaced) break;
     if (error.code === -32006) await pause(30);
     else if (error.code === -32001 || error.code === -32005) await pause(1);
@@ -723,7 +753,14 @@ while (!stopping.signal.aborted) {
 log('Stopped.');
 ```
 
-Write its three values into a file `telegram.env` with an editor:
+First make an empty file that only your account can read:
+
+```sh
+touch telegram.env
+chmod 600 telegram.env
+```
+
+Then write the three values into it with an editor:
 
 ```text
 OPENKIT_URL=https://openkit.example
@@ -731,10 +768,9 @@ OPENKIT_KEY=the key that OpenKit showed
 TELEGRAM_TOKEN=the token of the bot
 ```
 
-Then let only your account read the file, and start the program:
+Start the program:
 
 ```sh
-chmod 600 telegram.env
 node --env-file=telegram.env telegram.mjs
 ```
 

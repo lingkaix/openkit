@@ -24,8 +24,9 @@ const pause = (seconds) =>
 
 /** OpenKit answered with an error, and the same request would get it again. */
 class Refused extends Error {
-  constructor({ code, message, data }) {
-    super(`${code} ${message}`);
+  constructor({ code, data }) {
+    // The rest of an error is free text, which does not belong into a log.
+    super(`OpenKit answered with the error ${Number(code)}.`);
     this.code = code;
     this.data = data ?? {};
   }
@@ -33,9 +34,12 @@ class Refused extends Error {
 /** Only a person can go on from here. */
 class Stop extends Error {}
 
-/** Sends one request until there is an answer. A repetition is exactly the same request. */
+/** The request as it goes out. A repetition has the same bytes. */
+const encode = (method, params) => JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+
+/** Sends one request until there is an answer. */
 async function call(method, params, signal = new AbortController().signal) {
-  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+  const body = encode(method, params);
   for (let seconds = 1; ; seconds = Math.min(seconds * 2, 30)) {
     let answer = null;
     try {
@@ -95,9 +99,18 @@ async function start() {
   return null;
 }
 
+/** A request has at most 64 KiB. A text that makes it larger is too long for OpenKit in any case. */
+function fitting(message) {
+  if (Buffer.byteLength(encode('message', message)) <= 64 * 1024) return message;
+  return { ...message, text: Array.from(message.text).slice(0, 4001).join('') };
+}
+
 // ---- Telegram ----
 
-/** One request to Telegram. Status 0 says that no answer came, and `fault` then says why. */
+/**
+ * One request to Telegram. It has a `result` only if Telegram says that it did it, and `refused` with a
+ * code only if Telegram says that it did not. Without both, nobody knows. `fault` can say why.
+ */
 async function telegram(method, body, signal = new AbortController().signal) {
   try {
     const response = await fetch(`${TELEGRAM_URL}/bot${TELEGRAM_TOKEN}/${method}`, {
@@ -107,11 +120,20 @@ async function telegram(method, body, signal = new AbortController().signal) {
       redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(40_000)]),
     });
-    return { status: response.status, answer: await response.json().catch(() => null) };
+    const answer = await response.json();
+    if (answer?.ok === true) return { result: answer.result };
+    if (answer?.ok === false && Number.isInteger(answer.error_code))
+      return { refused: answer.error_code, retryAfter: answer.parameters?.retry_after };
+    return {};
   } catch (error) {
-    return { status: 0, answer: null, fault: error.cause?.code };
+    return { fault: error.cause?.code };
   }
 }
+
+/** Telegram does not take the token. Another attempt with it could lock the account. */
+class LoginRefused extends Stop {}
+const LOGIN_REFUSED = [401, 404];
+const NO_LOGIN = 'Telegram refused the token.';
 
 /** Without a connection Telegram cannot have the message. */
 const NEVER_CONNECTED = [
@@ -125,17 +147,17 @@ const NEVER_CONNECTED = [
 
 /** Sends one message once, and says what is certain about it. */
 async function deliver({ place, text, link }) {
-  const { status, fault } = await telegram('sendMessage', {
+  const { result, refused, fault } = await telegram('sendMessage', {
     chat_id: place,
     text: link ? `${text}\n${link}` : text,
     link_preview_options: { is_disabled: true },
   });
-  if (status === 200) return { result: 'sent', text: null };
-  // Too many requests, or a token that Telegram does not take: nothing went out.
-  if ([401, 404, 429].includes(status) || NEVER_CONNECTED.includes(fault))
-    return { result: 'not-sent', text: null };
-  if (status >= 400 && status < 500)
-    return { result: 'refused', text: `Telegram refused the message with status ${status}.` };
+  if (Number.isInteger(result?.message_id)) return { result: 'sent', text: null };
+  if (LOGIN_REFUSED.includes(refused)) return { result: 'not-sent', text: NO_LOGIN };
+  // Too many requests, or no connection: nothing went out.
+  if (refused === 429 || NEVER_CONNECTED.includes(fault)) return { result: 'not-sent', text: null };
+  if (refused >= 400 && refused < 500)
+    return { result: 'refused', text: `Telegram refused the message with code ${refused}.` };
   // Telegram may have it. Never send it again.
   return { result: 'unknown', text: null };
 }
@@ -147,10 +169,8 @@ function incoming(bot, { message_id, chat, from, date, text, caption }) {
     id: `${bot.id}/${chat.id}/${message_id}`,
     place: String(chat.id),
     sender: String(from.id),
-    // A picture without words has an empty text. OpenKit tells the person that it reads only text.
-    text: Array.from(text ?? caption ?? '')
-      .slice(0, 4001)
-      .join(''),
+    // A picture without words has an empty text. OpenKit decides what the person then hears.
+    text: text ?? caption ?? '',
     time: new Date(date * 1000).toISOString(),
   };
 }
@@ -162,67 +182,60 @@ async function work(session) {
   const over = new AbortController();
   const signal = AbortSignal.any([over.signal, stopping.signal]);
   let report = 0;
-  const status = (params) => {
+  const status = (params, until) => {
     report += 1;
-    return call('status', { session, report, ...params }, signal);
+    return call('status', { session, report, ...params }, until);
   };
 
   let bot = null;
   let isWorking = false;
   let reportedAt = 0;
   /** Asks Telegram until it answers. As long as it does not, OpenKit hears that once a minute. */
-  async function ask(method, body) {
+  async function ask(method, body, isComplete) {
     for (let seconds = 1; ; seconds = Math.min(seconds * 2, 60)) {
       // After a fault the first answer comes at once, so that OpenKit soon hears that it is over.
       const question = isWorking ? body : { ...body, timeout: 0 };
-      const { status: code, answer } = await telegram(method, question, signal);
+      const { result, refused, retryAfter } = await telegram(method, question, signal);
       signal.throwIfAborted();
-      if (code === 200 && answer) {
+      if (isComplete(result)) {
         // The first question is who this bot is. OpenKit has to know that in each session.
-        bot ??= answer.result;
+        bot ??= result;
         if (!isWorking) {
           const name = bot.username ?? bot.first_name;
-          await status({ state: 'ready', account: { id: String(bot.id), name } });
+          await status({ state: 'ready', account: { id: String(bot.id), name } }, signal);
           log('Telegram works.');
         }
         isWorking = true;
-        return answer.result;
+        return result;
       }
       isWorking = false;
-      if (code === 401 || code === 404) {
-        await status({ state: 'problem', text: 'Telegram refused the token.' });
-        // Another attempt with the same token could lock the account.
-        throw new Stop('Telegram refused the token.');
-      }
+      if (LOGIN_REFUSED.includes(refused)) throw new LoginRefused(NO_LOGIN);
       if (Date.now() - reportedAt > 55_000) {
         reportedAt = Date.now();
-        log(`Telegram does not work, status ${code}.`);
-        await status({ state: 'problem', text: `Telegram does not work, status ${code}.` });
+        const text = `Telegram does not work${refused ? `, code ${refused}` : ''}.`;
+        log(text);
+        await status({ state: 'problem', text }, signal);
       }
-      const asked = answer?.parameters?.retry_after ?? seconds;
-      await wait(Math.min(asked, 60) * 1000, undefined, { signal });
+      await wait(Math.min(retryAfter ?? seconds, 60) * 1000, undefined, { signal });
     }
   }
 
   async function receive() {
-    await ask('getMe', {});
+    await ask('getMe', {}, (result) => Number.isInteger(result?.id));
     let offset = 0;
     for (;;) {
       // This also confirms every update below the offset. Telegram hands out the others again.
-      const updates = await ask('getUpdates', {
-        offset,
-        timeout: 25,
-        allowed_updates: ['message'],
-      });
+      const question = { offset, timeout: 25, allowed_updates: ['message'] };
+      const updates = await ask('getUpdates', question, Array.isArray);
       for (const { update_id, message } of updates) {
         // A place must reach one person, so messages of groups and of other bots stay out.
         if (message?.chat.type === 'private' && !message.from.is_bot) {
           try {
-            await call('message', { session, ...incoming(bot, message) }, signal);
+            await call('message', fitting({ session, ...incoming(bot, message) }), signal);
           } catch (error) {
             // OpenKit has decided about this one message, and the next one still counts.
-            if (![-32005, -32600, -32601, -32602].includes(error.code)) throw error;
-            log(`OpenKit refused a message: ${error.message} ${error.data.field ?? ''}`);
+            if (![-32005, -32700, -32600, -32601, -32602].includes(error.code)) throw error;
+            log(`A message was not taken. ${error.message}`);
           }
         }
         offset = update_id + 1;
@@ -243,10 +256,15 @@ async function work(session) {
       }
       const { send: message } = await call('next', { session, after, outcome }, signal);
       isReported = message === null;
-      if (message) {
-        outcome = await deliver(message);
-        after = message.number;
+      if (!message) continue;
+      if (message.number <= after) {
+        // This copy has tried that number already. The next question says again how it went.
+        await wait(1000, undefined, { signal });
+        continue;
       }
+      outcome = await deliver(message);
+      after = message.number;
+      if (outcome.text === NO_LOGIN) throw new LoginRefused(NO_LOGIN);
     }
   }
 
@@ -257,10 +275,15 @@ async function work(session) {
   };
   // A message that is being sent is finished first, so its result is known.
   await Promise.all([receive().catch(end), send().catch(end)]);
+  if (reason && !(reason instanceof LoginRefused)) throw reason;
+  try {
+    if (reason) await status({ state: 'problem', text: reason.message });
+    // The orderly end: the last result, and the promise that this copy sends nothing more.
+    await status({ state: 'stopped', after, outcome });
+  } catch (error) {
+    throw reason ?? error;
+  }
   if (reason) throw reason;
-  // The orderly end: the last result, and the promise that this copy sends nothing more.
-  report += 1;
-  await call('status', { session, report, state: 'stopped', after, outcome });
 }
 
 // ---- Sessions, one after the other ----
@@ -276,7 +299,7 @@ while (!stopping.signal.aborted) {
       break;
     }
     if (!(error instanceof Refused)) throw error;
-    log(`OpenKit ended the session: ${error.message}`);
+    log(`The session is over. ${error.message}`);
     if (error.code === -32001 && error.data.replaced) break;
     if (error.code === -32006) await pause(30);
     else if (error.code === -32001 || error.code === -32005) await pause(1);

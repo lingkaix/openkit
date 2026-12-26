@@ -106,7 +106,12 @@ describe('The example program', () => {
       [{ status: 429 }, 'not-sent'],
       [{ status: 502 }, 'unknown'],
       [null, 'unknown'],
-      [{ status: 200, body: {} }, 'sent'],
+      // Only a positive answer that holds the message proves that it was sent.
+      [{ status: 200, raw: '' }, 'unknown'],
+      [{ status: 200, raw: '{"ok":true}' }, 'unknown'],
+      [{ status: 400, raw: '<html>' }, 'unknown'],
+      [{ status: 200, raw: '{"ok":false,"error_code":400}' }, 'refused'],
+      [{ status: 200, body: { message_id: 900 } }, 'sent'],
     ] as const;
     for (const [index, [answer, result]] of answers.entries()) {
       telegram.answer = () => answer;
@@ -117,6 +122,45 @@ describe('The example program', () => {
     expect(telegram.sent.map(({ text }) => text)).toEqual(
       answers.map((_answer, index) => `message ${index}`)
     );
+  });
+
+  it('sends each number at most once, also when OpenKit names it again', async () => {
+    await using telegram = await imitateTelegram();
+    await using endpoint = await imitateEndpoint();
+    telegram.answer = () => ({ status: 502 });
+    const numbers = [1, 1, 5, 3];
+    endpoint.fault = ({ method }) => {
+      if (method !== 'next') return null;
+      const number = numbers.shift();
+      return number
+        ? { result: { send: { number, place: '700', text: `number ${number}`, link: null } } }
+        : { error: { code: -32004, message: 'later', data: { retryAfterSeconds: 1 } } };
+    };
+    await using _program = run(endpoint, telegram);
+    await endpoint.request('next', () => numbers.length === 0);
+    await wait(200);
+    expect(telegram.sent.map(({ text }) => text)).toEqual(['number 1', 'number 5']);
+    const reports = endpoint.requests.flatMap((r) => (r.method === 'next' ? [r.params] : []));
+    const unknown = { result: 'unknown', text: null };
+    expect(reports.slice(0, 5).map(({ after, outcome }) => [after, outcome])).toEqual([
+      [0, null],
+      [1, unknown],
+      [1, unknown],
+      [5, unknown],
+      [5, unknown],
+    ]);
+  });
+
+  it('cuts a text only when the request would be too large', async () => {
+    await using telegram = await imitateTelegram();
+    await using endpoint = await imitateEndpoint();
+    await using _program = run(endpoint, telegram);
+    const fits = `${'a'.repeat(4001)}b`;
+    telegram.write({ text: fits });
+    telegram.write({ text: 'é'.repeat(40_000) });
+    const second = await endpoint.request('message', ({ id }) => id === '100/700/11');
+    expect(second.text).toBe('é'.repeat(4001));
+    expect((await endpoint.request('message')).text).toBe(fits);
   });
 
   it('repeats exactly the same request when its answer is lost', async () => {
@@ -152,7 +196,7 @@ describe('The example program', () => {
     await using _third = run(endpoint, telegram, '--take-over');
     // The second copy hears that it was replaced, and does not come back.
     expect(await second.exit).toBe(0);
-    expect(second.output()).toContain('session_ended');
+    expect(second.output()).toContain('-32001');
   });
 
   it('brings a message again that was not confirmed when its session ended', async () => {
@@ -171,9 +215,10 @@ describe('The example program', () => {
 
   it.each([
     [{ code: -32005, message: 'id_conflict', data: { field: 'id' } }],
-    [{ code: -32600, message: 'Invalid Request' }],
-    [{ code: -32601, message: 'Method not found' }],
-    [{ code: -32602, message: 'Invalid params', data: { field: 'time' } }],
+    [{ code: -32700, message: 'free words' }],
+    [{ code: -32600, message: 'free words' }],
+    [{ code: -32601, message: 'free words' }],
+    [{ code: -32602, message: 'free words', data: { field: 'free words' } }],
   ])('confirms a message that OpenKit refuses with $code and goes on', async (error) => {
     await using telegram = await imitateTelegram();
     await using endpoint = await imitateEndpoint();
@@ -185,6 +230,7 @@ describe('The example program', () => {
     await endpoint.request('message', ({ text }) => text === 'second');
     expect(endpoint.requests.filter(({ method }) => method === 'message')).toHaveLength(2);
     expect(program.output()).toContain(String(error.code));
+    expect(program.output()).not.toContain('free words');
   });
 
   it.each([
@@ -208,8 +254,10 @@ describe('The example program', () => {
       return fault;
     };
     await using program = run(endpoint, telegram);
-    if (starts === 1) expect(await program.exit).toBe(0);
-    else await endpoint.request('status', isReady);
+    if (starts === 1) {
+      expect(await program.exit).toBe(0);
+      expect(program.output()).not.toContain('version_not');
+    } else await endpoint.request('status', isReady);
     const sessions = endpoint.requests.flatMap((r) =>
       r.method === 'initialize' ? [r.params.session] : []
     );
@@ -235,14 +283,30 @@ describe('The example program', () => {
     await endpoint.request('next', ({ after }) => after === 1);
   });
 
-  it('tries a refused token only once', async () => {
-    await using telegram = await imitateTelegram();
-    await using endpoint = await imitateEndpoint();
-    telegram.status = 401;
-    await using program = run(endpoint, telegram);
-    expect(await program.exit).toBe(0);
-    expect(endpoint.requests.at(-1)).toMatchObject({
-      params: { state: 'problem', text: 'Telegram refused the token.' },
-    });
-  });
+  it.each(['receiving', 'sending'])(
+    'ends in order when Telegram refuses the token while %s',
+    async (way) => {
+      await using telegram = await imitateTelegram();
+      await using endpoint = await imitateEndpoint();
+      if (way === 'receiving') telegram.status = 401;
+      telegram.answer = () => ({ status: 401 });
+      await using program = run(endpoint, telegram);
+      await endpoint.request('status', isReady);
+      if (way === 'sending') {
+        endpoint.offer('700', 'first');
+        endpoint.offer('700', 'second');
+      }
+      expect(await program.exit).toBe(0);
+      const text = 'Telegram refused the token.';
+      const isSending = way === 'sending';
+      expect(telegram.sent).toHaveLength(isSending ? 1 : 0);
+      const reports = endpoint.requests.flatMap((r) => (r.method === 'status' ? [r.params] : []));
+      expect(reports.slice(1)).toMatchObject([
+        { state: 'problem', text },
+        isSending
+          ? { state: 'stopped', after: 1, outcome: { result: 'not-sent', text } }
+          : { state: 'stopped', after: 0, outcome: null },
+      ]);
+    }
+  );
 });

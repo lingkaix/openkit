@@ -3,7 +3,8 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 type Sent = { readonly chat_id: string; readonly text: string };
-type Answer = { readonly status: number; readonly body?: object };
+/** `raw` replaces the whole answer, for example to leave it incomplete. */
+type Answer = { readonly status: number; readonly body?: object; readonly raw?: string };
 
 /** The part of the Telegram Bot API that the example uses, on the loopback address. */
 export async function imitateTelegram() {
@@ -43,10 +44,15 @@ export async function imitateTelegram() {
   };
   const server = createServer(async (request, response) => {
     const body = JSON.parse(Buffer.concat(await request.toArray()).toString());
-    const reply = ({ status, body: result }: Answer) =>
+    const reply = ({ status, body: result, raw }: Answer) =>
       response
         .writeHead(status, { 'Content-Type': 'application/json' })
-        .end(JSON.stringify(status === 200 ? { ok: true, result } : { ok: false }));
+        .end(
+          raw ??
+            JSON.stringify(
+              status === 200 ? { ok: true, result } : { ok: false, error_code: status }
+            )
+        );
     const method = request.url!.replace(`/bot${telegram.token}/`, '');
     if (method === request.url) return reply({ status: 401 });
     if (method === 'getMe')
