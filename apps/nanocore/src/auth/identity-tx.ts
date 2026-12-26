@@ -1,10 +1,16 @@
 import type { PolicyDecision } from '@openkit/policy-kernel';
-import { type PolicyDocumentV1, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import {
+  type PolicyDocumentV1,
+  readRetainedV1,
+  WorkspaceIdSchema,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import {
   type ApiOperationId,
   OPERATION_METADATA,
   type OperationMetadata,
 } from '@openkit/protocol/operations';
+import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -121,11 +127,28 @@ function parseWorkspaceIdsV1(value: string): string[] {
     : [];
 }
 
+const channelWorkspaceIds = z.array(WorkspaceIdSchema);
+const channelTime = z.iso.datetime();
+
 /** A-IDN-32: only the owner can establish a fresh, non-administrative Channel principal. */
 function checkChannelPrincipal(
   record: InsertOpenKitAccessTokenRecordInput | OpenKitAccessTokenRecord
 ) {
   if (!record.principalRef?.channel) return;
+  const scope = OpenKitAccessTokenScopeSchema.parse(record.scope);
+  normalizeOpenKitAccessTokenScope(scope, record.workspaceIds);
+  channelTime.parse(record.issuedAt);
+  channelTime.parse(record.expiresAt);
+  if ('status' in record) {
+    if (record.status === 'revoked') channelTime.parse(record.revokedAt);
+    else if (
+      (record.status !== 'active' && record.status !== 'expired') ||
+      record.revokedAt !== null
+    )
+      throw new Error('Inconsistent Channel Token lifecycle.');
+    if (record.rotatedGraceExpiresAt !== null)
+      throw new Error('Unexpected Channel Token rotation.');
+  }
   if (
     record.principalRef.id !== record.tokenId ||
     record.issuerRef?.kind !== 'user' ||
@@ -138,30 +161,36 @@ function checkChannelPrincipal(
 }
 
 function readOpenKitAccessTokenRow(row: OpenKitAccessTokenRow): OpenKitAccessTokenRecord {
-  const record = readRetainedV1(row, () => ({
-    expiresAt: row.expires_at,
-    issuedAt: row.issued_at,
-    lastUsedAt: row.last_used_at,
-    lastUsedChannel: row.last_used_channel,
-    lastUsedSource: row.last_used_source,
-    ownerUserId: row.owner_user_id,
-    issuerRef: parseIssuerRef(row.issuer_ref_json),
-    runSubject:
-      row.run_subject_json == null
-        ? null
-        : ControlAccessTokenRunSubjectSchema.parse(JSON.parse(row.run_subject_json)),
-    principalRef:
+  const record = readRetainedV1(row, () => {
+    const principalRef =
       row.principal_ref_json === null
         ? null
-        : ControlAccessTokenPrincipalRefSchema.parse(JSON.parse(row.principal_ref_json)),
-    predecessorTokenId: row.predecessor_token_id,
-    revokedAt: row.revoked_at,
-    rotatedGraceExpiresAt: row.rotated_grace_expires_at,
-    scope: row.scope,
-    status: row.status,
-    tokenId: row.token_id,
-    workspaceIds: parseWorkspaceIdsV1(row.workspace_ids_json),
-  }));
+        : ControlAccessTokenPrincipalRefSchema.parse(JSON.parse(row.principal_ref_json));
+    return {
+      expiresAt: row.expires_at,
+      issuedAt: row.issued_at,
+      lastUsedAt: row.last_used_at,
+      lastUsedChannel: row.last_used_channel,
+      lastUsedSource: row.last_used_source,
+      ownerUserId: row.owner_user_id,
+      issuerRef: parseIssuerRef(row.issuer_ref_json),
+      runSubject:
+        row.run_subject_json == null
+          ? null
+          : ControlAccessTokenRunSubjectSchema.parse(JSON.parse(row.run_subject_json)),
+      principalRef,
+      predecessorTokenId: row.predecessor_token_id,
+      revokedAt: row.revoked_at,
+      rotatedGraceExpiresAt: row.rotated_grace_expires_at,
+      scope: row.scope,
+      status: row.status,
+      tokenId: row.token_id,
+      // The legacy reader drops invalid entries. A Channel must prove its entire original scope.
+      workspaceIds: principalRef?.channel
+        ? channelWorkspaceIds.parse(JSON.parse(row.workspace_ids_json))
+        : parseWorkspaceIdsV1(row.workspace_ids_json),
+    };
+  });
   checkChannelPrincipal(record);
   return record;
 }
@@ -298,7 +327,10 @@ export function insertOpenKitAccessTokenRecordInTx(
     input.principalRef == null
       ? null
       : ControlAccessTokenPrincipalRefSchema.parse(input.principalRef);
-  checkChannelPrincipal(input);
+  if (principalRef?.channel) {
+    channelWorkspaceIds.parse(input.workspaceIds);
+    checkChannelPrincipal(input);
+  }
   if (principalRef && binding.scope === 'server-admin') {
     throw new Error('MCP clients cannot administer the Server.');
   }

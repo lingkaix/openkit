@@ -166,7 +166,45 @@ describe('canonical user lifecycle', () => {
       ).toBeNull();
       expect(getOpenKitAccessTokenRecordInTx(tx, successor.tokenId)).toBeNull();
       expect(getOpenKitAccessTokenRecordInTx(tx, tokenId)).toEqual(stored);
+      const workspace = allocateEntityId('ws');
+      const change = coreDb.sqlite.prepare(
+        'UPDATE openkit_access_tokens SET scope = ?, workspace_ids_json = ?, expires_at = ?, status = ?, revoked_at = ? WHERE token_id = ?'
+      );
+      const read = () => getOpenKitAccessTokenRecordInTx(tx, tokenId);
+      for (const [expires, status, revoked] of [
+        ['not a date', 'active', null],
+        [input.expiresAt, 'active', now.toISOString()],
+        [input.expiresAt, 'revoked', null],
+        [input.expiresAt, 'revoked', 'not a date'],
+        [input.expiresAt, 'unexpected', null],
+      ] as const) {
+        change.run('user', '[]', expires, status, revoked, tokenId);
+        expect.soft(read, `Channel lifecycle: ${status} / ${expires} / ${revoked}`).toThrow();
+      }
+      for (const [scope, ids] of [
+        ['unknown', [workspace]],
+        ['workspace', []],
+        ['workspace-readonly', [workspace, null]],
+        ['workspace', ['not a Workspace ID']],
+        ['user', [workspace]],
+        ['user', [false]],
+        ['user', {}],
+      ] as const) {
+        change.run(scope, JSON.stringify(ids), input.expiresAt, 'active', null, tokenId);
+        expect.soft(read, `Channel scope: ${scope} / ${JSON.stringify(ids)}`).toThrow();
+      }
+      change.run(
+        'workspace',
+        JSON.stringify([workspace]),
+        now.toISOString(),
+        'expired',
+        null,
+        tokenId
+      );
+      expect(read()).toMatchObject({ status: 'expired', workspaceIds: [workspace] });
+      change.run('user', '[]', input.expiresAt, 'active', null, tokenId);
       expect(revokeOpenKitAccessTokenRecordInTx(tx, tokenId, now)?.status).toBe('revoked');
+      expect(read()).toMatchObject({ status: 'revoked', revokedAt: now.toISOString() });
       // A reader must also check the association when a restored row did not pass through insert.
       const replace = coreDb.sqlite.prepare(
         'UPDATE openkit_access_tokens SET principal_ref_json = ? WHERE token_id = ?'
