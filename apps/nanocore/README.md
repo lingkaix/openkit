@@ -31,7 +31,7 @@ The [module map](../../docs/core/module-map.md) lists the modules, their respons
 | `/.well-known/oauth-protected-resource`, its `/mcp` variant and `/.well-known/oauth-authorization-server` | Discovery for browser sign-in |
 | `POST /api/oauth/register` and `POST /api/oauth/token` | Register a desktop client and exchange its authorization code |
 | `POST /mcp` | Outside agents that a person connected with a Token |
-| `/v1/models`, `/v1/chat/completions`, `/v1/responses` | The OpenAI-compatible [model Gateway](src/llm/README.md) |
+| `/v1/models`, `/v1/chat/completions`, `/v1/responses` | The OpenAI-compatible [model Gateway](src/llm/README.md), also used by Workers, internal Agents and Thread titles |
 | `/api/meta`, `/health` | Protocol version and process health, without authentication |
 
 People and tools use one HTTP/1.1 listener. A configured NanoHost gets a separate HTTP/2 listener at `nanohost.bind`, and only that listener serves `/api/nanohost/transport/*` and the private routes of Workers. A reverse proxy must expose only the first one.
