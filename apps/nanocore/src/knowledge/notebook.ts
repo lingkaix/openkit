@@ -1048,13 +1048,41 @@ export class KnowledgeNotebook {
   }
 
   /** Reads only native Source pointers through the same strict immutable tree. */
-  async readSourcePointersAsync(revision: string): Promise<Readonly<Record<string, string>>> {
+  async readSourcePointersAsync(
+    revision: string,
+    ids?: readonly string[]
+  ): Promise<Readonly<Record<string, string>>> {
     let sources: Readonly<Record<string, string>> = {};
     const { blobs } = await this.inspectRevisionTreeAsync(revision, (_entries, tree) => {
-      sources = this.sourceObjects(revision, tree);
+      const available = this.sourceObjects(revision, tree);
+      sources = ids
+        ? Object.fromEntries(ids.filter((id) => available[id]).map((id) => [id, available[id]!]))
+        : available;
       return { objects: Object.values(sources) };
     });
     return Object.fromEntries(Object.keys(sources).map((id, index) => [id, blobs[index]!]));
+  }
+
+  /** Source additions since the last settlement, oldest first. A restore may replace that history. */
+  async addedSources(from: string | undefined, head: string): Promise<string[] | null> {
+    if (!from) return null;
+    if (from === head) return [];
+    try {
+      await this.gitAsync(['merge-base', '--is-ancestor', from, head]);
+    } catch {
+      return null;
+    }
+    const files = await this.gitAsync([
+      'log',
+      '--reverse',
+      '--diff-filter=A',
+      '--name-only',
+      '--pretty=format:',
+      `${from}..${head}`,
+      '--',
+      'sources',
+    ]);
+    return [...files.matchAll(/^sources\/(ks_[\w-]+)\.md$/gmu)].map((match) => match[1]!);
   }
 
   /** Checks history's published ancestry without masking repository damage as invalid_request. */

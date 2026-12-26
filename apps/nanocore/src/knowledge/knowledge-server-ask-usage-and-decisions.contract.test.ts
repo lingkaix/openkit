@@ -663,30 +663,62 @@ it('fails knowledge.ask before the next model call and before storing an answer 
 });
 
 it('records only pages delivered by merged retrieval so editing or withdrawing a same-ID dropped page leaves the calling Assistant Turn usable', async () => {
-  // Create same-ID page "dock.md" in BOTH Workspace (higher score) and Server (lower score).
+  // Create same-ID page "dock.md" in BOTH Workspace (higher score) and Server (lower score),
+  // plus 22 matching Workspace filler pages so BM25 corpus IDF stays balanced against the 22
+  // Server overview-cap fillers below.
   const wsHead = ok(await call('knowledge.notebook.list', {}));
   const wsCreated = ok(
-    await call('knowledge.notebook.create', {
+    await call('knowledge.notebook.update', {
       baseRevision: wsHead.notebookRevision,
-      path: 'dock.md',
-      summary: 'Add workspace dock lantern schedule',
-      content: page(
-        'Dock lantern schedule',
-        'Dock lantern dock lantern dock lantern shines at Pier 1.',
-        { kind: 'workspace', workspaceId: team.workspaceId }
-      ),
+      summary: 'Add workspace dock lantern schedule and corpus fillers',
+      changes: [
+        {
+          path: 'dock.md',
+          content: page(
+            'Dock lantern schedule',
+            'Dock lantern dock lantern dock lantern shines at Pier 1.',
+            { kind: 'workspace', workspaceId: team.workspaceId }
+          ),
+        },
+        ...Array.from({ length: 22 }, (_, index) => {
+          const slug = `z-filler-${String(index + 1).padStart(2, '0')}`;
+          return {
+            path: `${slug}.md`,
+            content: page(
+              `Workspace routine entry ${slug}`,
+              `Routine workspace catalog description ${slug}.`,
+              { kind: 'workspace', workspaceId: team.workspaceId }
+            ),
+          };
+        }),
+      ],
     })
   );
   let wsDockRevision: string = wsCreated.notebookRevision;
 
-  // Create Server page "dock.md" via knowledge.server.tell + accept.
+  // Create Server page "dock.md" plus 22 alphabetically earlier filler pages via one
+  // knowledge.server.tell + accept so Server "dock" stays outside the 4 KiB Server navigation
+  // overview (Part F) and this test isolates merged knowledge_retrieval(limit: 1).
   provider.answer = (request) => {
     const tool = resultOf(request);
     if (tool === undefined) {
       const payload = userJson(request) as { information?: { reference?: string } };
       const ref = payload.information?.reference;
+      const fillers = Array.from({ length: 22 }, (_, index) => {
+        const slug = `a-filler-${String(index + 1).padStart(2, '0')}`;
+        return {
+          path: `${slug}.md`,
+          content: page(
+            `Server operational catalog entry ${slug} covering general routine procedures and baseline checklists`,
+            `Routine operational catalog description ${slug}: ${'general catalog guidance '.repeat(10).trim()}.`,
+            { kind: 'server' },
+            ref ? [ref] : []
+          ),
+        };
+      });
       return use('knowledge_notebook_edit', {
         changes: [
+          ...fillers,
           {
             path: 'dock.md',
             content: page('Dock note', 'Lantern note.', { kind: 'server' }, ref ? [ref] : []),
@@ -892,6 +924,11 @@ it('records only pages delivered by merged retrieval so editing or withdrawing a
   );
   expect(afterWithdrawDropped.selectedFromSearch).toHaveLength(1);
   expect(afterWithdrawDropped.selectedFromSearch[0]!.scope).toBe('workspace');
+  const serverOverview = (afterWithdrawDropped.assistantUserMessages[0] ?? '').split(
+    '## Server Knowledge'
+  )[1];
+  expect(serverOverview).toBeDefined();
+  expect(serverOverview).not.toContain('`dock`');
   const turn2 = ok(afterWithdrawDropped.reply);
   expect(turn2.outcome).toBe('answered');
   expect(turn2.turn.status).toBe('completed');
