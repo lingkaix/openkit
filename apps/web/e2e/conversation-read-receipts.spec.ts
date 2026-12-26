@@ -19,7 +19,7 @@ test('records an actually displayed reply and retains it after Core restart', as
     const turn = await client.operations['turn.start']({
       ...selector,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: 'core',
       input: 'Prepare the reply for the read receipt check.',
     });
     await expect

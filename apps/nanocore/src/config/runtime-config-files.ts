@@ -60,7 +60,8 @@ import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import { recordServerAuditEvent } from '../audit-events.js';
 import {
   DEV_WORKER_IMAGE_REF,
-  inspectReleaseWorkerImage,
+  type ReleaseWorkerImageResolution,
+  SOURCE_BUILD_WORKER_IMAGE,
 } from '../diagnostics/release-worker-image.js';
 import { planLogicalModel } from '../llm/gateway-execution.js';
 import { resolveLogicalModelCatalog } from '../llm/logical-models.js';
@@ -166,8 +167,8 @@ export interface RuntimeConfigFileServiceOptions {
   onDataSourceAuthorityChange?: (
     change: RuntimeConfigDataSourceAuthorityChange
   ) => void | Promise<void>;
-  /** Optional release identity path override for tests verifying release Worker image checks. */
-  releaseIdentityPath?: string | URL;
+  /** Startup Worker image classification derived once from release-identity.json. */
+  releaseWorkerImage?: ReleaseWorkerImageResolution | undefined;
 }
 
 /**
@@ -246,7 +247,7 @@ export class RuntimeConfigFileService {
   private readonly onDataSourceAuthorityChange:
     | ((change: RuntimeConfigDataSourceAuthorityChange) => void | Promise<void>)
     | undefined;
-  private readonly releaseIdentityPath: string | URL | undefined;
+  private readonly releaseWorkerImage: ReleaseWorkerImageResolution;
 
   /**
    * Creates a runtime config file service.
@@ -271,7 +272,7 @@ export class RuntimeConfigFileService {
     this.readRuntimeConfigStatus = options.readRuntimeConfigStatus;
     this.onCredentialBindingChange = options.onCredentialBindingChange;
     this.onDataSourceAuthorityChange = options.onDataSourceAuthorityChange;
-    this.releaseIdentityPath = options.releaseIdentityPath;
+    this.releaseWorkerImage = options.releaseWorkerImage ?? SOURCE_BUILD_WORKER_IMAGE;
   }
 
   /**
@@ -1478,7 +1479,7 @@ export class RuntimeConfigFileService {
       )}\n`;
     }
 
-    const workerImage = inspectReleaseWorkerImage(this.releaseIdentityPath);
+    const workerImage = this.releaseWorkerImage;
     if (workerImage.status === 'missing-in-release') {
       throw new RuntimeConfigFileServiceError(
         'release_worker_image_missing',

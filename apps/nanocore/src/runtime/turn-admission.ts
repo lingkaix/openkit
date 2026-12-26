@@ -18,6 +18,7 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import type { CoreServices } from '../composition/core-module.js';
 import { captureCoverageOf, resolveDefaultAgentId } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { resolveCoreReleaseWorkerImage } from '../diagnostics/release-worker-image.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { workspaceAuthority } from '../operation-admission.js';
@@ -148,6 +149,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     const setupOf = (manifest: AgentManifest) =>
       resolveAgentSetup(manifest, {
         supportedRequiredFeatures: supportedFeatures,
+        releaseWorkerImage: resolveCoreReleaseWorkerImage(services),
         gatewayConfig: snapshot.gatewayConfig,
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: ports.providerCredentialConfigured,

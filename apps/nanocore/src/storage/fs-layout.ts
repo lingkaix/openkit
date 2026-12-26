@@ -32,7 +32,7 @@ import {
 } from '@openkit/storage';
 import { assertScopeAdmitted, isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
-import { inspectReleaseWorkerImage } from '../diagnostics/release-worker-image.js';
+import type { ReleaseWorkerImageResolution } from '../diagnostics/release-worker-image.js';
 import { ensureEncryptedFileVaultStoreDirectory } from '../vault/vault-store-directory.js';
 import {
   ServerOwnerAdmissionError,
@@ -221,8 +221,11 @@ export interface WorkspaceLayoutPaths {
  * @param root Data root directory to initialize.
  * @returns Absolute or relative paths for the created layout.
  */
-export function ensureLayout(root: string): FsLayoutPaths {
-  const paths = ensureLayoutDirectories(root);
+export function ensureLayout(
+  root: string,
+  options?: { readonly releaseWorkerImage?: ReleaseWorkerImageResolution | undefined }
+): FsLayoutPaths {
+  const paths = ensureLayoutDirectories(root, options);
   // A visible marker may remain after a failed publication acknowledgement.
   syncCanonicalDirectory(paths.server);
   verifyNoLegacyOwnershipViolations(root);
@@ -239,7 +242,10 @@ export function ensureLayout(root: string): FsLayoutPaths {
  * @param root Data root directory to initialize.
  * @returns Paths for the initialized layout.
  */
-export function ensureLayoutDirectories(root: string): FsLayoutPaths {
+export function ensureLayoutDirectories(
+  root: string,
+  options?: { readonly releaseWorkerImage?: ReleaseWorkerImageResolution | undefined }
+): FsLayoutPaths {
   const serverRoot = resolveDataRootPath(root, 'server');
   const paths: FsLayoutPaths = {
     root,
@@ -275,7 +281,7 @@ export function ensureLayoutDirectories(root: string): FsLayoutPaths {
   }
   ensureEncryptedFileVaultStoreDirectory({ storeDir: paths.serverVault });
 
-  ensureConfigTemplateSurface(root);
+  ensureConfigTemplateSurface(root, options);
 
   return paths;
 }
@@ -287,7 +293,7 @@ export function ensureLayoutDirectories(root: string): FsLayoutPaths {
  */
 export function ensureConfigTemplateSurface(
   root: string,
-  options?: { readonly releaseIdentityPath?: string | URL | undefined }
+  options?: { readonly releaseWorkerImage?: ReleaseWorkerImageResolution | undefined }
 ): void {
   const configRoot = resolveDataRootPath(root, 'config');
   const providersRoot = join(configRoot, 'providers');
@@ -301,7 +307,7 @@ export function ensureConfigTemplateSurface(
 
   copyRootConfigTemplates(configRoot);
   copyConfigTemplates(providersRoot, 'providers', true);
-  copyConfigTemplates(agentsRoot, 'agents', false, options?.releaseIdentityPath);
+  copyConfigTemplates(agentsRoot, 'agents', false, options?.releaseWorkerImage);
 }
 
 /**
@@ -1006,7 +1012,7 @@ function copyConfigTemplates(
   targetRoot: string,
   templateKind: 'providers' | 'agents',
   copyMissingTemplates: boolean,
-  releaseIdentityPath?: string | URL
+  releaseWorkerImage?: ReleaseWorkerImageResolution
 ): void {
   const templateRoot = findConfigTemplateRoot(templateKind);
 
@@ -1014,10 +1020,10 @@ function copyConfigTemplates(
     return;
   }
 
-  const releaseWorkerImage =
-    templateKind === 'agents' ? inspectReleaseWorkerImage(releaseIdentityPath) : null;
   const pinnedWorkerImageRef =
-    releaseWorkerImage?.status === 'pinned' ? releaseWorkerImage.reference : null;
+    templateKind === 'agents' && releaseWorkerImage?.status === 'pinned'
+      ? releaseWorkerImage.reference
+      : null;
 
   for (const fileName of readdirSync(templateRoot).sort()) {
     if (!fileName.endsWith(CONFIG_TEMPLATE_SUFFIXES[templateKind])) {

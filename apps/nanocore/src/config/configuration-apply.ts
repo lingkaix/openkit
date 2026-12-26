@@ -20,6 +20,7 @@ import {
 } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
+import { resolveCoreReleaseWorkerImage } from '../diagnostics/release-worker-image.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
@@ -87,8 +88,8 @@ async function readStreamUtf8(
 
 type ApplyServices = Pick<
   CoreServices,
-  'admission' | 'dataRoot' | 'invoke' | 'mode' | 'runtimeConfig'
->;
+  'admission' | 'dataRoot' | 'invoke' | 'mode' | 'runtimeConfig' | 'releaseWorkerImage'
+> & { readonly releaseIdentity?: CoreServices['releaseIdentity'] | undefined };
 
 /** On whose authority a candidate is applied, and what stops it before its effect. */
 export interface ConfigurationApplier {
@@ -174,6 +175,7 @@ async function applyCandidate(
     userId: actor.userId,
     runtimeConfigManager: runtimeConfig,
     readRuntimeConfigStatus: () => runtimeConfig.status(),
+    releaseWorkerImage: resolveCoreReleaseWorkerImage(services),
   }).asyncView();
 
   const requireAdmin = () => {

@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { setImmediate as yieldToIo } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
+import type { ReleaseBuildIdentity } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { CapabilityLedgerOwner } from '../capability/usage-ledger.js';
-import { readReleaseIdentity } from '../diagnostics/release-identity.js';
 import type { NewTurnObservation } from '../runtime/turn-observation-records.js';
 import { recordTurnObservation } from '../runtime/turn-observations.js';
 import {
@@ -52,6 +52,8 @@ export async function recordTurnEnvironment(
   history: HistoryScope,
   turnId: string,
   environment: {
+    /** Startup release identity read once at process boot (never re-read from disk on Main). */
+    readonly release: ReleaseBuildIdentity;
     readonly systemPrompt: string;
     readonly tools: readonly {
       readonly name: string;
@@ -61,14 +63,14 @@ export async function recordTurnEnvironment(
     readonly assistantSkillAdmission?: unknown;
   }
 ): Promise<void> {
-  const { systemPrompt, tools, assistantSkillAdmission } = environment;
+  const { release, systemPrompt, tools, assistantSkillAdmission } = environment;
   await keep(history, turnId, {
     id: 'env',
     type: 'env.bound',
     ts: new Date().toISOString(),
     obs: 'nanocore',
     payload: {
-      release: readReleaseIdentity(),
+      release,
       systemPromptDigest: digestLlmSystemPrompt({
         endpoint: 'responses',
         request: { instructions: systemPrompt },

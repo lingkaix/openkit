@@ -16,6 +16,7 @@ import type { GatewayModule } from '../composition/gateway.js';
 import { applyDelegatedConfiguration } from '../config/configuration-apply.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import { resolveCoreReleaseWorkerImage } from '../diagnostics/release-worker-image.js';
 import {
   answerWithModel,
   lastAnswerText,
@@ -145,6 +146,7 @@ export function createAdministrationConversation(
           userId: actor.userId,
           runtimeConfigManager: runtimeConfig,
           readRuntimeConfigStatus: () => runtimeConfig.status(),
+          releaseWorkerImage: resolveCoreReleaseWorkerImage(services),
         }).asyncView(),
         readTurn: (failed) =>
           invoke('turn.read', failed, { kind: 'public', actor, signal: run.signal }),

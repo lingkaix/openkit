@@ -140,7 +140,7 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
       workspaceId,
       threadId: longThread.id,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: 'core',
       input: 'Reply with one short sentence so the divider check has a run.',
     });
     const shortThread = await client.operations['thread.create']({
@@ -152,7 +152,7 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
       workspaceId,
       threadId: shortThread.id,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: 'core',
       input: 'Reply with one short sentence so the short tail has a run.',
     });
 

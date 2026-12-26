@@ -36,7 +36,7 @@ test('TW9VERIFY keeps cumulative CLS at most 0.05 from navigation through divide
       workspaceId,
       threadId,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: 'core',
       input: 'Reply with one short sentence so the scale measure has a visible run.',
     });
     let resolvedItemId = '';

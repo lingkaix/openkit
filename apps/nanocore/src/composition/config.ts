@@ -7,6 +7,7 @@ import { createAgentNativeEnvironmentService } from '../config/agent-native-envi
 import { applyAdministrationConfiguration } from '../config/configuration-apply.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { createRuntimeConfigOperationImplementations } from '../config/runtime-config-operation-implementations.js';
+import { resolveCoreReleaseWorkerImage } from '../diagnostics/release-worker-image.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { revokeVaultProviderCredential } from '../providers/vault-credential-resolver.js';
@@ -28,6 +29,7 @@ export function createConfigModule(services: CoreServices): CoreModule {
       workspaceIds: [...workspaceIds],
       runtimeConfigManager: runtimeConfig,
       readRuntimeConfigStatus: () => runtimeConfig.status(),
+      releaseWorkerImage: resolveCoreReleaseWorkerImage(services),
       revokeProviderSecret: (secretRef) =>
         revokeVaultProviderCredential(
           { coreDb: { dataRoot }, vaultBackend: () => vault.backend() },

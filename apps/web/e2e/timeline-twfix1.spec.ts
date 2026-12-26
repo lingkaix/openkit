@@ -72,7 +72,7 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
       workspaceId,
       threadId,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: 'core',
       input: 'Reply with one short sentence so the timeline check has a run.',
     });
     await expect

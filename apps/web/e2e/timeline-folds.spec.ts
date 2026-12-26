@@ -39,7 +39,7 @@ test('keeps the step fold in place on desktop and at 360px', async ({ page }) =>
     const turn = await client.operations['turn.start']({
       ...selector,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: 'core',
       input: 'Prepare a short reply so the fold check has a run.',
     });
     await expect

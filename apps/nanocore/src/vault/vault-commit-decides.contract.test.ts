@@ -937,6 +937,7 @@ describe('the key of a provider', () => {
       JSON.stringify({
         schemaVersion: 1,
         enabled: true,
+        requiredFeatures: ['gateway.routing.v1'],
         defaultLogicalModelId: 'core',
         logicalModels: [
           {

@@ -128,7 +128,7 @@ async function runJourney(page: Page, kind: Journey) {
     workspaceId,
     threadId: thread.id,
     agentId: 'agent_codex_host',
-    modelId: 'smart',
+    modelId: 'core',
     input: 'Reply with one short sentence.',
   });
   await expect

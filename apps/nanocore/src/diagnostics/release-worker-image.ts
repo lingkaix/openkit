@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import type { ReleaseBuildIdentity } from '@openkit/app-api-schemas';
 
 /**
  * Image path of the App release identity file.
@@ -32,43 +32,19 @@ export type ReleaseWorkerImageResolution =
       readonly reason: string;
     };
 
+/** Source-build Worker image classification used when no tagged release image is present. */
+export const SOURCE_BUILD_WORKER_IMAGE: ReleaseWorkerImageResolution = {
+  status: 'source-build',
+  reference: null,
+  releaseTag: null,
+};
+
 /**
- * Classifies the App image's release Worker image record without silently conflating a source build
- * with a tagged release whose `workerImage.reference` is missing or malformed.
+ * Purely classifies the parsed `release-identity.json` object into the running App's Worker image
+ * state without touching the filesystem. Missing or malformed `workerImage.reference` entries on
+ * a release never throw so the server still starts and reports an actionable setup diagnostic.
  */
-export function inspectReleaseWorkerImage(
-  path: string | URL = RELEASE_IDENTITY_PATH
-): ReleaseWorkerImageResolution {
-  let bytes: Buffer;
-  try {
-    bytes = readFileSync(path);
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-      return { status: 'source-build', reference: null, releaseTag: null };
-    }
-    return {
-      status: 'missing-in-release',
-      reference: null,
-      releaseTag: null,
-      reason:
-        'The release identity file could not be read, so the pinned Worker image reference is missing. Set runtime.image.ref on this Agent or install a release that carries workerImage.reference.',
-    };
-  }
-
-  let parsed: unknown;
-  try {
-    const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    parsed = JSON.parse(raw);
-  } catch {
-    return {
-      status: 'missing-in-release',
-      reference: null,
-      releaseTag: null,
-      reason:
-        'The release identity file is malformed, so the pinned Worker image reference is missing. Set runtime.image.ref on this Agent or install a release that carries workerImage.reference.',
-    };
-  }
-
+export function classifyReleaseWorkerImage(parsed: unknown): ReleaseWorkerImageResolution {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     return {
       status: 'missing-in-release',
@@ -87,7 +63,7 @@ export function inspectReleaseWorkerImage(
 
   if (record.workerImage === undefined) {
     if (releaseTag === null) {
-      return { status: 'source-build', reference: null, releaseTag: null };
+      return SOURCE_BUILD_WORKER_IMAGE;
     }
     return {
       status: 'missing-in-release',
@@ -114,4 +90,27 @@ export function inspectReleaseWorkerImage(
       ? `Release ${releaseTag} has an invalid workerImage.reference in its release identity. Set runtime.image.ref on this Agent or install a release with a digest-pinned Worker image.`
       : 'The release identity file has an invalid workerImage.reference. Set runtime.image.ref on this Agent or fix the release identity file.',
   };
+}
+
+/** Pure in-memory fallback when a service context supplies only `ReleaseBuildIdentity`. */
+export function fallbackReleaseWorkerImage(
+  releaseIdentity?: ReleaseBuildIdentity
+): ReleaseWorkerImageResolution {
+  if (!releaseIdentity || releaseIdentity.releaseTag === null) {
+    return SOURCE_BUILD_WORKER_IMAGE;
+  }
+  return {
+    status: 'missing-in-release',
+    reference: null,
+    releaseTag: releaseIdentity.releaseTag,
+    reason: `Release ${releaseIdentity.releaseTag} does not include a pinned Worker image reference. Set runtime.image.ref on this Agent or install a release that carries workerImage.reference.`,
+  };
+}
+
+/** Resolves the startup Worker image fact carried by `CoreServices` without touching the filesystem. */
+export function resolveCoreReleaseWorkerImage(services: {
+  readonly releaseIdentity?: ReleaseBuildIdentity | undefined;
+  readonly releaseWorkerImage?: ReleaseWorkerImageResolution | undefined;
+}): ReleaseWorkerImageResolution {
+  return services.releaseWorkerImage ?? fallbackReleaseWorkerImage(services.releaseIdentity);
 }

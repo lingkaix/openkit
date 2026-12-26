@@ -285,8 +285,8 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
 
     await check(`${viewport.name} gateway family`, async () => {
       const diagnostics = await client.operations['diagnostics.app']({});
-      const model = diagnostics.gateway.models.find((item) => item.displayName === 'Smart');
-      if (!model) throw new Error('The fixture has no Smart logical model.');
+      const model = diagnostics.gateway.models.find((item) => item.displayName === 'Core');
+      if (!model) throw new Error('The fixture has no Core logical model.');
       const published = Object.hasOwn(model.contract ?? {}, 'modelFamilyId')
         ? model.contract?.modelFamilyId
         : Object.hasOwn(model, 'modelFamilyId')
@@ -299,7 +299,7 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
             ? 'mixed'
             : `Family ${published}`;
       await page.goto(`${stack!.webUrl}/settings/gateway`);
-      const card = page.getByRole('region', { name: 'Smart' });
+      const card = page.getByRole('region', { name: 'Core' });
       await expect(card).toBeVisible();
       await card.getByRole('button', { name: 'Contract', exact: true }).click();
       await expect(card.getByText(expected, { exact: true })).toBeVisible();
@@ -778,7 +778,7 @@ async function seedNotifications(client: CoreClient, workspaceId: string) {
       workspaceId,
       threadId: thread.id,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: 'core',
       input: 'Raise a Worker question for the notification page.',
     });
     const remaining = deadline - performance.now();

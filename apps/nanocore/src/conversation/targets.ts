@@ -10,6 +10,7 @@ import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { resolveDefaultAgentId } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { resolveCoreReleaseWorkerImage } from '../diagnostics/release-worker-image.js';
 import { selectRoleModel } from '../internal-agents/assistant-answer.js';
 import { type ResolvedLogicalModel, resolveTranscriptionRoute } from '../llm/logical-models.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -171,6 +172,7 @@ export function listConversationTargets(
     if (!manifest) return null;
     const { setup, diagnostics } = resolveAgentSetup(manifest, {
       supportedRequiredFeatures: execution?.supportedFeatures ?? [],
+      releaseWorkerImage: resolveCoreReleaseWorkerImage(services),
       gatewayConfig: snapshot.gatewayConfig,
       providerRegistry: snapshot.providerRegistry,
       providerCredentialConfigured,

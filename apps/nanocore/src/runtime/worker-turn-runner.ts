@@ -25,6 +25,7 @@ import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import type { ReleaseWorkerImageResolution } from '../diagnostics/release-worker-image.js';
 import {
   type AutomationStore,
   verifyAutomationQueueEntryForDispatch,
@@ -502,6 +503,7 @@ export function createWorkerTurnRunner(deps: {
   readonly hosts: HostsCoreModule;
   readonly gateway: GatewayModule;
   readonly runtimeConfig: RuntimeConfigManager;
+  readonly releaseWorkerImage?: ReleaseWorkerImageResolution | undefined;
   readonly runtimeEffects: Pick<WorkerEnvironmentRuntimeEffects, 'inspectImage' | 'inspectStorage'>;
   readonly broker: WorkerHarnessBroker;
   readonly vault: CoreServices['vault'];
@@ -513,6 +515,7 @@ export function createWorkerTurnRunner(deps: {
     hosts,
     gateway,
     runtimeConfig,
+    releaseWorkerImage,
     runtimeEffects,
     broker,
     vault,
@@ -2338,6 +2341,7 @@ export function createWorkerTurnRunner(deps: {
           };
     const { setup, diagnostics } = resolveAgentSetup(agent, {
       supportedRequiredFeatures: DEFAULT_SUPPORTED_FEATURES,
+      ...(releaseWorkerImage ? { releaseWorkerImage } : {}),
       gatewayConfig: snapshot.gatewayConfig,
       providerRegistry: snapshot.providerRegistry,
       providerCredentialConfigured: supply.providerCredentialConfigured,

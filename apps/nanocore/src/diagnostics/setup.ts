@@ -8,6 +8,7 @@ import {
 } from '../agents/setup-resolver.js';
 import type { CoreMode } from '../config/mode.js';
 import type { OpenKitConfig } from '../config/openkit-config.js';
+import type { ReleaseWorkerImageResolution } from '../diagnostics/release-worker-image.js';
 import type { resolveLogicalModelCatalog } from '../llm/logical-models.js';
 import type { ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
 
@@ -37,6 +38,8 @@ interface CreateSetupDiagnosticsInput {
   subscriptionAccounts?: Parameters<typeof resolveLogicalModelCatalog>[2];
   /** Installed setup features from the current backend, not grant or provider readiness. */
   supportedRequiredFeatures?: readonly string[];
+  /** Startup Worker image fact read once from release-identity.json. */
+  releaseWorkerImage?: ReleaseWorkerImageResolution | undefined;
   /** Agent manifests available for setup and readiness checks. */
   agentManifests: AgentManifest[];
   /** Runtime config reload status. */
@@ -56,6 +59,7 @@ export function createSetupDiagnostics(
     ...(input.supportedRequiredFeatures
       ? { supportedRequiredFeatures: input.supportedRequiredFeatures }
       : {}),
+    ...(input.releaseWorkerImage ? { releaseWorkerImage: input.releaseWorkerImage } : {}),
     gatewayConfig: input.gatewayConfig,
     providerRegistry: input.providerRegistry,
     providerCredentialConfigured: input.providerCredentialConfigured,

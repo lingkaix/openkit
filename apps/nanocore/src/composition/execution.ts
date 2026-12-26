@@ -23,6 +23,7 @@ import {
   RuntimeConfigFileService,
 } from '../config/runtime-config-files.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { resolveCoreReleaseWorkerImage } from '../diagnostics/release-worker-image.js';
 import { AutomationStore } from '../lib/automation-store.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { publicOperationActor } from '../operation-contract.js';
@@ -263,6 +264,7 @@ export function createExecutionModule(
       userId,
       runtimeConfigManager: runtimeConfig,
       readRuntimeConfigStatus: () => runtimeConfig.status(),
+      releaseWorkerImage: resolveCoreReleaseWorkerImage(services),
     }).asyncView();
 
   let volumePurgeExpiryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -597,6 +599,7 @@ export function createExecutionModule(
     const supply = await gateway.observeSupply(snapshot);
     const { setup, diagnostics } = resolveAgentSetup(selectedAgent, {
       supportedRequiredFeatures: runner.turnExecution.supportedFeatures,
+      releaseWorkerImage: resolveCoreReleaseWorkerImage(services),
       gatewayConfig: snapshot.gatewayConfig,
       providerRegistry: snapshot.providerRegistry,
       providerCredentialConfigured: supply.providerCredentialConfigured,
@@ -751,6 +754,7 @@ export function createExecutionModule(
     hosts,
     gateway,
     runtimeConfig,
+    releaseWorkerImage: resolveCoreReleaseWorkerImage(services),
     runtimeEffects: workerEnvironmentRuntimeEffects,
     broker: workerHarnessBroker,
     vault: services.vault,

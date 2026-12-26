@@ -100,7 +100,7 @@ async function journey(page: Page, owner: 'self' | 'ancestor') {
     workspaceId,
     threadId,
     agentId: 'agent_codex_host',
-    modelId: 'smart',
+    modelId: 'core',
     input: 'Reply with one short sentence.',
   });
   await expect

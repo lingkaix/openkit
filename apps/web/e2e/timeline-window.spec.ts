@@ -179,7 +179,7 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
       workspaceId,
       threadId,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: 'core',
       input: 'Reply with one short sentence so the window check has a run.',
     });
     await expect

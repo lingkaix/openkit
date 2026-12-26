@@ -8,7 +8,8 @@ import type {
 import { ReasoningEffortSchema } from '@openkit/protocol';
 import {
   DEV_WORKER_IMAGE_REF,
-  inspectReleaseWorkerImage,
+  type ReleaseWorkerImageResolution,
+  SOURCE_BUILD_WORKER_IMAGE,
 } from '../diagnostics/release-worker-image.js';
 import { planLogicalModel } from '../llm/gateway-execution.js';
 import {
@@ -87,8 +88,8 @@ export interface AgentSetupResolverDependencies {
   selectedProfileId?: string | null;
   requestedLogicalModelId?: string | null;
   supportedRequiredFeatures?: readonly string[];
-  /** Optional release identity path override for tests verifying release Worker image checks. */
-  releaseIdentityPath?: string | URL;
+  /** Startup Worker image classification derived once from release-identity.json. */
+  releaseWorkerImage?: ReleaseWorkerImageResolution | undefined;
 }
 
 /**
@@ -160,7 +161,7 @@ export function resolveAgentSetup(
     config.runtime.image?.kind === 'reference' &&
     config.runtime.image.ref === DEV_WORKER_IMAGE_REF
   ) {
-    const releaseWorkerImage = inspectReleaseWorkerImage(dependencies.releaseIdentityPath);
+    const releaseWorkerImage = dependencies.releaseWorkerImage ?? SOURCE_BUILD_WORKER_IMAGE;
     if (releaseWorkerImage.status === 'missing-in-release') {
       diagnostics.push({
         agentId: config.id,

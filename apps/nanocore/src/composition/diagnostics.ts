@@ -1,5 +1,6 @@
 import { createDailySecurityPostureReport } from '../diagnostics/daily-posture-report.js';
 import { createDiagnosticsOperationImplementations } from '../diagnostics/diagnostics-operations.js';
+import { resolveCoreReleaseWorkerImage } from '../diagnostics/release-worker-image.js';
 import type { SecurityPostureObservationPorts } from '../diagnostics/security-posture.js';
 import type { AppUpdateModule } from './app-update.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -39,6 +40,7 @@ export function createDiagnosticsModule(
       dataRoot,
       mode,
       releaseIdentity,
+      releaseWorkerImage: resolveCoreReleaseWorkerImage(services),
       runtimeConfig: () => runtimeConfig.current(),
       runtimeConfigManager: runtimeConfig,
       getBootReadiness: readiness,

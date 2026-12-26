@@ -7,6 +7,7 @@ import type { CoreListenerSnapshot } from '../bootstrap/listeners.js';
 import type { CoreMode } from '../config/mode.js';
 import type { createRuntimeConfigManager, RuntimeConfigManager } from '../config/runtime-config.js';
 import type { readReleaseIdentity } from '../diagnostics/release-identity.js';
+import type { ReleaseWorkerImageResolution } from '../diagnostics/release-worker-image.js';
 import type {
   AdmissionReaders,
   OperationAdmissionOwner,
@@ -33,6 +34,8 @@ export interface CoreServices {
   readonly mode: CoreMode;
   readonly bootId: string;
   readonly releaseIdentity: ReturnType<typeof readReleaseIdentity>;
+  /** Worker image fact derived from the same startup release-identity read (never re-read on Main). */
+  readonly releaseWorkerImage?: ReleaseWorkerImageResolution | undefined;
   readonly runtimeConfig: RuntimeConfigManager;
   readonly vault: VaultUnlockState;
   readonly fileAdmission: FileStorageAdmission;

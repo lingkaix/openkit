@@ -32,7 +32,7 @@ test('W6 a delayed null-to-count earlierUnread does not move the next run at 360
       const turn = await client.operations['turn.start']({
         ...selector,
         agentId: 'agent_codex_host',
-        modelId: 'smart',
+        modelId: 'core',
         input: `Reply briefly for delayed-count layout run ${index + 1}.`,
       });
       await expect

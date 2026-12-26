@@ -110,7 +110,7 @@ test('phone retains a stable layout through a Worker run', async ({ page }) => {
     const turn = await client.operations['turn.start']({
       ...selector,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: 'core',
       input: 'Prepare a deterministic plan.',
     });
     const turnId = turn.id;

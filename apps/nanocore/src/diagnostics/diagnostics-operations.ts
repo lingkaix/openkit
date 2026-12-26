@@ -18,6 +18,10 @@ import { CORE_CAPABILITIES } from '../service-routes.js';
 import { createProcessDiagnosticsSample } from './process-sample.js';
 import { type OperationalReadinessPorts, observeOperationalReadiness } from './readiness.js';
 import {
+  type ReleaseWorkerImageResolution,
+  resolveCoreReleaseWorkerImage,
+} from './release-worker-image.js';
+import {
   observeSecurityPosture,
   type SecurityPostureObservationPorts,
 } from './security-posture.js';
@@ -28,6 +32,7 @@ export interface DiagnosticsOperationServices {
   readonly dataRoot: string | null;
   readonly mode: CoreMode;
   readonly releaseIdentity: ReleaseBuildIdentity;
+  readonly releaseWorkerImage?: ReleaseWorkerImageResolution | undefined;
   readonly runtimeConfig: () => RuntimeConfigSnapshot;
   readonly runtimeConfigManager: Pick<RuntimeConfigManager, 'status'>;
   readonly getBootReadiness: () => BootReadinessSnapshot;
@@ -162,6 +167,7 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
       const supply = await services.observeSupply(config);
       return createSetupDiagnostics({
         supportedRequiredFeatures: services.supportedRequiredFeatures?.() ?? [],
+        releaseWorkerImage: resolveCoreReleaseWorkerImage(services),
         dataRoot: services.dataRoot,
         gatewayConfig: config.gatewayConfig,
         mode: services.mode,

@@ -1,10 +1,12 @@
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
 import * as observations from '../runtime/turn-observations.js';
 import * as history from '../runtime/work-history.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { asPiAiGatewayClientDouble } from '../test-support/pi-ai-gateway-client-double.js';
-import { ModelCapture, ModelCaptureError } from './model-capture.js';
+import { ModelCapture, ModelCaptureError, recordTurnEnvironment } from './model-capture.js';
 import type { ModelTextCheck } from './model-credential-check.js';
 import {
   LLMGatewayProviderDispatcher,
@@ -245,5 +247,32 @@ it('keeps exactly 16 MiB of JSON and still checks content beyond that limit', as
     expect(observed?.payload.content).toEqual(expected);
     expect(observed?.body?.length).toBe(expected.state === 'kept' ? limit : undefined);
     writes.mockClear();
+  }
+});
+
+it('records the startup release identity in turn environment without touching the filesystem on Main', async () => {
+  const writes = watchCapture();
+  const cjsFs = createRequire(import.meta.url)('node:fs') as typeof import('node:fs');
+  const readSpy = vi.spyOn(cjsFs, 'readFileSync');
+  const statSpy = vi.spyOn(cjsFs, 'statSync');
+  const existsSpy = vi.spyOn(cjsFs, 'existsSync');
+  syncBuiltinESMExports();
+  try {
+    const release = { releaseTag: 'v0.2.0-rc.8', sourceCommit: 'a'.repeat(40) } as const;
+    await recordTurnEnvironment(history.serverHistory('unused', CORE_CALLER), 'turn', {
+      release,
+      systemPrompt: 'Be concise.',
+      tools: [{ name: 'read', inputSchema: { type: 'object' } }],
+    });
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(writes.mock.calls[0]?.[2].payload.release).toEqual(release);
+    expect(readSpy).not.toHaveBeenCalled();
+    expect(statSpy).not.toHaveBeenCalled();
+    expect(existsSpy).not.toHaveBeenCalled();
+  } finally {
+    readSpy.mockRestore();
+    statSpy.mockRestore();
+    existsSpy.mockRestore();
+    syncBuiltinESMExports();
   }
 });

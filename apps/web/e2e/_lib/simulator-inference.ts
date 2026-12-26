@@ -5,9 +5,9 @@ import { join } from 'node:path';
 /**
  * Installs the secret-free provider profile, Gateway route, and internal-role profile.
  *
- * The shipped internal-role template prefers the logical model `smart`. This seed's
- * Gateway only declares `reasoning`, so the Assistant stays unavailable unless this
- * profile is written before Core copies that template.
+ * The shipped internal-role template prefers `core` or `flash`. This seed's Gateway
+ * declares `reasoning` as default plus `core` for the shipped Worker templates, and
+ * writes explicit internal-role profiles before Core copies those templates.
  *
  * @param dataRoot NanoCore data root to seed.
  * @param providerBaseUrl Optional loopback endpoint for Assistant inference.
@@ -58,12 +58,12 @@ export async function seedSimulatorInferenceConfig(
             ],
           },
           {
-            id: 'smart',
-            displayName: 'Smart',
+            id: 'core',
+            displayName: 'Core',
             contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
             routes: [
               {
-                id: 'simulator-smart',
+                id: 'simulator-core',
                 providerProfileId: 'agent-openrouter',
                 providerModel: 'openai/gpt-5.2',
               },

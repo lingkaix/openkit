@@ -8,6 +8,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,10 +18,13 @@ import {
   GATEWAY_SHIPPED_TIER_IDS,
 } from '@openkit/config-schema';
 import { parse } from 'jsonc-parser';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
 import { modelOutputReserveTokens } from '../context/model-request-admission.js';
+import { readBootReleaseIdentity } from '../diagnostics/release-identity.js';
+import type { ReleaseWorkerImageResolution } from '../diagnostics/release-worker-image.js';
+import { createSetupDiagnostics } from '../diagnostics/setup.js';
 import {
   resolveInternalRoleProfile,
   SHIPPED_DEFAULT_INTERNAL_ROLE_PROFILES,
@@ -40,10 +44,10 @@ import { RuntimeConfigFileService } from './runtime-config-files.js';
 const roots: string[] = [];
 
 /** Copies the actual shipped templates into an isolated, credential-free Data Root. */
-function freshDataRoot(releaseIdentityPath?: string): string {
+function freshDataRoot(releaseWorkerImage?: ReleaseWorkerImageResolution): string {
   const root = mkdtempSync(join(tmpdir(), 'openkit-shipped-tiers-'));
   roots.push(root);
-  ensureConfigTemplateSurface(root, releaseIdentityPath ? { releaseIdentityPath } : undefined);
+  ensureConfigTemplateSurface(root, releaseWorkerImage ? { releaseWorkerImage } : undefined);
   return root;
 }
 
@@ -231,7 +235,18 @@ describe('shipped tier templates', () => {
       })
     );
 
-    const root = freshDataRoot(identityPath);
+    const bootIdentity1 = readBootReleaseIdentity(identityPath);
+    expect(bootIdentity1.build).toEqual({
+      releaseTag: 'v0.2.0-rc.8',
+      sourceCommit: 'b'.repeat(40),
+    });
+    expect(bootIdentity1.workerImage).toEqual({
+      status: 'pinned',
+      reference: releaseRef,
+      releaseTag: 'v0.2.0-rc.8',
+    });
+
+    const root = freshDataRoot(bootIdentity1.workerImage);
     const snapshot = loadRuntimeConfig(root);
     expect(snapshot.agentManifests.length).toBe(4);
     for (const manifest of snapshot.agentManifests) {
@@ -253,7 +268,9 @@ describe('shipped tier templates', () => {
         },
       })
     );
-    ensureConfigTemplateSurface(root, { releaseIdentityPath: identityPath });
+    ensureConfigTemplateSurface(root, {
+      releaseWorkerImage: readBootReleaseIdentity(identityPath).workerImage,
+    });
     expect(readFileSync(piPath, 'utf8')).toBe(authoredPi);
   });
 
@@ -433,13 +450,17 @@ describe('shipped tier templates', () => {
       JSON.stringify({ releaseTag: null, sourceCommit: 'a'.repeat(40) })
     );
 
+    const missingWorker = readBootReleaseIdentity(missingIdentityPath).workerImage;
+    const corruptWorker = readBootReleaseIdentity(corruptIdentityPath).workerImage;
+    const taggedDigestWorker = readBootReleaseIdentity(taggedDigestIdentityPath).workerImage;
+    const schemeDigestWorker = readBootReleaseIdentity(schemeDigestIdentityPath).workerImage;
+    const wrongRepoWorker = readBootReleaseIdentity(wrongRepoDigestIdentityPath).workerImage;
+    const repairedWorker = readBootReleaseIdentity(repairedIdentityPath).workerImage;
+    const sourceWorker = readBootReleaseIdentity(sourceIdentityPath).workerImage;
+
     // Invalid repository/tag/scheme text with a valid digest is never seeded into fresh Agent files.
-    for (const badPath of [
-      taggedDigestIdentityPath,
-      schemeDigestIdentityPath,
-      wrongRepoDigestIdentityPath,
-    ]) {
-      const badRoot = freshDataRoot(badPath);
+    for (const badWorker of [taggedDigestWorker, schemeDigestWorker, wrongRepoWorker]) {
+      const badRoot = freshDataRoot(badWorker);
       const badSnapshot = loadRuntimeConfig(badRoot);
       const badPi = badSnapshot.agentManifests.find((agent) => agent.id === 'agent_pi')!;
       expect(badPi.runtime.image).toMatchObject({
@@ -449,7 +470,7 @@ describe('shipped tier templates', () => {
     }
 
     // Boot 1 on broken tagged release (missing workerImage): Assistant works, shipped :dev Agent is blocked.
-    const root = freshDataRoot(missingIdentityPath);
+    const root = freshDataRoot(missingWorker);
     const snapshot = loadRuntimeConfig(root);
     const openaiSecretRef = snapshot.providerRegistry.get('openai')!.secretRef;
     const oneConnected = (secretRef: string | undefined) =>
@@ -466,20 +487,21 @@ describe('shipped tier templates', () => {
     });
     expect(assistant?.logicalModel.id).toBe('core');
 
-    // A shipped Agent still pointing at :dev reports the missing/invalid release Worker image explicitly.
+    // A shipped Agent still pointing at :dev reports the missing/invalid release Worker image explicitly
+    // using the startup fact alone, without reading release-identity.json again.
     const pi = snapshot.agentManifests.find((agent) => agent.id === 'agent_pi')!;
-    for (const badPath of [
-      missingIdentityPath,
-      corruptIdentityPath,
-      taggedDigestIdentityPath,
-      schemeDigestIdentityPath,
-      wrongRepoDigestIdentityPath,
+    for (const badWorker of [
+      missingWorker,
+      corruptWorker,
+      taggedDigestWorker,
+      schemeDigestWorker,
+      wrongRepoWorker,
     ]) {
       const blocked = resolveAgentSetup(pi, {
         gatewayConfig: snapshot.gatewayConfig,
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: oneConnected,
-        releaseIdentityPath: badPath,
+        releaseWorkerImage: badWorker,
       });
       expect(blocked.setup).toBeNull();
       expect(blocked.diagnostics).toContainEqual(
@@ -495,7 +517,7 @@ describe('shipped tier templates', () => {
     // keeps the leftover :dev placeholder blocked with an actionable message naming the pinned ref.
     const piPath = join(root, 'config', 'agents', 'pi.agent.jsonc');
     const savedPiBytesBeforeRestart = readFileSync(piPath, 'utf8');
-    ensureConfigTemplateSurface(root, { releaseIdentityPath: repairedIdentityPath });
+    ensureConfigTemplateSurface(root, { releaseWorkerImage: repairedWorker });
     expect(readFileSync(piPath, 'utf8')).toBe(savedPiBytesBeforeRestart);
     const afterRestartSnapshot = loadRuntimeConfig(root);
     const piAfterRestart = afterRestartSnapshot.agentManifests.find(
@@ -505,7 +527,7 @@ describe('shipped tier templates', () => {
       gatewayConfig: afterRestartSnapshot.gatewayConfig,
       providerRegistry: afterRestartSnapshot.providerRegistry,
       providerCredentialConfigured: oneConnected,
-      releaseIdentityPath: repairedIdentityPath,
+      releaseWorkerImage: repairedWorker,
     });
     expect(stillBlocked.setup).toBeNull();
     expect(stillBlocked.diagnostics).toContainEqual(
@@ -515,20 +537,40 @@ describe('shipped tier templates', () => {
       })
     );
 
+    // Changing release-identity.json on disk after boot does not alter the captured startup fact
+    // until a restart reads it again.
+    writeFileSync(
+      missingIdentityPath,
+      JSON.stringify({
+        releaseTag: 'v0.2.0-rc.8',
+        sourceCommit: 'a'.repeat(40),
+        workerImage: { reference: repairedPinRef },
+      })
+    );
+    expect(
+      resolveAgentSetup(pi, {
+        gatewayConfig: snapshot.gatewayConfig,
+        providerRegistry: snapshot.providerRegistry,
+        providerCredentialConfigured: oneConnected,
+        releaseWorkerImage: missingWorker,
+      }).diagnostics
+    ).toContainEqual(
+      expect.objectContaining({
+        code: 'agent_setup.release_worker_image_missing',
+        message: expect.stringContaining('does not include a pinned Worker image reference'),
+      })
+    );
+
     // Creating a blank Agent file on a tagged release with missing or invalid Worker image refuses explicitly.
     const runtimeConfigManager = createRuntimeConfigManager({ dataRoot: root });
-    for (const badPath of [
-      missingIdentityPath,
-      taggedDigestIdentityPath,
-      schemeDigestIdentityPath,
-    ]) {
+    for (const badWorker of [missingWorker, taggedDigestWorker, schemeDigestWorker]) {
       const files = new RuntimeConfigFileService({
         dataRoot: root,
         userId: 'usr_00000000-0000-7000-8000-000000000001',
         workspaceIds: [],
         runtimeConfigManager,
         readRuntimeConfigStatus: () => runtimeConfigManager.status(),
-        releaseIdentityPath: badPath,
+        releaseWorkerImage: badWorker,
       });
       await expect(
         files.createFile({ id: 'agents/blank.agent.jsonc', kind: 'agent' })
@@ -555,7 +597,7 @@ describe('shipped tier templates', () => {
         gatewayConfig: snapshot.gatewayConfig,
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: oneConnected,
-        releaseIdentityPath: missingIdentityPath,
+        releaseWorkerImage: missingWorker,
       }).diagnostics
     ).toEqual([]);
     expect(
@@ -563,7 +605,7 @@ describe('shipped tier templates', () => {
         gatewayConfig: snapshot.gatewayConfig,
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: oneConnected,
-        releaseIdentityPath: repairedIdentityPath,
+        releaseWorkerImage: repairedWorker,
       }).diagnostics
     ).toEqual([]);
     expect(
@@ -571,9 +613,52 @@ describe('shipped tier templates', () => {
         gatewayConfig: snapshot.gatewayConfig,
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: oneConnected,
-        releaseIdentityPath: sourceIdentityPath,
+        releaseWorkerImage: sourceWorker,
       }).diagnostics
     ).toEqual([]);
+
+    // Neither resolveAgentSetup nor createSetupDiagnostics reads release-identity.json on Main.
+    const cjsRequire = createRequire(import.meta.url);
+    const cjsFs = cjsRequire('node:fs') as typeof import('node:fs');
+    const readSpy = vi.spyOn(cjsFs, 'readFileSync');
+    const statSpy = vi.spyOn(cjsFs, 'statSync');
+    const existsSpy = vi.spyOn(cjsFs, 'existsSync');
+    syncBuiltinESMExports();
+    try {
+      const setupBlocked = resolveAgentSetup(pi, {
+        gatewayConfig: snapshot.gatewayConfig,
+        providerRegistry: snapshot.providerRegistry,
+        providerCredentialConfigured: oneConnected,
+        releaseWorkerImage: missingWorker,
+      });
+      expect(setupBlocked.setup).toBeNull();
+      const diag = createSetupDiagnostics({
+        dataRoot: root,
+        mode: 'server',
+        openKitConfig: snapshot.openKitConfig,
+        gatewayConfig: snapshot.gatewayConfig,
+        providerRegistry: snapshot.providerRegistry,
+        providerCredentialConfigured: oneConnected,
+        agentManifests: snapshot.agentManifests,
+        runtimeConfig: {
+          currentVersion: 1,
+          loadedAt: '2026-12-26T00:00:00.000Z',
+          lastReload: null,
+          lastFailedReload: null,
+          pendingRestart: [],
+        },
+        releaseWorkerImage: missingWorker,
+      });
+      expect(diag.agents.find((a) => a.id === 'agent_pi')?.readiness.status).toBe('blocked');
+      expect(readSpy).not.toHaveBeenCalled();
+      expect(statSpy).not.toHaveBeenCalled();
+      expect(existsSpy).not.toHaveBeenCalled();
+    } finally {
+      readSpy.mockRestore();
+      statSpy.mockRestore();
+      existsSpy.mockRestore();
+      syncBuiltinESMExports();
+    }
   });
 
   it('lets scripts/docker/run-app.sh seed only loopback server.jsonc so fresh installs get shipped defaults while preserving existing files', () => {

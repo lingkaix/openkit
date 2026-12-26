@@ -60,9 +60,9 @@ export async function seedStandInModel(dataRoot: string, provider: ModelProvider
       JSON.stringify({
         schemaVersion: 1,
         enabled: true,
-        defaultLogicalModelId: 'smart',
+        defaultLogicalModelId: 'core',
         requiredFeatures: ['gateway.routing.v1'],
-        logicalModels: [{ id: 'smart', displayName: 'Smart', routes: [] }],
+        logicalModels: [{ id: 'core', displayName: 'Core', routes: [] }],
       })
     );
   }

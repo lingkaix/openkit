@@ -161,7 +161,7 @@ export function selectRoleModel(
  * no answer is always a refusal with its reason; an unknown failure is thrown.
  */
 export async function answerWithModel(
-  { runtimeConfig }: CoreServices,
+  { runtimeConfig, releaseIdentity }: CoreServices,
   gateway: GatewayModule,
   run: AssistantRun,
   question: AssistantQuestion
@@ -196,6 +196,7 @@ export async function answerWithModel(
         `${name} requires an admitted logical model with responses and tool-calling capabilities.`
       );
     await recordTurnEnvironment({ ...history, caller: CORE_CALLER }, turn.id, {
+      release: releaseIdentity,
       systemPrompt,
       tools: providerToolDefinitions(tools),
     });

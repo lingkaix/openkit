@@ -97,7 +97,7 @@ async function fixture(
     workspaceId: ws,
     threadId: thread.id,
     agentId: 'agent_codex_host',
-    modelId: 'smart',
+    modelId: 'core',
     input: 'Prepare a release note for the acceptance reader.',
   });
   await expect

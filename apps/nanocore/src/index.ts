@@ -35,7 +35,10 @@ import {
   prepareGatewayConfigForStartup,
   type RuntimeConfigManager,
 } from './config/runtime-config.js';
-import { readReleaseIdentity } from './diagnostics/release-identity.js';
+import {
+  type BootReleaseIdentity,
+  readBootReleaseIdentity,
+} from './diagnostics/release-identity.js';
 import { assertSupportedNotebookGitVersion } from './knowledge/notebook.js';
 import { loadRequestServingApis } from './llm/load-request-apis.js';
 import { OperationError } from './operation-error.js';
@@ -78,7 +81,7 @@ let shutdownCompletion: Promise<void> | undefined;
 let freshInitialization = false;
 let mode: CoreMode | undefined;
 let localUserId: string | undefined;
-let releaseIdentity: ReturnType<typeof readReleaseIdentity> | undefined;
+let bootReleaseIdentity: BootReleaseIdentity | undefined;
 let runtimeConfig: RuntimeConfigManager | undefined;
 let listeners: CoreListeners | undefined;
 let lock: DataRootLock | undefined;
@@ -118,7 +121,7 @@ const boot = await runBootPhases({
       subsystem: 'config',
       critical: true,
       run: async () => {
-        releaseIdentity = readReleaseIdentity();
+        bootReleaseIdentity = readBootReleaseIdentity();
         const gatewayPreparation = prepareGatewayConfigForStartup(dataRoot, { bootId });
         if (gatewayPreparation.lock) lock = gatewayPreparation.lock;
         for (const removedPath of gatewayPreparation.removedPaths) {
@@ -130,7 +133,9 @@ const boot = await runBootPhases({
         // The mode decides whether this process may start, so it is read before a template is written.
         mode = resolveMode(process.env, loadRuntimeConfig(dataRoot, options).openKitConfig);
         resolveBetterAuthSecret(process.env, mode);
-        ensureConfigTemplateSurface(dataRoot);
+        ensureConfigTemplateSurface(dataRoot, {
+          releaseWorkerImage: bootReleaseIdentity.workerImage,
+        });
         const initialSnapshot = loadRuntimeConfig(dataRoot, options);
         listeners = await prepareListeners(process.env, mode, initialSnapshot.openKitConfig);
         runtimeConfig = createRuntimeConfigManager({
@@ -158,7 +163,8 @@ const boot = await runBootPhases({
       subsystem: 'storage',
       critical: true,
       run: () => {
-        if (freshInitialization) ensureLayout(dataRoot);
+        if (freshInitialization)
+          ensureLayout(dataRoot, { releaseWorkerImage: bootReleaseIdentity?.workerImage });
         // A restored data root can lack the empty directory that holds the lock.
         else ensureCanonicalDirectory(dirname(dataRootLockPath(dataRoot)), 0o777, 'retry-creation');
         return { status: 'ok' };
@@ -270,13 +276,15 @@ function fileReserveBytes(): number {
 
 /** Creates the owner modules over the process services. */
 function compose(): CoreComposition {
+  const identity = required(bootReleaseIdentity, 'release identity');
   const composed = composeCore(
     {
       dataRoot,
       deploymentId: required(deploymentId, 'deployment identity'),
       mode: required(mode, 'mode'),
       bootId,
-      releaseIdentity: required(releaseIdentity, 'release identity'),
+      releaseIdentity: identity.build,
+      releaseWorkerImage: identity.workerImage,
       runtimeConfig: required(runtimeConfig, 'configuration'),
       vault,
       fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(fileReserveBytes())),
@@ -337,7 +345,8 @@ async function serve(core: CoreComposition, server: CoreListeners): Promise<void
     bootId,
     logDirectory: resolveDataRootPath(dataRoot, 'server', 'logs'),
     readReserveBytes: fileReserveBytes,
-    serviceVersion: releaseIdentity?.releaseTag ?? releaseIdentity?.sourceCommit ?? undefined,
+    serviceVersion:
+      bootReleaseIdentity?.build.releaseTag ?? bootReleaseIdentity?.build.sourceCommit ?? undefined,
     deploymentEnvironment: core.services.mode,
   });
   const bootReadiness = readiness;
