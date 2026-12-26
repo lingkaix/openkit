@@ -7,6 +7,9 @@ import { Buffer } from 'node:buffer';
  */
 export const SHARED_WINDOW_OUTPUT_HEADROOM_TOKENS = 4_096;
 
+/** Output limit of a configured model that states none and that the adapter does not know. */
+export const UNSTATED_MODEL_OUTPUT_TOKENS = 32_000;
+
 /**
  * Returns the output tokens reserved from `contextWindowTokens` for a model's declared limits.
  *

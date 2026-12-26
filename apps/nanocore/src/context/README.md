@@ -4,8 +4,6 @@ This directory makes what a model reads: the messages of an internal Agent from 
 
 ## Messages
 
-- `projection-policy.ts` decides for each kind of Item whether a model sees it, and gives a reason for each one that it does not see.
-- `llm-projection.ts` makes the messages and the digest that names this exact context. It sends nothing and changes no history.
 - `model-request-admission.ts` estimates whether a request fits the model, before it is sent: from the bytes of the complete request, a fixed amount for each inline image, and the room for the answer. It is a local estimate; no provider confirms it.
 
 ## Images and documents

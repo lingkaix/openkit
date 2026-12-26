@@ -324,3 +324,38 @@ it('Knowledge Manager: a question that takes too long fails with its own reason'
     error: { code: 'knowledge_manager_timeout' },
   });
 });
+
+it.each([30_720, 40_960, undefined])(
+  'Knowledge Manager: answers when one model shares its window and the other states an output limit of %s, alone and in either order',
+  async (output) => {
+    const limits = {
+      shared: { context: 32_768, output: 32_768 },
+      separate: { context: 65_536, ...(output === undefined ? {} : { output }) },
+    };
+    const models = Object.keys(limits);
+    provider.answer = reader('It leaves at nine.', 'island ferry');
+    for (const order of [...models.map((model) => [model]), models, models.toReversed()]) {
+      await core.stop();
+      await useModelProvider(team.dataRoot, provider, {
+        models,
+        defaultModel: models[0],
+        modelMetadata: Object.fromEntries(
+          Object.entries(limits).map(([model, limit]) => [model, { limit, tool_call: true }])
+        ),
+      });
+      const path = join(team.dataRoot, 'config', 'gateway.jsonc');
+      const gateway = JSON.parse(await readFile(path, 'utf8'));
+      const smart = gateway.logicalModels.find(({ id }: { id: string }) => id === 'smart');
+      smart.contextManagement = [{ type: 'compaction', compactThreshold: 16_384 }];
+      smart.routes = order.map((model) => ({
+        id: `smart-${model}`,
+        providerProfileId: 'provider_stand_in',
+        providerModel: model,
+      }));
+      await writeFile(path, JSON.stringify(gateway));
+      core = await start();
+      const answer = ok(await call('knowledge.ask', { question: 'When does the ferry leave?' }));
+      expect(answer.answer).toBe('It leaves at nine.');
+    }
+  }
+);

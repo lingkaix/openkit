@@ -2614,6 +2614,11 @@ export function registerWorkerInferenceRoutes({
                 await execution.assertAuthority?.();
                 await assertAuthority(rawSignal);
               };
+              // The limits that this Turn started with, else those of the present contract.
+              const contractContext =
+                route.modelParameters?.contextWindow ?? logicalModel.contract?.context;
+              const contractOutput =
+                route.modelParameters?.maxOutputTokens ?? logicalModel.contract?.output;
               const dispatchContext: LLMGatewayDispatchContext = {
                 openkitGatewayDispatch: 'worker_inference',
                 capture: captureForCall(durableCall, corr, attempt),
@@ -2631,6 +2636,11 @@ export function registerWorkerInferenceRoutes({
                 },
                 ...(subscriptionModels ? { models: subscriptionModels } : {}),
                 transport: {
+                  ...(contractOutput != null &&
+                  contractContext != null &&
+                  contractOutput < contractContext
+                    ? { contractOutputTokens: contractOutput }
+                    : {}),
                   finalRequestAdmission: async (final) => {
                     try {
                       admitModelRequest({
@@ -2638,9 +2648,7 @@ export function registerWorkerInferenceRoutes({
                         continuity: final.codexTurnState,
                         contextWindowTokens: Math.min(
                           final.contextWindowTokens,
-                          route.modelParameters?.contextWindow ??
-                            logicalModel.contract?.context ??
-                            Infinity
+                          contractContext ?? Infinity
                         ),
                         outputReserveTokens: final.outputReserveTokens,
                       });

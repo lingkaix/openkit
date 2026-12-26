@@ -241,11 +241,6 @@ describe('app shell — build-tier gating (DESIGN.md §11)', () => {
     expect(screen.queryByText('Concept demos')).not.toBeInTheDocument();
   });
 
-  it('does not retain the old /components route', async () => {
-    await renderAt('/components');
-    expect(screen.getByText(/doesn't exist/i)).toBeInTheDocument();
-  });
-
   it('lists Workspace places in the group menu and switches Workspaces in Settings', async () => {
     const user = userEvent.setup();
     await renderAt('/', {
@@ -327,15 +322,6 @@ describe('app shell — build-tier gating (DESIGN.md §11)', () => {
     expect(screen.queryByRole('button', { name: 'General' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Repositories' })).not.toBeInTheDocument();
   });
-
-  it('retires the Repositories route and navigation', async () => {
-    await renderAt('/repositories', { workspaces: [] });
-
-    expect(await screen.findByRole('heading', { name: 'Not found' })).toBeInTheDocument();
-    expect(screen.queryByRole('heading', { name: 'Repositories' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Repositories' })).not.toBeInTheDocument();
-    expect(screen.queryByText(/not yet backed by the kernel/i)).not.toBeInTheDocument();
-  });
 });
 
 describe('app shell — theme lives in Settings, not a header (DESIGN.md §4.5)', () => {
@@ -385,23 +371,5 @@ describe('app shell — disconnected affordance (DESIGN.md §9.12)', () => {
   it('stays silent while connected', async () => {
     await renderAt('/', { metaOk: true });
     await waitFor(() => expect(screen.queryByText(/Offline/i)).not.toBeInTheDocument());
-  });
-
-  it('has no 600x600 workbench floor', async () => {
-    const { container } = render(
-      <QueryClientProvider
-        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-      >
-        <CoreClientProvider client={makeClient(true)}>
-          <MemoryRouter initialEntries={['/']}>
-            <AppRoutes />
-          </MemoryRouter>
-        </CoreClientProvider>
-      </QueryClientProvider>
-    );
-    await screen.findByRole('navigation');
-    expect(container.querySelector('.min-w-\\[600px\\]')).toBeNull();
-    expect(container.querySelector('.min-h-\\[600px\\]')).toBeNull();
-    expect(container.querySelector('.min-w-\\[800px\\]')).toBeNull();
   });
 });

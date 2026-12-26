@@ -29,7 +29,7 @@ The [module map](../../docs/core/module-map.md) lists the modules, their respons
 | `/api/auth/*` | Browser sign-in and sign-out in server mode |
 | `GET /api/workspaces/<id>/threads/<id>/events` | The past and live events of one Turn (`turnId` is required) as server-sent events |
 | `POST /mcp` | Outside agents that a person connected with a Token |
-| `/v1/models`, `/v1/chat/completions`, `/v1/responses` | The OpenAI-compatible model Gateway |
+| `/v1/models`, `/v1/chat/completions`, `/v1/responses` | The OpenAI-compatible [model Gateway](src/llm/README.md) |
 | `/api/meta`, `/health` | Protocol version and process health, without authentication |
 
 People and tools use one HTTP/1.1 listener. A configured NanoHost gets a separate HTTP/2 listener at `nanohost.bind`, and only that listener serves `/api/nanohost/transport/*` and the private routes of Workers. A reverse proxy must expose only the first one.
