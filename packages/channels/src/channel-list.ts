@@ -1,9 +1,13 @@
 import type { Confirmations } from './confirmation.js';
 import type { Channel, Configuration, Connection } from './records.js';
+import type { Sessions } from './sessions.js';
 
 /** Core supplies current rights and safe display text, never the caller's assertions. */
-interface ListAccess {
+interface ListContext {
   userId: string;
+  /** Exactly the owners allowed by the connection-add check, even if they have no connection yet. */
+  connectionOwners: Connection['owner'][];
+  sessions: Pick<Sessions, 'availability'>;
   channelStatus(channel: Channel): { expiresAt: string | null; problem: string | null };
   connectionAccess(
     connection: Connection
@@ -17,7 +21,7 @@ interface ListAccess {
 export function channelList(
   configuration: Configuration,
   confirmations: Confirmations,
-  access: ListAccess,
+  access: ListContext,
   now: number
 ) {
   const channels = configuration.channels
@@ -34,6 +38,7 @@ export function channelList(
     if (owner.kind === 'user' && owner.id !== access.userId) return [];
     const rights = access.connectionAccess(connection);
     if (!rights) return [];
+    const { ready, input } = access.sessions.availability(connection, now);
     return [
       {
         id,
@@ -41,11 +46,14 @@ export function channelList(
         program,
         owner,
         enabled,
+        canManage: rights.kind === 'manage',
+        ready,
+        input,
         account: rights.kind === 'manage' ? connection.account : null,
         problem: rights.kind === 'manage' ? rights.problem : null,
         lastRequestAt: rights.kind === 'manage' ? rights.lastRequestAt : null,
       },
     ];
   });
-  return { channels, connections };
+  return { channels, connections, connectionOwners: access.connectionOwners };
 }

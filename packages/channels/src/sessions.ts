@@ -8,6 +8,7 @@ import {
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { ChannelFiles } from './files.js';
 import type { Session } from './history.js';
+import type { Connection } from './records.js';
 
 type Params<M extends ChannelRequest['method']> = Extract<ChannelRequest, { method: M }>['params'];
 const timestamp = (now: number) => new Date(now).toISOString();
@@ -75,6 +76,28 @@ export class Sessions {
     this.seen.delete(session);
   }
 
+  private active(session: Session, now: number) {
+    const id = session.start.session;
+    return (
+      !session.end &&
+      session.report?.state !== 'stopped' &&
+      (this.waiting.has(id) || now - (this.seen.get(id) ?? now) < 90_000)
+    );
+  }
+
+  /** A last agreement describes the form even when no current session can accept a code. */
+  availability(connection: Connection, now: number) {
+    const last = this.files.history.last.get(connection.id);
+    const ready =
+      connection.enabled &&
+      connection.held === null &&
+      !!last &&
+      this.active(last, now) &&
+      (last.report?.state === 'ready' ||
+        (connection.program === 'own' && connection.account === null && last.report === undefined));
+    return { ready, input: last?.start.agreed.input ?? null };
+  }
+
   initialize(connection: string, params: Params<'initialize'>, now: number, assigned?: string) {
     const { session, replaces, capabilities } = params;
     if (assigned !== undefined && assigned !== session)
@@ -97,10 +120,7 @@ export class Sessions {
           data: { session: null, active: false },
         } as const;
       const last = previous.start.session;
-      const active =
-        !previous.end &&
-        previous.report?.state !== 'stopped' &&
-        (this.waiting.has(last) || now - (this.seen.get(last) ?? now) < 90_000);
+      const active = this.active(previous, now);
       return { code: -32002, message: 'session_exists', data: { session: last, active } } as const;
     }
     const agreed = {

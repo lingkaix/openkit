@@ -10,6 +10,7 @@ import { Confirmations } from './confirmation.js';
 import { ChannelFiles } from './files.js';
 import { Incoming } from './incoming.js';
 import type { Channel } from './records.js';
+import { Sessions } from './sessions.js';
 
 const now = Date.parse('2026-12-26T08:00:00Z');
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -248,6 +249,8 @@ it.each(['place', 'sender'])(
         confirmations,
         {
           userId: waiting.owner,
+          connectionOwners: [],
+          sessions: new Sessions(files, now),
           channelStatus: () => ({ expiresAt: null, problem: null }),
           connectionAccess: () => ({ kind: 'use' }),
         },

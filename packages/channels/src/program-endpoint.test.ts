@@ -93,6 +93,60 @@ function setup(connection = bot) {
   return { directory, files, sessions, submit, proofs, incoming, next, call };
 }
 
+it('lists rights, readiness and the last agreed input per connection, not per program', async () => {
+  const { files, sessions, proofs, call } = setup({ ...bot, account: null });
+  const view = (at = now) =>
+    channelList(
+      files.configuration,
+      proofs,
+      {
+        userId: initial.owner,
+        connectionOwners: [
+          { kind: 'server' },
+          { kind: 'user', id: initial.owner },
+          { kind: 'workspace', id: 'allowed' },
+        ],
+        sessions,
+        channelStatus: () => ({ expiresAt: null, problem: null }),
+        connectionAccess: (c) =>
+          c.id === 'other'
+            ? { kind: 'use' }
+            : { kind: 'manage', problem: null, lastRequestAt: null },
+      },
+      at
+    );
+  expect(view().connections[0]).toMatchObject({ canManage: true, ready: false, input: null });
+  expect(view().connections[1]).toMatchObject({ canManage: false, ready: false, input: null });
+  const session = randomUUID();
+  await call({ method: 'initialize', params: start(session) });
+  const other = randomUUID();
+  sessions.initialize(
+    'other',
+    { ...start(other), capabilities: { input: false, textLimit: 2000 } },
+    now
+  );
+  expect(view().connections[0]).toMatchObject({ program: 'own', ready: true, input: true });
+  expect(view().connections[1]).toMatchObject({ program: 'own', ready: false, input: false });
+  sessions.status('other', ready(other, 'first'), now);
+  expect(view().connections[1]).toMatchObject({
+    ready: true,
+    input: false,
+    account: null,
+    problem: null,
+    lastRequestAt: null,
+  });
+  expect(view(now + 90000).connections[1]?.ready).toBe(false);
+  sessions.end('other', now);
+  expect(view().connections[1]).toMatchObject({ ready: false, input: false });
+  for (const change of [{ enabled: false }, { held: 'login refused' }]) {
+    files.configure({
+      ...files.configuration,
+      connections: [{ ...bot, account: null, ...change }, files.configuration.connections[1]!],
+    });
+    expect(view().connections[0]).toMatchObject({ ready: false, input: true });
+  }
+});
+
 it('blocks input and polling in each new session until ready for the same account', async () => {
   const { files, call, submit, next } = setup();
   const previousSession = randomUUID();
@@ -123,7 +177,7 @@ it('blocks input and polling in each new session until ready for the same accoun
 });
 
 it('does not count an empty account as ready or replace the account shown to the manager', async () => {
-  const { call, files, proofs, submit, next } = setup();
+  const { call, files, proofs, submit, next, sessions } = setup();
   const session = randomUUID();
   await call({ method: 'initialize', params: start(session) });
   expect(await call({ method: 'status', params: ready(session, '') })).toMatchObject({
@@ -135,6 +189,8 @@ it('does not count an empty account as ready or replace the account shown to the
     proofs,
     {
       userId: initial.owner,
+      connectionOwners: [],
+      sessions,
       channelStatus: () => ({ expiresAt: null, problem: null }),
       connectionAccess: () => ({ kind: 'manage', problem: null, lastRequestAt: null }),
     },

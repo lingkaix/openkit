@@ -19,6 +19,9 @@ it('uses one switch for management and never exposes an issuer, binding or crede
     program: 'own',
     owner: { kind: 'server' },
     enabled: true,
+    canManage: false,
+    input: null,
+    ready: false,
     account: null,
     problem: null,
     lastRequestAt: null,
@@ -27,15 +30,27 @@ it('uses one switch for management and never exposes an issuer, binding or crede
   for (const field of ['key', 'keyHash', 'binding', 'settings', 'secrets', 'by']) {
     expect(
       list.safeParse({
+        connectionOwners: [],
         connections: [{ ...connection, [field]: 'not public' }],
         channels: [],
         programs: [],
       }).success
     ).toBe(false);
   }
-  expect(list.safeParse({ connections: [connection], channels: [], programs: [] }).success).toBe(
-    true
-  );
+  const program = { id: 'own', name: 'Own program', fields: [] };
+  const view = {
+    connectionOwners: [connection.owner],
+    connections: [connection],
+    channels: [],
+    programs: [program],
+  };
+  expect(list.safeParse(view).success).toBe(true);
+  expect(list.safeParse({ ...view, programs: [{ ...program, input: true }] }).success).toBe(false);
+  for (const key of ['canManage', 'ready', 'input']) {
+    expect(
+      list.safeParse({ ...view, connections: [{ ...connection, [key]: undefined }] }).success
+    ).toBe(false);
+  }
 });
 
 it('rejects credentials in ordinary settings before both connection writes', () => {

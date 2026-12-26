@@ -46,9 +46,7 @@ export async function programRequest(
       : sessions.current(connection, session, now);
   if ('code' in current) return failure(id, current);
   // A connection's saved account is not proof that the current copy logged into it.
-  const ready =
-    current.report?.state === 'ready' ||
-    (source.program === 'own' && source.account === null && current.report === undefined);
+  const { ready } = sessions.availability(source, now);
   if (request.method === 'next') {
     if (!ready) return { ...response, result: { send: null } };
     const report = current.report;

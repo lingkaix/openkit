@@ -34,6 +34,8 @@ const configuration: Configuration = {
 };
 const member = {
   userId: waiting.owner,
+  connectionOwners: [{ kind: 'user' as const, id: waiting.owner }],
+  sessions: { availability: () => ({ ready: false, input: null }) },
   channelStatus: () => ({ expiresAt: null, problem: null }),
   connectionAccess: () => ({ kind: 'use' }) as const,
 };
@@ -104,6 +106,7 @@ it('omits unavailable and other personal connections, and withholds shared accou
     connection.id === 'not-available' ? null : member.connectionAccess();
   const proofs = new Confirmations();
   const list = channelList(records, proofs, { ...member, connectionAccess: rights }, now);
+  expect(list.connectionOwners).toEqual(member.connectionOwners);
   expect(list.connections).toEqual(
     [bot, shared].map(({ id, name, program, owner, enabled }) => ({
       id,
@@ -111,6 +114,9 @@ it('omits unavailable and other personal connections, and withholds shared accou
       program,
       owner,
       enabled,
+      canManage: false,
+      ready: false,
+      input: null,
       account: null,
       problem: null,
       lastRequestAt: null,
@@ -130,6 +136,7 @@ it('omits unavailable and other personal connections, and withholds shared accou
     now
   );
   expect(manager.connections[0]).toMatchObject({
+    canManage: true,
     account: bot.account,
     problem: 'Check the account.',
     lastRequestAt: waiting.since,

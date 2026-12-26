@@ -32,6 +32,9 @@ const connection = z.strictObject({
   program: id,
   owner,
   enabled: z.boolean(),
+  canManage: z.boolean(),
+  ready: z.boolean(),
+  input: z.boolean().nullable(),
   account: id.nullable(),
   problem: z.string().nullable(),
   lastRequestAt: z.iso.datetime().nullable(),
@@ -49,7 +52,6 @@ const channel = z.strictObject({
 const program = z.strictObject({
   id,
   name: id,
-  input: z.boolean(),
   fields: z.array(
     z.strictObject({ name: id, label: id, secret: z.boolean(), required: z.boolean() })
   ),
@@ -79,6 +81,7 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
     outputSchema: z.strictObject({
       channels: z.array(channel),
       connections: z.array(connection),
+      connectionOwners: z.array(owner),
       programs: z.array(program),
     }),
   },
