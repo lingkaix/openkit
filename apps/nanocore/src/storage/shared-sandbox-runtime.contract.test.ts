@@ -18,7 +18,7 @@ import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
   SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE,
@@ -60,8 +60,11 @@ import {
   storeSecret,
 } from '../test-support/worker-secret.js';
 import { useTool } from '../test-support/worker-tools.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { listOpenExecutionSandboxesOffMain } from './execution-turn-storage-ops.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import {
+  listOpenExecutionSandboxesOffMain,
+  readLiveTurnSandboxDrainOffMain,
+} from './execution-turn-storage-ops.js';
 import { serverStoragePath } from './fs-layout.js';
 import { readWorkerStorageBindingsByRefsOffMain } from './worker-storage-binding-storage-ops.js';
 
@@ -2486,4 +2489,353 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
     expect(host.failure).toBeUndefined();
   }, 240_000);
+
+  it('exposes sandboxDrain on public turn.read and thread.dashboard for affected and neighbour Turns while draining, omits it for waiting and ended Turns, and keeps access refusals unchanged', async () => {
+    // A-SBX-34: public turn.read and thread.dashboard draining projection
+    const { workspaceId, owner, outsider } = seed.team;
+    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 1);
+    const ctrl = makeControlledWorker(host);
+
+    const readTurnView = async (task: WorkerTask) =>
+      (await readTask(core, task, owner)) as {
+        readonly status: string;
+        readonly completedAt: string | null;
+        readonly startWait?: { readonly reason: string; readonly since: string };
+        readonly sandboxDrain?: { readonly state: string; readonly cutoffAt: string | null };
+      };
+    const readDashboardNow = async (task: WorkerTask) =>
+      ok(
+        await core.call(
+          'thread.dashboard',
+          { workspaceId: task.workspaceId, threadId: task.threadId },
+          owner.session
+        )
+      ).now as {
+        readonly turnId: string | null;
+        readonly status: string;
+        readonly startWait?: { readonly reason: string; readonly since: string };
+        readonly sandboxDrain?: { readonly state: string; readonly cutoffAt: string | null };
+      };
+
+    const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+    const turnA = await workerTurn(host, taskA);
+    const taskB = await startAgentTask(core, workspaceId, owner.session, PI_AGENT);
+    const turnB = await workerTurn(host, taskB);
+    expect(turnA.place.spec.sandboxId).toBe(turnB.place.spec.sandboxId);
+    const sharedSandboxId = String(turnA.place.spec.sandboxId);
+
+    // Accepting Sandbox exposes no sandboxDrain on either surface.
+    expect((await readTurnView(taskA)).sandboxDrain).toBeUndefined();
+    expect((await readDashboardNow(taskA)).sandboxDrain).toBeUndefined();
+    expect((await readTurnView(taskB)).sandboxDrain).toBeUndefined();
+    expect((await readDashboardNow(taskB)).sandboxDrain).toBeUndefined();
+
+    // Hold turn.interrupt briefly so both affected Turn B and neighbour Turn A remain live while
+    // durable Draining is recorded.
+    let releaseInterrupts!: () => void;
+    const interruptsHeld = new Promise<void>((resolve) => {
+      releaseInterrupts = resolve;
+    });
+    const prevAnswer = host.answer;
+    host.answer = async (command, ordinary) => {
+      if (command.operation === 'turn.interrupt') {
+        await interruptsHeld;
+      }
+      return prevAnswer(command, ordinary);
+    };
+
+    try {
+      await restrictThread(core, workspaceId, owner, {
+        target: taskA.threadId,
+        readers: [owner],
+        actions: ['thread.read', 'workspace.write'],
+        agent: { agentId: WORKER_AGENT, actions: ['thread.read', 'workspace.write'] },
+      });
+
+      const refused = await turnB.tool('openkit-work', 'work_peer_list', {});
+      expect(refused.status, refused.text).toBe(403);
+
+      let expectedCutoff: string | null = null;
+      await expect
+        .poll(async () => {
+          const sbx = (await listOpenExecutionSandboxesOffMain(core.dataRoot)).find(
+            (s) => s.sandboxRuntimeId === sharedSandboxId
+          );
+          if (sbx?.drainState === 'draining' && sbx.drainCutoffAt) {
+            expectedCutoff = sbx.drainCutoffAt;
+            return true;
+          }
+          return false;
+        }, PATIENCE)
+        .toBe(true);
+      expect(typeof expectedCutoff).toBe('string');
+
+      // A Turn waiting for a Host place must expose startWait and never sandboxDrain.
+      const taskC = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+      await expect
+        .poll(async () => (await readTurnView(taskC)).startWait?.reason, PATIENCE)
+        .toBe('host_places_in_use');
+
+      const [turnViewA, dashNowA, turnViewB, dashNowB, turnViewC, dashNowC] = await Promise.all([
+        readTurnView(taskA),
+        readDashboardNow(taskA),
+        readTurnView(taskB),
+        readDashboardNow(taskB),
+        readTurnView(taskC),
+        readDashboardNow(taskC),
+      ]);
+
+      // Both affected Turn B and neighbour Turn A see the exact derived cutoff and no extra keys.
+      expect(turnViewA.completedAt).toBeNull();
+      expect(turnViewB.completedAt).toBeNull();
+      expect(turnViewA.sandboxDrain).toEqual({ state: 'draining', cutoffAt: expectedCutoff });
+      expect(Object.keys(turnViewA.sandboxDrain!).sort()).toEqual(['cutoffAt', 'state']);
+      expect(dashNowA.sandboxDrain).toEqual({ state: 'draining', cutoffAt: expectedCutoff });
+      expect(turnViewB.sandboxDrain).toEqual({ state: 'draining', cutoffAt: expectedCutoff });
+      expect(dashNowB.sandboxDrain).toEqual({ state: 'draining', cutoffAt: expectedCutoff });
+
+      // Waiting Turn C has no Sandbox, so sandboxDrain is absent on both turn.read and dashboard.
+      expect(turnViewC.sandboxDrain).toBeUndefined();
+      expect(dashNowC.startWait?.reason).toBe('host_places_in_use');
+      expect(dashNowC.sandboxDrain).toBeUndefined();
+
+      // Unauthorized user receives the same refusal as before on both public reads.
+      const deniedTurn = await core.call('turn.read', { ...taskA }, outsider.session);
+      const deniedDash = await core.call(
+        'thread.dashboard',
+        { workspaceId, threadId: taskA.threadId },
+        outsider.session
+      );
+      expect([403, 404]).toContain(deniedTurn.status);
+      expect([403, 404]).toContain(deniedDash.status);
+
+      releaseInterrupts();
+      expect((await endOfTask(core, host, taskA, owner)).status).toBe('interrupted');
+      expect((await endOfTask(core, host, taskB, owner)).status).toBe('interrupted');
+
+      // Gone on both public reads once the Turns end.
+      expect((await readTurnView(taskA)).sandboxDrain).toBeUndefined();
+      expect((await readDashboardNow(taskA)).sandboxDrain).toBeUndefined();
+      expect((await readTurnView(taskB)).sandboxDrain).toBeUndefined();
+      expect((await readDashboardNow(taskB)).sandboxDrain).toBeUndefined();
+
+      // Waiting Turn C now starts in its own fresh Sandbox without sandboxDrain and completes.
+      const turnC = await workerTurn(host, taskC);
+      expect(turnC.place.spec.sandboxId).not.toBe(sharedSandboxId);
+      expect((await readTurnView(taskC)).sandboxDrain).toBeUndefined();
+      expect((await readDashboardNow(taskC)).sandboxDrain).toBeUndefined();
+      ctrl.finish(taskC.turnId);
+      expect((await endOfTask(core, host, taskC, owner)).status).toBe('completed');
+    } finally {
+      releaseInterrupts();
+    }
+
+    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    expect(host.failure).toBeUndefined();
+  }, 180_000);
+
+  it('preserves sandboxDrain cutoff across Core restart, returns cutoffAt null on a damaged drain record without hiding Turn or dashboard, and skips Host reads when a Turn has no Sandbox', async () => {
+    // A-SBX-34: restart durability, damaged drain fallback, and zero extra Host reads
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+    const ctrl = makeControlledWorker(host);
+
+    const readTurnView = async (activeCore: Core, task: WorkerTask) =>
+      (await readTask(activeCore, task, owner)) as {
+        readonly status: string;
+        readonly completedAt: string | null;
+        readonly sandboxDrain?: { readonly state: string; readonly cutoffAt: string | null };
+      };
+    const readDashboardNow = async (activeCore: Core, task: WorkerTask) =>
+      ok(
+        await activeCore.call(
+          'thread.dashboard',
+          { workspaceId: task.workspaceId, threadId: task.threadId },
+          owner.session
+        )
+      ).now as {
+        readonly turnId: string | null;
+        readonly status: string;
+        readonly sandboxDrain?: { readonly state: string; readonly cutoffAt: string | null };
+      };
+
+    const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+    const turnA = await workerTurn(host, taskA);
+    const taskB = await startAgentTask(core, workspaceId, owner.session, PI_AGENT);
+    const turnB = await workerTurn(host, taskB);
+    expect(turnA.place.spec.sandboxId).toBe(turnB.place.spec.sandboxId);
+    const sharedSandboxId = String(turnA.place.spec.sandboxId);
+
+    // Put the Sandbox into durable Draining via unproved close of A while B stays live.
+    const prevAnswer = host.answer;
+    host.answer = async (command, ordinary) => {
+      if (
+        command.operation === 'session.close' &&
+        String(command.body.launchId) === turnA.lineage.launchId
+      ) {
+        return {
+          disposition: 'succeeded',
+          body: { state: 'closed', childState: 'unknown', privateState: 'absent' },
+        };
+      }
+      return prevAnswer(command, ordinary);
+    };
+
+    ok(await core.call('turn.interrupt', { ...taskA }, owner.session));
+    expect((await endOfTask(core, host, taskA, owner)).status).toBe('interrupted');
+    await expect
+      .poll(() => readSandboxDrainState(core.dataRoot, sharedSandboxId), PATIENCE)
+      .toBe('draining');
+
+    const beforeTurnB = await readTurnView(core, taskB);
+    const beforeDashB = await readDashboardNow(core, taskB);
+    expect(beforeTurnB.sandboxDrain?.state).toBe('draining');
+    const cutoffBeforeRestart = beforeTurnB.sandboxDrain?.cutoffAt ?? null;
+    expect(typeof cutoffBeforeRestart).toBe('string');
+    expect(beforeDashB.sandboxDrain).toEqual({
+      state: 'draining',
+      cutoffAt: cutoffBeforeRestart,
+    });
+    // Ended Turn A no longer shows sandboxDrain.
+    expect((await readTurnView(core, taskA)).sandboxDrain).toBeUndefined();
+    expect((await readDashboardNow(core, taskA)).sandboxDrain).toBeUndefined();
+
+    // Hold export of B's transcript so Core accepts B's final report and keeps Turn B live across
+    // a real Core stop and restart while the Sandbox remains open and draining.
+    const originalExported = host.exported;
+    let exportRequested!: () => void;
+    const isExportRequested = new Promise<void>((resolve) => {
+      exportRequested = resolve;
+    });
+    let releaseExport!: () => void;
+    const exportHeld = new Promise<null>((resolve) => {
+      releaseExport = () => resolve(null);
+    });
+    host.exported = async () => {
+      exportRequested();
+      return exportHeld;
+    };
+
+    try {
+      ctrl.finish(taskB.turnId);
+      await isExportRequested;
+      await core.stop();
+    } finally {
+      releaseExport();
+    }
+    await host.disconnect();
+
+    const restarted = await startCore({
+      dataRoot: core.dataRoot,
+      mode: 'server',
+      identified: true,
+    });
+
+    // Across Core restart, both turn.read and thread.dashboard report the exact same cutoffAt.
+    const afterRestartTurnB = await readTurnView(restarted, taskB);
+    const afterRestartDashB = await readDashboardNow(restarted, taskB);
+    expect(afterRestartTurnB.completedAt).toBeNull();
+    expect(afterRestartTurnB.sandboxDrain).toEqual({
+      state: 'draining',
+      cutoffAt: cutoffBeforeRestart,
+    });
+    expect(afterRestartDashB.sandboxDrain).toEqual({
+      state: 'draining',
+      cutoffAt: cutoffBeforeRestart,
+    });
+
+    // Damage the stored sbx-drain: intent_json; neither turn.read nor thread.dashboard may fail or
+    // hide the Turn, and both must report { state: 'draining', cutoffAt: null }.
+    const drainKey = `sbx-drain:${sharedSandboxId}`;
+    const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
+    nh.pragma('busy_timeout = 5000');
+    let originalDrainJson: string | undefined;
+    try {
+      const row = nh
+        .prepare(
+          `SELECT intent_json AS intentJson FROM lifecycle_original_commits WHERE original_key = ?`
+        )
+        .get(drainKey) as { readonly intentJson: string } | undefined;
+      originalDrainJson = row?.intentJson;
+      expect(typeof originalDrainJson).toBe('string');
+      nh.prepare(
+        `UPDATE lifecycle_original_commits SET intent_json = '{damaged-drain' WHERE original_key = ?`
+      ).run(drainKey);
+    } finally {
+      nh.close();
+    }
+
+    const damagedTurnB = await readTurnView(restarted, taskB);
+    const damagedDashB = await readDashboardNow(restarted, taskB);
+    expect(damagedTurnB.status).toBe('running');
+    expect(damagedTurnB.sandboxDrain).toEqual({ state: 'draining', cutoffAt: null });
+    expect(damagedDashB.turnId).toBe(taskB.turnId);
+    expect(damagedDashB.sandboxDrain).toEqual({ state: 'draining', cutoffAt: null });
+
+    // Restore the valid drain intent, reconnect Host with normal export, let B finish, and verify
+    // sandboxDrain disappears once Turn B ends.
+    const nhRestore = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
+    nhRestore.pragma('busy_timeout = 5000');
+    try {
+      nhRestore
+        .prepare(`UPDATE lifecycle_original_commits SET intent_json = ? WHERE original_key = ?`)
+        .run(originalDrainJson!, drainKey);
+    } finally {
+      nhRestore.close();
+    }
+    host.exported = originalExported;
+    host.answer = prevAnswer;
+    await host.connect();
+    expect((await endOfTask(restarted, host, taskB, owner)).status).toBe('completed');
+    expect((await readTurnView(restarted, taskB)).sandboxDrain).toBeUndefined();
+    expect((await readDashboardNow(restarted, taskB)).sandboxDrain).toBeUndefined();
+    await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
+
+    // Direct proof: the shared reader issues zero Host storage reads when a Turn has no Sandbox.
+    const client = getCoreStorageClient(restarted.dataRoot);
+    const readSpy = vi.spyOn(client, 'read');
+    try {
+      expect(
+        await readLiveTurnSandboxDrainOffMain(restarted.dataRoot, {
+          workspaceId,
+          threadId: taskB.threadId,
+          turn: null,
+          isWorkerTurn: false,
+          startWait: null,
+        })
+      ).toBeNull();
+      expect(
+        await readLiveTurnSandboxDrainOffMain(restarted.dataRoot, {
+          workspaceId,
+          threadId: taskB.threadId,
+          turn: { id: taskB.turnId, status: 'completed', completedAt: new Date().toISOString() },
+          isWorkerTurn: true,
+          startWait: null,
+        })
+      ).toBeNull();
+      expect(
+        await readLiveTurnSandboxDrainOffMain(restarted.dataRoot, {
+          workspaceId,
+          threadId: taskB.threadId,
+          turn: { id: taskB.turnId, status: 'running', completedAt: null },
+          isWorkerTurn: false,
+          startWait: null,
+        })
+      ).toBeNull();
+      expect(
+        await readLiveTurnSandboxDrainOffMain(restarted.dataRoot, {
+          workspaceId,
+          threadId: taskB.threadId,
+          turn: { id: taskB.turnId, status: 'pending', completedAt: null },
+          isWorkerTurn: true,
+          startWait: { reason: 'host_places_in_use', since: new Date().toISOString() },
+        })
+      ).toBeNull();
+      expect(readSpy).not.toHaveBeenCalled();
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    expect(host.failure).toBeUndefined();
+  }, 180_000);
 });

@@ -51,6 +51,8 @@ export interface StoredDashboard {
   readonly run: {
     readonly turn: TurnMetadata;
     readonly active: boolean;
+    /** Whether the current Turn is an external Worker Turn (never an internal role). */
+    readonly isWorkerTurn: boolean;
     /** The model of a run that Core runs itself. */
     readonly modelId: string | null;
     readonly lastEventAt: string | null;
@@ -126,6 +128,8 @@ function readDashboard(ctx: StorageReadContext, request: DashboardRequest): Stor
       ? {
           turn: current.turn,
           active: activeRow !== null,
+          isWorkerTurn:
+            Boolean(current.turn.agentId) && current.stored.internalExecution === undefined,
           modelId:
             current.turn.logicalModelId ?? current.stored.internalExecution?.logicalModelId ?? null,
           lastEventAt: readLastEventAt(reader, current.turn.id),

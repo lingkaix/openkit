@@ -35,12 +35,30 @@ export const TurnStartWaitSchema = z
   .strict();
 export type TurnStartWait = z.infer<typeof TurnStartWaitSchema>;
 
+/**
+ * Live draining notice while this Turn runs in a shared Sandbox that Core is closing; nothing is
+ * stored. `cutoffAt` is derived from the recorded drain cutoff, or `null` when Core is draining
+ * the Sandbox and has no recorded cutoff.
+ */
+export const TurnSandboxDrainSchema = z
+  .object({
+    state: z.literal('draining'),
+    cutoffAt: TimestampSchema.nullable(),
+  })
+  .strict();
+export type TurnSandboxDrain = z.infer<typeof TurnSandboxDrainSchema>;
+
 /** Only the authorized App read can disclose a preparation result. */
 export const AppTurnReadProjectionSchema = z.intersection(
   StrictTurnReadProjectionSchema.extend({
     preparation: WorkerEnvironmentPreparationViewSchema.optional(),
     /** Live wait state while this Turn waits to start on an execution Host; nothing is stored. */
     startWait: TurnStartWaitSchema.optional(),
+    /**
+     * Live draining notice while this Turn is bound to a draining Sandbox; nothing is stored.
+     * `cutoffAt` is `null` when Core is draining the Sandbox and has no recorded cutoff.
+     */
+    sandboxDrain: TurnSandboxDrainSchema.optional(),
     /** The Worker is done, and Core repeats the write of its result until the storage takes it. */
     resultStorage: z
       .object({ state: z.literal('waiting'), endedAt: z.string().datetime() })

@@ -1,4 +1,4 @@
-import type { TurnStartWait } from '@openkit/app-api-schemas';
+import type { TurnSandboxDrain, TurnStartWait } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { registerArtifactFileRoutes } from '../artifact-file-routes.js';
 import { createArtifactOperations } from '../artifact-operations.js';
@@ -26,6 +26,7 @@ import { readRestoredEarlierDirectory } from '../runtime/restored-earlier-direct
 import { mayUseThread } from '../runtime/thread-access.js';
 import type { TurnAdmission } from '../runtime/turn-admission.js';
 import { getThreadAudience, mayReadItem, workspaceHistory } from '../runtime/work-history.js';
+import type { LiveTurnSandboxDrainInput } from '../storage/execution-turn-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { createThreadDashboard } from '../thread-dashboard.js';
@@ -56,7 +57,11 @@ export function createHistoryModule(
   capturedCall: CapturedCall,
   turnAdmission: TurnAdmission,
   itemsOnTheirWay: () => readonly string[],
-  startWait: (turnId: string) => TurnStartWait | null
+  startWait: (turnId: string) => TurnStartWait | null,
+  sandboxDrain: (
+    input: LiveTurnSandboxDrainInput,
+    signal?: AbortSignal
+  ) => Promise<TurnSandboxDrain | null>
 ): CoreModule & { readonly attention: AttentionSource } {
   const { admission, dataRoot, fileAdmission } = services;
   const mayReadReference: ReferenceAudience = (item, { workspaceId, caller }) =>
@@ -164,6 +169,7 @@ export function createHistoryModule(
         mayApprove: (context, gate) =>
           passesCommandIntentCheck(() => checkCommandIntent(gate, publicOperationActor(context))),
         startWait,
+        sandboxDrain,
       }),
       ...createTurnOperations(dataRoot, readTurnExecutionFacts),
       ...createPendingRequestOperationImplementations({

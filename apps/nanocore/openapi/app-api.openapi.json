@@ -78221,6 +78221,31 @@
                   "since"
                 ],
                 "additionalProperties": false
+              },
+              "sandboxDrain": {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "draining"
+                  },
+                  "cutoffAt": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "state",
+                  "cutoffAt"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
@@ -99218,6 +99243,31 @@
             "required": [
               "reason",
               "since"
+            ],
+            "additionalProperties": false
+          },
+          "sandboxDrain": {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "draining"
+              },
+              "cutoffAt": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "state",
+              "cutoffAt"
             ],
             "additionalProperties": false
           },
@@ -199322,5 +199372,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:6cdd2037782e69214e8246f707f5b4a363eb5be26be2fa2e6eec7196a65843d9"
+  "x-openkit-source-digest": "sha256:f5714af1b54f0cc1ea27b4e5ff651df23814462510beab19d9b177adffbfb45e"
 }

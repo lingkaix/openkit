@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { TurnSandboxDrain, TurnStartWait } from '@openkit/app-api-schemas';
 import {
   type ActorRef,
   ActorRefSchema,
@@ -51,6 +52,7 @@ import {
   StoredSchedulerWorkspaceRootV1Schema,
   schedulerAdmissionInputHash,
 } from '../scheduler-records.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -5874,6 +5876,96 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
     },
   },
 
+  readTurnSandboxDrain: {
+    kind: 'read',
+    op: 'execution.sandbox.read-turn-drain',
+    families: ['nanohost'],
+    validateInput: (
+      payload: unknown
+    ): {
+      readonly caller: StorageCaller;
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+    } =>
+      parseInput(
+        z.strictObject({
+          caller: z.unknown().transform(parseStorageCaller),
+          workspaceId: WorkspaceIdSchema,
+          threadId: ThreadIdSchema,
+          turnId: TurnIdSchema,
+        }),
+        payload,
+        'execution.sandbox.read-turn-drain'
+      ),
+    bindSubject: () => 'nanohost',
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown) => value as TurnSandboxDrain | null,
+    handler: (
+      ctx,
+      input: {
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+      }
+    ): TurnSandboxDrain | null => {
+      const row = ctx.tx.get<{
+        readonly sandboxRuntimeId: string;
+        readonly lifecycleState: string;
+        readonly drainState: 'accepting' | 'draining';
+      }>(
+        `SELECT s.sandbox_runtime_id AS sandboxRuntimeId,
+                s.lifecycle_state AS lifecycleState,
+                s.drain_state AS drainState
+         FROM sandbox_runtime_records s
+         WHERE s.lifecycle_state <> 'stopped'
+           AND (
+             EXISTS (
+               SELECT 1 FROM sandbox_participants p
+               WHERE p.sandbox_incarnation = s.sandbox_runtime_id
+                 AND p.workspace_id = ?
+                 AND p.thread_id = ?
+                 AND p.turn_id = ?
+                 AND p.state <> 'disposed'
+             )
+             OR EXISTS (
+               SELECT 1 FROM worker_backend_sessions b
+               WHERE b.sandbox_binding_ref = s.sandbox_binding_ref
+                 AND b.workspace_id = ?
+                 AND b.thread_id = ?
+                 AND b.turn_id = ?
+                 AND b.state <> 'cleaned'
+             )
+           )
+         ORDER BY s.created_at DESC, s.sandbox_runtime_id DESC
+         LIMIT 1`,
+        input.workspaceId,
+        input.threadId,
+        input.turnId,
+        input.workspaceId,
+        input.threadId,
+        input.turnId
+      );
+      if (!row) return null;
+      try {
+        const drainIntent = readSandboxDrainIntentInTx(
+          ctx.tx,
+          row.sandboxRuntimeId,
+          row.lifecycleState === 'open' && row.drainState === 'draining'
+        );
+        if (drainIntent) {
+          return { state: 'draining', cutoffAt: deriveSandboxDrainCutoffAt(drainIntent) };
+        }
+        return row.drainState === 'draining' ? { state: 'draining', cutoffAt: null } : null;
+      } catch (error) {
+        if (isExecutionRecoveryRequiredError(error) || row.drainState === 'draining') {
+          return { state: 'draining', cutoffAt: null };
+        }
+        throw error;
+      }
+    },
+  },
+
   listUnsettledStoppedSandboxes: {
     kind: 'read',
     op: 'execution.sandbox.list-unsettled-stopped',
@@ -6346,6 +6438,60 @@ export async function readSandboxTokenFenceOffMain(
       { signal }
     )
   );
+}
+
+/** Input shared by `turn.read` and `thread.dashboard` for live Sandbox draining visibility. */
+export interface LiveTurnSandboxDrainInput {
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly turn: {
+    readonly id: string;
+    readonly status: string;
+    readonly completedAt: string | null;
+  } | null;
+  readonly isWorkerTurn: boolean;
+  readonly startWait: TurnStartWait | null;
+}
+
+/**
+ * Shared live Sandbox draining reader for both `turn.read` and `thread.dashboard` (A-SBX-34).
+ * Performs no Host storage read when the Turn is absent, ended, not a Worker Turn, or still
+ * waiting to start, and never hides a Turn or dashboard when a drain record cannot be read.
+ */
+export async function readLiveTurnSandboxDrainOffMain(
+  dataRoot: string,
+  input: LiveTurnSandboxDrainInput,
+  signal?: AbortSignal
+): Promise<TurnSandboxDrain | null> {
+  if (
+    !input.turn ||
+    input.turn.completedAt !== null ||
+    (input.turn.status !== 'pending' && input.turn.status !== 'running') ||
+    !input.isWorkerTurn ||
+    input.startWait !== null
+  ) {
+    return null;
+  }
+  try {
+    return await getCoreStorageClient(dataRoot).read(
+      nanohostTarget(dataRoot),
+      ops.readTurnSandboxDrain,
+      {
+        caller: CORE_CALLER,
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        turnId: input.turn.id,
+      },
+      { signal }
+    );
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (error instanceof ControlStoreWorkerError && error.code === 'not-open') return null;
+    if (isExecutionRecoveryRequiredError(error)) {
+      return { state: 'draining', cutoffAt: null };
+    }
+    throw error;
+  }
 }
 
 /** Lists co-resident open peers in the calling Turn's exact Sandbox incarnation. */

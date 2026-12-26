@@ -76,6 +76,8 @@ export * from './thread-timeline.js';
 export {
   type StartWaitReason,
   StartWaitReasonSchema,
+  type TurnSandboxDrain,
+  TurnSandboxDrainSchema,
   type TurnStartWait,
   TurnStartWaitSchema,
 } from './turn-operations.js';
