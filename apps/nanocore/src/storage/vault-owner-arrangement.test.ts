@@ -9,19 +9,20 @@ import { listServerAuditEvents, listWorkspaceAuditEvents } from '../audit-events
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { createGate, getGate, respondGate } from '../history/gate.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
   registerLoadedServerPolicy,
 } from '../policy/admitted-document.js';
 import { PolicyInterception } from '../policy/interception.js';
-import { createGate, getGate, respondGate } from '../runtime/gate.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn } from '../runtime/work-history-writes.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import { createServerMcpVaultOperationImplementations } from '../vault/server-mcp-vault-operations.js';
 import { checkVaultGrantCommandIntentAsync } from '../vault/vault-grant-requests.js';
 import { createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
+import { makeVaultHistoryInert } from '../vault/vault-portable.js';
 import {
   advanceVaultReferenceOffMain,
   changeVaultCredentialWriterOffMain,
@@ -43,7 +44,6 @@ import { bindWorkspaceSqlite, type CoreDb, openCoreDb, type WorkspaceDb } from '
 import { workspaceGenerationPath } from './fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { makeVaultHistoryInert } from './vault-portable.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const openDbs: Array<{ close(): void }> = [];

@@ -1,7 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import type { VaultFieldDeclaration } from '../storage/vault-native-codecs.js';
 import { normalizeDestination } from './destination.js';
 import { type ProgramHolderPlace, readCurrentProgramPlace } from './program-place.js';
 import { type VaultBackend, VaultBackendError } from './vault-backend.js';
@@ -16,6 +15,7 @@ import {
   type VaultEndingNotice,
   type VaultEndingOwnerTarget,
 } from './vault-endings.js';
+import type { VaultFieldDeclaration } from './vault-native-codecs.js';
 import {
   getVaultReferenceOffMain,
   listVaultGrantsOffMain,

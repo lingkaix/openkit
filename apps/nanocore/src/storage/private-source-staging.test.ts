@@ -2,10 +2,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
+import { walkWorkspaceSourceForBackupSync } from '../workspace/workspace-backup-files.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { listWorkspaceDirectories } from './db.js';
 import { workspaceGenerationPath } from './fs-layout.js';
-import { walkWorkspaceSourceForBackupSync } from './workspace-backup-files.js';
 
 const roots: string[] = [];
 

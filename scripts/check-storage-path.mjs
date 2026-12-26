@@ -45,8 +45,8 @@ const RULES = {
     say: 'use a registered read or write through getCoreStorageClient; no database handle on Main',
     // Boot preparation runs before the storage worker starts and before a listener opens.
     owners: [
-      'storage/app-database.ts',
-      'storage/app-snapshot-worker.ts',
+      'generative-kernel/app-database.ts',
+      'generative-kernel/app-snapshot-worker.ts',
       'storage/boot-preparation.ts',
       'storage/control-store.ts',
       'storage/core-write-operation-table.ts',
@@ -73,7 +73,7 @@ const RULES = {
   },
   'second-writer': {
     say: 'a registered write owns this table; delete this statement or move it into that write',
-    owners: ['storage/app-database.ts', 'storage/migrate.ts', 'storage/user-database.ts'],
+    owners: ['generative-kernel/app-database.ts', 'storage/migrate.ts', 'storage/user-database.ts'],
   },
   'several-writers': {
     say: 'one file writes a table; put the write beside the others, or call the file that owns it',

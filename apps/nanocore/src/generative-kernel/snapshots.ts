@@ -19,9 +19,9 @@ import { LIGHT_APP_KERNEL_FORMAT_VERSION } from '@openkit/protocol/retained';
 import { syncCanonicalDirectory } from '@openkit/storage';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import { writeDurableFile } from '../storage/app-db.js';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import { lightAppRoot } from '../storage/fs-layout.js';
+import { writeDurableFile } from './app-db.js';
 import type { AppMetadataRow } from './app-model.js';
 
 import { KernelCommandError } from './errors.js';

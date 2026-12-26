@@ -6,11 +6,8 @@ import { pipeline } from 'node:stream/promises';
 import { createZstdCompress } from 'node:zlib';
 import { WorkspaceExportResponseSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, isEntityId, RequestIdSchema } from '@openkit/protocol';
+import { FileAdmissionError, type FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import {
-  FileAdmissionError,
-  type FileStorageAdmission,
-} from '../storage/artifacts/file-admission.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -26,18 +23,18 @@ import {
 import type { FileWorkerWorkspaceExportVerifyResult } from '../storage/file-worker-protocol.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import {
-  assertWorkspaceArchiveFilePath,
-  WORKSPACE_EXPORT_ARCHIVE_MEDIA_TYPE,
-  WORKSPACE_EXPORT_MANIFEST_FILE,
-  workspaceArchiveHeader,
-} from '../storage/workspace-archive.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
-import { withWorkspacePublisherGate } from '../workspace-snapshot-service.js';
+import {
+  assertWorkspaceArchiveFilePath,
+  WORKSPACE_EXPORT_ARCHIVE_MEDIA_TYPE,
+  WORKSPACE_EXPORT_MANIFEST_FILE,
+  workspaceArchiveHeader,
+} from './workspace-archive.js';
+import { withWorkspacePublisherGate } from './workspace-snapshot-service.js';
 
 const STREAM_CHUNK_BYTES = 65_536;
 

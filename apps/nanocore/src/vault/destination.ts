@@ -4,7 +4,7 @@ import {
   type VaultReferenceRecord,
   vaultReferenceFieldsOf,
   vaultReferenceWorkersMayHold,
-} from '../storage/vault-native-codecs.js';
+} from './vault-native-codecs.js';
 
 /*
  * Destination rules for Vault items and grants (`A-VLT-32`, `A-VLT-33`).

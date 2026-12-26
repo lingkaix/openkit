@@ -1,10 +1,10 @@
-import type { ActionCalls } from '../action-calls.js';
-import { createActionOperations } from '../action-operations.js';
-import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
+import type { ActionCalls } from '../generative-kernel/action-calls.js';
+import { createActionOperations } from '../generative-kernel/action-operations.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createDefinitionOperations } from '../generative-kernel/light-app-commands.js';
 import { createPresentationOperations } from '../generative-ui/commands.js';
 import { actionConditions } from '../policy/action-conditions.js';
+import { isWorkspaceOperationAuthorized } from '../policy/operation-authorizer.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Workspace-owned Light Apps and the Actions that they export. */

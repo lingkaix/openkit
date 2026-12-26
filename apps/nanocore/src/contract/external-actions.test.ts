@@ -10,11 +10,11 @@ import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readine
 import { composeCore } from '../composition/compose.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { readReleaseIdentity } from '../diagnostics/release-identity.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
   registerLoadedServerPolicy,
 } from '../policy/admitted-document.js';
-import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { fileWorkerCaptureWorkspaceBackup } from '../storage/file-worker-client.js';

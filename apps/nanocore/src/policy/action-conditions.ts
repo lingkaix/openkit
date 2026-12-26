@@ -1,8 +1,8 @@
 import { responsibleUserIdForActor } from '@openkit/protocol';
-import { type AuthorityDataRoot, peopleBehind } from '../auth/operation-authorizer.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { readAdmittedPolicyDocument } from './admitted-document.js';
+import { type AuthorityDataRoot, peopleBehind } from './operation-authorizer.js';
 import {
   type ActionConditionRight,
   type HumanCondition,

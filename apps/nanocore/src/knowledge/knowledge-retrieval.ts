@@ -19,28 +19,21 @@ import {
   RetrieveKnowledgeRequestSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
+import { contextIsExternallyInfluenced } from '../history/context-influence.js';
+import {
+  type HistoryScope,
+  type WorkspaceHistoryScope,
+  workspaceHistory,
+} from '../history/work-history.js';
+import { recordTurn } from '../history/work-history-writes.js';
 import {
   type AdmittedOperationContext,
   callingWork,
   type OperationImplementations,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import {
-  getRetrievalService,
-  type RetrievalDocument,
-  type RetrievalResult,
-  RetrievalServiceError,
-} from '../retrieval-service.js';
-import {
-  type HistoryScope,
-  type WorkspaceHistoryScope,
-  workspaceHistory,
-} from '../runtime/work-history.js';
-import { recordTurn } from '../runtime/work-history-writes.js';
-import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerRemoveDerivedTree } from '../storage/file-worker-client.js';
-import { writeRetrievalTrace } from '../storage/retrieval-traces.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { admitMemoryUse, readMemoryPages } from './memory-pages.js';
 import {
@@ -51,6 +44,13 @@ import {
   readNotebookPages,
 } from './notebook-pages.js';
 import { OKF_PROFILE_KEYS, stringFrontmatterField, stringListFrontmatterField } from './okf.js';
+import {
+  getRetrievalService,
+  type RetrievalDocument,
+  type RetrievalResult,
+  RetrievalServiceError,
+} from './retrieval-service.js';
+import { writeRetrievalTrace } from './retrieval-traces.js';
 import { findServerNotebookPages } from './server-knowledge-service.js';
 import { mapKnowledgeError } from './workspace-knowledge-service.js';
 

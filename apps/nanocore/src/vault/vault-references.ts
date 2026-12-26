@@ -5,7 +5,7 @@ import type {
   CreateVaultReferenceResult,
   RevokeVaultReferenceInput,
   VaultReferenceRecord,
-} from '../storage/vault-native-codecs.js';
+} from './vault-native-codecs.js';
 import {
   advanceVaultReferenceOffMain,
   createVaultReferenceOffMain,
@@ -20,7 +20,7 @@ export {
   type RebindWorkspaceVaultReferenceInput,
   type RevokeVaultReferenceInput,
   type VaultReferenceRecord,
-} from '../storage/vault-native-codecs.js';
+} from './vault-native-codecs.js';
 
 type DataRootOwner = Pick<CoreDb, 'dataRoot'>;
 

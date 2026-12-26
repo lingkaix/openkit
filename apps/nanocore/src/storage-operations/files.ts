@@ -21,65 +21,16 @@ import {
   WorkspaceRecoveryDecisionSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { StoreRecordNotFoundError } from '../lib/store-errors.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import {
-  sameWorkspaceSnapshot,
-  WorkspaceCollectionError,
-  WorkspaceSnapshotPairSchema,
-} from '../runtime/workspace-collect-wire.js';
-import {
-  type FilesystemWorkspaceStagingRootRecord,
-  getFilesystemWorkspaceStagingRoot,
-} from '../runtime/workspace-filesystem-staging.js';
-import { listWorkspaceQuarantineRecords } from '../runtime/workspace-quarantine-records.js';
-import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
-import {
-  acceptWorkspaceBaseline,
-  acceptWorkspaceCapture,
-  authorizeWorkspaceBaselineInitialization,
-  moveAcceptedBase,
-  type RawWorkspaceCapture,
-  RawWorkspaceCaptureV1Schema,
-  readUncollectedRecords,
-  readWorkspaceCollection,
-  readWorkspaceSnapshotCursor,
-  recoverWorkspaceSnapshotCursor,
-  WorkspaceCollectionIdentitySchema,
-} from '../runtime/workspace-snapshot-chain.js';
-import { listWorkspaceChangeSets } from '../runtime/workspace-sync-records.js';
-import {
-  ANSWERS_NO_RECORD,
-  type ApprovedStorageRefusalCode,
-  defineOwnerStorageOperations,
-  onlyReceiptTells,
-  type SealedStorageOperationBundle,
-  StorageOperationRefusalError,
-  type StorageReadTx,
-  type StorageWriteTx,
-  type StoredIdempotencyReceipt,
-} from '../storage/core-write-operation-table.js';
-import type { WorkspaceDb } from '../storage/db.js';
-import { recordWorkspaceEvidenceBundle } from '../storage/evidence-bundle-records.js';
-import {
-  findPendingPlaceFileDeliveriesInTx,
-  type PendingPlaceFileDeliveryReason,
-} from '../storage/execution-turn-storage-ops.js';
-import {
-  authorizeWorkspaceCaller,
-  parseStorageCaller,
-  type StorageCaller,
-} from '../storage/storage-caller.js';
-import { decodeTurnRow, type StoredTurnColumns } from '../storage/turn-record.js';
+import { recordWorkspaceEvidenceBundle } from '../files/evidence-bundle-records.js';
 import {
   listWorkspaceApplyPlans,
   recordWorkspaceApplyPlanInDb,
-} from '../storage/workspace-apply-plan-records.js';
+} from '../files/workspace-apply-plan-records.js';
 import {
   getWorkspaceApplyResult,
   listWorkspaceApplyResults,
   recordWorkspaceApplyResult,
-} from '../storage/workspace-apply-result-records.js';
+} from '../files/workspace-apply-result-records.js';
 import {
   type CollectionChangeSetOrigin,
   createWorkspaceSyncVisibilityFilter,
@@ -92,42 +43,91 @@ import {
   readTurnWorkspaceChangesInDb,
   type StoredTurnWorkspaceChanges,
   stageCapturedCandidateInDb,
-} from '../storage/workspace-candidate-diff.js';
+} from '../files/workspace-candidate-diff.js';
 import {
   type ControlWorkspaceCapture,
   type ControlWorkspaceCaptureResult,
   ControlWorkspaceCaptureResultSchema,
   ControlWorkspaceCaptureSchema,
-} from '../storage/workspace-capture-codecs.js';
+} from '../files/workspace-capture-codecs.js';
+import {
+  sameWorkspaceSnapshot,
+  WorkspaceCollectionError,
+  WorkspaceSnapshotPairSchema,
+} from '../files/workspace-collect-wire.js';
+import {
+  type FilesystemWorkspaceStagingRootRecord,
+  getFilesystemWorkspaceStagingRoot,
+} from '../files/workspace-filesystem-staging.js';
 import {
   listWorkerOutputManifests,
   listWorkspaceInputSnapshots,
   listWorkspaceMaterializationRecords,
-} from '../storage/workspace-handoff-read.js';
+} from '../files/workspace-handoff-read.js';
 import {
   recordWorkspaceInputSnapshot,
   recordWorkspaceMaterializationRecord,
   WorkspaceBackendHandoffRefusal,
-} from '../storage/workspace-materialization-records.js';
-import { resolveWorkspaceReconciliationRecord } from '../storage/workspace-reconciliation-decision.js';
+} from '../files/workspace-materialization-records.js';
+import { materialStorageOperations } from '../files/workspace-materials.js';
+import { listWorkspaceQuarantineRecords } from '../files/workspace-quarantine-records.js';
+import { resolveWorkspaceReconciliationRecord } from '../files/workspace-reconciliation-decision.js';
+import { listWorkspaceReconciliationRecords } from '../files/workspace-reconciliation-read.js';
 import {
   completeWorkspaceCaptureRecovery,
   recordWorkspaceCaptureRecovery,
-} from '../storage/workspace-reconciliation-records.js';
+} from '../files/workspace-reconciliation-records.js';
 import {
   type ControlWorkspaceReviewDecision,
   ControlWorkspaceReviewDecisionSchema,
   type ControlWorkspaceReviewFinish,
   ControlWorkspaceReviewFinishSchema,
   WorkspaceReviewDecisionRefusal,
-} from '../storage/workspace-review-codecs.js';
+} from '../files/workspace-review-codecs.js';
 import {
   applyWorkspaceReviewDecisionInDb,
   getWorkspaceSyncReview,
   listWorkspaceSyncReviews,
   updateWorkspaceSyncReviewDecision,
-} from '../storage/workspace-review-records.js';
-import { materialStorageOperations } from '../workspace-materials.js';
+} from '../files/workspace-review-records.js';
+import {
+  acceptWorkspaceBaseline,
+  acceptWorkspaceCapture,
+  authorizeWorkspaceBaselineInitialization,
+  moveAcceptedBase,
+  type RawWorkspaceCapture,
+  RawWorkspaceCaptureV1Schema,
+  readUncollectedRecords,
+  readWorkspaceCollection,
+  readWorkspaceSnapshotCursor,
+  recoverWorkspaceSnapshotCursor,
+  WorkspaceCollectionIdentitySchema,
+} from '../files/workspace-snapshot-chain.js';
+import { listWorkspaceChangeSets } from '../files/workspace-sync-records.js';
+import { decodeTurnRow, type StoredTurnColumns } from '../history/turn-record.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import {
+  findPendingPlaceFileDeliveriesInTx,
+  type PendingPlaceFileDeliveryReason,
+} from '../runtime/execution-turn-storage-ops.js';
+import {
+  ANSWERS_NO_RECORD,
+  type ApprovedStorageRefusalCode,
+  defineOwnerStorageOperations,
+  onlyReceiptTells,
+  type SealedStorageOperationBundle,
+  StorageOperationRefusalError,
+  type StorageReadTx,
+  type StorageWriteTx,
+  type StoredIdempotencyReceipt,
+} from '../storage/core-write-operation-table.js';
+import type { WorkspaceDb } from '../storage/db.js';
+import {
+  authorizeWorkspaceCaller,
+  parseStorageCaller,
+  type StorageCaller,
+} from '../storage/storage-caller.js';
 
 /** Adapts a confined worker `StorageReadTx` into the minimal synchronous read surface expected by SQL helpers. */
 function readTxAsWorkspaceDb(

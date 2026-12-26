@@ -10,16 +10,18 @@ import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { artifactStorageOperations } from '../artifact-storage-operations.js';
 import {
   AGENT_RESOURCE_CATALOG_EXPORT_PATH,
   skillPayloadExportPath,
 } from '../catalog/catalog-portability.js';
 import { createMcpConfig, importWorkspaceSkill } from '../catalog/resource-catalog.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
+import { artifactStorageOperations } from '../history/artifact-storage-operations.js';
+import { recordObservationContent, recordTurnObservation } from '../history/turn-observations.js';
+import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
+import { WORK_OBSERVATION_TRUNCATION_FEATURE } from '../history/work-observation-collection.js';
 import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
-import { recordObservationContent, recordTurnObservation } from '../runtime/turn-observations.js';
-import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { disposeCores, ok, type startCore } from '../test-support/core-process.js';
 import { startModelProvider } from '../test-support/model-provider-stub.js';
@@ -35,8 +37,8 @@ import {
   settleInterruptedWorkspaceExports,
   streamWorkspaceExportArchiveOffMain,
 } from '../workspace/export-service.js';
-import { createWorkspaceOffMain } from '../workspace-provisioning.js';
-import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { WORKSPACE_EXPORT_MANIFEST_FILE } from '../workspace/workspace-archive.js';
+import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import { CONTENT_BODY_LIMITS } from './content-body.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
@@ -45,8 +47,6 @@ import * as fileWorkerClient from './file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { WORK_OBSERVATION_TRUNCATION_FEATURE } from './work-observation-collection.js';
-import { WORKSPACE_EXPORT_MANIFEST_FILE } from './workspace-archive.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const NOW = '2026-12-22T00:00:00.000Z';

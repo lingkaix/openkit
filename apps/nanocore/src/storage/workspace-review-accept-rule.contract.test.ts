@@ -4,11 +4,12 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { WorkspaceSnapshotPair } from '../runtime/workspace-collect-wire.js';
+import type { WorkspaceSnapshotPair } from '../files/workspace-collect-wire.js';
 import {
   recordUnavailableWorkerFiles,
   type WorkspaceCollectionIdentity,
-} from '../runtime/workspace-snapshot-chain.js';
+} from '../files/workspace-snapshot-chain.js';
+import { executionCaptureKey } from '../runtime/execution-turn-storage-ops.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import {
   type Core,
@@ -24,7 +25,6 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { executionCaptureKey } from './execution-turn-storage-ops.js';
 import { serverStoragePath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 import {

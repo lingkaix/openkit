@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { z } from 'zod';
+import type { VaultEntryMetadata } from './vault-backend.js';
 import {
   isKnownVaultFieldType,
   KNOWN_VAULT_FIELD_TYPES,
@@ -15,8 +16,7 @@ import {
   VaultFieldDeclarationSchema,
   VaultFieldDeclarationsSchema,
   validateAuthoredVaultFieldDeclarations,
-} from '../storage/vault-native-codecs.js';
-import type { VaultEntryMetadata } from './vault-backend.js';
+} from './vault-native-codecs.js';
 
 export {
   isKnownVaultFieldType,

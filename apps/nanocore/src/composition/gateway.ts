@@ -11,17 +11,21 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import { createServerMcpOperationImplementations } from '../administration/server-mcp-operations.js';
 import {
   readUsagePageOffMain,
   recoverRunningCapabilityCallsOffMain,
 } from '../capability/gateway-storage.js';
+import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
+import {
+  createDefaultWorkerMcpGateway,
+  type WorkerMcpGateway,
+} from '../capability/worker-mcp-gateway.js';
 import { catalogTargetKey } from '../catalog/resource-catalog.js';
 import { readServerCatalogOffMain } from '../catalog/supply-storage.js';
-import { createComposerOperationImplementations } from '../composer-transcribe-operations.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { decodeContinuation, encodeContinuation, evidenceFilter } from '../evidence-paging.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import { createComposerOperationImplementations } from '../llm/composer-transcribe-operations.js';
 import { registerLlmGatewayRoutes } from '../llm/gateway-routes.js';
 import { GatewayUsageTracker } from '../llm/gateway-usage.js';
 import { summarizeGatewayModelSupply } from '../llm/logical-models.js';
@@ -52,10 +56,6 @@ import {
   type ProviderCredentialAuthorityChecker,
 } from '../providers/vault-credential-resolver.js';
 import { isRouteOn } from '../route-exposure.js';
-import {
-  createDefaultWorkerMcpGateway,
-  type WorkerMcpGateway,
-} from '../runtime/worker-mcp-gateway.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';

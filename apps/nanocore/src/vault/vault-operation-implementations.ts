@@ -31,12 +31,6 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import { type PreparedAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
-import {
-  type AuthorityDataRoot,
-  evaluateOwnedUserOperation,
-  isCanonicalUserActive,
-  isCurrentServerPolicyAuthor,
-} from '../auth/operation-authorizer.js';
 import { loadProviderProfiles } from '../config/providers-loader.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
@@ -49,28 +43,19 @@ import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
 import { statementAuthorApplies } from '../policy/default-policy.js';
 import type { InterceptionInput, PolicyInterception } from '../policy/interception.js';
+import {
+  type AuthorityDataRoot,
+  evaluateOwnedUserOperation,
+  isCanonicalUserActive,
+  isCurrentServerPolicyAuthor,
+} from '../policy/operation-authorizer.js';
 import type { PolicyProposal } from '../policy/statements.js';
 import { readVaultReferenceId } from '../providers/vault-credential-resolver.js';
-import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import {
   listOpenExecutionSandboxesOffMain,
   openSandboxLaunchesOf,
-} from '../storage/execution-turn-storage-ops.js';
-import type {
-  ControlVaultMainInputMap,
-  CreateVaultGrantInput,
-  CreateVaultReferenceInput,
-  CreateVaultReferenceResult,
-  RebindWorkspaceVaultReferenceInput,
-  VaultGrantRecord,
-  VaultReferenceRecord,
-} from '../storage/vault-native-codecs.js';
-import {
-  vaultCredentialWriterOf,
-  vaultReferenceFieldsOf,
-  vaultReferencePeopleMaySee,
-  vaultReferenceWorkersMayHold,
-} from '../storage/vault-native-codecs.js';
+} from '../runtime/execution-turn-storage-ops.js';
+import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { refreshCodexLoginMaterial } from './codex-login-refresh.js';
 import {
   buildWithdrawalPreview,
@@ -109,6 +94,21 @@ import {
   prepareCreateVaultFields,
   prepareRotateVaultFields,
 } from './vault-material.js';
+import type {
+  ControlVaultMainInputMap,
+  CreateVaultGrantInput,
+  CreateVaultReferenceInput,
+  CreateVaultReferenceResult,
+  RebindWorkspaceVaultReferenceInput,
+  VaultGrantRecord,
+  VaultReferenceRecord,
+} from './vault-native-codecs.js';
+import {
+  vaultCredentialWriterOf,
+  vaultReferenceFieldsOf,
+  vaultReferencePeopleMaySee,
+  vaultReferenceWorkersMayHold,
+} from './vault-native-codecs.js';
 import { settleProvedStopWishesOffMain } from './vault-stop-wishes.js';
 import {
   advanceVaultReferenceOffMain,
@@ -2818,7 +2818,7 @@ function projectReference(reference: VaultReferenceRecord) {
 }
 
 /** Projects public Workspace grant fields explicitly so private storage columns never cross strict App API schemas. */
-function projectGrant(grant: import('../storage/vault-native-codecs.js').VaultGrantRecord) {
+function projectGrant(grant: import('./vault-native-codecs.js').VaultGrantRecord) {
   return {
     issuance: grant.issuance,
     grantId: grant.grantId,
@@ -2846,7 +2846,7 @@ function projectGrant(grant: import('../storage/vault-native-codecs.js').VaultGr
 }
 
 /** Projects public Vault use record fields explicitly, keeping holder place and internal stop-wish columns private. */
-function projectUseRecord(record: import('../storage/vault-native-codecs.js').VaultUseRecord) {
+function projectUseRecord(record: import('./vault-native-codecs.js').VaultUseRecord) {
   return {
     useId: record.useId,
     ownerScope: record.ownerScope,

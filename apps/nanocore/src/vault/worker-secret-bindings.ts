@@ -7,7 +7,7 @@ import {
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { readAgentEnvironmentPackageSnapshotByIdOffMain } from '../runtime/aep-snapshot-store.js';
-import { listOpenExecutionSandboxesOffMain } from '../storage/execution-turn-storage-ops.js';
+import { listOpenExecutionSandboxesOffMain } from '../runtime/execution-turn-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import type { RecordVaultChange } from './recorded-vault-change.js';
 import { recordVaultChange } from './recorded-vault-change.js';

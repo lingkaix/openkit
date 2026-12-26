@@ -23,11 +23,6 @@ import { asApiError } from '../api-errors.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import type { AuthVariables } from '../auth/middleware.js';
-import {
-  type AuthorityDataRoot,
-  currentWorkspaceAuthority,
-  isPublicGatewayUserAuthorized,
-} from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import {
   readTurnReasoningEffortOffMain,
@@ -42,14 +37,28 @@ import {
   startCapabilityCall,
   writeGatewayRouteLineage,
 } from '../capability/usage-ledger.js';
+import {
+  checkWorkerRawOutputAdmissionOffMain,
+  createWorkerRawOutputCoalescer,
+  invalidateWorkerRawOutputOffMain,
+  observeWorkerRawOutputOffMain,
+  settleWorkerRawOutputOffMain,
+  WorkerRawOutputAuthorityError,
+  WorkerRawOutputBudgetExceededError,
+  type WorkerRawOutputTurnWatermark,
+} from '../capability/worker-raw-output.js';
+import { createWorkerRuntimeOriginRef } from '../capability/worker-runtime-provenance.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
-import {
-  admitModelRequest,
-  ModelRequestAdmissionError,
-} from '../context/model-request-admission.js';
+import { mayUseThread } from '../history/thread-access.js';
+import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { isSqliteError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { OperationError } from '../operation-error-core.js';
+import {
+  type AuthorityDataRoot,
+  currentWorkspaceAuthority,
+  isPublicGatewayUserAuthorized,
+} from '../policy/operation-authorizer.js';
 import { recordGatewayPolicyDecision } from '../policy/permission-decisions.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
@@ -71,23 +80,10 @@ import {
   ProviderRegistry,
 } from '../providers/registry.js';
 import type { ProviderCredentialAuthorityChecker } from '../providers/vault-credential-resolver.js';
-import { mayUseThread } from '../runtime/thread-access.js';
-import { getThreadAudience, workspaceHistory } from '../runtime/work-history.js';
 import {
   type WorkerControlGateway,
   WorkerControlGatewayError,
 } from '../runtime/worker-control-gateway.js';
-import {
-  checkWorkerRawOutputAdmissionOffMain,
-  createWorkerRawOutputCoalescer,
-  invalidateWorkerRawOutputOffMain,
-  observeWorkerRawOutputOffMain,
-  settleWorkerRawOutputOffMain,
-  WorkerRawOutputAuthorityError,
-  WorkerRawOutputBudgetExceededError,
-  type WorkerRawOutputTurnWatermark,
-} from '../runtime/worker-raw-output.js';
-import { createWorkerRuntimeOriginRef } from '../runtime/worker-runtime-provenance.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   clearGatewayRouteCooldown,
@@ -113,6 +109,7 @@ import {
   type ServerWorkCommandBinding,
   withServerGatewayResponseProducer,
 } from './gateway-server-work.js';
+import { admitModelRequest, ModelRequestAdmissionError } from './model-request-admission.js';
 import { GatewayUnsupportedFeatureError } from './pi-ai-client.js';
 import type { PiAiFailure, PiAiFailureKind } from './pi-ai-failure.js';
 

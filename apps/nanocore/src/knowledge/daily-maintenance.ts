@@ -9,23 +9,17 @@ import type { WorkspaceAuthorityUserFact } from '../auth/workspace-membership-co
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
-import { selectRoleModel } from '../internal-agents/assistant-answer.js';
-import { OperationError, TurnStartValidationError } from '../operation-error.js';
-import { KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
-import type { TurnMetadata } from '../runtime/history-records.js';
-import {
-  KNOWLEDGE_MAINTENANCE,
-  MEMORY_MAINTENANCE,
-  SCHEDULED_MAINTENANCE_SUMMARY,
-  SERVER_KNOWLEDGE_MAINTENANCE,
-} from '../runtime/knowledge-work-operations.js';
+import { KNOWLEDGE_MANAGER_AGENT_ID } from '../history/core-run-turns.js';
+import type { TurnMetadata } from '../history/history-records.js';
 import {
   listThreads,
   listThreadTurnMetadata,
   serverHistory,
   workspaceHistory,
-} from '../runtime/work-history.js';
-import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
+} from '../history/work-history.js';
+import { selectRoleModel } from '../internal-agents/assistant-answer.js';
+import { OperationError, TurnStartValidationError } from '../operation-error.js';
+import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
 import type { ContentOwner } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
@@ -41,6 +35,12 @@ import {
   type KnowledgeMaintenanceScheduleTurn,
   scanDailyKnowledgeMaintenance,
 } from './knowledge-maintenance-schedule.js';
+import {
+  KNOWLEDGE_MAINTENANCE,
+  MEMORY_MAINTENANCE,
+  SCHEDULED_MAINTENANCE_SUMMARY,
+  SERVER_KNOWLEDGE_MAINTENANCE,
+} from './knowledge-work-operations.js';
 import {
   followTells,
   maintenanceThread,

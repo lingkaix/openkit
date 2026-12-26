@@ -290,10 +290,10 @@ test('--init writes a snapshot once and refuses an existing baseline', () => {
 test('D1 finds sandbox.delete effects outside their owner and ignores type-only or non-production sites', () => {
   // Owner path and key format from docs/toolchain.md#structural-fitness-check.
   assert.deepEqual(PRIMITIVE_OWNERS['sandbox-delete-effect'], [
-    'apps/nanocore/src/runtime/nanohost-effect-identity.ts',
+    'apps/nanocore/src/hosts/nanohost-effect-identity.ts',
   ]);
   const files = {
-    'apps/nanocore/src/runtime/nanohost-effect-identity.ts': [
+    'apps/nanocore/src/hosts/nanohost-effect-identity.ts': [
       "export const OWNED_DELETE_OP = 'sandbox.delete';",
       "export function createNanoHostEffectRequest() { return { op: 'sandbox.delete' }; }",
       '',
@@ -351,7 +351,7 @@ test('D1 finds sandbox.delete effects outside their owner and ignores type-only 
     assert.equal(findings.D1[fnKey]?.value, 1);
     assert.equal(
       findings.D1[fnKey]?.hint,
-      'use the sandbox-delete-effect owner apps/nanocore/src/runtime/nanohost-effect-identity.ts'
+      'use the sandbox-delete-effect owner apps/nanocore/src/hosts/nanohost-effect-identity.ts'
     );
     assert.equal(findings.D1[doubleKey]?.value, 2);
     assert.equal(findings.D1[methodKey]?.value, 1);

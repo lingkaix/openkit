@@ -1,0 +1,534 @@
+import { createHash } from 'node:crypto';
+import {
+  AccessTokenIdSchema,
+  type ActorRef,
+  ActorRefSchema,
+  AuthenticationSessionIdSchema,
+  AutomationIdSchema,
+  type ReasoningEffort,
+  ReasoningEffortSchema,
+  readRetainedV1,
+  UserIdSchema,
+} from '@openkit/protocol';
+import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
+import { z } from 'zod';
+import { commandInputHash } from '../storage/control-store-input.js';
+import type { CoreDb } from '../storage/db.js';
+import type {
+  SchedulerAdmissionDenialReason,
+  SchedulerAdmissionStatus,
+} from '../storage/schema/index.js';
+import type { WorkInputRef } from './execution-step-journal.js';
+
+/** Preserves the original definite scheduler admission refusal reason. */
+export class SchedulerAdmissionTransitionError extends Error {
+  constructor(
+    message: string,
+    readonly reason: SchedulerAdmissionDenialReason = 'invalid-request'
+  ) {
+    super(message);
+    this.name = 'SchedulerAdmissionTransitionError';
+  }
+}
+
+/** Non-secret credential identity bound to one scheduler admission entry. */
+export const SchedulerCredentialRefSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('token'), id: AccessTokenIdSchema }).strict(),
+  z.object({ kind: z.literal('session'), id: AuthenticationSessionIdSchema }).strict(),
+]);
+
+// The SQL row owns one marker for these fixed payloads. Wire changes cannot change retained v1.
+const StoredSchedulerActorV1Schema = z.union([
+  z.object({ kind: z.literal('user'), id: UserIdSchema }).strip(),
+  z
+    .object({
+      kind: z.enum(['agent', 'integration', 'system']),
+      id: z.string().min(1),
+      responsibleUserId: UserIdSchema.nullable(),
+    })
+    .strip(),
+  z
+    .object({
+      kind: z.literal('automation'),
+      id: AutomationIdSchema,
+      responsibleUserId: UserIdSchema.nullable(),
+    })
+    .strip(),
+]);
+
+export const StoredSchedulerWorkspaceRootV1Schema = z.discriminatedUnion('sourceKind', [
+  z
+    .object({
+      id: z.string().min(1),
+      sourceKind: z.enum(['host-dir', 'materialized-dir']),
+      sourcePath: z.string().min(1),
+      sourceCommit: z.string().optional(),
+      workerPath: z.string().min(1),
+      access: z.enum(['read-only', 'read-write']),
+    })
+    .strip(),
+  z
+    .object({
+      id: z.string().min(1),
+      sourceKind: z.literal('remote-git'),
+      // The native remote locator producer admits this exact immutable commit form.
+      sourceCommit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
+      /** Names the whole entry of the source, so that no other change of it goes unnoticed. */
+      catalogEntryDigest: z
+        .string()
+        .regex(/^sha256:[0-9a-f]{64}$/)
+        .optional(),
+      workerPath: z.string().min(1),
+      access: z.enum(['read-only', 'read-write']),
+    })
+    .strip(),
+]);
+
+/** Explicit retained-storage choice captured with one scheduler admission request. */
+export type SchedulerWorkerStorageChoice =
+  | {
+      readonly goalId: string | null;
+      readonly kind: 'fresh';
+      readonly taskId: string | null;
+    }
+  | {
+      readonly adjudicatedThreadIds?: readonly string[] | undefined;
+      readonly expectedRevision: number;
+      readonly goalId: string | null;
+      readonly kind: 'selected';
+      readonly purpose: 'work' | 'independent-review';
+      readonly reuseWorkSlotRef?: string | undefined;
+      readonly storageRef: string;
+      readonly taskId: string | null;
+    };
+
+type SchedulerCredentialRef = z.infer<typeof SchedulerCredentialRefSchema>;
+
+/** Durable checked FIFO admission bound to one configured backend. */
+export interface CoreSchedulerQueueEntry {
+  /** Stable queue entry id. */
+  readonly queueEntryId: string;
+  /** Configured backend identity captured on acceptance, never selected by placement. */
+  readonly backendId: string;
+  /** Exact normalized command/provenance hash; replay cannot change the queued work. */
+  readonly inputHash: string;
+  /** Original command request id used for event correlation. */
+  readonly requestId: string | null;
+  /** Exact actor that triggered the admission. */
+  readonly triggerActor: ActorRef;
+  /** Non-secret id of the presented server-admin token, checked again at each effect. */
+  readonly serverAdminTokenId: string | null;
+  /** Authenticating credential captured before asynchronous acceptance. */
+  readonly credentialRef: SchedulerCredentialRef | null;
+  /** Host-local working directory captured for delayed worker startup. */
+  readonly workspaceCwd: string | null;
+  /** Materialized workspace roots captured for delayed worker startup. */
+  readonly workspaceRoots: MaterializedWorkspaceRoot[];
+  /** Workspace lineage id. */
+  readonly workspaceId: string;
+  /** Thread lineage id. */
+  readonly threadId: string;
+  /** Turn lineage id. */
+  readonly turnId: string;
+  /** Exact committed input at the Workspace work owner. */
+  readonly inputRef: WorkInputRef;
+  /** Exact retained-storage choice captured before package planning. */
+  readonly workerStorageChoice: SchedulerWorkerStorageChoice | null;
+  /** Requested agent id. */
+  readonly requestedAgentId: string;
+  /** Requested agent profile reference. */
+  readonly profileRef: string | null;
+  /** Requested logical model id. */
+  readonly modelId: string | null;
+  /** Explicit Turn preference carried across delayed dispatch. */
+  readonly reasoningEffort?: ReasoningEffort;
+  /** Entry enqueue timestamp. */
+  readonly enqueuedAt: string;
+  /** Admission entry status. */
+  readonly status: SchedulerAdmissionStatus;
+  /** Typed denial reason when denied. */
+  readonly denialReason: SchedulerAdmissionDenialReason | null;
+}
+
+/** Raw scheduler admission row. */
+export interface SchedulerAdmissionEntryRow {
+  readonly schemaVersion: unknown;
+  readonly backend_id: string;
+  readonly input_hash: string;
+  readonly queue_entry_id: string;
+  readonly request_id: string | null;
+  readonly trigger_actor_json: string;
+  readonly server_admin_token_id: string | null;
+  readonly credential_ref_json: string | null;
+  readonly workspace_cwd: string | null;
+  readonly workspace_roots_json: string;
+  readonly workspace_id: string;
+  readonly thread_id: string;
+  readonly turn_id: string;
+  readonly input_id: string;
+  readonly input_digest: string;
+  readonly worker_storage_choice_json: string | null;
+  readonly requested_agent_id: string;
+  readonly profile_ref: string | null;
+  readonly model_id: string | null;
+  readonly reasoning_effort: string | null;
+  readonly enqueued_at: string;
+  readonly status: SchedulerAdmissionStatus;
+  readonly denial_reason: SchedulerAdmissionDenialReason | null;
+}
+
+/** Input used to enqueue one scheduler admission entry. */
+export interface CreateSchedulerAdmissionEntryInput {
+  /** Configured backend identity supplied by application composition. */
+  readonly backendId: string;
+  /** Stable queue entry id. */
+  readonly queueEntryId: string;
+  /** Original command request id used for event correlation. */
+  readonly requestId?: string | null;
+  /** Exact actor that triggered the admission. */
+  readonly triggerActor: ActorRef;
+  /** Non-secret id of a presented server-admin bearer bound to the triggering user. */
+  readonly serverAdminTokenId?: string | null;
+  /** Exact authentication retained for current native checks; trusted autonomous work has none. */
+  readonly credentialRef?: SchedulerCredentialRef | null;
+  /** Host-local working directory captured for delayed worker startup. */
+  readonly workspaceCwd?: string | null;
+  /** Materialized workspace roots captured for delayed worker startup. */
+  readonly workspaceRoots?: MaterializedWorkspaceRoot[];
+  /** Workspace lineage id. */
+  readonly workspaceId: string;
+  /** Thread lineage id. */
+  readonly threadId: string;
+  /** Turn lineage id. */
+  readonly turnId: string;
+  /** Exact input already committed at the Workspace work owner. */
+  readonly inputRef: WorkInputRef;
+  /** Exact retained-storage choice captured before package planning. */
+  readonly workerStorageChoice?: SchedulerWorkerStorageChoice | null;
+  /** Requested agent id. */
+  readonly requestedAgentId: string;
+  /** Requested agent profile reference. */
+  readonly profileRef?: string | null;
+  /** Requested logical model id. */
+  readonly modelId?: string | null;
+  /** Explicit Turn preference captured before package planning. */
+  readonly reasoningEffort?: ReasoningEffort;
+  /** Optional deterministic clock. */
+  readonly now?: () => string;
+}
+
+/** Input used to deny one queued scheduler admission entry. */
+export interface DenySchedulerAdmissionEntryInput {
+  /** Queue entry to deny. */
+  readonly queueEntryId: string;
+  /** Typed denial reason. */
+  readonly denialReason: SchedulerAdmissionDenialReason;
+}
+
+/** Input used to cancel one human-actionable scheduler admission entry. */
+export interface CancelSchedulerAdmissionEntryInput {
+  /** Queue entry to cancel. */
+  readonly queueEntryId: string;
+  /** Workspace that owns the scheduler admission. */
+  readonly workspaceId: string;
+}
+
+/** Input used to list scheduler admission entries for one workspace projection. */
+export interface ListSchedulerAdmissionEntriesForWorkspaceInput {
+  /** Workspace lineage id to project. */
+  readonly workspaceId: string;
+  /** Admission statuses to include. */
+  readonly statuses: readonly SchedulerAdmissionStatus[];
+}
+
+/** Original Core queue key, shared by staging and ordinary Turn admission. */
+export function schedulerQueueKey(
+  actor: CreateSchedulerAdmissionEntryInput['triggerActor'],
+  workspaceId: string,
+  threadId: string,
+  requestId: string,
+  reservedTurnId?: string
+): string {
+  const canonicalActorRef = JSON.stringify(actor);
+  const suffix = createHash('sha256')
+    .update(
+      `${canonicalActorRef}:${workspaceId}:${threadId}:${requestId}${
+        reservedTurnId ? `:${reservedTurnId}` : ''
+      }`
+    )
+    .digest('hex')
+    .slice(0, 16);
+  return `queue_${requestId}_${suffix}`;
+}
+
+/**
+ * Reproduces the immutable admission input binding for creation and retained-owner validation.
+ *
+ * @param input Exact admission metadata; queue identity and mutable status are not hashed.
+ * @returns Canonical hash of normalized request, input and provenance.
+ * @throws Error when actor, storage choice or reasoning effort is invalid.
+ */
+export function schedulerAdmissionInputHash(input: CreateSchedulerAdmissionEntryInput): string {
+  const inputRef = workspaceQueueInputRef(input.workspaceId, input.inputRef);
+  return commandInputHash({
+    backendId: input.backendId,
+    requestId: input.requestId ?? null,
+    workspaceId: input.workspaceId,
+    threadId: input.threadId,
+    turnId: input.turnId,
+    inputRef,
+    workerStorageChoice: input.workerStorageChoice
+      ? parseSchedulerWorkerStorageChoice(input.workerStorageChoice)
+      : null,
+    requestedAgentId: input.requestedAgentId,
+    profileRef: input.profileRef ?? null,
+    modelId: input.modelId ?? null,
+    reasoningEffort:
+      input.reasoningEffort !== undefined
+        ? ReasoningEffortSchema.parse(input.reasoningEffort)
+        : null,
+    triggerActor: ActorRefSchema.parse(input.triggerActor),
+    serverAdminTokenId: input.serverAdminTokenId ?? null,
+    credentialRef: input.credentialRef ?? null,
+    workspaceCwd: input.workspaceCwd ?? null,
+    workspaceRoots: input.workspaceRoots ?? [],
+  });
+}
+
+/** Checks the exact work reference for the existing Workspace-only scheduler queue. */
+function workspaceQueueInputRef(workspaceId: string, ref: WorkInputRef): WorkInputRef {
+  if (
+    ref.owner.kind !== 'workspace' ||
+    ref.owner.workspaceId !== workspaceId ||
+    !ref.inputId ||
+    !/^[0-9a-f]{64}$/.test(ref.digest)
+  )
+    throw new SchedulerAdmissionTransitionError('Scheduler admission input reference is invalid.');
+  return { owner: { kind: 'workspace', workspaceId }, inputId: ref.inputId, digest: ref.digest };
+}
+
+/**
+ * Reads one admission entry or throws.
+ *
+ * @param coreDb Open Core database handle.
+ * @param queueEntryId Queue entry id.
+ * @param ownership Optional user and workspace ownership guard.
+ * @returns Stored admission entry.
+ * @throws Error when the entry does not exist in the guarded owner scope.
+ */
+export function requireSchedulerAdmissionEntry(
+  coreDb: CoreDb,
+  queueEntryId: string,
+  ownership?: { readonly workspaceId: string }
+): CoreSchedulerQueueEntry {
+  const row = coreDb.sqlite
+    .prepare(`${schedulerAdmissionSelectSql()} WHERE queue_entry_id = ?`)
+    .get(queueEntryId) as SchedulerAdmissionEntryRow | undefined;
+
+  if (!row || (ownership !== undefined && row.workspace_id !== ownership.workspaceId)) {
+    throw new SchedulerAdmissionTransitionError(
+      `Scheduler admission entry not found: ${queueEntryId}`
+    );
+  }
+
+  return mapSchedulerAdmissionEntryRow(row);
+}
+
+/**
+ * Returns the shared scheduler admission SELECT list.
+ *
+ * @returns SQL select fragment.
+ */
+export function schedulerAdmissionSelectSql(): string {
+  return `SELECT
+    schema_version AS schemaVersion,
+    queue_entry_id,
+    backend_id,
+    input_hash,
+    request_id,
+    trigger_actor_json,
+    server_admin_token_id,
+    credential_ref_json,
+    workspace_cwd,
+    workspace_roots_json,
+    workspace_id,
+    thread_id,
+    turn_id,
+    input_id,
+    input_digest,
+    worker_storage_choice_json,
+    requested_agent_id,
+    profile_ref,
+    model_id,
+    reasoning_effort,
+    enqueued_at,
+    status,
+    denial_reason
+  FROM scheduler_admission_entries`;
+}
+
+/**
+ * Maps one raw admission row to the public record shape.
+ *
+ * @param row Raw SQLite row.
+ * @returns Admission entry record.
+ */
+export function mapSchedulerAdmissionEntryRow(
+  row: SchedulerAdmissionEntryRow
+): CoreSchedulerQueueEntry {
+  return readRetainedV1(row, () => ({
+    queueEntryId: row.queue_entry_id,
+    backendId: row.backend_id,
+    inputHash: row.input_hash,
+    requestId: row.request_id,
+    triggerActor: StoredSchedulerActorV1Schema.parse(JSON.parse(row.trigger_actor_json)),
+    serverAdminTokenId: row.server_admin_token_id,
+    credentialRef:
+      row.credential_ref_json === null
+        ? null
+        : SchedulerCredentialRefSchema.parse(JSON.parse(row.credential_ref_json)),
+    workspaceCwd: row.workspace_cwd,
+    workspaceRoots: z
+      .array(StoredSchedulerWorkspaceRootV1Schema)
+      .parse(JSON.parse(row.workspace_roots_json)),
+    workspaceId: row.workspace_id,
+    threadId: row.thread_id,
+    turnId: row.turn_id,
+    inputRef: workspaceQueueInputRef(row.workspace_id, {
+      owner: { kind: 'workspace', workspaceId: row.workspace_id },
+      inputId: row.input_id,
+      digest: row.input_digest,
+    }),
+    workerStorageChoice: row.worker_storage_choice_json
+      ? parseSchedulerWorkerStorageChoice(JSON.parse(row.worker_storage_choice_json), true)
+      : null,
+    requestedAgentId: row.requested_agent_id,
+    profileRef: row.profile_ref,
+    modelId: row.model_id,
+    ...(row.reasoning_effort !== null
+      ? { reasoningEffort: ReasoningEffortSchema.parse(row.reasoning_effort) }
+      : {}),
+    enqueuedAt: row.enqueued_at,
+    status: z.enum(['queued', 'admitted', 'denied', 'cancelled', 'expired']).parse(row.status),
+    denialReason: z
+      .enum(['queue-full', 'authority-denied', 'invalid-request'])
+      .nullable()
+      .parse(row.denial_reason),
+  }));
+}
+
+/** Parses storage selection exactly for fresh commands and drops only descriptive additions from retained reads. */
+export function parseSchedulerWorkerStorageChoice(
+  input: unknown,
+  retained = false
+): SchedulerWorkerStorageChoice {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw new z.ZodError([
+      { code: 'custom', message: 'Scheduler Worker storage choice is invalid.', path: [] },
+    ]);
+  }
+  const record = input as Record<string, unknown>;
+  if (
+    record.requiredFeatures !== undefined &&
+    (!Array.isArray(record.requiredFeatures) || record.requiredFeatures.length !== 0)
+  ) {
+    throw new z.ZodError([
+      { code: 'custom', message: 'Scheduler Worker storage choice is invalid.', path: [] },
+    ]);
+  }
+  if (
+    record.kind === 'fresh' &&
+    (retained || Object.keys(record).length === 3) &&
+    (record.goalId === null || isNonemptyString(record.goalId)) &&
+    (record.taskId === null || isNonemptyString(record.taskId))
+  ) {
+    return {
+      goalId: record.goalId as string | null,
+      kind: 'fresh',
+      taskId: record.taskId as string | null,
+    };
+  }
+  const allowed = new Set([
+    'adjudicatedThreadIds',
+    'expectedRevision',
+    'goalId',
+    'kind',
+    'purpose',
+    'reuseWorkSlotRef',
+    'storageRef',
+    'taskId',
+  ]);
+  const adjudicatedThreadIds = record.adjudicatedThreadIds;
+  if (
+    record.kind !== 'selected' ||
+    (!retained && Object.keys(record).some((field) => !allowed.has(field))) ||
+    !Number.isSafeInteger(record.expectedRevision) ||
+    (record.expectedRevision as number) < 1 ||
+    (record.purpose !== 'work' && record.purpose !== 'independent-review') ||
+    !isSchedulerStorageIdentity(record.storageRef) ||
+    (record.reuseWorkSlotRef !== undefined &&
+      !isSchedulerStorageIdentity(record.reuseWorkSlotRef)) ||
+    (record.goalId !== null && !isNonemptyString(record.goalId)) ||
+    (record.taskId !== null && !isNonemptyString(record.taskId)) ||
+    (adjudicatedThreadIds !== undefined &&
+      (!Array.isArray(adjudicatedThreadIds) ||
+        adjudicatedThreadIds.length > 1_000 ||
+        !adjudicatedThreadIds.every(isNonemptyString) ||
+        new Set(adjudicatedThreadIds).size !== adjudicatedThreadIds.length))
+  ) {
+    throw new z.ZodError([
+      { code: 'custom', message: 'Scheduler Worker storage choice is invalid.', path: [] },
+    ]);
+  }
+  return {
+    ...(adjudicatedThreadIds === undefined
+      ? {}
+      : { adjudicatedThreadIds: [...adjudicatedThreadIds] as string[] }),
+    expectedRevision: record.expectedRevision as number,
+    goalId: record.goalId as string | null,
+    kind: 'selected',
+    purpose: record.purpose,
+    ...(record.reuseWorkSlotRef === undefined
+      ? {}
+      : { reuseWorkSlotRef: record.reuseWorkSlotRef as string }),
+    storageRef: record.storageRef,
+    taskId: record.taskId as string | null,
+  };
+}
+
+/** Returns whether one private storage identity is bounded and path-safe. */
+function isSchedulerStorageIdentity(value: unknown): value is string {
+  return (
+    typeof value === 'string' && value.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)
+  );
+}
+
+/** Returns whether one optional lineage id is a nonempty bounded string. */
+function isNonemptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 512;
+}
+
+/** Exact package/product authority, independent of any backend's proof profile. */
+export interface SchedulerExecutionLineage {
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly launchId: string;
+  readonly packageSnapshotId: string;
+}
+
+/** Reads the exact original admission for an attempt without reconstructing a placement graph. */
+export function requireSchedulerExecutionAttemptAdmissionContext(
+  coreDb: CoreDb,
+  attemptId: string
+): CoreSchedulerQueueEntry {
+  const row = coreDb.sqlite
+    .prepare(`SELECT admission.*, admission.schema_version AS schemaVersion
+    FROM scheduler_execution_attempts attempt
+    JOIN scheduler_admission_entries admission ON admission.queue_entry_id = attempt.queue_entry_id
+    WHERE attempt.attempt_id = ? AND admission.workspace_id = attempt.workspace_id
+      AND admission.thread_id = attempt.thread_id AND admission.turn_id = attempt.turn_id`)
+    .get(attemptId) as SchedulerAdmissionEntryRow | undefined;
+  if (!row) throw new Error('Execution attempt has no exact admission owner.');
+  return mapSchedulerAdmissionEntryRow(row);
+}

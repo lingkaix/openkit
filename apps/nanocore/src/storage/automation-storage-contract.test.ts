@@ -13,17 +13,18 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { createAutomationOperationImplementations } from '../automation-operations.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createExecutionModule } from '../composition/execution.js';
+import type { ThreadAccessOwner } from '../history/thread-access.js';
+import { getThread, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import {
-  AutomationMutationError,
-  type AutomationPersonAuth,
-  AutomationStore,
-  scheduledHistoryPublicationIssue,
-  type UserStorageCaller,
-  verifyAutomationQueueEntryForDispatch,
-} from '../lib/automation-store.js';
+  cancelTurn,
+  createAutomationTurn,
+  createThread,
+  createTurn,
+  endTurn,
+  recordTurn,
+} from '../history/work-history-writes.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import { compileServerPolicy } from '../policy/admitted-document.js';
@@ -33,29 +34,26 @@ import {
   runAutomationScanOnce,
   submitExternalPollEvent,
 } from '../runtime/automation-admission.js';
-import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
-import type { ThreadAccessOwner } from '../runtime/thread-access.js';
-import { getThread, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
+import { createAutomationOperationImplementations } from '../runtime/automation-operations.js';
+import { automationStorageOps } from '../runtime/automation-storage-ops.js';
 import {
-  cancelTurn,
-  createAutomationTurn,
-  createThread,
-  createTurn,
-  endTurn,
-  recordTurn,
-} from '../runtime/work-history-writes.js';
-import * as schedulerRecords from '../scheduler-records.js';
-import { automationStorageOps } from './automation-storage-ops.js';
-import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import type { CoreDb } from './db.js';
-import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { applyNativeScopeMigrations } from './migrate.js';
+  AutomationMutationError,
+  type AutomationPersonAuth,
+  AutomationStore,
+  scheduledHistoryPublicationIssue,
+  type UserStorageCaller,
+  verifyAutomationQueueEntryForDispatch,
+} from '../runtime/automation-store.js';
+import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
 import {
   exportRecurringPortableHistory,
   readRecurringPortableHistory,
-} from './recurring-portable-history.js';
-import { decideOccurrenceAdmission, type RecurringOccurrence } from './recurring-records.js';
+} from '../runtime/recurring-portable-history.js';
+import {
+  decideOccurrenceAdmission,
+  type RecurringOccurrence,
+} from '../runtime/recurring-records.js';
+import * as schedulerRecords from '../runtime/scheduler-records.js';
 import {
   cancelSchedulerAdmissionOffMain,
   denySchedulerAdmissionOffMain,
@@ -65,7 +63,12 @@ import {
   findSchedulerAdmissionForTurnOffMain,
   listQueuedSchedulerAdmissionsOffMain,
   listWorkspaceSchedulerAdmissionsOffMain,
-} from './scheduler-storage-ops.js';
+} from '../runtime/scheduler-storage-ops.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import type { CoreDb } from './db.js';
+import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
 

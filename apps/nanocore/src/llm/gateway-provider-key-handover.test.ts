@@ -8,6 +8,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type AuthVariables, createAuthMiddleware } from '../auth/middleware.js';
 import { listCapabilityCallsOffMain } from '../capability/gateway-storage.js';
 import type { RuntimeConfigManager, RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import { listTurnObservations } from '../history/turn-observations.js';
+import { getThread, workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn, endTurn } from '../history/work-history-writes.js';
 import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-provider.js';
 import { resolveProviderProfileToLLMConfig } from '../providers/llm-config.js';
 import { isProviderProfileDispatchable } from '../providers/profile-capabilities.js';
@@ -17,14 +20,11 @@ import {
   createProviderCredentialConfigured,
   createVaultProviderCredentialResolver,
 } from '../providers/vault-credential-resolver.js';
-import { listTurnObservations } from '../runtime/turn-observations.js';
-import { getThread, workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import { gateway, leaf, model, profile } from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import { vaultCredentialWriterOf } from '../vault/vault-native-codecs.js';
 import { revokeVaultReference, type VaultReferenceRecord } from '../vault/vault-references.js';
 import {
   advanceVaultReferenceOffMain,

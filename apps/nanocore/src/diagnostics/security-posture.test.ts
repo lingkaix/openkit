@@ -5,10 +5,6 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { listActiveNonRunOpenKitAccessTokenRecordsInTx } from '../auth/identity-tx.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import {
-  isBackupInspectionEnvironmentError,
-  summarizeDataRootBackups,
-} from '../storage/data-root-backup.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
   disposeCores,
@@ -17,6 +13,10 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import {
+  isBackupInspectionEnvironmentError,
+  summarizeDataRootBackups,
+} from '../workspace/data-root-backup.js';
 import { evaluateSecurityPosture } from './security-posture.js';
 
 afterAll(async () => {

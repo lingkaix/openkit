@@ -20,8 +20,8 @@ import {
   archiveWorkspaceOffMain,
   deleteWorkspaceOffMain,
   recoverWorkspaceLifecyclesOffMain,
-} from '../workspace-lifecycle-service.js';
-import { createWorkspaceOffMain } from '../workspace-provisioning.js';
+} from '../workspace/workspace-lifecycle-service.js';
+import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { fileWorkerRemoveDeletedWorkspace } from './file-worker-client.js';

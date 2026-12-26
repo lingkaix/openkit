@@ -8,11 +8,11 @@ import {
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createPresentationOperations } from '../generative-ui/commands.js';
+import { openThread } from '../history/thread-commands.js';
+import { listThreadItems, workspaceHistory } from '../history/work-history.js';
+import { createTurn } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { projectOperationError } from '../operation-error.js';
-import { openThread } from '../runtime/thread-commands.js';
-import { listThreadItems, workspaceHistory } from '../runtime/work-history.js';
-import { createTurn } from '../runtime/work-history-writes.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const userId = allocateEntityId('usr');

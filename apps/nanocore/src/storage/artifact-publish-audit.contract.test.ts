@@ -25,11 +25,23 @@ import {
   keepConfigurationOutcome,
   outputArtifact,
   withUploadedFile,
-} from '../artifacts.js';
+} from '../files/artifacts.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
+import {
+  recordWorkspaceInputSnapshot,
+  recordWorkspaceMaterializationRecord,
+} from '../files/workspace-materialization-records.js';
+import { recordWorkspaceSyncReview } from '../files/workspace-stage-review-records.js';
+import {
+  acceptArtifactVersion,
+  artifactVersionRecordPath,
+  contentDigestOf,
+  readArtifactVersionRecord,
+} from '../history/artifact-version-records.js';
+import { openThread } from '../history/thread-commands.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn, endTurn } from '../history/work-history-writes.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
-import { openThread } from '../runtime/thread-commands.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { workerToolOperations } from '../runtime/worker-tool-operations.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { contentDigest, importFile } from '../test-support/workspace-content.js';
@@ -41,13 +53,6 @@ import {
   startWorkerEnvironmentActivateOffMain,
   workerEnvAuthoredArtifactId,
 } from '../worker-environments/worker-environment-storage-ops.js';
-import {
-  acceptArtifactVersion,
-  artifactVersionRecordPath,
-  contentDigestOf,
-  readArtifactVersionRecord,
-} from './artifacts/artifact-version-records.js';
-import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { contentMount } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
@@ -55,11 +60,6 @@ import { openWorkspaceDb } from './db.js';
 import { resolveDataRootPath } from './fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
-import {
-  recordWorkspaceInputSnapshot,
-  recordWorkspaceMaterializationRecord,
-} from './workspace-materialization-records.js';
-import { recordWorkspaceSyncReview } from './workspace-stage-review-records.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const fixtures: StorageFixture[] = [];

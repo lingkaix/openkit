@@ -2,7 +2,7 @@ import { existsSync, realpathSync, statSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import type { MessagePort } from 'node:worker_threads';
 import Database from 'better-sqlite3';
-import { withAppPublication } from './app-database.js';
+import { withAppPublication } from '../generative-kernel/app-database.js';
 import type { ColdDatabase } from './cold-databases.js';
 import { ControlStoreBusyError, configureOwnedSqlite, controlStoreFor } from './control-store.js';
 import {

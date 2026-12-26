@@ -8,24 +8,24 @@ import {
   type WithdrawalPreviewResponse,
 } from '@openkit/app-api-schemas';
 import { compareCodeUnits } from '@openkit/protocol';
-import { authorizeWorkspace } from '../auth/operation-authorizer.js';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { mayUseThread } from '../history/thread-access.js';
+import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
-import { mayUseThread } from '../runtime/thread-access.js';
-import { getThreadAudience, workspaceHistory } from '../runtime/work-history.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { authorizeWorkspace } from '../policy/operation-authorizer.js';
 import {
   listOpenExecutionSandboxesOffMain,
   openSandboxLaunchesOf,
-} from '../storage/execution-turn-storage-ops.js';
+} from '../runtime/execution-turn-storage-ops.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import type { VaultReferenceRecord, VaultUseRecord } from '../storage/vault-native-codecs.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { isHolderEndProofKnown } from './program-place.js';
 import { ensureLegacyWorkerHoldersBackfilledOffMain } from './vault-claim.js';
+import type { VaultReferenceRecord, VaultUseRecord } from './vault-native-codecs.js';
 import {
   findVaultReferenceOffMain,
   getVaultGrantOffMain,

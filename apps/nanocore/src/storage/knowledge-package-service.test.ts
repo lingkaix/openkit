@@ -7,6 +7,15 @@ import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
+import { createThread } from '../history/work-history-writes.js';
+import {
+  createKnowledgePackageStaging,
+  KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+  KnowledgePackageClientError,
+  knowledgePackageArchive,
+  stageKnowledgePackage,
+} from '../knowledge/knowledge-package/archive.js';
 import {
   exportKnowledgePackageOffMain,
   importKnowledgePackageOffMain,
@@ -19,19 +28,10 @@ import {
 } from '../knowledge/workspace-knowledge-service.js';
 import { getAppApiRouteDefinition } from '../openapi.js';
 import { OperationError } from '../operation-error.js';
-import { createThread } from '../runtime/work-history-writes.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { installPackageFilesSync } from './file-worker-entry.js';
-import {
-  createKnowledgePackageStaging,
-  KNOWLEDGE_PACKAGE_MEDIA_TYPE,
-  KnowledgePackageClientError,
-  knowledgePackageArchive,
-  stageKnowledgePackage,
-} from './knowledge-package/archive.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 // A check of a whole notebook parses every page. It belongs to the file worker, which this mock does not reach.

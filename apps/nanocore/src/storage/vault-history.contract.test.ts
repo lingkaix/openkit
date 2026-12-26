@@ -5,6 +5,7 @@ import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { prepareVaultAdminAudit } from '../vault/vault-admin-audit-events.js';
+import { VaultAuditEventSchema } from '../vault/vault-native-codecs.js';
 import {
   createVaultGrantOffMain,
   createVaultReferenceOffMain,
@@ -12,11 +13,10 @@ import {
   rebindWorkspaceVaultReferenceOffMain,
   revokeVaultReferenceOffMain,
 } from '../vault/vault-storage.js';
-import { deriveWorkspaceInvitationId } from '../workspace-provisioning.js';
+import { deriveWorkspaceInvitationId } from '../workspace/workspace-provisioning.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { withReadOnlySqliteInWorker } from './migrate.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
-import { VaultAuditEventSchema } from './vault-native-codecs.js';
 import { workspaceTarget } from './workspace-target.js';
 
 it('preserves who created an item and who first withdrew it and its grant', async () => {

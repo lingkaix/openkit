@@ -1,14 +1,8 @@
 import { type ActorRef, type AuditEvent, allocateEntityId } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { prepareAuditEvent } from '../audit-events.js';
-import { readNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
-import { listOpenExecutionSandboxesOffMain } from '../storage/execution-turn-storage-ops.js';
-import {
-  type VaultFieldDeclaration,
-  type VaultReferenceRecord,
-  type VaultUseRecord,
-  vaultReferenceFieldsOf,
-} from '../storage/vault-native-codecs.js';
+import { readNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
+import { listOpenExecutionSandboxesOffMain } from '../runtime/execution-turn-storage-ops.js';
 import type {
   ProgramHolderPlace,
   VaultHolderEndProof,
@@ -21,6 +15,12 @@ import {
   type VaultBackendErrorCode,
   vaultOwnerOf,
 } from './vault-backend.js';
+import {
+  type VaultFieldDeclaration,
+  type VaultReferenceRecord,
+  type VaultUseRecord,
+  vaultReferenceFieldsOf,
+} from './vault-native-codecs.js';
 import {
   backfillLegacyWorkerHoldersOffMain,
   claimVaultMaterialOffMain,

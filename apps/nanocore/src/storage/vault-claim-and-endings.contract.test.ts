@@ -1,9 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
+import { connectorOriginForRegion } from '../catalog/action-http.js';
 import { OpenAICompatibleProviderError } from '../llm/openai-compatible-client.js';
 import { createVaultProviderCredentialResolver } from '../providers/vault-credential-resolver.js';
-import { connectorOriginForRegion } from '../runtime/action-http.js';
 import {
   type CredentialHoldersInspection,
   reconcileEmergencyHolders,

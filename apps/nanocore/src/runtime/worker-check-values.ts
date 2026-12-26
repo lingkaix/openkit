@@ -1,12 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { CoreServices } from '../composition/core-module.js';
+import type { UncollectedWorker } from '../files/workspace-snapshot-chain.js';
 import { OperationError } from '../operation-error.js';
-import {
-  type LoopbackDigests,
-  readLoopbackDigestsOffMain,
-  readSandboxCaptureStateOffMain,
-  recordLoopbackDigestsOffMain,
-} from '../storage/execution-turn-storage-ops.js';
 import { secretsForCredentialHelpers } from '../vault/credential-helper-use.js';
 import { allowsGrantUse } from '../vault/grant-use.js';
 import { VaultBackendError } from '../vault/vault-backend.js';
@@ -22,7 +17,12 @@ import {
   listVaultGrantsOffMain,
   listVaultUseRecordsOffMain,
 } from '../vault/vault-storage.js';
-import type { UncollectedWorker } from './workspace-snapshot-chain.js';
+import {
+  type LoopbackDigests,
+  readLoopbackDigestsOffMain,
+  readSandboxCaptureStateOffMain,
+  recordLoopbackDigestsOffMain,
+} from './execution-turn-storage-ops.js';
 
 /*
  * What the Host looks for in the files of a Worker before Core takes them: every credential that this

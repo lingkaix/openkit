@@ -5,6 +5,8 @@ import {
   UnmaskServerNotebookPagesResponseSchema,
 } from '@openkit/app-api-schemas';
 import type { CoreServices } from '../composition/core-module.js';
+import { foundRecord } from '../history/turn-operations.js';
+import { getTurnMetadata, serverHistory } from '../history/work-history.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import {
   type AdmittedOperationContext,
@@ -12,15 +14,13 @@ import {
   type OperationImplementations,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { SERVER_KNOWLEDGE_MAINTENANCE } from '../runtime/knowledge-work-operations.js';
-import { getTurnMetadata, serverHistory } from '../runtime/work-history.js';
-import { foundRecord } from '../turn-operations.js';
 import type {
   MaintainedNotebook,
   MaintainNotebook,
   MaintenanceTask,
 } from './knowledge-maintenance.js';
 import { SERVER_SCOPE } from './knowledge-records.js';
+import { SERVER_KNOWLEDGE_MAINTENANCE } from './knowledge-work-operations.js';
 import { projectNotebookMaskRecord } from './notebook-suppressions.js';
 import {
   decideServerProposal,

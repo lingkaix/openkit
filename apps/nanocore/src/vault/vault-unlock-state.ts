@@ -1,7 +1,6 @@
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerVault } from '../storage/file-worker-client.js';
-import { vaultReferenceFieldsOf } from '../storage/vault-native-codecs.js';
 import {
   type CommitVaultVersion,
   type KnownServerSecret,
@@ -25,6 +24,7 @@ import {
   sealMaterialFields,
 } from './vault-material.js';
 import { openVault, proveVaultErasure } from './vault-move.js';
+import { vaultReferenceFieldsOf } from './vault-native-codecs.js';
 import {
   readVaultItem,
   resolveVaultTarget,

@@ -3,12 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import {
-  claimWorkerTurnOffMain,
-  listOpenExecutionSandboxesOffMain,
-  listOpenWorkerAttemptsOffMain,
-  updateWorkerAttemptOffMain,
-} from '../storage/execution-turn-storage-ops.js';
-import {
   type Core,
   disposeCores,
   ok,
@@ -31,6 +25,12 @@ import {
   type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
+import {
+  claimWorkerTurnOffMain,
+  listOpenExecutionSandboxesOffMain,
+  listOpenWorkerAttemptsOffMain,
+  updateWorkerAttemptOffMain,
+} from './execution-turn-storage-ops.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;

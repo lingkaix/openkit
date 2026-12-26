@@ -1,6 +1,6 @@
 import { OPERATION_METADATA } from '@openkit/protocol/operations';
 import { expect, it } from 'vitest';
-import { permitsEntry } from './operation-authorizer.js';
+import { permitsEntry } from '../policy/operation-authorizer.js';
 
 // Vault credential delivery uses a Worker package. A model response carries no such authority.
 it('allows a Worker to deliver a binding without taking control of the binding or its grant', () => {

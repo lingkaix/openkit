@@ -12,7 +12,7 @@ import type {
   StoredMaterial,
   VaultFieldDeclaration,
   VaultReferenceRecord,
-} from '../storage/vault-native-codecs.js';
+} from './vault-native-codecs.js';
 /** Owner scope recorded with non-secret vault material metadata. */
 export type VaultOwnerScope = 'server' | 'user' | 'workspace';
 

@@ -26,8 +26,8 @@ import {
   findLatestKeptReplacedRoot,
   hasExistingDataRootContent,
   restoreDataRootBackup,
-} from './data-root-restore.js';
-import { runDataRootRestoreCli } from './data-root-restore-cli.js';
+} from '../workspace/data-root-restore.js';
+import { runDataRootRestoreCli } from '../workspace/data-root-restore-cli.js';
 
 interface TreeDigestEntry {
   readonly path: string;

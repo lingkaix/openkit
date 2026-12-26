@@ -20,9 +20,9 @@ import {
   scopeAuthorityFailure,
   withScopeAdmissionReadiness,
 } from '../bootstrap/readiness.js';
-import { getTurn, listTurnItems, workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
-import { previewCascadeImpact } from '../runtime/work-lineage.js';
+import { getTurn, listTurnItems, workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
+import { previewCascadeImpact } from '../history/work-lineage.js';
 import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
@@ -31,7 +31,8 @@ import {
   archiveWorkspaceOffMain,
   deleteWorkspaceOffMain,
   unarchiveWorkspaceOffMain,
-} from '../workspace-lifecycle-service.js';
+} from '../workspace/workspace-lifecycle-service.js';
+import { WorkspaceOwnerMembershipRemovedError } from '../workspace/workspace-owner-records.js';
 import {
   createWorkspaceOffMain,
   ensurePersonalWorkspace,
@@ -39,8 +40,8 @@ import {
   recoverRestoringWorkspaces,
   removeWorkspaceMemberOffMain,
   transferWorkspaceOwnershipOffMain,
-} from '../workspace-provisioning.js';
-import { captureWorkspaceBackupOffMain } from '../workspace-snapshot-service.js';
+} from '../workspace/workspace-provisioning.js';
+import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
@@ -55,7 +56,6 @@ import type { WorkspaceEdgeEvidence } from './lifecycle-bindings-workspace.js';
 import { runObjectFactWrite } from './lifecycle-commit-p03.js';
 import { applyMigrations, stageNewWorkspaceGeneration } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];

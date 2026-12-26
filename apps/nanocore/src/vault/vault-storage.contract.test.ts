@@ -5,11 +5,11 @@ import { listWorkspaceAuditEvents, prepareAuditEvent } from '../audit-events.js'
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { getGate, respondGate } from '../history/gate.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { PolicyInterception } from '../policy/interception.js';
-import { getGate, respondGate } from '../runtime/gate.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread } from '../runtime/work-history-writes.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';

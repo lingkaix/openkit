@@ -3,8 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
-import type { FilesystemSnapshotManifest } from '../runtime/filesystem-workspace-sync.js';
-import { getFilesystemWorkspaceStagingRoot } from '../runtime/workspace-filesystem-staging.js';
+import type { FilesystemSnapshotManifest } from '../files/filesystem-workspace-sync.js';
+import { getFilesystemWorkspaceStagingRoot } from '../files/workspace-filesystem-staging.js';
 import { openWorkspaceDb } from './db.js';
 import { applyScopedMigrations } from './migrate.js';
 
