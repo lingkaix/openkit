@@ -2683,11 +2683,13 @@ export function createUserMemoryOperationImplementations(dependencies: {
               inputDigest,
             },
             sourceReferences: [],
-            externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
-              loaded.notebook,
-              loaded.notebookRevision,
-              { actorRef: producer, ingress: context.ingress }
-            ),
+            externallyInfluenced:
+              context.toldFromInfluencedTurn ||
+              (await resolveInheritedNotebookInfluenceAsync(
+                loaded.notebook,
+                loaded.notebookRevision,
+                { actorRef: producer, ingress: context.ingress }
+              )),
           };
           const candidateRevision = await loaded.notebook.prepareSourcePointersAsync({
             baseRevision: loaded.notebookRevision,

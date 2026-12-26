@@ -28,7 +28,12 @@ import {
   MEMORY_MAINTENANCE,
   SERVER_KNOWLEDGE_MAINTENANCE,
 } from '../runtime/knowledge-work-operations.js';
-import { type HistoryScope, listThreads } from '../runtime/work-history.js';
+import { readSourcesOpenToEveryMember } from '../runtime/source-lineage-read.js';
+import {
+  type HistoryScope,
+  listThreads,
+  type WorkspaceHistoryScope,
+} from '../runtime/work-history.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { fileWorkerReadVerifiedText } from '../storage/file-worker-client.js';
 import { MAX_PENDING_TELL_SOURCES } from '../storage/retained-work-metadata-v1.js';
@@ -44,13 +49,21 @@ type Tell = 'knowledge.tell' | 'memory.tell' | 'knowledge.server.tell';
 
 /** Only the busy path already holds the notebook gate across the limit check and capture. */
 export type SourceRegistrationContext = AdmittedOperationContext & {
+  readonly toldFromInfluencedTurn?: boolean;
   readonly busyTell?: { readonly command: Tell; readonly references: readonly string[] };
 };
 
-type Waiting = { id: string; event: KernelAuditEvent; bytes: number };
+type Waiting = {
+  id: string;
+  event: KernelAuditEvent;
+  bytes: number;
+  threadId: string | null;
+  turnId: string | null;
+};
 interface FollowUp {
   requestId: string;
   denied?: boolean;
+  closed?: Waiting[];
   threadId: string;
   lastRun: string | undefined;
   sources: Waiting[];
@@ -159,6 +172,9 @@ export async function waitingTells(
         scopeSchemaText,
         parsedSchema,
       });
+      // Workspace imports retain the capture channel but have no local conversation.
+      // Even a direct tell here always names at least the maintenance Thread.
+      if (owner.kind === 'workspace' && !pointer.source.originatingThreadId) continue;
       if (pointer.fields.captureChannel === tellCommand(owner)) items.push(pointer);
     }
     if (!ids) items.sort((a, b) => compareCodeUnits(a.source.capturedAt, b.source.capturedAt));
@@ -171,7 +187,7 @@ export async function waitingTells(
         history.signal
       );
       for (const {
-        source: { id },
+        source: { id, originatingThreadId: threadIdOfSource, originatingTurnId: turnId },
         fields,
       } of page) {
         const resource = `knowledge-source:${id}`;
@@ -191,7 +207,7 @@ export async function waitingTells(
           (await readMaintenancePriorState(history, threadId, undefined, id)).settled
         )
           continue;
-        waiting.push({ id, event, bytes: fields.byteLength });
+        waiting.push({ id, event, bytes: fields.byteLength, threadId: threadIdOfSource, turnId });
       }
     }
   }
@@ -200,7 +216,7 @@ export async function waitingTells(
 
 /** Reconstruct only the credential presented at capture. Ordinary operation admission decides the rights. */
 async function presenter(
-  dataRoot: string,
+  { dataRoot, mode }: CoreServices,
   { actor, authentication }: KernelAuditEvent
 ): Promise<Actor | null> {
   const userId = actor && responsibleUserIdForActor(actor);
@@ -213,7 +229,8 @@ async function presenter(
     ...(id && kind === 'token' ? { extraTokenIds: [id] } : {}),
     ...(kind === 'session' ? { includeAdminTokensForUserIds: [userId] } : {}),
   });
-  if (kind === 'local') return authority.users[userId]?.kind === 'local' ? { kind, userId } : null;
+  if (kind === 'local')
+    return mode === 'local' && authority.users[userId]?.kind === 'local' ? { kind, userId } : null;
   if (!id) return null;
   if (kind === 'token') {
     const token = authority.tokensById[id];
@@ -238,7 +255,7 @@ export async function recordTellDecision(
   dataRoot: string,
   owner: KnowledgeOwnerScope,
   source: Waiting,
-  reason: 'passed-over' | 'not-permitted'
+  reason: 'passed-over' | 'not-permitted' | 'closed'
 ) {
   const skip = reason === 'passed-over';
   const event = {
@@ -248,7 +265,9 @@ export async function recordTellDecision(
     outcome: skip ? ('succeeded' as const) : ('denied' as const),
     summary: skip
       ? 'The Source was passed over after repeated failures.'
-      : 'This Source was kept. The person who gave it no longer has permission to use it in maintenance.',
+      : reason === 'closed'
+        ? 'This Source was kept. Its conversation is no longer open to everyone who reads the notebook.'
+        : 'This Source was kept. The person who gave it no longer has permission to use it in maintenance.',
   };
   if (owner.kind === 'workspace')
     return recordWorkspaceAuditEvent(dataRoot, { ...event, workspaceId: owner.workspaceId });
@@ -256,24 +275,42 @@ export async function recordTellDecision(
   return recordServerKnowledgeAuditEvent(dataRoot, event);
 }
 
-export async function readFollowUp(
-  notebook: NotebookPages,
-  { sources }: FollowUp,
-  signal: AbortSignal
-) {
+// A change of audience affects only the Sources from that conversation, including a
+// Source that the run would otherwise name as passed over.
+export async function assertFollowUpOpen(history: WorkspaceHistoryScope, follow: FollowUp) {
+  const batch = follow.skip ? [...follow.sources, follow.skip] : follow.sources;
+  const open = await readSourcesOpenToEveryMember(history, {
+    threadIds: batch.flatMap(({ threadId }) => (threadId ? [threadId] : [])),
+    turnIds: batch.flatMap(({ turnId }) => (turnId ? [turnId] : [])),
+    itemIds: [],
+  });
+  const closed = batch.filter(
+    ({ threadId, turnId }) =>
+      (threadId && !open.threadIds.includes(threadId)) || (turnId && !open.turnIds.includes(turnId))
+  );
+  if (closed.length) {
+    follow.closed = closed;
+    throw new OperationError('access_changed', 'A Source is no longer open to these readers.', 409);
+  }
+}
+
+export async function readFollowUp(notebook: NotebookPages, follow: FollowUp, signal: AbortSignal) {
   const given: Array<{
     id: string;
     contentDigest: string;
     information: { reference: string; content: string; references: string[] };
   }> = [];
-  for (const { id } of sources) {
+  for (const source of follow.sources) {
+    const { id } = source;
     const pointer = notebook.sources.get(id);
-    if (!pointer)
+    if (!pointer) {
+      follow.closed = [source];
       throw new OperationError(
         'access_changed',
         'The Source is no longer open to this notebook.',
         409
       );
+    }
     const { contentRef, byteLength } = pointer.fields;
     if (!contentRef.locator)
       throw new OperationError('recovery_required', 'The Source is unavailable.', 409);
@@ -329,7 +366,7 @@ export async function followTells(
     if (state.busy) return;
     const first = waiting.find((entry) => !tried.has(entry.id));
     if (!first) return;
-    const actor = await presenter(dataRoot, first.event);
+    const actor = await presenter(services, first.event);
     const same = waiting.filter(
       ({ event }) =>
         JSON.stringify(event.authentication) === JSON.stringify(first.event.authentication) &&
@@ -383,7 +420,7 @@ export async function followTells(
           )
         );
         if (result.outcome !== 'failed') continue;
-        if (!follow.denied) {
+        if (!follow.denied && !follow.closed) {
           const latest = await readMaintenancePriorState(scope, thread.id);
           const retry = retryInputs(latest.recentFailures, 'toldSourceIds');
           // Retry now only if the input will change. A failed single retry can leave an
@@ -404,7 +441,12 @@ export async function followTells(
           error.code === 'thread_busy'
         )
           return;
-        if (!permissionDenied(error)) throw error;
+        if (!follow.closed && !permissionDenied(error)) throw error;
+      }
+      if (follow.closed) {
+        for (const source of follow.closed)
+          await recordTellDecision(dataRoot, owner, source, 'closed');
+        continue;
       }
     }
     for (const source of same) await recordTellDecision(dataRoot, owner, source, 'not-permitted');

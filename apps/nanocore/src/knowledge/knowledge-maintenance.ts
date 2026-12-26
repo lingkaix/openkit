@@ -45,7 +45,11 @@ import {
   type OperationImplementations,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { conversationAnswerId, KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
+import {
+  conversationAnswerId,
+  GOAL_COORDINATOR_AGENT_ID,
+  KNOWLEDGE_MANAGER_AGENT_ID,
+} from '../runtime/core-run-turns.js';
 import { historyDbKey } from '../runtime/history-operations.js';
 import type { TurnMetadata } from '../runtime/history-records.js';
 import {
@@ -64,6 +68,7 @@ import {
 import { readOpenSources, readSourcesOpenToEveryMember } from '../runtime/source-lineage-read.js';
 import {
   getTurn,
+  getTurnMetadata,
   type HistoryScope,
   historyTarget,
   workspaceHistory,
@@ -111,6 +116,7 @@ import {
 import type { RevisingProposalContext } from './notebook-rebase.js';
 import { resolveRegisteredKnowledgeSourceReference } from './okf.js';
 import {
+  assertFollowUpOpen,
   followTells,
   followUpFor,
   maintenanceThread,
@@ -581,6 +587,12 @@ export function createNotebookMaintenance(
             if (now.kind === 'bootstrap') throw new Error('Maintenance requires a person.');
             currentCaller = now.caller;
           });
+          if (follow && ownerScope.kind === 'workspace') {
+            await assertFollowUpOpen(
+              { ...workspaceHistory(dataRoot, ownerScope.workspaceId, currentCaller), signal },
+              follow
+            );
+          }
         } catch (error) {
           waiting = '';
           if (follow && permissionDenied(error)) follow.denied = true;
@@ -724,10 +736,19 @@ export function createNotebookMaintenance(
       const notebook = await home.read(turn.threadId, signal);
       // A revising run receives the Proposal's text too, and conversation learning inherits any
       // included Turn's influence (A-KNW-23).
-      const externallyInfluenced =
+      let externallyInfluenced =
         contextIsExternallyInfluenced(notebook.metadata) ||
         (revisingProposal !== null && contextIsExternallyInfluenced(revisingProposal)) ||
         admittedConversations.some((entry) => entry.externallyInfluenced);
+      if (follow && ownerScope.kind === 'workspace') {
+        for (const { turnId } of follow.sources) {
+          if (externallyInfluenced) break;
+          if (turnId)
+            externallyInfluenced = contextIsExternallyInfluenced(
+              await getTurnMetadata(asker.scope, turnId)
+            );
+        }
+      }
       await receiveNotebookInfluence(asker.scope, turn.id, {
         metadata: { externallyInfluenced },
       });
@@ -741,8 +762,6 @@ export function createNotebookMaintenance(
       if (follow) {
         for (const { id, contentDigest } of received) {
           reading.gaveSource(id, contentDigest);
-          const origin = notebook.sources.get(id)?.source.originatingThreadId;
-          if (origin) inputThreads.add(origin);
         }
         information =
           received.length === 1
@@ -1083,6 +1102,11 @@ export function createNotebookMaintenance(
         const now = await readMaintenancePriorState(history, follow.threadId);
         if (now.lastCompleted?.turnId !== follow.lastRun)
           throw new OperationError('thread_busy', 'The previous run has already finished.', 409);
+        if (home.ownerScope.kind === 'workspace')
+          await assertFollowUpOpen(
+            { ...workspaceHistory(dataRoot, home.ownerScope.workspaceId, caller), signal },
+            follow
+          );
         return startTurn();
       }
       if (task.kind !== 'tell') return startTurn();
@@ -1121,7 +1145,14 @@ export function createNotebookMaintenance(
         } catch (error) {
           if (
             !(error instanceof StorageOperationRefusalError || error instanceof OperationError) ||
-            error.code !== 'thread_busy'
+            error.code !== 'thread_busy' ||
+            !context.authentication ||
+            // The Coordinator calls Knowledge as public work with the Goal owner's identity.
+            // Neither that nor a Worker's authority can be resumed as a person's request.
+            (isAskedHere &&
+              asking?.turnId &&
+              (await getTurnMetadata({ ...history, signal }, asking.turnId)).agentId ===
+                GOAL_COORDINATOR_AGENT_ID)
           )
             throw error;
         }
@@ -1142,7 +1173,12 @@ export function createNotebookMaintenance(
           title: content.trim().split('\n', 1)[0]?.slice(0, 120) || 'Information',
           origin: asking ?? { threadId },
         },
-        { ...context, busyTell: { command, references } }
+        {
+          ...context,
+          busyTell: { command, references },
+          // Memory does not keep links into the Workspace where the person spoke.
+          toldFromInfluencedTurn: !!asking?.turnId && asking.externallyInfluenced !== false,
+        }
       );
       const { settled, busy } = await readMaintenancePriorState(
         history,
@@ -1162,7 +1198,7 @@ export function createNotebookMaintenance(
       const why = settled
         ? 'Repeated failures stopped this Source.'
         : denied
-          ? 'Permission to use it is no longer available.'
+          ? 'Permission was lost or the conversation is no longer open to everyone who reads the notebook.'
           : 'The Knowledge Manager is busy and will use it later.';
       return {
         outcome: 'kept',
