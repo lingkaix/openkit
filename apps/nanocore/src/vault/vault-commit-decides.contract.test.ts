@@ -289,21 +289,24 @@ async function approveGrant(asked: {
   readonly threadId: string;
   readonly approvalRequestId: string;
   readonly login: string;
+  readonly shareId: string;
 }): Promise<void> {
   const { dataRoot, workspaceId } = fixture;
   const { threadId, approvalRequestId, login } = asked;
   await openThread(threadId);
+  const terms = {
+    referenceId: login,
+    ownerScope: 'workspace' as const,
+    lifetime: 'workspace' as const,
+    injectionPath: 'runtime-token' as const,
+    shareId: asked.shareId,
+  };
   const { raisingTurnId } = await operations()['vault.grant-request'](
     {
       workspaceId,
       threadId,
       requestId: approvalRequestId,
-      terms: {
-        referenceId: login,
-        ownerScope: 'workspace',
-        lifetime: 'workspace',
-        injectionPath: 'runtime-token',
-      },
+      terms,
     },
     context
   );
@@ -466,6 +469,31 @@ async function prepareChange(
         return created.reference;
       }
     );
+  let shareId: string | undefined;
+  if (operation === 'grant-issue' || operation === 'grant-withdraw') {
+    const shareCreate = (
+      vaultOps as typeof vaultOps & {
+        'vault.share-create': (
+          input: {
+            readonly referenceId: string;
+            readonly workspaceId: string;
+            readonly audience: 'own-work';
+            readonly workersMayHold: true;
+          },
+          context: AdmittedOperationContext
+        ) => Promise<{ readonly shareId: string }>;
+      }
+    )['vault.share-create'];
+    ({ shareId } = await shareCreate(
+      {
+        referenceId: login,
+        workspaceId,
+        audience: 'own-work',
+        workersMayHold: true,
+      },
+      personal
+    ));
+  }
   const shared = allocateEntityId('grant');
   await createVaultGrantOffMain(dataRoot, {
     grantId: shared,
@@ -475,10 +503,12 @@ async function prepareChange(
     allowedInjectionPaths: ['runtime-file'],
     lifetime: 'workspace',
     subjectSummary: 'Shared Login',
+    ...(shareId === undefined ? {} : { shareId }),
   });
   const approvalRequestId = allocateEntityId('ar');
   const threadId = allocateEntityId('th');
-  if (operation === 'grant-issue') await approveGrant({ threadId, approvalRequestId, login });
+  if (operation === 'grant-issue')
+    await approveGrant({ threadId, approvalRequestId, login, shareId: shareId! });
   if (operation === 'login-release')
     await vaultOps['vault.login-quarantine']({ referenceId: login }, personal);
 
