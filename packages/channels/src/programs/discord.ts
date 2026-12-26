@@ -69,6 +69,7 @@ const openkit = openConnection();
 const { secrets } = await openkit.start('discord', '1', true, TEXT_LIMIT);
 
 function request(path: string, body?: object): Promise<Response> {
+  const limit = AbortSignal.timeout(10_000);
   return fetch(`${DISCORD_API}${path}`, {
     method: body ? 'POST' : 'GET',
     headers: {
@@ -78,7 +79,8 @@ function request(path: string, body?: object): Promise<Response> {
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
     redirect: 'error',
-    signal: AbortSignal.timeout(10_000),
+    // A message that is under way is finished, so that its result is known.
+    signal: body ? limit : AbortSignal.any([limit, openkit.ended]),
   });
 }
 
@@ -100,7 +102,9 @@ async function read<Body>(path: string): Promise<Body> {
   for (const pause = pauses(); ; await pause.next()) {
     const response = await request(path).catch(() => null);
     if (response?.status === 401) await openkit.end('login refused');
-    if (response?.ok) return (await response.json()) as Body;
+    // The answer can also break off while it is read.
+    const body = response?.ok ? await response.json().catch(() => null) : null;
+    if (body) return body as Body;
     await openkit.problem(NO_CONNECTION);
     const seconds = Number(response?.headers.get('retry-after'));
     if (response?.status === 429 && seconds > 0) await wait(seconds * 1000);
@@ -183,12 +187,16 @@ function isGateway(address: string): boolean {
 /** Holds one connection to the Gateway until it ends. */
 function holdGateway(url: string): Promise<{ readonly code: number; readonly worked: boolean }> {
   return new Promise((resolve) => {
+    // The process ends soon, and nothing follows on this.
+    if (openkit.ended.aborted) return;
     const socket = new WebSocket(`${url}?v=10&encoding=json`);
     let worked = false;
     let isAnswered = true;
     let beat: NodeJS.Timeout | undefined;
+    const giveUp = () => end(RECONNECT);
     const end = (code: number) => {
       clearTimeout(beat);
+      openkit.ended.removeEventListener('abort', giveUp);
       // A dead connection never confirms its end, so nothing waits for that.
       socket.close(RECONNECT);
       resolve({ code, worked });
@@ -200,7 +208,8 @@ function holdGateway(url: string): Promise<{ readonly code: number; readonly wor
       say(1, state.sequence);
       beat = setTimeout(heartbeat, interval, interval);
     };
-    beat = setTimeout(end, 20_000, RECONNECT);
+    openkit.ended.addEventListener('abort', giveUp);
+    beat = setTimeout(giveUp, 20_000);
     socket.onclose = ({ code }) => end(code);
     socket.onmessage = ({ data }) => {
       const frame: Frame = JSON.parse(data);
