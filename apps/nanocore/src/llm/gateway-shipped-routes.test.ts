@@ -1324,11 +1324,8 @@ it('expands every shipped tier to the real first choice from SHIPPED_MODEL_TIERS
   }
 });
 
-it('serves grok-4.7 (real catalog output = context) through Worker inference and internal Agents without impossible max_output_tokens, while refusing explicit full-window reserves and context-filling inputs', async () => {
-  const userId = allocateEntityId('usr');
-  const fixture = await createWorkspaceFixture([userId]);
-  onTestFinished(fixture.close);
-
+/** A model server that keeps each request and answers `xai ok`. */
+async function modelStub() {
   const capturedPayloads: Array<Record<string, unknown>> = [];
   const stubServer: Server = createServer((req, res) => {
     void (async () => {
@@ -1390,6 +1387,33 @@ it('serves grok-4.7 (real catalog output = context) through Worker inference and
           },
         ];
         res.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''));
+      } else if (req.url?.includes('/messages')) {
+        const events = [
+          {
+            type: 'message_start',
+            message: {
+              id: 'msg_local',
+              type: 'message',
+              role: 'assistant',
+              model: 'local',
+              content: [],
+              stop_reason: null,
+              usage: { input_tokens: 12, output_tokens: 0 },
+            },
+          },
+          { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } },
+          { type: 'content_block_stop', index: 0 },
+          {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn', stop_sequence: null },
+            usage: { output_tokens: 4 },
+          },
+          { type: 'message_stop' },
+        ];
+        res.end(
+          events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')
+        );
       } else {
         const event = {
           id: 'chatcmpl_xai_local',
@@ -1418,71 +1442,29 @@ it('serves grok-4.7 (real catalog output = context) through Worker inference and
   const address = stubServer.address();
   if (!address || typeof address === 'string') throw new Error('Stub server unavailable.');
   const stubBaseUrl = `http://127.0.0.1:${address.port}/v1`;
+  return { capturedPayloads, stubBaseUrl };
+}
 
-  // Real catalog limits (no modelMetadata): xai grok-4.7 has context = 500,000, output = 500,000.
-  const xaiProfile: ProviderProfile = {
-    id: 'xai-official',
-    displayName: 'xAI',
-    kind: 'direct',
-    vendor: 'xai',
-    secretRef: 'vault_xai',
-    models: [CORE_XAI_MODEL],
-  };
-  const config = shippedGateway();
-  const registry = new ProviderRegistry([xaiProfile]);
-  const [resolvedCore] = resolveLogicalModelCatalog(config, registry, undefined, () => true);
-  expect(resolvedCore?.contract).toMatchObject({ context: 500_000, output: 500_000 });
-
-  const workspaceId = fixture.workspaceId;
-  const owner = { kind: 'workspace' as const, workspaceId };
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
-  const actor = { kind: 'user' as const, id: userId };
-  const nowIso = new Date().toISOString();
-  const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
-    id: allocateEntityId('th'),
-    owner,
-    name: 'xAI Shared Ceiling',
-    preview: 'xAI Shared Ceiling',
-    status: 'active',
-    entryPath: 'conversation',
-    visibility: 'workspace',
-    createdAt: nowIso,
-    updatedAt: nowIso,
-  });
-  const turn = await createTurn(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
-    turn: {
-      id: allocateEntityId('tu'),
-      owner,
-      threadId: thread.id,
-      triggerActor: actor,
-      error: null,
-      configVersion: null,
-      startedAt: null,
-      completedAt: null,
-      durationMs: null,
-    },
-    preview: 'Run xai grok-4.7',
-    start: true,
-    captureCoverage: { scope: 'server', value: 'off' },
-  });
-
-  const piClient = new PiAiGatewayClient();
-  const dispatcher = new LLMGatewayProviderDispatcher({ piAiClient: piClient });
-  const resolveToStub = async (
-    id: string,
-    nativeModel: string,
-    _ctx: unknown,
-    reg: ProviderRegistry
-  ) => {
-    const resolved = await resolveProviderProfileToLLMConfig(
-      reg.get(id)!,
-      () => 'test-xai-key',
-      nativeModel
-    );
-    return { ...resolved, baseUrl: stubBaseUrl };
-  };
-
-  // 1. Worker inference path (real PiAiGatewayClient + bindFinalRequestAdmission + admitModelRequest).
+/** The inference route of one Worker whose Turn started with the logical model `core`. */
+function workerInference({
+  config,
+  registry,
+  fixture,
+  thread,
+  turn,
+  dispatcher,
+  resolveGatewayProvider,
+}: {
+  readonly config: GatewayConfig;
+  readonly registry: ProviderRegistry;
+  readonly fixture: Awaited<ReturnType<typeof createWorkspaceFixture>>;
+  readonly thread: Awaited<ReturnType<typeof createThread>>;
+  readonly turn: Awaited<ReturnType<typeof createTurn>>;
+  readonly dispatcher: LLMGatewayProviderDispatcher;
+  readonly resolveGatewayProvider: Parameters<
+    typeof registerWorkerInferenceRoutes
+  >[0]['resolveGatewayProvider'];
+}) {
   const manifest = agentManifest({
     models: { preferredLogicalModelId: 'core', allowedLogicalModelIds: ['core'] },
   });
@@ -1543,7 +1525,7 @@ it('serves grok-4.7 (real catalog output = context) through Worker inference and
         contentDigest: `sha256:${'c'.repeat(64)}`,
       },
     },
-    now: nowIso,
+    now: new Date().toISOString(),
   });
 
   const controlGateway = new WorkerControlGateway({
@@ -1559,11 +1541,11 @@ it('serves grok-4.7 (real catalog output = context) through Worker inference and
     agentManifests: [manifest],
     workspaceConfigs: [
       {
-        workspaceId,
+        workspaceId: fixture.workspaceId,
         path: 'workspace.jsonc',
         config: {
           schemaVersion: 1,
-          workspace: { id: workspaceId, displayName: 'Test', agents: [] },
+          workspace: { id: fixture.workspaceId, displayName: 'Test', agents: [] },
         },
       },
     ],
@@ -1578,16 +1560,113 @@ it('serves grok-4.7 (real catalog output = context) through Worker inference and
     providerCredentialConfigured: () => true,
     workerControlGateway: controlGateway,
     runtimeConfig: () => liveSnapshot,
-    resolveGatewayProvider: resolveToStub,
+    resolveGatewayProvider,
     readWorkerAdmission: async () => ({
-      workspaceId,
+      workspaceId: fixture.workspaceId,
       threadId: thread.id,
       turnId: turn.id,
-      triggerActor: actor,
+      triggerActor: turn.triggerActor,
       serverAdminTokenId: null,
       credentialRef: null,
     }),
     onRawOutputStop: async () => {},
+  });
+  return { app, workerInferenceToken };
+}
+
+/** A running Turn that this person started. */
+async function startedTurn(
+  fixture: Awaited<ReturnType<typeof createWorkspaceFixture>>,
+  userId: string
+) {
+  const { workspaceId } = fixture;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const actor = { kind: 'user' as const, id: userId };
+  const nowIso = new Date().toISOString();
+  const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
+    id: allocateEntityId('th'),
+    owner,
+    name: 'xAI Shared Ceiling',
+    preview: 'xAI Shared Ceiling',
+    status: 'active',
+    entryPath: 'conversation',
+    visibility: 'workspace',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  const turn = await createTurn(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
+    turn: {
+      id: allocateEntityId('tu'),
+      owner,
+      threadId: thread.id,
+      triggerActor: actor,
+      error: null,
+      configVersion: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview: 'Run xai grok-4.7',
+    start: true,
+    captureCoverage: { scope: 'server', value: 'off' },
+  });
+  return { thread, turn };
+}
+
+it('serves grok-4.7 (real catalog output = context) through Worker inference and internal Agents without impossible max_output_tokens, while refusing explicit full-window reserves and context-filling inputs', async () => {
+  const userId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId]);
+  onTestFinished(fixture.close);
+
+  const { capturedPayloads, stubBaseUrl } = await modelStub();
+
+  // Real catalog limits (no modelMetadata): xai grok-4.7 has context = 500,000, output = 500,000.
+  const xaiProfile: ProviderProfile = {
+    id: 'xai-official',
+    displayName: 'xAI',
+    kind: 'direct',
+    vendor: 'xai',
+    secretRef: 'vault_xai',
+    models: [CORE_XAI_MODEL],
+  };
+  const config = shippedGateway();
+  const registry = new ProviderRegistry([xaiProfile]);
+  const [resolvedCore] = resolveLogicalModelCatalog(config, registry, undefined, () => true);
+  expect(resolvedCore?.contract).toMatchObject({ context: 500_000, output: 500_000 });
+
+  const workspaceId = fixture.workspaceId;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const actor = { kind: 'user' as const, id: userId };
+  const nowIso = new Date().toISOString();
+  const { thread, turn } = await startedTurn(fixture, userId);
+
+  const piClient = new PiAiGatewayClient();
+  const dispatcher = new LLMGatewayProviderDispatcher({ piAiClient: piClient });
+  const resolveToStub = async (
+    id: string,
+    nativeModel: string,
+    _ctx: unknown,
+    reg: ProviderRegistry
+  ) => {
+    const resolved = await resolveProviderProfileToLLMConfig(
+      reg.get(id)!,
+      () => 'test-xai-key',
+      nativeModel
+    );
+    return { ...resolved, baseUrl: stubBaseUrl };
+  };
+
+  // 1. Worker inference path (real PiAiGatewayClient + bindFinalRequestAdmission + admitModelRequest).
+  const { app, workerInferenceToken } = workerInference({
+    config,
+    registry,
+    fixture,
+    thread,
+    turn,
+    dispatcher,
+    resolveGatewayProvider: resolveToStub,
   });
 
   // 1a. Worker inference WITHOUT max_output_tokens succeeds and sends no impossible max_tokens/max_output_tokens.
@@ -1741,3 +1820,103 @@ it('serves grok-4.7 (real catalog output = context) through Worker inference and
   ).rejects.toMatchObject({ code: 'internal_agent_context_exceeded' });
   expect(capturedPayloads).toHaveLength(2);
 });
+
+const sharedWindow = { model: 'shared', vendor: 'xai', limit: { context: 32_768, output: 32_768 } };
+
+it.each([
+  {
+    label: 'a separate output limit beside a shared window',
+    members: [
+      sharedWindow,
+      { model: 'separate', vendor: 'xai', limit: { context: 65_536, output: 40_960 } },
+    ],
+  },
+  {
+    label: 'no output limit beside a shared window',
+    members: [sharedWindow, { model: 'unstated', vendor: 'xai', limit: { context: 65_536 } }],
+  },
+  {
+    // The Messages API requires a limit, so its adapter writes the one of the model.
+    label: 'a separate output limit beside a shared window of the Messages API',
+    members: [
+      { ...sharedWindow, model: 'claude-haiku-4-5', vendor: 'anthropic' },
+      { model: 'separate', vendor: 'xai', limit: { context: 65_536, output: 40_960 } },
+    ],
+  },
+])(
+  'serves a Worker request without an output limit in both orders when its models state $label',
+  async ({ members }) => {
+    const userId = allocateEntityId('usr');
+    const fixture = await createWorkspaceFixture([userId]);
+    onTestFinished(fixture.close);
+    const { capturedPayloads, stubBaseUrl } = await modelStub();
+    const registry = new ProviderRegistry(
+      members.map(({ model, vendor, limit }) => ({
+        id: model,
+        displayName: model,
+        kind: 'direct' as const,
+        vendor,
+        secretRef: `vault_${model}`,
+        models: [model],
+        modelMetadata: { [model]: { limit, modalities: { input: ['text'] } } },
+      }))
+    );
+    const started = await startedTurn(fixture, userId);
+    for (const order of [members, members.toReversed()]) {
+      const config: GatewayConfig = {
+        ...shippedGateway(),
+        logicalModels: [
+          {
+            id: 'core',
+            displayName: 'Core',
+            contextManagement: [{ type: 'compaction', compactThreshold: 16_384 }],
+            routes: order.map(({ model }) => ({
+              id: model,
+              providerProfileId: model,
+              providerModel: model,
+            })),
+          },
+        ],
+      };
+      const { app, workerInferenceToken } = workerInference({
+        config,
+        registry,
+        fixture,
+        ...started,
+        dispatcher: new LLMGatewayProviderDispatcher({ piAiClient: new PiAiGatewayClient() }),
+        resolveGatewayProvider: async (id, nativeModel, _context, profiles) => ({
+          ...(await resolveProviderProfileToLLMConfig(
+            profiles.get(id)!,
+            () => 'test-mixed-key',
+            nativeModel
+          )),
+          baseUrl: stubBaseUrl,
+        }),
+      });
+      const ask = (body: object) =>
+        app.request('/api/worker-inference/v1/responses', {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${workerInferenceToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ model: 'core', input: 'Hello', ...body }),
+        });
+      const sentLimit = () => {
+        const sent = capturedPayloads.at(-1)!;
+        return sent.max_output_tokens ?? sent.max_completion_tokens ?? sent.max_tokens;
+      };
+
+      const answered = await ask({});
+      expect(answered.status, await answered.clone().text()).toBe(200);
+      // Each model is asked with the limit of the contract, whatever its adapter would send alone.
+      expect(sentLimit()).toBe(8_192);
+      // A smaller limit of the Worker stays.
+      expect((await ask({ max_output_tokens: 100 })).status).toBe(200);
+      expect(sentLimit()).toBe(100);
+      // An input that does not fit is still refused before the model is asked.
+      expect((await ask({ input: 'x'.repeat(94_000) })).status).toBe(400);
+      expect(capturedPayloads.splice(0)).toHaveLength(2);
+    }
+  }
+);

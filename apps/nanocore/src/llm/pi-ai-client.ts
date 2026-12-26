@@ -28,7 +28,10 @@ import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completio
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
 import type { ProviderProfile } from '@openkit/config-schema';
 import { ReasoningEffortSchema } from '@openkit/protocol';
-import { modelOutputReserveTokens } from '../context/model-request-admission.js';
+import {
+  modelOutputReserveTokens,
+  UNSTATED_MODEL_OUTPUT_TOKENS,
+} from '../context/model-request-admission.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
 import { publicGatewayUsage } from './gateway-usage.js';
@@ -965,7 +968,7 @@ export class PiAiGatewayClient {
               cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
               id: nativeId,
               input: ['text'],
-              maxTokens: 32000,
+              maxTokens: UNSTATED_MODEL_OUTPUT_TOKENS,
               name: nativeId,
               provider: providerId,
               reasoning: false,
@@ -1065,7 +1068,7 @@ export class PiAiGatewayClient {
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
           id: modelId,
           input: ['text'],
-          maxTokens: 32000,
+          maxTokens: UNSTATED_MODEL_OUTPUT_TOKENS,
           name: modelId,
           provider: provider.id,
           reasoning: false,
@@ -1232,7 +1235,7 @@ export class PiAiGatewayClient {
   ): StreamOptions & Record<string, unknown> {
     const options: StreamOptions & Record<string, unknown> = { env: {} };
     const cacheRetention = this.cacheRetention(request.prompt_cache_retention);
-    const maxTokens = this.maxTokens(request);
+    const maxTokens = this.maxTokens(request) ?? contractOutputLimit(model, transport);
     const metadata = readRecord(request.metadata);
     const temperature = readNumber(request.temperature);
 
@@ -1330,7 +1333,10 @@ export class PiAiGatewayClient {
     const cacheRetention = this.cacheRetention(request.prompt_cache_retention);
     const reasoning = readRecord(request.reasoning);
     const text = readRecord(request.text);
-    const maxTokens = request.max_output_tokens;
+    const maxTokens =
+      request.max_output_tokens === undefined
+        ? contractOutputLimit(selectedModel, transport)
+        : request.max_output_tokens;
     if (maxTokens !== undefined && (!Number.isInteger(maxTokens) || (maxTokens as number) <= 0))
       throw new GatewayUnsupportedFeatureError('pi-ai max_output_tokens');
     if (
@@ -4915,6 +4921,16 @@ function chatStreamEvent(input: {
     ],
     ...(input.usage ? { usage: input.usage } : {}),
   })}\n\n`;
+}
+
+/** The contract's output limit, when the selected model could otherwise write more than it. */
+function contractOutputLimit(
+  model: Model<string>,
+  { contractOutputTokens }: LLMGatewayTransportContext
+): number | undefined {
+  return contractOutputTokens !== undefined && contractOutputTokens < model.maxTokens
+    ? contractOutputTokens
+    : undefined;
 }
 
 /**
