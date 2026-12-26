@@ -12,11 +12,23 @@ let handle = '';
 let previous = null;
 let activeId = '';
 let secret = '';
-// Keep-alive would otherwise hold this fixture after its parent ends. Channel
-// end is not that signal: disconnect mode ends fd 3 while the parent still lives.
-const parentPid = process.ppid;
+// The launcher passes its pid before spawn. Sampling process.ppid here is too
+// late: a parent killed at spawn is already gone, and this process would keep
+// PID 1 as its parent. Channel end is not the lifetime signal: disconnect mode
+// ends fd 3 while the parent still lives.
+const parentPid = Number(process.env.PI_PEER_PARENT_PID);
+function parentGone() {
+  if (!Number.isInteger(parentPid) || parentPid <= 1) return true;
+  try {
+    process.kill(parentPid, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
+if (parentGone()) process.exit(0);
 setInterval(() => {
-  if (process.ppid !== parentPid) process.exit(0);
+  if (parentGone()) process.exit(0);
 }, 1000);
 
 function send(value) {

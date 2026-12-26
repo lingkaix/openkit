@@ -1578,6 +1578,7 @@ function openPiCutoffPeer(
     environment: {
       ...input.environment,
       PI_PEER_MODE: alreadySent ? 'interrupt-proved' : 'ordinary',
+      PI_PEER_PARENT_PID: String(process.pid),
     },
   });
 }
