@@ -87,6 +87,27 @@ export function settleWorkspaceRecoveryScope(input: {
   failures.delete(key);
 }
 
+/**
+ * Clears a boot-time database refusal after a committed restore (W1) replaced that damaged
+ * generation with a verified successor. Never clears retirement, recovery, layout, or boot-walk holds.
+ */
+export function settleReplacedWorkspaceDatabaseScope(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+}): void {
+  const failures = scopeFailures.get(resolve(input.dataRoot));
+  const key = `workspace:${input.workspaceId}:authority`;
+  const current = failures?.get(key);
+  if (
+    current &&
+    current.scope === 'workspace' &&
+    current.check === 'database' &&
+    current.stage === undefined
+  ) {
+    failures?.delete(key);
+  }
+}
+
 /** Tests admission without opening or reconstructing a refused scope. */
 export function isScopeAdmitted(
   dataRoot: string,

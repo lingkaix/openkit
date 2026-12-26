@@ -1,6 +1,60 @@
+import type { OperationInput } from '@openkit/app-api-schemas';
+import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
+import type { ActionMcpGrantTarget } from '@openkit/config-schema/mcp-credentials';
+import { compareCodeUnits } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { VaultBackend } from './vault-backend.js';
 import type { VaultGrantRecord } from './vault-grants.js';
 import type { VaultReferenceRecord } from './vault-references.js';
+
+/** Capability ID prefix reserved exclusively for person-Action HTTP MCP grants. */
+export const ACTION_MCP_CAPABILITY_PREFIX = 'action-mcp:' as const;
+
+/** Tells whether a Vault grant capability ID belongs to person Actions on an HTTP MCP server. */
+export function isActionMcpCapabilityId(targetCapabilityId: string | null | undefined): boolean {
+  return (
+    typeof targetCapabilityId === 'string' &&
+    targetCapabilityId.startsWith(ACTION_MCP_CAPABILITY_PREFIX)
+  );
+}
+
+/** Exact destination-bound capability target for a person-Action MCP grant (`action-mcp:<sha256>`). */
+export function actionMcpCapability(
+  target: ActionMcpGrantTarget & { readonly scope: ResourceCatalogOwner }
+): string {
+  const { scope, serverId, endpoint, slot } = target;
+  return `${ACTION_MCP_CAPABILITY_PREFIX}${sha256CanonicalJson({
+    scope,
+    serverId,
+    endpoint,
+    slot,
+  })}`;
+}
+
+type ServerConnectorTarget = NonNullable<
+  OperationInput<'vault.server-mcp-grant-create'>['connectorTarget']
+>;
+
+/**
+ * Single owner of the Server connector grant capability target.
+ * `workspaceIds` and optional `shopIds` are sorted by code unit before hashing; when `shopIds` is
+ * absent, the hashed object is identical to pre-shopIds digests.
+ */
+export function serverConnectorCapability(target: ServerConnectorTarget): string {
+  const { entryId, versionDigest, connection, slot } = target;
+  return `server-connector:${sha256CanonicalJson({
+    entryId,
+    versionDigest,
+    connection: {
+      ...connection,
+      workspaceIds: connection.workspaceIds.toSorted(compareCodeUnits),
+      ...(connection.shopIds === undefined
+        ? {}
+        : { shopIds: connection.shopIds.toSorted(compareCodeUnits) }),
+    },
+    slot,
+  })}`;
+}
 
 /** Classifies the bounded shared-MCP family without admitting other Server credential lifecycles. */
 export function isServerMcpReference(

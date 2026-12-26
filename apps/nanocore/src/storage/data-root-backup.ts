@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { lstat, readdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import {
   DATA_ROOT_BACKUP_FORMAT_VERSION,
@@ -26,6 +26,7 @@ import {
   inspectServerOwnerFile,
   openSupportedScopeReadOnlySqlite,
   verifyCoreRestoreCopy,
+  verifyExistingCoreBaseline,
   verifyServerOwnerRestoreCopy,
 } from './db.js';
 import { WorkerTaskError } from './file-worker-error.js';
@@ -188,6 +189,147 @@ function assertCapturedAppDefinition(
   }
 }
 
+/** Non-secret deployment data-root backup posture summary read from `<dataRoot>.backups`. */
+export interface DataRootBackupPostureSummary {
+  readonly latestBackupAt: string | null;
+  /** Unreadable or unadmitted backups newer than `latestBackupAt`, or all when none is admitted. */
+  readonly unreadableNewerCount: number;
+}
+
+const CORE_DB_BACKUP_PATH = 'server/db/core.sqlite';
+const ENVIRONMENT_ERROR_CODES = new Set([
+  'ENOSPC',
+  'EDQUOT',
+  'EROFS',
+  'EACCES',
+  'EPERM',
+  'EMFILE',
+  'ENFILE',
+  'ENOMEM',
+  'EIO',
+  'SQLITE_FULL',
+  'SQLITE_NOMEM',
+  'SQLITE_IOERR',
+]);
+
+/** Whether an error reflects host capacity, permissions, or temp-copy failure rather than a bad backup. */
+export function isBackupInspectionEnvironmentError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current !== null && current !== undefined; depth += 1) {
+    const code = (current as { readonly code?: unknown } | null)?.code;
+    if (
+      code === 'migration_core_inspection_unsafe' ||
+      (typeof code === 'string' &&
+        (ENVIRONMENT_ERROR_CODES.has(code) ||
+          code.startsWith('SQLITE_IOERR') ||
+          code.startsWith('SQLITE_CANTOPEN')))
+    ) {
+      return true;
+    }
+    current = (current as { readonly cause?: unknown }).cause;
+  }
+  return false;
+}
+
+/**
+ * Inspects `<dataRoot>.backups` newest-first and stops at the first backup Core admits, using the
+ * same manifest rules and boot's async `tmpdir()` Core baseline check without writing into the
+ * backup directory. Backups older than the newest admitted one are ignored; temp-copy/disk errors
+ * propagate so posture reports `backup_state_unknown`.
+ */
+export async function summarizeDataRootBackups(
+  dataRoot: string,
+  deploymentId: string
+): Promise<DataRootBackupPostureSummary> {
+  const backupParent = `${dataRoot}.backups`;
+  let parentStats: Awaited<ReturnType<typeof lstat>>;
+  try {
+    parentStats = await lstat(backupParent);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+      return { latestBackupAt: null, unreadableNewerCount: 0 };
+    }
+    throw error;
+  }
+  if (!parentStats.isDirectory() || parentStats.isSymbolicLink()) {
+    throw new Error('Data-root backup directory is not a regular directory.');
+  }
+
+  const dirEntries = await readdir(backupParent, { withFileTypes: true });
+  const items: Array<
+    | {
+        readonly kind: 'candidate';
+        readonly sortAt: string;
+        readonly backupRoot: string;
+        readonly entries: Map<string, DataRootInventory[number]>;
+      }
+    | { readonly kind: 'invalid'; readonly sortAt: string }
+  > = [];
+
+  for (const entry of dirEntries) {
+    if (entry.name.startsWith('.')) continue;
+    const backupRoot = join(backupParent, entry.name);
+    const stats = await lstat(backupRoot);
+    const fallbackSortAt = new Date(stats.mtimeMs).toISOString();
+    if (!entry.isDirectory()) {
+      items.push({ kind: 'invalid', sortAt: fallbackSortAt });
+      continue;
+    }
+    try {
+      const original = JSON.parse(
+        await readFile(join(backupRoot, DATA_ROOT_BACKUP_MANIFEST_FILE), 'utf8')
+      ) as { contentInventory?: unknown };
+      const manifest = parseDataRootBackupManifest(original, { supportedFeatures: [] });
+      const entries = new Map(manifest.contentInventory.map((item) => [item.path, item]));
+      if (
+        manifest.contentDigest !== digestText(JSON.stringify(original.contentInventory)) ||
+        manifest.sourceDeploymentId !== deploymentId ||
+        !entries.has(CORE_DB_BACKUP_PATH)
+      ) {
+        items.push({ kind: 'invalid', sortAt: manifest.backupCompletedAt || fallbackSortAt });
+        continue;
+      }
+      items.push({
+        kind: 'candidate',
+        sortAt: manifest.backupCompletedAt,
+        backupRoot,
+        entries,
+      });
+    } catch (error) {
+      if (isBackupInspectionEnvironmentError(error)) throw error;
+      items.push({ kind: 'invalid', sortAt: fallbackSortAt });
+    }
+  }
+
+  items.sort((left, right) => compareCodeUnits(right.sortAt, left.sortAt));
+  let unreadableNewerCount = 0;
+  let latestBackupAt: string | null = null;
+  for (const item of items) {
+    if (item.kind === 'invalid') {
+      unreadableNewerCount += 1;
+      continue;
+    }
+    try {
+      for (const suffix of ['', '-wal', '-journal']) {
+        const entry = item.entries.get(`${CORE_DB_BACKUP_PATH}${suffix}`);
+        if (!entry) continue;
+        const measured = await measureCanonicalFileAsync(join(item.backupRoot, entry.path));
+        if (measured.byteLength !== entry.bytes || measured.contentDigest !== entry.digest) {
+          throw new Error(`Backup database member mismatch: ${entry.path}.`);
+        }
+      }
+      await verifyExistingCoreBaseline(item.backupRoot);
+      latestBackupAt = item.sortAt;
+      break;
+    } catch (error) {
+      if (isBackupInspectionEnvironmentError(error)) throw error;
+      unreadableNewerCount += 1;
+    }
+  }
+
+  return { latestBackupAt, unreadableNewerCount };
+}
+
 /**
  * Checks that each database of a copy is whole, that this release can read it, and that each Light
  * App has the definition that its database names.
@@ -201,7 +343,7 @@ export async function assertDatabasesAdmitted(
   options?: { readonly requireCurrent?: boolean }
 ): Promise<void> {
   const entries = new Map(inventory.map((entry) => [entry.path, entry]));
-  if (!entries.has('server/db/core.sqlite'))
+  if (!entries.has(CORE_DB_BACKUP_PATH))
     throw new Error('Restore backup is missing its canonical Core database.');
   for (const { path } of inventory) {
     const basePath = path.replace(/-(?:wal|shm|journal)$/, '');
@@ -311,7 +453,7 @@ function databaseBinding(
   path: string,
   location: 'backup' | 'target' = 'backup'
 ): { scope: StorageMigrationScope } | { owner: SplitStorageOwner } | undefined {
-  if (path === 'server/db/core.sqlite') return { scope: 'core' };
+  if (path === CORE_DB_BACKUP_PATH) return { scope: 'core' };
   if (path === 'server/knowledge/knowledge.sqlite') return { owner: 'server-knowledge' };
   if (/^users\/[^/]+\/db\/user\.sqlite$/.test(path)) return { scope: 'user' };
   if (/^workspaces\/([^/]+)\/db\/ws_\1\.gen_[1-9]\d*\.sqlite$/.test(path))

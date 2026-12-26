@@ -86,7 +86,7 @@ const unspelled = new Set([
 ]);
 
 /** Routes mentioned in manuals that are served or explicitly documented as rejected by NanoCore. */
-function validateManualApiRoutes(text) {
+function validateManualApiRoutes(text, unwiredOperations = INTENTIONALLY_UNWIRED_OPERATIONS) {
   const errors = [];
   const definitions = appSchemas.OPERATION_DEFINITIONS;
   const knownNonOperationRoutes = new Set([
@@ -103,7 +103,7 @@ function validateManualApiRoutes(text) {
       const id = clean.slice('/api/app/operations/'.length);
       if (!Object.hasOwn(definitions, id)) {
         errors.push(`unknown operation route ${clean}`);
-      } else if (Object.hasOwn(INTENTIONALLY_UNWIRED_OPERATIONS, id)) {
+      } else if (Object.hasOwn(unwiredOperations, id)) {
         errors.push(`unwired operation route ${clean}`);
       }
     } else if (!knownNonOperationRoutes.has(clean)) {
@@ -138,9 +138,16 @@ test('whole identifier matching rejects a truncated operation spelling and unkno
     true
   );
   assert.equal(sourceHasIdentifier('call("artifact.import")', 'artifact.import'), true);
-  assert.deepEqual(validateManualApiRoutes('POST /api/app/operations/action.read'), [
-    'unwired operation route /api/app/operations/action.read',
-  ]);
+  // Negative control: an unwired declared operation route is still rejected even when
+  // INTENTIONALLY_UNWIRED_OPERATIONS is empty.
+  const sampleUnwired = Object.keys(INTENTIONALLY_UNWIRED_OPERATIONS)[0] ?? 'action.read';
+  assert.deepEqual(
+    validateManualApiRoutes(`POST /api/app/operations/${sampleUnwired}`, {
+      [sampleUnwired]: 'unwired control',
+    }),
+    [`unwired operation route /api/app/operations/${sampleUnwired}`]
+  );
+  assert.deepEqual(validateManualApiRoutes('POST /api/app/operations/action.read'), []);
   assert.deepEqual(validateManualApiRoutes('GET /api/nonexistent'), [
     'unknown API route /api/nonexistent',
   ]);

@@ -46,6 +46,7 @@ import {
   getVaultGrantOffMain,
   getVaultInjectionReceiptOffMain,
   getVaultReferenceOffMain,
+  hasOpenStopRequestForLaunchOffMain,
   replaceVaultInjectionReceiptOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
@@ -466,6 +467,10 @@ export async function openWorkerSecrets(
   ): Promise<string> {
     const { grantId } = grant;
     const { referenceId, currentVersion: version } = reference;
+    if (await hasOpenStopRequestForLaunchOffMain(dataRoot, { workspaceId, launchId }))
+      throw refused(
+        `This Worker was asked to stop and can no longer receive the secret ${declaration.id}.`
+      );
     const workerActor = userId
       ? ({ kind: 'agent' as const, id: agent.agentId, responsibleUserId: userId } as const)
       : triggerActor;
@@ -487,7 +492,11 @@ export async function openWorkerSecrets(
           error
         );
       });
-    // The grant, the secret or the rights of the person can have ended while the Vault recorded it.
+    // The grant, the secret, a stop wish, or the rights of the person can have changed while the Vault recorded it.
+    if (await hasOpenStopRequestForLaunchOffMain(dataRoot, { workspaceId, launchId }))
+      throw refused(
+        `This Worker was asked to stop and can no longer receive the secret ${declaration.id}.`
+      );
     await requireVersion(declaration, version);
     return vaultSecretMaterialToString(material);
   }

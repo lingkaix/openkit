@@ -22,8 +22,12 @@ interface OfficialProgram {
 
 /** The extension worker owns one live child per connection, including while it is stopping. */
 export class OfficialPrograms {
-  private readonly running = new Map<string, ReturnType<typeof startProgram>>();
-  constructor(private readonly services: ProgramServices) {}
+  private readonly running = new Map<string, () => void>();
+  constructor(private readonly services: ProgramServices) {
+    services.files.onConfigured = () => {
+      for (const check of this.running.values()) check();
+    };
+  }
 
   start(connection: string, program: OfficialProgram) {
     const { files, sessions } = this.services;
@@ -53,7 +57,14 @@ export class OfficialPrograms {
     const child = startProgram(program.file, session, (frame) => {
       void answer(frame).catch(() => child.stopNow());
     });
-    this.running.set(connection, child);
+    const boundFinalReport = () => {
+      const live = source();
+      if (!drain && (!live?.enabled || live.held !== null)) {
+        // Only a last result may still arrive. No later request extends this deadline.
+        drain = setTimeout(() => child.stopNow(), 10_000);
+      }
+    };
+    this.running.set(connection, boundFinalReport);
     const answer = async (frame: Buffer) => {
       const now = Date.now();
       const parsed = parseProgramRequest(frame, now);
@@ -68,6 +79,7 @@ export class OfficialPrograms {
           return;
         }
         const allowed = permitted() && (await program.allowLogin(request.data.params.account));
+        if (this.running.get(connection) !== boundFinalReport) return;
         const reply = !permitted()
           ? failure(parsed.id, { code: -32006, message: 'connection_off' })
           : allowed
@@ -82,11 +94,7 @@ export class OfficialPrograms {
       }
       if (parsed.params.session !== session) return child.stopNow();
       const reply = await programRequest(connection, parsed, now, this.services, session);
-      if (this.running.get(connection) !== child) return;
-      if (source()?.held != null && !drain) {
-        // Keep the pipe open for the last send result, but not indefinitely.
-        drain = setTimeout(() => child.stopNow(), 10_000);
-      }
+      if (this.running.get(connection) !== boundFinalReport) return;
       if (parsed.method === 'initialize' && 'result' in reply) {
         // Saving a different connection also reconstructs this object. Compare only this launch's data.
         if (!isDeepStrictEqual(source(), owner) || !permitted()) return child.stopNow();

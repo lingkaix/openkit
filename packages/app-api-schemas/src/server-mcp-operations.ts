@@ -4,6 +4,7 @@ import {
   ConnectorIdSchema,
 } from '@openkit/config-schema/action-declaration';
 import {
+  ActionMcpGrantTargetSchema,
   McpDiscoveryToolsSchema,
   McpHttpEndpointSchema,
   WorkspaceMcpCredentialBindingSchema,
@@ -21,6 +22,7 @@ import {
   CatalogMutationResponseSchema,
   CreateMcpConfigRequestSchema,
   CreateMcpConfigResponseSchema,
+  McpBindingMutationResponseSchema,
   McpCatalogEntrySchema,
   SelectMcpVersionRequestSchema,
   UpdateMcpBindingRequestSchema,
@@ -209,7 +211,7 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
       mcpId,
       pinnedSchemaSnapshotId: pinnedSchemaSnapshotId.optional(),
     }),
-    CatalogMutationResponseSchema,
+    McpBindingMutationResponseSchema,
     true,
     false,
     'settled'
@@ -251,18 +253,31 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
     'settled'
   ),
   'vault.server-mcp-grant-create': serverOperation(
-    'Authorize Gateway-only use for Server MCP or one credential slot of a staged Server connector version.',
+    'Authorize Gateway-only use for Server MCP, person Actions on a Server MCP endpoint, or one credential slot of a staged Server connector version.',
     CreateWorkspaceVaultGrantRequestSchema.omit({ injectionPath: true })
       .safeExtend({
         requestId: RequestIdSchema,
         referenceId: VaultReferenceIdSchema,
         connectorTarget: connectorTarget.optional(),
+        actionMcpTarget: ActionMcpGrantTargetSchema.optional(),
       })
       .refine(
         (input) =>
           !input.connectorTarget ||
-          (!input.targetCapabilityId && !input.targetAgentId && !input.targetLaunchId),
-        'A connector grant cannot include MCP or Worker targets.'
+          (!input.actionMcpTarget &&
+            !input.targetCapabilityId &&
+            !input.targetAgentId &&
+            !input.targetLaunchId),
+        'A connector grant cannot include MCP, person Action, or Worker targets.'
+      )
+      .refine(
+        (input) =>
+          !input.actionMcpTarget ||
+          (!input.connectorTarget &&
+            !input.targetCapabilityId &&
+            !input.targetAgentId &&
+            !input.targetLaunchId),
+        'A person Action MCP grant cannot include connector, Worker, or legacy MCP targets.'
       ),
     grant,
     true,

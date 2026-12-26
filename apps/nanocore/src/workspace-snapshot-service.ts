@@ -936,7 +936,7 @@ export async function restoreWorkspaceBackupOffMain(
             knowledgeSchemaChange: committedW1.knowledgeSchemaChange,
           });
         },
-        { ...(input.signal ? { signal: input.signal } : {}) }
+        { ...(input.signal ? { signal: input.signal } : {}), tolerateCorruptCold: true }
       );
       return report;
     } catch (error) {

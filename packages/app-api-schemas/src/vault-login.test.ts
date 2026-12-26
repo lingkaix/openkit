@@ -89,7 +89,17 @@ describe('personal Codex Login App API contracts', () => {
     'preserves exact current metadata and explicit unknown observations for %s',
     (id) => {
       const schema = contract(id).outputSchema;
-      const wrap = (value: unknown) => (id === 'vault.login-list' ? { items: [value] } : value);
+      const emptyHolders = { turns: [], hiddenCount: 0, complete: true };
+      const wrap = (value: unknown) =>
+        id === 'vault.login-list'
+          ? { items: [value] }
+          : id === 'vault.login-quarantine'
+            ? {
+                ...(value as Record<string, unknown>),
+                stoppedTurns: emptyHolders,
+                stillMayHave: emptyHolders,
+              }
+            : value;
       expect(schema.parse(wrap(dto))).toEqual(wrap(dto));
       for (const status of ['active', 'revoked', 'unbound']) {
         const currentVersion = status === 'unbound' ? 0 : 1;

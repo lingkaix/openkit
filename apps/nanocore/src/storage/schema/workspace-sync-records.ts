@@ -81,50 +81,6 @@ export const workspaceMaterializationRecords = sqliteTable(
 );
 
 /**
- * Durable redacted backend workspace handles scoped by workspace.
- */
-export const backendWorkspaceHandles = sqliteTable(
-  'backend_workspace_handles',
-  {
-    /** Retained JSON payload format; native DDL versions scalar columns separately. */
-    schemaVersion: integer('schema_version').notNull().default(writeRetainedV1({}).schemaVersion),
-    /** Stable backend workspace handle id. */
-    backendWorkspaceHandleId: text('backend_workspace_handle_id').notNull(),
-    /** Workspace that owns the handle. */
-    workspaceId: text('workspace_id').notNull(),
-    /** Materialization record that produced this handle. */
-    materializationRecordId: text('materialization_record_id').notNull(),
-    /** Worker backend kind. */
-    backendKind: text('backend_kind').notNull(),
-    /** AEP package snapshot that owns the backend handle. */
-    packageSnapshotId: text('package_snapshot_id').notNull(),
-    /** Worker session associated with the backend handle. */
-    workerSessionId: text('worker_session_id').notNull(),
-    /** Schema-validated redacted payload JSON. */
-    payloadJson: text('payload_json').notNull(),
-    /** ISO timestamp for record creation. */
-    createdAt: text('created_at').notNull(),
-    /** ISO timestamp for latest record update. */
-    updatedAt: text('updated_at').notNull(),
-  },
-  (table) => [
-    primaryKey({ columns: [table.workspaceId, table.backendWorkspaceHandleId] }),
-    index('backend_workspace_handles_materialization_idx').on(
-      table.workspaceId,
-      table.materializationRecordId,
-      table.createdAt,
-      table.backendWorkspaceHandleId
-    ),
-    index('backend_workspace_handles_package_idx').on(
-      table.workspaceId,
-      table.packageSnapshotId,
-      table.createdAt,
-      table.backendWorkspaceHandleId
-    ),
-  ]
-);
-
-/**
  * Durable worker output manifests scoped by workspace.
  */
 export const workerOutputManifests = sqliteTable(

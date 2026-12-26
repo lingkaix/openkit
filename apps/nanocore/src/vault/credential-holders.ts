@@ -1,0 +1,668 @@
+import {
+  type CredentialHolders,
+  type CredentialHolderTurn,
+  handsOutSecretValue,
+  providerRevocationUrlForSecretKind,
+  type WithdrawalAffectedBinding,
+  type WithdrawalPreviewResponse,
+} from '@openkit/app-api-schemas';
+import { compareCodeUnits } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { authorizeWorkspace } from '../auth/operation-authorizer.js';
+import { readToolServersOffMain } from '../catalog/supply-storage.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
+import { mayUseThread } from '../runtime/thread-access.js';
+import { getThreadAudience, workspaceHistory } from '../runtime/work-history.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  listOpenExecutionSandboxesOffMain,
+  openSandboxLaunchesOf,
+} from '../storage/execution-turn-storage-ops.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import type {
+  VaultInjectionPlanRecord,
+  VaultInjectionReceiptRecord,
+  VaultReferenceRecord,
+  VaultUseRecord,
+} from '../storage/vault-native-codecs.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import {
+  getVaultInjectionPlanOffMain,
+  listVaultGrantsOffMain,
+  listVaultHomesOffMain,
+  listVaultInjectionPlansOffMain,
+  listVaultInjectionReceiptsOffMain,
+  listVaultUseRecordsOffMain,
+  type VaultOwnerScopeTarget,
+} from './vault-storage.js';
+
+/** Credential target whose current holders or uses are inspected. */
+export type CredentialHolderTarget =
+  | { readonly planId: string; readonly launchId: string }
+  | { readonly grantId: string; readonly workspaceId: string }
+  | {
+      readonly referenceId: string;
+      readonly owner: VaultOwnerScopeTarget;
+      readonly loginQuarantine?: true;
+    };
+
+/** Viewer whose Thread read rights decide whether each holder is named or counted in hiddenCount. */
+export interface CredentialHolderViewer {
+  readonly context: AdmittedOperationContext;
+  readonly runtimeConfig: Pick<RuntimeConfigManager, 'current'>;
+}
+
+/** Result of inspecting every current holder and mediated user of one credential target. */
+export interface CredentialHoldersInspection {
+  readonly grantIds: ReadonlySet<string>;
+  readonly withValueLaunchIds: ReadonlySet<string>;
+  /** Subset of `withValueLaunchIds` currently present in at least one open execution Sandbox. */
+  readonly openWithValueLaunchIds: ReadonlySet<string>;
+  /** Whether the open execution Sandbox inventory was readable during this inspection. */
+  readonly openSandboxesReadable: boolean;
+  /** Workspaces that currently have at least one open execution Sandbox. */
+  readonly openSandboxWorkspaceIds: ReadonlySet<string>;
+  readonly mediatedLaunchIds: ReadonlySet<string>;
+  readonly withValue: CredentialHolders;
+  readonly mediated: CredentialHolders;
+  /** Visible value-holder Turns with the launch ID(s) that hold the value for each Turn. */
+  readonly withValueTurnLaunches: ReadonlyMap<
+    string,
+    { readonly turn: CredentialHolderTurn; readonly launchIds: ReadonlySet<string> }
+  >;
+  /** Internal deduplicated keys for hidden value holders, mapped to their launch ID(s). */
+  readonly hiddenWithValueLaunches: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Internal deduplicated keys for hidden value holders, used only to compute stopped counts. */
+  readonly hiddenWithValueKeys: ReadonlySet<string>;
+  readonly gatewayExposure: boolean;
+  readonly missingSession: boolean;
+  readonly unread: readonly unknown[];
+}
+
+/**
+ * Single shared predicate deciding whether one recorded credential use only used the secret
+ * through OpenKit (never handed out secret bytes to the Worker). Missing or mismatched plans fail
+ * closed as value-bearing (`false`).
+ */
+export function isMediatedCredentialPlan(
+  plan: Pick<VaultInjectionPlanRecord, 'grantId' | 'injectionVisibility'> | null,
+  grantId: string | null
+): boolean {
+  return (
+    plan !== null &&
+    grantId !== null &&
+    plan.grantId === grantId &&
+    !handsOutSecretValue(plan.injectionVisibility)
+  );
+}
+
+/**
+ * Lists every injection plan whose recorded way does not hand out the secret value, using the same
+ * predicate as `findCredentialHolders`. On read failure returns `[]` so stop-wish marking fails
+ * closed and treats unreadable plans as value holders.
+ */
+export async function listMediatedInjectionPlansOffMain(
+  dataRoot: string
+): Promise<readonly { readonly planId: string; readonly grantId: string }[]> {
+  try {
+    const plans = await listVaultInjectionPlansOffMain(dataRoot);
+    return plans
+      .filter((plan) => isMediatedCredentialPlan(plan, plan.grantId))
+      .map((plan) => ({ planId: plan.planId, grantId: plan.grantId }));
+  } catch (error) {
+    logRedactedErrorCause('vault.mediated_plan_list_failed', error);
+    return [];
+  }
+}
+
+const SECRET_FILES_IMPACT_SUMMARY =
+  'If OpenKit has not taken the files of these Workers, because it restarted or because the secret stands in one of them, no Worker starts in their directories again and the files there are not published. You then have to make a new Task or Automation.';
+
+const GRANT_FILES_IMPACT_SUMMARY =
+  'If OpenKit has not taken the files of these Workers, because it restarted or because the secret stands in one of them, no Worker starts in their directories again and the files there are not published until there is a grant for this secret again.';
+
+const turnKey = (turn: CredentialHolderTurn): string => `${turn.threadId}\0${turn.turnId}`;
+
+const sortTurns = (turns: CredentialHolderTurn[]): CredentialHolderTurn[] =>
+  turns.sort(
+    (left, right) =>
+      compareCodeUnits(left.threadId, right.threadId) || compareCodeUnits(left.turnId, right.turnId)
+  );
+
+/**
+ * Reads recorded uses, grants, and receipts for a secret or grant across Server and Workspace
+ * databases. Any failure that could hide an open holder is captured in `unread`.
+ */
+async function readUseOf(
+  dataRoot: string,
+  credential: Exclude<CredentialHolderTarget, { readonly planId: string }>
+) {
+  const grantIds = new Set<string>();
+  const evidence: (VaultUseRecord | VaultInjectionReceiptRecord)[] = [];
+  const unread: unknown[] = [];
+  const isGrant = 'grantId' in credential;
+  if (isGrant) grantIds.add(credential.grantId);
+
+  const readFrom = async (owner: {
+    readonly ownerScope: 'server' | 'workspace';
+    readonly workspaceId?: string;
+  }) => {
+    const reads = await Promise.allSettled([
+      (async () => {
+        const filter = isGrant
+          ? { grantId: credential.grantId }
+          : { vaultReferenceId: credential.referenceId };
+        for (const use of await listVaultUseRecordsOffMain(dataRoot, owner, filter)) {
+          evidence.push(use);
+          // A use names its grant even when the grant list itself cannot be read.
+          if (use.grantId) grantIds.add(use.grantId);
+        }
+      })(),
+      (async () => {
+        if (isGrant) return;
+        const filter = { vaultReferenceId: credential.referenceId };
+        for (const { grantId } of await listVaultGrantsOffMain(dataRoot, owner, filter))
+          grantIds.add(grantId);
+      })(),
+    ]);
+    return reads.flatMap((read) => (read.status === 'rejected' ? [read.reason] : []));
+  };
+
+  try {
+    unread.push(...(await readFrom({ ownerScope: 'server' })));
+    let workspaceIds: readonly (string | null | undefined)[];
+    if (isGrant) workspaceIds = [credential.workspaceId];
+    else if (credential.owner.ownerScope === 'user')
+      workspaceIds = (await listVaultHomesOffMain(dataRoot)).workspaces.map(
+        ({ workspaceId }) => workspaceId
+      );
+    else workspaceIds = [credential.owner.workspaceId];
+
+    const unreadWorkspaces = new Map<string, readonly unknown[]>();
+    for (const workspaceId of workspaceIds) {
+      if (!workspaceId) continue;
+      const failures = await readFrom({ ownerScope: 'workspace', workspaceId });
+      if (failures.length > 0) unreadWorkspaces.set(workspaceId, failures);
+    }
+    evidence.push(
+      ...(await listVaultInjectionReceiptsOffMain(
+        dataRoot,
+        isGrant ? { grantId: credential.grantId } : {}
+      ))
+    );
+    if (unreadWorkspaces.size > 0) {
+      // No Worker holds a credential in a Workspace without an open Sandbox, so nothing is hidden there.
+      const open = await listOpenExecutionSandboxesOffMain(dataRoot);
+      const working = new Set(
+        open.flatMap(({ workspaceId, members }) => [
+          workspaceId,
+          ...members.map((member) => member.workspaceId),
+        ])
+      );
+      for (const [workspaceId, failures] of unreadWorkspaces) {
+        if (working.has(workspaceId)) unread.push(...failures);
+      }
+    }
+  } catch (error) {
+    unread.push(error);
+  }
+  return { grantIds, evidence, unread };
+}
+
+type ThreadReadability = 'allow' | 'hidden' | 'error';
+
+/** Checks whether the viewer may see one Thread ID; failures fail closed as hidden and incomplete. */
+async function canViewerReadThread(
+  dataRoot: string,
+  viewer: CredentialHolderViewer | undefined,
+  workspaceId: string,
+  threadId: string,
+  cache: Map<string, ThreadReadability>
+): Promise<ThreadReadability> {
+  if (!viewer) return 'allow';
+  const cacheKey = `${workspaceId}\0${threadId}`;
+  const cached = cache.get(cacheKey);
+  if (cached) return cached;
+
+  const { context, runtimeConfig } = viewer;
+  let result: ThreadReadability = 'hidden';
+  try {
+    if (context.kind === 'public') {
+      const sameWorkspaceScope =
+        context.scope.kind === 'workspace' && context.scope.workspaceId === workspaceId;
+      if (!sameWorkspaceScope) {
+        let allowed = false;
+        try {
+          allowed =
+            authorizeWorkspace({ dataRoot }, publicOperationActor(context), workspaceId, {
+              policyOperation: 'workspace.read',
+              mutating: false,
+            }) !== null;
+        } catch {
+          allowed = false;
+        }
+        if (!allowed) {
+          cache.set(cacheKey, 'hidden');
+          return 'hidden';
+        }
+      }
+    }
+    const audience = await getThreadAudience(
+      workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
+      threadId
+    );
+    if (!audience) {
+      result = 'hidden';
+    } else {
+      result = mayUseThread(
+        { dataRoot, runtimeConfig },
+        context,
+        workspaceId,
+        audience,
+        'thread.read'
+      )
+        ? 'allow'
+        : 'hidden';
+    }
+  } catch {
+    result = 'error';
+  }
+  cache.set(cacheKey, result);
+  return result;
+}
+
+/**
+ * Single source of truth for finding which open Workers hold a credential value versus use it
+ * through OpenKit. Shared by `vault.withdrawal-preview`, ordinary withdrawal, and emergency
+ * withdrawal.
+ */
+export async function findCredentialHolders(
+  dataRoot: string,
+  target: CredentialHolderTarget,
+  viewer?: CredentialHolderViewer
+): Promise<CredentialHoldersInspection> {
+  const isOneUse = 'planId' in target;
+  const { grantIds, evidence, unread } = isOneUse
+    ? { grantIds: new Set<string>(), evidence: [], unread: [] as unknown[] }
+    : await readUseOf(dataRoot, target);
+
+  const withValueLaunchIds = new Set<string>(isOneUse ? [target.launchId] : []);
+  const mediatedLaunchIds = new Set<string>();
+  const planCache = new Map<string, VaultInjectionPlanRecord | null>();
+  let gatewayExposure = false;
+  let missingSession = false;
+
+  for (const item of evidence) {
+    const { grantId, planId, launchId } = item;
+    if (grantId === null || !grantIds.has(grantId)) continue;
+    const isGiven = !('outcome' in item) || item.outcome === 'succeeded';
+    if (!isGiven) continue;
+
+    let plan: VaultInjectionPlanRecord | null = null;
+    let planReadFailed = false;
+    if (planId) {
+      if (planCache.has(planId)) {
+        plan = planCache.get(planId) ?? null;
+      } else {
+        try {
+          plan = await getVaultInjectionPlanOffMain(dataRoot, planId);
+          planCache.set(planId, plan);
+        } catch (error) {
+          unread.push(error);
+          planReadFailed = true;
+        }
+      }
+    }
+
+    if (!planReadFailed && plan?.grantId === grantId) {
+      if (isMediatedCredentialPlan(plan, grantId)) {
+        if (plan.injectionVisibility === 'gateway-only') gatewayExposure = true;
+        if (launchId) mediatedLaunchIds.add(launchId);
+        continue;
+      }
+      if (launchId) withValueLaunchIds.add(launchId);
+      else missingSession = true;
+      continue;
+    }
+
+    // Without a readable matching plan, fail closed: treat the use as value-bearing and incomplete.
+    if (!planReadFailed) {
+      unread.push(new Error(`Vault injection plan ${planId ?? 'missing'} could not be matched.`));
+    }
+    if (launchId) withValueLaunchIds.add(launchId);
+    else missingSession = true;
+  }
+
+  for (const launchId of withValueLaunchIds) mediatedLaunchIds.delete(launchId);
+
+  let openSandboxes: Awaited<ReturnType<typeof listOpenExecutionSandboxesOffMain>> = [];
+  let openSandboxesReadable = true;
+  try {
+    openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot);
+  } catch (error) {
+    openSandboxesReadable = false;
+    unread.push(error);
+  }
+
+  const openSandboxWorkspaceIds = new Set<string>();
+  for (const sandbox of openSandboxes) {
+    if (sandbox.workspaceId) openSandboxWorkspaceIds.add(sandbox.workspaceId);
+    for (const member of sandbox.members) {
+      openSandboxWorkspaceIds.add(member.workspaceId);
+    }
+  }
+
+  const readabilityCache = new Map<string, ThreadReadability>();
+  const projectGroup = async (launchIds: ReadonlySet<string>) => {
+    const visibleMap = new Map<
+      string,
+      { readonly turn: CredentialHolderTurn; readonly launchIds: Set<string> }
+    >();
+    const hiddenMap = new Map<string, Set<string>>();
+    let readabilityIncomplete = false;
+
+    const recordHolder = async (
+      workspaceId: string,
+      threadId: string,
+      turnId: string,
+      launchId: string
+    ) => {
+      const turn: CredentialHolderTurn = { threadId, turnId };
+      const key = turnKey(turn);
+      const existingVisible = visibleMap.get(key);
+      if (existingVisible) {
+        existingVisible.launchIds.add(launchId);
+        return;
+      }
+      const existingHidden = hiddenMap.get(key);
+      if (existingHidden) {
+        existingHidden.add(launchId);
+        return;
+      }
+      const access = await canViewerReadThread(
+        dataRoot,
+        viewer,
+        workspaceId,
+        threadId,
+        readabilityCache
+      );
+      if (access === 'allow') {
+        visibleMap.set(key, { turn, launchIds: new Set([launchId]) });
+      } else {
+        hiddenMap.set(key, new Set([launchId]));
+        if (access === 'error') readabilityIncomplete = true;
+      }
+    };
+
+    for (const sandbox of openSandboxes) {
+      const memberLaunchIds = new Set<string>();
+      for (const member of sandbox.members) {
+        memberLaunchIds.add(member.launchId);
+        if (!launchIds.has(member.launchId)) continue;
+        await recordHolder(member.workspaceId, member.threadId, member.turnId, member.launchId);
+      }
+      if (
+        sandbox.launchId &&
+        !memberLaunchIds.has(sandbox.launchId) &&
+        launchIds.has(sandbox.launchId)
+      ) {
+        if (sandbox.workspaceId && sandbox.threadId && sandbox.turnId) {
+          await recordHolder(
+            sandbox.workspaceId,
+            sandbox.threadId,
+            sandbox.turnId,
+            sandbox.launchId
+          );
+        } else {
+          readabilityIncomplete = true;
+        }
+      }
+    }
+    return {
+      turns: sortTurns([...visibleMap.values()].map((entry) => entry.turn)),
+      visibleMap,
+      hiddenMap,
+      hiddenKeys: new Set(hiddenMap.keys()),
+      readabilityIncomplete,
+    };
+  };
+
+  const [withValueProjection, mediatedProjection] = await Promise.all([
+    projectGroup(withValueLaunchIds),
+    projectGroup(mediatedLaunchIds),
+  ]);
+
+  const openWithValueLaunchIds = new Set<string>();
+  for (const sandbox of openSandboxes) {
+    for (const launchId of openSandboxLaunchesOf(sandbox)) {
+      if (withValueLaunchIds.has(launchId)) openWithValueLaunchIds.add(launchId);
+    }
+  }
+
+  const baseComplete = unread.length === 0 && !missingSession;
+  return {
+    grantIds,
+    withValueLaunchIds,
+    openWithValueLaunchIds,
+    openSandboxesReadable,
+    openSandboxWorkspaceIds,
+    mediatedLaunchIds,
+    withValue: {
+      turns: withValueProjection.turns,
+      hiddenCount: withValueProjection.hiddenKeys.size,
+      complete: baseComplete && !withValueProjection.readabilityIncomplete,
+    },
+    mediated: {
+      turns: mediatedProjection.turns,
+      hiddenCount: mediatedProjection.hiddenKeys.size,
+      complete: baseComplete && !mediatedProjection.readabilityIncomplete,
+    },
+    withValueTurnLaunches: withValueProjection.visibleMap,
+    hiddenWithValueLaunches: withValueProjection.hiddenMap,
+    hiddenWithValueKeys: withValueProjection.hiddenKeys,
+    gatewayExposure,
+    missingSession,
+    unread,
+  };
+}
+
+/**
+ * Computes `stoppedTurns` and `stillMayHave` from before/after holder inspections and per-launch
+ * stop proof outcomes. Only holders whose stop is proved (by `stopOutcomes` or by a complete
+ * post-wait inspection) count as stopped; every unproved holder from `before` remains named in
+ * `stillMayHave` even when the post-wait reading fails (A-VLT-13).
+ */
+export function reconcileEmergencyHolders(
+  before: CredentialHoldersInspection,
+  after: CredentialHoldersInspection,
+  stopOutcomes: ReadonlyMap<string, 'proved' | 'unproved'>,
+  options: {
+    readonly stopUnavailable: boolean;
+    readonly stopWishMarkIncomplete: boolean;
+  }
+): { readonly stoppedTurns: CredentialHolders; readonly stillMayHave: CredentialHolders } {
+  // Compare against the union of visible and hidden post-wait holders so a change in Thread read
+  // rights during the wait never counts an open Turn as stopped or reports it twice.
+  const afterAllKeys = new Set<string>([
+    ...after.withValue.turns.map(turnKey),
+    ...after.withValueTurnLaunches.keys(),
+    ...after.hiddenWithValueKeys,
+  ]);
+  const isProvedStopped = (launchIds: ReadonlySet<string>): boolean => {
+    if (after.withValue.complete) return true;
+    if (options.stopUnavailable || launchIds.size === 0) return false;
+    return [...launchIds].every((id) => stopOutcomes.get(id) === 'proved');
+  };
+
+  const stoppedVisible: CredentialHolderTurn[] = [];
+  const remainingVisible = new Map<string, CredentialHolderTurn>(
+    after.withValue.turns.map((turn) => [turnKey(turn), turn])
+  );
+  for (const [key, { turn, launchIds }] of before.withValueTurnLaunches) {
+    if (afterAllKeys.has(key)) continue;
+    if (isProvedStopped(launchIds)) {
+      stoppedVisible.push(turn);
+    } else if (!remainingVisible.has(key)) {
+      remainingVisible.set(key, turn);
+    }
+  }
+
+  let stoppedHiddenCount = 0;
+  const remainingHidden = new Set<string>(after.hiddenWithValueKeys);
+  for (const [key, launchIds] of before.hiddenWithValueLaunches) {
+    if (afterAllKeys.has(key)) continue;
+    if (isProvedStopped(launchIds)) {
+      stoppedHiddenCount += 1;
+    } else {
+      remainingHidden.add(key);
+    }
+  }
+
+  const hasUnproved = [...stopOutcomes.values()].some((status) => status === 'unproved');
+  const stillMayHaveTurns = sortTurns([...remainingVisible.values()]);
+  const stillMayHaveComplete =
+    after.withValue.complete &&
+    !options.stopUnavailable &&
+    !options.stopWishMarkIncomplete &&
+    (!hasUnproved || stillMayHaveTurns.length > 0 || remainingHidden.size > 0);
+
+  return {
+    stoppedTurns: {
+      turns: sortTurns(stoppedVisible),
+      hiddenCount: stoppedHiddenCount,
+      complete: before.withValue.complete && after.withValue.complete && !options.stopUnavailable,
+    },
+    stillMayHave: {
+      turns: stillMayHaveTurns,
+      hiddenCount: remainingHidden.size,
+      complete: stillMayHaveComplete,
+    },
+  };
+}
+
+/** Builds the read-only withdrawal preview for a Workspace secret or grant from the shared holder finder. */
+export async function buildWithdrawalPreview(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly targetKind: 'secret' | 'grant';
+  readonly reference: VaultReferenceRecord;
+  readonly grantId: string | null;
+  readonly status: WithdrawalPreviewResponse['status'];
+  readonly viewer: CredentialHolderViewer;
+}): Promise<WithdrawalPreviewResponse> {
+  const { dataRoot, workspaceId, targetKind, reference, grantId, status, viewer } = input;
+  const target: CredentialHolderTarget =
+    targetKind === 'grant'
+      ? { grantId: grantId!, workspaceId }
+      : { referenceId: reference.referenceId, owner: { ownerScope: 'workspace', workspaceId } };
+
+  const inspected = await findCredentialHolders(dataRoot, target, viewer);
+
+  const affectedBindings: WithdrawalAffectedBinding[] = [];
+  const seenBindingKeys = new Set<string>();
+  let bindingsComplete = true;
+
+  const snapshot = viewer.runtimeConfig?.current();
+  const loadedWorkspace = snapshot ? findWorkspaceConfig(snapshot, workspaceId) : null;
+  if (loadedWorkspace) {
+    const manifestNameById = new Map(
+      snapshot!.agentManifests.map((manifest) => [manifest.id, manifest.displayName])
+    );
+    for (const agent of loadedWorkspace.config.workspace.agents) {
+      const usesGrant = agent.credentialBindings?.some((binding) =>
+        inspected.grantIds.has(binding.vaultGrantId)
+      );
+      if (!usesGrant) continue;
+      const key = `agent:${agent.agentId}`;
+      if (seenBindingKeys.has(key)) continue;
+      seenBindingKeys.add(key);
+      affectedBindings.push({
+        kind: 'agent',
+        id: agent.agentId,
+        name: manifestNameById.get(agent.agentId) ?? agent.agentId,
+      });
+    }
+  }
+
+  if (inspected.grantIds.size > 0) {
+    try {
+      const catalog = await readToolServersOffMain(dataRoot, workspaceId, CORE_CALLER);
+      for (const server of catalog.servers) {
+        if (!server.enabled) continue;
+        const usesGrant = server.credentialBindings.some((binding) =>
+          inspected.grantIds.has(binding.vaultGrantId)
+        );
+        if (!usesGrant) continue;
+        const key = `mcp-server:${server.id}`;
+        if (seenBindingKeys.has(key)) continue;
+        seenBindingKeys.add(key);
+        affectedBindings.push({
+          kind: 'mcp-server',
+          id: server.id,
+          name: server.id,
+        });
+      }
+    } catch {
+      bindingsComplete = false;
+    }
+  }
+
+  affectedBindings.sort(
+    (left, right) => compareCodeUnits(left.kind, right.kind) || compareCodeUnits(left.id, right.id)
+  );
+
+  let hasUncollectedOrActiveValueHolders =
+    inspected.withValue.turns.length > 0 ||
+    inspected.withValue.hiddenCount > 0 ||
+    !inspected.withValue.complete;
+  let uncollectedReadComplete = true;
+
+  if (!hasUncollectedOrActiveValueHolders && inspected.withValueLaunchIds.size > 0) {
+    try {
+      const wsTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+      const uncollected = (await getCoreStorageClient(dataRoot).read(
+        wsTarget,
+        filesSyncStorageOperations.ops.captureRead,
+        {
+          workspaceId,
+          caller: CORE_CALLER,
+          query: { kind: 'uncollected-launches' },
+        }
+      )) as { readonly launchIds: readonly string[] };
+      hasUncollectedOrActiveValueHolders = uncollected.launchIds.some((launchId) =>
+        inspected.withValueLaunchIds.has(launchId)
+      );
+    } catch {
+      hasUncollectedOrActiveValueHolders = true;
+      uncollectedReadComplete = false;
+    }
+  }
+
+  return {
+    workspaceId,
+    targetKind,
+    referenceId: reference.referenceId,
+    grantId,
+    secretKind: reference.secretKind,
+    status,
+    workersWithValue: {
+      ...inspected.withValue,
+      complete: inspected.withValue.complete && uncollectedReadComplete,
+    },
+    workersUsingThroughOpenKit: {
+      ...inspected.mediated,
+      complete: inspected.mediated.complete && bindingsComplete,
+    },
+    affectedAgentsAndTools: affectedBindings,
+    filesImpact: {
+      scope: targetKind,
+      closureDuration: targetKind === 'secret' ? 'permanent' : 'until-new-grant',
+      hasUncollectedOrActiveValueHolders,
+      summary: targetKind === 'secret' ? SECRET_FILES_IMPACT_SUMMARY : GRANT_FILES_IMPACT_SUMMARY,
+    },
+    providerRevocationUrl: providerRevocationUrlForSecretKind(reference.secretKind),
+  };
+}

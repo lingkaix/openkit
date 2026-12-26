@@ -165,6 +165,12 @@ function seedWorkspaceGeneration(
     applyNativeScopeMigrations(wsSqlite, 'workspace');
     wsSqlite
       .prepare(
+        `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
+         VALUES (?, 1, 1, '{"kind":"general"}')`
+      )
+      .run(input.workspaceId);
+    wsSqlite
+      .prepare(
         `INSERT INTO workspace_members (
           workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
         ) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`
