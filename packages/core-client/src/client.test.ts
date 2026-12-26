@@ -4703,6 +4703,63 @@ describe('createCoreClient', () => {
     ).rejects.toBeInstanceOf(ProtocolValidationError);
   });
 
+  it('validates and submits email password changes via /api/auth/change-password', async () => {
+    const timestamp = '2026-12-26T00:00:00.000Z';
+    const { client, requests } = createFakeClient({
+      'POST /api/auth/change-password': {
+        body: {
+          token: 'rotated-session-token',
+          user: {
+            id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
+            email: 'user@example.com',
+            name: 'Demo User',
+            emailVerified: true,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+        },
+      },
+    });
+
+    await expect(
+      client.auth.email.changePassword({
+        currentPassword: 'old-password',
+        newPassword: 'short',
+        revokeOtherSessions: true,
+      })
+    ).rejects.toThrow();
+    await expect(
+      client.auth.email.changePassword({
+        currentPassword: 'old-password',
+        newPassword: 'x'.repeat(129),
+        revokeOtherSessions: true,
+      })
+    ).rejects.toThrow();
+    expect(requests).toHaveLength(0);
+
+    await expect(
+      client.auth.email.changePassword({
+        currentPassword: 'old-password',
+        newPassword: 'new-password-123',
+        revokeOtherSessions: true,
+      })
+    ).resolves.toMatchObject({
+      token: 'rotated-session-token',
+      user: { id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
+    });
+    expect(requests).toEqual([
+      expect.objectContaining({
+        method: 'POST',
+        path: '/api/auth/change-password',
+        body: {
+          currentPassword: 'old-password',
+          newPassword: 'new-password-123',
+          revokeOtherSessions: true,
+        },
+      }),
+    ]);
+  });
+
   it('routes runtime config calls and treats empty delete success explicitly', async () => {
     const file = {
       file: {

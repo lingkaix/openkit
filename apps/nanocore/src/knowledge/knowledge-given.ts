@@ -39,6 +39,8 @@ export interface GivenPage {
   readonly revision: string;
   readonly contentDigest: string;
   readonly sourceReferences: readonly string[];
+  /** Omitted when given in full; `'navigation-overview'` when only its overview line was shown. */
+  readonly delivery?: 'navigation-overview' | undefined;
 }
 
 /** The pages of one notebook, as a record of them names them. */
@@ -82,6 +84,7 @@ export async function recordGivenPages(
         revision: page.revision,
         contentDigest: page.contentDigest,
         sourceReferences: [...page.sourceReferences],
+        ...(page.delivery ? { delivery: page.delivery } : {}),
       })),
       excluded: [],
     });
@@ -157,14 +160,15 @@ export function openGivenKnowledge(
       named,
       signal
     );
-    return traces.flatMap(({ retrievalParameters, selected }) =>
-      selected.map(({ reference, revision, contentDigest, sourceReferences }) => ({
-        ownerKind: retrievalParameters.sourceScope,
+    return traces.flatMap((trace) =>
+      trace.selected.map(({ reference, revision, contentDigest, sourceReferences, delivery }) => ({
+        ownerKind: trace.retrievalParameters.sourceScope,
         pageScopeId: reference.scopeId,
         id: reference.objectId,
         revision,
         contentDigest,
         sourceReferences,
+        ...(delivery ? { delivery } : {}),
       }))
     );
   }
@@ -199,10 +203,19 @@ export function openGivenKnowledge(
       try {
         const pages = [...given.values()].flatMap((entry) => entry ?? []);
         await readNotebooks(pages);
+        const withheldByOwner = new Map<GivenPage['ownerKind'], ReadonlySet<string>>();
+        const withheldOf = (notebook: NotebookPages): ReadonlySet<string> => {
+          const existing = withheldByOwner.get(notebook.ownerScope.kind);
+          if (existing) return existing;
+          const computed = notebook.withheldPages(true);
+          withheldByOwner.set(notebook.ownerScope.kind, computed);
+          return computed;
+        };
         for (const page of pages) {
           const key = JSON.stringify(page);
           if (changes.has(key)) continue;
-          changes.set(key, await changeOf(notebooks.get(page.ownerKind) as NotebookPages, page));
+          const notebook = notebooks.get(page.ownerKind) as NotebookPages;
+          changes.set(key, await changeOf(notebook, page, withheldOf(notebook)));
         }
       } catch (error) {
         signal?.throwIfAborted();
@@ -274,12 +287,20 @@ export function openGivenKnowledge(
           await readNotebooks(pages);
           const changes = new Map<string, { change: PageChange; at: number }>();
           const current = new Map<string, number>();
+          const withheldByOwner = new Map<GivenPage['ownerKind'], ReadonlySet<string>>();
+          const withheldOf = (notebook: NotebookPages): ReadonlySet<string> => {
+            const existing = withheldByOwner.get(notebook.ownerScope.kind);
+            if (existing) return existing;
+            const computed = notebook.withheldPages(true);
+            withheldByOwner.set(notebook.ownerScope.kind, computed);
+            return computed;
+          };
           for (const [at, page] of pages.entries()) {
             const notebook = notebooks.get(page.ownerKind) as NotebookPages;
-            const change = await changeOf(notebook, page);
+            const change = await changeOf(notebook, page, withheldOf(notebook));
             if (change && !(await isOwnChange(notebook, page, published.get(page.ownerKind) ?? [])))
               changes.set(JSON.stringify(page), { change, at });
-            else current.set(nameOf(page), at);
+            else if (!page.delivery) current.set(nameOf(page), at);
           }
           // Whoever was told about a page knows it when a later call gave what it says now.
           const stale = [...changes].filter(
@@ -302,10 +323,15 @@ export function openGivenKnowledge(
 const nameOf = (page: GivenPage | PageChange): string =>
   'pageId' in page ? `${page.notebook}/${page.pageId}` : `${page.ownerKind}/${page.id}`;
 
-/** These changes without the ones that name a page again. */
-export const eachOnce = (changes: readonly PageChange[]): PageChange[] => [
-  ...new Map(changes.map((change) => [nameOf(change), change])).values(),
-];
+/** These changes without the ones that name a page again (`withdrawn` wins over `changed`). */
+export const eachOnce = (changes: readonly PageChange[]): PageChange[] => {
+  const byName = new Map<string, PageChange>();
+  for (const change of changes) {
+    const key = nameOf(change);
+    if (byName.get(key)?.state !== 'withdrawn') byName.set(key, change);
+  }
+  return [...byName.values()];
+};
 
 /** The page as these readers and a model may read it now. */
 function openPage(notebook: NotebookPages, { id, pageScopeId }: GivenPage): NotebookPage | null {
@@ -341,9 +367,49 @@ function stillSays({ id }: GivenPage, now: string | null, before: string | null)
   });
 }
 
+/**
+ * Single decision for whether a page delivered only in the Assistant's navigation overview may no
+ * longer be used. Returns `'suppressed'` when hidden by a mask, forget, or forgotten Source/digest
+ * (`A-KNW-27`), `'access_denied'` when the page's audience closed or it became sensitive, or `null`
+ * when still usable (including plain text edits or ordinary removal).
+ */
+export function deliveredOverviewPageWithdrawal(
+  notebook: NotebookPages,
+  page: GivenPage,
+  withheld: ReadonlySet<string> = notebook.withheldPages(true)
+): 'suppressed' | 'access_denied' | null {
+  if (
+    notebook.suppressions.hidesPage(page.id, undefined, page.sourceReferences, page.contentDigest)
+  ) {
+    return 'suppressed';
+  }
+  const current = page.id === OVERVIEW_PAGE_ID ? notebook.overview : notebook.pages.get(page.id);
+  // Ordinary removal or rename of a page only listed in the navigation overview does not mark
+  // earlier answers outdated, while masking, forgetting, sensitivity, or closure does.
+  if (!current) return null;
+  if (
+    page.pageScopeId !== notebook.pageScopeId ||
+    !current.isOpen ||
+    current.isSensitive ||
+    withheld.has(page.id)
+  ) {
+    return 'access_denied';
+  }
+  return null;
+}
+
 /** Tells what became of one page, or null when it still says what it said. */
-async function changeOf(notebook: NotebookPages, page: GivenPage): Promise<PageChange | null> {
+async function changeOf(
+  notebook: NotebookPages,
+  page: GivenPage,
+  withheld: ReadonlySet<string>
+): Promise<PageChange | null> {
   const name = { notebook: page.ownerKind, pageId: page.id };
+  if (page.delivery === 'navigation-overview') {
+    return deliveredOverviewPageWithdrawal(notebook, page, withheld)
+      ? { ...name, state: 'withdrawn' }
+      : null;
+  }
   const now = openPage(notebook, page);
   if (!now) return { ...name, state: 'withdrawn' };
   if (now.contentDigest === page.contentDigest) return null;

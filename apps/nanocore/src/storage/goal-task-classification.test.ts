@@ -175,7 +175,7 @@ function fixture(bindings: PolicyDocumentV1['statements'] = []) {
     )
     .run(workspaceId, humanId);
   coreDb.sqlite.close();
-  const workspaceDb = openWorkspaceDb(root, workspaceId, { generation: 1 });
+  const workspaceDb = openWorkspaceDb(root, workspaceId);
   applyScopedMigrations(workspaceDb);
   workspaceDb.sqlite
     .prepare(
@@ -404,7 +404,7 @@ describe('Goal Task classification at the final Policy interception seam', () =>
     const document = withHumanMcpApproval(input);
     const permissions = selectHumanToolConditions({
       document,
-      proposal: { ...proposal, serverId: 'issues', toolName: 'read' },
+      proposal: { ...proposal, workspaceId, serverId: 'issues', toolName: 'read' },
     });
     const decision = await new PolicyInterception().decide({
       ...input,

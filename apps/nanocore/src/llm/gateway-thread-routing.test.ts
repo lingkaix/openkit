@@ -795,7 +795,7 @@ it('quota_exhausted cools an account until its valid cached reset time or Provid
     dispatchLogicalModel({
       logicalModel: routes.resolve().logicalModel,
       resolveGatewayProvider: routes.provider,
-      providerSubscriptionAccountManager: f.routes.accounts,
+      ...(f.routes.accounts ? { providerSubscriptionAccountManager: f.routes.accounts } : {}),
       signal: new AbortController().signal,
       attempt: async ({ provider }) => {
         contacted.push(provider.id);
@@ -950,7 +950,7 @@ it('clears a route cooldown immediately when the account, API key, or address be
     dispatchLogicalModel({
       logicalModel: subRoutes.resolve().logicalModel,
       resolveGatewayProvider: subRoutes.provider,
-      providerSubscriptionAccountManager: sub.routes.accounts,
+      ...(sub.routes.accounts ? { providerSubscriptionAccountManager: sub.routes.accounts } : {}),
       signal: new AbortController().signal,
       attempt: async ({ provider }) => {
         subContacted.push(provider.id);
@@ -1028,7 +1028,7 @@ it('caps Provider Retry-After cooldown duration at Core maximum so a Provider ca
     dispatchLogicalModel({
       logicalModel: subRoutes.resolve().logicalModel,
       resolveGatewayProvider: subRoutes.provider,
-      providerSubscriptionAccountManager: sub.routes.accounts,
+      ...(sub.routes.accounts ? { providerSubscriptionAccountManager: sub.routes.accounts } : {}),
       signal: new AbortController().signal,
       attempt: async ({ provider }) => {
         if (failFirst && provider.id === 'first') {
@@ -1105,7 +1105,7 @@ it('ordinary OAuth token refresh keeps an active route cooldown while a new sign
     dispatchLogicalModel({
       logicalModel: routes.resolve().logicalModel,
       resolveGatewayProvider: routes.provider,
-      providerSubscriptionAccountManager: sub.routes.accounts,
+      ...(sub.routes.accounts ? { providerSubscriptionAccountManager: sub.routes.accounts } : {}),
       signal: new AbortController().signal,
       attempt: async ({ provider }) => {
         contacted.push(provider.id);

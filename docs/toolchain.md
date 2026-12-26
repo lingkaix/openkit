@@ -129,7 +129,7 @@ A decision enters this registry only when at least two owners need it, divergenc
 
 ### Test File Types
 
-`pnpm check:test-types` compiles every package that has a `tsconfig.test.json`, and `check:repo` includes it. `scripts/test-types-baseline.json` holds the known errors, counted for each package and TypeScript error code; a count that grows fails, and `node scripts/check-test-types.mjs --update` only lowers counts. To see all type errors of one package's tests, run `node_modules/.bin/tsc --noEmit -p <package>/tsconfig.test.json`. The configuration starts from the production one, relaxes `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess` and `noImplicitAny`, and widens `rootDir` so that cross-package source imports add no noise.
+`pnpm check:test-types` compiles every package that has a `tsconfig.test.json`, and `check:repo` includes it. There is no error budget: any type error or incomplete compile fails immediately. Every diagnostic of every compile fails the check and is printed under that compile, because a widened `rootDir` can place it in a file of a package whose own looser compile does not see it. To see all type errors of one package's tests, run `node_modules/.bin/tsc --noEmit -p <package>/tsconfig.test.json`. `apps/nanocore/tsconfig.test.json` keeps full production strictness and widens `rootDir` so that cross-package source imports add no noise; the workspace package `tsconfig.test.json` files start from their production config, relax `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess` and `noImplicitAny`, and widen `rootDir`.
 
 ### Version Maintenance
 
