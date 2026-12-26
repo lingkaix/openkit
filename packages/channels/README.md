@@ -4,4 +4,6 @@ The Channel extension owns the external connections, confirmed ends, program ses
 
 The two files in the deployment's Channel directory form one set. The configuration describes the ends. The history identifies repeats and uncertain attempts without saving message text. Only the extension worker reads or writes these files. [Storage](../../docs/core/storage.md#server-storage-owners) owns backup and restore behavior.
 
+`src/channel-list.ts` projects only the caller's Channels and the connections Core permits. A waiting Channel shows only the current confirmation candidate, never a previous end. For a send-only program, the destination is the sole identity in both `place` and `sender`; only the code delivered there confirms it. A member who can use but not manage a connection sees no account, diagnostic or request time.
+
 Run `pnpm --filter @openkit/channels typecheck`, `pnpm --filter @openkit/channels lint`, `pnpm --filter @openkit/channels build` and `pnpm --filter @openkit/channels test` from the repository root. The shared test setup gives each test run its own temporary directory.
