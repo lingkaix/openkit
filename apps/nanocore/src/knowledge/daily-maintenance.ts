@@ -27,6 +27,7 @@ import {
 } from '../runtime/work-history.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import type { ContentOwner } from '../storage/content-body.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
@@ -40,6 +41,12 @@ import {
   type KnowledgeMaintenanceScheduleTurn,
   scanDailyKnowledgeMaintenance,
 } from './knowledge-maintenance-schedule.js';
+import {
+  followTells,
+  maintenanceThread,
+  reportFollowUpError,
+  waitingTells,
+} from './pending-tells.js';
 import { listStaleOpenServerProposalsAsync } from './server-knowledge-service.js';
 import { listStaleOpenUserProposalsAsync } from './user-memory-service.js';
 import { listStaleOpenWorkspaceProposalsAsync } from './workspace-knowledge-service.js';
@@ -113,6 +120,7 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
   const reported = new Map<string, string>();
   let running: Promise<void> | undefined;
   let scannedAt = 0;
+  let lastTellPass: string | undefined;
   let stopped = false;
   const inflight = new Set<Promise<void>>();
 
@@ -595,7 +603,50 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
     }
   }
 
+  // Like boot admission, leave the optional Server database closed until it has work.
+  const server = serverHistory(dataRoot, CORE_CALLER);
+  const serverOwner = { kind: 'server' } as const;
+  let serverWaiting = true;
+  async function recover() {
+    try {
+      const thread = await maintenanceThread(server, serverOwner);
+      serverWaiting =
+        !!thread && (await waitingTells(server, serverOwner, thread.id)).waiting.length > 0;
+    } catch (error) {
+      reportFollowUpError(error);
+    } finally {
+      await getCoreStorageClient(dataRoot).closeDb('server-knowledge', { checkpoint: false });
+    }
+  }
+
   async function pass(): Promise<void> {
+    if (
+      lastTellPass !== dayOf() &&
+      !shutdown.aborted &&
+      !runtimeConfig.current().openKitConfig.security?.pauseAgentWork
+    ) {
+      lastTellPass = dayOf();
+      const { owners, users } = await loadUsers([]);
+      for (const workspaceId of owners.keys()) {
+        if (shutdown.aborted) return;
+        await followTells(services, workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
+          kind: 'workspace',
+          workspaceId,
+        }).catch(reportFollowUpError);
+      }
+      for (const [userId, person] of Object.entries(users)) {
+        if (shutdown.aborted) return;
+        if (person.personalWorkspaceId)
+          await followTells(
+            services,
+            workspaceHistory(dataRoot, person.personalWorkspaceId, CORE_CALLER),
+            { kind: 'user', userId }
+          ).catch(reportFollowUpError);
+      }
+      if (serverWaiting)
+        await followTells(services, server, serverOwner).catch(reportFollowUpError);
+      serverWaiting = true;
+    }
     if (shutdown.aborted) return;
     const due = await collect();
     if (due.length === 0 || shutdown.aborted) return;
@@ -641,6 +692,7 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
   }
 
   return {
+    recover,
     scan,
     stop: async () => {
       stopped = true;

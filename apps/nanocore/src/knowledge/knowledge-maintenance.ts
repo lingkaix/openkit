@@ -12,12 +12,17 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { recordUserAuditEvent, recordWorkspaceAuditEvent } from '../audit-events.js';
+import {
+  readTellEvents,
+  recordUserAuditEvent,
+  recordWorkspaceAuditEvent,
+} from '../audit-events.js';
 import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { uuidv5 } from '../generative-kernel/uuid.js';
 import {
   type AssistantRefusal,
   answerWithModel,
@@ -41,6 +46,7 @@ import {
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { conversationAnswerId, KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
+import { historyDbKey } from '../runtime/history-operations.js';
 import type { TurnMetadata } from '../runtime/history-records.js';
 import {
   type LearningBatchResult,
@@ -67,7 +73,9 @@ import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { type ContentOwner, contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { StoredKnowledgeMaintenance } from '../storage/retained-work-metadata-v1.js';
+import { MAX_PENDING_TELL_SOURCES } from '../storage/retained-work-metadata-v1.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
@@ -92,6 +100,7 @@ import {
 } from './knowledge-retrieval.js';
 import { NotebookError } from './notebook.js';
 import { notebookAuthoringGuidance } from './notebook-authoring-guidance.js';
+import { withNotebookGate } from './notebook-gate.js';
 import { readNotebookPage } from './notebook-page-read.js';
 import {
   isOpenByItself,
@@ -101,6 +110,18 @@ import {
 } from './notebook-pages.js';
 import type { RevisingProposalContext } from './notebook-rebase.js';
 import { resolveRegisteredKnowledgeSourceReference } from './okf.js';
+import {
+  followTells,
+  followUpFor,
+  maintenanceThread,
+  permissionDenied,
+  readFollowUp,
+  recordTellDecision,
+  reportFollowUpError,
+  type SourceRegistrationContext,
+  tellCommand,
+  waitingTells,
+} from './pending-tells.js';
 import { readServerMaintenanceEffect } from './server-knowledge-service.js';
 import {
   ensureWorkspaceKnowledgeInitialized,
@@ -111,6 +132,7 @@ import {
   publishMaintainedNotebook,
   readHeadOffMain,
   readWorkspaceProposalForRevisionAsync,
+  withWorkspaceKnowledgeWrite,
 } from './workspace-knowledge-service.js';
 
 /*
@@ -176,7 +198,7 @@ export interface MaintainedNotebook {
       readonly content: string;
       readonly origin: MaintenanceAsking;
     },
-    context: AdmittedOperationContext
+    context: SourceRegistrationContext
   ) => Promise<{ readonly id: string; readonly contentDigest: string }>;
   /** Completes the pages of a run that was told something, before they are stored. */
   readonly completeTold?: (copy: Copy, notebook: NotebookPages) => Copy;
@@ -422,7 +444,9 @@ export function createNotebookMaintenance(
         await reading.assertUnchanged();
         await beforeStore();
         const complete =
-          task.kind === 'tell' && home.completeTold ? home.completeTold(copy, notebook) : copy;
+          (task.kind === 'tell' || followUpFor(task.input.requestId)) && home.completeTold
+            ? home.completeTold(copy, notebook)
+            : copy;
         const revisingProposalId = task.kind === 'maintain' ? task.input.proposalId : undefined;
         const result = await store(
           home,
@@ -537,6 +561,7 @@ export function createNotebookMaintenance(
   ): Promise<AssistantOutcome> {
     const { ownerScope, runsIn } = home;
     const { turn, signal } = run;
+    const follow = followUpFor(task.input.requestId);
     // The run goes on without the caller who asked for it.
     // Re-admission for a mutation checks the operation but leaves the original storage caller
     // in place. Maintenance also reads for the whole audience of its destination Thread.
@@ -558,6 +583,7 @@ export function createNotebookMaintenance(
           });
         } catch (error) {
           waiting = '';
+          if (follow && permissionDenied(error)) follow.denied = true;
           throw error;
         }
       },
@@ -607,6 +633,7 @@ export function createNotebookMaintenance(
       // maintenance (not Proposal revisions, tells, or Server Knowledge).
       const shouldLearnConversations =
         task.kind === 'maintain' &&
+        !follow &&
         !task.input.proposalId &&
         runsIn.kind === 'workspace' &&
         (ownerScope.kind === 'workspace' || ownerScope.kind === 'user');
@@ -710,6 +737,34 @@ export function createNotebookMaintenance(
         reading.gaveSource(told.id, told.contentDigest);
         if (asking && ownerScope.kind === 'workspace') inputThreads.add(asking.threadId);
       }
+      const received = follow ? await readFollowUp(notebook, follow, signal) : [];
+      if (follow) {
+        for (const { id, contentDigest } of received) {
+          reading.gaveSource(id, contentDigest);
+          const origin = notebook.sources.get(id)?.source.originatingThreadId;
+          if (origin) inputThreads.add(origin);
+        }
+        information =
+          received.length === 1
+            ? received[0]!.information
+            : received.map((entry) => entry.information);
+        nextKnowledgeMaintenance.toldSourceIds = received.map((entry) => entry.id);
+        await recordTurn({ ...run.history, caller: CORE_CALLER }, turn.id, {
+          knowledgeMaintenance: nextKnowledgeMaintenance,
+        });
+        nextKnowledgeMaintenance.settledThroughRevision = follow.revision;
+        nextKnowledgeMaintenance.pendingTellSourceIds = follow.pending;
+        if (follow.skip) {
+          nextKnowledgeMaintenance.skippedSourceIds = [follow.skip.id];
+          remaining += ` Passed over Source ${follow.skip.id} after repeated failures.`;
+        }
+      } else if (!priorCompleted?.settledThroughRevision) {
+        // Establish the first baseline without consuming Sources this run was never given.
+        const unseen = await waitingTells(run.history, ownerScope, turn.threadId);
+        nextKnowledgeMaintenance.settledThroughRevision = unseen.revision;
+        nextKnowledgeMaintenance.pendingTellSourceIds = unseen.waiting.map((source) => source.id);
+      }
+
       const open = [...notebook.pages.values()]
         .filter((page) => page.isOpen && !page.isSensitive)
         .sort((left, right) => compareCodeUnits(left.id, right.id));
@@ -728,7 +783,10 @@ export function createNotebookMaintenance(
       );
       const namedSources =
         task.kind === 'maintain'
-          ? (task.input.sourceIds ?? []).map((id) => `source:${id}`)
+          ? [
+              ...(task.input.sourceIds ?? []).map((id) => `source:${id}`),
+              ...received.flatMap((entry) => entry.information.references),
+            ]
           : task.input.sources;
       const sources = [...(told ? [`source:${told.id}`] : []), ...namedSources].map((reference) => {
         const { resolved, targetId } = resolveRegisteredKnowledgeSourceReference(
@@ -774,7 +832,7 @@ export function createNotebookMaintenance(
               outcome: 'succeeded' as const,
               threadId: skipped.threadId,
               turnId: skipped.turnId,
-              resource: 'turn:' + skipped.turnId,
+              resource: `turn:${skipped.turnId}`,
               summary: skipped.oversized
                 ? 'This Turn exceeds the 64 KiB learning limit.'
                 : 'A neighbouring message succeeded after repeated failures of this Turn.',
@@ -787,6 +845,8 @@ export function createNotebookMaintenance(
             else if (ownerScope.kind === 'user')
               await recordUserAuditEvent(dataRoot, ownerScope.userId, event);
           }
+          if (follow?.skip)
+            await recordTellDecision(dataRoot, ownerScope, follow.skip, 'passed-over');
           // Stage the exact selection before the notebook write. Only completion makes it progress.
           if (Object.keys(nextKnowledgeMaintenance).length)
             await recordTurn({ ...run.history, caller: CORE_CALLER }, turn.id, {
@@ -1009,16 +1069,128 @@ export function createNotebookMaintenance(
         await home.readProposal(task.input.proposalId, null, signal);
       }
     }
-    const { value: turn, replayed } = await getCoreStorageClient(dataRoot).write(
-      target,
-      knowledgeWorkOperations.ops.maintain,
-      maintainCommand,
-      { signal }
-    );
+    const startTurn = () =>
+      getCoreStorageClient(dataRoot).write(
+        target,
+        knowledgeWorkOperations.ops.maintain,
+        maintainCommand,
+        { signal }
+      );
+    const follow = followUpFor(requestId);
+    let captured = false;
+    async function startOrKeep() {
+      if (follow) {
+        const now = await readMaintenancePriorState(history, follow.threadId);
+        if (now.lastCompleted?.turnId !== follow.lastRun)
+          throw new OperationError('thread_busy', 'The previous run has already finished.', 409);
+        return startTurn();
+      }
+      if (task.kind !== 'tell') return startTurn();
+      const command = tellCommand(home.ownerScope);
+      const sourceRequest = uuidv5(
+        JSON.stringify([
+          'knowledge-tell-source',
+          command,
+          historyDbKey(owner),
+          actorRef.id,
+          requestId,
+        ])
+      );
+      const prior = (await home.effect(sourceRequest)).sourceId;
+      const thread = await maintenanceThread(history, home.ownerScope);
+      if (!prior) {
+        if (thread) {
+          const { waiting } = await waitingTells(history, home.ownerScope, thread.id);
+          if (
+            waiting.length >= MAX_PENDING_TELL_SOURCES &&
+            !(await getCoreStorageClient(dataRoot).findReplay(
+              target,
+              knowledgeWorkOperations.ops.maintain,
+              maintainCommand,
+              { signal }
+            ))
+          )
+            throw new OperationError(
+              'thread_busy',
+              '256 messages are already waiting. Nothing was stored. Try again when a run finishes.',
+              409
+            );
+        }
+        try {
+          return await startTurn();
+        } catch (error) {
+          if (
+            !(error instanceof StorageOperationRefusalError || error instanceof OperationError) ||
+            error.code !== 'thread_busy'
+          )
+            throw error;
+        }
+      }
+      // An ordinary maintenance run can open this Thread concurrently with the first tell.
+      const threadId = thread?.id ?? (await maintenanceThread(history, home.ownerScope))?.id;
+      if (!threadId)
+        throw new OperationError(
+          'recovery_required',
+          'The maintenance Thread is unavailable.',
+          409
+        );
+      const { content, sources: references } = task.input;
+      const { id: sourceId } = await home.keepSource(
+        {
+          requestId: sourceRequest,
+          content,
+          title: content.trim().split('\n', 1)[0]?.slice(0, 120) || 'Information',
+          origin: asking ?? { threadId },
+        },
+        { ...context, busyTell: { command, references } }
+      );
+      const { settled, busy } = await readMaintenancePriorState(
+        history,
+        threadId,
+        undefined,
+        sourceId
+      );
+      captured = !prior && !busy;
+      if (settled && !settled.skipped)
+        return { ...(await resultOf(home, history, settled.turnId)), sourceId };
+      const denied =
+        prior &&
+        (await readTellEvents(dataRoot, home.ownerScope, [sourceId], signal)).some(
+          (e) => e.outcome === 'denied'
+        );
+      const keptReason = settled ? 'passed-over' : denied ? 'not-permitted' : 'busy';
+      const why = settled
+        ? 'Repeated failures stopped this Source.'
+        : denied
+          ? 'Permission to use it is no longer available.'
+          : 'The Knowledge Manager is busy and will use it later.';
+      return {
+        outcome: 'kept',
+        sourceId,
+        threadId,
+        notebookRevision: maintainCommand.notebookRevision,
+        keptReason,
+        summary: `Your information was kept as a Source. ${why}`,
+      } satisfies KnowledgeMaintenanceOutcome;
+    }
+    const scope = home.ownerScope;
+    const started =
+      !follow && task.kind !== 'tell'
+        ? await startTurn()
+        : scope.kind === 'workspace'
+          ? await withWorkspaceKnowledgeWrite(dataRoot, scope.workspaceId, startOrKeep)
+          : await withNotebookGate(dataRoot, scope, startOrKeep);
+    if (!('value' in started)) {
+      if (captured) void followTells(services, history, scope).catch(reportFollowUpError);
+      return started.outcome === 'kept'
+        ? { ...started, notebookRevision: await home.currentRevision() }
+        : started;
+    }
+    const { value: turn, replayed } = started;
     let liveWaitingMessages = 0;
     let continuePass = false;
-    const startModel = () =>
-      replayed
+    const startModel = async () => {
+      await (replayed
         ? turns.ended(turn.id)
         : turns.start(turn, history, {
             name: KNOWLEDGE_MANAGER,
@@ -1027,7 +1199,10 @@ export function createNotebookMaintenance(
                 liveWaitingMessages = count;
                 continuePass = more || count > 0;
               }),
-          });
+          }));
+      if (!follow && !replayed && !services.shutdown.aborted)
+        void followTells(services, history, scope).catch(reportFollowUpError);
+    };
     // A daily Turn is already stored. The scan starts the model after it returns.
     if (isScheduledMaintenance(requestId)) {
       scheduledModelStarts.set(requestId, async () => {
@@ -1160,7 +1335,6 @@ function refusalOf({ mapError }: MaintainedNotebook, error: unknown): AssistantR
 }
 
 /** An interrupted request can have a committed effect. Only the notebook can prove it. */
-
 function committedResult(
   ids: { threadId: string; turnId: string },
   effect: MaintenanceEffect

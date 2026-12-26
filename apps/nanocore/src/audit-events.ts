@@ -29,6 +29,7 @@ import {
 import {
   authorizeServerCaller,
   authorizeWorkspaceCaller,
+  CORE_CALLER,
   mayReadThreadRecord,
   parseStorageCaller,
   type StorageCaller,
@@ -374,6 +375,7 @@ interface WorkspaceServerAuditPagePayload extends AuditPageRequest {
 }
 
 interface AuditListPayload {
+  readonly tellSourceIds?: readonly string[];
   readonly dbKey: string;
   readonly workspaceId?: string | undefined;
   readonly caller: StorageCaller;
@@ -384,7 +386,7 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
   record: {
     kind: 'write',
     op: 'audit.record',
-    families: ['core', 'workspace', 'user', 'app'],
+    families: ['core', 'workspace', 'user', 'app', 'server-knowledge'],
     validateInput: (value: unknown): AuditRecordPayload => {
       const payload = value as AuditRecordPayload;
       return {
@@ -434,7 +436,17 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
     families: ['core', 'workspace', 'user', 'app', 'server-knowledge'],
     validateInput: (value: unknown): AuditListPayload => {
       const payload = value as AuditListPayload;
+      if (
+        payload.tellSourceIds &&
+        (payload.caller.kind !== 'core' || payload.tellSourceIds.length > 256)
+      )
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'tell-sources',
+          stage: 'validate',
+        });
       return {
+        ...(payload.tellSourceIds && { tellSourceIds: payload.tellSourceIds }),
         dbKey: String(payload.dbKey),
         ...(payload.workspaceId === undefined ? {} : { workspaceId: String(payload.workspaceId) }),
         caller: parseStorageCaller(payload.caller),
@@ -446,7 +458,19 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
         ? authorizeWorkspaceCaller(ctx, ctx.dbKey.slice('workspace:'.length), payload.caller)
         : authorizeServerCaller(payload.caller),
     validateOutput: (value: unknown) => value as KernelAuditEvent[],
-    handler: (ctx, payload: AuditListPayload) => readAuditEvents(ctx.tx, payload.workspaceId),
+    handler: (ctx, payload: AuditListPayload) =>
+      payload.tellSourceIds
+        ? ctx.tx
+            .all(
+              `SELECT * FROM audit_events
+        WHERE resource IN (SELECT 'knowledge-source:' || value FROM json_each(?))
+          AND ((action = 'knowledge.source.register' AND outcome='succeeded')
+           OR (action IN ('knowledge.tell','knowledge.server.tell','memory.tell') AND outcome='denied'))
+        LIMIT 512`,
+              JSON.stringify(payload.tellSourceIds)
+            )
+            .map(auditEventFromRow)
+        : readAuditEvents(ctx.tx, payload.workspaceId),
   },
   page: {
     kind: 'read',
@@ -533,6 +557,32 @@ async function recordStandalone(
     ...(deduplicate === undefined ? {} : { deduplicate }),
   });
   return event;
+}
+
+/** Reads the original teller and the decision on that Source in its own notebook. */
+export async function readTellEvents(
+  dataRoot: string,
+  owner: KnowledgeOwnerScope,
+  tellSourceIds: readonly string[],
+  signal?: AbortSignal
+) {
+  const target =
+    owner.kind === 'workspace'
+      ? await workspaceTarget(dataRoot, owner.workspaceId, { access: 'read', signal })
+      : owner.kind === 'user'
+        ? userTarget(dataRoot, owner.userId)
+        : serverKnowledgeTarget(dataRoot);
+  return getCoreStorageClient(dataRoot).read(
+    target,
+    auditStorageOperations.ops.list,
+    { dbKey: target.dbKey, caller: CORE_CALLER, tellSourceIds },
+    { signal }
+  );
+}
+
+/** A disposition on a Server Knowledge Source belongs beside its capture. */
+export async function recordServerKnowledgeAuditEvent(dataRoot: string, input: AuditEventInput) {
+  return recordStandalone(dataRoot, serverKnowledgeTarget(dataRoot), prepareAuditEvent(input));
 }
 
 /** Records one standalone server audit event in the Core database. */

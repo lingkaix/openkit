@@ -78,6 +78,7 @@ import {
   createDefaultScopeKnowledgeSchemaText,
   parseScopeKnowledgeSchema,
 } from './okf.js';
+import type { SourceRegistrationContext } from './pending-tells.js';
 import {
   buildProposalAttentionRows,
   isExternalNotebookStoreDamaged,
@@ -288,7 +289,7 @@ async function openLoadedHead(dataRoot: string, head: NotebookHeadRecord): Promi
 }
 
 /** Loads an existing server notebook without creating the store; returns null when never used. */
-async function loadReadOnly(scope: ServerKnowledgeScope): Promise<LoadedNotebook | null> {
+export async function loadReadOnly(scope: ServerKnowledgeScope): Promise<LoadedNotebook | null> {
   const row = await readRow(scope);
   if (!row.head) {
     if (row.hasPriorAdmissionAudit) throw new NotebookError('recovery_required');
@@ -458,6 +459,7 @@ async function publish(
       requestId,
       actor: producer,
       ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+      ...(context.authentication ? { authentication: context.authentication } : {}),
       category: 'knowledge',
       action,
       resource,
@@ -498,8 +500,9 @@ async function publish(
 export async function keepServerSource(
   dataRoot: string,
   given: { readonly requestId: string; readonly title: string; readonly content: string },
-  context: AdmittedOperationContext
+  context: SourceRegistrationContext
 ): Promise<{ readonly id: string; readonly contentDigest: string }> {
+  const { busyTell } = context;
   const { requestId, title, content } = given;
   const { actorRef: producer, signal } = context;
   const contentDigest = digestOf(content);
@@ -508,8 +511,13 @@ export async function keepServerSource(
     kind: 'direct' as const,
     instructionReference: `knowledge.source.register:${requestId}`,
   };
-  const semanticInput = { ownerScope: SERVER_SCOPE, title, contentDigest };
-  return withNotebookGate(dataRoot, SERVER_SCOPE, async () => {
+  const semanticInput = {
+    ownerScope: SERVER_SCOPE,
+    title,
+    contentDigest,
+    ...(busyTell && { busyTell }),
+  };
+  const capture = async () => {
     const scope = scopeOf(dataRoot, context);
     const loaded = await loadForWrite(scope, true);
     const { caller, client, options, target } = connect(scope);
@@ -548,6 +556,7 @@ export async function keepServerSource(
       uri: null,
     };
     const pointer = serializeSourcePointer({
+      ...(busyTell && { summary: JSON.stringify(busyTell.references) }),
       ownerScope: SERVER_SCOPE,
       knowledgeBaseId: head.knowledgeBaseId,
       scopeSchemaText,
@@ -572,7 +581,7 @@ export async function keepServerSource(
         byteLength: bytes.byteLength,
         mediaType: 'text/plain',
         sourceKind: 'document',
-        captureChannel: 'knowledge.source.register',
+        captureChannel: busyTell?.command ?? 'knowledge.source.register',
       },
     });
     const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
@@ -610,7 +619,8 @@ export async function keepServerSource(
       id
     );
     return { id, contentDigest };
-  });
+  };
+  return busyTell ? capture() : withNotebookGate(dataRoot, SERVER_SCOPE, capture);
 }
 
 /** Checks an edit of the Knowledge Manager and makes a commit of it. Nothing refers to it yet. */

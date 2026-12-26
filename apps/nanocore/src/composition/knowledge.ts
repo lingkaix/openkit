@@ -88,6 +88,7 @@ export function createKnowledgeModule(
     routes: (app) => registerKnowledgePackageRoutesOffMain(app, services),
     attention,
     search: searchWorkspaceKnowledge(services.dataRoot),
+    recover: daily.recover,
     start: () => {
       bindKnowledgeScan(daily.scan);
       daily.scan();

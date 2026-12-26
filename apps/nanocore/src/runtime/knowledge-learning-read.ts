@@ -87,6 +87,8 @@ function isRunningTurnState(state: TurnState): boolean {
 
 /** Prior completed maintenance state and bounded failed-run lookback for one maintenance Thread. */
 export interface MaintenancePriorState {
+  readonly busy: boolean;
+  readonly settled?: { turnId: string; skipped: boolean } | undefined;
   readonly currentAdmissionOrder: number;
   readonly lastCompleted: {
     readonly turnId: string;
@@ -138,7 +140,8 @@ export interface LearningBatchResult {
 
 const MaintenanceStateInputSchema = z.object({
   threadId: z.string().min(1),
-  currentTurnId: z.string().min(1),
+  currentTurnId: z.string().min(1).optional(),
+  sourceId: z.string().min(1).optional(),
 });
 
 const LearningBatchInputSchema = z.object({
@@ -157,7 +160,8 @@ const LearningBatchInputSchema = z.object({
 
 interface MaintenanceStateInput extends HistoryRequest {
   readonly threadId: string;
-  readonly currentTurnId: string;
+  readonly currentTurnId?: string | undefined;
+  readonly sourceId?: string | undefined;
 }
 
 interface LearningBatchInput extends HistoryRequest {
@@ -282,15 +286,17 @@ export const knowledgeLearningReadOperations = defineOwnerStorageOperations('His
           stage: 'apply',
         });
       }
-      const currentRow = readTurnRow(tx, input.owner, input.currentTurnId);
-      if (currentRow?.turn.threadId !== input.threadId) {
+      const currentRow = input.currentTurnId
+        ? readTurnRow(tx, input.owner, input.currentTurnId)
+        : null;
+      if (input.currentTurnId && currentRow?.turn.threadId !== input.threadId) {
         throw new StorageOperationRefusalError('not_found', {
           owner: 'History',
           check: 'maintenance-turn',
           stage: 'apply',
         });
       }
-      const currentAdmissionOrder = currentRow.admissionOrder;
+      const currentAdmissionOrder = currentRow?.admissionOrder ?? Number.MAX_SAFE_INTEGER;
       const lastCompletedRaw = tx.get<StoredTurnColumns>(
         `${SELECT_TURN_COLUMNS} INDEXED BY control_turns_thread_admission_idx
          WHERE thread_id = ? AND admission_order < ? AND status = 'Completed'
@@ -324,7 +330,35 @@ export const knowledgeLearningReadOperations = defineOwnerStorageOperations('His
           toldSourceIds: decoded.stored.knowledgeMaintenance?.toldSourceIds ?? [],
         };
       });
+      const settled =
+        input.sourceId &&
+        tx.get<StoredTurnColumns>(
+          `${SELECT_TURN_COLUMNS} INDEXED BY control_turns_thread_admission_idx
+          WHERE thread_id = ? AND status = 'Completed' AND
+           (EXISTS (SELECT 1 FROM json_each(record_json,'$.knowledgeMaintenance.toldSourceIds') WHERE value = ?)
+            OR EXISTS (SELECT 1 FROM json_each(record_json,'$.knowledgeMaintenance.skippedSourceIds') WHERE value = ?))
+          ORDER BY admission_order DESC LIMIT 1`,
+          input.threadId,
+          input.sourceId,
+          input.sourceId
+        );
       return {
+        busy:
+          !input.currentTurnId &&
+          !!tx.get(
+            `SELECT 1 FROM control_turns WHERE thread_id=? AND status IN ('Queued','Running','Waiting','Cancelling') LIMIT 1`,
+            input.threadId
+          ),
+        ...(settled && {
+          settled: {
+            turnId: settled.id,
+            skipped:
+              decodeTurnRow(
+                input.owner,
+                settled
+              ).stored.knowledgeMaintenance?.skippedSourceIds?.includes(input.sourceId!) ?? false,
+          },
+        }),
         currentAdmissionOrder,
         lastCompleted: lastCompletedRow
           ? {
@@ -485,13 +519,14 @@ export const knowledgeLearningReadOperations = defineOwnerStorageOperations('His
 export async function readMaintenancePriorState(
   scope: HistoryScope,
   threadId: string,
-  currentTurnId: string
+  currentTurnId?: string,
+  sourceId?: string
 ): Promise<MaintenancePriorState> {
   const target = await historyTarget(scope, 'read');
   return getCoreStorageClient(scope.dataRoot).read(
     target,
     knowledgeLearningReadOperations.ops.maintenanceState,
-    { owner: scope.owner, caller: scope.caller, threadId, currentTurnId },
+    { owner: scope.owner, caller: scope.caller, threadId, currentTurnId, sourceId },
     { signal: scope.signal }
   );
 }

@@ -132,6 +132,7 @@ import {
 } from './notebook-suppressions.js';
 import { pageDigest } from './notebook-validation.js';
 import { attributedNotebookPageBytes, createDefaultScopeKnowledgeSchemaText } from './okf.js';
+import type { SourceRegistrationContext } from './pending-tells.js';
 import { buildProposalAttentionRows } from './proposal-attention.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
 import {
@@ -1669,7 +1670,8 @@ export function createKnowledgeOperationImplementations(dependencies: {
   });
 
   return {
-    'knowledge.source.register': async (input, context) => {
+    'knowledge.source.register': async (input, context: SourceRegistrationContext) => {
+      const { busyTell } = context;
       try {
         const { workspaceId, requestId } = input;
         const actor = context.actorRef;
@@ -1687,6 +1689,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
         const contentDigest = sha256Digest(rawBytes);
         const sourceId = deriveKnowledgeSourceId(workspaceId, requestId);
         const semanticInput: Record<string, unknown> = {
+          ...(busyTell && { busyTell }),
           workspaceId,
           kind: input.kind,
           title: input.title,
@@ -1696,7 +1699,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           originatingTurnId: input.originatingTurnId ?? null,
           originatingFileId: input.originatingFileId ?? null,
         };
-        return await withWorkspaceKnowledgeWrite(dataRoot, workspaceId, async (admission) => {
+        const capture = async (admission: WorkspaceKnowledgeWriteAdmission) => {
           const writeTarget = await workspaceTarget(dataRoot, workspaceId, {
             access: 'write',
             signal: context.signal,
@@ -1868,6 +1871,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             updatedAt: now,
           };
           const pointerContent = serializeSourcePointer({
+            ...(busyTell && { summary: JSON.stringify(busyTell.references) }),
             ownerScope,
             knowledgeBaseId: loaded.head.knowledgeBaseId,
             scopeSchemaText: loaded.scopeSchemaText,
@@ -1879,7 +1883,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               sourceKind: input.kind,
               uri: input.uri ?? null,
               capturedAt: now,
-              captureChannel: 'knowledge.source.register',
+              captureChannel: busyTell?.command ?? 'knowledge.source.register',
               originatingThreadId: input.originatingThreadId ?? null,
               originatingTurnId: input.originatingTurnId ?? null,
               originatingFileId: input.originatingFileId ?? null,
@@ -1939,6 +1943,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
                 requestId,
                 actor,
                 ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+                ...(context.authentication ? { authentication: context.authentication } : {}),
                 category: 'knowledge',
                 action,
                 resource,
@@ -1995,7 +2000,10 @@ export function createKnowledgeOperationImplementations(dependencies: {
             source: projectPublicSource(workspaceId, storedPointer),
             derivedRepresentations: [],
           });
-        });
+        };
+        return await (busyTell
+          ? capture({ workspaceId })
+          : withWorkspaceKnowledgeWrite(dataRoot, workspaceId, capture));
       } catch (error) {
         mapKnowledgeError(error);
       }

@@ -111,6 +111,7 @@ import {
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
 } from './okf.js';
+import type { SourceRegistrationContext } from './pending-tells.js';
 import {
   buildProposalAttentionRows,
   isExternalNotebookStoreDamaged,
@@ -676,7 +677,7 @@ function isProtectedMemoryPage(
  * Loads an initialized User Memory scope asynchronously (without ever creating one).
  * Returns `null` when User Memory has never been initialized; throws `recovery_required` if lost.
  */
-async function loadExistingUserMemoryAsync(
+export async function loadExistingUserMemoryAsync(
   dataRoot: string,
   userId: string,
   caller: StorageCaller,
@@ -2514,7 +2515,8 @@ export function createUserMemoryOperationImplementations(dependencies: {
       }
     },
 
-    'memory.source.register': async (input, context) => {
+    'memory.source.register': async (input, context: SourceRegistrationContext) => {
+      const { busyTell } = context;
       try {
         const userId = requireSelfUserId(context);
         const ownerScope = { kind: 'user' as const, userId };
@@ -2525,12 +2527,13 @@ export function createUserMemoryOperationImplementations(dependencies: {
         const contentDigest = sha256Digest(rawBytes);
         const sourceId = deriveKnowledgeSourceId(`user:${userId}`, input.requestId);
         const semanticInput: Record<string, unknown> = {
+          ...(busyTell && { busyTell }),
           kind: input.kind,
           title: input.title,
           contentDigest,
         };
 
-        return await withUserMemoryGate(dataRoot, userId, async (gateAdmission) => {
+        const capture = async (gateAdmission: UserMemoryWriteAdmission) => {
           const memoryRoot = userMemoryRoot(dataRoot, userId);
           const dirExists = await pathExists(memoryRoot, context.signal);
           if (!dirExists) {
@@ -2651,6 +2654,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
             updatedAt: now,
           };
           const pointerContent = serializeSourcePointer({
+            ...(busyTell && { summary: JSON.stringify(busyTell.references) }),
             ownerScope,
             knowledgeBaseId: loaded.knowledgeBaseId,
             scopeSchemaText: loaded.scopeSchemaText,
@@ -2662,7 +2666,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
               sourceKind: 'document',
               uri: null,
               capturedAt: now,
-              captureChannel: 'knowledge.source.register',
+              captureChannel: busyTell?.command ?? 'knowledge.source.register',
               originatingThreadId: null,
               originatingTurnId: null,
               originatingFileId: null,
@@ -2721,6 +2725,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
                 requestId: input.requestId,
                 actor: producer,
                 ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+                ...(context.authentication ? { authentication: context.authentication } : {}),
                 category: 'knowledge',
                 action,
                 resource,
@@ -2765,7 +2770,10 @@ export function createUserMemoryOperationImplementations(dependencies: {
           return MEMORY_OPERATION_DEFINITIONS['memory.source.register'].outputSchema.parse({
             source: { ...sourceMetadata, ownerScope, kind: 'document' },
           });
-        });
+        };
+        return await (busyTell
+          ? capture({ userId })
+          : withUserMemoryGate(dataRoot, userId, capture));
       } catch (error) {
         mapMemoryError(error);
       }
