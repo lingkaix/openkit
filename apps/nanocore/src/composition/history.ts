@@ -1,39 +1,39 @@
 import type { TurnSandboxDrain, TurnStartWait } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import { registerArtifactFileRoutes } from '../artifact-file-routes.js';
-import { createArtifactOperations } from '../artifact-operations.js';
-import { createReviewFollowUp } from '../artifact-review-follow-up.js';
-import type { AttentionSource } from '../attention.js';
 import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
-import {
-  authorizeWorkspace,
-  isCurrentDeploymentAdministrator,
-} from '../auth/operation-authorizer.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
-import { artifactReviewAttention, pendingRequestAttention } from '../history-attention.js';
-import { searchHistory } from '../history-search.js';
-import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
+import type { AttentionSource } from '../entry/attention.js';
+import { type CapturedCall, settleInterruptedCommands } from '../history/approved-commands.js';
+import { registerArtifactFileRoutes } from '../history/artifact-file-routes.js';
+import { createArtifactOperations } from '../history/artifact-operations.js';
+import { createReviewFollowUp } from '../history/artifact-review-follow-up.js';
+import { settleEndedTurnGates, startGateExpirySweep } from '../history/gate.js';
+import { deliverOutcomes, recoverOutcomes } from '../history/gate-delivery.js';
+import { artifactReviewAttention, pendingRequestAttention } from '../history/history-attention.js';
+import { searchHistory } from '../history/history-search.js';
 import {
   createCommandIntentCheck,
   createPendingRequestOperationImplementations,
   type EvaluateGateActorAuthority,
   passesCommandIntentCheck,
-} from '../pending-request-operations.js';
-import { type CapturedCall, settleInterruptedCommands } from '../runtime/approved-commands.js';
-import { settleEndedTurnGates, startGateExpirySweep } from '../runtime/gate.js';
-import { deliverOutcomes, recoverOutcomes } from '../runtime/gate-delivery.js';
-import { readRestoredEarlierDirectory } from '../runtime/restored-earlier-directory.js';
-import { mayUseThread } from '../runtime/thread-access.js';
-import type { TurnAdmission } from '../runtime/turn-admission.js';
-import { getThreadAudience, mayReadItem, workspaceHistory } from '../runtime/work-history.js';
-import type { LiveTurnSandboxDrainInput } from '../storage/execution-turn-storage-ops.js';
+} from '../history/pending-request-operations.js';
+import { readRestoredEarlierDirectory } from '../history/restored-earlier-directory.js';
+import { mayUseThread } from '../history/thread-access.js';
+import { createThreadDashboard } from '../history/thread-dashboard.js';
+import { createThreadOperations } from '../history/thread-operations.js';
+import { type ReferenceAudience, registerTurnEventRoutes } from '../history/turn-event-routes.js';
+import { createTurnOperations, type ReadTurnExecutionFacts } from '../history/turn-operations.js';
+import { registerTurnOutcomeRoutes } from '../history/turn-outcome-routes.js';
+import { getThreadAudience, mayReadItem, workspaceHistory } from '../history/work-history.js';
+import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
+import {
+  authorizeWorkspace,
+  isCurrentDeploymentAdministrator,
+} from '../policy/operation-authorizer.js';
+import type { LiveTurnSandboxDrainInput } from '../runtime/execution-turn-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
-import { createThreadDashboard } from '../thread-dashboard.js';
-import { createThreadOperations } from '../thread-operations.js';
-import { type ReferenceAudience, registerTurnEventRoutes } from '../turn-event-routes.js';
-import { createTurnOperations, type ReadTurnExecutionFacts } from '../turn-operations.js';
-import { registerTurnOutcomeRoutes } from '../turn-outcome-routes.js';
+import type { TurnAdmission } from '../turns/turn-admission.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Reads the current Gate authority inside a request admitted by Core. */

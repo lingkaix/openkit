@@ -1,5 +1,6 @@
 import type { ENVIRONMENT_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { z } from 'zod';
+import { listThreads, workspaceHistory } from '../history/work-history.js';
 import type { FamilyImplementations } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
@@ -9,7 +10,6 @@ import {
   listExportableAgentEnvironmentPackageSnapshotsOffMain,
   readAgentEnvironmentPackageSnapshotByIdOffMain,
 } from './aep-snapshot-store.js';
-import { listThreads, workspaceHistory } from './work-history.js';
 
 /** Reads the existing redacted AEP snapshot ledger off-Main through the shared file worker. */
 export function createEnvironmentOperationImplementations(dependencies: {

@@ -12,10 +12,12 @@ import { createPrivateMetadataDirectory } from '@openkit/storage';
 import { applyEdits, type Node as JsoncNode, modify, parseTree } from 'jsonc-parser';
 import { asOperationError } from '../api-errors.js';
 import { prepareAuditEvent } from '../audit-events.js';
-import { permitsEntry } from '../auth/operation-authorizer.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
+import { FileAdmissionError, type FileStorageAdmission } from '../files/file-admission.js';
+import type { WorkSources } from '../history/source-lineage-read.js';
+import { workspaceHistory } from '../history/work-history.js';
 import { registerAppApiRoute } from '../openapi.js';
 import { prepareOperation } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
@@ -24,12 +26,7 @@ import {
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
-import type { WorkSources } from '../runtime/source-lineage-read.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import {
-  FileAdmissionError,
-  type FileStorageAdmission,
-} from '../storage/artifacts/file-admission.js';
+import { permitsEntry } from '../policy/operation-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   FileWorkerError,
@@ -47,6 +44,9 @@ import {
   fileWorkerWriteKnowledgePackageFormat,
 } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { workspaceNotebookStorageOperations } from '../storage-operations/knowledge.js';
 import {
   createKnowledgePackageStaging,
   KNOWLEDGE_PACKAGE_LIMITS,
@@ -54,14 +54,8 @@ import {
   KnowledgePackageClientError,
   knowledgePackageArchive,
   stageKnowledgePackage,
-} from '../storage/knowledge-package/archive.js';
-import type {
-  KnowledgePackageFile,
-  KnowledgePackageManifest,
-} from '../storage/knowledge-package/format.js';
-import type { StorageCaller } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
-import { workspaceNotebookStorageOperations } from '../storage-operations/knowledge.js';
+} from './knowledge-package/archive.js';
+import type { KnowledgePackageFile, KnowledgePackageManifest } from './knowledge-package/format.js';
 import type { PackageOriginal } from './knowledge-package-remint.js';
 import type { NotebookHeadRecord } from './knowledge-records.js';
 import {

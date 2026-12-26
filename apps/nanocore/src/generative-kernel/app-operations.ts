@@ -21,8 +21,6 @@ import {
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { initializeApp, restoreSnapshot } from '../storage/app-database.js';
-import { lightAppRoot, lightAppsRoot } from '../storage/app-db.js';
 import {
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
@@ -36,6 +34,8 @@ import {
   parseStorageCaller,
   type StorageCaller,
 } from '../storage/storage-caller.js';
+import { initializeApp, restoreSnapshot } from './app-database.js';
+import { lightAppRoot, lightAppsRoot } from './app-db.js';
 import {
   type AppMetadataRow,
   assertKernelMutationRequestSize,

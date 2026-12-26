@@ -1,4 +1,4 @@
-import type { SearchSource } from '../app-search.js';
+import type { SearchSource } from '../entry/app-search.js';
 import { containsQuery } from '../search-text.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';

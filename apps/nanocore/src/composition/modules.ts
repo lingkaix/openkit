@@ -1,11 +1,11 @@
-import { createActionCalls, isActionApproval } from '../action-calls.js';
-import { revokeAdmittedNanoHostInboundCredential } from '../auth/nanohost-operations.js';
-import { listNanoHostTransportTokensOffMain } from '../auth/nanohost-transport-native.js';
+import { createActionCalls, isActionApproval } from '../generative-kernel/action-calls.js';
+import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
+import { revokeAdmittedNanoHostInboundCredential } from '../hosts/nanohost-operations.js';
+import { listNanoHostTransportTokensOffMain } from '../hosts/nanohost-transport-native.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
-import { createTurnAdmission } from '../runtime/turn-admission.js';
-import type { SteerDeliveries } from '../runtime/turn-steer.js';
-import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { createTurnAdmission } from '../turns/turn-admission.js';
+import type { SteerDeliveries } from '../turns/turn-steer.js';
 import { createAgentsModule } from './agents.js';
 import { createAppUpdateModule } from './app-update.js';
 import { createAssistantModule } from './assistant.js';

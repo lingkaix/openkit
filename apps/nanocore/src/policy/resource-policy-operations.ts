@@ -6,26 +6,26 @@ import {
 } from '@openkit/protocol';
 import type { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
-import { isCurrentDeploymentAdministrator } from '../auth/operation-authorizer.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
   type AsyncRuntimeConfigFileService,
   RuntimeConfigFileServiceError,
 } from '../config/runtime-config-files.js';
-import type { AdmittedOperationContext } from '../operation-contract.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   type GateReadCaller,
   getGate,
   type PendingRequestRecord,
   projectApprovalRequest,
-} from '../runtime/gate.js';
-import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import { getActiveTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
-import { createTurn, endTurn } from '../runtime/work-history-writes.js';
+} from '../history/gate.js';
+import { PendingRequestCommandError } from '../history/pending-request-error.js';
+import { getActiveTurn, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
+import { createTurn, endTurn } from '../history/work-history-writes.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { isCurrentDeploymentAdministrator } from './operation-authorizer.js';
 import {
   applyResourcePolicyRequest,
   checkResourcePolicyCommandIntentAsync,

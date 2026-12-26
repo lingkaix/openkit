@@ -37,14 +37,6 @@ import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage
 import { isRouteOn } from '../route-exposure.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
-  acceptWorkerControlRecordOffMain,
-  type DurableWorkerControlSession,
-  inspectWorkerControlSequenceOffMain,
-  lookupWorkerControlSessionByTokenOffMain,
-  type WorkerControlOperation,
-  wasObservationReportedOffMain,
-} from '../storage/worker-control-storage-ops.js';
-import {
   requireCompatibleWorkerContract,
   WorkerReleaseIncompatibleError,
 } from './worker-contract-check.js';
@@ -55,6 +47,14 @@ import {
   type WorkerControlRegistration,
   workerControlEventReceipt,
 } from './worker-control-gateway.js';
+import {
+  acceptWorkerControlRecordOffMain,
+  type DurableWorkerControlSession,
+  inspectWorkerControlSequenceOffMain,
+  lookupWorkerControlSessionByTokenOffMain,
+  type WorkerControlOperation,
+  wasObservationReportedOffMain,
+} from './worker-control-storage-ops.js';
 import { isWorkerObservation, type WorkerObservationKeeper } from './worker-observations.js';
 
 const WORKER_CONTROL_REQUEST_MAX_BYTES = 64 * 1024;

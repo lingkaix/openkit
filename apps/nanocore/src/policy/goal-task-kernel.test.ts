@@ -15,7 +15,7 @@ import {
   whyGoalTaskEnvelopeRefuses,
   whyPlanRefuses,
   workspaceContainerResource,
-} from '../runtime/goal-task-plan.js';
+} from '../goals/goal-task-plan.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import {
   evaluateGoalTaskAccess,

@@ -8,28 +8,40 @@
   "auth/identity.ts": {
     "native-database": 1
   },
+  "files/evidence-bundle-records.ts": {
+    "native-database": 2
+  },
+  "files/workspace-apply-plan-records.ts": {
+    "native-database": 3
+  },
+  "files/workspace-apply-result-records.ts": {
+    "native-database": 5
+  },
+  "files/workspace-filesystem-staging.ts": {
+    "native-database": 2
+  },
+  "files/workspace-materials.ts": {
+    "native-database": 2
+  },
+  "files/workspace-review-records.ts": {
+    "native-database": 6
+  },
+  "files/workspace-stage-review-records.ts": {
+    "native-database": 9
+  },
+  "generative-kernel/app-db.ts": {
+    "native-database": 6
+  },
   "generative-kernel/snapshots.ts": {
+    "native-database": 2
+  },
+  "runtime/scheduler-records.ts": {
     "native-database": 2
   },
   "runtime/worker-storage-binding-records.ts": {
     "native-database": 5
   },
-  "runtime/workspace-filesystem-staging.ts": {
-    "native-database": 2
-  },
-  "scheduler-records.ts": {
-    "native-database": 2
-  },
-  "storage/app-db.ts": {
-    "native-database": 6
-  },
   "storage/control-store-config.ts": {
-    "native-database": 2
-  },
-  "storage/data-root-backup.ts": {
-    "native-database": 13
-  },
-  "storage/evidence-bundle-records.ts": {
     "native-database": 2
   },
   "storage/fs-layout.ts": {
@@ -37,27 +49,6 @@
   },
   "storage/layout-report.ts": {
     "native-database": 2
-  },
-  "storage/vault-home-readers.ts": {
-    "native-database": 4
-  },
-  "storage/vault-homes.ts": {
-    "native-database": 6
-  },
-  "storage/vault-portable.ts": {
-    "native-database": 1
-  },
-  "storage/workspace-apply-plan-records.ts": {
-    "native-database": 3
-  },
-  "storage/workspace-apply-result-records.ts": {
-    "native-database": 5
-  },
-  "storage/workspace-review-records.ts": {
-    "native-database": 6
-  },
-  "storage/workspace-stage-review-records.ts": {
-    "native-database": 9
   },
   "table account": {
     "several-writers": 2
@@ -125,7 +116,16 @@
   "table workspace_members": {
     "several-writers": 2
   },
-  "workspace-materials.ts": {
-    "native-database": 2
+  "vault/vault-home-readers.ts": {
+    "native-database": 4
+  },
+  "vault/vault-homes.ts": {
+    "native-database": 6
+  },
+  "vault/vault-portable.ts": {
+    "native-database": 1
+  },
+  "workspace/data-root-backup.ts": {
+    "native-database": 13
   }
 }

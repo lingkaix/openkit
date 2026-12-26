@@ -1,14 +1,8 @@
 import { allocateEntityId } from '@openkit/protocol';
+import type { NanoHostRuntimeTargetRecord } from '../hosts/nanohost-lifecycle.js';
+import type { AdmittedNanoHostTransportStorage } from '../hosts/nanohost-transport-owner.js';
 import { OperationError } from '../operation-error.js';
 import type { CoreDb } from '../storage/db.js';
-import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
-import {
-  mutateWorkerStorageBindingOffMain,
-  readWorkerStorageBindingOffMain,
-  type VolumeSandboxAllocationInput,
-  type WorkerStorageBindingCommand,
-} from '../storage/worker-storage-binding-storage-ops.js';
-import type { NanoHostRuntimeTargetRecord } from './nanohost-lifecycle.js';
 import {
   nextWorkerStorageTargets,
   normalizeWorkerStorageLayout,
@@ -26,6 +20,12 @@ import {
   workerStorageRevisionConflict,
   workerStorageScopeDigest,
 } from './worker-storage-binding-records.js';
+import {
+  mutateWorkerStorageBindingOffMain,
+  readWorkerStorageBindingOffMain,
+  type VolumeSandboxAllocationInput,
+  type WorkerStorageBindingCommand,
+} from './worker-storage-binding-storage-ops.js';
 
 /** The owner evaluates the local guard just before posting the closed Volume command. */
 export type { WorkerStorageInspector } from './worker-environment-runtime-effects.js';

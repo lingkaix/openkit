@@ -17,6 +17,7 @@ import {
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { readThreadRow } from '../history/history-records.js';
 import {
   ActorRefReaderSchema,
   deriveProposalStatus,
@@ -34,10 +35,9 @@ import {
   notebookSuppressionId,
   SERVER_SCOPE,
 } from '../knowledge/knowledge-records.js';
+import { MAINTENANCE_ADMITTED } from '../knowledge/knowledge-work-operations.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { NotebookAdmissionRetainedV1Schema } from '../policy/retained-records-v1.js';
-import { readThreadRow } from '../runtime/history-records.js';
-import { MAINTENANCE_ADMITTED } from '../runtime/knowledge-work-operations.js';
 import {
   DEFAULT_IDEMPOTENCY_TTL_MS,
   defineOwnerStorageOperations,

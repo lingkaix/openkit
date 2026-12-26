@@ -1,15 +1,15 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
-import type { NameNewThread } from '../llm/title-generation.js';
-import { OperationError } from '../operation-error.js';
 import {
   findWorkerMessage,
   giveToWorker,
   type WorkerMessage,
-} from '../runtime/conversation-turns.js';
-import type { TurnAdmission } from '../runtime/turn-admission.js';
-import { workerInputId } from '../runtime/turn-command-operations.js';
-import { getTurn } from '../runtime/work-history.js';
-import { projectProductTurn } from '../turn-error-presentation.js';
+} from '../history/conversation-turns.js';
+import { workerInputId } from '../history/turn-command-operations.js';
+import { getTurn } from '../history/work-history.js';
+import type { NameNewThread } from '../llm/title-generation.js';
+import { OperationError } from '../operation-error.js';
+import type { TurnAdmission } from '../turns/turn-admission.js';
+import { projectProductTurn } from '../turns/turn-error-presentation.js';
 import type { CheckedMessage } from './message-files.js';
 import { conditionsOf, contentOf, type PersonMessage } from './person-message.js';
 import { agentOfWorkspaceWorker, isThreadWorker } from './targets.js';

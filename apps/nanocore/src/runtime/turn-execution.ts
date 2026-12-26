@@ -1,6 +1,11 @@
 import type { TurnStartWait, WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
-import { WAITING_TURN_LIMIT } from '../storage/scheduler-storage-ops.js';
-import type { SteerCommand, SteerReport, SteerResult, SteerText } from './turn-steer-operations.js';
+import type {
+  SteerCommand,
+  SteerReport,
+  SteerResult,
+  SteerText,
+} from '../turns/turn-steer-operations.js';
+import { WAITING_TURN_LIMIT } from './scheduler-storage-ops.js';
 
 /** A Turn that History has stored as queued, and that names everything needed to find the rest. */
 export interface AdmittedTurn {

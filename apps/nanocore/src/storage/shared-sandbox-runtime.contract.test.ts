@@ -20,9 +20,14 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  listOpenExecutionSandboxesOffMain,
+  readLiveTurnSandboxDrainOffMain,
+} from '../runtime/execution-turn-storage-ops.js';
+import {
   SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
   SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE,
 } from '../runtime/sandbox-sharing-admission.js';
+import { readWorkerStorageBindingsByRefsOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import {
   type Core,
   copyRoot,
@@ -61,12 +66,7 @@ import {
 } from '../test-support/worker-secret.js';
 import { useTool } from '../test-support/worker-tools.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import {
-  listOpenExecutionSandboxesOffMain,
-  readLiveTurnSandboxDrainOffMain,
-} from './execution-turn-storage-ops.js';
 import { serverStoragePath } from './fs-layout.js';
-import { readWorkerStorageBindingsByRefsOffMain } from './worker-storage-binding-storage-ops.js';
 
 const PI_AGENT = 'agent_pi';
 const MULTI_HARNESS_REPORT = {

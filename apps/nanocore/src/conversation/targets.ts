@@ -10,11 +10,11 @@ import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { resolveDefaultAgentId } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import type { ConversationPlace } from '../history/conversation-turn-operations.js';
+import { KNOWLEDGE_MANAGER_AGENT_ID } from '../history/core-run-turns.js';
 import { selectRoleModel } from '../internal-agents/assistant-answer.js';
 import { type ResolvedLogicalModel, resolveTranscriptionRoute } from '../llm/logical-models.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import type { ConversationPlace } from '../runtime/conversation-turn-operations.js';
-import { KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
 import { STEER_REFUSALS, type TurnExecution } from '../runtime/turn-execution.js';
 import { ASSISTANT_ROLE_ID, ASSISTANT_TARGET_REF } from './assistant-reply.js';
 

@@ -7,6 +7,7 @@ import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Actor } from '../auth/identity.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
 import { createKnowledgeRetrievalOperations } from '../knowledge/knowledge-retrieval.js';
 import { createKnowledgeUpkeepOperations } from '../knowledge/knowledge-upkeep.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
@@ -20,13 +21,12 @@ import {
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { exportWorkspaceOffMain } from '../workspace/export-service.js';
-import { archiveWorkspaceOffMain } from '../workspace-lifecycle-service.js';
-import { createWorkspaceOffMain } from '../workspace-provisioning.js';
+import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
+import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
   restoreWorkspaceBackupOffMain,
-} from '../workspace-snapshot-service.js';
-import { FileStorageAdmission } from './artifacts/file-admission.js';
+} from '../workspace/workspace-snapshot-service.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { shutdownFileWorker } from './file-worker-client.js';

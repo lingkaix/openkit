@@ -2,10 +2,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { resolve } from 'node:path';
 import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
 import { OperationError } from '../operation-error-core.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { isServerUserProhibitionStatement } from './default-policy.js';
+import type { AuthorityDataRoot } from './operation-authorizer.js';
 import {
   listServerPermissionDecisionsOffMain,
   type PolicyWriteEffect,

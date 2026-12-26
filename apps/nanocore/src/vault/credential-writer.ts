@@ -5,10 +5,7 @@ import {
   StaticProviderAccessShapeSchema,
 } from '@openkit/config-schema';
 import { OperationError } from '../operation-error.js';
-import {
-  type VaultReferenceRecord,
-  vaultCredentialWriterOf,
-} from '../storage/vault-native-codecs.js';
+import { type VaultReferenceRecord, vaultCredentialWriterOf } from './vault-native-codecs.js';
 
 /**
  * Refuses a Core-side material rotation while a Gateway placement holds the refresh family.

@@ -1,16 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { createGate, respondGate } from '../runtime/gate.js';
-import { changeThread, openThread } from '../runtime/thread-commands.js';
+import { createGate, respondGate } from '../history/gate.js';
+import { changeThread, openThread } from '../history/thread-commands.js';
 import {
   getThread,
   getTurn,
   listThreads,
   listThreadTurns,
   workspaceHistory,
-} from '../runtime/work-history.js';
-import { cancelTurn, createTurn, endTurn, updateThread } from '../runtime/work-history-writes.js';
+} from '../history/work-history.js';
+import { cancelTurn, createTurn, endTurn, updateThread } from '../history/work-history-writes.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';

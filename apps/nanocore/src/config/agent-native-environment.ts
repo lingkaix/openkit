@@ -11,18 +11,18 @@ import {
 import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import type { Actor } from '../auth/identity.js';
+import { mayUseThread } from '../history/thread-access.js';
+import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
+import { readWorkerImageEnvironmentOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
+import { pageBytesContainCredentialPattern } from '../knowledge/credential-review.js';
+import { OperationError } from '../operation-error.js';
 import {
   authorizedWorkspaceSet,
   DeploymentAdminRequiredError,
   requireCurrentDeploymentAdmin,
-} from '../auth/operation-authorizer.js';
-import { pageBytesContainCredentialPattern } from '../knowledge/credential-review.js';
-import { OperationError } from '../operation-error.js';
+} from '../policy/operation-authorizer.js';
 import { resolveNativeEnvironment } from '../runtime/native-environment.js';
-import { mayUseThread } from '../runtime/thread-access.js';
-import { getThreadAudience, workspaceHistory } from '../runtime/work-history.js';
 import { commandInputHash } from '../storage/control-store-input.js';
-import { readWorkerImageEnvironmentOffMain } from '../storage/nanohost-desired-objects-storage-ops.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import type { RuntimeConfigManager } from './runtime-config.js';
 import {

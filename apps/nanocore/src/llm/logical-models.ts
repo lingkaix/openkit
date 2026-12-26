@@ -14,10 +14,6 @@ import {
 } from '@openkit/config-schema';
 import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '@openkit/protocol';
 import type { ProviderProfile } from '../config/providers-loader.js';
-import {
-  modelOutputReserveTokens,
-  UNSTATED_MODEL_OUTPUT_TOKENS,
-} from '../context/model-request-admission.js';
 import { type LocalBackendId, probeLocalSupply } from '../local-ai/supply.js';
 import {
   gatewayCapabilitiesForProfile,
@@ -25,6 +21,10 @@ import {
   providerRequiresCredentials,
 } from '../providers/profile-capabilities.js';
 import type { ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
+import {
+  modelOutputReserveTokens,
+  UNSTATED_MODEL_OUTPUT_TOKENS,
+} from './model-request-admission.js';
 import type { ProviderSubscriptionAccountManager } from './provider-subscription-accounts.js';
 import { expandShippedTierRoutes, type ShippedTierExpansion } from './shipped-tier-expansion.js';
 

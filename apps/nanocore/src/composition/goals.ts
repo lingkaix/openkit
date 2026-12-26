@@ -1,15 +1,15 @@
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import { createGoalOperationImplementations } from '../goal-operation-implementations.js';
+import { goalOperations } from '../goals/goal-commands.js';
+import { createGoalCoordinator } from '../goals/goal-coordinator.js';
+import { COMPLETION_ACCEPTANCE, PLAN_APPROVAL } from '../goals/goal-decisions.js';
+import { createGoalOperationImplementations } from '../goals/goal-operation-implementations.js';
+import { onThreadSettled } from '../history/gate-delivery.js';
+import type { CommandIntentCheck } from '../history/pending-request-operations.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
-import { createGoalCoordinator } from '../internal-agents/goal-coordinator.js';
-import type { CommandIntentCheck } from '../pending-request-operations.js';
-import { onThreadSettled } from '../runtime/gate-delivery.js';
-import { goalOperations } from '../runtime/goal-commands.js';
-import { COMPLETION_ACCEPTANCE, PLAN_APPROVAL } from '../runtime/goal-decisions.js';
-import type { TurnAdmission } from '../runtime/turn-admission.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import type { TurnAdmission } from '../turns/turn-admission.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
 

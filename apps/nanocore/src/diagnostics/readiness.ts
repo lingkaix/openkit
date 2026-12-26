@@ -6,11 +6,11 @@ import type {
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
 import type { AppUpdateHostTransport } from '../app-update/host-transport.js';
 import type { CoreMode } from '../config/mode.js';
-import { OperationError } from '../operation-error.js';
 import {
   type NanoHostRuntimeTargetReadResult,
   readConfiguredNanoHostRuntimeTargetStatusAsync,
-} from '../runtime/nanohost-runtime-target-status.js';
+} from '../hosts/nanohost-runtime-target-status.js';
+import { OperationError } from '../operation-error.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 
 /** Live ports needed to project independent operational readiness dimensions off Main. */

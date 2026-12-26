@@ -26,7 +26,7 @@ export const PRIMITIVE_OWNERS = {
   'canonical-json': ['packages/protocol/src/common/canonical-json.ts'],
   'digest-framing': ['packages/protocol/src/digest.ts'],
   'workspace-access-denial': ['apps/nanocore/src/operation-error.ts'],
-  'sandbox-delete-effect': ['apps/nanocore/src/runtime/nanohost-effect-identity.ts'],
+  'sandbox-delete-effect': ['apps/nanocore/src/hosts/nanohost-effect-identity.ts'],
 };
 
 export const BLOCKING = ['D1', 'D2'];
