@@ -22,6 +22,7 @@ import {
   CORE_AGENT_NAMES,
   conversationAnswerId,
   conversationMessageId,
+  KNOWLEDGE_MANAGER_AGENT_ID,
   SERVER_STOPPED,
 } from '../runtime/core-run-turns.js';
 import type { TurnMetadata } from '../runtime/history-records.js';
@@ -33,9 +34,8 @@ import {
   type WorkspaceHistoryScope,
   workspaceHistory,
 } from '../runtime/work-history.js';
-import { endTurn, recordTurn } from '../runtime/work-history-writes.js';
+import { endTurn } from '../runtime/work-history-writes.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
-import type { StoredKnowledgeMaintenance } from '../storage/retained-work-metadata-v1.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { redactInternalAgentText } from './redaction.js';
 
@@ -60,8 +60,6 @@ export type AssistantOutcome =
       readonly text: string;
       /** What a maintenance run did to a notebook. Its text is the summary of that. */
       readonly maintenance?: MaintenanceOutcome;
-      /** Core-private Knowledge maintenance frontier and waiting-tell state recorded on completion. */
-      readonly knowledgeMaintenance?: StoredKnowledgeMaintenance;
       /** Work that the person has to confirm. The answer and this question are one write. */
       readonly proposal?: ProposedHandoff | null;
     }
@@ -167,6 +165,9 @@ export type AssistantTurns = ReturnType<typeof createAssistantTurns>;
 export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
   const runs = new Map<string, { readonly stop: Stop; readonly ended: Promise<void> }>();
 
+  type RecoverMaintenance = (turn: TurnMetadata) => Promise<MaintenanceOutcome | null>;
+  let recoverMaintenance: RecoverMaintenance | undefined;
+
   /** Ends a Turn, unless something else did it first. */
   async function end(
     turn: TurnMetadata,
@@ -175,6 +176,20 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     status: 'failed' | 'interrupted' | 'cancelled'
   ): Promise<void> {
     const history: HistoryScope = { dataRoot, owner: turn.owner, caller: CORE_CALLER };
+    // Maintenance writes the notebook before it ends its Turn. A stop cannot undo that write.
+    if (status !== 'failed' && turn.agentId === KNOWLEDGE_MANAGER_AGENT_ID && recoverMaintenance) {
+      try {
+        const current = turn.internalExecution?.knowledge
+          ? turn
+          : await getTurnMetadata(history, turn.id);
+        if (current.internalExecution?.knowledge?.purpose === 'maintenance') {
+          const maintenance = await recoverMaintenance(current);
+          if (maintenance) outcome = { kind: 'answered', maintenance, text: maintenance.summary };
+        }
+      } catch (error) {
+        logRedactedErrorCause('knowledge_maintenance_recovery_failed', error, { turnId: turn.id });
+      }
+    }
     const at = new Date().toISOString();
     const base = {
       owner: turn.owner,
@@ -206,7 +221,6 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     /** Ends the Turn with an answer. A question that cannot be asked leaves no answer either. */
     const answered = async ({
       maintenance,
-      knowledgeMaintenance,
       proposal,
       text,
     }: Extract<AssistantOutcome, { kind: 'answered' }>): Promise<Extract<
@@ -214,9 +228,6 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       { kind: 'refused' }
     > | null> => {
       const id = conversationAnswerId(turn.id);
-      if (knowledgeMaintenance) {
-        await recordTurn(history, turn.id, { knowledgeMaintenance });
-      }
       const storedMaintenance = maintenance
         ? RetainedKnowledgeMaintenanceOutcomeSchema.parse(maintenance)
         : undefined;
@@ -316,8 +327,7 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
             explanation: `${role.name} was interrupted because the server stopped.`,
           }
         : null;
-    // A stop that arrives after the answer was complete still counts: nothing was published yet. What
-    // was passed on had its effect, so its Turn says that.
+    // A handoff has already taken effect. For a stopped maintenance run, end checks the notebook.
     await (stopped && outcome.kind !== 'passed-on'
       ? end(input.turn, role.name, { kind: 'refused', ...stopped }, stop.as)
       : end(input.turn, role.name, outcome, 'failed'));
@@ -371,6 +381,9 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
   }
 
   return {
+    bindMaintenanceRecovery: (recover: RecoverMaintenance) => {
+      recoverMaintenance = recover;
+    },
     start,
     /**
      * Accepts a message, waits up to `BOUNDED_TURN_WAIT_MS` for its answer, and returns the Turn as

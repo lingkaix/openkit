@@ -1,5 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
@@ -8,21 +10,25 @@ import {
   type Core,
   copyRoot,
   disposeCores,
+  fixtureRoot,
   ok,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import {
+  lastToolResult,
   type ModelProvider,
   startModelProvider,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
+import { page } from '../test-support/workspace-content.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let seed: string;
 let provider: ModelProvider;
 let core: Core;
+let bin: string;
 const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
 beforeAll(async () => {
   team = await seedTeam();
@@ -33,7 +39,33 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
   team = { ...team, dataRoot: await copyRoot(seed) };
-  core = await start();
+  // Pause Git while it names the Proposal revision. The notebook already stored the Proposal.
+  bin = await fixtureRoot();
+  await writeFile(
+    join(bin, 'git'),
+    `#!/bin/sh
+bin=\${PATH%%:*}
+export PATH=\${PATH#*:}
+case "$*" in
+  *"update-ref refs/proposals/"*)
+    : > "$bin/ready"
+    i=0
+    while [ ! -e "$bin/release" ] && [ "$i" -lt 400 ]; do sleep 0.05; i=$((i+1)); done
+    git "$@" || exit 1
+    : > "$bin/synced"
+    exit 0
+    ;;
+esac
+exec git "$@"
+`,
+    { mode: 0o755 }
+  );
+  core = await startCore({
+    dataRoot: team.dataRoot,
+    mode: 'server',
+    identified: true,
+    env: { PATH: `${bin}:${process.env.PATH}` },
+  });
 });
 afterAll(async () => {
   await disposeCores();
@@ -73,6 +105,13 @@ function workspaceDatabase() {
   );
 }
 
+async function latestRun() {
+  const threads = ok(await call('thread.list', {})).items;
+  const threadId = threads.find((t: { name: string }) => t.name === 'Knowledge maintenance').id;
+  const { turnId } = ok(await call('thread.items', { threadId })).items.at(-1);
+  return { threadId, turnId };
+}
+
 // Only the injected write fails. Remove the fault before Core opens the database again.
 async function refuseWrite(trigger: string, requestId: string) {
   const database = workspaceDatabase();
@@ -109,7 +148,7 @@ it('does not pass an oversized Turn without its Audit after restart (A-KNW-14)',
   const result = ok(await learn());
   const audit = ok(await call('audit.workspace-list', { limit: 100 })).auditEvents;
   expect(audit).toContainEqual(
-    expect.objectContaining({ action: 'knowledge.maintenance.skip', resource: 'turn:' + large })
+    expect.objectContaining({ action: 'knowledge.maintenance.skip', resource: `turn:${large}` })
   );
   expect(ok(refused).outcome).toBe('failed');
   expect(result.outcome).toBe('no-change');
@@ -118,4 +157,183 @@ it('does not pass an oversized Turn without its Audit after restart (A-KNW-14)',
   expect(ok(await call('thread.items', { threadId: result.threadId })).items).toContainEqual(
     expect.objectContaining({ summary: expect.stringContaining(large) })
   );
+});
+
+function proposeHours() {
+  const content = page('Hours', 'Closes at eight.', {
+    kind: 'workspace',
+    workspaceId: team.workspaceId,
+  });
+  provider.answer = (request) =>
+    lastToolResult(request) === undefined
+      ? {
+          toolCalls: [
+            {
+              name: 'knowledge_notebook_edit',
+              arguments: { changes: [{ path: 'hours.md', content }] },
+            },
+          ],
+        }
+      : submit;
+}
+
+// Git runs after the durable Proposal write. Hold off the next database write until Core stops.
+async function storeProposal(requestId: string) {
+  proposeHours();
+  const request = learn(requestId).catch(() => null);
+  await expect.poll(() => existsSync(join(bin, 'ready')), { timeout: 20000 }).toBe(true);
+  return {
+    async crash() {
+      const lock = workspaceDatabase();
+      try {
+        lock.exec('BEGIN IMMEDIATE');
+        await writeFile(join(bin, 'release'), '');
+        await expect
+          .poll(() => existsSync(join(bin, 'synced')), { interval: 10, timeout: 10000 })
+          .toBe(true);
+        await core.kill();
+        await request;
+      } finally {
+        lock.close();
+      }
+    },
+  };
+}
+
+it('reconciles a stored Proposal after a stop before completion and still learns the next message (A-KNW-14)', async () => {
+  const first = await say('The harbour closes at eight.');
+  const requestId = randomUUID();
+  const interrupted = await storeProposal(requestId);
+  const run = await latestRun();
+  const next = await say('Closed on Sunday.');
+  await interrupted.crash();
+  const config = join(team.dataRoot, 'workspaces', team.workspaceId, 'config', 'workspace.jsonc');
+  const workspace = JSON.parse(await readFile(config, 'utf8'));
+  workspace.workspace.knowledgeMaintenance = {
+    enabled: false,
+    schedule: { enabled: true },
+    reviewRequiredPageIds: [],
+  };
+  await writeFile(config, JSON.stringify(workspace));
+  const inputs: string[] = [];
+  provider.answer = (request) => {
+    inputs.push(JSON.stringify(request.body.messages));
+    return submit;
+  };
+  core = await start();
+  await expect
+    .poll(
+      async () => {
+        const { items } = ok(await call('thread.items', { threadId: run.threadId }));
+        return items
+          .filter(
+            (item: { knowledgeMaintenanceResult?: object }) => item.knowledgeMaintenanceResult
+          )
+          .map(
+            (item: { knowledgeMaintenanceResult: { outcome: string } }) =>
+              item.knowledgeMaintenanceResult.outcome
+          );
+      },
+      { timeout: 30000 }
+    )
+    .toEqual(['review-required', 'no-change']);
+  const original = ok(await learn(requestId));
+  expect(original.outcome).toBe('review-required');
+  expect(original.summary).toContain(original.proposalId);
+  expect(inputs.some((text) => text.includes(next))).toBe(true);
+  expect(inputs.some((text) => text.includes(first))).toBe(false);
+});
+
+it('a stop before hand-in leaves the message for another run, a stop after a stored Proposal completes it (A-KNW-14)', async () => {
+  const first = await say('The harbour closes at eight.');
+  provider.answer = () => ({ text: 'Reviewing.', hold: true });
+  const before = learn();
+  await expect.poll(provider.waiting, { timeout: 20000 }).toBe(1);
+  const paused = await latestRun();
+  expect(ok(await call('turn.interrupt', paused)).status).toBe('interrupted');
+  expect(ok(await before).outcome).toBe('failed');
+  provider.requests.length = 0;
+  proposeHours();
+  const after = learn();
+  try {
+    await expect.poll(() => existsSync(join(bin, 'ready')), { timeout: 20000 }).toBe(true);
+    const stored = await latestRun();
+    const stop = call('turn.interrupt', stored);
+    await expect
+      .poll(
+        async () =>
+          ok(await call('audit.workspace-list', { limit: 50 })).auditEvents.filter(
+            (e: { action: string }) => e.action === 'turn.interrupt'
+          ).length
+      )
+      .toBe(2);
+    await writeFile(join(bin, 'release'), '');
+    expect(ok(await stop).status).toBe('completed');
+    const result = ok(await after);
+    expect(result.outcome).toBe('review-required');
+    expect(result.summary).toContain(result.proposalId);
+    expect(result.summary).toMatch(/before the run stopped/);
+    expect(provider.requests.some((r) => JSON.stringify(r.body.messages).includes(first))).toBe(
+      true
+    );
+    const inputs: string[] = [];
+    provider.answer = (r) => {
+      inputs.push(JSON.stringify(r.body.messages));
+      return submit;
+    };
+    ok(await learn());
+    expect(inputs.some((text) => text.includes(first))).toBe(false);
+  } finally {
+    await writeFile(join(bin, 'release'), '');
+    await after;
+  }
+});
+
+it('an unreadable Proposal interrupts only its own recovery and leaves its messages for another run (A-KNW-14)', async () => {
+  const first = await say('The harbour closes at eight.');
+  const { id: threadId } = ok(
+    await call('thread.create', { name: 'Question', visibility: 'workspace' })
+  );
+  provider.answer = () => ({ text: 'Reading.', hold: true });
+  const question = call('conversation.submit', {
+    threadId,
+    input: 'What time is high tide?',
+    targetRef: 'internal-role:knowledge-manager',
+  }).catch(() => null);
+  await expect.poll(provider.waiting, { timeout: 20000 }).toBe(1);
+  const { turnId } = ok(await call('thread.items', { threadId })).items.at(-1);
+  const interrupted = await storeProposal(randomUUID());
+  const run = await latestRun();
+  await interrupted.crash();
+  await question;
+  const database = workspaceDatabase();
+  const actor = database.prepare('SELECT actor_json FROM notebook_proposals').pluck().get();
+  // As in the damaged Proposal fixture, put the trigger back before Core sees the database.
+  const changeActor = database.transaction((value: unknown) => {
+    const trigger = database
+      .prepare(
+        "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='notebook_proposals_no_update'"
+      )
+      .pluck()
+      .get() as string;
+    database.exec('DROP TRIGGER notebook_proposals_no_update');
+    database.prepare('UPDATE notebook_proposals SET actor_json=?').run(value);
+    database.exec(trigger);
+  });
+  try {
+    changeActor('{}');
+    core = await start();
+    for (const ids of [run, { threadId, turnId }])
+      expect(ok(await call('turn.read', ids)).status).toBe('interrupted');
+  } finally {
+    changeActor(actor);
+    database.close();
+  }
+  let received = false;
+  provider.answer = (r) => {
+    received ||= JSON.stringify(r.body.messages).includes(first);
+    return submit;
+  };
+  expect(ok(await learn()).outcome).toBe('no-change');
+  expect(received).toBe(true);
 });

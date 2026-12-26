@@ -5,6 +5,7 @@ import { createDailyKnowledgeMaintenance } from '../knowledge/daily-maintenance.
 import {
   createKnowledgeMaintenanceOperations,
   createNotebookMaintenance,
+  recoverKnowledgeMaintenance,
 } from '../knowledge/knowledge-maintenance.js';
 import { registerKnowledgePackageRoutesOffMain } from '../knowledge/knowledge-package-service.js';
 import { createKnowledgeQuestionOperations } from '../knowledge/knowledge-questions.js';
@@ -42,6 +43,7 @@ export function createKnowledgeModule(
     dataRoot: services.dataRoot,
     runtimeConfig: services.runtimeConfig,
   });
+  turns.bindMaintenanceRecovery((turn) => recoverKnowledgeMaintenance(services.dataRoot, turn));
   const maintain = createNotebookMaintenance(services, gateway, turns);
   const daily = createDailyKnowledgeMaintenance(services, gateway);
   const workspaceAttention = createKnowledgeReviewAttentionSource(services.dataRoot);

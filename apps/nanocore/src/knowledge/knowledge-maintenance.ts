@@ -41,6 +41,7 @@ import {
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { conversationAnswerId, KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
+import type { TurnMetadata } from '../runtime/history-records.js';
 import {
   type LearningBatchResult,
   type LearningTurnBatchItem,
@@ -68,9 +69,10 @@ import { type ContentOwner, contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { StoredKnowledgeMaintenance } from '../storage/retained-work-metadata-v1.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
+import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   type MaintenanceEffect,
+  userNotebookStorageOperations,
   workspaceNotebookStorageOperations,
 } from '../storage-operations/knowledge.js';
 import {
@@ -99,6 +101,7 @@ import {
 } from './notebook-pages.js';
 import type { RevisingProposalContext } from './notebook-rebase.js';
 import { resolveRegisteredKnowledgeSourceReference } from './okf.js';
+import { readServerMaintenanceEffect } from './server-knowledge-service.js';
 import {
   ensureWorkspaceKnowledgeInitialized,
   type MaintainedNotebookEdit,
@@ -931,30 +934,15 @@ export function createNotebookMaintenance(
     const effect = await home.effect(maintenanceEffectRequestId(turnId));
     const why = turn.error?.message ?? 'The run ended without a result.';
     const ids = { threadId: turn.threadId, turnId };
-    if (effect.notebookRevision)
-      return {
-        ...ids,
-        outcome: 'published',
-        notebookRevision: effect.notebookRevision,
-        summary: `The notebook was changed before the run stopped. ${why}`,
-      };
-    // The notebook that is current now says nothing about this run.
-    const { baseRevision: notebookRevision } = effect;
+    const committed = committedResult(ids, effect);
+    if (committed) return committed;
+    const notebookRevision = effect.baseRevision;
     if (!notebookRevision)
       throw new OperationError(
         'recovery_required',
         'It is not known which notebook this request met. Inspect its Turn before a new request.',
         409
       );
-    if (effect.proposalId)
-      return {
-        ...ids,
-        outcome: 'review-required',
-        notebookRevision,
-        proposalId: effect.proposalId,
-        ...(effect.versionNumber ? { versionNumber: effect.versionNumber } : {}),
-        summary: `A Proposal was kept before the run stopped. ${why}`,
-      };
     return {
       ...ids,
       outcome: 'failed',
@@ -1172,3 +1160,55 @@ function refusalOf({ mapError }: MaintainedNotebook, error: unknown): AssistantR
 }
 
 /** An interrupted request can have a committed effect. Only the notebook can prove it. */
+
+function committedResult(
+  ids: { threadId: string; turnId: string },
+  effect: MaintenanceEffect
+): MaintenanceOutcome | null {
+  if (effect.notebookRevision)
+    return {
+      ...ids,
+      outcome: 'published',
+      notebookRevision: effect.notebookRevision,
+      summary: `Revision ${effect.notebookRevision} was published before the run stopped.`,
+    };
+  const notebookRevision = effect.baseRevision;
+  if (notebookRevision && effect.proposalId)
+    return {
+      ...ids,
+      outcome: 'review-required',
+      notebookRevision,
+      proposalId: effect.proposalId,
+      ...(effect.versionNumber ? { versionNumber: effect.versionNumber } : {}),
+      summary: `Proposal ${effect.proposalId} was stored before the run stopped.`,
+    };
+  return null;
+}
+
+/** The stopped Turn already carries the exact selection. Only a stored change earns completion. */
+export async function recoverKnowledgeMaintenance(dataRoot: string, turn: TurnMetadata) {
+  const scope = turn.internalExecution?.knowledge?.ownerScope;
+  if (!scope) return null;
+  const client = getCoreStorageClient(dataRoot);
+  const caller = CORE_CALLER;
+  const requestId = maintenanceEffectRequestId(turn.id);
+  const effect =
+    scope.kind === 'workspace'
+      ? await client.read(
+          await workspaceTarget(dataRoot, scope.workspaceId, { access: 'read' }),
+          workspaceNotebookStorageOperations.ops.maintenanceEffect,
+          { workspaceId: scope.workspaceId, caller, requestId }
+        )
+      : scope.kind === 'user'
+        ? await client.read(
+            userTarget(dataRoot, scope.userId),
+            userNotebookStorageOperations.ops.maintenanceEffect,
+            {
+              userId: scope.userId,
+              caller: { kind: 'user', userId: scope.userId, isDeploymentAdministrator: false },
+              requestId,
+            }
+          )
+        : await readServerMaintenanceEffect({ dataRoot, caller }, requestId);
+  return committedResult({ threadId: turn.threadId, turnId: turn.id }, effect);
+}
