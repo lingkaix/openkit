@@ -265,7 +265,7 @@ describe('a backup of the whole deployment', () => {
       const target = await workCopy();
       const file = join(target.backupRoot, path);
       await (how === 'changed' ? appendFile(file, 'x') : unlink(file));
-      const { code, output } = await restore(target);
+      const { code, output } = await restore({ ...target, replaces: 'none' });
       expect(code, `${path}: ${output}`).not.toBe(0);
       expect(await filesIn(target.dataRoot)).toEqual([]);
       // The refusal does not stand in the way of an intact backup.
@@ -644,7 +644,11 @@ describe('a backup of the whole deployment', () => {
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
     const emptyTarget = join(dirname(postUseBackupCopy), 'restored-missing-sk');
-    const refused = await restore({ backupRoot: postUseBackupCopy, dataRoot: emptyTarget });
+    const refused = await restore({
+      backupRoot: postUseBackupCopy,
+      dataRoot: emptyTarget,
+      replaces: 'none',
+    });
     expect(refused.code, refused.output).not.toBe(0);
     expect(refused.output).toContain('server/knowledge/knowledge.sqlite');
     expect(refused.output).not.toContain('server/db/core.sqlite');
@@ -694,7 +698,7 @@ describe('a backup of the whole deployment', () => {
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
     const manifestBefore = await readFile(manifestPath);
 
-    const refused = await restore(target);
+    const refused = await restore({ ...target, replaces: 'none' });
     expect(refused.code, refused.output).not.toBe(0);
     expect(refused.output).toContain(
       'This backup was made by a different version of OpenKit and this version cannot restore it.'

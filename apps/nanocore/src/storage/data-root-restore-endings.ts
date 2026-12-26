@@ -694,7 +694,7 @@ async function restrictDeletedWorkspacePolicyInStagedConfig(
 }
 
 function passwordBackupNotice(backupCreatedAt: string): string {
-  return `Core database endings were not compared: passwords are those of ${backupCreatedAt}; whoever changed theirs after it signs in with the old password and changes it again. For a password that leaked, keep the server closed to others, start it, and disable the person with an administrator Token from openkit-operator admin recover-access (user.disable accepts an administrator Token). Nobody can enable a disabled person again.`;
+  return `Core database endings were not compared: passwords are those of ${backupCreatedAt}; whoever changed theirs after it signs in with the old password and changes it again. For a password that leaked, keep the server closed to others, run openkit-operator admin recover-access to restore an active server-admin Token for an administrator, start Core, sign in as that administrator, and disable the affected person with user.disable. Nobody can enable a disabled person again.`;
 }
 
 function credentialsTemporaryWarning(backupCreatedAt: string): string {
@@ -897,8 +897,8 @@ export async function reconcileStagedRestoreEndings(input: {
     }
   }
 
-  // Note: workspace "channels": "off" and wenv-release-record-install-1221 server_settings keys
-  // are deferred until those rows land on dev, per design-restore-keeps-endings-1225.md.
+  // Workspace channel defaults and Worker image release settings are reconciled once those
+  // configuration keys exist in the active schema.
 
   const notices: string[] = [...input.replacesSource.notices];
   const acceptedBackupAccessOwners = [...unreadableOwners.keys()].sort(compareCodeUnits);

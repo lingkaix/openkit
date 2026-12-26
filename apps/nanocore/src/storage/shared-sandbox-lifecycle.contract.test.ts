@@ -35,6 +35,7 @@ import {
   copyRoot,
   disposeCores,
   ok,
+  openSession,
   runRestoreCommand,
   startCore,
 } from '../test-support/core-process.js';
@@ -2326,41 +2327,47 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       await restoredCore.call(
         'workspace.create',
         { name: 'Archive Clean Workspace' },
-        owner.session
+        restoredOwner.session
       )
     ).id as string;
     const cleanThreadId = ok(
       await restoredCore.call(
         'thread.create',
         { workspaceId: cleanWsId, name: 'Clean Active Thread', visibility: 'workspace' },
-        owner.session
+        restoredOwner.session
       )
     ).id as string;
     const cleanTurnReply = await restoredCore.call(
       'task.start',
       { workspaceId: cleanWsId, threadId: cleanThreadId, input: 'Active Turn before archive.' },
-      owner.session
+      restoredOwner.session
     );
     expect(cleanTurnReply.status, JSON.stringify(cleanTurnReply.body)).toBe(202);
     const cleanTurnId = ok(cleanTurnReply).turn.id as string;
     const blockedCleanArchive = await restoredCore.call(
       'workspace.archive',
       { workspaceId: cleanWsId },
-      owner.session
+      restoredOwner.session
     );
     expect(blockedCleanArchive.status).toBe(409);
     ok(
       await restoredCore.call(
         'turn.interrupt',
         { workspaceId: cleanWsId, threadId: cleanThreadId, turnId: cleanTurnId },
-        owner.session
+        restoredOwner.session
       )
     );
-    ok(await restoredCore.call('workspace.archive', { workspaceId: cleanWsId }, owner.session));
+    ok(
+      await restoredCore.call(
+        'workspace.archive',
+        { workspaceId: cleanWsId },
+        restoredOwner.session
+      )
+    );
     const afterArchive = await restoredCore.call(
       'thread.create',
       { workspaceId: cleanWsId, name: 'Blocked after archive', visibility: 'workspace' },
-      owner.session
+      restoredOwner.session
     );
     expect(afterArchive.status).toBeGreaterThanOrEqual(400);
     await restoredCore.stop();

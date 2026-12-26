@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import fsSync from 'node:fs';
 import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
@@ -529,7 +529,7 @@ afterAll(async () => {
   await disposeCores();
 });
 
-describe('whole-deployment restore keeps access endings (restore-keeps-endings-1225)', () => {
+describe('whole-deployment restore preserves access endings', () => {
   it('completeness guard: every SQL table read by access evaluation is explicitly covered by restore reconciliation', async () => {
     const accessFiles = [
       'auth/identity-tx.ts',
@@ -988,7 +988,8 @@ describe('whole-deployment restore keeps access endings (restore-keeps-endings-1
       )
     ).toBe(true);
 
-    // Issue recovery admin Token with openkit-operator while Core is stopped.
+    // Issue recovery admin Token with openkit-operator while Core is stopped so the administrator
+    // regains active server-admin authority after A-FLT-74 ended all Tokens.
     const recoveryOutputPath = join(await fixtureRoot(), 'recovery-envelope.json');
     const recoveryExpiresAt = new Date(Date.now() + 3_600_000).toISOString();
     await runOpenKitOperatorCli(
@@ -1008,7 +1009,10 @@ describe('whole-deployment restore keeps access endings (restore-keeps-endings-1
       ],
       { write: () => undefined }
     );
-    const envelope = JSON.parse(await readFile(recoveryOutputPath, 'utf8')) as { token: string };
+    const envelope = JSON.parse(await readFile(recoveryOutputPath, 'utf8')) as {
+      token: string;
+    };
+    expect(envelope.token).toMatch(/^okt_/);
 
     const coreA = await startCore({ dataRoot: coreUnreadableRoot, mode: 'server' });
     try {
@@ -1023,17 +1027,24 @@ describe('whole-deployment restore keeps access endings (restore-keeps-endings-1
           )
         ).status
       ).toBe(401);
-      // Backup password still works on sign-in.
+      // Backup password still works on sign-in, and the recovery Token grants administrator authority
+      // to the administrator's signed-in session (and authenticates Token reads).
       expect((await signInWithPassword(coreA, seeded.team.owner.email, DEFAULT_PASSWORD)).ok).toBe(
         true
       );
-      // Recovery Token disables a user via public user.disable before anyone else acts.
+      expect((await coreA.call('workspace.list', {}, bearer(envelope.token))).status).toBe(200);
+      const adminSignInA = await signInWithPassword(
+        coreA,
+        seeded.team.administrator.email,
+        DEFAULT_PASSWORD
+      );
+      expect(adminSignInA.ok).toBe(true);
       const disabled = ok(
         await callBound(
           coreA,
           'user.disable',
           { targetUserId: seeded.team.member.userId },
-          bearer(envelope.token)
+          adminSignInA.ok ? adminSignInA.session : bearer(envelope.token)
         )
       );
       expect(disabled).toBeDefined();
