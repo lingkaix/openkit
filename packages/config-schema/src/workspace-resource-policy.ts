@@ -20,10 +20,11 @@ export const WorkspacePolicyDocumentSchema = PolicyDocumentV1Schema.superRefine(
   const boundaries = new Set<string>();
   const permissions: string[] = [];
   for (const [index, statement] of document.statements.entries()) {
-    const invalid = () =>
+    const invalid = (unavailableOperation = false) =>
       ctx.addIssue({
         code: 'custom',
         path: ['statements', index],
+        ...(unavailableOperation ? { params: { unavailableWorkspaceOperation: true } } : {}),
         message: 'Unsupported Workspace Policy scope, constraint or boundary.',
       });
     if (statement.kind !== 'permission' && statement.kind !== 'managed-boundary') {
@@ -61,10 +62,13 @@ export const WorkspacePolicyDocumentSchema = PolicyDocumentV1Schema.superRefine(
         !['ordinary', 'agent-process'].includes(statement.grant.kind) ||
         (statement.state === 'active' && !['allow', 'prohibit'].includes(statement.effect)) ||
         statement.scope.subjects.length !== 1 ||
-        statement.scope.subjects[0]?.kind !== 'human' ||
-        statement.scope.actions.some((action) => !ProductOperationSchema.safeParse(action).success)
+        statement.scope.subjects[0]?.kind !== 'human'
       )
         invalid();
+      else if (
+        statement.scope.actions.some((action) => !ProductOperationSchema.safeParse(action).success)
+      )
+        invalid(true);
       if (statement.state === 'active') permissions.push(key);
     }
   }
@@ -76,6 +80,11 @@ export const WorkspacePolicyDocumentSchema = PolicyDocumentV1Schema.superRefine(
         message: 'An active permission requires its managed boundary.',
       });
 });
+
+/** Identifies the catalog check among the issues of a Workspace document or configuration. */
+export function isUnavailableWorkspaceOperation(issue: z.ZodError['issues'][number]): boolean {
+  return issue.code === 'custom' && issue.params?.unavailableWorkspaceOperation === true;
+}
 
 /** Validates the activated Workspace subset without introducing another authored grammar. */
 export function parseWorkspacePolicyDocument(

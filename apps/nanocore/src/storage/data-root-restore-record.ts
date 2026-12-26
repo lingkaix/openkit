@@ -16,9 +16,18 @@ export class RestoreSourceUnreadableError extends Error {
   }
 }
 
+/** A newer writer can supply valid data that this release cannot interpret. */
+export function checkRestoreVersion(subject: string, version: unknown): void {
+  if (typeof version === 'number' && Number.isInteger(version) && version > RETAINED_FORMAT_VERSION)
+    throw new Error(
+      `${subject} uses a newer format. Use the release of the deployment being replaced.`
+    );
+}
+
 // The normal readers throw their original errors. Only the inspection of a named
 // replaced record can report its format as unreadable to the restore operator.
 export function restoreRecord(subject: string, version: unknown) {
+  checkRestoreVersion(subject, version);
   if (version !== RETAINED_FORMAT_VERSION)
     throw new RestoreSourceUnreadableError(`${subject}: unsupported record version`);
   return {

@@ -3,6 +3,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import {
   type CatalogTargetKey,
   checkWorkspacePolicyDocument,
+  isUnavailableWorkspaceOperation,
   OpenKitConfigSchema,
   parseWorkspacePolicyDocument,
   type ResourceCatalogDocument,
@@ -63,7 +64,7 @@ import { writeFileAtomic } from './atomic-file-write.js';
 import { pauseRestoredAutomations } from './automation-storage-ops.js';
 import type { StorageReadTx } from './control-store.js';
 import { DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
-import { RestoreSourceUnreadableError } from './data-root-restore-record.js';
+import { checkRestoreVersion, RestoreSourceUnreadableError } from './data-root-restore-record.js';
 import { settleRestoredSchedulerClaimsInTx } from './execution-turn-storage-ops.js';
 import {
   coreDbPath,
@@ -468,11 +469,45 @@ function parseStrictJsonc(text: string): unknown {
   return parsed;
 }
 
+function checkDocumentVersion(subject: string, document: unknown) {
+  if (document && typeof document === 'object' && 'schemaVersion' in document)
+    checkRestoreVersion(subject, document.schemaVersion);
+}
+
 async function readReplacedConfig(path: string, subject: string) {
   const stat = await restoreFileStat(path);
   if (!stat) throw new RestoreSourceUnreadableError(`${subject}: file is missing`);
   if (!stat.isFile()) throw new RestoreSourceUnreadableError(`${subject}: expected a regular file`);
-  return parseStrictJsonc(await readCanonicalTextFileAsync(path));
+  const raw = parseStrictJsonc(await readCanonicalTextFileAsync(path));
+  checkDocumentVersion(subject, raw);
+  return raw;
+}
+
+function checkReplacedConfig(
+  subject: string,
+  raw: unknown,
+  schema: typeof OpenKitConfigSchema | typeof WorkspaceConfigSchema
+) {
+  // A required feature can change the meaning of the rest of the document.
+  // Check each name independently, even when a sibling is malformed.
+  const features = (raw as { requiredFeatures?: unknown }).requiredFeatures;
+  if (Array.isArray(features)) {
+    const unavailable = features.filter(
+      (name) =>
+        typeof name === 'string' &&
+        name.length > 0 &&
+        !schema.shape.requiredFeatures.safeParse([name]).success
+    );
+    if (unavailable.length)
+      throw new Error(
+        `Required features unavailable in this release: ${JSON.stringify(unavailable)}`
+      );
+  }
+  const result = schema.safeParse(raw);
+  if (result.success) return;
+  if (result.error.issues.every(isUnavailableWorkspaceOperation))
+    throw new Error('Workspace Policy operation is unavailable in this release.');
+  throw new RestoreSourceUnreadableError(`${subject}: invalid configuration or policy schema`);
 }
 
 /** Reads and validates the replaced Server Policy together with its Core admission records. */
@@ -482,11 +517,9 @@ async function inspectReplacedServerPolicy(
 ): Promise<ValidatedServerPolicy> {
   const configPath = resolveDataRootPath(replacedPath, 'config', 'server.jsonc');
   const raw = await readReplacedConfig(configPath, 'config/server.jsonc');
-  if (!OpenKitConfigSchema.safeParse(raw).success)
-    throw new RestoreSourceUnreadableError(
-      'config/server.jsonc: invalid configuration or policy schema'
-    );
   const rawMediation = (raw as { policy?: { mediation?: unknown } }).policy?.mediation;
+  checkDocumentVersion('Server Policy', rawMediation);
+  checkReplacedConfig('config/server.jsonc', raw, OpenKitConfigSchema);
   if (rawMediation === undefined) {
     if (admissions.policyWriteEffect === 'unknown') {
       throw new RestoreSourceUnreadableError('last Server Policy write outcome is unknown');
@@ -529,12 +562,10 @@ async function inspectReplacedWorkspacePolicy(
     configPath,
     `Workspace ${workspaceId} config/workspace.jsonc`
   );
-  if (!WorkspaceConfigSchema.safeParse(raw).success)
-    throw new RestoreSourceUnreadableError(
-      `Workspace ${workspaceId} config: invalid configuration or policy schema`
-    );
   const rawMediation = (raw as { workspace?: { policy?: { mediation?: unknown } } }).workspace
     ?.policy?.mediation;
+  checkDocumentVersion('Workspace Policy', rawMediation);
+  checkReplacedConfig(`Workspace ${workspaceId} config`, raw, WorkspaceConfigSchema);
   if (rawMediation === undefined) {
     return { rawMediation: undefined, hasStatements: false };
   }

@@ -5,7 +5,7 @@
 ## Contents
 
 - **Configuration files:** `server.ts` (`server.jsonc`), `gateway.ts` (`gateway.jsonc`), `model-catalog.ts`, `provider.ts`, `agent.ts`, `internal-role.ts`, `workspace.ts` and `user.ts`. Some have parts in files of their own: `security.ts`, `knowledge-maintenance.ts`, `knowledge-mounts.ts`, `provider-access-shapes.ts`, `provider-subscription.ts`, `source-catalog.ts`.
-- **Policy:** `workspace-resource-policy.ts` has the permissions and restrictions that a Workspace or the server can state. Its Workspace validator also returns input errors directly for deployment restore. `product-policy.ts` states the access right of each operation.
+- **Policy:** `workspace-resource-policy.ts` has the permissions and restrictions that a Workspace or the server can state. Its Workspace validator identifies permissions that name an operation outside the current catalog so deployment restore can report that separately from invalid input. `product-policy.ts` states the access right of each operation.
 - **Catalog:** `resource-catalog.ts`, `mcp-catalog.ts`, `mcp-credentials.ts`, `action-declaration.ts`, and `tree-digest.ts`, the digest of a tree of files.
 - **The package of a Worker:** `agent-environment.ts` has the exact description of one start (the Agent Environment Package), and a reader for old ones. `session-workspace.ts` plans the directories, and `worker-credentials.ts` the files with secrets.
 - **Copies:** `workspace-export.ts`.
