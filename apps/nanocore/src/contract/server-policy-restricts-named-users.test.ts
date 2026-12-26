@@ -1559,7 +1559,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
           workspaceId,
           referenceId: loginRefId,
           audience: 'own-work',
-          workersMayHold: true,
+          workersMayHold: false,
         },
         member.session
       )

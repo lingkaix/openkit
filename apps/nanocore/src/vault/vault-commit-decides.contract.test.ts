@@ -156,9 +156,19 @@ const WRITES = {
   grantRevoke: 'revokeVaultGrantOffMain',
   grantNarrow: 'narrowVaultGrantOffMain',
   grantNarrowCommand: 'narrowVaultGrantCommandOffMain',
+  shareRevoke: 'revokeVaultShareOffMain',
 } as const;
 type VaultWrite = keyof typeof WRITES;
 const lostAnswer = () => new ControlStoreWorkerError('commit-unknown', 'unknown');
+
+/** Storage operation name of a deciding write. Share ending is required by the share contract. */
+function storageOp(write: VaultWrite): string {
+  const known = ops as Record<string, { readonly op: string } | undefined>;
+  const found = known[write]?.op;
+  if (found) return found;
+  if (write === 'shareRevoke') return 'vault.share.revoke';
+  throw new Error(`missing storage op ${write}`);
+}
 
 /** The answer of the next write of this kind is lost. Core can read afterwards whether it was made. */
 function loseStorageAnswer(write: VaultWrite, isMade: boolean): void {
@@ -166,7 +176,8 @@ function loseStorageAnswer(write: VaultWrite, isMade: boolean): void {
   const real = client.write.bind(client) as (...input: unknown[]) => Promise<never>;
   let isLost = false;
   vi.spyOn(client, 'write').mockImplementation(async (...input: unknown[]) => {
-    if (isLost || (input[1] as { readonly op: string }).op !== ops[write].op) return real(...input);
+    if (isLost || (input[1] as { readonly op: string }).op !== storageOp(write))
+      return real(...input);
     isLost = true;
     if (isMade) await real(...input);
     throw lostAnswer();
@@ -177,9 +188,12 @@ function loseStorageAnswer(write: VaultWrite, isMade: boolean): void {
 async function loseStorage(write: VaultWrite): Promise<void> {
   type Write = (...input: never[]) => Promise<unknown>;
   const name = WRITES[write];
-  const real = await vi.importActual<Record<typeof name, Write>>('./vault-storage.js');
-  const spies: Record<typeof name, unknown> = vaultStorage;
-  vi.mocked(spies[name] as Write).mockImplementationOnce(async (...input) => {
+  const real = await vi.importActual<Record<string, Write>>('./vault-storage.js');
+  const spies = vaultStorage as Record<string, unknown>;
+  const current = spies[name];
+  if (typeof current !== 'function' || typeof real[name] !== 'function')
+    throw new Error(`missing owner write ${name}`);
+  vi.mocked(current as Write).mockImplementationOnce(async (...input) => {
     await real[name](...input);
     throw lostAnswer();
   });
@@ -478,7 +492,7 @@ async function prepareChange(
             readonly referenceId: string;
             readonly workspaceId: string;
             readonly audience: 'own-work';
-            readonly workersMayHold: true;
+            readonly workersMayHold: false;
           },
           context: AdmittedOperationContext
         ) => Promise<{ readonly shareId: string }>;
@@ -489,7 +503,7 @@ async function prepareChange(
         referenceId: login,
         workspaceId,
         audience: 'own-work',
-        workersMayHold: true,
+        workersMayHold: false,
       },
       personal
     ));
@@ -545,7 +559,7 @@ async function prepareChange(
     'login-quarantine': () => vaultOps['vault.login-quarantine']({ referenceId: login }, personal),
     'login-release': () => vaultOps['vault.login-release']({ referenceId: login }, personal),
   };
-  return { change: async () => changes[operation]!(), target };
+  return { change: async () => changes[operation]!(), target, shareId };
 }
 
 /** What a change does with a secret. A change of a grant or of a login fence leaves every secret as it is. */
@@ -555,7 +569,7 @@ type Effect = 'creates' | 'replaces' | 'withdraws' | 'keeps';
  * transaction with an event of its own for a failure. An event in the transaction exists only when the
  * change does, so it also tells the end of a change that the caller does not know.
  */
-type Audited = 'after' | 'inside' | 'inside, failures after';
+type Audited = 'after' | 'inside' | 'inside, failures after' | 'paired';
 
 describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, audited: Audited]>([
   ['secret-create', 'referenceCreate', 'creates', 'after'],
@@ -568,7 +582,7 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
   ['provider-api-key-set again', 'referenceAdvance', 'replaces', 'after'],
   ['reference-rebind', 'referenceRebind', 'creates', 'after'],
   ['grant-issue', 'grantCreate', 'keeps', 'inside, failures after'],
-  ['grant-withdraw', 'grantRevoke', 'keeps', 'after'],
+  ['grant-withdraw', 'shareRevoke', 'keeps', 'paired'],
   ['login-quarantine', 'referenceLoginState', 'keeps', 'after'],
   ['login-release', 'referenceLoginState', 'keeps', 'after'],
   ['server-mcp-secret-create', 'referenceCreate', 'creates', 'inside, failures after'],
@@ -580,7 +594,7 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
 ])('%s', (operation, write, effect, audited) => {
   /** Runs the change and gives back what ended it, and what the Audit says about it. */
   const run = async (disturb: () => unknown) => {
-    const { change, target } = await prepareChange(operation);
+    const { change, target, shareId } = await prepareChange(operation);
     const before = await secrets();
     const old = new Set((await auditEvents()).map(({ id }) => id));
     await disturb();
@@ -596,6 +610,15 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
     for (const { action } of primaryEvents) expect(action).toBe(primaryAction);
     if (operation !== 'login-quarantine') expect(holderEvents).toEqual([]);
     else if (failure === null) expect(holderEvents).toMatchObject([{ outcome: 'succeeded' }]);
+    if (operation === 'grant-withdraw') {
+      expect(shareId).toEqual(expect.any(String));
+      expect(primaryEvents).toHaveLength(2);
+      const requestIds = new Set(primaryEvents.map(({ requestId }) => requestId));
+      expect(requestIds.size).toBe(1);
+      expect([...requestIds][0]).toEqual(expect.any(String));
+      for (const event of primaryEvents) expect(event.resource).toBe(`vault-share:${shareId}`);
+      expect(primaryEvents.some(({ outcome }) => outcome === 'unknown')).toBe(true);
+    }
     const recorded = primaryEvents.map(({ outcome }) => outcome).sort();
     return { target, before, failure, recorded };
   };
@@ -615,14 +638,16 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
     // The Server MCP operations ask for an inspection after every failure.
     if (!operation.startsWith('server-mcp-'))
       expect(failure).toMatchObject({ code: expect.not.stringContaining('recovery_required') });
-    expect(recorded).toEqual(audited === 'inside' ? [] : ['failed']);
+    expect(recorded).toEqual(
+      audited === 'inside' ? [] : audited === 'paired' ? ['failed', 'unknown'] : ['failed']
+    );
   };
 
   it('is made when Core reads it after a lost answer', () =>
     asAdministrator(async () => {
       const { before, target, failure, recorded } = await run(() => loseStorageAnswer(write, true));
       expect(failure).toBeNull();
-      expect(recorded).toEqual(['succeeded']);
+      expect(recorded).toEqual(audited === 'paired' ? ['succeeded', 'unknown'] : ['succeeded']);
       await expectMade(before, target);
     }));
 
@@ -648,6 +673,7 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
       // A grant is stored with its record in the Workspace. The person has a database of their own, and
       // it says that they got no answer.
       if (operation === 'grant-issue') expect(recorded).toEqual(['succeeded', 'unknown']);
+      else if (audited === 'paired') expect(recorded).toEqual(['unknown', 'unknown']);
       else expect(recorded).toEqual([audited === 'after' ? 'unknown' : 'succeeded']);
       // The commit also decides a use before the restart.
       await expectMade(before, target);
