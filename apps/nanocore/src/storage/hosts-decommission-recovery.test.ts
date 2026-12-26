@@ -47,6 +47,7 @@ interface Fixture {
   readonly makeOps: (overrides?: {
     readonly failFenceOnce?: boolean;
     readonly failAuditOnce?: boolean;
+    readonly beforeAudit?: () => Promise<void>;
   }) => ReturnType<typeof createNanoHostOperationImplementations>;
 }
 
@@ -144,6 +145,7 @@ function createSignoutFixture(): Fixture {
   const makeOps = (overrides?: {
     readonly failFenceOnce?: boolean;
     readonly failAuditOnce?: boolean;
+    readonly beforeAudit?: () => Promise<void>;
   }) => {
     let failFence = overrides?.failFenceOnce ?? false;
     let failAudit = overrides?.failAuditOnce ?? false;
@@ -178,6 +180,7 @@ function createSignoutFixture(): Fixture {
             failAudit = false;
             throw new Error('Injected decommission-audit failure after slot clear.');
           }
+          if (input.kind === 'decommission-audit') await overrides?.beforeAudit?.();
           const writer = await prepareNanoHostTransportWriter({ dataRoot });
           return writer.submit(input);
         },
@@ -372,4 +375,50 @@ describe('nanohost.decommission post-commit failure recovery (per-stage)', () =>
     expect(audits).toHaveLength(1);
     expect(audits[0]?.id).toBe(legacyEvent.id);
   });
+
+  it.each([
+    { order: 'the later sign-out first', firstWriter: 'later' },
+    { order: 'the earlier sign-out first', firstWriter: 'earlier' },
+  ])(
+    'keeps one Audit event for each of two sign-outs when Core writes $order',
+    async ({ firstWriter }) => {
+      const fixture = createSignoutFixture();
+      const startSignout = () => {
+        const reached = Promise.withResolvers<void>();
+        const released = Promise.withResolvers<void>();
+        const ops = fixture.makeOps({
+          beforeAudit: async () => {
+            reached.resolve();
+            await released.promise;
+          },
+        });
+        const done = ops['nanohost.decommission']({ hostId: fixture.identityId }, fixture.context);
+        const finish = async () => {
+          released.resolve();
+          await done;
+        };
+        return { waitsForAudit: Promise.race([reached.promise, done]), finish };
+      };
+
+      await enrollTwoSlots(fixture);
+      const earlier = startSignout();
+      await earlier.waitsForAudit;
+      await enrollTwoSlots(fixture);
+      const later = startSignout();
+      await later.waitsForAudit;
+      for (const signout of firstWriter === 'later' ? [later, earlier] : [earlier, later])
+        await signout.finish();
+
+      const signouts = async () =>
+        (await listServerAuditEvents(fixture.dataRoot, CORE_CALLER)).filter(
+          (event) => event.action === 'nanohost.transport.decommission'
+        );
+      expect(new Set((await signouts()).map((event) => event.id)).size).toBe(2);
+
+      await fixture
+        .makeOps()
+        ['nanohost.decommission']({ hostId: fixture.identityId }, fixture.context);
+      expect(await signouts()).toHaveLength(2);
+    }
+  );
 });

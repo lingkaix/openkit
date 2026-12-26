@@ -409,10 +409,13 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
     receipt: { mode: 'none' },
     handler: (ctx, payload: AuditRecordPayload) => {
       if (payload.deduplicate) {
+        // An event with a derived id (UUIDv5) stands for its own occurrence only. Earlier releases gave
+        // the event an allocated id (UUIDv7), so only such a one is found by its action and time.
         const existing = ctx.tx.get(
           `SELECT 1 FROM audit_events
            WHERE audit_event_id = ?
-              OR (action = ? AND resource = ? AND outcome = 'succeeded' AND created_at >= ?)
+              OR (substr(audit_event_id, 19, 1) = '7'
+                  AND action = ? AND resource = ? AND outcome = 'succeeded' AND created_at >= ?)
            LIMIT 1`,
           payload.event.id,
           payload.deduplicate.action,
@@ -545,8 +548,8 @@ export async function recordServerAuditEvent(
  * Records one standalone server audit event at most once for an idempotent sign-out or retry.
  *
  * Skips insertion atomically inside the Core write transaction when an event with the same
- * deterministic id or a prior succeeded event for the same action and resource since `since`
- * already exists.
+ * deterministic id exists, or a succeeded event with an allocated id of an earlier release for the
+ * same action and resource since `since`.
  */
 export async function recordServerAuditEventOnce(
   dataRoot: string,
