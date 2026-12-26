@@ -610,12 +610,35 @@ it('a setting refused for four runs loses no messages when the model recovers', 
   const thread = await createSharedConversation('Temporary model problem');
   const ids = [];
   for (let i = 0; i < 4; i++)
-    ids.push((await postHumanMessage(workspaceId, thread, 'Booking ' + i)).turnId);
+    ids.push((await postHumanMessage(workspaceId, thread, `Booking ${i}`)).turnId);
   provider.answer = () => ({ status: 400, message: 'Setting not supported.' });
   for (let i = 0; i < 4; i++) expect((await learn()).outcome).toBe('failed');
   let received: string[] = [];
   provider.answer = (request) => {
     received = (userJson(request).recentConversations ?? []).map(
+      ({ turnId }: { turnId: string }) => turnId
+    );
+    return finishLearning();
+  };
+  expect((await learn()).outcome).toBe('no-change');
+  expect(received).toEqual(ids);
+});
+
+it('keeps the whole batch when the same failure also affects the neighbouring statement (A-KNW-14)', async () => {
+  const { workspaceId, owner } = team;
+  const threadId = await createSharedConversation('Runs without a hand-in');
+  const ids = [];
+  for (const text of ['East dock.', 'West dock.', 'South dock.']) {
+    ids.push(
+      ok(await core.call('thread.message-append', { workspaceId, threadId, text }, owner.session))
+        .turnId
+    );
+  }
+  provider.answer = () => ({ text: '' });
+  for (let i = 0; i < 3; i++) expect((await learn()).outcome).toBe('failed');
+  let received: string[] = [];
+  provider.answer = (r) => {
+    received = (userJson(r).recentConversations ?? []).map(
       ({ turnId }: { turnId: string }) => turnId
     );
     return finishLearning();
@@ -678,7 +701,7 @@ it('asks to learn the full human statement with attribution even for an archived
     await closeAgents();
   }
   // The provider stand-in decodes each HTTP chunk separately. Keep multibyte text at the start.
-  const text = '茶 ' + 'tea '.repeat(16382) + 'end.';
+  const text = `茶 ${'tea '.repeat(16382)}end.`;
   expect(Buffer.byteLength(text)).toBe(65536);
   const { itemId } = ok(
     await core.call('thread.message-append', { workspaceId, threadId, text }, member.session)
@@ -726,12 +749,54 @@ it('uses the current conversation audience and keeps the other statement for the
       await restrictThread(core, workspaceId, owner, { target: threadId, readers: [owner] });
     return use('knowledge_notebook_update', { summary: 'Record Orchid.' });
   };
-  expect((await learn()).outcome).toBe('failed');
+  const narrowed = await learn();
+  expect(narrowed.outcome).toBe('failed');
+  const interrupted = ok(
+    await core.call(
+      'turn.read',
+      {
+        workspaceId,
+        threadId: narrowed.threadId,
+        turnId: narrowed.turnId,
+      },
+      owner.session
+    )
+  );
+  expect(interrupted.error.code).toBe('access_changed');
   expect(
     (await core.call('thread.read', { workspaceId, threadId }, member.session)).status
   ).not.toBe(200);
-  expect((await learn()).outcome).toBe('review-required');
+  const draft = await learn();
+  expect(draft.outcome).toBe('review-required');
   expect(seen).toEqual([[restricted.turnId, open.turnId], [open.turnId]]);
+
+  // A revision carries the learned position forward without taking any later statements.
+  const fresh = ok(
+    await core.call(
+      'thread.message-append',
+      {
+        workspaceId,
+        threadId: await createSharedConversation('Arrival'),
+        text: 'Arrival at dawn.',
+      },
+      owner.session
+    )
+  );
+  provider.answer = (request) => {
+    const turns = userJson(request).recentConversations ?? [];
+    seen.push(turns.map((turn: { turnId: string }) => turn.turnId));
+    return finishLearning();
+  };
+  const revision = ok(
+    await core.call(
+      'knowledge.maintain',
+      { workspaceId, proposalId: draft.proposalId, instruction: 'Review this Proposal.' },
+      owner.session
+    )
+  );
+  expect(revision.outcome).toBe('no-change');
+  expect((await learn()).outcome).toBe('no-change');
+  expect(seen.slice(2)).toEqual([[], [fresh.turnId]]);
 });
 
 it('counts only shared statements, says at least for a cut count, and resumes beyond the page (A-KNW-20)', async () => {
@@ -750,7 +815,7 @@ it('counts only shared statements, says at least for a cut count, and resumes be
   const ids = [];
   for (let i = 0; i < 130; i++) {
     if (i === 24) await append(privateId, 'Private ticket.');
-    ids.push(await append(threadId, 'Ticket ' + i));
+    ids.push(await append(threadId, `Ticket ${i}`));
   }
   const learned: string[] = [];
   provider.answer = (request) => {
@@ -830,7 +895,7 @@ it('a lost personal citation blocks only the pages that repeat it (A-KNW-26)', a
   const { itemId } = await postHumanMessage(workspaceId, threadId, 'I prefer tea.', {
     targetRef: 'internal-role:assistant',
   });
-  const reference = 'item:' + itemId;
+  const reference = `item:${itemId}`;
   for (const id of ['repair', 'forget']) ok(await change('memory.create', id, [reference]));
   ok(await change('memory.create', 'unrelated'));
 

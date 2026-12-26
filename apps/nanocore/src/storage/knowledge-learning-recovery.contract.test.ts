@@ -131,6 +131,36 @@ const submit = {
   toolCalls: [{ name: 'knowledge_notebook_update', arguments: { summary: 'Harbour hours.' } }],
 };
 
+it('a maintenance timeout reduces the next batch without passing over either message (A-KNW-15)', async () => {
+  const earlier = await say('The first train leaves at six.');
+  const later = await say('The last train leaves at ten.');
+  await core.stop();
+  core = await startCore({
+    dataRoot: team.dataRoot,
+    mode: 'server',
+    identified: true,
+    shorterWaits: { overMs: 240_000, by: 30 },
+  });
+  provider.answer = () => ({ text: 'Reviewing.', hold: true });
+  const interrupted = ok(await learn());
+  expect(interrupted.outcome).toBe('failed');
+  const { threadId, turnId } = interrupted;
+  expect(ok(await call('turn.read', { threadId, turnId })).error.code).toBe(
+    'knowledge_manager_timeout'
+  );
+  await core.stop();
+  core = await start();
+  const inputs: string[][] = [];
+  provider.answer = (request) => {
+    const input = JSON.stringify(request.body.messages);
+    inputs.push([earlier, later].filter((id) => input.includes(id)));
+    return submit;
+  };
+  expect(ok(await learn()).waitingMessages).toBe(1);
+  expect(ok(await learn()).outcome).toBe('no-change');
+  expect(inputs).toEqual([[earlier], [later]]);
+});
+
 it('does not pass an oversized Turn without its Audit after restart (A-KNW-14)', async () => {
   const large = await say('茶'.repeat(22000));
   const next = await say('Harbour opens at six.');
