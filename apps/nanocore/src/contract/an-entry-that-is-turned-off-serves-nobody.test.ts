@@ -11,7 +11,6 @@ import {
   type Person,
   startCore,
 } from '../test-support/core-process.js';
-import { DiscordSender } from '../test-support/discord-sender.js';
 import {
   type ModelProvider,
   proposePolicy,
@@ -51,9 +50,8 @@ interface Answer {
   readonly refusal: string;
 }
 
-const GROUPS = ['llm-gateway', 'thread', 'mcp', 'discord', 'worker-mcp'];
+const GROUPS = ['llm-gateway', 'thread', 'mcp', 'worker-mcp'];
 const QUESTION = { model: 'smart', messages: [{ role: 'user', content: 'Which harbor?' }] };
-const discord = new DiscordSender();
 let provider: ModelProvider;
 let seed: WorkerSeed;
 let administrator: Person;
@@ -66,7 +64,6 @@ beforeAll(async () => {
   provider = await startModelProvider();
   provider.answer = () => ({ text: 'The north one.' });
   seed = await seedWorkers(provider);
-  await discord.configure(seed.team.dataRoot);
   // What a person cannot make any more when the entries are off.
   const { dataRoot, owner: seeded, workspaceId } = seed.team;
   const before = await startCore({ dataRoot, mode: 'server' });
@@ -160,14 +157,6 @@ const ENTRIES = {
           { authorization: `Bearer ${token}` }
         )
       ),
-    'route_group_unavailable',
-  ],
-  'POST /api/channels/discord/interactions': [
-    async ({ core }) => {
-      const command = discord.command('5001', 'pair', { challenge: 'unknown' });
-      const { status, body } = await discord.deliver(core, command);
-      return { status, refusal: status === 200 ? '' : JSON.stringify(body) };
-    },
     'route_group_unavailable',
   ],
   'POST /capabilities/mcp/:serverId': [

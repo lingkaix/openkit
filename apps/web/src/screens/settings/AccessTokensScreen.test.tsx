@@ -189,7 +189,7 @@ describe('Access tokens administration', () => {
     await waitFor(() => expect(listOpenKitAccessTokens).toHaveBeenCalledTimes(2));
   });
 
-  it('shows ordinary users their own sessions, pairing and runs without administrator issuance', async () => {
+  it('shows ordinary users their own sessions and runs without administrator issuance', async () => {
     const user = userEvent.setup();
     const client = makeClient({
       'credential.list': vi.fn().mockResolvedValue({
@@ -203,14 +203,12 @@ describe('Access tokens administration', () => {
             issuedAt: TIMESTAMP,
             expiresAt: TIMESTAMP,
           },
-          { kind: 'discord-pairing', id: 'pairing_owned', issuedAt: TIMESTAMP },
           { kind: 'worker-run', id: 'run_owned', status: 'open', issuedAt: TIMESTAMP },
         ],
       }),
     });
     renderScreen(client);
     await user.click(await screen.findByRole('button', { name: 'Records' }));
-    expect(screen.getByText('Discord pairing')).toBeInTheDocument();
     expect(screen.getByText('Worker run')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Create token' })).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'End run' }));

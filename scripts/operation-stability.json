@@ -426,7 +426,7 @@
     },
     "channel.discord.pair": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "channel.discord.revoke": {
       "stability": "release-coupled",
@@ -434,7 +434,7 @@
     },
     "channel.discord.status": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "composer.transcribe": {
       "stability": "release-coupled",
@@ -993,11 +993,11 @@
     },
     "notification.list": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "notification.send": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "pending-request.withdraw": {
       "stability": "release-coupled",

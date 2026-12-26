@@ -265,7 +265,6 @@ const SUPPLY_OPERATION_IDS = [
 const SUPPLY_OPERATIONS: ReadonlySet<ApiOperationId> = new Set(SUPPLY_OPERATION_IDS);
 
 const IDENTITY_ENTRY_OPERATION_IDS = [
-  'channel.discord.pair',
   'user.disable',
   'credential.revoke',
   'token.rotate',
@@ -477,7 +476,6 @@ const UNRESTRICTED_MUTATING_OPERATION_IDS = [
   'memory.source.register',
   'memory.tell',
   'memory.update',
-  'notification.send',
   'recovery.checkpoint-retry',
   'runtime.agent-environment-update',
   'runtime.reload',

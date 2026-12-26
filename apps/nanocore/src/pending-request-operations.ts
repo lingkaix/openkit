@@ -152,7 +152,6 @@ export function createPendingRequestOperationImplementations({
           }
         }
         const { record, replayed } = await respondGate(dataRoot, target, {
-          channelProof: context.channelProof,
           approvalRequestId: input.approvalRequestId,
           workspaceId: input.workspaceId,
           threadId: input.threadId,
@@ -209,7 +208,6 @@ export function createPendingRequestOperationImplementations({
           );
         }
         const { record } = await answerGate(dataRoot, target, {
-          channelProof: context.channelProof,
           userInputRequestId: input.userInputRequestId,
           workspaceId: input.workspaceId,
           threadId: input.threadId,

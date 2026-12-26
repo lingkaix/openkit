@@ -177,7 +177,7 @@ TOKEN_STATUSES = frozenset({"active", "expired", "revoked", "rotated"})
 # packages/app-api-schemas/src/inbound-credential-operations.ts and inbound-credentials.ts.
 CREDENTIAL_LIST_PATH = "/api/app/operations/credential.list"
 CREDENTIAL_LIST_KEYS = frozenset({"items", "canManageServerCredentials"})
-CREDENTIAL_KINDS = frozenset({"access-token", "auth-session", "discord-pairing", "worker-run", "nanohost-transport"})
+CREDENTIAL_KINDS = frozenset({"access-token", "auth-session", "worker-run", "nanohost-transport"})
 ACCESS_TOKEN_CREDENTIAL_KEYS = frozenset({"kind", "id", "record", "integrationId"})
 CONFIG_KEYS = {
     "schemaVersion",

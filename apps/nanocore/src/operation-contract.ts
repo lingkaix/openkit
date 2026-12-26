@@ -13,8 +13,6 @@ import type { StorageCaller } from './storage/storage-caller.js';
 
 /** Request-local facts supplied only by trusted entry assembly. */
 export interface OperationRequestFacts {
-  /** From the verified Channel entry only, never from operation input. */
-  readonly channelProof?: import('./channels/discord-storage.js').ChannelProof | undefined;
   /** Trusted transport currentness repeated around admission waits; never operation JSON. */
   readonly recheckEntry?: () => void | Promise<void>;
   /** Existing querying lineage supplied by internal assembly, never an operation payload. */

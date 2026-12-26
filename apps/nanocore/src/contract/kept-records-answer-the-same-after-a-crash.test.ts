@@ -16,7 +16,6 @@ import {
   runningCore,
   startCore,
 } from '../test-support/core-process.js';
-import { DiscordSender } from '../test-support/discord-sender.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -83,7 +82,6 @@ let administrator: Person;
 let owner: Person;
 let member: Person;
 let operator: Caller;
-const discord = new DiscordSender();
 
 const call = async (operation: string, input: object, caller: Caller) =>
   ok(await core.call(operation, input as Readonly<Record<string, unknown>>, caller));
@@ -314,12 +312,6 @@ const GROUPS: Readonly<Record<string, Write>> = {
     keep('artifact.list', 'Report wigeon', {}, 'reorder');
     keep('generative-ui.get', 'View teal', { presentationId });
     keep('attention.list', requestId);
-    kept.push({
-      operation: 'notification.list',
-      input: {},
-      reader: owner.session,
-      marker: requestId,
-    });
     keep('usage.read', turnId, {}, 'grow');
     keep('audit.workspace-list', turnId, {}, 'grow');
     for (const operation of [
@@ -444,20 +436,6 @@ const GROUPS: Readonly<Record<string, Write>> = {
       { operation: 'turn.read', input: turn, reader, marker: 'resolved' },
     ];
   },
-
-  'a paired Discord account and what it was told': async () => {
-    const account = '4200';
-    const { challenge } = await call('channel.discord.pair', {}, owner.session);
-    ok(await discord.deliver(core, discord.command(account, 'pair', { challenge })));
-    return [
-      {
-        operation: 'channel.discord.status',
-        input: {},
-        reader: owner.session,
-        marker: account,
-      },
-    ];
-  },
 };
 
 const read = async ({ operation, input, reader, marker, requestId }: Kept) => {
@@ -482,7 +460,6 @@ beforeAll(async () => {
   const seed = await seedWorkers(provider);
   const { dataRoot } = seed.team;
   workspaceId = seed.team.workspaceId;
-  await discord.configure(dataRoot);
   await arrangeToolRestriction(dataRoot, seed.team.administrator.userId, {
     workspaceId,
     userId: seed.team.member.userId,
@@ -496,7 +473,6 @@ beforeAll(async () => {
     seed.needHost();
     await host.connect();
   });
-  // The public HTTPS address of a deployment with Discord needs new Web sessions.
   administrator = await openSession(core, 'administrator');
   owner = await openSession(core, 'owner');
   member = await openSession(core, 'member');

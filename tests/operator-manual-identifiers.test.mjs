@@ -94,7 +94,6 @@ function validateManualApiRoutes(text) {
     '/api/health',
     '/api/meta',
     '/api/openapi.json',
-    '/api/channels/discord/interactions',
     '/api/worker-capabilities/*',
   ]);
   for (const [, route] of text.matchAll(/(?<![A-Za-z0-9_.-])(\/api(?:\/[A-Za-z0-9_.:{}*-]+)*)/g)) {

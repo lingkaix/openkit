@@ -10,7 +10,6 @@ import {
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
-import { type ChannelProof, requireChannelProof } from '../channels/discord-storage.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
@@ -267,7 +266,6 @@ export interface CreateGateInput {
 }
 
 export interface RespondGateInput {
-  readonly channelProof?: ChannelProof | undefined;
   readonly approvalRequestId: string;
   readonly workspaceId: string;
   readonly threadId: string;
@@ -284,7 +282,6 @@ export interface RespondGateInput {
 }
 
 export interface AnswerGateInput {
-  readonly channelProof?: ChannelProof | undefined;
   readonly userInputRequestId: string;
   readonly workspaceId: string;
   readonly threadId: string;
@@ -957,13 +954,6 @@ function authorizeWorkspaceReadCaller(
       isDeploymentAdministrator: caller.actorAuthority.isDeploymentAdministrator,
     },
   };
-}
-
-function checkChannel(ctx: StorageReadContext, input: RespondGateInput | AnswerGateInput) {
-  if (input.channelProof === undefined) return;
-  const id = 'approvalRequestId' in input ? input.approvalRequestId : input.userInputRequestId;
-  const row = selectGateRow(ctx.tx, id);
-  requireChannelProof(ctx.coreTx, row ? rowToGateRecord(row) : null, input);
 }
 
 function authorizeGateDecisionRequest(
@@ -1836,7 +1826,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
   respond: {
     kind: 'write',
     op: 'gate.respond',
-    readsCore: true,
     families: ['workspace'],
     lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent', 'Task', 'Goal'],
     effects: (ctx, input: RespondGateInput): LifecycleEffect[] =>
@@ -1877,7 +1866,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     },
     bindSubject: (input: RespondGateInput) => `workspace:${input.workspaceId}`,
     authorize: (ctx, input: RespondGateInput): StorageAuthorityDecision<GateWriteGrant> => {
-      checkChannel(ctx, input);
       return authorizeGateDecisionRequest(
         ctx,
         input.workspaceId,
@@ -1943,7 +1931,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         responseId: input.approvalRequestId,
       }),
       authorizeReplay: (ctx, input: RespondGateInput): StorageAuthorityDecision<GateWriteGrant> => {
-        checkChannel(ctx, input);
         const row = selectGateRow(ctx.tx, input.approvalRequestId);
         if (
           !row ||
@@ -2198,7 +2185,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
   answer: {
     kind: 'write',
     op: 'gate.answer',
-    readsCore: true,
     families: ['workspace'],
     lifecycleObjects: ['Gate', 'Turn', 'Item'],
     effects: (ctx, input: AnswerGateInput): LifecycleEffect[] =>
@@ -2228,7 +2214,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     },
     bindSubject: (input: AnswerGateInput) => `workspace:${input.workspaceId}`,
     authorize: (ctx, input: AnswerGateInput): StorageAuthorityDecision<GateWriteGrant> => {
-      checkChannel(ctx, input);
       return authorizeGateDecisionRequest(
         ctx,
         input.workspaceId,
@@ -2307,7 +2292,6 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         responseId: input.userInputRequestId,
       }),
       authorizeReplay: (ctx, input: AnswerGateInput): StorageAuthorityDecision<GateWriteGrant> => {
-        checkChannel(ctx, input);
         const row = selectGateRow(ctx.tx, input.userInputRequestId);
         if (
           !row ||

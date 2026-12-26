@@ -586,7 +586,7 @@ function Credentials({
             </p>
           ) : null}
           <LongList
-            summary={() => <p>Review pairings, running work and host connections.</p>}
+            summary={() => <p>Review running work and host connections.</p>}
             records={(filter) =>
               other
                 .filter((item) =>
@@ -618,19 +618,14 @@ function Credentials({
                         candidate.kind === item.kind &&
                         localTime(credentialIssuedAt(candidate)) === localTime(item.issuedAt)
                     ).length === 1;
-                  const worker = item.kind === 'worker-run';
                   return (
                     <ListRow key={item.id} className="flex-wrap">
                       <div className="min-w-0 flex-1">
-                        <p className="font-bold">{worker ? 'Worker run' : 'Discord pairing'}</p>
+                        <p className="font-bold">Worker run</p>
                         <p>
                           Started {localTime(item.issuedAt)} · {credentialStatus(item)}
                         </p>
-                        <p>
-                          {worker
-                            ? 'Ending this run interrupts the current work. Cleanup may take time.'
-                            : 'Revoking disconnects this Discord pairing.'}
-                        </p>
+                        <p>Ending this run interrupts the current work. Cleanup may take time.</p>
                         {!unique ? (
                           <p>These connections cannot be distinguished by start time.</p>
                         ) : null}
@@ -640,10 +635,10 @@ function Credentials({
                       </div>
                       <Button
                         variant="secondary"
-                        isDisabled={busy || !unique || (worker && item.status === 'closing')}
+                        isDisabled={busy || !unique || item.status === 'closing'}
                         onPress={() => revoke.mutate(item)}
                       >
-                        {worker ? 'End run' : 'Revoke'}
+                        End run
                       </Button>
                     </ListRow>
                   );

@@ -687,7 +687,6 @@ test('one catalog covers the checked App API and public Core projection', async 
       'artifact.import',
       'artifact.version-file-commit',
       'bootstrap.consume',
-      'channel.discord.pair',
       'knowledge.package.export',
       'knowledge.package.import',
       'provider-subscription.login-import',
@@ -732,7 +731,6 @@ test('one catalog covers the checked App API and public Core projection', async 
   assert.deepEqual(new Set([...coreMappings, ...coreExclusions]), new Set(coreMethods));
 
   assert.deepEqual(operationExclusions.map(({ source, name }) => `${source}:${name}`).sort(), [
-    'app-api:channel.discord.pair',
     'app-api:knowledge.package.export',
     'app-api:knowledge.package.import',
     'core-projection:meta',
