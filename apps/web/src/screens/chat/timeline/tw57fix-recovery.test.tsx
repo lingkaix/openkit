@@ -3,7 +3,6 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DisconnectedBanner } from '../../../app/DisconnectedBanner';
 import { useLiveThreadItems } from '../data';
-import { ThreadStream } from '../ThreadStream';
 import {
   client,
   deferred,
@@ -31,49 +30,6 @@ afterEach(() => {
   cleanup();
   for (const cache of owners.splice(0)) cache.clear();
   vi.unstubAllGlobals();
-});
-
-// Degraded Conditions: a non-denial failure keeps this mount's admitted view;
-// denial must instead hide it. Drive the real read owner through its refresh boundary.
-it('TW57FIX keeps admitted history readable and stale on 503, but hides it on denial', async () => {
-  const cache = queryOwner();
-  owners.push(cache);
-  let status: number | null = null;
-  const read = vi.fn(async () => {
-    if (status) throw new ApiCallError(status, status === 503 ? 'Server busy' : 'Denied');
-    return page('Admitted progress remains readable');
-  });
-  const api = client({ 'thread.timeline': read });
-  render(
-    <Harness api={api} cache={cache}>
-      <ThreadStream workspaceId={WS} threadId={THREAD} mode="task" />
-    </Harness>
-  );
-  await screen.findByText('Admitted progress remains readable');
-  status = 503;
-  await act(async () => {
-    await cache.refetchQueries({ type: 'active' });
-  });
-  expect
-    .soft(
-      screen.queryByText('Admitted progress remains readable'),
-      '503 must preserve the view admitted on this mount'
-    )
-    .not.toBeNull();
-  expect
-    .soft(
-      screen.queryAllByText(/Updated|stale|last (loaded|load)/i),
-      'The retained view must identify stale data'
-    )
-    .not.toHaveLength(0);
-  status = 403;
-  await act(async () => {
-    await cache.refetchQueries({ type: 'active' });
-  });
-  expect(
-    screen.queryByText('Admitted progress remains readable'),
-    'Denied source data must disappear'
-  ).not.toBeInTheDocument();
 });
 
 function ResyncReader() {

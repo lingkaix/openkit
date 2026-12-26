@@ -15,8 +15,9 @@ import {
 import type { NotebookPage, NotebookPages } from './notebook-pages.js';
 
 /*
- * What the model of the Knowledge Manager may read of a notebook: the pages and Sources that are open
- * for whoever receives the result. The run keeps what it has read, to compare it before it ends.
+ * What the model of the Knowledge Manager may read of one or more notebooks: the pages and Sources
+ * that are open for whoever receives the result. The run keeps what it has read, to compare it
+ * before it ends.
  */
 
 /** The Knowledge Manager at the start of a sentence that a person reads. */
@@ -87,78 +88,124 @@ function part(text: string, from: number) {
   return { content, offset: from, nextOffset: end < text.length ? end : null };
 }
 
-/** A page that the model has read. */
-interface PageRead {
+/** A page that the model has read, paired with the notebook that owns it. */
+export interface PageRead {
   readonly page: NotebookPage;
+  readonly notebook: NotebookPages;
   /** Whether it has read all of it, in order and without a gap. */
   readonly isWhole: boolean;
 }
 
+interface ScopedPage {
+  readonly page: NotebookPage;
+  readonly notebook: NotebookPages;
+}
+
 /**
- * What one run has seen of a notebook, and the Tools with which its model sees more of it.
+ * What one run has seen of one or more notebooks, and the Tools with which its model sees more.
  *
- * The Tools answer from the notebook as the run met it. The run asks `assertUnchanged` before every
- * model call, so a page or a Source that was forgotten, closed or changed since reaches no later one.
+ * The Tools answer from each notebook as the run met it. The run asks `assertUnchanged` before
+ * every model call, so a page or Source forgotten, closed or changed since reaches no later one.
  */
-export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxPages: number) {
-  const { overview, pages, pageScopeId, revision, rawRoot, sources } = notebook;
-  const idOf = ({ id }: NotebookPage) => formatReferenceUri({ scopeId: pageScopeId, objectId: id });
+export function openReading(
+  asker: KnowledgeAsker,
+  notebookOrList: NotebookPages | readonly NotebookPages[],
+  maxPages: number
+) {
+  const notebooks: readonly NotebookPages[] = Array.isArray(notebookOrList)
+    ? notebookOrList
+    : [notebookOrList];
+  const primary = notebooks[0] as NotebookPages;
+  const idOfPage = (notebook: NotebookPages, { id }: NotebookPage) =>
+    formatReferenceUri({ scopeId: notebook.pageScopeId, objectId: id });
+  const idOf = (page: NotebookPage) => idOfPage(primary, page);
   /** Pages that the model may read. It knows their titles already. */
-  const offered = new Map<string, NotebookPage>();
+  const offered = new Map<string, ScopedPage>();
   /** Pages whose body or snippet the model has actually seen (overview, search hits, reads). */
-  const seen = new Map<string, NotebookPage>();
+  const seen = new Map<string, ScopedPage>();
   const offeredSources = new Set<string>();
   const readTo = new Map<string, number>();
-  const readSources = new Map<string, string>();
+  const readSources = new Map<
+    string,
+    { readonly notebook: NotebookPages; readonly id: string; readonly digest: string }
+  >();
   let hasSearched = false;
 
   /** Shows a part of a page. A part that leaves a gap before it does not complete the page. */
-  function showPage(page: NotebookPage, from: number) {
-    const id = idOf(page);
-    seen.set(id, page);
+  function showPage(notebook: NotebookPages, page: NotebookPage, from: number) {
+    const id = idOfPage(notebook, page);
+    seen.set(id, { page, notebook });
     const shownPart = part(page.content, from);
     const before = readTo.get(id) ?? 0;
     readTo.set(id, from <= before ? Math.max(before, from + shownPart.content.length) : before);
     return shownPart;
   }
 
-  const isOpenOverview = overview?.isOpen && !overview.isSensitive;
-  if (overview && isOpenOverview) {
-    offered.set(idOf(overview), overview);
-    seen.set(idOf(overview), overview);
+  const overviewEntries: Array<{
+    readonly pageId: string;
+    readonly scope: NotebookPages['ownerScope']['kind'];
+    readonly revision: string;
+    readonly contentDigest: string;
+    readonly content: string;
+    readonly offset: number;
+    readonly nextOffset: number | null;
+  }> = [];
+  for (const notebook of notebooks) {
+    const { overview, revision, ownerScope } = notebook;
+    const isOpenOverview = overview?.isOpen && !overview.isSensitive;
+    if (overview && isOpenOverview) {
+      const pageId = idOfPage(notebook, overview);
+      offered.set(pageId, { page: overview, notebook });
+      seen.set(pageId, { page: overview, notebook });
+      overviewEntries.push({
+        pageId,
+        scope: ownerScope.kind,
+        revision,
+        contentDigest: overview.contentDigest,
+        ...showPage(notebook, overview, 0),
+      });
+    }
   }
 
   const tools: AgentTool[] = [
     agentTool(
       'knowledge.retrieval',
-      'Search the notebook. The optional types and appliesTo match exact values; leave them out for an unfiltered search. Copy a returned pageId for a read or a citation.',
+      'Search the available notebooks. The optional types and appliesTo match exact values; leave them out for an unfiltered search. Copy a returned pageId for a read or a citation.',
       search,
       async ({ limit, ...request }) => {
         if (request.types?.includes('*') || request.appliesTo?.includes('*'))
           return guidance(
             'types and appliesTo match exact values and have no wildcard. Nothing was searched. Leave them out for an unfiltered search.'
           );
-        const { selected, excluded, nextCursor } = await searchForModel(
+        const boundedLimit = Math.min(limit ?? 5, maxPages);
+        const { selected, excluded, more } = await searchForModel(
           asker,
-          { ...request, limit: Math.min(limit ?? 5, maxPages) },
-          notebook
+          { ...request, limit: boundedLimit },
+          notebooks
         );
+        const results = selected.map(({ notebook, pageId, item }) => {
+          const { reference, ...page } = item;
+          const found = notebook.pages.get(reference.objectId) as NotebookPage;
+          const entry = { page: found, notebook };
+          offered.set(pageId, entry);
+          seen.set(pageId, entry);
+          return {
+            pageId,
+            title: pageTitle(found),
+            scope: notebook.ownerScope.kind,
+            ...page,
+          };
+        });
         hasSearched = true;
         return shown({
-          selected: selected.map(({ reference, ...page }) => {
-            const found = pages.get(reference.objectId) as NotebookPage;
-            const pageId = idOf(found);
-            offered.set(pageId, found);
-            seen.set(pageId, found);
-            return { pageId, title: pageTitle(found), ...page };
-          }),
+          selected: results,
           // Why a page is left out explains what is missing. Its content stays unknown.
           excluded: excluded.map(({ reference, revision, reason }) => ({
             reference,
             revision,
             reason,
           })),
-          more: nextCursor !== null,
+          more,
         });
       }
     ),
@@ -168,19 +215,20 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
       pageReadInput,
       async ({ pageId, offset: from }) => {
         await asker.assertCurrent();
-        const page = offered.get(pageId);
-        if (!page)
+        const entry = offered.get(pageId);
+        if (!entry)
           return guidance(
             `This pageId was not offered. Copy the exact pageId that was given to you or that a selected ${operationToolName('knowledge.retrieval')} result has, including openkit:. An excluded page cannot be read.`
           );
+        const { page, notebook } = entry;
         if (from >= page.content.length) return guidance(PAST_THE_END);
         const { contentDigest, sourceReferences } = page;
         return shown({
           pageId,
-          revision,
+          revision: notebook.revision,
           contentDigest,
           sourceReferences,
-          ...showPage(page, from),
+          ...showPage(notebook, page, from),
         });
       }
     ),
@@ -190,19 +238,24 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
       sourceReadInput,
       async ({ pageId, sourceId, offset: from }, signal) => {
         await asker.assertCurrent();
-        const refers =
-          pageId === undefined
-            ? offeredSources.has(sourceId)
-            : readTo.has(pageId) &&
-              offered
-                .get(pageId)
-                ?.sourceReferences.some(
-                  (reference) =>
-                    reference === `source:${sourceId}` ||
-                    reference.startsWith(`source:${sourceId}@`)
-                );
-        const pointer = refers ? sources.get(sourceId) : undefined;
-        if (!pointer) return guidance('No page that you have read refers to this Source.');
+        let ownerNotebook: NotebookPages | undefined;
+        let refers = false;
+        if (pageId === undefined) {
+          refers = offeredSources.has(sourceId);
+          ownerNotebook = notebooks.find((notebook) => notebook.sources.has(sourceId));
+        } else {
+          const entry = offered.get(pageId);
+          refers =
+            readTo.has(pageId) &&
+            entry?.page.sourceReferences.some(
+              (reference) =>
+                reference === `source:${sourceId}` || reference.startsWith(`source:${sourceId}@`)
+            ) === true;
+          ownerNotebook = entry?.notebook;
+        }
+        const pointer = refers ? ownerNotebook?.sources.get(sourceId) : undefined;
+        if (!pointer || !ownerNotebook)
+          return guidance('No page that you have read refers to this Source.');
         const { byteLength, contentRef } = pointer.fields;
         if (contentRef.availability !== 'available' || byteLength > MAX_SOURCE_BYTES)
           return guidance(
@@ -211,7 +264,7 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
         const { contentDigest } = pointer.source;
         const text = await fileWorkerReadVerifiedText(
           {
-            root: rawRoot,
+            root: ownerNotebook.rawRoot,
             relativePath: contentRef.locator.path,
             expectedByteLength: byteLength,
             expectedDigest: contentDigest,
@@ -220,7 +273,11 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
           signal
         );
         if (from >= text.length) return guidance(PAST_THE_END);
-        readSources.set(sourceId, contentDigest);
+        readSources.set(`${ownerNotebook.pageScopeId}:${sourceId}`, {
+          notebook: ownerNotebook,
+          id: sourceId,
+          digest: contentDigest,
+        });
         return shown({
           ...(pageId === undefined ? {} : { pageId }),
           reference: `source:${sourceId}@${contentDigest}`,
@@ -232,59 +289,71 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
 
   return {
     tools,
-    /** The pageId under which the model knows a page. */
+    /** The pageId under which the model knows a page of the primary notebook. */
     idOf,
-    /** The overview as the model gets it at the start. */
-    overview:
-      overview && isOpenOverview
-        ? [
-            {
-              pageId: idOf(overview),
-              revision,
-              contentDigest: overview.contentDigest,
-              ...showPage(overview, 0),
-            },
-          ]
-        : [],
+    /** The pageId under which the model knows a page of any included notebook. */
+    idOfPage,
+    /** The overviews as the model gets them at the start. */
+    overview: overviewEntries,
     hasSearched: () => hasSearched,
     /** Lets the model read a page without a search, and returns the pageId for it. */
-    offerPage: (page: NotebookPage): string => {
-      const pageId = idOf(page);
-      offered.set(pageId, page);
+    offerPage: (page: NotebookPage, notebook: NotebookPages = primary): string => {
+      const pageId = idOfPage(notebook, page);
+      offered.set(pageId, { page, notebook });
       return pageId;
     },
     /** Lets the model read a Source that no page refers to yet. */
     offerSource: (sourceId: string): void => void offeredSources.add(sourceId),
     /** Records that the model got all of a Source with its task. */
-    gaveSource: (sourceId: string, contentDigest: string): void =>
-      void readSources.set(sourceId, contentDigest),
+    gaveSource: (
+      sourceId: string,
+      contentDigest: string,
+      notebook: NotebookPages = primary
+    ): void =>
+      void readSources.set(`${notebook.pageScopeId}:${sourceId}`, {
+        notebook,
+        id: sourceId,
+        digest: contentDigest,
+      }),
     pageRead: (pageId: string): PageRead | null => {
-      const page = offered.get(pageId);
+      const entry = offered.get(pageId);
       const end = readTo.get(pageId);
-      return page && end !== undefined ? { page, isWhole: end >= page.content.length } : null;
+      return entry && end !== undefined
+        ? { page: entry.page, notebook: entry.notebook, isWhole: end >= entry.page.content.length }
+        : null;
     },
     /** Throws unless every page the model saw is unchanged and every listed page stays open. */
     assertUnchanged: async (): Promise<void> => {
       await asker.assertCurrent();
-      const current = await notebook.refresh();
-      assertPagesUnchanged(current, [...seen.values()]);
-      for (const { id } of offered.values()) {
-        if (seen.has(idOf({ id } as NotebookPage))) continue;
-        const now = id === current.overview?.id ? current.overview : current.pages.get(id);
-        if (!now?.isOpen || now.isSensitive)
-          throw new OperationError(
-            'knowledge_query_failed',
-            'The notebook changed during this request. Ask again.',
-            409
-          );
+      const refreshed = new Map<string, NotebookPages>();
+      for (const notebook of notebooks) {
+        const current = await notebook.refresh();
+        refreshed.set(notebook.pageScopeId, current);
+        const seenInNotebook = [...seen.values()]
+          .filter((entry) => entry.notebook.pageScopeId === notebook.pageScopeId)
+          .map((entry) => entry.page);
+        if (seenInNotebook.length > 0) assertPagesUnchanged(current, seenInNotebook);
+        for (const [pageId, entry] of offered) {
+          if (entry.notebook.pageScopeId !== notebook.pageScopeId || seen.has(pageId)) continue;
+          const { id } = entry.page;
+          const now = id === current.overview?.id ? current.overview : current.pages.get(id);
+          if (!now?.isOpen || now.isSensitive)
+            throw new OperationError(
+              'knowledge_query_failed',
+              'The notebook changed during this request. Ask again.',
+              409
+            );
+        }
       }
-      for (const [id, digest] of readSources)
-        if (current.sources.get(id)?.source.contentDigest !== digest)
+      for (const { notebook, id, digest } of readSources.values()) {
+        const current = refreshed.get(notebook.pageScopeId);
+        if (current?.sources.get(id)?.source.contentDigest !== digest)
           throw new OperationError(
             'knowledge_query_failed',
             'A Source changed during this request. Ask again.',
             409
           );
+      }
     },
   };
 }

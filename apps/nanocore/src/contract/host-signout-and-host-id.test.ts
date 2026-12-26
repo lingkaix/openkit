@@ -6,7 +6,6 @@ import {
   type Core,
   configuredCorePorts,
   disposeCores,
-  freePort,
   ok,
   openSession,
   setUpAdministrator,
@@ -14,6 +13,7 @@ import {
   startEmptyDeployment,
   unknownErrorOf,
 } from '../test-support/core-process.js';
+import { reserveHostPort } from '../test-support/host-port.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { configureNewHost, openWorkers, seedWorkers } from '../test-support/outside-host.js';
 
@@ -39,7 +39,7 @@ async function writeConfiguredHost(
   dataRoot: string,
   identityId: string
 ): Promise<{ readonly port: number; readonly slots: string }> {
-  const port = await freePort(await configuredCorePorts(dataRoot));
+  const port = await reserveHostPort(await configuredCorePorts(dataRoot));
   const slots = join(dirname(dataRoot), `host-slots-${identityId}`);
   await mkdir(slots, { recursive: true });
   const { deploymentId } = JSON.parse(

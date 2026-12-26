@@ -5,6 +5,12 @@ import {
   type OperationDefinition,
   operationMcpEligible,
 } from './operation-definitions.js';
+import {
+  GRANT_VALUE_HANDOUT_DISCLOSURE,
+  grantValueDisclosure,
+  handsOutSecretValue,
+  providerRevocationUrlForSecretKind,
+} from './vault-admin.js';
 
 describe('User owner grant withdrawal contract', () => {
   it('declares fixed User admission and the existing explicit Workspace mutation fence', () => {
@@ -64,12 +70,33 @@ describe('User owner grant withdrawal contract', () => {
       target: { kind: 'addressed-thread', threadField: 'threadId', missing: 'not-found' },
       policyOperation: 'vault.admin',
     });
-    for (const id of ['vault.secret-revoke', 'vault.grant-revoke'] as const)
+    for (const id of [
+      'vault.secret-revoke',
+      'vault.secret-emergency-revoke',
+      'vault.grant-revoke',
+      'vault.withdrawal-preview',
+    ] as const)
       expect(OPERATION_DEFINITIONS[id]).toMatchObject({
         scope: { kind: 'body-workspace', field: 'workspaceId' },
         target: { kind: 'workspace' },
         policyOperation: 'vault.withdraw',
       });
+    expect(OPERATION_DEFINITIONS['vault.secret-emergency-revoke']).toMatchObject({
+      mutating: true,
+      credentials: ['local-user', 'user-session'],
+    });
+    expect(operationMcpEligible(OPERATION_DEFINITIONS['vault.secret-emergency-revoke'])).toBe(
+      false
+    );
+    expect(OPERATION_DEFINITIONS['vault.withdrawal-preview'].mutating).toBe(false);
+    const previewInput = OPERATION_DEFINITIONS['vault.withdrawal-preview'].inputSchema;
+    const workspaceId = allocateEntityId('ws');
+    const referenceId = allocateEntityId('vault');
+    const grantId = allocateEntityId('grant');
+    expect(previewInput.safeParse({ workspaceId, referenceId }).success).toBe(true);
+    expect(previewInput.safeParse({ workspaceId, grantId }).success).toBe(true);
+    expect(previewInput.safeParse({ workspaceId }).success).toBe(false);
+    expect(previewInput.safeParse({ workspaceId, referenceId, grantId }).success).toBe(false);
     for (const id of [
       'vault.reference-list',
       'vault.grant-list',
@@ -84,5 +111,21 @@ describe('User owner grant withdrawal contract', () => {
     expect(OPERATION_DEFINITIONS['vault.server-mcp-grant-revoke'].scope).toEqual({
       kind: 'server',
     });
+  });
+
+  it('classifies secret hand-out paths closed around mediated paths and discloses hand-out paths', () => {
+    expect(handsOutSecretValue('gateway-only')).toBe(false);
+    expect(handsOutSecretValue('external-handle')).toBe(false);
+    for (const path of ['runtime-env', 'runtime-file', 'runtime-token', 'future-path']) {
+      expect(handsOutSecretValue(path)).toBe(true);
+    }
+    expect(grantValueDisclosure(['gateway-only', 'external-handle'])).toBeNull();
+    expect(grantValueDisclosure(['gateway-only', 'runtime-token'])).toBe(
+      GRANT_VALUE_HANDOUT_DISCLOSURE
+    );
+    expect(providerRevocationUrlForSecretKind('github-token')).toBe(
+      'https://github.com/settings/tokens'
+    );
+    expect(providerRevocationUrlForSecretKind('custom-api-key')).toBeNull();
   });
 });

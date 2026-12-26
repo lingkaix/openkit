@@ -2,7 +2,6 @@
 export const nanoHostStoreDescriptor = {
   owner: 'nanohost',
   requiredTables: [
-    'harness_handle_image_digests',
     'harness_handles',
     'harness_instance_records',
     'nanohost_integration_identities',
@@ -13,7 +12,6 @@ export const nanoHostStoreDescriptor = {
     'sandbox_runtime_records',
     'worker_backend_sessions',
     'worker_control_records',
-    'worker_control_rejected_evidence',
     'worker_control_sequence_fingerprints',
     'worker_image_settlements',
     'worker_retirement_coverage',

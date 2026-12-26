@@ -4,7 +4,6 @@ import type {
   SERVER_MCP_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
 import type { ConnectorSelection } from '@openkit/config-schema/action-declaration';
-import { compareCodeUnits } from '@openkit/protocol';
 import { z } from 'zod';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import {
@@ -53,23 +52,21 @@ import {
   OperationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
-import { commandInputHash } from '../storage/control-store-input.js';
+import { isPersonActionGrantEligible } from '../runtime/team-tool-credentials.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
+  isActionMcpCapabilityId,
   isActiveServerMcpReference,
   isServerMcpGrant,
   isServerMcpReference,
+  serverConnectorCapability,
 } from '../vault/server-mcp-authority.js';
 import { VaultGrantNarrowingError } from '../vault/vault-grants.js';
 import { getVaultGrantOffMain, getVaultReferenceOffMain } from '../vault/vault-storage.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { previewMcpDiscovery } from './mcp-discovery-preview.js';
-
-type ServerConnectorTarget = NonNullable<
-  OperationInput<'vault.server-mcp-grant-create'>['connectorTarget']
->;
 
 type ServerMcpAdminOperationDefinitions = Omit<
   typeof SERVER_MCP_OPERATION_DEFINITIONS,
@@ -94,17 +91,6 @@ export interface ServerMcpOperationDependencies {
   readonly authorizeConnectorSelection?:
     | ((selection: ConnectorSelection, context: AdmittedOperationContext) => boolean)
     | undefined;
-}
-
-/** The reviewed digest covers every action and HTTP mapping. Grant IDs are assigned after approval. */
-function serverConnectorCapability(target: ServerConnectorTarget): string {
-  const { entryId, versionDigest, connection, slot } = target;
-  return `server-connector:${commandInputHash({
-    entryId,
-    versionDigest,
-    connection: { ...connection, workspaceIds: connection.workspaceIds.toSorted(compareCodeUnits) },
-    slot,
-  })}`;
 }
 
 /** Server-shared MCP administration and connector operations over off-Main Vault & Audit storage. */
@@ -612,9 +598,20 @@ export function createServerMcpOperationImplementations(
           }
           if (selected.inactive) throw new CatalogForbiddenError(selected.inactive.instruction);
           const previous = catalog.mcp.bindings.find((item) => item.entryId === input.mcpId);
+          const entry = catalog.mcp.entries.find((item) => item.id === input.mcpId);
+          const version = catalog.mcp.versions.find(
+            (item) => item.entryId === input.mcpId && item.digest === entry?.currentVersionDigest
+          );
           const credentials = input.credentialBindings ?? previous?.credentialBindings ?? [];
           for (const binding of credentials) {
             const authority = await readServerGrant(binding.vaultGrantId);
+            if (isActionMcpCapabilityId(authority.targetCapabilityId)) {
+              throw new OperationError(
+                'invalid_request',
+                'A person Action MCP grant cannot be used in Worker credentialBindings.',
+                400
+              );
+            }
             await currentBackendReference(authority.vaultReferenceId);
             if (
               authority.status !== 'active' ||
@@ -625,6 +622,47 @@ export function createServerMcpOperationImplementations(
                 'Server MCP grant is not active.',
                 409
               );
+            }
+          }
+          const effectivePersonActions =
+            input.personActions === null
+              ? undefined
+              : input.personActions === undefined
+                ? previous?.personActions
+                : input.personActions;
+          if (effectivePersonActions && effectivePersonActions.credentialBindings.length > 0) {
+            if (!version || version.declaration.kind !== 'http') {
+              throw new OperationError(
+                'invalid_request',
+                'Person Actions require an active HTTP MCP server declaration.',
+                400
+              );
+            }
+            const vault = backend();
+            for (const binding of effectivePersonActions.credentialBindings) {
+              const authority = await readServerGrant(binding.vaultGrantId);
+              const { value: reference } = await currentBackendReference(
+                authority.vaultReferenceId
+              );
+              if (
+                !isPersonActionGrantEligible(
+                  {
+                    scope: { kind: 'server' },
+                    serverId: input.mcpId,
+                    endpoint: version.declaration.endpoint,
+                    slot: binding.slot,
+                  },
+                  authority,
+                  reference,
+                  vault.kind
+                )
+              ) {
+                throw new OperationError(
+                  'invalid_request',
+                  `Person Action credential binding for slot ${binding.slot} requires an active exact action-mcp grant for this endpoint.`,
+                  400
+                );
+              }
             }
           }
           return updateServerMcpBindingOffMain(dataRoot, {

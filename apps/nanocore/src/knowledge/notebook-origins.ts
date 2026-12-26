@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import type { WorkSources } from '../runtime/source-lineage-read.js';
 import type { KnowledgeNotebook, PageChange, PageHistories } from './notebook.js';
@@ -293,12 +294,15 @@ export async function readNotebookOrigins(
     if (before) await load(before, paths);
     await load(after, paths);
     const changed: ChangedText[] = [];
-    for (const path of [...paths].sort())
+    // All reads use the pinned revisions above, so another job can run between groups of pages.
+    for (const path of [...paths].sort()) {
+      if (changed.length > 0 && changed.length % 16 === 0) await setImmediate();
       changed.push({
         path,
         before: before && (await originsAt({ state: before, path })),
         after: await originsAt({ state: after, path }),
       });
+    }
     const named = await originsOf(await follow(after, comparison.references ?? []));
     answers.push({ texts: changed, named });
   }

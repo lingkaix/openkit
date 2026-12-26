@@ -26,7 +26,7 @@ export function model(
   return {
     id,
     displayName: id,
-    contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
+    contextManagement: [{ type: 'compaction' as const, compactThreshold: 8000 }],
     routing: { strategy, ...(pick === undefined ? {} : { pick }) },
     routes,
   };

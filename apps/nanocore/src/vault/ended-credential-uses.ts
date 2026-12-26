@@ -14,7 +14,7 @@ import { isUnknownVaultEnd, VaultChangeUnknownError } from './vault-backend.js';
 export async function endUsesAfter<T>(
   change: () => Promise<T>,
   endUses: () => Promise<void>,
-  erase?: () => Promise<void>
+  erase?: () => Promise<unknown>
 ): Promise<T> {
   const [stored] = await Promise.allSettled([change()]);
   if (stored.status === 'rejected' && !isUnknownVaultEnd(stored.reason)) throw stored.reason;

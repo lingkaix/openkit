@@ -65,7 +65,11 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { findAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
 import type { CapturedCall } from './approved-commands.js';
-import { OPENKIT_GENERATIVE_MCP_ID, OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
+import {
+  OPENKIT_GENERATIVE_MCP_ID,
+  OPENKIT_WORK_MCP_ID,
+  toolCallNeedsRunningTurn,
+} from './built-in-tool-servers.js';
 import type { GateRecord } from './gate.js';
 import { type GoalTaskScope, goalTaskOperations } from './goal-task-operations.js';
 import { evaluateGoalTaskEnvelopeEffect } from './goal-task-plan.js';
@@ -534,7 +538,7 @@ export function createWorkerTools(
       },
       { signal }
     );
-    return pendingResult('approval', held);
+    return pendingResult('approval', held, toolCallNeedsRunningTurn(server.id, call.toolName));
   }
 
   /**
@@ -546,6 +550,7 @@ export function createWorkerTools(
   async function repeated(
     worker: CallingWorker,
     { id, ended: end }: Pick<StartedCapabilityCall, 'id' | 'ended'>,
+    endsWithTurn: boolean,
     answerOf: () => Promise<ToolResult | undefined>,
     signal: AbortSignal
   ): Promise<CallEnd> {
@@ -553,7 +558,11 @@ export function createWorkerTools(
     const { held } = workerToolOperations.ops;
     const known = await client.read(target, held, { ...request, callId: id }, { signal });
     if (known) {
-      const result = pendingResult(known.kind, known.requestId);
+      const result = pendingResult(
+        known.kind,
+        known.requestId,
+        known.kind === 'approval' && endsWithTurn
+      );
       return known.kind === 'approval'
         ? { status: 'denied', code: 'approval_required', result }
         : { status: 'succeeded', code: null, result };
@@ -902,6 +911,7 @@ export function createWorkerTools(
         repeated(
           first.worker,
           started,
+          toolCallNeedsRunningTurn(server.id, toolName),
           async () => {
             // Only a Tool of OpenKit has such an answer, and finding one contacts nobody.
             const now = server.needsRunningTurn ? await check() : null;

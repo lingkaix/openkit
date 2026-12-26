@@ -849,12 +849,11 @@ export class LogicalModelRoutesExhaustedError extends Error {
   public readonly type = 'provider_error';
   declare readonly cause?: PiAiFailureKind;
   /** Selection without an attempt has no cause. */
-  public constructor(cause?: PiAiFailureKind, logicalModelId?: string) {
-    super(
-      logicalModelId
-        ? `Logical model ${logicalModelId} is temporarily unavailable.`
-        : 'Logical model is temporarily unavailable.'
-    );
+  public constructor(cause?: PiAiFailureKind, logicalModelId?: string, detail?: string) {
+    const base = logicalModelId
+      ? `Logical model ${logicalModelId} is temporarily unavailable`
+      : 'Logical model is temporarily unavailable';
+    super(detail ? `${base}: ${detail}` : `${base}.`);
     this.name = 'LogicalModelRoutesExhaustedError';
     if (cause !== undefined) this.cause = cause;
   }
@@ -917,6 +916,8 @@ export async function executeGatewayPlan<T>(input: {
       ) => Promise<readonly GatewaySelection[]>);
   /** Root logical model id named in 503 unavailability errors when exhausted or empty. */
   logicalModelId?: string | undefined;
+  /** Optional safe supply explanation included on 503 when no attempt could run (e.g. empty shipped tier). */
+  emptyUnavailableDetail?: string | undefined;
   /** Explicit failover override (used by transcription; chat derives failover from the plan's selected count). */
   allowFailover?: boolean | undefined;
   /** Advance in-memory rotate counters only for layers actually dispatched to on cold attempts. */
@@ -1167,7 +1168,11 @@ export async function executeGatewayPlan<T>(input: {
       if (expired || clock.now() >= deadline) break;
     }
     if (!allowFailover && lastFailure) throw new GatewayAttemptFailure(lastFailure, lastError);
-    throw new LogicalModelRoutesExhaustedError(lastFailure?.kind, input.logicalModelId);
+    throw new LogicalModelRoutesExhaustedError(
+      lastFailure?.kind,
+      input.logicalModelId,
+      lastFailure === undefined ? input.emptyUnavailableDetail : undefined
+    );
   } catch (error) {
     if (input.signal.aborted && error === input.signal.reason)
       throw new GatewayAttemptFailure({ kind: 'cancelled', settled: false }, error);

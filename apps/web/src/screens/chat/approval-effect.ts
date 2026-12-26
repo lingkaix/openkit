@@ -25,13 +25,41 @@ const CALL_END: Readonly<Record<Disposition, string>> = {
   'outcome-unknown': 'It is not known whether the approved call took effect.',
 };
 
+/** Why an undecided request ended, matching Core's invalidation events (`A-POL-106`). */
+const ENDING_REASON_TEXT: Readonly<Record<string, string>> = {
+  withdrawn: 'This request was withdrawn.',
+  expired: 'This request expired. Nobody answered in time.',
+  turn_ended: 'This request ended with its Turn.',
+  'thread-archived': 'This request ended because its Thread was archived.',
+  'thread-not-active': 'This request ended because its Thread was archived.',
+  'workspace-archived': 'This request ended because its Workspace began archiving.',
+  'workspace-restored': 'This request ended because its Workspace was restored.',
+  'member-removed': 'This request ended because the person responsible for it left the Workspace.',
+  'responsible-user-lost':
+    'This request ended because the person responsible for it left the Workspace.',
+  'goal-cancelled': 'This request ended because its Goal was cancelled.',
+  'goal-completed': 'This request ended because the result of its Goal was accepted.',
+  'task-stopped': 'This request ended because the Task of its Thread was stopped.',
+  'plan-superseded': 'This request ended because a newer Plan was proposed.',
+  'completion-superseded': 'This request ended because a newer result of the Goal was handed in.',
+};
+
+const ENDED_STATUS_TITLES = new Set(['Request ended', 'Request withdrawn', 'Request expired']);
+
 /** What a settled request came to, as far as Core has recorded it. */
 export function settledRequestText(
   resolution: 'granted' | 'denied' | 'answered' | null,
-  disposition: Disposition | null
+  disposition: Disposition | null,
+  ending?: 'withdrawn' | 'invalidated' | null,
+  invalidatingEvent?: string | null
 ): string | null {
-  if (!disposition || (resolution !== 'granted' && resolution !== 'denied')) return null;
-  return `${resolution === 'granted' ? 'Approved' : 'Denied'}. ${CALL_END[disposition]}`;
+  if (ending !== null && ending !== undefined) {
+    const reason = invalidatingEvent ?? (ending === 'withdrawn' ? 'withdrawn' : null);
+    return reason ? (ENDING_REASON_TEXT[reason] ?? null) : null;
+  }
+  if (disposition && (resolution === 'granted' || resolution === 'denied'))
+    return `${resolution === 'granted' ? 'Approved' : 'Denied'}. ${CALL_END[disposition]}`;
+  return null;
 }
 
 /** What Core wrote about the end of the call of one request. It stands on a later run than the request. */
@@ -42,6 +70,22 @@ export function approvedCallEnd(
   for (const item of items)
     if (item.type === 'tool-call' && item.causationId === requestItemId)
       return item.result ?? item.error ?? undefined;
+  return undefined;
+}
+
+/** What Core wrote when an undecided request ended on a later run. */
+export function endedApprovalText(
+  items: ListThreadItemsResponse['items'],
+  requestItemId: string
+): string | undefined {
+  for (const item of items)
+    if (
+      item.type === 'status' &&
+      item.causationId === requestItemId &&
+      ENDED_STATUS_TITLES.has(item.title) &&
+      item.summary
+    )
+      return item.summary;
   return undefined;
 }
 

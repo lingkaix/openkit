@@ -233,7 +233,10 @@ export async function workerWithSecretAtWork(
   return { core, host, task, complete };
 }
 
-export type Withdrawal = 'vault.grant-revoke' | 'vault.secret-revoke';
+export type Withdrawal =
+  | 'vault.grant-revoke'
+  | 'vault.secret-revoke'
+  | 'vault.secret-emergency-revoke';
 
 /** An administrator withdraws the stored secret, or the grant through which Workers get it. */
 export function withdrawSecret(

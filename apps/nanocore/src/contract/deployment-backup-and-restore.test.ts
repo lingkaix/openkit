@@ -147,6 +147,15 @@ beforeAll(async () => {
   original = await readContent(core);
   const { backupId } = ok(await call(core, 'backup.create', {}));
   ok(await call(core, 'backup.verify', { backupId }));
+  const serverAudit = ok(await call(core, 'audit.server-list', { limit: 100 }));
+  expect(serverAudit.auditEvents).toContainEqual(
+    expect.objectContaining({
+      action: 'backup.create',
+      outcome: 'succeeded',
+      resource: `data-root-backup:${backupId}`,
+      summary: 'Data-root backup created.',
+    })
+  );
   ok(await call(core, 'workspace.create', { name: 'Created after the backup' }));
   await core.stop();
   made = {
@@ -540,6 +549,15 @@ describe('a backup of the whole deployment', () => {
       expect(refusedBackup.status).toBe(400);
       expect(refusedBackup.body.code).toBe('data_root_backup_failed');
       expect((await readdir(backupsDir)).sort()).toEqual(beforeBackups);
+      const failureAudit = ok(await call(core, 'audit.server-list', { limit: 100 }));
+      expect(failureAudit.auditEvents).toContainEqual(
+        expect.objectContaining({
+          action: 'backup.create',
+          outcome: 'failed',
+          errorCode: 'data_root_backup_failed',
+          summary: 'Data-root backup failed.',
+        })
+      );
 
       // Putting the original file back restores both memory.list and backup.create.
       renameSync(`${userDb}.away`, userDb);

@@ -1,7 +1,6 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { ArtifactSchema } from '@openkit/protocol';
 import {
-  BackendWorkspaceHandleSchema,
   StagedWorkspaceReviewSchema,
   WorkerOutputManifestSchema,
   WorkspaceApplyPlanSchema,
@@ -110,22 +109,7 @@ const MATERIALIZATION = WorkspaceMaterializationRecordSchema.parse({
   createdAt: TIMESTAMP,
 });
 
-const BACKEND_HANDLE = BackendWorkspaceHandleSchema.parse({
-  id: 'bwh_wmr_1',
-  workspaceId: WORKSPACE.id,
-  materializationRecordId: MATERIALIZATION.id,
-  backendKind: 'openshell',
-  packageSnapshotId: 'aepsnap_1',
-  workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
-  transportRefs: [
-    { kind: 'host-path', ref: HOST_PATH },
-    { kind: 'runtime', ref: RAW_HANDLE },
-  ],
-  cleanupStatus: 'pending',
-  retention: 'until-reconciliation',
-  createdAt: TIMESTAMP,
-  updatedAt: TIMESTAMP,
-});
+const RETAINED_HANDLE_ID = 'bwh_wmr_1';
 
 const OUTPUT_MANIFEST = WorkerOutputManifestSchema.parse({
   id: 'wom_1',
@@ -254,10 +238,10 @@ const RECOVERY_RECORD = WorkspaceReconciliationRecordSchema.parse({
   id: 'wrr_1',
   workspaceId: WORKSPACE.id,
   triggerReason: 'restart',
-  affectedRecordIds: [MATERIALIZATION.id, BACKEND_HANDLE.id],
+  affectedRecordIds: [MATERIALIZATION.id, RETAINED_HANDLE_ID],
   backendHandleSummary: {
     backendKind: 'openshell',
-    handleId: BACKEND_HANDLE.id,
+    handleId: RETAINED_HANDLE_ID,
     hostPath: HOST_PATH,
     runtimeHandle: RAW_HANDLE,
   },
@@ -504,7 +488,6 @@ function makeClient(operations: OperationOverrides = {}, core: CoreOverrides = {
       'sync.review-decide': vi.fn(),
       'sync.input-snapshot-list': vi.fn().mockResolvedValue({ items: [INPUT_SNAPSHOT] }),
       'sync.materialization-list': vi.fn().mockResolvedValue({ items: [MATERIALIZATION] }),
-      'sync.backend-handle-list': vi.fn().mockResolvedValue({ items: [BACKEND_HANDLE] }),
       'sync.output-manifest-list': vi.fn().mockResolvedValue({ items: [OUTPUT_MANIFEST] }),
       'sync.change-set-list': vi.fn().mockResolvedValue({ items: [CHANGE_SET] }),
       'sync.staged-review-list': vi
@@ -566,7 +549,6 @@ function syncCalls(client: CoreClient) {
     submitDecision: vi.mocked(client.operations['sync.review-decide']).mock.calls,
     listSnapshots: vi.mocked(client.operations['sync.input-snapshot-list']).mock.calls,
     listMaterializations: vi.mocked(client.operations['sync.materialization-list']).mock.calls,
-    listHandles: vi.mocked(client.operations['sync.backend-handle-list']).mock.calls,
     listManifests: vi.mocked(client.operations['sync.output-manifest-list']).mock.calls,
     listChangeSets: vi.mocked(client.operations['sync.change-set-list']).mock.calls,
     listStaged: vi.mocked(client.operations['sync.staged-review-list']).mock.calls,
@@ -763,7 +745,7 @@ describe('Workspace changes', () => {
     expect(screen.getByRole('region', { name: 'Materializations' })).toHaveTextContent(
       /openshell/i
     );
-    expect(screen.getByRole('region', { name: 'Backend handles' })).toHaveTextContent(/pending/i);
+    expect(screen.queryByRole('region', { name: 'Backend handles' })).toBeNull();
     expect(screen.getByRole('region', { name: 'Worker outputs' })).toHaveTextContent(
       'docs/spec.md'
     );
@@ -779,7 +761,7 @@ describe('Workspace changes', () => {
     expect(within(recovery).getByText(OUTPUT_MANIFEST.id)).toBeInTheDocument();
     expect(within(recovery).getByText(EVIDENCE_BUNDLE_ID)).toBeInTheDocument();
     expect(within(recovery).getByText(MATERIALIZATION.id)).toBeInTheDocument();
-    expect(within(recovery).getByText(BACKEND_HANDLE.id)).toBeInTheDocument();
+    expect(within(recovery).getByText(RETAINED_HANDLE_ID)).toBeInTheDocument();
     expect(
       within(recovery).getByText(
         'Some files of a worker may not be here yet. Choose what happens with them.'
@@ -821,7 +803,6 @@ describe('Workspace changes', () => {
         submitDecision: [],
         listSnapshots: [[{ workspaceId: WORKSPACE.id }]],
         listMaterializations: [[{ workspaceId: WORKSPACE.id }]],
-        listHandles: [[{ workspaceId: WORKSPACE.id }]],
         listManifests: [[{ workspaceId: WORKSPACE.id }]],
         listChangeSets: [[{ workspaceId: WORKSPACE.id }]],
         listStaged: [[{ workspaceId: WORKSPACE.id }]],
@@ -995,7 +976,6 @@ describe('Workspace changes', () => {
         'sync.review-list',
         'sync.input-snapshot-list',
         'sync.materialization-list',
-        'sync.backend-handle-list',
         'sync.output-manifest-list',
         'sync.change-set-list',
         'sync.staged-review-list',

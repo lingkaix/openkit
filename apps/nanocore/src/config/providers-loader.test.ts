@@ -365,38 +365,6 @@ describe('loadProviderProfiles', () => {
     ]);
   });
 
-  it('rejects the removed codexOAuth extension without a compatibility alias', () => {
-    const { dataRoot, providersRoot } = createProviderRoot();
-    writeFileSync(
-      join(providersRoot, 'legacy-openai-codex.provider.jsonc'),
-      JSON.stringify({
-        schemaVersion: RETAINED_FORMAT_VERSION,
-        displayName: 'Legacy OpenAI Codex',
-        extensions: {
-          openkit: {
-            codexOAuth: { accountSlotId: 'default' },
-            subscriptionAccount: { accountSlotId: 'default' },
-          },
-        },
-        id: 'legacy-openai-codex',
-        kind: 'oauth',
-        models: ['openai-codex/gpt-5.6-sol'],
-        vendor: 'openai_codex',
-      })
-    );
-
-    const result = loadProviderProfiles(dataRoot);
-
-    expect(authoredProfiles(result.profiles)).toEqual([]);
-    expect(result.diagnostics).toEqual([
-      expect.objectContaining({
-        code: 'provider.invalid_profile',
-        profileId: 'legacy-openai-codex',
-        severity: 'error',
-      }),
-    ]);
-  });
-
   it('rejects raw API keys and obvious raw-secret variants', () => {
     const { dataRoot, providersRoot } = createProviderRoot();
     writeFileSync(

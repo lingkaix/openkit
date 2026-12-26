@@ -175,6 +175,20 @@ export function listOpenKitAccessTokenRecordsInTx(tx: StorageReadTx): OpenKitAcc
   return rows.map(readOpenKitAccessTokenRow);
 }
 
+/** Lists potentially usable non-run access tokens in SQL so posture scans skip historical run tokens. */
+export function listActiveNonRunOpenKitAccessTokenRecordsInTx(
+  tx: StorageReadTx
+): OpenKitAccessTokenRecord[] {
+  const rows = tx.all<OpenKitAccessTokenRow>(
+    `SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens
+     WHERE run_subject_json IS NULL
+       AND (status = 'active' OR (status = 'rotated' AND rotated_grace_expires_at IS NOT NULL))
+       AND revoked_at IS NULL
+     ORDER BY issued_at DESC, token_id DESC`
+  );
+  return rows.map(readOpenKitAccessTokenRow);
+}
+
 /** Lists server-admin tokens owned by one user inside an off-Main storage transaction. */
 export function listOwnedServerAdminTokenRecordsInTx(
   tx: StorageReadTx,

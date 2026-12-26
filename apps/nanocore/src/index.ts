@@ -285,10 +285,12 @@ function compose(): CoreComposition {
           snapshot: readiness,
           vaultHealth: vault.backend().health().state,
           llmGatewayAvailable: facts.modelsAvailable?.() ?? false,
+          llmGatewayUnavailableMessage: facts.modelsUnavailableReason?.(),
           waitingTurnResults: facts.waitingTurnResults?.(),
           dataRoot,
           nanoHostListenerCertificateNotAfter: listeners?.nanoHostCertificateNotAfter() ?? null,
         }),
+      listenerPosture: () => required(listeners, 'listeners').snapshot(),
       shutdown: stopping.signal,
     },
     facts

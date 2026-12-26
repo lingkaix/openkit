@@ -5,6 +5,15 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { type ActionDescription, describeAction } from './action-descriptions.js';
+import { findActionReceiptOffMain } from './capability/gateway-storage.js';
+import {
+  type ExternalActionRuntime,
+  executeConnectorActionRead,
+  executeMcpActionRead,
+  executeMcpActionWrite,
+  findPinnedMcpAction,
+  isPersonActionCaller,
+} from './external-actions.js';
 import type { ActionCall } from './generative-kernel/app-operations.js';
 import {
   callLightAppAction,
@@ -18,11 +27,13 @@ import type { AdmittedOperationContext, ApprovalRequirement } from './operation-
 import { OperationError } from './operation-error.js';
 import { createOperationEngine } from './operation-invocation.js';
 import {
+  type ActionKey,
   actionApprovalIds,
   actionApprovalOperations,
 } from './runtime/action-approval-operations.js';
 import { type CapturedCall, changedNothing } from './runtime/approved-commands.js';
 import type { GateRecord } from './runtime/gate.js';
+import { requireMcpToolArguments } from './runtime/team-tools.js';
 import { contentMount } from './storage/content-body.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
@@ -30,9 +41,19 @@ import { workspaceTarget } from './storage/workspace-target.js';
 
 type CallInput = OperationInput<'action.call'>;
 type CallOutput = OperationOutput<'action.call'>;
+type ReadInput = OperationInput<'action.read'>;
+type ReadOutput = OperationOutput<'action.read'>;
+type McpKey = Extract<CallInput['key'], { readonly origin: 'mcp' }>;
+type ConnectorKey = Extract<ReadInput['key'], { readonly origin: 'connector' }>;
 
 /** The server that an approval names for an Action. The Actions of Core are no outside server. */
 const ACTION_SERVER = 'openkit-actions';
+
+/**
+ * Shared approval namespace for external MCP tool Actions.
+ * Omitting scope and serverId keeps approval identity equal to the `(workspaceId, requestId)` receipt.
+ */
+const MCP_ACTION_APPROVAL_APP_ID = 'origin:mcp';
 
 /** What the one who asked was signed in with. It names a Token and never holds its value. */
 const CredentialSchema = z.strictObject({
@@ -44,7 +65,11 @@ const CredentialSchema = z.strictObject({
   adminTokenId: z.string().exactOptional(),
 });
 
-/** Who asked, and under which conditions. The approved call runs only while both still hold. */
+/**
+ * Who asked, and under which Policy state. The approved call runs only while both still hold.
+ * External MCP writes store `conditions: []` when admission asked by default under the shipped
+ * Policy without an authored `require_approval` statement; Light App approvals require at least one.
+ */
 const IntentSchema = z.strictObject({
   operation: z.literal('action.call'),
   requester: z.strictObject({
@@ -53,9 +78,26 @@ const IntentSchema = z.strictObject({
   }),
   requirement: z.strictObject({
     policyWrites: z.int().nonnegative(),
-    conditions: z.array(z.strictObject({ id: z.string(), digest: z.string() })).min(1),
+    conditions: z.array(z.strictObject({ id: z.string(), digest: z.string() })),
   }),
 });
+
+/**
+ * Parses one stored Action approval intent together with its call origin. Light App approvals
+ * require at least one Policy condition; external MCP writes allow an empty list when admission
+ * asked by default under the shipped Policy.
+ */
+function readGovernedIntent(governedIntent: unknown, origin: CallInput['key']['origin']) {
+  const parsed = IntentSchema.parse(governedIntent);
+  if (origin !== 'mcp' && parsed.requirement.conditions.length === 0) {
+    throw new OperationError(
+      'invalid_approval',
+      'An App Action approval requires at least one Policy condition.',
+      409
+    );
+  }
+  return parsed;
+}
 
 /** Tells whether an approval is about an Action that this owner runs, and not a call of a Worker. */
 export const isActionApproval = ({ serverId, governedIntent }: GateRecord): boolean =>
@@ -74,8 +116,8 @@ export function asUnknownAction(error: unknown): never {
 }
 
 /**
- * Words of an App inside a sentence of OpenKit: in quotation marks that they cannot close, on one line,
- * and not longer than a person reads. An Agent can have written them to look like words of OpenKit.
+ * Words of an App or external server inside a sentence of OpenKit: in quotation marks that they
+ * cannot close, on one line, and not longer than a person reads.
  */
 function quoted(words: string, longest: number): string {
   const line = words
@@ -92,7 +134,13 @@ export const actionApprovalWords = (appTitle: string, actionId: string, purpose:
   description: `An agent asks to run this Action once, with exactly the values of this request. The App describes it as ${quoted(purpose, 512)}`,
 });
 
-/** The same call for the storage of its App. Only Apps have Actions. */
+/** What a person reads before deciding about one external MCP tool Action call. */
+export const mcpActionApprovalWords = (serverId: string, toolName: string, purpose: string) => ({
+  title: `Run the tool ${quoted(toolName, 80)} on the external server ${quoted(serverId, 80)}`,
+  description: `An agent asks to run ${quoted(toolName, 80)} on the external server ${quoted(serverId, 80)} once, with exactly the values of this request. OpenKit cannot undo this change. The server describes it as ${quoted(purpose, 512)}`,
+});
+
+/** The same call for the storage of its App. */
 function appCall(input: CallInput): ActionCall {
   const { key, workspaceId, requestId, version, bindingRevision } = input;
   if (key.origin !== 'app') throw actionNotFound();
@@ -107,7 +155,22 @@ function appCall(input: CallInput): ActionCall {
   };
 }
 
-/** Finds the Action that a caller names, exactly as its App exports it now. */
+/** Approval and serialization key for a mutating Action call. */
+function approvalKeyFor(input: CallInput): ActionKey {
+  if (input.key.origin === 'app') {
+    return { workspaceId: input.workspaceId, appId: input.key.appId, requestId: input.requestId };
+  }
+  if (input.key.origin === 'mcp') {
+    return {
+      workspaceId: input.workspaceId,
+      appId: MCP_ACTION_APPROVAL_APP_ID,
+      requestId: input.requestId,
+    };
+  }
+  throw actionNotFound();
+}
+
+/** Finds the App Action that a caller names, exactly as its App exports it now. */
 async function findNamedAction(
   dataRoot: string,
   { workspaceId, key, version, bindingRevision }: OperationInput<'action.describe'>,
@@ -128,7 +191,7 @@ async function findNamedAction(
   throw actionNotFound();
 }
 
-/** Describes the Action that a caller names, exactly as its App exports it now. */
+/** Describes the App Action that a caller names, exactly as its App exports it now. */
 export const describeNamedAction = async (
   dataRoot: string,
   input: OperationInput<'action.describe'>,
@@ -170,13 +233,13 @@ function withoutResult(approval: GateRecord): OperationError {
   if (approval.resolution === 'granted' && approval.disposition === null)
     return because(
       'approval_running',
-      'OpenKit started the approved call and has no end of it yet. Send the same call again to read it. If this does not change, look at the App before you send a new call.'
+      'OpenKit started the approved call and has no end of it yet. Send the same call again to read it. If this does not change, inspect the target before sending a new call.'
     );
   const reason = approval.dispositionReason ?? approval.invalidatingEvent;
-  return approval.disposition === 'outcome-unknown'
+  return approval.disposition === 'outcome-unknown' || approval.disposition === 'approved-executed'
     ? because(
         'outcome_unknown',
-        'It is not known how the approved call ended. The App shows no record of it now. Look at the App before you send a new call.',
+        'It is not known how the approved call ended. Inspect the target before sending a new call.',
         reason
       )
     : because(
@@ -189,18 +252,29 @@ function withoutResult(approval: GateRecord): OperationError {
 export type ActionCalls = ReturnType<typeof createActionCalls>;
 
 /**
- * Runs one exact Action once for each request id of its App.
+ * Runs one exact Action once for each request id of its App or Workspace MCP namespace.
  *
  * Where Policy asks for an approval, the call waits as an approval that holds it whole. The answer of
  * the person in OpenKit runs it, and only that: a repeat of the call reads what became of it.
  */
-export function createActionCalls(owner: OperationAdmissionOwner) {
+export function createActionCalls(
+  owner: OperationAdmissionOwner,
+  externalRuntime?: Omit<ExternalActionRuntime, 'dataRoot'>
+) {
   const { dataRoot } = owner;
+  const resolvedExternalRuntime: ExternalActionRuntime = {
+    dataRoot,
+    vault: externalRuntime?.vault,
+    workerMcpGateway: externalRuntime?.workerMcpGateway,
+    connectorExchange: externalRuntime?.connectorExchange,
+  };
+  /** In-flight `(workspaceId, requestId)` MCP writes currently executing inside this Core process. */
+  const activeMcpWriteKeys = new Set<string>();
 
   const accessOf = ({ workspaceId }: ActionCall, context: AdmittedOperationContext) =>
     lightAppAccess(dataRoot, workspaceId, context);
 
-  async function findApproval(key: ActionCall): Promise<GateRecord | null> {
+  async function findApproval(key: ActionKey): Promise<GateRecord | null> {
     const { workspaceId } = key;
     return await getCoreStorageClient(dataRoot).read(
       await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
@@ -213,13 +287,91 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
     );
   }
 
+  /** Replays or refuses an external MCP write from its unified `capability_calls` receipt. */
+  async function replyFromMcpReceipt(
+    input: CallInput & { readonly key: McpKey },
+    context: AdmittedOperationContext
+  ): Promise<CallOutput | null> {
+    const found = await findActionReceiptOffMain(
+      { scope: 'workspace', dataRoot, workspaceId: input.workspaceId },
+      input.requestId
+    );
+    if (!found) return null;
+    if (
+      !isDeepStrictEqual(found.receipt.targetKey, input.key) ||
+      found.receipt.argumentsDigest !== `sha256:${sha256CanonicalJson(input.arguments)}` ||
+      !isDeepStrictEqual(found.receipt.actorRef, context.actorRef)
+    ) {
+      throw new OperationError(
+        'idempotency_key_conflict',
+        'This requestId was already used for another call.',
+        409
+      );
+    }
+    if (found.status === 'succeeded') {
+      if (found.receipt.resultOmitted === true) {
+        return {
+          result: null,
+          externallyInfluenced: true,
+          resultOmitted: true,
+          resultOmittedReason: 'result_too_large',
+        };
+      }
+      return {
+        result: found.receipt.result ?? null,
+        externallyInfluenced: true,
+      };
+    }
+    if (found.status === 'running') {
+      const inFlightKey = JSON.stringify([input.workspaceId, input.requestId]);
+      if (activeMcpWriteKeys.has(inFlightKey)) {
+        throw new OperationError(
+          'approval_running',
+          'OpenKit started the call and has no end of it yet. Send the same call again to read it. If this does not change, inspect the external system before sending a new call.',
+          409,
+          { details: { capabilityCallId: found.callId } }
+        );
+      }
+      throw new OperationError(
+        'outcome_unknown',
+        'It is not known how this call ended. Inspect the external system before sending a new call.',
+        409,
+        { details: { capabilityCallId: found.callId, reason: 'interrupted' } }
+      );
+    }
+    if (found.status === 'failed' || found.status === 'denied') {
+      throw new OperationError(
+        'action_not_run',
+        'The call did not run and never will. A new call needs a new requestId.',
+        409,
+        {
+          details: {
+            capabilityCallId: found.callId,
+            ...(found.errorCode ? { reason: found.errorCode } : {}),
+          },
+        }
+      );
+    }
+    throw new OperationError(
+      'outcome_unknown',
+      'It is not known how this call ended. Inspect the external system before sending a new call.',
+      409,
+      {
+        details: {
+          capabilityCallId: found.callId,
+          ...(found.errorCode ? { reason: found.errorCode } : {}),
+        },
+      }
+    );
+  }
+
   /** Reads what became of an approval, for the one who asked with exactly this call. */
   async function resultOf(
     approval: GateRecord,
     input: CallInput,
     context: AdmittedOperationContext
   ): Promise<CallOutput> {
-    const { requester } = IntentSchema.parse(approval.governedIntent);
+    const { requester } = readGovernedIntent(approval.governedIntent, input.key.origin);
     if (
       approval.canonicalArgumentsJson !== canonicalJsonText(input) ||
       !isDeepStrictEqual(requester.actorRef, context.actorRef)
@@ -229,14 +381,21 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
         'This requestId was already used for another call.',
         409
       );
-    // After an unknown end, the App still tells whether the record exists.
     if (
       approval.disposition === 'approved-executed' ||
       approval.disposition === 'outcome-unknown'
     ) {
-      const call = appCall(input);
-      const result = await findActionResult(accessOf(call, context), context, call);
-      if (result) return { result };
+      if (input.key.origin === 'mcp') {
+        const replayed = await replyFromMcpReceipt(
+          input as CallInput & { readonly key: McpKey },
+          context
+        );
+        if (replayed) return replayed;
+      } else {
+        const call = appCall(input);
+        const result = await findActionResult(accessOf(call, context), context, call);
+        if (result) return { result };
+      }
     }
     throw withoutResult(approval);
   }
@@ -256,8 +415,15 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
       );
     // The approval can outlive a browser session. The membership of the person decides then.
     const { sessionId: _session, selfMemoryAccess: _memory, ...credential } = context.actor;
-    const call = appCall(input);
-    const { workspaceId, appId, requestId } = call;
+    const intent = readGovernedIntent(
+      {
+        operation: 'action.call',
+        requester: { actorRef: context.actorRef, credential },
+        requirement,
+      },
+      input.key.origin
+    );
+    const { workspaceId, appId, requestId } = approvalKeyFor(input);
     const target = await workspaceTarget(dataRoot, workspaceId, {
       access: 'write',
       signal: context.signal,
@@ -281,11 +447,8 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
         serverId: ACTION_SERVER,
         canonicalArgumentsJson: canonicalJsonText(input),
         argumentsDigest: sha256CanonicalJson(input),
-        intent: IntentSchema.parse({
-          operation: 'action.call',
-          requester: { actorRef: context.actorRef, credential },
-          requirement,
-        }),
+        ...(input.key.origin === 'mcp' ? { externallyInfluenced: true } : {}),
+        intent,
       },
       { signal: context.signal }
     );
@@ -295,9 +458,9 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
   /** The last call under each request id. */
   const calls = new Map<string, Promise<unknown>>();
 
-  /** Runs the calls under one request id one after the other: the App and the approvals share it. */
+  /** Runs the calls under one request id one after the other: the target and approvals share it. */
   async function inTurn<T>(
-    { workspaceId, appId, requestId }: ActionCall,
+    { workspaceId, appId, requestId }: ActionKey,
     run: () => Promise<T>
   ): Promise<T> {
     const id = JSON.stringify([workspaceId, appId, requestId]);
@@ -310,12 +473,12 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
     }
   }
 
-  async function call(input: CallInput, context: AdmittedOperationContext): Promise<CallOutput> {
+  async function callApp(input: CallInput, context: AdmittedOperationContext): Promise<CallOutput> {
     const named = appCall(input);
     // An approval whose end could not be stored still has its record in the App.
     const earlier = await findActionResult(accessOf(named, context), context, named);
     if (earlier) return { result: earlier };
-    const asked = await findApproval(named);
+    const asked = await findApproval(approvalKeyFor(input));
     if (asked) return await resultOf(asked, input, context);
     const requirement = context.approvalRequirement;
     const current = underRequirement(context, requirement);
@@ -327,36 +490,93 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
     return await resultOf(await ask(input, words, current, requirement), input, context);
   }
 
+  async function callMcp(
+    input: CallInput & { readonly key: McpKey },
+    context: AdmittedOperationContext
+  ): Promise<CallOutput> {
+    if (!isPersonActionCaller(context)) throw actionNotFound();
+    const requirement = context.approvalRequirement;
+    // Proves admission decided for this write; not a rule that writes always ask. In a future
+    // release a Policy may allow a write without confirmation explicitly, while an absent decision stays a fault.
+    if (!requirement) {
+      throw new OperationError(
+        'internal_error',
+        'Admission did not supply an approval decision for this external MCP write.',
+        500
+      );
+    }
+    // Receipt check runs FIRST so a finished or running call is never asked again.
+    const fromReceipt = await replyFromMcpReceipt(input, context);
+    if (fromReceipt) return fromReceipt;
+    const asked = await findApproval(approvalKeyFor(input));
+    if (asked) return await resultOf(asked, input, context);
+    const current = underRequirement(context, requirement);
+    const resolved = await findPinnedMcpAction(resolvedExternalRuntime, input, current);
+    if (!resolved || resolved.tool.effect !== 'write') throw actionNotFound();
+    try {
+      requireMcpToolArguments(resolved.tool.definition.inputSchema, input.arguments);
+    } catch (error) {
+      if (error instanceof OperationError && error.code === 'mcp-invalid-arguments') {
+        throw new OperationError('validation_failed', error.message, 400, { cause: error });
+      }
+      throw error;
+    }
+    const words = mcpActionApprovalWords(
+      resolved.serverId,
+      resolved.tool.name,
+      resolved.description.purpose
+    );
+    return await resultOf(await ask(input, words, current, requirement), input, current);
+  }
+
   /**
    * Runs the call that a person just approved. The one who asked is admitted again as now, and the
    * conditions must be the ones that the person approved under.
    */
   const runApproved: CapturedCall = async (approval) => {
     try {
-      const { requester, requirement } = IntentSchema.parse(approval.governedIntent);
+      const parsedInput = JSON.parse(approval.canonicalArgumentsJson ?? 'null') as CallInput;
+      const { requester, requirement } = readGovernedIntent(
+        approval.governedIntent,
+        parsedInput?.key?.origin
+      );
       const run = createOperationEngine(
         {
           'action.call': async (input: CallInput, context: AdmittedOperationContext) => {
-            const named = appCall(input);
             const current = underRequirement(context, requirement);
+            if (input.key.origin === 'mcp') {
+              return await executeMcpActionWrite(
+                resolvedExternalRuntime,
+                input as CallInput & { readonly key: McpKey },
+                current,
+                activeMcpWriteKeys
+              );
+            }
+            const named = appCall(input);
             return { result: await callLightAppAction(accessOf(named, current), current, named) };
           },
         },
         owner
       );
-      const { result } = await run(
-        'action.call',
-        JSON.parse(approval.canonicalArgumentsJson ?? 'null'),
-        { kind: 'public', actor: requester.credential, delivery: 'model' }
-      );
+      const output = await run('action.call', parsedInput, {
+        kind: 'public',
+        actor: requester.credential,
+        delivery: 'model',
+      });
       return {
         disposition: 'approved-executed',
         reason: null,
-        result: result as Readonly<Record<string, unknown>>,
+        // External MCP write results stay in capability_calls receipts, never in pending_requests.
+        result:
+          parsedInput?.key?.origin === 'mcp'
+            ? null
+            : (output.result as Readonly<Record<string, unknown>>),
       };
     } catch (error) {
+      const outcomeUnknown = error instanceof OperationError && error.code === 'outcome_unknown';
       return {
-        disposition: changedNothing(error) ? 'execution-error' : 'outcome-unknown',
+        disposition:
+          !outcomeUnknown && changedNothing(error) ? 'execution-error' : 'outcome-unknown',
         reason: error instanceof OperationError ? error.code : 'effect-unproven',
         result: null,
       };
@@ -364,8 +584,43 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
   };
 
   return {
-    call: async (input: CallInput, context: AdmittedOperationContext) =>
-      await inTurn(appCall(input), () => call(input, context)).catch(asUnknownAction),
+    externalRuntime: resolvedExternalRuntime,
+    read: async (input: ReadInput, context: AdmittedOperationContext): Promise<ReadOutput> => {
+      if (input.key.origin === 'mcp') {
+        return await executeMcpActionRead(
+          resolvedExternalRuntime,
+          input as ReadInput & { readonly key: McpKey },
+          context
+        ).catch(asUnknownAction);
+      }
+      if (input.key.origin === 'connector') {
+        return await executeConnectorActionRead(
+          resolvedExternalRuntime,
+          input as ReadInput & { readonly key: ConnectorKey },
+          context
+        ).catch(asUnknownAction);
+      }
+      throw actionNotFound();
+    },
+    call: async (input: CallInput, context: AdmittedOperationContext): Promise<CallOutput> => {
+      if (input.key.origin === 'mcp') {
+        if (!isPersonActionCaller(context)) throw actionNotFound();
+        const inFlightKey = JSON.stringify([input.workspaceId, input.requestId]);
+        if (activeMcpWriteKeys.has(inFlightKey)) {
+          const replayed = await replyFromMcpReceipt(
+            input as CallInput & { readonly key: McpKey },
+            context
+          ).catch(asUnknownAction);
+          if (replayed) return replayed;
+        }
+        return await inTurn(approvalKeyFor(input), () =>
+          callMcp(input as CallInput & { readonly key: McpKey }, context)
+        ).catch(asUnknownAction);
+      }
+      return await inTurn(approvalKeyFor(input), () => callApp(input, context)).catch(
+        asUnknownAction
+      );
+    },
     runApproved,
   };
 }

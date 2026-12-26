@@ -20,6 +20,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { reportEnvironment, reportOfProcess, testBuildDirectory } from './coverage-reports.js';
+import { releaseHostPorts } from './host-port.js';
 
 /** Vitest is present for NanoCore cases. Browser e2e loads this helper without the Vitest runner. */
 const vitest = await import('vitest')
@@ -303,6 +304,7 @@ export async function disposeCores(): Promise<void> {
   try {
     await stopCores();
   } finally {
+    releaseHostPorts();
     await Promise.all([...roots].map((root) => rm(root, { recursive: true, force: true })));
     roots.clear();
   }
@@ -319,7 +321,7 @@ export async function copyRoot(dataRoot: string): Promise<string> {
   return copy;
 }
 
-const layouts = new Map<boolean, Promise<string>>();
+const layouts = new Map<string, Promise<string>>();
 
 /**
  * Places the build that the Vitest setup compiled into the layout of a repository checkout.
@@ -327,9 +329,11 @@ const layouts = new Map<boolean, Promise<string>>();
  * Core finds its packages, assets and native Retrieval Kernel relative to its own location, so the compiled entry must stand where the shipped entry stands.
  *
  * @param identified Whether the build names its source commit, as a released build does. Backup, restore and deletion need that, and such a build also captures Workspaces by itself.
+ * @param releaseTag Optional v-prefixed release tag written beside the source commit.
  */
-function compiledCore(identified: boolean): Promise<string> {
-  const known = layouts.get(identified);
+function compiledCore(identified: boolean, releaseTag?: string): Promise<string> {
+  const key = identified ? (releaseTag ?? 'source') : 'unidentified';
+  const known = layouts.get(key);
   if (known) return known;
   const layout = (async () => {
     const repository = fileURLToPath(new URL('../../../..', import.meta.url));
@@ -350,11 +354,11 @@ function compiledCore(identified: boolean): Promise<string> {
     if (identified)
       await writeFile(
         join(app, 'dist', 'source-build-identity.json'),
-        JSON.stringify({ releaseTag: null, sourceCommit: '0'.repeat(40) })
+        JSON.stringify({ releaseTag: releaseTag ?? null, sourceCommit: '0'.repeat(40) })
       );
     return app;
   })();
-  layouts.set(identified, layout);
+  layouts.set(key, layout);
   return layout;
 }
 
@@ -362,8 +366,12 @@ function compiledCore(identified: boolean): Promise<string> {
  * Returns the compiled Core layout directory, optionally pointing `drizzle/` at a caller-owned
  * directory (for testing upgrades across additive migrations without modifying shipped journals).
  */
-async function compiledCoreWithDrizzle(identified: boolean, drizzleDir?: string): Promise<string> {
-  const baseApp = await compiledCore(identified);
+async function compiledCoreWithDrizzle(
+  identified: boolean,
+  drizzleDir?: string,
+  releaseTag?: string
+): Promise<string> {
+  const baseApp = await compiledCore(identified, releaseTag);
   if (!drizzleDir) return baseApp;
   const root = await fixtureRoot();
   const app = join(root, 'apps', 'nanocore');
@@ -505,6 +513,8 @@ export interface CoreStart {
   readonly mode?: 'local' | 'server';
   /** Runs a build that names its source commit, which backup, restore and deletion need. */
   readonly identified?: boolean;
+  /** Optional v-prefixed release tag written beside the source commit when `identified` is true. */
+  readonly releaseTag?: string;
   readonly env?: Readonly<Record<string, string>>;
   /** Moves the clock of the process this many days ahead, as when the deployment starts again after that time. */
   readonly daysLater?: number;
@@ -555,7 +565,11 @@ export function coreProcessEnv(
 export async function startCore(options: CoreStart) {
   const port = await freePort(await configuredCorePorts(options.dataRoot));
   const baseUrl = `http://127.0.0.1:${port}`;
-  const app = await compiledCoreWithDrizzle(options.identified ?? false, options.drizzleDir);
+  const app = await compiledCoreWithDrizzle(
+    options.identified ?? false,
+    options.drizzleDir,
+    options.releaseTag
+  );
   const entry = join(app, 'dist', 'index.js');
   const report = reportOfProcess(entry);
   const child = spawn(process.execPath, [entry], {
@@ -579,11 +593,16 @@ export async function startCore(options: CoreStart) {
     vitest?.onTestFailed(() => {
       // Only the causes whose text `logRedactedErrorCause` chose, and how each Turn of a Worker ended.
       // A case can look for secrets in the rest.
-      const records = wrote.output.match(/^[a-z][a-z0-9_]* \{(?: .*\}|\n[\s\S]*?\n\})$/gm) ?? [];
+      const records =
+        wrote.output.match(
+          /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)* \{(?: .*\}|\n[\s\S]*?\n\})$/gm
+        ) ?? [];
       const causes = records
         .filter((record) => /^worker_turn_ended |\bcauses: /.test(record))
         .slice(-10);
-      if (causes.length > 0) console.error(`Causes that Core recorded:\n${causes.join('\n')}`);
+      // The TAP reporter omits intercepted console output on failure.
+      if (causes.length > 0)
+        process.stderr.write(`Causes that Core recorded:\n${causes.join('\n')}\n`);
     });
   } catch {
     // A Core that a hook starts belongs to no single case.

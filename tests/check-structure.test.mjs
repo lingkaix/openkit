@@ -6,10 +6,13 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  APP_ENTRYPOINTS,
   analyzeStructure,
+  assertNamedPathsExist,
   D4_BAND,
   emptyBaseline,
   evaluateBaseline,
+  findMissingBaselinePaths,
   PRIMITIVE_OWNERS,
   shrinkBaseline,
   snapshotBaseline,
@@ -794,4 +797,69 @@ test('D8 reports uncalled exports (including test-only) while respecting callers
       assert.ok(parseErrors.includes('scripts/broken-consumer.mjs'));
     }
   );
+});
+
+test('named owner, entrypoint, and baseline file paths fail closed when missing on disk', () => {
+  const requiredFiles = {};
+  for (const files of Object.values(PRIMITIVE_OWNERS)) {
+    for (const rel of files) requiredFiles[rel] = 'export const ok = 1;\n';
+  }
+  for (const rel of APP_ENTRYPOINTS) requiredFiles[rel] = 'export const entry = 1;\n';
+
+  withTree(requiredFiles, (root) => {
+    assert.doesNotThrow(() => assertNamedPathsExist(root));
+    const missingOwner = {
+      ...PRIMITIVE_OWNERS,
+      'sandbox-delete-effect': ['apps/nanocore/src/moved/missing-owner.ts'],
+    };
+    assert.throws(
+      () => assertNamedPathsExist(root, missingOwner, APP_ENTRYPOINTS),
+      /PRIMITIVE_OWNERS\[sandbox-delete-effect\]: apps\/nanocore\/src\/moved\/missing-owner\.ts/
+    );
+    assert.throws(
+      () =>
+        assertNamedPathsExist(
+          root,
+          PRIMITIVE_OWNERS,
+          new Set(['apps/nanocore/src/missing-entry.ts'])
+        ),
+      /APP_ENTRYPOINTS: apps\/nanocore\/src\/missing-entry\.ts/
+    );
+  });
+
+  withTree({ 'apps/nanocore/src/a.ts': 'export const a = 1;\n' }, (root) => {
+    const baseline = join(root, 'baseline.json');
+    writeFileSync(baseline, `${JSON.stringify(emptyBaseline())}\n`);
+    const missingNamedRun = spawnSync(
+      process.execPath,
+      [script, '--root', root, '--baseline', baseline, '--check-named-paths'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(missingNamedRun.status, 1);
+    assert.match(missingNamedRun.stderr, /PRIMITIVE_OWNERS\[/);
+
+    const staleBaseline = {
+      D1: { 'apps/nanocore/src/moved-away.ts :: fn :: canonical-json': 1 },
+      D2: { 'apps/nanocore/src/a.ts -> apps/nanocore/src/gone-edge.ts': 1 },
+    };
+    assert.deepEqual(findMissingBaselinePaths(root, staleBaseline), [
+      'D1 apps/nanocore/src/moved-away.ts',
+      'D2 apps/nanocore/src/gone-edge.ts',
+    ]);
+    writeFileSync(baseline, `${JSON.stringify(staleBaseline)}\n`);
+    const staleRun = spawnSync(process.execPath, [script, '--root', root, '--baseline', baseline], {
+      encoding: 'utf8',
+    });
+    assert.equal(staleRun.status, 1);
+    assert.match(staleRun.stderr, /D1 apps\/nanocore\/src\/moved-away\.ts/);
+    assert.match(staleRun.stderr, /D2 apps\/nanocore\/src\/gone-edge\.ts/);
+
+    const updated = spawnSync(
+      process.execPath,
+      [script, '--root', root, '--baseline', baseline, '--update'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(updated.status, 0, updated.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(baseline, 'utf8')), emptyBaseline());
+  });
 });

@@ -2,6 +2,8 @@ import {
   type GitFailureExplanation,
   type HarnessNativeConfigurationRefusal,
   HarnessNativeConfigurationRefusalSchema,
+  type HarnessSkillSupplyRefusal,
+  HarnessSkillSupplyRefusalSchema,
   type WorkerStartupFailure,
   WorkerStartupFailureSchema,
 } from '@openkit/worker-protocol';
@@ -48,26 +50,50 @@ function configurationSentence({ entry, problem }: HarnessNativeConfigurationRef
   return `The Worker could not start, because ${subject} ${CONFIGURATION_PROBLEMS[problem]}. Correct ${object}, and then send the request again.`;
 }
 
+const SKILL_SUPPLY_PROBLEMS: Record<
+  Exclude<HarnessSkillSupplyRefusal['problem'], 'invalid_supply_list'>,
+  (named: string) => string
+> = {
+  unsupported_entry: (named) => `${named} cannot be placed by this Worker`,
+  missing_skill_file: (named) => `${named} is missing its SKILL.md file`,
+  digest_mismatch: (named) => `${named} did not match its verified digest`,
+  runtime_load_failed: (named) => `the Worker runtime could not load ${named}`,
+};
+
+/** Says which supplied Skill could not be placed or loaded and what to do next, without exposing paths or runtime text. */
+function skillSupplySentence({ entry, problem }: HarnessSkillSupplyRefusal): string {
+  if (problem === 'invalid_supply_list') {
+    return 'The Worker could not start, because its Skill supply list is not valid. Remove or correct the Skills on the Agent, and then send the request again.';
+  }
+  const [named, target] = entry
+    ? [`the Skill "${entry}"`, 'this Skill']
+    : ['a supplied Skill', 'the Skill'];
+  return `The Worker could not start, because ${SKILL_SUPPLY_PROBLEMS[problem](named)}. Remove ${target} from the Agent or correct it, and then send the request again.`;
+}
+
 /** A Harness refused before its Worker ran. It keeps what the Worker saw when its fetch failed. */
 export class WorkerStartRefusedError extends OperationError {
   readonly explanation: GitFailureExplanation | undefined;
 
   /**
    * @param refused What did not happen, as one sentence.
-   * @param body The refusal. It can name the step and the reason, or the entry of the person's configuration that is wrong.
+   * @param body The refusal. It can name the step and the reason, the entry of the person's configuration that is wrong, or the supplied Skill that could not be placed.
    */
   constructor(code: string, refused: string, body: Readonly<Record<string, unknown>>) {
     const { data } = WorkerStartupFailureSchema.safeParse(body.startupFailure);
     const configuration = HarnessNativeConfigurationRefusalSchema.safeParse(
       body.nativeConfiguration
     ).data;
+    const skillSupply = HarnessSkillSupplyRefusalSchema.safeParse(body.skillSupply).data;
     super(
       code,
       configuration
         ? configurationSentence(configuration)
-        : data
-          ? `${refused} (${data.stage}: ${data.reason})${adviceOf(data)}`
-          : refused,
+        : skillSupply
+          ? skillSupplySentence(skillSupply)
+          : data
+            ? `${refused} (${data.stage}: ${data.reason})${adviceOf(data)}`
+            : refused,
       409
     );
     this.explanation = data?.explanation;

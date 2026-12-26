@@ -24,11 +24,9 @@ import type { ReasoningEffort } from '@openkit/protocol';
 import { workerTurnCapturePaths } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { OpenAICompatibleResponsesRequest } from '../../../../apps/nanocore/src/llm/openai-compatible-client.js';
-import {
-  createDefaultPiAiGatewayModels,
-  PiAiGatewayClient,
-} from '../../../../apps/nanocore/src/llm/pi-ai-client.js';
+import { PiAiGatewayClient } from '../../../../apps/nanocore/src/llm/pi-ai-client.js';
 import { LLMGatewayProviderDispatcher } from '../../../../apps/nanocore/src/llm/provider-dispatcher.js';
+import { createDefaultPiAiGatewayModels } from '../../../../apps/nanocore/src/llm/stock-providers.js';
 import type { ResolvedLLMProviderConfig } from '../../../../apps/nanocore/src/providers/llm-config.js';
 import type {
   WorkerAdapterLlmRoute,

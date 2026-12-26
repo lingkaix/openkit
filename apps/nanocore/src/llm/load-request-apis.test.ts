@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
 import { expect, it } from 'vitest';
 import { loadRequestServingApis, REQUEST_SERVING_API_MODULES } from './load-request-apis.js';
-import { createDefaultPiAiGatewayModels } from './pi-ai-client.js';
+import { createDefaultPiAiGatewayModels } from './stock-providers.js';
 
 /** Lazy API modules that one registered provider loads on its first model request. */
 function lazyApisOf(providerId: string): string[] {

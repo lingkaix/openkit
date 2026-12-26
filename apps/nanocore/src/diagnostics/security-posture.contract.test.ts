@@ -1,0 +1,820 @@
+// openkit-test-platform: posix
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { allocateEntityId } from '@openkit/protocol';
+import { afterAll, describe, expect, it } from 'vitest';
+import {
+  type Caller,
+  type Core,
+  copyRoot,
+  disposeCores,
+  freePort,
+  neverInReplies,
+  ok,
+  openSession,
+  PASSWORD,
+  seedTeam,
+  startCore,
+  WEB_ORIGIN,
+} from '../test-support/core-process.js';
+import { placeVaultKey } from '../test-support/stored-credentials.js';
+
+const DAY_MS = 86_400_000;
+const RELEASE_TAG = 'v0.2.0';
+const OLDER_DATA_ROOT_ARCHIVE = fileURLToPath(
+  new URL('../test-support/older-data-roots/v0.2.0-rc.4.tar.gz', import.meta.url)
+);
+
+async function updateServerJsonc(
+  dataRoot: string,
+  mutate: (config: Record<string, unknown>) => Record<string, unknown>
+): Promise<void> {
+  const path = join(dataRoot, 'config', 'server.jsonc');
+  const current = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+  await writeFile(path, `${JSON.stringify(mutate(current), null, 2)}\n`);
+}
+
+async function waitForAllWorkspaceBackups(core: Core, caller: Caller): Promise<void> {
+  await expect
+    .poll(
+      async () => {
+        const report = ok(await core.call('diagnostics.security-posture', {}, caller));
+        return report.backupAge.workspaces.state;
+      },
+      { timeout: 60_000 }
+    )
+    .toBe('ok');
+}
+
+async function listDailyPostureEvents(core: Core, caller: Caller) {
+  const { auditEvents } = ok(await core.call('audit.server-list', { limit: 100 }, caller));
+  return auditEvents.filter(
+    (event: { action: string }) => event.action === 'diagnostics.security-posture'
+  ) as Array<{
+    id: string;
+    action: string;
+    category: string;
+    outcome: string;
+    severity: string;
+    resource: string | null;
+    summary: string;
+    actor: { kind: string; id: string } | null;
+    createdAt: string;
+  }>;
+}
+
+/** Creates a self-signed leaf certificate valid for `days` days for loopback TLS tests. */
+async function createSelfSignedTlsPair(dir: string, days: number) {
+  const certPath = join(dir, 'tls-cert.pem');
+  const keyPath = join(dir, 'tls-key.pem');
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'ec',
+      '-pkeyopt',
+      'ec_paramgen_curve:prime256v1',
+      '-nodes',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+      '-days',
+      String(days),
+      '-subj',
+      '/CN=127.0.0.1',
+      '-addext',
+      'subjectAltName=IP:127.0.0.1',
+    ],
+    { stdio: 'ignore' }
+  );
+  await chmod(keyPath, 0o600);
+  return { certPath, keyPath };
+}
+
+/** Prepares a well-run server Data Root that reaches overall `ok` once backed up. */
+async function seedHealthyServerRoot() {
+  const team = await seedTeam();
+  await updateServerJsonc(team.dataRoot, (config) => ({
+    ...config,
+    server: {
+      ...((config.server as Record<string, unknown> | undefined) ?? {}),
+      publicBaseUrl: WEB_ORIGIN,
+    },
+    auth: {
+      ...((config.auth as Record<string, unknown> | undefined) ?? {}),
+      signup: { enabled: false },
+    },
+  }));
+  return team;
+}
+
+describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', () => {
+  afterAll(async () => {
+    await disposeCores();
+  });
+
+  it('Case 1: enforces administrator-only admission and leaks no secrets or host paths', async () => {
+    const team = await seedHealthyServerRoot();
+    const keyFilePath = await placeVaultKey(team.dataRoot);
+    neverInReplies(keyFilePath, 'the Vault key file path');
+    const core = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      identified: true,
+      releaseTag: RELEASE_TAG,
+    });
+    try {
+      const admin = await openSession(core, 'administrator');
+      const member = await openSession(core, 'member');
+      const { token } = ok(
+        await core.call(
+          'token.create',
+          {
+            scope: 'server-admin',
+            ownerUserId: admin.userId,
+            workspaceIds: [],
+            expiresAt: new Date(Date.now() + 7 * DAY_MS).toISOString(),
+          },
+          admin.session
+        )
+      );
+      neverInReplies(token, 'an access token secret');
+      const bearer: Caller = { authorization: `Bearer ${token}` };
+
+      const fromSession = await core.call('diagnostics.security-posture', {}, admin.session);
+      const fromBearer = await core.call('diagnostics.security-posture', {}, bearer);
+      expect(ok(fromSession).service).toBe('nanocore');
+      expect(ok(fromBearer).service).toBe('nanocore');
+      expect(fromSession.raw).not.toContain(PASSWORD);
+      expect(fromSession.raw).not.toContain('okt_');
+      expect(fromSession.raw).not.toContain(keyFilePath);
+      expect(fromSession.raw).not.toContain(team.dataRoot);
+
+      const fromMember = await core.call('diagnostics.security-posture', {}, member.session);
+      expect(fromMember.status, fromMember.raw).toBe(403);
+      expect(fromMember.body?.code).toBe('deployment_admin_required');
+
+      const unauthenticated = await core.call('diagnostics.security-posture', {}, {});
+      expect(unauthenticated.status, unauthenticated.raw).toBe(401);
+    } finally {
+      await core.stop();
+    }
+  });
+
+  it('Case 2: reaches overall ok with zero findings on a well-run server, including short-lived tokens, Vault without a key file, and paused agent work as facts', async () => {
+    const team = await seedHealthyServerRoot();
+    // No keyFilePath configured (Vault stays locked / could be unlocked by key bytes) and agent work paused.
+    await updateServerJsonc(team.dataRoot, (config) => ({
+      ...config,
+      security: { pauseAgentWork: true },
+    }));
+    const core = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      identified: true,
+      releaseTag: RELEASE_TAG,
+    });
+    try {
+      const admin = await openSession(core, 'administrator');
+      // Short-lived 5-day token must NOT warn (Rule A); locked Vault and pauseAgentWork must NOT warn (Rules B, C).
+      ok(
+        await core.call(
+          'token.create',
+          {
+            scope: 'server-admin',
+            ownerUserId: admin.userId,
+            workspaceIds: [],
+            expiresAt: new Date(Date.now() + 5 * DAY_MS).toISOString(),
+          },
+          admin.session
+        )
+      );
+      ok(await core.call('backup.create', {}, admin.session));
+      await waitForAllWorkspaceBackups(core, admin.session);
+
+      const report = ok(await core.call('diagnostics.security-posture', {}, admin.session));
+      expect(report.overall).toBe('ok');
+      expect(report.unknownAreas).toEqual([]);
+      expect(report.findings).toEqual([]);
+      expect(report.tokenLifetime.accessTokens).toMatchObject({
+        usableCount: expect.any(Number),
+        longLivedCount: 0,
+        longLivedAdminCount: 0,
+        expiringSoonCount: expect.any(Number),
+      });
+      expect(report.tokenLifetime.accessTokens.expiringSoonCount).toBeGreaterThanOrEqual(1);
+      expect(report.vaultFileMode).toMatchObject({
+        vaultHealth: 'locked',
+        keyFileConfigured: false,
+        keyFile: { state: 'not-configured', observedMode: null },
+      });
+      expect(report.version).toMatchObject({
+        releaseTag: RELEASE_TAG,
+        buildKind: 'release',
+        agentWorkPaused: true,
+      });
+    } finally {
+      await core.stop();
+    }
+  });
+
+  it('Case 3: reports listener, sign-up, TLS expiry, and single listener restart findings', async () => {
+    const team = await seedTeam();
+    const nanoHostPort = await freePort();
+    const tlsDir = await mkdtemp(join(tmpdir(), 'openkit-posture-tls-'));
+    const tls = await createSelfSignedTlsPair(tlsDir, 10);
+    await updateServerJsonc(team.dataRoot, (config) => ({
+      ...config,
+      auth: { signup: { enabled: true } },
+      server: {
+        ...((config.server as Record<string, unknown> | undefined) ?? {}),
+        cors: { origins: ['http://remote-browser.example.invalid'] },
+      },
+      nanohost: {
+        identityId: 'nh_posture',
+        bind: { host: '127.0.0.1', port: nanoHostPort },
+        rendezvousUrl: `https://127.0.0.1:${nanoHostPort}`,
+        credentialRef: 'slot:A',
+        credentialSlots: {
+          A: {
+            secretPath: join(tlsDir, 'slot-a.secret'),
+            companionPath: join(tlsDir, 'slot-a.companion'),
+          },
+          B: {
+            secretPath: join(tlsDir, 'slot-b.secret'),
+            companionPath: join(tlsDir, 'slot-b.companion'),
+          },
+        },
+      },
+    }));
+
+    const core = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      identified: true,
+      releaseTag: RELEASE_TAG,
+      env: {
+        OPENKIT_TLS_CERT_FILE: tls.certPath,
+        OPENKIT_TLS_KEY_FILE: tls.keyPath,
+      },
+    });
+    try {
+      // Trigger a pending listener restart via runtime.file-update + runtime.reload.
+      const file = ok(
+        await core.call('runtime.file-read', { id: 'server.jsonc' }, team.administrator.session)
+      );
+      const parsed = JSON.parse(file.content) as Record<string, unknown>;
+      const nextPort = await freePort(new Set([nanoHostPort]));
+      const updated = {
+        ...parsed,
+        server: {
+          ...((parsed.server as Record<string, unknown> | undefined) ?? {}),
+          bind: { host: '127.0.0.1', port: nextPort },
+        },
+      };
+      ok(
+        await core.call(
+          'runtime.file-update',
+          {
+            id: 'server.jsonc',
+            kind: 'server',
+            content: `${JSON.stringify(updated, null, 2)}\n`,
+            expectedRevision: file.file.revision,
+          },
+          team.administrator.session
+        )
+      );
+      ok(await core.call('runtime.reload', {}, team.administrator.session));
+
+      const report = ok(
+        await core.call('diagnostics.security-posture', {}, team.administrator.session)
+      );
+      const codes = report.findings.map((finding: { code: string }) => finding.code);
+      expect(report.overall).toBe('attention');
+      expect(codes).toContain('signup_open');
+      expect(codes).toContain('listener_server_plaintext_public_url');
+      expect(codes).toContain('listener_insecure_cors_origin');
+      expect(codes).toContain('listener_nanohost_certificate_expiring');
+      // Rule D: one pending restart on listener gives listener_restart_pending ONLY, not version_config_restart_pending.
+      expect(codes).toContain('listener_restart_pending');
+      expect(codes).not.toContain('version_config_restart_pending');
+      expect(report.listener.nanoHost?.certificateState).toBe('warning');
+    } finally {
+      await core.stop();
+      await rm(tlsDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('Case 4: flags long-lived admin and non-admin tokens by total lifetime and clears them on revocation', async () => {
+    const team = await seedHealthyServerRoot();
+    const core = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      identified: true,
+      releaseTag: RELEASE_TAG,
+    });
+    try {
+      const admin = await openSession(core, 'administrator');
+      const longAdmin = ok(
+        await core.call(
+          'token.create',
+          {
+            scope: 'server-admin',
+            ownerUserId: admin.userId,
+            workspaceIds: [],
+            expiresAt: new Date(Date.now() + 180 * DAY_MS).toISOString(),
+          },
+          admin.session
+        )
+      );
+      const longUser = ok(
+        await core.call(
+          'token.create',
+          {
+            scope: 'user',
+            ownerUserId: team.member.userId,
+            workspaceIds: [],
+            expiresAt: new Date(Date.now() + 120 * DAY_MS).toISOString(),
+          },
+          admin.session
+        )
+      );
+      ok(
+        await core.call(
+          'token.create',
+          {
+            scope: 'user',
+            ownerUserId: team.member.userId,
+            workspaceIds: [],
+            expiresAt: new Date(Date.now() + 5 * DAY_MS).toISOString(),
+          },
+          admin.session
+        )
+      );
+
+      const before = ok(await core.call('diagnostics.security-posture', {}, admin.session));
+      const beforeCodes = before.findings.map((finding: { code: string }) => finding.code);
+      expect(beforeCodes).toContain('token_long_lived_admin');
+      expect(beforeCodes).toContain('token_long_lived');
+      expect(before.tokenLifetime.accessTokens).toMatchObject({
+        longLivedAdminCount: 1,
+        longLivedCount: 2,
+      });
+
+      ok(
+        await core.call(
+          'credential.revoke',
+          { kind: 'access-token', id: longAdmin.record.tokenId },
+          admin.session
+        )
+      );
+      ok(
+        await core.call(
+          'credential.revoke',
+          { kind: 'access-token', id: longUser.record.tokenId },
+          admin.session
+        )
+      );
+
+      const after = ok(await core.call('diagnostics.security-posture', {}, admin.session));
+      const afterCodes = after.findings.map((finding: { code: string }) => finding.code);
+      expect(afterCodes).not.toContain('token_long_lived_admin');
+      expect(afterCodes).not.toContain('token_long_lived');
+      expect(after.tokenLifetime.accessTokens).toMatchObject({
+        longLivedAdminCount: 0,
+        longLivedCount: 0,
+      });
+    } finally {
+      await core.stop();
+    }
+  });
+
+  it('Case 5: detects live Vault key-file mode drift while Vault stays unlocked', async () => {
+    const team = await seedHealthyServerRoot();
+    const keyFilePath = await placeVaultKey(team.dataRoot);
+    neverInReplies(keyFilePath, 'the Vault key file path');
+    const core = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      identified: true,
+      releaseTag: RELEASE_TAG,
+    });
+    try {
+      const admin = await openSession(core, 'administrator');
+      const initial = ok(await core.call('diagnostics.security-posture', {}, admin.session));
+      expect(initial.vaultFileMode).toMatchObject({
+        vaultHealth: 'available',
+        keyFileConfigured: true,
+        keyFile: { state: 'ok', observedMode: '0600' },
+      });
+
+      await chmod(keyFilePath, 0o644);
+      const drifted = await core.call('diagnostics.security-posture', {}, admin.session);
+      expect(drifted.raw).not.toContain(keyFilePath);
+      const body = ok(drifted);
+      expect(body.vaultFileMode.keyFile).toEqual({ state: 'invalid-mode', observedMode: '0644' });
+      expect(body.findings).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ code: 'vault_key_file_unsafe', severity: 'action-required' }),
+        ])
+      );
+
+      await chmod(keyFilePath, 0o600);
+      const restored = ok(await core.call('diagnostics.security-posture', {}, admin.session));
+      const restoredCodes = restored.findings.map((finding: { code: string }) => finding.code);
+      expect(restoredCodes).not.toContain('vault_key_file_unsafe');
+    } finally {
+      await chmod(keyFilePath, 0o600).catch(() => undefined);
+      await core.stop();
+    }
+  });
+
+  it('Case 6: reports missing, stale, unreadable, and older-baseline backups without counting un-admitted backups as fresh', async () => {
+    const team = await seedHealthyServerRoot();
+    const core = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      identified: true,
+      releaseTag: RELEASE_TAG,
+    });
+    let backupId: string;
+    try {
+      const admin = await openSession(core, 'administrator');
+      const before = ok(await core.call('diagnostics.security-posture', {}, admin.session));
+      expect(before.backupAge.dataRoot.state).toBe('none');
+      expect(before.findings).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'backup_data_root_missing',
+            summary: expect.stringContaining('backup folder of this server'),
+          }),
+        ])
+      );
+
+      backupId = ok(await core.call('backup.create', {}, admin.session)).backupId;
+      await waitForAllWorkspaceBackups(core, admin.session);
+      const fresh = ok(await core.call('diagnostics.security-posture', {}, admin.session));
+      expect(fresh.backupAge.dataRoot.state).toBe('ok');
+      expect(fresh.backupAge.workspaces.state).toBe('ok');
+
+      // Replace core.sqlite in the backup with a real older-release Core DB and re-seal the manifest
+      // inventory digest so only restore database-baseline admission rejects it: must NOT count as fresh!
+      const backupDir = join(`${team.dataRoot}.backups`, backupId);
+      const oldCoreBytes = execFileSync(
+        'tar',
+        ['-xzOf', OLDER_DATA_ROOT_ARCHIVE, './server/db/core.sqlite'],
+        { maxBuffer: 16 * 1024 * 1024 }
+      );
+      await writeFile(join(backupDir, 'server', 'db', 'core.sqlite'), oldCoreBytes);
+      await rm(join(backupDir, 'server', 'db', 'core.sqlite-wal'), { force: true });
+      await rm(join(backupDir, 'server', 'db', 'core.sqlite-journal'), { force: true });
+      const manifestPath = join(backupDir, 'openkit-data-root-backup.json');
+      const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+        contentDigest: string;
+        contentInventory: Array<{ path: string; bytes: number; digest: string }>;
+      };
+      const oldDigest = `sha256:${createHash('sha256').update(oldCoreBytes).digest('hex')}`;
+      manifest.contentInventory = manifest.contentInventory
+        .filter(
+          (entry) =>
+            entry.path !== 'server/db/core.sqlite-wal' &&
+            entry.path !== 'server/db/core.sqlite-journal'
+        )
+        .map((entry) =>
+          entry.path === 'server/db/core.sqlite'
+            ? { ...entry, bytes: oldCoreBytes.byteLength, digest: oldDigest }
+            : entry
+        );
+      manifest.contentDigest = `sha256:${createHash('sha256')
+        .update(JSON.stringify(manifest.contentInventory))
+        .digest('hex')}`;
+      await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+      const refusedBaseline = ok(
+        await core.call('diagnostics.security-posture', {}, admin.session)
+      );
+      expect(refusedBaseline.backupAge.dataRoot.state).toBe('none');
+      expect(refusedBaseline.backupAge.dataRoot.unreadableNewerCount).toBeGreaterThanOrEqual(1);
+      expect('readableCount' in refusedBaseline.backupAge.dataRoot).toBe(false);
+      expect(refusedBaseline.findings.map((f: { code: string }) => f.code)).toContain(
+        'backup_data_root_unreadable'
+      );
+
+      // Creating a fresh valid backup beside the older refused one clears backup_data_root_unreadable
+      // because backups older than the newest admitted backup are not findings.
+      ok(
+        await core.call(
+          'token.create',
+          {
+            scope: 'server-admin',
+            ownerUserId: admin.userId,
+            workspaceIds: [],
+            expiresAt: new Date(Date.now() + 30 * DAY_MS).toISOString(),
+          },
+          admin.session
+        )
+      );
+      ok(await core.call('backup.create', {}, admin.session));
+      const recovered = ok(await core.call('diagnostics.security-posture', {}, admin.session));
+      expect(recovered.backupAge.dataRoot.state).toBe('ok');
+      expect(recovered.backupAge.dataRoot.unreadableNewerCount).toBe(0);
+      expect(recovered.findings.map((f: { code: string }) => f.code)).not.toContain(
+        'backup_data_root_unreadable'
+      );
+    } finally {
+      await core.stop();
+    }
+
+    // Corrupt a stray Workspace backup entry newer than the latest good backup and advance 9 days so data-root backup is stale (> 7d).
+    const strayDir = join(
+      team.dataRoot,
+      'server',
+      'backups',
+      'workspaces',
+      team.workspaceId,
+      'wsbak_unreadable'
+    );
+    await mkdir(strayDir, { recursive: true });
+    await writeFile(join(strayDir, 'manifest.json'), '{not-json');
+
+    const laterCore = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      identified: true,
+      releaseTag: RELEASE_TAG,
+      daysLater: 9,
+    });
+    try {
+      const admin = await openSession(laterCore, 'administrator');
+      const stale = ok(await laterCore.call('diagnostics.security-posture', {}, admin.session));
+      const codes = stale.findings.map((finding: { code: string }) => finding.code);
+      expect(stale.backupAge.dataRoot.state).toBe('stale');
+      expect(stale.backupAge.dataRoot.unreadableNewerCount).toBe(0);
+      expect(stale.backupAge.workspaces.unreadableNewerBackupCount).toBe(1);
+      expect(codes).toContain('backup_data_root_stale');
+      expect(codes).toContain('backup_workspace_unreadable');
+      expect(codes).not.toContain('backup_data_root_unreadable');
+      expect(
+        stale.findings.find((f: { code: string }) => f.code === 'backup_workspace_unreadable')
+          ?.summary
+      ).toContain('audit.server-list');
+
+      // Once a newer admitted Workspace backup exists, older unreadable or un-admitted Workspace
+      // backups (whether broken-seal or pre-reset/corrupt SQLite) do not trigger backup_workspace_unreadable.
+      await rm(strayDir, { recursive: true, force: true });
+      const shelfDir = join(team.dataRoot, 'server', 'backups', 'workspaces', team.workspaceId);
+      const olderBackupId = (await readdir(shelfDir)).find((name) => !name.startsWith('.'));
+      expect(olderBackupId).toBeTruthy();
+      const freshBackupId = allocateEntityId('wsbak');
+      ok(
+        await laterCore.call(
+          'workspace.backup-capture',
+          { workspaceId: team.workspaceId, backupId: freshBackupId, purpose: 'backup' },
+          admin.session
+        )
+      );
+      // Corrupt the older backup's SQLite database and recreate an older stray directory beside the newer good backup.
+      await writeFile(join(shelfDir, olderBackupId!, 'workspace.sqlite'), 'corrupt-older-db');
+      await mkdir(strayDir, { recursive: true });
+      await writeFile(join(strayDir, 'manifest.json'), '{not-json');
+      const oldTime = new Date(Date.now() - DAY_MS);
+      await utimes(strayDir, oldTime, oldTime);
+
+      const afterWsBackup = ok(
+        await laterCore.call('diagnostics.security-posture', {}, admin.session)
+      );
+      expect(afterWsBackup.backupAge.workspaces.unreadableNewerBackupCount).toBe(0);
+      expect(afterWsBackup.findings.map((f: { code: string }) => f.code)).not.toContain(
+        'backup_workspace_unreadable'
+      );
+    } finally {
+      await laterCore.stop();
+    }
+  });
+
+  it('Case 7: flags unidentified and untagged source builds', async () => {
+    const team = await seedHealthyServerRoot();
+    const unidentifiedCore = await startCore({
+      dataRoot: await copyRoot(team.dataRoot),
+      mode: 'server',
+      identified: false,
+    });
+    try {
+      const admin = await openSession(unidentifiedCore, 'administrator');
+      const report = ok(
+        await unidentifiedCore.call('diagnostics.security-posture', {}, admin.session)
+      );
+      expect(report.version.buildKind).toBe('unknown');
+      expect(report.findings).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'version_unidentified_build',
+            summary: expect.stringContaining('Deploy a tagged release before granting access.'),
+          }),
+        ])
+      );
+    } finally {
+      await unidentifiedCore.stop();
+    }
+
+    const sourceCore = await startCore({
+      dataRoot: await copyRoot(team.dataRoot),
+      mode: 'server',
+      identified: true,
+    });
+    try {
+      const admin = await openSession(sourceCore, 'administrator');
+      const report = ok(await sourceCore.call('diagnostics.security-posture', {}, admin.session));
+      expect(report.version.buildKind).toBe('source');
+      expect(report.findings).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'version_non_release_build',
+            summary: expect.stringContaining('Deploy a tagged release before granting access.'),
+          }),
+        ])
+      );
+    } finally {
+      await sourceCore.stop();
+    }
+  });
+
+  it('Case 8: keeps an unknown area visible alongside a warning in both the API response and daily Audit summary', async () => {
+    const team = await seedHealthyServerRoot();
+    // Issue a 30-day server-admin token on day 0 so the day-1 restart has valid admin authority and a fresh UTC day for the daily Audit event.
+    const setupCore = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      identified: true,
+      releaseTag: RELEASE_TAG,
+    });
+    let adminBearer: Caller;
+    try {
+      const admin = await openSession(setupCore, 'administrator');
+      const { token } = ok(
+        await setupCore.call(
+          'token.create',
+          {
+            scope: 'server-admin',
+            ownerUserId: admin.userId,
+            workspaceIds: [],
+            expiresAt: new Date(Date.now() + 30 * DAY_MS).toISOString(),
+          },
+          admin.session
+        )
+      );
+      adminBearer = { authorization: `Bearer ${token}` };
+    } finally {
+      await setupCore.stop();
+    }
+
+    await updateServerJsonc(team.dataRoot, (config) => ({
+      ...config,
+      auth: { signup: { enabled: true } },
+    }));
+    // Replace `<dataRoot>.backups` with a regular file so backup inspection fails closed as unknown.
+    const backupRoot = `${team.dataRoot}.backups`;
+    await rm(backupRoot, { recursive: true, force: true });
+    await writeFile(backupRoot, 'not-a-directory');
+
+    const tomorrow = new Date(Date.now() + DAY_MS).toISOString().slice(0, 10);
+    const core = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      identified: true,
+      releaseTag: RELEASE_TAG,
+      daysLater: 1,
+    });
+    try {
+      const report = ok(await core.call('diagnostics.security-posture', {}, adminBearer));
+      expect(report.overall).toBe('attention');
+      expect(report.unknownAreas).toContain('backup-age');
+      expect(report.backupAge.dataRoot.state).toBe('unknown');
+      expect(report.findings).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ code: 'signup_open', severity: 'warning' }),
+          expect.objectContaining({ code: 'backup_state_unknown', severity: 'unknown' }),
+        ])
+      );
+      // Other areas remain populated.
+      expect(report.signup.selfSignUpEnabled).toBe(true);
+      expect(report.version.releaseTag).toBe(RELEASE_TAG);
+
+      await expect
+        .poll(
+          async () =>
+            (await listDailyPostureEvents(core, adminBearer)).some(
+              (event) => event.resource === `security-posture:${tomorrow}`
+            ),
+          { timeout: 30_000 }
+        )
+        .toBe(true);
+      const audit = (await listDailyPostureEvents(core, adminBearer)).find(
+        (event) => event.resource === `security-posture:${tomorrow}`
+      );
+      expect(audit).toMatchObject({
+        action: 'diagnostics.security-posture',
+        outcome: 'succeeded',
+        severity: 'warning',
+      });
+      expect(audit?.summary).toContain('signup_open');
+      expect(audit?.summary).toContain('unknown areas: backup-age');
+    } finally {
+      await core.stop();
+      await rm(backupRoot, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('Case 9: records one daily Audit report per UTC day, stays idempotent across same-day restarts, and rolls over the next UTC day', async () => {
+    const team = await seedHealthyServerRoot();
+    const today = new Date().toISOString().slice(0, 10);
+    const tomorrow = new Date(Date.now() + DAY_MS).toISOString().slice(0, 10);
+
+    const first = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      identified: true,
+      releaseTag: RELEASE_TAG,
+    });
+    let adminBearer: Caller;
+    try {
+      const admin = await openSession(first, 'administrator');
+      const { token } = ok(
+        await first.call(
+          'token.create',
+          {
+            scope: 'server-admin',
+            ownerUserId: admin.userId,
+            workspaceIds: [],
+            expiresAt: new Date(Date.now() + 30 * DAY_MS).toISOString(),
+          },
+          admin.session
+        )
+      );
+      adminBearer = { authorization: `Bearer ${token}` };
+
+      await expect
+        .poll(async () => (await listDailyPostureEvents(first, adminBearer)).length, {
+          timeout: 30_000,
+        })
+        .toBe(1);
+      const [event1] = await listDailyPostureEvents(first, adminBearer);
+      expect(event1).toMatchObject({
+        action: 'diagnostics.security-posture',
+        category: 'system',
+        outcome: 'succeeded',
+        resource: `security-posture:${today}`,
+        actor: { kind: 'system', id: 'security-posture' },
+      });
+      expect(event1?.summary).not.toContain(team.dataRoot);
+
+      const read1 = ok(await first.call('diagnostics.security-posture', {}, adminBearer));
+      expect(read1.lastDailyReportAt).toBeTruthy();
+    } finally {
+      await first.stop();
+    }
+
+    // Same-day restart must NOT write a duplicate.
+    const sameDay = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      identified: true,
+      releaseTag: RELEASE_TAG,
+    });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      const events = await listDailyPostureEvents(sameDay, adminBearer);
+      expect(events).toHaveLength(1);
+    } finally {
+      await sameDay.stop();
+    }
+
+    // Next UTC day writes a second report for tomorrow's date.
+    const nextDay = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      identified: true,
+      releaseTag: RELEASE_TAG,
+      daysLater: 1,
+    });
+    try {
+      await expect
+        .poll(async () => (await listDailyPostureEvents(nextDay, adminBearer)).length, {
+          timeout: 30_000,
+        })
+        .toBe(2);
+      const events = await listDailyPostureEvents(nextDay, adminBearer);
+      expect(events.map((e) => e.resource)).toContain(`security-posture:${tomorrow}`);
+      const read2 = ok(await nextDay.call('diagnostics.security-posture', {}, adminBearer));
+      expect(read2.lastDailyReportAt?.slice(0, 10)).toBe(tomorrow);
+    } finally {
+      await nextDay.stop();
+    }
+  });
+});

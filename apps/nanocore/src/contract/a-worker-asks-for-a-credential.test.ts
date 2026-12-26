@@ -261,7 +261,7 @@ describe('a credential that a program of a Worker asks for', () => {
       const { threadId, turnId } = turn.lineage;
       expect(ok(await withdraw(core, { grantId }, requestId))).toMatchObject({
         status: 'revoked',
-        keptByTurns: [{ threadId, turnId }],
+        keptByTurns: { turns: [{ threadId, turnId }], hiddenCount: 0, complete: true },
       });
       expect(await ask(turn, 'git', ASK_GIT)).toEqual(REFUSED);
     });
@@ -269,10 +269,10 @@ describe('a credential that a program of a Worker asks for', () => {
     expect(host.checks.at(-1)?.runtimeEnv).toEqual(expect.arrayContaining([SECRET, ROTATED]));
     const receipts = await receiptsOf(core);
     expect(receipts).toHaveLength(2);
-    for (const { revocationStatus } of receipts) expect(revocationStatus).toBe('revoked');
+    for (const { revocationStatus } of receipts) expect(revocationStatus).toBe('stale-session');
     await expect
       .poll(async () => ok(await withdraw(core, { grantId }, requestId)).keptByTurns, PATIENCE)
-      .toEqual([]);
+      .toEqual({ turns: [], hiddenCount: 0, complete: true });
   });
 
   it('is taken away from the Worker that got it when a person stops its Turn', async () => {
@@ -306,9 +306,17 @@ describe('a credential that a program of a Worker asks for', () => {
     const requestId = randomUUID();
     const keptByTurns = async () =>
       ok(await withdraw(core, { referenceId }, requestId)).keptByTurns;
-    expect(await keptByTurns()).toEqual([{ threadId, turnId }]);
+    expect(await keptByTurns()).toEqual({
+      turns: [{ threadId, turnId }],
+      hiddenCount: 0,
+      complete: true,
+    });
     ok(await core.call('turn.interrupt', { ...task }, owner.session));
-    await expect.poll(keptByTurns, PATIENCE).toEqual([]);
+    await expect.poll(keptByTurns, PATIENCE).toEqual({
+      turns: [],
+      hiddenCount: 0,
+      complete: true,
+    });
     expect(await countOpenSandboxes(core, seed)).toBe(0);
   }, 120_000);
 
@@ -330,10 +338,18 @@ describe('a credential that a program of a Worker asks for', () => {
     });
     expect(await countOpenSandboxes(core, seed)).toBe(1);
     const { threadId, turnId } = turn.lineage;
-    expect(await keptByTurns()).toEqual([{ threadId, turnId }]);
+    expect(await keptByTurns()).toEqual({
+      turns: [{ threadId, turnId }],
+      hiddenCount: 0,
+      complete: true,
+    });
     host.collected = () => undefined;
     host.stops = true;
-    await expect.poll(keptByTurns, PATIENCE).toEqual([]);
+    await expect.poll(keptByTurns, PATIENCE).toEqual({
+      turns: [],
+      hiddenCount: 0,
+      complete: true,
+    });
     expect(await countOpenSandboxes(core, seed)).toBe(0);
   }, 120_000);
 
@@ -344,7 +360,11 @@ describe('a credential that a program of a Worker asks for', () => {
     const { end } = await runWorker(opened, async (turn) => {
       expect((await ask(turn, 'ssh', identities)).status).toBe(200);
       for (const { grantId } of stored.values())
-        expect(ok(await withdraw(core, { grantId })).keptByTurns).toEqual([]);
+        expect(ok(await withdraw(core, { grantId })).keptByTurns).toEqual({
+          turns: [],
+          hiddenCount: 0,
+          complete: true,
+        });
       expect(await ask(turn, 'ssh', identities)).toEqual(REFUSED);
       expect(await ask(turn, 'git', ASK_GIT)).toEqual(REFUSED);
     });

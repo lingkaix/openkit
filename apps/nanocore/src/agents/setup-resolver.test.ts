@@ -187,6 +187,7 @@ describe('resolveAgentSetup', () => {
       ]);
       const gateway = gatewayConfig();
       const model = gateway.logicalModels[0]!;
+      if (!Array.isArray(model.routes)) throw new Error('Expected authored routes array');
       const keyCheck = vi.fn(() => false);
       const result = resolveAgentSetup(agentConfig(), {
         gatewayConfig: {
@@ -950,7 +951,9 @@ describe('explicit Codex Login setup metadata', () => {
 
   it('refuses ambiguous native identities rather than choosing the first route', () => {
     const f = codexLoginComposition();
-    f.gateway.logicalModels[0]!.routes.push({
+    const firstRoutes = f.gateway.logicalModels[0]!.routes;
+    if (!Array.isArray(firstRoutes)) throw new Error('Expected explicit route list.');
+    firstRoutes.push({
       id: 'other',
       providerProfileId: 'codex-native-metadata',
       providerModel: 'gpt-5.1-codex-mini',

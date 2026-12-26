@@ -133,7 +133,7 @@ describe('a stored secret that a Worker needs as a file', () => {
     host.provesSecretFiles = false;
     const task = await startTask(core, workspaceId, owner);
     await expect.poll(() => host.unprovedSecretFiles, PATIENCE).toBe(1);
-    ok(await withdrawSecret(core, seed, secret, 'vault.grant-revoke'));
+    ok(await withdrawSecret(core, seed, secret, 'vault.secret-emergency-revoke'));
     expect((await endOfTask(core, host, task, owner)).status).toBe('interrupted');
     expect(await countOpenSandboxes(core, seed)).toBe(0);
     expect(host.turns).toEqual([]);
@@ -151,19 +151,47 @@ describe('a stored secret that a Worker needs as a file', () => {
     expect(host.given).toEqual([]);
   });
 
-  it.each(['vault.grant-revoke', 'vault.secret-revoke'] as const)(
-    'is taken away by %s, which succeeds only after the Worker is stopped',
-    async (operation) => {
-      const { core, host, task } = await workerAtWork();
-      expect(ok(await withdrawSecret(core, seed, secret, operation)).keptByTurns).toEqual([]);
-      expect(await countOpenSandboxes(core, seed)).toBe(0);
-      expect(await endOfTask(core, host, task, seed.team.owner)).toMatchObject({
-        status: 'interrupted',
-        error: { code: 'credential_withdrawn' },
+  it('stops the Worker on emergency revocation while ordinary revocation leaves it running and names it', async () => {
+    // Ordinary grant and secret revocations stop no Worker and name the holder in keptByTurns.
+    for (const operation of ['vault.grant-revoke', 'vault.secret-revoke'] as const) {
+      const { core, host, task, complete } = await workerAtWork();
+      const result = ok(await withdrawSecret(core, seed, secret, operation));
+      expect(result.keptByTurns).toEqual({
+        turns: [{ threadId: task.threadId, turnId: task.turnId }],
+        hiddenCount: 0,
+        complete: true,
       });
-    },
-    120_000
-  );
+      if (operation === 'vault.secret-revoke') {
+        expect(result.storedValueErased).toBe(true);
+        expect(result.providerRevocationUrl).toBe('https://github.com/settings/tokens');
+      }
+      expect(await countOpenSandboxes(core, seed)).toBe(1);
+      complete();
+      expect(await endOfTask(core, host, task, seed.team.owner)).toMatchObject({
+        status: 'completed',
+      });
+    }
+
+    // Emergency secret revocation stops the running Worker and reports empty stillMayHave.
+    const { core, host, task } = await workerAtWork();
+    const emergency = ok(await withdrawSecret(core, seed, secret, 'vault.secret-emergency-revoke'));
+    expect(emergency.storedValueErased).toBe(true);
+    expect(emergency.stoppedTurns).toEqual({
+      turns: [{ threadId: task.threadId, turnId: task.turnId }],
+      hiddenCount: 0,
+      complete: true,
+    });
+    expect(emergency.stillMayHave).toEqual({
+      turns: [],
+      hiddenCount: 0,
+      complete: true,
+    });
+    expect(await countOpenSandboxes(core, seed)).toBe(0);
+    expect(await endOfTask(core, host, task, seed.team.owner)).toMatchObject({
+      status: 'interrupted',
+      error: { code: 'credential_withdrawn' },
+    });
+  }, 180_000);
 });
 
 describe('a rotated secret for a Worker that has the earlier one in a file', () => {
@@ -218,8 +246,8 @@ describe('a rotated secret for a Worker that has the earlier one in a file', () 
       expect([404, 409], JSON.stringify(input)).toContain(status);
     }
     ok(await rotate(core));
-    ok(await withdrawSecret(core, seed, secret, 'vault.grant-revoke'));
-    // The withdrawal stopped the Worker, so nobody has the file any more.
+    ok(await withdrawSecret(core, seed, secret, 'vault.secret-emergency-revoke'));
+    // The emergency withdrawal stopped the Worker, so nobody has the file any more.
     const late = await asAdministrator(core, 'vault.binding-replace', request);
     expect(late.status).toBe(404);
     expect(turn.place.secretFiles.get(SECRET_FILE)).toBe(SECRET);
