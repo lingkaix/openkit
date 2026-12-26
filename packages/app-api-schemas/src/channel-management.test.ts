@@ -53,6 +53,25 @@ it('uses one switch for management and never exposes an issuer, binding or crede
   }
 });
 
+it.each(['channel.open', 'channel.update'] as const)(
+  'accepts only nonempty destinations within the program limit on %s (A-COM-43)',
+  (op) => {
+    const parse = (place: string) => {
+      const connection = 'one';
+      const input =
+        op === 'channel.open'
+          ? { connection, inside: { kind: 'inbox', workspaces: null }, place }
+          : { id: 'one', change: { kind: 'outside', connection, place } };
+      return operations[op].inputSchema.safeParse(input);
+    };
+    expect(parse('').success).toBe(false);
+    expect(parse('🟦'.repeat(256)).success).toBe(true);
+    const refused = parse('🟦'.repeat(257));
+    expect(refused.success).toBe(false);
+    expect(refused.error?.issues[0]).toMatchObject({ code: 'too_big', maximum: 256 });
+  }
+);
+
 it('rejects credentials in ordinary settings before both connection writes', () => {
   const add = operations['channel.connection-add'].inputSchema;
   const update = operations['channel.connection-update'].inputSchema;

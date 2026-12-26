@@ -3,6 +3,7 @@ import { chmod, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { OperationOutput } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
+import { ChannelSendSchema } from '@openkit/protocol/channel';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangePersonRestriction } from '../test-support/conversation-policy.js';
 import {
@@ -195,6 +196,50 @@ describe('a person manages the Channels to their own inbox', () => {
     expect((await confirm({ place, sender: member.userId })).status).toBe(400);
     expect((await confirm({ place, sender: 'someone' }, team.owner)).status).toBe(404);
     expect(ok(await confirm({ place, sender: 'someone' })).state).toBe('open');
+  });
+
+  it('refuses an oversized destination before opening or moving a confirmation (A-COM-43)', async () => {
+    const core = await start();
+    const { member } = team;
+    const { id: connection, program } = await connect(
+      core,
+      member,
+      { kind: 'user', id: member.userId },
+      false
+    );
+    const destination = '🟦'.repeat(256);
+    const oversized = `${destination}🟦`;
+    const open = (place: string) =>
+      core.call('channel.open', { connection, inside: inbox, place }, member.session);
+    const invalid = (reply: Reply) => {
+      expect(reply.status).toBe(400);
+      expect(reply.body.message).toContain('place');
+      expect(reply.body.message).toContain('256');
+      expect(reply.raw.includes(oversized)).toBe(false);
+    };
+    invalid(await open(oversized));
+    expect((await list(core, member)).channels).toHaveLength(0);
+    const { channel } = ok(await open(destination));
+    const initial = await program.next();
+    expect(ChannelSendSchema.safeParse(initial).success).toBe(true);
+    expect(initial?.place === destination).toBe(true);
+    const move = (place: string) =>
+      update(core, member, channel.id, { kind: 'outside', connection, place });
+    invalid(await move(oversized));
+    expect(await channelOf(core, member, channel.id)).toEqual(channel);
+    const repeated = await program.next();
+    expect(repeated?.number).toBe(initial?.number);
+    expect(repeated?.text === initial?.text).toBe(true);
+    const other = '🟩'.repeat(256);
+    const moved = ok(await move(other));
+    expect(moved.channel.outside.place === other).toBe(true);
+    const result = await program.ask('next', { after: 1, outcome: { result: 'sent', text: null } });
+    const send =
+      result.answer && 'result' in result.answer && 'send' in result.answer.result
+        ? result.answer.result.send
+        : null;
+    expect(ChannelSendSchema.safeParse(send).success).toBe(true);
+    expect(send?.place === other).toBe(true);
   });
 
   it('leads to no agent in this version, and says so in one sentence', async () => {

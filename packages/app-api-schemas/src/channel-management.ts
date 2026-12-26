@@ -1,8 +1,10 @@
 import { ThreadIdSchema, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { ChannelSendSchema } from '@openkit/protocol/channel';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
 
 const id = z.string().min(1);
+const destination = ChannelSendSchema.shape.place.min(1);
 const owner = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('server') }),
   z.strictObject({ kind: z.literal('workspace'), id: WorkspaceIdSchema }),
@@ -95,7 +97,7 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
     credentials: signedIn,
     returnsOneTimeSecret: true,
     description: 'Start confirmation of an outside place for your inbox or agent.',
-    inputSchema: z.strictObject({ connection: id, inside, place: id.optional() }),
+    inputSchema: z.strictObject({ connection: id, inside, place: destination.optional() }),
     outputSchema: started,
   },
   'channel.confirm': {
@@ -118,7 +120,11 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
         z.strictObject({ kind: z.literal('resume') }),
         z.strictObject({ kind: z.literal('renew') }),
         z.strictObject({ kind: z.literal('inside'), inside }),
-        z.strictObject({ kind: z.literal('outside'), connection: id, place: id.optional() }),
+        z.strictObject({
+          kind: z.literal('outside'),
+          connection: id,
+          place: destination.optional(),
+        }),
       ]),
     }),
     outputSchema: started,

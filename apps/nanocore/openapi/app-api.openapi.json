@@ -23061,7 +23061,8 @@
           },
           "place": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "maxLength": 256
           }
         },
         "required": [
@@ -23555,7 +23556,8 @@
                   },
                   "place": {
                     "type": "string",
-                    "minLength": 1
+                    "minLength": 1,
+                    "maxLength": 256
                   }
                 },
                 "required": [
@@ -202289,5 +202291,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:495db15ef322e177853de83dc2cc9f2efebdaae9e84e2f1ae975595b60593f73"
+  "x-openkit-source-digest": "sha256:bc687ad5f86a3200c27ce85591beddc34cf283a6af8eb101bf136e3fc8cba353"
 }
