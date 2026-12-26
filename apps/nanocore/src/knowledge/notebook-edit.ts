@@ -1,15 +1,14 @@
+import { setImmediate } from 'node:timers/promises';
 import { type ActorRef, type KnowledgeOwnerScope, parseReferenceUri } from '@openkit/protocol';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { fileWorkerValidateNotebookCandidate } from '../storage/file-worker-client.js';
-import { pageBytesContainCredentialPattern } from './credential-review.js';
-import { NotebookError } from './notebook-error.js';
+import {
+  fileWorkerAttributeNotebookPages,
+  fileWorkerValidateNotebookCandidate,
+} from '../storage/file-worker-client.js';
+import { NotebookError, type NotebookErrorCode } from './notebook-error.js';
 import { readNotebookPage } from './notebook-page-read.js';
 import { pinnedNotebookPage } from './notebook-validation.js';
-import {
-  attributedNotebookPageBytes,
-  extractOkfSourceReferences,
-  parseOkfDocument,
-} from './okf.js';
+import { attributeNotebookPage, extractOkfSourceReferences, parseOkfDocument } from './okf.js';
 import { assertSourcePointerEdit, type SourcePointer } from './source-pointers.js';
 
 /*
@@ -41,6 +40,56 @@ export function extractPageSourceRefs(path: string, content: string): readonly s
   return extractOkfSourceReferences(parsed.document) ?? [];
 }
 
+/** Only the changed pages and their previous bytes are needed for attribution. */
+export interface NotebookPageEdits {
+  readonly ownerScope: KnowledgeOwnerScope;
+  readonly reviewState: 'user-authored' | 'delegated';
+  readonly editActor?: ActorRef;
+  readonly pages: readonly {
+    readonly path: string;
+    readonly content: string;
+    readonly previousContent: string | null;
+  }[];
+}
+
+type PageAttribution =
+  | { readonly content: string; readonly references: readonly string[] }
+  | { readonly refused: NotebookErrorCode; readonly diagnostics?: readonly string[] | undefined };
+
+/** Keep the first refusal at its path so that an earlier Source refusal still takes precedence. */
+export async function attributeNotebookPages({
+  pages,
+  ownerScope,
+  reviewState,
+  editActor,
+}: NotebookPageEdits): Promise<ReadonlyMap<string, PageAttribution>> {
+  const result = new Map<string, PageAttribution>();
+  for (const { path, content, previousContent } of pages) {
+    try {
+      const page = attributeNotebookPage(
+        path,
+        content,
+        ownerScope,
+        reviewState,
+        editActor ? { actor: editActor, previousContent } : undefined
+      );
+      // A restore can rewrite the review state without parsing the new bytes.
+      result.set(path, {
+        content: page.content,
+        references: page.document
+          ? (extractOkfSourceReferences(page.document) ?? [])
+          : extractPageSourceRefs(path, page.content),
+      });
+    } catch (error) {
+      if (!(error instanceof NotebookError)) throw error;
+      result.set(path, { refused: error.code, diagnostics: error.diagnostics });
+      break;
+    }
+    if (result.size % 16 === 0) await setImmediate();
+  }
+  return result;
+}
+
 const digestsOf = (sources: ReadonlyMap<string, SourcePointer>): ReadonlyMap<string, string> =>
   new Map([...sources].map(([id, { source }]) => [id, source.contentDigest]));
 
@@ -49,6 +98,7 @@ export function validateNotebookOffMain(
   input: {
     readonly ownerScope: KnowledgeOwnerScope;
     readonly pageScopeId: string;
+    readonly checkCredentials?: true;
     readonly baseFiles: Readonly<Record<string, string>>;
     readonly candidateFiles: Readonly<Record<string, string>>;
     readonly scopeSchemaText: string;
@@ -187,7 +237,18 @@ export async function checkNotebookEdit(input: {
   const changes: Record<string, string | null> = Object.create(null);
   const candidateFiles: Record<string, string> = { ...baseFiles };
   const referencesByPage = new Map<string, readonly string[]>();
-  for (const [path, content] of Object.entries(input.changes)) {
+  const entries = Object.entries(input.changes);
+  const attributed = await fileWorkerAttributeNotebookPages({
+    ownerScope,
+    reviewState,
+    ...(editActor ? { editActor } : {}),
+    pages: entries.flatMap(([path, content]) =>
+      content === null || path.startsWith('@sources/')
+        ? []
+        : [{ path, content, previousContent: baseFiles[path] ?? null }]
+    ),
+  });
+  for (const [path, content] of entries) {
     if (content === null) {
       changes[path] = null;
       delete candidateFiles[path];
@@ -206,16 +267,12 @@ export async function checkNotebookEdit(input: {
       candidateFiles[path] = content;
       continue;
     }
-    const attributed = attributedNotebookPageBytes(
-      path,
-      content,
-      ownerScope,
-      reviewState,
-      editActor ? { actor: editActor, previousContent: baseFiles[path] ?? null } : undefined
-    );
-    changes[path] = attributed;
-    candidateFiles[path] = attributed;
-    referencesByPage.set(path.slice(0, -'.md'.length), extractPageSourceRefs(path, attributed));
+    const page = attributed.get(path);
+    if (!page) throw new NotebookError('recovery_required');
+    if ('refused' in page) throw new NotebookError(page.refused, undefined, page.diagnostics);
+    changes[path] = page.content;
+    candidateFiles[path] = page.content;
+    referencesByPage.set(path.slice(0, -'.md'.length), page.references);
   }
 
   const registeredSources = digestsOf(sources);
@@ -230,6 +287,7 @@ export async function checkNotebookEdit(input: {
   if (invalidReferences.length > 0)
     throw new NotebookError('invalid_request', undefined, ['unresolved_reference']);
   const validation = await validateNotebookOffMain({
+    checkCredentials: true,
     ownerScope,
     pageScopeId,
     baseFiles,
@@ -245,10 +303,7 @@ export async function checkNotebookEdit(input: {
       undefined,
       validation.errors.map(({ code }) => code)
     );
-  for (const path of validation.changedPaths) {
-    const text = candidateFiles[path];
-    if (text !== undefined && pageBytesContainCredentialPattern(text))
-      throw new NotebookError('review_required');
-  }
+  if (validation.reviewRequired === undefined) throw new NotebookError('recovery_required');
+  if (validation.reviewRequired) throw new NotebookError('review_required');
   return { changes, sourceReferences: [...validation.sourceReferences] };
 }

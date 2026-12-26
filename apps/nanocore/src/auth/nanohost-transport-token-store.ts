@@ -375,8 +375,12 @@ export async function submitNanoHostTransportDecommission(
   writer: PreparedNanoHostTransportWriter,
   input: { identityId: string; deploymentId: string; now?: Date },
   actor?: Actor
-): Promise<NanoHostTransportTokenRecord[]> {
-  return nativeResult(
+): Promise<{
+  readonly identityId: string;
+  readonly decommissionedAt: string;
+  readonly records: NanoHostTransportTokenRecord[];
+}> {
+  const result = nativeResult(
     await writer.submit({
       kind: 'decommission',
       ...input,
@@ -384,7 +388,12 @@ export async function submitNanoHostTransportDecommission(
       ...adminFacts(actor),
     }),
     'decommission'
-  ).records;
+  );
+  return {
+    identityId: result.identityId,
+    decommissionedAt: result.decommissionedAt,
+    records: result.records,
+  };
 }
 
 /** Submits only the original abort tuple, preserving uncertainty until pending-process cleanup is decided. */

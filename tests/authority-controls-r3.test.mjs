@@ -26,11 +26,11 @@ function fixture(t) {
 test('DM allows links to a real Core owner and keeps non-authority homes visible', (t) => {
   const { root, write } = fixture(t);
   write('docs/core/storage.md', '# Storage\n\nCore retains admitted records.');
-  write('docs/core/truth-index.md', '# Generated truth index');
+  write('docs/core/truth-index.json', '{}');
   write('tests/stories/README.md', '# Story workflow reference');
   for (const [name, cited] of [
     ['valid', 'docs/core/storage.md'],
-    ['generated-alias', 'docs/core//truth-index.md'],
+    ['generated-alias', 'docs/core//truth-index.json'],
     ['story-guide', 'tests/stories/README.md'],
     ['invalid-archive', 'legacy:package.json'],
   ]) {

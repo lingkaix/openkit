@@ -12,6 +12,7 @@ import {
 import {
   admitModelRequest,
   ModelRequestAdmissionError,
+  modelOutputReserveTokens,
 } from '../context/model-request-admission.js';
 import {
   GatewayAttemptFailure,
@@ -202,15 +203,27 @@ export function createInternalAgentGatewayProvider(
             },
             providerModel
           ).limit;
-          const maxOutputTokens = options.logicalModel.contract?.output ?? limits?.output;
+          const rawOutputLimit = options.logicalModel.contract?.output ?? limits?.output;
           const contextWindowTokens =
             limits?.context === undefined
               ? undefined
               : Math.min(limits.context, options.logicalModel.contract?.context ?? limits.context);
+          const outputReserveTokens =
+            contextWindowTokens === undefined
+              ? rawOutputLimit
+              : modelOutputReserveTokens(contextWindowTokens, rawOutputLimit);
+          // Models whose output limit equals their context window report a shared window ceiling:
+          // omitting max_output_tokens keeps the upstream request valid alongside non-empty input.
+          const requestMaxOutputTokens =
+            rawOutputLimit !== undefined &&
+            contextWindowTokens !== undefined &&
+            rawOutputLimit >= contextWindowTokens
+              ? undefined
+              : rawOutputLimit;
           assertPhysicalContextFits(
             { instructions: request.systemPrompt, input: providerInput, tools: providerTools },
             contextWindowTokens,
-            maxOutputTokens
+            outputReserveTokens
           );
           let admissionFailure:
             | InternalAgentProviderError
@@ -233,7 +246,9 @@ export function createInternalAgentGatewayProvider(
                 ...(effectiveEffort === undefined
                   ? {}
                   : { reasoning: { effort: effectiveEffort } }),
-                ...(maxOutputTokens === undefined ? {} : { max_output_tokens: maxOutputTokens }),
+                ...(requestMaxOutputTokens === undefined
+                  ? {}
+                  : { max_output_tokens: requestMaxOutputTokens }),
               },
               {
                 ...(subscriptionModels ? { models: subscriptionModels } : {}),

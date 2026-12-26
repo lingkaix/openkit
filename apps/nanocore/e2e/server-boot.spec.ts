@@ -110,6 +110,7 @@ describe('nanocore e2e server boot', () => {
         method: 'POST',
         headers: { cookie, 'content-type': 'application/json' },
         body: JSON.stringify({
+          hostId: identityId,
           targetSlot: 'A',
           expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
         }),

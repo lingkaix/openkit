@@ -30,7 +30,7 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import { listThreads, workspaceHistory } from '../runtime/work-history.js';
+import { findPrivateConversationHead, workspaceHistory } from '../runtime/work-history.js';
 import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -49,7 +49,6 @@ import {
 import type { FileWorkerNotebookValidation } from '../storage/file-worker-protocol.js';
 import { userDbPath, userMemoryRoot } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-import { threadSegmentHead } from '../storage/thread-segmentation.js';
 import { userTarget } from '../storage/workspace-target.js';
 import {
   type NotebookReadOutput,
@@ -797,20 +796,7 @@ export async function findPrivateAssistantTimelineAsync(
   signal?: AbortSignal
 ) {
   const scope = { ...workspaceHistory(dataRoot, workspaceId, caller), signal };
-  const threads = await listThreads(scope);
-  const initial = threads
-    .filter(
-      (thread) =>
-        thread.entryPath === 'conversation' &&
-        thread.visibility === 'private' &&
-        thread.privateOwnerUserId === userId
-    )
-    .sort((left, right) => {
-      const chronological = Date.parse(left.createdAt) - Date.parse(right.createdAt);
-      return chronological || compareCodeUnits(left.id, right.id);
-    })[0];
-  if (!initial) return undefined;
-  return threadSegmentHead(threads, initial);
+  return findPrivateConversationHead(scope, userId);
 }
 
 /** Verifies that `revision` is in the ancestry of `notebook`'s pinned authoritative SQLite head. */

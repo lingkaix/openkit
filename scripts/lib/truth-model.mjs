@@ -454,11 +454,7 @@ export function checkTruthModel(repoRoot) {
 }
 
 // Authority homes by family, as root AGENTS.md section DM defines them. Only these register a claim.
-const GENERATED_FILES = new Set([
-  'docs/INDEX.md',
-  'docs/core/truth-index.md',
-  'docs/core/truth-index.json',
-]);
+const GENERATED_FILES = new Set(['docs/INDEX.md', 'docs/core/truth-index.json']);
 const AUTHORITY_HOMES = [
   /^docs\/(?:product-vision|engineering-doctrine)\.md$/u, // Intent
   /^AGENTS\.md$|^docs\/roles\/[a-z][a-z-]*\.md$/u, // Rules (local AGENTS.md files own path rules only)

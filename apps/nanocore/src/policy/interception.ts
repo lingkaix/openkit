@@ -2,7 +2,6 @@ import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
   allocateEntityId,
   type DelegatedBy,
-  PolicyAgentGateOutputV1Schema,
   type PolicyApprovalBindingV1Schema,
   type PolicyBindingV1,
   type PolicyDecisionV1,
@@ -20,7 +19,6 @@ import {
   evaluateProductAuthorization,
   isCurrentServerPolicyAuthor,
 } from '../auth/operation-authorizer.js';
-import type { GatewayDecisionAction, GatewayDecisionResult } from '../llm/gateway-decision.js';
 import { OperationError } from '../operation-error-core.js';
 import type { UserScope, WorkspaceDb } from '../storage/db.js';
 import {
@@ -52,71 +50,6 @@ type PermissionDecisionResult = RecordProductPermissionDecisionInput['result'];
 
 const GateOutput = z.object({ decision: z.enum(['allow', 'deny', 'escalate']) }).strict();
 const ObservationOutput = z.object({ observed: z.literal(true) }).strict();
-/** Closed S11 result; its native probability and bridge confidence are distinct evidence. */
-const SecurityReviewOutput: z.ZodType<GatewayDecisionResult> = z
-  .object({
-    decision: z.enum(['allow', 'block', 'escalate']),
-    reasonCode: z.enum(['no_objection', 'policy_risk', 'insufficient_evidence', 'review_failed']),
-    metric: z.discriminatedUnion('kind', [
-      z
-        .object({
-          kind: z.literal('native_probability'),
-          allowProbability: z.number().min(0).max(1),
-          confidence: z.number().min(0).max(1),
-        })
-        .strict(),
-      z
-        .object({
-          kind: z.literal('bridge_confidence'),
-          confidence: z.number().min(0).max(1),
-        })
-        .strict(),
-      z
-        .object({
-          kind: z.literal('failure'),
-          code: z.enum([
-            'invalid_input',
-            'unsupported',
-            'unavailable',
-            'refusal',
-            'incomplete',
-            'invalid_output',
-            'timeout',
-            'cancelled',
-            'usage_unavailable',
-          ]),
-        })
-        .strict(),
-    ]),
-    usageRecordIds: z.array(z.string().min(1)),
-    capabilityCallId: z.string().min(1),
-    route: z
-      .object({
-        logicalModelId: z.string().min(1),
-        routeId: z.string().min(1),
-        mode: z.enum(['native', 'bridged']),
-      })
-      .strict(),
-  })
-  .strict()
-  .refine((review) =>
-    review.metric.kind === 'failure'
-      ? review.decision === 'escalate' && review.reasonCode === 'review_failed'
-      : review.reasonCode !== 'review_failed' &&
-        review.route.mode === (review.metric.kind === 'native_probability' ? 'native' : 'bridged')
-  );
-
-/** A confident no-objection is neutral; only the final Kernel can authorize the effect. */
-function securityReviewContribution(review: GatewayDecisionResult): PermissionDecisionResult {
-  if (review.metric.kind === 'failure' || review.decision === 'escalate')
-    return 'require_escalation';
-  if (review.decision === 'block') return 'deny';
-  const confidence =
-    review.metric.kind === 'native_probability'
-      ? review.metric.allowProbability
-      : review.metric.confidence;
-  return confidence >= 0.9 ? 'not_applicable' : 'require_escalation';
-}
 type InvocationReference = PolicyDecisionV1['invocations'][number];
 
 /** One injected deterministic participant; this is not a provider adapter or loader. */
@@ -128,24 +61,13 @@ export interface DeterministicPolicyParticipant {
     readonly proposal: PolicyProposal;
     readonly advice: readonly unknown[];
     readonly signal: AbortSignal;
-    readonly action?: GatewayDecisionAction;
-    readonly deadline?: number;
   }): Promise<unknown>;
-}
-
-/** A single bounded native agent runner; optional selectors are useful for isolated transport fakes. */
-export interface AgentPolicyParticipant {
-  readonly id?: string;
-  readonly version?: string;
-  invoke: DeterministicPolicyParticipant['invoke'];
 }
 
 /** Current owner facts and existing durable owner used by the I16 pilot. */
 interface InterceptionFacts {
   readonly document: PolicyDocumentV1;
   readonly proposal: PolicyProposal;
-  /** Transient, native-source action only; never a retained summary or public operation input. */
-  readonly securityReviewAction?: GatewayDecisionAction;
   readonly authorizationRevision: string;
   /** Current conditions selected by the operation's existing resource owner. */
   readonly permissions?: readonly z.infer<typeof PolicyPermissionV1Schema>[];
@@ -209,10 +131,7 @@ export class PolicyInterception {
     { failures: number; retryAt: number; probing: boolean }
   >();
 
-  constructor(
-    private readonly participant?: DeterministicPolicyParticipant,
-    private readonly agentParticipant?: AgentPolicyParticipant
-  ) {}
+  constructor(private readonly participant?: DeterministicPolicyParticipant) {}
 
   /** Resource availability only: an open group supplies no caller or Kernel authority. */
   static isExposureAvailable(input: {
@@ -628,8 +547,7 @@ export class PolicyInterception {
     } catch {
       authorityError = true;
     }
-    const participant =
-      binding.participant.kind === 'agent' ? this.agentParticipant : this.participant;
+    const participant = this.participant;
     if (authorityError) {
       outcome = 'error';
       result = 'error';
@@ -640,36 +558,21 @@ export class PolicyInterception {
     else if (circuit.probing || circuit.retryAt > Date.now()) outcome = 'open-circuit';
     else if (
       participant &&
-      (binding.participant.kind === 'agent' ||
-        (participant.id === binding.participant.id &&
-          participant.version === binding.participant.version)) &&
-      (participant.id === undefined || participant.id === binding.participant.id) &&
-      (participant.version === undefined || participant.version === binding.participant.version)
+      binding.participant.kind === 'deterministic' &&
+      participant.id === binding.participant.id &&
+      participant.version === binding.participant.version
     ) {
-      const securityReview =
-        binding.mode === 'gate' &&
-        binding.participant.kind === 'agent' &&
-        binding.participant.id === 'security-review';
       const controller = new AbortController();
-      // E9's invocation budget is independent of a generic binding's longer requested timeout.
-      const timeoutMs =
-        binding.participant.kind === 'agent' && binding.participant.id === 'security-review'
-          ? Math.min(binding.timeoutMs, 2_000)
-          : binding.timeoutMs;
-      const deadline = Date.parse(startedAt) + timeoutMs;
+      const timeoutMs = binding.timeoutMs;
       let timer: ReturnType<typeof setTimeout> | undefined;
       circuit.probing = circuit.retryAt > 0;
       this.circuits.set(key, circuit);
       try {
-        if (securityReview && Date.now() >= deadline) throw new ParticipantTimeout();
         const timeout = new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => {
-              controller.abort();
-              reject(new ParticipantTimeout());
-            },
-            securityReview ? Math.max(0, deadline - Date.now()) : timeoutMs
-          );
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new ParticipantTimeout());
+          }, timeoutMs);
         });
         output = await Promise.race([
           participant.invoke({
@@ -677,38 +580,16 @@ export class PolicyInterception {
             proposal: structuredClone(input.proposal),
             advice: structuredClone(advice),
             signal: controller.signal,
-            ...(securityReview
-              ? {
-                  deadline,
-                  ...(input.securityReviewAction
-                    ? { action: structuredClone(input.securityReviewAction) }
-                    : {}),
-                }
-              : {}),
           }),
           timeout,
         ]);
-        if (securityReview && Date.now() >= deadline) throw new ParticipantTimeout();
         const parsed =
           binding.mode === 'gate'
-            ? (securityReview
-                ? SecurityReviewOutput
-                : binding.participant.kind === 'agent'
-                  ? PolicyAgentGateOutputV1Schema
-                  : GateOutput
-              ).safeParse(output)
+            ? GateOutput.safeParse(output)
             : ObservationOutput.safeParse(output);
-        const review =
-          securityReview && parsed.success ? SecurityReviewOutput.parse(parsed.data) : undefined;
         const gate =
           parsed.success && binding.mode === 'gate'
-            ? review
-              ? review.decision === 'block'
-                ? 'deny'
-                : review.decision
-              : binding.participant.kind === 'agent'
-                ? PolicyAgentGateOutputV1Schema.parse(parsed.data).decision
-                : GateOutput.parse(parsed.data).decision
+            ? GateOutput.parse(parsed.data).decision
             : undefined;
         if (
           !parsed.success ||
@@ -718,32 +599,11 @@ export class PolicyInterception {
           outcome = 'malformed';
         else if (!input.stillCurrent()) outcome = 'stale';
         else {
-          if (binding.participant.kind === 'agent') {
-            try {
-              agent = readPolicyAgentPrincipal({
-                ...input,
-                participant: binding.participant,
-                operation: policyOperationDefinition(input.proposal.operation).policyOperation,
-                now: Date.now(),
-              });
-              if (!input.participantAuthorized(binding))
-                throw new Error('Agent disclosure authority changed.');
-            } catch (cause) {
-              authorityError = true;
-              throw new Error('Agent authority changed during review.', { cause });
-            }
-          }
           outcome = 'completed';
           output = parsed.data;
           if (binding.mode === 'gate') {
-            if (review) result = securityReviewContribution(review);
-            else {
-              const gate =
-                binding.participant.kind === 'agent'
-                  ? PolicyAgentGateOutputV1Schema.parse(parsed.data).decision
-                  : GateOutput.parse(parsed.data).decision;
-              result = gate === 'escalate' ? 'require_escalation' : gate;
-            }
+            const gate = GateOutput.parse(parsed.data).decision;
+            result = gate === 'escalate' ? 'require_escalation' : gate;
           } else {
             result = 'not_applicable';
           }

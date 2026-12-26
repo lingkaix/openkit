@@ -156,6 +156,75 @@ describe('a Worker that cannot use the Codex configuration of the person', () =>
 });
 
 /*
+ * A Worker must not start when a supplied Skill cannot be placed or loaded, and the person reads
+ * which Skill is missing or damaged — both in a new Thread and when continuing an earlier one.
+ */
+describe('a Worker whose Skill cannot be placed or loaded', () => {
+  it.each([
+    [
+      'session.open',
+      'harness_session_open_failed',
+      { entry: null, problem: 'invalid_supply_list' },
+      'The Worker could not start, because its Skill supply list is not valid. Remove or correct the Skills on the Agent, and then send the request again.',
+    ],
+    [
+      'session.open',
+      'harness_session_open_failed',
+      { entry: 'house-rules', problem: 'unsupported_entry' },
+      'The Worker could not start, because the Skill "house-rules" cannot be placed by this Worker. Remove this Skill from the Agent or correct it, and then send the request again.',
+    ],
+    [
+      'session.open',
+      'harness_session_open_failed',
+      { entry: 'house-rules', problem: 'missing_skill_file' },
+      'The Worker could not start, because the Skill "house-rules" is missing its SKILL.md file. Remove this Skill from the Agent or correct it, and then send the request again.',
+    ],
+    [
+      'session.open',
+      'harness_session_open_failed',
+      { entry: 'house-rules', problem: 'digest_mismatch' },
+      'The Worker could not start, because the Skill "house-rules" did not match its verified digest. Remove this Skill from the Agent or correct it, and then send the request again.',
+    ],
+    [
+      'turn.start',
+      'harness_turn_start_failed',
+      { entry: 'house-rules', problem: 'runtime_load_failed' },
+      'The Worker could not start, because the Worker runtime could not load the Skill "house-rules". Remove this Skill from the Agent or correct it, and then send the request again.',
+    ],
+  ])(
+    'names the Skill when %s is refused (%s, %j), in a new and in an earlier conversation',
+    async (operation, code, skillSupply, message) => {
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed);
+      const expected = { code, message };
+      const refuse: typeof host.answer = (command) =>
+        command.operation === operation
+          ? {
+              body: {
+                reasonCode: 'dependency_failed',
+                skillSupply,
+              },
+              disposition: 'refused',
+            }
+          : undefined;
+      host.answer = refuse;
+      const first = await startTask(core, workspaceId, owner);
+      expect((await endOfTask(core, host, first, owner)).error).toMatchObject(expected);
+
+      host.answer = () => undefined;
+      const good = await startTask(core, workspaceId, owner);
+      expect((await endOfTask(core, host, good, owner)).status).toBe('completed');
+      host.answer = refuse;
+      const next = await startTask(core, workspaceId, owner, good.threadId);
+      expect((await endOfTask(core, host, next, owner)).error).toMatchObject(expected);
+      const opened = host.commands.filter((command) => command.operation === 'session.open').at(-1);
+      expect(opened?.body.resume).not.toBeNull();
+    },
+    120_000
+  );
+});
+
+/*
  * An Agent can declare a secret that the Sandbox puts into the requests of its Worker, so that the
  * Worker sees only a placeholder (legacy:docs/specs/20260703-vault_secret_injection.md). This version
  * does not offer that delivery, and the Worker never gets the secret in another way instead.

@@ -18,6 +18,7 @@ import {
 import { open, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
+import { setImmediate } from 'node:timers/promises';
 import { parentPort } from 'node:worker_threads';
 import {
   parseWorkspaceDataSourceCatalog,
@@ -62,13 +63,19 @@ import {
   readConfigTreeSync,
   saveConfigFileSync,
 } from '../config/runtime-config-file-ops.js';
+import { pageBytesContainCredentialPattern } from '../knowledge/credential-review.js';
 import { remintKnowledgePackage } from '../knowledge/knowledge-package-remint.js';
 import { admitMemoryPageSources } from '../knowledge/memory-page-sources.js';
 import { KnowledgeNotebook, validateNotebookFiles } from '../knowledge/notebook.js';
+import { attributeNotebookPages } from '../knowledge/notebook-edit.js';
 import { NotebookError } from '../knowledge/notebook-error.js';
 import { type NotebookIdentity, readNotebookOrigins } from '../knowledge/notebook-origins.js';
 import { readNotebookPage } from '../knowledge/notebook-page-read.js';
-import { pageDigest, validateNotebookCandidate } from '../knowledge/notebook-validation.js';
+import {
+  pageDigest,
+  validateNotebookCandidate,
+  validateNotebookCandidateAsync,
+} from '../knowledge/notebook-validation.js';
 import {
   extractOkfGenerated,
   extractOkfSourceReferences,
@@ -84,14 +91,18 @@ import {
   recordAgentEnvironmentPackageSnapshotInWorker,
   serializeAepSnapshotRecord,
 } from '../runtime/aep-snapshot-worker-ops.js';
+import { projectExcerptMessage, projectToolMessage } from '../runtime/history-message-search.js';
+import { decodeItemBody } from '../runtime/history-records.js';
 import type { WorkSources } from '../runtime/source-lineage-read.js';
 import { readWorkerTranscript } from '../runtime/worker-transcript-reading.js';
+import { containsQueryInFields, parseSearchQuery } from '../search-text.js';
 import { removeSecretsOfWorkspaces } from '../vault/vault-encrypted-file-backend.js';
 import { runVaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
 import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
 } from './agent-environment-snapshot-errors.js';
+import { CONTENT_BODY_LIMITS, contentMount } from './content-body.js';
 import { sealDataRootBackup, verifyDataRootBackup } from './data-root-backup.js';
 import { captureDataRoot } from './data-root-capture.js';
 import { WorkerTaskError } from './file-worker-error.js';
@@ -100,6 +111,7 @@ import type {
   FileWorkerBackupDownloadPlan,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
+  FileWorkerMatchedHistoryItem,
   FileWorkerNotebookListPage,
   FileWorkerNotebookRefusal,
   FileWorkerNotebookValidation,
@@ -111,6 +123,7 @@ import type {
   RawWorkspaceConfigFiles,
 } from './file-worker-protocol.js';
 import { findUnsupportedWorkspaceRecord, workspaceLiveDir } from './fs-layout.js';
+import { readImmutableContentBytes } from './immutable-content-read.js';
 import {
   isKnowledgePackagePath,
   type KnowledgePackageFile,
@@ -1072,8 +1085,8 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       if (!existsSync(request.repoPath)) {
         return { matches: [] satisfies readonly FileWorkerKnowledgeSearchMatch[] };
       }
-      const needle = request.query.toLowerCase();
-      if (!needle) {
+      const parsedQuery = parseSearchQuery(request.query);
+      if (!parsedQuery.ok || parsedQuery.query.terms.length === 0) {
         return { matches: [] satisfies readonly FileWorkerKnowledgeSearchMatch[] };
       }
       const notebook = new KnowledgeNotebook({
@@ -1114,11 +1127,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
             : '';
         const title = rawTitle || id;
         const body = parsed.document.body;
-        if (
-          !title.toLowerCase().includes(needle) &&
-          !id.toLowerCase().includes(needle) &&
-          !body.toLowerCase().includes(needle)
-        ) {
+        if (!containsQueryInFields([title, id, body], parsedQuery.query)) {
           continue;
         }
         matches.push({ id, title });
@@ -1142,6 +1151,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       const origins = new Map(listed?.texts.map(({ path, after }) => [path, after]));
       const pages: FileWorkerNotebookListPage[] = [];
       for (const [path, content] of Object.entries(snapshot.files)) {
+        if (pages.length > 0 && pages.length % 16 === 0) await setImmediate();
         const id = path.slice(0, -3);
         const parsed = parseOkfDocument({ path, content });
         const updatedAt = parsed.ok ? (extractOkfGenerated(parsed.document)?.at ?? null) : null;
@@ -1243,6 +1253,11 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       return parseScopeKnowledgeSchema(request.scopeSchemaText);
     }
 
+    case 'attribute-notebook-pages':
+      return attributeNotebookPages(request).catch(() => {
+        throw new WorkerTaskError('io_error', 'Notebook page attribution failed.');
+      });
+
     case 'validate-notebook-candidate': {
       // knowledge.notebook.create used to parse every candidate page on Main; 300 pages held Main ~100 ms.
       const registeredSources = new Map<string, string | null>();
@@ -1251,7 +1266,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       const resolvedReferences = new Map<string, ReadonlySet<string>>();
       for (const [pageId, references] of Object.entries(request.resolvedReferences))
         resolvedReferences.set(pageId, new Set(references));
-      const answer: FileWorkerNotebookValidation = validateNotebookCandidate({
+      const answer: FileWorkerNotebookValidation = await validateNotebookCandidateAsync({
         ownerScope: request.ownerScope,
         ...(request.pageScopeId === undefined ? {} : { pageScopeId: request.pageScopeId }),
         base: { files: request.baseFiles },
@@ -1263,6 +1278,13 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           ? {}
           : { suppressedPageIds: request.suppressedPageIds }),
       });
+      if (request.checkCredentials && answer.errors.length === 0) {
+        const reviewRequired = answer.changedPaths.some((path) => {
+          const text = request.candidateFiles[path];
+          return text !== undefined && pageBytesContainCredentialPattern(text);
+        });
+        return { ...answer, reviewRequired };
+      }
       return answer;
     }
 
@@ -1858,6 +1880,46 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'subscription-account':
       return runSubscriptionAccountStep(request.step);
+
+    case 'match-history-items': {
+      const parsed = parseSearchQuery(request.query);
+      if (!parsed.ok || parsed.query.terms.length === 0) {
+        return { matches: [] satisfies readonly FileWorkerMatchedHistoryItem[] };
+      }
+      const mount = contentMount(request.dataRoot, request.owner);
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      const matches: FileWorkerMatchedHistoryItem[] = [];
+      for (let index = 0; index < request.entries.length; index += 1) {
+        const file = request.entries[index]!;
+        if (request.excludeTurnId && file.turnId === request.excludeTurnId) continue;
+        let rawText: string;
+        try {
+          const bytes = readImmutableContentBytes(
+            mount,
+            request.owner,
+            file.content,
+            CONTENT_BODY_LIMITS.fileBytes
+          );
+          rawText = decoder.decode(bytes);
+        } catch (error) {
+          throw new WorkerTaskError(
+            'recovery_required',
+            'Control product immutable file cannot be verified.',
+            { cause: error }
+          );
+        }
+        const item = decodeItemBody(request.owner, rawText, file);
+        if (request.projection === 'excerpt') {
+          const match = projectExcerptMessage(item, parsed.query);
+          if (match) matches.push({ index, kind: 'excerpt', match });
+        } else {
+          const match = projectToolMessage(item, parsed.query, request.maxTextBytes);
+          if (match) matches.push({ index, kind: 'tool', match });
+        }
+        if (request.limit !== undefined && matches.length >= request.limit) break;
+      }
+      return { matches };
+    }
   }
 }
 

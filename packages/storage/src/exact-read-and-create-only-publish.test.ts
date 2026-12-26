@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import {
   closeSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readdirSync,
@@ -18,11 +19,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assertCanonicalDirectoryAsync,
   assertCanonicalRegularFileAsync,
-  assertContextPackageFileProofAsync,
   CanonicalPublicationError,
-  createDirectoryExclusiveAsync,
   measureCanonicalFileAsync,
-  publishContextPackageMemberAsync,
   readCanonicalFileAsync,
   readCanonicalTextFileAsync,
   verifyCanonicalFileAsync,
@@ -294,10 +292,7 @@ describe('exact async reads and create-only immutable publication', () => {
   it('verifies measureCanonicalFileAsync, verifyCanonicalFileAsync, directory helpers, and symlink refusals', async () => {
     const dir = createTempDir('storage-async-helpers-');
     const sub = join(dir, 'nested');
-    await createDirectoryExclusiveAsync(sub, 0o700);
-    await expect(createDirectoryExclusiveAsync(sub, 0o700)).rejects.toMatchObject({
-      code: 'EEXIST',
-    });
+    mkdirSync(sub, { mode: 0o700 });
     await assertCanonicalDirectoryAsync(sub);
 
     const file = join(sub, 'item.bin');
@@ -309,106 +304,12 @@ describe('exact async reads and create-only immutable publication', () => {
     const expectedDigest = `sha256:${createHash('sha256').update(body).digest('hex')}`;
     expect(measured).toEqual({ byteLength: body.byteLength, contentDigest: expectedDigest });
     await verifyCanonicalFileAsync(file, measured, 1);
-    await assertContextPackageFileProofAsync(file, measured);
 
     const linkPath = join(sub, 'sym');
     symlinkSync(file, linkPath);
     await expect(assertCanonicalRegularFileAsync(linkPath)).rejects.toThrow(/symbolic link/);
     await expect(assertCanonicalDirectoryAsync(linkPath)).rejects.toThrow(/symbolic link/);
     await expect(readCanonicalFileAsync(linkPath)).rejects.toThrow(/symbolic link/);
-  });
-
-  it('enforces assertCurrent immediately before open and before package.json marker rename', async () => {
-    const dir = createTempDir('storage-ctx-member-');
-    const markerPath = join(dir, 'package.json');
-    const bytes = Buffer.from('{"manifest":true}');
-
-    // Drop authority right after capacity check, before open.
-    let current = true;
-    let released = 0;
-    await expect(
-      publishContextPackageMemberAsync(
-        markerPath,
-        { path: 'package.json', bytes },
-        {
-          assertAvailableAsync: async () => {
-            current = false;
-          },
-          recordWritten: () => {},
-          release: () => {
-            released += 1;
-          },
-        },
-        undefined,
-        () => {
-          if (!current) throw new Error('stale-authority');
-        }
-      )
-    ).rejects.toThrow('stale-authority');
-    expect(released).toBe(1);
-    expect(existsSync(markerPath)).toBe(false);
-    expect(existsSync(join(dir, '.package.json.tmp'))).toBe(false);
-
-    // Drop authority after temp file is written and verified, immediately before rename.
-    current = true;
-    released = 0;
-    let writtenTotal = 0;
-    let proofOpened = false;
-    hooks.onOpen = (openedPath) => {
-      if (openedPath.endsWith('.package.json.tmp') && writtenTotal === bytes.byteLength) {
-        proofOpened = true;
-        current = false;
-      }
-    };
-    await expect(
-      publishContextPackageMemberAsync(
-        markerPath,
-        { path: 'package.json', bytes },
-        {
-          assertAvailableAsync: async () => {},
-          recordWritten: (n) => {
-            writtenTotal += n;
-          },
-          release: () => {
-            released += 1;
-          },
-        },
-        undefined,
-        () => {
-          if (!current) throw new Error('stale-before-rename');
-        }
-      )
-    ).rejects.toThrow('stale-before-rename');
-    expect(proofOpened).toBe(true);
-    expect(released).toBe(1);
-    expect(existsSync(markerPath)).toBe(false);
-    expect(existsSync(join(dir, '.package.json.tmp'))).toBe(false);
-
-    // Normal success publishes marker and releases reservation.
-    hooks.onOpen = null;
-    current = true;
-    released = 0;
-    writtenTotal = 0;
-    await publishContextPackageMemberAsync(
-      markerPath,
-      { path: 'package.json', bytes },
-      {
-        assertAvailableAsync: async () => {},
-        recordWritten: (n) => {
-          writtenTotal += n;
-        },
-        release: () => {
-          released += 1;
-        },
-      },
-      undefined,
-      () => {
-        if (!current) throw new Error('unexpected');
-      }
-    );
-    expect(writtenTotal).toBe(bytes.byteLength);
-    expect(released).toBe(1);
-    expect(readFileSync(markerPath)).toEqual(bytes);
   });
 
   it('handles atomic write short writes, file-sync failure, directory-sync failure, and denied cleanup retention', async () => {
@@ -510,7 +411,7 @@ describe('exact async reads and create-only immutable publication', () => {
     expect(readFileSync(target, 'utf8')).toBe('published');
   });
 
-  it('B1: releases reservation when an early failure happens before open inside writeCanonicalFileAtomicAsync or publishContextPackageMemberAsync', async () => {
+  it('B1: releases reservation when an early failure happens before open inside writeCanonicalFileAtomicAsync', async () => {
     const dir = createTempDir('b1-pre-open-release-');
     const target = join(dir, 'record.json');
     const controller = new AbortController();
@@ -565,27 +466,5 @@ describe('exact async reads and create-only immutable publication', () => {
     }
     expect(releasedUuid).toBe(1);
     expect(existsSync(target)).toBe(false);
-
-    let releasedMember = 0;
-    await expect(
-      publishContextPackageMemberAsync(
-        join(dir, 'package.json'),
-        {
-          get path(): string {
-            throw new Error('synthetic-marker-path-failure');
-          },
-          bytes: Buffer.from('{}'),
-        },
-        {
-          recordWritten: () => {},
-          assertAvailableAsync: async () => {},
-          release: () => {
-            releasedMember += 1;
-          },
-        }
-      )
-    ).rejects.toThrow('synthetic-marker-path-failure');
-    expect(releasedMember).toBe(1);
-    expect(existsSync(join(dir, '.package.json.tmp'))).toBe(false);
   });
 });

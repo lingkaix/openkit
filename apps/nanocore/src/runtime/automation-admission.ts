@@ -6,8 +6,6 @@ import {
   type ReasoningEffort,
 } from '@openkit/protocol';
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
-import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
-import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import {
   AutomationMutationError,
   AutomationRecordNotFoundError,
@@ -31,12 +29,7 @@ import {
 } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import type { TurnMetadata } from './history-records.js';
-import {
-  mayPersonUseThread,
-  policyAuthorFacts,
-  type ThreadAccessOwner,
-  workspaceResourcePolicy,
-} from './thread-access.js';
+import { evaluateTurnStartAuthority, type ThreadAccessOwner } from './thread-access.js';
 import type { TurnExecution } from './turn-execution.js';
 import { getThread, getThreadAudience, getTurnMetadata, workspaceHistory } from './work-history.js';
 import {
@@ -235,39 +228,24 @@ export async function mayPersonRunOccurrence(
   { workspaceId, snapshot, source }: RecurringOccurrence
 ): Promise<boolean> {
   const { dataRoot } = owner;
-  const userId = snapshot.actor.responsibleUserId;
   const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
   let audience = await getThreadAudience(history, snapshot.threadId);
   if (!audience && source.kind === 'event') {
     const poll = await readTurnOrNull(dataRoot, workspaceId, source.sourceTurnId);
     audience = poll && (await getThreadAudience(history, poll.threadId));
   }
-  const authors = policyAuthorFacts(owner, workspaceId);
-  return withWorkerWorkspaceMembership(
+  // A schedule inherits no administrator credential (A-POL-80); storage says itself why a run without its Thread ends.
+  const decision = await evaluateTurnStartAuthority(
     owner,
     {
-      mode: 'workspace',
       workspaceId,
-      memberUserIds: [userId],
-      ...authors,
-      extraUserIds: [userId, ...(authors.extraUserIds ?? [])],
+      triggerActor: snapshot.actor,
+      credentialRef: null,
+      serverAdminTokenId: null,
     },
-    () => {
-      const actor = { kind: 'user' as const, id: userId };
-      const mayUseWorkspace = (['turn.run', 'runtime.launch'] as const).every(
-        (operation) =>
-          currentWorkspaceAuthority(owner, workspaceId, actor, operation, true) !== null
-      );
-      if (!mayUseWorkspace) return false;
-      // Storage says itself why a run without its Thread ends.
-      if (!audience) return true;
-      if (!workspaceResourcePolicy(owner, workspaceId))
-        throw new Error('The resource Policy of the Workspace is not available.');
-      // A schedule inherits no administrator credential. (A-POL-80)
-      const person = { userId, isAdministrator: false };
-      return mayPersonUseThread(owner, person, workspaceId, audience, 'turn.run');
-    }
+    audience ? { kind: 'audience', audience } : { kind: 'before-thread' }
   );
+  return decision !== null;
 }
 
 async function publishOccurrenceSerialized(

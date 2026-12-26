@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { setImmediate as yieldToIo } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { CapabilityLedgerOwner } from '../capability/usage-ledger.js';
 import { readReleaseIdentity } from '../diagnostics/release-identity.js';
-import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import type { NewTurnObservation } from '../runtime/turn-observation-records.js';
 import { recordTurnObservation } from '../runtime/turn-observations.js';
 import {
@@ -13,6 +13,7 @@ import {
   workspaceHistory,
 } from '../runtime/work-history.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { checkLargeModelText, containsModelCredential } from './model-credential-check.js';
 import type { ModelSemanticEvent } from './model-semantic-content.js';
 import { digestLlmSystemPrompt } from './system-prompt-digest.js';
 
@@ -117,6 +118,7 @@ type Content =
  */
 export class ModelCapture {
   private readonly history: HistoryScope;
+  private readonly variants: readonly string[];
   private readonly id = randomUUID();
   /** What was received so far, by the place of its part in the response. */
   private readonly received = new Map<unknown, ReceivedPart>();
@@ -126,10 +128,17 @@ export class ModelCapture {
 
   public constructor(
     private readonly context: ModelCaptureContext,
-    private readonly secrets: readonly string[],
+    secrets: readonly string[],
     private readonly providerRef: string
   ) {
     this.history = historyOf(context.owner);
+    this.variants = secrets
+      .filter(Boolean)
+      .flatMap((secret) => [
+        secret,
+        encodeURIComponent(secret),
+        new URLSearchParams({ value: secret }).toString().slice('value='.length),
+      ]);
   }
 
   /** Records what is asked of which model. The provider may be asked only after this. */
@@ -159,7 +168,7 @@ export class ModelCapture {
         ]
       ),
     };
-    if (containsExcludedCredential(configuration, this.secrets)) throw new ModelCaptureError();
+    if (this.excludedMetadata(configuration)) throw new ModelCaptureError();
     try {
       const coverage = await getTurnCaptureCoverage(this.history, this.context.turnId);
       this.setting = coverage?.value ?? 'unknown';
@@ -169,7 +178,7 @@ export class ModelCapture {
     await keep(
       this.history,
       this.context.turnId,
-      this.observation('request', 'request', () => admittedModelRequest(request), {
+      await this.observation('request', 'request', () => admittedModelRequest(request), {
         ...configuration,
         systemPromptDigest: digestLlmSystemPrompt({
           endpoint: Array.isArray(input.messages) ? 'chat_completions' : 'responses',
@@ -184,7 +193,7 @@ export class ModelCapture {
     if (typeof event.reportedModel === 'string') this.reportedModel = event.reportedModel;
     if (this.receive(event)) return;
     if (!['done', 'error', 'interrupted', 'failed', 'truncated'].includes(event.type)) return;
-    const response = this.observation(
+    const response = await this.observation(
       'response',
       event.type,
       () => {
@@ -247,16 +256,24 @@ export class ModelCapture {
     return { type: 'partial', ...last, content: [...kept, ...missing] };
   }
 
-  private observation(
+  /** Configuration and observation metadata are checked synchronously, even with capture off. */
+  private excludedMetadata(metadata: unknown): boolean {
+    for (const text of distinctTexts(metadata)) {
+      if (containsModelCredential(text, this.variants)) return true;
+    }
+    return false;
+  }
+
+  private async observation(
     direction: 'request' | 'response',
     event: string,
     content: () => unknown,
     metadata: Readonly<Record<string, unknown>>
-  ): NewTurnObservation {
-    const excluded = containsExcludedCredential(metadata, this.secrets);
+  ): Promise<NewTurnObservation> {
+    const excluded = this.excludedMetadata(metadata);
     const { body, ...state } = excluded
       ? { state: 'unavailable' as const, reason: 'credential-excluded' as const, body: undefined }
-      : { body: undefined, ...this.admit(content) };
+      : { body: undefined, ...(await this.admit(content)) };
     const { attempt = 0, capabilityCallId, runtimeOriginRef = null } = this.context;
     return {
       id: `${this.id}:${direction}`,
@@ -279,16 +296,20 @@ export class ModelCapture {
   }
 
   /** Decides whether the content is kept, or what is said in its place. */
-  private admit(content: () => unknown): Content {
+  private async admit(content: () => unknown): Promise<Content> {
     if (this.setting === 'off') return { state: 'off' };
     if (this.setting === 'unknown') return { state: 'unavailable', reason: 'setting-unknown' };
     try {
       const admitted = content();
-      if (containsExcludedCredential(admitted, this.secrets)) {
+      const texts = distinctTexts(admitted);
+      // Each code unit needs at least one JSON byte, plus two quotes per string. Still check
+      // every text first so that exclusion and check failure take precedence over size.
+      const tooLarge = [...texts].some((text) => text.length + 2 > CONTENT_LIMIT_BYTES);
+      const body = tooLarge ? null : JSON.stringify(admitted);
+      if (await containsExcludedCredential(texts, this.variants)) {
         return { state: 'unavailable', reason: 'credential-excluded' };
       }
-      const body = JSON.stringify(admitted);
-      return Buffer.byteLength(body) > CONTENT_LIMIT_BYTES
+      return body === null || Buffer.byteLength(body) > CONTENT_LIMIT_BYTES
         ? { state: 'unavailable', reason: 'limit-exceeded' }
         : { state: 'kept', body };
     } catch (error) {
@@ -448,37 +469,50 @@ function admittedTool(value: unknown): Record<string, unknown> {
   };
 }
 
-/** Rejects the entire body on known exact or common secret-shaped content; this is not universal DLP. */
-function containsExcludedCredential(value: unknown, secrets: readonly string[]): boolean {
-  const variants = secrets
-    .filter(Boolean)
-    .flatMap((secret) => [
-      secret,
-      encodeURIComponent(secret),
-      new URLSearchParams({ value: secret }).toString().slice('value='.length),
-    ]);
+/** Collect the immutable keys and values in admission order before the first yield. */
+function distinctTexts(value: unknown): Set<string> {
+  const texts = new Set<string>();
   const pending: unknown[] = [value];
   const seen = new Set<object>();
   while (pending.length) {
     const entry = pending.pop();
-    if (typeof entry === 'string') {
-      // Decode JSON string escapes for admission only; retained bytes are never transformed.
-      const decoded = entry.replace(
-        /\\u([0-9a-f]{4})|\\(["\\/bfnrt])/gi,
-        (_match, unicode: string | undefined, escaped: string) =>
-          unicode
-            ? String.fromCharCode(Number.parseInt(unicode, 16))
-            : (JSON.parse(`"\\${escaped}"`) as string)
-      );
-      if (
-        variants.some((secret) => entry.includes(secret) || decoded.includes(secret)) ||
-        redactInternalAgentText(entry) !== entry ||
-        (decoded !== entry && redactInternalAgentText(decoded) !== decoded)
-      )
-        return true;
-    } else if (entry && typeof entry === 'object' && !seen.has(entry)) {
+    if (typeof entry === 'string') texts.add(entry);
+    else if (entry && typeof entry === 'object' && !seen.has(entry)) {
       seen.add(entry);
       pending.push(...Object.keys(entry), ...Object.values(entry));
+    }
+  }
+  return texts;
+}
+
+const SLICE_CHARS = 64 * 1024;
+
+/** Yield between texts. A single large text must still be searched as a whole, including nested JSON. */
+async function containsExcludedCredential(
+  texts: Set<string>,
+  variants: readonly string[]
+): Promise<boolean> {
+  let deadline = performance.now() + 1;
+  let timeout: AbortSignal | undefined;
+  for (const text of texts) {
+    if (text.length > SLICE_CHARS) {
+      // A timeout retires the reader, so other calls waiting on it also record a capture gap.
+      timeout ??= AbortSignal.timeout(5_000);
+      // Transfer the original UTF-16 code units, including any unpaired surrogate, without a large synchronous clone.
+      const bytes = Buffer.from(new ArrayBuffer(text.length * 2));
+      for (let offset = 0; offset < text.length; offset += SLICE_CHARS) {
+        timeout.throwIfAborted();
+        bytes.write(text.slice(offset, offset + SLICE_CHARS), offset * 2, 'utf16le');
+        if (offset + SLICE_CHARS < text.length) await yieldToIo();
+      }
+      if (await checkLargeModelText(bytes.buffer, variants, timeout)) return true;
+      deadline = performance.now() + 1;
+    } else {
+      if (containsModelCredential(text, variants)) return true;
+      if (performance.now() >= deadline) {
+        await yieldToIo();
+        deadline = performance.now() + 1;
+      }
     }
   }
   return false;

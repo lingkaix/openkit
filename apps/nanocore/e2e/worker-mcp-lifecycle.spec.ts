@@ -383,6 +383,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       app,
       'nanohost.enroll',
       {
+        hostId: 'nanohost-worker-mcp-smoke',
         targetSlot: 'A',
         expiresAt: '2999-01-01T00:00:00.000Z',
       },
@@ -468,7 +469,11 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
           publicOperation<{ code: string }>(
             app,
             'nanohost.enroll',
-            { targetSlot: 'B', expiresAt: '2999-01-01T00:00:00.000Z' },
+            {
+              hostId: 'nanohost-worker-mcp-smoke',
+              targetSlot: 'B',
+              expiresAt: '2999-01-01T00:00:00.000Z',
+            },
             409
           ),
           publicOperation<{ readiness: { executionHost: { state: string } } }>(

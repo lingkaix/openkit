@@ -4258,4 +4258,38 @@ describe('Recovery and search', () => {
     expect(useWorkspaceStore.getState().currentWorkspaceId).toBe(WORKSPACE.id);
     poisonDom();
   });
+
+  it('omits the truncation notice on /search when app.search results are complete', async () => {
+    const client = makeClient({
+      'app.search': vi.fn().mockResolvedValue({ items: [SEARCH_ITEM] }),
+      'conversation.navigation': vi.fn().mockResolvedValue(searchNavigation()),
+    });
+    renderApp(`/search?q=${SEARCH_QUERY}`, client);
+    const main = await screen.findByRole('main', { name: 'Workspace' });
+    expect(
+      await within(main).findByRole('link', { name: /pricing research thread/i })
+    ).toBeInTheDocument();
+    expect(
+      within(main).queryByText('Not all matches are shown. Narrow your search to see the others.')
+    ).not.toBeInTheDocument();
+    poisonDom();
+  });
+
+  it('shows a plain truncation notice on /search when app.search reports truncated results', async () => {
+    const client = makeClient({
+      'app.search': vi.fn().mockResolvedValue({ items: [SEARCH_ITEM], truncated: true }),
+      'conversation.navigation': vi.fn().mockResolvedValue(searchNavigation()),
+    });
+    renderApp(`/search?q=${SEARCH_QUERY}`, client);
+    const main = await screen.findByRole('main', { name: 'Workspace' });
+    expect(
+      await within(main).findByRole('link', { name: /pricing research thread/i })
+    ).toBeInTheDocument();
+    expect(
+      await within(main).findByText(
+        'Not all matches are shown. Narrow your search to see the others.'
+      )
+    ).toBeInTheDocument();
+    poisonDom();
+  });
 });

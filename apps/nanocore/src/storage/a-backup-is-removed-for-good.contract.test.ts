@@ -14,6 +14,7 @@ import {
   type Reply,
   seedTeam,
   startCore,
+  walkLiveTree,
 } from '../test-support/core-process.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 
@@ -69,7 +70,9 @@ const verify = async (core: Core, backupId: string) =>
 
 /** Every file and directory of the deployment that belongs to the backup. */
 const filesOf = async (dataRoot: string, backupId: string) =>
-  (await readdir(dataRoot, { recursive: true })).filter((path) => path.includes(backupId));
+  (await walkLiveTree(dataRoot))
+    .map((entry) => entry.path.slice(dataRoot.length + 1))
+    .filter((path) => path.includes(backupId));
 
 /** The outcomes that the audit has for the removal of a backup, each with the person, oldest first. */
 async function recorded(core: Core, backupId: string) {

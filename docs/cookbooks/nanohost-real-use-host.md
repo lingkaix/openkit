@@ -45,6 +45,7 @@ Run teardown again after any caller-side failure; it is idempotent:
 ```bash
 OPENKIT_HOST_NANOCORE_URL="https://nanocore.example.invalid" \
 OPENKIT_HOST_SERVER_ADMIN_TOKEN="$ATTEMPT_SERVER_ADMIN_TOKEN" \
+OPENKIT_HOST_NANOHOST_IDENTITY_ID="nanohost-a1" \
 pnpm host:teardown a1
 ```
 

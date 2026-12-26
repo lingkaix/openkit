@@ -1190,23 +1190,46 @@ import { expect, test } from ${JSON.stringify(vitestEntryUrl)};
 import { LifecycleDeadline } from ${JSON.stringify(deadlineUrl)};
 import { startSupervisedProcess } from ${JSON.stringify(supervisorUrl)};
 
-function isAlive(pid: number): boolean {
+function readProcStat(pid: number): { state: string; startTicks: string } | null {
   try {
-    process.kill(pid, 0);
-    return true;
+    const raw = readFileSync('/proc/' + pid + '/stat', 'utf8');
+    const close = raw.lastIndexOf(')');
+    if (close === -1) throw new Error('malformed /proc/' + pid + '/stat');
+    const fields = raw.slice(close + 2).trim().split(/\\s+/u);
+    const state = fields[0];
+    const startTicks = fields[19];
+    if (!state || !/^\\d+$/u.test(startTicks ?? '') || !/^[A-Za-z]$/u.test(state)) {
+      throw new Error('malformed /proc/' + pid + '/stat');
+    }
+    return { state, startTicks: startTicks! };
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ESRCH') return null;
+    throw error;
   }
 }
 
 function readStartTicks(pid: number): string | null {
   try {
-    const raw = readFileSync('/proc/' + pid + '/stat', 'utf8');
-    const close = raw.lastIndexOf(')');
-    return raw.slice(close + 2).trim().split(/\\s+/u)[19] ?? null;
+    return readProcStat(pid)?.startTicks ?? null;
   } catch {
     return null;
   }
+}
+
+// Strict liveness check matching expectDescendantAbsent: an unreaped zombie (state Z/X/x)
+// still answers kill(pid, 0) === 0 on Linux until init reaps it, so check /proc/<pid>/stat.
+function isAlive(pid: number, expectedStartTicks?: string | null): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    throw error;
+  }
+  const stat = readProcStat(pid);
+  if (!stat) return false;
+  if (expectedStartTicks && stat.startTicks !== expectedStartTicks) return false;
+  return !['Z', 'X', 'x'].includes(stat.state);
 }
 
 function killVerified(pid: number, startTicks: string | null): void {
@@ -1229,6 +1252,38 @@ test('seccomp blocks process-group kills while bindingHost soft/hard stop and no
     expect(errCode).toBe('EPERM');
   }
   expect(isAlive(process.pid)).toBe(true);
+
+  // Witness: an unreaped Linux zombie (state Z) still answers kill(pid, 0) === 0,
+  // yet isAlive must report false while its live parent still reports true.
+  const zombieHolder = await startSupervisedProcess({
+    command: 'python3',
+    args: ['-c', \`
+import os, time
+child = os.fork()
+if child == 0:
+    os._exit(0)
+for _ in range(200):
+    try:
+        raw = open(f'/proc/{child}/stat').read()
+        if raw[raw.rfind(')') + 2:].split()[0] == 'Z':
+            break
+    except OSError:
+        break
+    time.sleep(0.01)
+os.write(1, str(child).encode())
+time.sleep(30)
+\`],
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+  });
+  try {
+    const [zBuf] = await once(zombieHolder.stdout, 'data');
+    const zombiePid = Number(String(zBuf).trim());
+    expect(readProcStat(zombiePid)?.state).toBe('Z');
+    expect(isAlive(zombieHolder.pid)).toBe(true);
+    expect(isAlive(zombiePid)).toBe(false);
+  } finally {
+    await zombieHolder.stop({ deadline: new LifecycleDeadline(1_000, 500), termGraceMs: 0 });
+  }
 
   const workerScript = (ignoreTerm: boolean) => \`
 import os, signal, time
@@ -1290,13 +1345,15 @@ while True:
     try {
       const [readyBuf] = await once(softHost.stdout, 'data');
       const [directPid, grandPid] = String(readyBuf).trim().split(',').map(Number);
-      toClean.push([directPid!, readStartTicks(directPid!)], [grandPid!, readStartTicks(grandPid!)]);
+      const directTicks = readStartTicks(directPid!);
+      const grandTicks = readStartTicks(grandPid!);
+      toClean.push([directPid!, directTicks], [grandPid!, grandTicks]);
       const softRes = await softHost.stop({ deadline: new LifecycleDeadline(3_000, 1_000), termGraceMs: 1_000 });
       expect(softRes.stopProved).toBe(true);
       expect(softRes.exitCode).toBe(0);
       expect(softRes.exitSignal).toBeNull();
-      expect(isAlive(directPid!)).toBe(false);
-      expect(isAlive(grandPid!)).toBe(false);
+      expect(isAlive(directPid!, directTicks)).toBe(false);
+      expect(isAlive(grandPid!, grandTicks)).toBe(false);
       expect(isAlive(sibling.pid)).toBe(true);
     } finally {
       await softHost.stop({ deadline: new LifecycleDeadline(500, 500), termGraceMs: 0 });
@@ -1313,12 +1370,14 @@ while True:
     try {
       const [readyBuf] = await once(hardHost.stdout, 'data');
       const [directPid, grandPid] = String(readyBuf).trim().split(',').map(Number);
-      toClean.push([directPid!, readStartTicks(directPid!)], [grandPid!, readStartTicks(grandPid!)]);
+      const directTicks = readStartTicks(directPid!);
+      const grandTicks = readStartTicks(grandPid!);
+      toClean.push([directPid!, directTicks], [grandPid!, grandTicks]);
       const hardRes = await hardHost.stop({ deadline: new LifecycleDeadline(3_000, 1_000), termGraceMs: 100 });
       expect(hardRes.stopProved).toBe(true);
       expect(hardRes.exitSignal).toBe('SIGKILL');
-      expect(isAlive(directPid!)).toBe(false);
-      expect(isAlive(grandPid!)).toBe(false);
+      expect(isAlive(directPid!, directTicks)).toBe(false);
+      expect(isAlive(grandPid!, grandTicks)).toBe(false);
       expect(isAlive(sibling.pid)).toBe(true);
     } finally {
       await hardHost.stop({ deadline: new LifecycleDeadline(500, 500), termGraceMs: 0 });
@@ -1345,11 +1404,12 @@ while True:
     try {
       const [readyBuf] = await once(nonBinding.stdout, 'data');
       const childPid = Number(String(readyBuf).trim());
-      toClean.push([childPid, readStartTicks(childPid)]);
+      const childTicks = readStartTicks(childPid);
+      toClean.push([childPid, childTicks]);
       const nbRes = await nonBinding.stop({ deadline: new LifecycleDeadline(3_000, 1_000), termGraceMs: 100 });
       expect(nbRes.stopProved).toBe(true);
       expect(nbRes.survivorPids).toEqual([]);
-      expect(isAlive(childPid)).toBe(false);
+      expect(isAlive(childPid, childTicks)).toBe(false);
       expect(isAlive(sibling.pid)).toBe(true);
     } finally {
       await nonBinding.stop({ deadline: new LifecycleDeadline(500, 500), termGraceMs: 0 });

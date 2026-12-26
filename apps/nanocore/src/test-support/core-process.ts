@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
+import type { Dirent } from 'node:fs';
 import {
   cp,
   link,
@@ -19,6 +20,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { reportEnvironment, reportOfProcess, testBuildDirectory } from './coverage-reports.js';
+import { releaseHostPorts } from './host-port.js';
 
 /** Vitest is present for NanoCore cases. Browser e2e loads this helper without the Vitest runner. */
 const vitest = await import('vitest')
@@ -302,6 +304,7 @@ export async function disposeCores(): Promise<void> {
   try {
     await stopCores();
   } finally {
+    releaseHostPorts();
     await Promise.all([...roots].map((root) => rm(root, { recursive: true, force: true })));
     roots.clear();
   }
@@ -578,11 +581,16 @@ export async function startCore(options: CoreStart) {
     vitest?.onTestFailed(() => {
       // Only the causes whose text `logRedactedErrorCause` chose, and how each Turn of a Worker ended.
       // A case can look for secrets in the rest.
-      const records = wrote.output.match(/^[a-z][a-z0-9_]* \{(?: .*\}|\n[\s\S]*?\n\})$/gm) ?? [];
+      const records =
+        wrote.output.match(
+          /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)* \{(?: .*\}|\n[\s\S]*?\n\})$/gm
+        ) ?? [];
       const causes = records
         .filter((record) => /^worker_turn_ended |\bcauses: /.test(record))
         .slice(-10);
-      if (causes.length > 0) console.error(`Causes that Core recorded:\n${causes.join('\n')}`);
+      // The TAP reporter omits intercepted console output on failure.
+      if (causes.length > 0)
+        process.stderr.write(`Causes that Core recorded:\n${causes.join('\n')}\n`);
     });
   } catch {
     // A Core that a hook starts belongs to no single case.
@@ -879,4 +887,64 @@ export async function seedTeam() {
   await joinWorkspace(core, workspaceId, owner, member);
   await core.stop();
   return { dataRoot: core.dataRoot, workspaceId, setup, administrator, owner, member, outsider };
+}
+
+const isMissingEntry = (error: unknown): boolean =>
+  typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
+
+/** One entry observed while walking a Data Root that a running Core may still change. */
+export interface LiveTreeEntry {
+  readonly path: string;
+  readonly name: string;
+  readonly kind: 'file' | 'directory';
+}
+
+/**
+ * Walks a directory tree while Core is running. Subdirectories that disappear mid-walk (for example
+ * backup or export staging folders) count as empty; a missing root or any non-ENOENT error fails.
+ * A file that Core moves during the walk can be missed, so a case that proves "no copy is left"
+ * must walk when Core has finished the operation.
+ */
+export async function walkLiveTree(
+  root: string,
+  listDir: (directory: string) => Promise<Dirent[]> = (directory) =>
+    readdir(directory, { withFileTypes: true })
+): Promise<LiveTreeEntry[]> {
+  const found: LiveTreeEntry[] = [];
+  const pending = [root];
+  while (pending.length > 0) {
+    const directory = pending.shift()!;
+    let entries: Dirent[];
+    try {
+      entries = await listDir(directory);
+    } catch (error) {
+      if (directory !== root && isMissingEntry(error)) continue;
+      throw error;
+    }
+    for (const entry of entries) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        found.push({ path, name: entry.name, kind: 'directory' });
+        pending.push(path);
+      } else if (entry.isFile()) {
+        found.push({ path, name: entry.name, kind: 'file' });
+      }
+    }
+  }
+  return found;
+}
+
+/** Reads a file observed during a live-tree walk, returning null only when it vanished (ENOENT). */
+export async function readLiveFile(path: string): Promise<Buffer | null>;
+export async function readLiveFile(path: string, encoding: BufferEncoding): Promise<string | null>;
+export async function readLiveFile(
+  path: string,
+  encoding?: BufferEncoding
+): Promise<Buffer | string | null> {
+  try {
+    return encoding === undefined ? await readFile(path) : await readFile(path, encoding);
+  } catch (error) {
+    if (isMissingEntry(error)) return null;
+    throw error;
+  }
 }

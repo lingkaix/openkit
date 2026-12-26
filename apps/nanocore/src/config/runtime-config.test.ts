@@ -1510,7 +1510,11 @@ describe('runtime config loading and reload planning', () => {
         models: [model],
         displayName: 'New Provider',
       });
-      expect(active.gatewayConfig.logicalModels[0]?.routes[0]?.providerModel).toBe(model);
+      const firstRoutes = active.gatewayConfig.logicalModels[0]?.routes;
+      const firstRoute = Array.isArray(firstRoutes) ? firstRoutes[0] : undefined;
+      expect(
+        firstRoute && 'providerModel' in firstRoute ? firstRoute.providerModel : undefined
+      ).toBe(model);
       expect(active.modelCatalog.providers.openrouter?.models[model]?.limit?.context).toBe(300_000);
 
       // The new route and catalog remain saved while the changed credential binding needs handover.

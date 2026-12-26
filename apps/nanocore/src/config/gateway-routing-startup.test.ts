@@ -30,7 +30,11 @@ import {
 import * as runtime from './runtime-config.js';
 import { RuntimeConfigFileService } from './runtime-config-files.js';
 
-type Preparation = { lock?: DataRootLock | null; removedPaths?: readonly string[] };
+type Preparation = {
+  migrated?: boolean;
+  lock?: DataRootLock | null;
+  removedPaths?: readonly string[];
+};
 async function prepare(dataRoot: string, bootId: string): Promise<Preparation> {
   const owner = Reflect.get(runtime, 'prepareGatewayConfigForStartup') as
     | ((root: string, options: { bootId: string }) => Preparation | Promise<Preparation>)
@@ -309,6 +313,35 @@ it('migrates a restored backup containing a legacy gateway.jsonc on the next sta
     expect(snapshot.gatewayConfig.logicalModels[0]?.routing).toEqual({ strategy: 'manual' });
   } finally {
     lock?.release();
+  }
+});
+
+it('leaves a gateway.jsonc that already declares routes: "shipped" byte for byte unchanged on startup', async () => {
+  const authored = [
+    '// Authored shipped tier comment stays intact.',
+    '{',
+    '  "schemaVersion": 1,',
+    '  "requiredFeatures": ["gateway.routing.v1"],',
+    '  "defaultLogicalModelId": "core",',
+    '  "logicalModels": [',
+    '    {',
+    '      "id": "core",',
+    '      "displayName": "Core",',
+    '      "contextManagement": [{ "type": "compaction", "compactThreshold": 48000 }],',
+    '      "routes": "shipped"',
+    '    }',
+    '  ]',
+    '}',
+    '',
+  ].join('\n');
+  const f = rootWith(authored);
+  const result = await prepare(f.root, 'shipped-already-migrated');
+  try {
+    expect(result.migrated).toBe(false);
+    expect(result.lock).toBeNull();
+    expect(f.read()).toBe(authored);
+  } finally {
+    result.lock?.release();
   }
 });
 

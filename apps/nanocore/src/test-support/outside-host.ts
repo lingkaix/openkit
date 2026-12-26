@@ -1,4 +1,4 @@
-import { createHash, randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { type ClientHttp2Session, connect } from 'node:http2';
@@ -31,6 +31,7 @@ import {
   seedTeam,
   startCore,
 } from './core-process.js';
+import { reserveHostPort } from './host-port.js';
 import { type ModelProvider, useModelProvider } from './model-provider-stub.js';
 import { placeVaultKey } from './stored-credentials.js';
 
@@ -356,20 +357,6 @@ interface HostPlace {
   readonly slots: string;
 }
 
-/** A free port outside the range that the system hands out, so that it is still free when Core starts again. */
-async function lastingPort(): Promise<number> {
-  for (;;) {
-    const port = randomInt(20_000, 32_000);
-    const probe = createServer();
-    const free = await new Promise<boolean>((resolve) => {
-      probe.once('error', () => resolve(false));
-      probe.listen(port, '127.0.0.1', () => resolve(true));
-    });
-    await new Promise((resolve) => probe.close(resolve));
-    if (free) return port;
-  }
-}
-
 /**
  * Names one Host in the authored configuration of a stopped Core, as an operator does.
  *
@@ -380,7 +367,7 @@ async function configureHost(
   slots = join(dirname(dataRoot), 'host-credentials'),
   identityId = 'stand-in-host'
 ): Promise<HostPlace> {
-  const port = await lastingPort();
+  const port = await reserveHostPort();
   await mkdir(slots, { recursive: true });
   const slot = (name: string) => ({
     secretPath: join(slots, `${name}.token`),
@@ -408,10 +395,25 @@ async function configureHost(
 export async function enrollHost(
   core: Core,
   administrator: Person,
-  lifetimeMs = 86_400_000
+  lifetimeMs = 86_400_000,
+  hostId?: string
 ): Promise<void> {
+  const configuredHostId =
+    hostId ??
+    (
+      JSON.parse(await readFile(join(core.dataRoot, 'config', 'server.jsonc'), 'utf8')) as {
+        nanohost?: { identityId?: string };
+      }
+    ).nanohost?.identityId ??
+    'stand-in-host';
   const expiresAt = new Date(Date.now() + lifetimeMs).toISOString();
-  ok(await core.call('nanohost.enroll', { targetSlot: 'A', expiresAt }, administrator.session));
+  ok(
+    await core.call(
+      'nanohost.enroll',
+      { hostId: configuredHostId, targetSlot: 'A', expiresAt },
+      administrator.session
+    )
+  );
 }
 
 /**

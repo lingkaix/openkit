@@ -2,7 +2,6 @@ import { allocateEntityId } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { agentRequiredPlanRights } from '../agents/setup-resolver.js';
 import type { CoreServices } from '../composition/core-module.js';
-import { withSchedulerLaunchAuthority } from '../policy/worker-lineage-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
@@ -16,10 +15,11 @@ import {
 } from './gate-delivery.js';
 import { goalTaskOperations } from './goal-task-operations.js';
 import { whyGoalTaskEnvelopeRefuses } from './goal-task-plan.js';
+import { evaluateTurnStartAuthority } from './thread-access.js';
 import type { TurnAdmission } from './turn-admission.js';
 import { admitOutcomeTurn } from './turn-commands.js';
 import type { TurnExecution } from './turn-execution.js';
-import { workspaceHistory } from './work-history.js';
+import { getThreadAudience, workspaceHistory } from './work-history.js';
 
 /**
  * Starts a Worker again when the outcome of its request is ready and its Thread is idle (`A-PRT-66`).
@@ -41,9 +41,16 @@ export function createWorkerOutcomeDelivery(
     const authority = { workspaceId, triggerActor, credentialRef: null, serverAdminTokenId: null };
     const snapshot = runtimeConfig.current();
     const exists = snapshot.agentManifests.some(({ id }) => id === agentId);
-    const humanKernel = exists
-      ? await withSchedulerLaunchAuthority({ dataRoot }, authority, (allowed) => allowed)
+    const audience = exists
+      ? await getThreadAudience(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), threadId)
       : null;
+    const humanKernel =
+      exists && audience
+        ? await evaluateTurnStartAuthority({ dataRoot, runtimeConfig }, authority, {
+            kind: 'audience',
+            audience,
+          })
+        : null;
     if (!humanKernel) {
       await deliverOutcomes(dataRoot, workspaceId, threadId, { agentId, userId });
       return;

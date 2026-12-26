@@ -19590,7 +19590,7 @@
         "tags": [
           "nanohost"
         ],
-        "summary": "Enroll the configured NanoHost through an exclusive named-slot credential write.",
+        "summary": "Enroll the named configured NanoHost (`nanohost.identityId` in the server configuration) through an exclusive named-slot credential write.",
         "security": [
           {
             "bearerAuth": []
@@ -19611,7 +19611,7 @@
         },
         "responses": {
           "201": {
-            "description": "Enroll the configured NanoHost through an exclusive named-slot credential write.",
+            "description": "Enroll the named configured NanoHost (`nanohost.identityId` in the server configuration) through an exclusive named-slot credential write.",
             "content": {
               "application/json": {
                 "schema": {
@@ -19690,7 +19690,7 @@
         "tags": [
           "nanohost"
         ],
-        "summary": "Issue a NanoHost transport Token through a proved configured-slot write.",
+        "summary": "Issue a NanoHost transport Token for the named enrolled NanoHost through a proved configured-slot write.",
         "security": [
           {
             "bearerAuth": []
@@ -19711,7 +19711,7 @@
         },
         "responses": {
           "201": {
-            "description": "Issue a NanoHost transport Token through a proved configured-slot write.",
+            "description": "Issue a NanoHost transport Token for the named enrolled NanoHost through a proved configured-slot write.",
             "content": {
               "application/json": {
                 "schema": {
@@ -19840,7 +19840,7 @@
         "tags": [
           "nanohost"
         ],
-        "summary": "Decommission the configured NanoHost identity and clear both credential slots.",
+        "summary": "Decommission the named configured NanoHost identity and clear both credential slots. Repeating the same request finishes incomplete cleanup.",
         "security": [
           {
             "bearerAuth": []
@@ -19861,7 +19861,7 @@
         },
         "responses": {
           "200": {
-            "description": "Decommission the configured NanoHost identity and clear both credential slots.",
+            "description": "Decommission the named configured NanoHost identity and clear both credential slots. Repeating the same request finishes incomplete cleanup.",
             "content": {
               "application/json": {
                 "schema": {
@@ -35524,6 +35524,9 @@
               ],
               "additionalProperties": false
             }
+          },
+          "truncated": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -86071,6 +86074,17 @@
                         "withdrawn",
                         "invalidated"
                       ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "invalidatingEvent": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
                     },
                     {
                       "type": "null"
@@ -186621,6 +186635,12 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
+          "hostId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Configured NanoHost identity to enroll (`nanohost.identityId` in the server configuration)."
+          },
           "targetSlot": {
             "default": "A",
             "type": "string",
@@ -186636,6 +186656,7 @@
           }
         },
         "required": [
+          "hostId",
           "targetSlot",
           "expiresAt"
         ],
@@ -186906,6 +186927,12 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
+          "hostId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Identity of the enrolled NanoHost to issue a Token for (as shown in the Host list or `nanohost.runtime-target`)."
+          },
           "targetSlot": {
             "type": "string",
             "enum": [
@@ -186920,6 +186947,7 @@
           }
         },
         "required": [
+          "hostId",
           "targetSlot",
           "expiresAt"
         ],
@@ -187772,7 +187800,17 @@
       "nanohost.decommission.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
-        "properties": {},
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Identity of the enrolled NanoHost to sign out (as shown in the Host list or `nanohost.runtime-target`)."
+          }
+        },
+        "required": [
+          "hostId"
+        ],
         "additionalProperties": false
       },
       "nanohost.decommission.output": {
@@ -196822,5 +196860,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:4bc82f258845c32011655f75573cf17c827f3ae0bfbf8f634b4cfdbb9e0115ab"
+  "x-openkit-source-digest": "sha256:dad8991a0c4ae33f4b0f72ad6f4fbd50519d6f0892cd8d276a9ee85ca698ba73"
 }

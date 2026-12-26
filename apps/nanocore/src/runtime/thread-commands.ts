@@ -11,7 +11,12 @@ import {
   type AppendThreadMessageInput,
   threadMessageOperations,
 } from './thread-message-operations.js';
-import { type HistoryScope, historyTarget, listThreads } from './work-history.js';
+import {
+  findPrivateConversation,
+  type HistoryScope,
+  historyTarget,
+  type WorkspaceHistoryScope,
+} from './work-history.js';
 
 /** What every Thread command carries besides its History scope. */
 type Command<T extends OpenThreadInput | ChangeThreadInput | AppendThreadMessageInput> = Omit<
@@ -20,25 +25,6 @@ type Command<T extends OpenThreadInput | ChangeThreadInput | AppendThreadMessage
 >;
 
 const operations = threadCommandOperations.ops;
-
-/** The first private conversation of one person, which every later segment continues. */
-export function firstPrivateConversation(
-  threads: readonly Thread[],
-  userId: string
-): Thread | undefined {
-  return threads
-    .filter(
-      (thread) =>
-        thread.entryPath === 'conversation' &&
-        thread.visibility === 'private' &&
-        thread.privateOwnerUserId === userId &&
-        !thread.segment
-    )
-    .sort(
-      (left, right) =>
-        Date.parse(left.createdAt) - Date.parse(right.createdAt) || (left.id < right.id ? -1 : 1)
-    )[0];
-}
 
 /**
  * Opens a shared Thread, or continues the private conversation that this person has here.
@@ -49,16 +35,18 @@ export async function openThread(
   scope: HistoryScope,
   command: Command<OpenThreadInput>
 ): Promise<Thread> {
-  const threads = command.visibility === 'private' ? await listThreads(scope) : [];
-  const first = firstPrivateConversation(threads, command.userId);
+  const found =
+    command.visibility === 'private' && scope.owner.kind === 'workspace'
+      ? await findPrivateConversation(scope as WorkspaceHistoryScope, command.userId)
+      : null;
   const { target, client, request, options } = await writer(scope);
   const { value } = await client.write(
     target,
     operations.open,
-    { ...command, ...request, conversationId: first?.id ?? null },
+    { ...command, ...request, conversationId: found?.initial.id ?? null },
     options
   );
-  return first ? threadSegmentHead(threads, value) : value;
+  return found ? threadSegmentHead(found.segments, value) : value;
 }
 
 /** Changes the name or status of one Thread. Archiving also ends the requests that wait in it. */

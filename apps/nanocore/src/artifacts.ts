@@ -68,6 +68,23 @@ export async function listArtifacts(
   return client.read(target, ops.list, request, options);
 }
 
+/** Searches visible Artifacts off the main loop inside the storage worker. */
+export async function searchArtifacts(
+  scope: WorkspaceHistoryScope,
+  query: string,
+  limit = 50
+): Promise<{
+  readonly items: readonly {
+    readonly id: string;
+    readonly title: string;
+    readonly threadId?: string | undefined;
+  }[];
+  readonly truncated: boolean;
+}> {
+  const { client, target, request, options } = await connectArtifacts(scope, 'read');
+  return client.read(target, ops.search, { ...request, query, limit }, options);
+}
+
 /** Reads one version, or the current one. An Artifact that the caller may not see is not found. */
 export async function readArtifact(
   scope: WorkspaceHistoryScope,

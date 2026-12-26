@@ -25,6 +25,7 @@ import type {
   KnowledgePackageContent,
   RemintedKnowledgePackage,
 } from '../knowledge/knowledge-package-remint.js';
+import type { attributeNotebookPages, NotebookPageEdits } from '../knowledge/notebook-edit.js';
 import type {
   NotebookChange,
   NotebookComparison,
@@ -36,12 +37,14 @@ import {
   type SubscriptionAccountAnswer,
   type SubscriptionAccountStep,
 } from '../llm/provider-subscription-account-steps.js';
+import type { FileBackedEntry } from '../runtime/history-records.js';
 import type {
   ReadTranscriptInput,
   ReadTranscriptResult,
 } from '../runtime/worker-transcript-reading.js';
 import type {} from '../storage-operations/workspace.js';
 import { changesVault, type VaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
+import type { ContentOwner } from './content-body.js';
 import type { SealDataRootBackupInput, VerifiedDataRootBackup } from './data-root-backup.js';
 import type { CaptureDataRootInput, CapturedDataRoot } from './data-root-capture.js';
 import type {
@@ -54,6 +57,7 @@ import type {
   FileWorkerKeepAsFoundInput,
   FileWorkerKeptWorkspace,
   FileWorkerKnowledgeSearchMatch,
+  FileWorkerMatchedHistoryItem,
   FileWorkerNotebookListPage,
   FileWorkerNotebookPageOrigin,
   FileWorkerNotebookRefusal,
@@ -118,6 +122,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-origins' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'parse-scope-schema' }>, 'id'>
+  | ({ readonly kind: 'attribute-notebook-pages' } & NotebookPageEdits)
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-notebook-candidate' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-memory-candidate' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'compute-suppression-impact' }>, 'id'>
@@ -190,7 +195,8 @@ type FileWorkerCallRequest =
       readonly workspaceIds: readonly string[];
     }
   | { readonly kind: 'vault'; readonly step: VaultStep }
-  | { readonly kind: 'subscription-account'; readonly step: SubscriptionAccountStep };
+  | { readonly kind: 'subscription-account'; readonly step: SubscriptionAccountStep }
+  | Omit<Extract<FileWorkerRequest, { kind: 'match-history-items' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
@@ -716,6 +722,13 @@ export function fileWorkerParseScopeSchema(
     { kind: 'parse-scope-schema', scopeSchemaText },
     signal
   );
+}
+
+/** Stamps only the submitted pages and returns their exact bytes and citations. */
+export function fileWorkerAttributeNotebookPages(
+  input: NotebookPageEdits
+): ReturnType<typeof attributeNotebookPages> {
+  return sharedFileWorker.call({ kind: 'attribute-notebook-pages', ...input });
 }
 
 export function fileWorkerValidateNotebookCandidate(
@@ -1471,4 +1484,21 @@ export function fileWorkerSubscriptionAccount(
   step: SubscriptionAccountStep
 ): Promise<SubscriptionAccountAnswer> {
   return sharedFileWorker.call({ kind: 'subscription-account', step });
+}
+
+/** Reads, verifies, matches, and projects file-backed history Items off the main loop. */
+export function fileWorkerMatchHistoryItems(
+  input: {
+    readonly dataRoot: string;
+    readonly owner: ContentOwner;
+    readonly query: string;
+    readonly entries: readonly FileBackedEntry[];
+    readonly projection: 'excerpt' | 'tool';
+    readonly excludeTurnId?: string | undefined;
+    readonly maxTextBytes?: number | undefined;
+    readonly limit?: number | undefined;
+  },
+  signal?: AbortSignal
+): Promise<{ readonly matches: readonly FileWorkerMatchedHistoryItem[] }> {
+  return sharedFileWorker.call({ kind: 'match-history-items', ...input }, signal);
 }

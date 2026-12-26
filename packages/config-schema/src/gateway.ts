@@ -11,6 +11,17 @@ export const GATEWAY_ROUTING_FEATURE = 'gateway.routing.v1' as const;
  */
 export const GATEWAY_MAX_NESTED_PLAN_ENTRIES = 256;
 
+/** Closed set of Logical Model IDs that may declare `routes: "shipped"`. */
+export const GATEWAY_SHIPPED_TIER_IDS = ['pro', 'core', 'flash', 'lite'] as const;
+
+/** One shipped tier Logical Model ID. */
+export type GatewayShippedTierId = (typeof GATEWAY_SHIPPED_TIER_IDS)[number];
+
+/** Returns true when a Logical Model ID belongs to the closed shipped tier set. */
+export function isGatewayShippedTierId(id: string): id is GatewayShippedTierId {
+  return (GATEWAY_SHIPPED_TIER_IDS as readonly string[]).includes(id);
+}
+
 /** Closed set of supported Gateway chat routing strategies. */
 export const GATEWAY_ROUTING_STRATEGIES = ['order', 'manual', 'rotate', 'smart'] as const;
 
@@ -107,17 +118,35 @@ export const GatewayTranscriptionRoutingSchema = z
   })
   .strip();
 
-/** One logical chat model and its ordered private route members (may be empty). */
+/** One logical chat model and its ordered private route members (may be empty or `"shipped"`). */
 export const GatewayLogicalModelSchema = z
   .object({
     id: z.string().min(1),
     displayName: z.string().trim().min(1),
     routing: GatewayChatRoutingSchema.optional(),
     contextManagement: z.array(GatewayContextManagementSchema).length(1),
-    routes: z.array(GatewayRouteMemberSchema),
+    routes: z.union([z.literal('shipped'), z.array(GatewayRouteMemberSchema)]),
   })
   .strip()
   .superRefine((value, ctx) => {
+    if (value.routes === 'shipped') {
+      if (!isGatewayShippedTierId(value.id)) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `Shipped routes are only permitted for shipped tiers (${GATEWAY_SHIPPED_TIER_IDS.join(', ')}), not "${value.id}".`,
+          path: ['routes'],
+        });
+      }
+      if (value.routing?.pick !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          message:
+            'routing.pick requires an explicit routes array and cannot be used with routes: "shipped".',
+          path: ['routing', 'pick'],
+        });
+      }
+      return;
+    }
     addDuplicateIdIssues(value.routes, ctx, ['routes']);
     if (value.routing?.pick !== undefined) {
       if (value.routing.strategy !== 'manual') {
@@ -285,6 +314,7 @@ function addLogicalRouteGraphIssues(
   }
 
   for (const [modelIndex, model] of logicalModels.entries()) {
+    if (!Array.isArray(model.routes)) continue;
     for (const [routeIndex, member] of model.routes.entries()) {
       if (!isGatewayLogicalRouteMember(member)) continue;
       if (!byId.has(member.logicalModelId)) {
@@ -302,6 +332,10 @@ function addLogicalRouteGraphIssues(
   const visit = (id: string): void => {
     const entry = byId.get(id);
     if (!entry) return;
+    if (!Array.isArray(entry.model.routes)) {
+      state.set(id, 2);
+      return;
+    }
     state.set(id, 1);
     for (const [routeIndex, member] of entry.model.routes.entries()) {
       if (!isGatewayLogicalRouteMember(member)) continue;
@@ -336,6 +370,10 @@ function addLogicalRouteGraphIssues(
     if (active.has(id)) return null; // Cycle already reported above; keep cycle message distinct.
     const entry = byId.get(id);
     if (!entry) return 0;
+    if (!Array.isArray(entry.model.routes)) {
+      expandedCounts.set(id, 1);
+      return 1;
+    }
     active.add(id);
     let total = 0;
     for (const member of entry.model.routes) {
@@ -359,7 +397,7 @@ function addLogicalRouteGraphIssues(
   };
 
   for (const [modelIndex, model] of logicalModels.entries()) {
-    if (!model.routes.some(isGatewayLogicalRouteMember)) continue;
+    if (!Array.isArray(model.routes) || !model.routes.some(isGatewayLogicalRouteMember)) continue;
     const count = countPlanEntries(model.id, new Set<string>());
     if (count !== null && count > limit) {
       ctx.addIssue({

@@ -72,7 +72,7 @@ const HINT = {
   D7: 'pass-through unit',
   D8: 'dead code candidate (export without production caller)',
 };
-const APP_ENTRYPOINTS = new Set([
+export const APP_ENTRYPOINTS = new Set([
   'apps/nanocore/src/index.ts',
   'apps/nanocore/src/storage-worker-entry.ts',
   'apps/web/src/main.tsx',
@@ -178,6 +178,52 @@ function runIsolatedCheck(relativeModule, exportName, heapMegabytes = null) {
   return false;
 }
 
+function isRepoFile(rootDir, rel) {
+  if (typeof rel !== 'string' || rel.trim().length === 0 || rel.includes('\\')) return false;
+  const target = resolve(rootDir, rel);
+  if (!target.startsWith(`${rootDir}${sep}`)) return false;
+  const canonical = relative(rootDir, target).split(sep).join('/');
+  if (rel !== canonical) return false;
+  return existsSync(target) && statSync(target).isFile();
+}
+
+/** Verifies that hard-coded owner and entrypoint paths exist on disk under repoRoot. */
+export function assertNamedPathsExist(
+  repoRoot,
+  owners = PRIMITIVE_OWNERS,
+  entrypoints = APP_ENTRYPOINTS
+) {
+  const rootDir = resolve(repoRoot);
+  const missing = [];
+  for (const [decision, files] of Object.entries(owners)) {
+    for (const rel of files) {
+      if (!isRepoFile(rootDir, rel)) missing.push(`PRIMITIVE_OWNERS[${decision}]: ${rel}`);
+    }
+  }
+  for (const rel of entrypoints) {
+    if (!isRepoFile(rootDir, rel)) missing.push(`APP_ENTRYPOINTS: ${rel}`);
+  }
+  if (missing.length > 0) {
+    throw new Error(`scripts/check-structure.mjs names missing path(s): ${missing.join(', ')}`);
+  }
+}
+
+/** Returns baseline keys whose named source file(s) no longer exist on disk under repoRoot. */
+export function findMissingBaselinePaths(repoRoot, baseline) {
+  const rootDir = resolve(repoRoot);
+  const missing = [];
+  for (const key of Object.keys(baseline.D1 ?? {}).sort()) {
+    const file = key.split(' :: ')[0];
+    if (!isRepoFile(rootDir, file)) missing.push(`D1 ${file}`);
+  }
+  for (const key of Object.keys(baseline.D2 ?? {}).sort()) {
+    for (const file of key.split(' -> ')) {
+      if (!isRepoFile(rootDir, file)) missing.push(`D2 ${file}`);
+    }
+  }
+  return [...new Set(missing)];
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.root === REPO_ROOT && !args.report) {
@@ -193,6 +239,14 @@ function main() {
   if (args.init && existsSync(args.baseline)) {
     console.error(`baseline already exists: ${args.baseline}`);
     return 2;
+  }
+  if (args.checkNamedPaths || resolve(args.root) === resolve(REPO_ROOT)) {
+    try {
+      assertNamedPathsExist(args.root);
+    } catch (error) {
+      console.error(error.message);
+      return 1;
+    }
   }
   let result;
   try {
@@ -212,6 +266,12 @@ function main() {
     return 0;
   }
   const baseline = readBaseline(args.baseline);
+  const missingBaseline = args.update ? [] : findMissingBaselinePaths(args.root, baseline);
+  for (const entry of missingBaseline) {
+    console.error(
+      `stale baseline path does not exist (run --update if removed, or update moved path): ${entry}`
+    );
+  }
   const judged = evaluateBaseline(result.findings, baseline);
   if (args.update) writeBaseline(args.baseline, shrinkBaseline(baseline, result.findings));
   for (const item of judged.violations) console.log(formatDelta(item));
@@ -219,7 +279,7 @@ function main() {
   console.log(
     `structure: ${result.files} files, ${judged.violations.length} blocking, ${remaining} shrinkable`
   );
-  return judged.violations.length > 0 ? 1 : 0;
+  return judged.violations.length > 0 || missingBaseline.length > 0 ? 1 : 0;
 }
 
 function parseArgs(argv) {
@@ -229,12 +289,14 @@ function parseArgs(argv) {
     update: false,
     init: false,
     report: false,
+    checkNamedPaths: false,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--update') args.update = true;
     else if (arg === '--init') args.init = true;
     else if (arg === '--report') args.report = true;
+    else if (arg === '--check-named-paths') args.checkNamedPaths = true;
     else if (arg === '--root') args.root = argv[++index] ?? '';
     else if (arg === '--baseline') args.baseline = argv[++index] ?? '';
     else {

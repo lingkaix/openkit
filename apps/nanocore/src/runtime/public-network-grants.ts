@@ -7,7 +7,7 @@ import {
 } from '@openkit/config-schema';
 import type { ResolvedAgentManifest } from '../agents/setup-resolver.js';
 import type { ProviderProfile } from '../config/providers-loader.js';
-import { createDefaultPiAiGatewayModels } from '../llm/pi-ai-client.js';
+import { createDefaultPiAiGatewayModels } from '../llm/stock-providers.js';
 import { normalizeProviderId } from '../providers/profile-capabilities.js';
 import type { ProviderRegistry } from '../providers/registry.js';
 import { OPENKIT_GENERATIVE_MCP_ID } from './built-in-tool-servers.js';

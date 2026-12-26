@@ -120,6 +120,49 @@ interface StoredThreadColumns {
 const SELECT_THREAD = `SELECT id, workspace_id, status, schema_version, revision, record_json
   FROM control_threads`;
 
+/** Keyed read of one person's private conversations using `control_threads_private_conversation_idx`. */
+export const SELECT_PRIVATE_CONVERSATION_THREADS = `${SELECT_THREAD}
+  WHERE json_extract(record_json, '$.entryPath') = 'conversation'
+    AND json_extract(record_json, '$.visibility') = 'private'
+    AND json_extract(record_json, '$.privateOwnerUserId') = ?
+  ORDER BY id`;
+
+/**
+ * Recursive segment-only walk from one or more Thread IDs using `control_threads_parent_segment_idx`.
+ * Follows only `segment > 0` edges so Tasks, Goals, Goal tasks, and Automations are never visited or decoded.
+ */
+export const SELECT_THREAD_SEGMENT_CHAIN = `WITH RECURSIVE chain(id) AS (
+    SELECT value FROM json_each(?)
+    UNION
+    SELECT child.id FROM control_threads child
+      JOIN chain ON json_extract(child.record_json, '$.parentThreadId') = chain.id
+      WHERE json_extract(child.record_json, '$.parentThreadId') IS NOT NULL
+        AND json_extract(child.record_json, '$.segment') > 0
+  )
+  ${SELECT_THREAD} WHERE id IN (SELECT id FROM chain) ORDER BY id`;
+
+/** Reads every private conversation Thread owned by one person in a Workspace. */
+export function listPrivateConversationRows(
+  tx: StorageReadTx,
+  owner: ContentOwner,
+  userId: string
+): ThreadRow[] {
+  return tx
+    .all<StoredThreadColumns>(SELECT_PRIVATE_CONVERSATION_THREADS, userId)
+    .map((row) => decodeThreadRow(owner, row));
+}
+
+/** Reads the named Threads that exist and only the Threads joined to them by segment edges (`segment > 0`). */
+export function listThreadSegmentChainRows(
+  tx: StorageReadTx,
+  owner: ContentOwner,
+  threadIds: readonly string[]
+): ThreadRow[] {
+  return tx
+    .all<StoredThreadColumns>(SELECT_THREAD_SEGMENT_CHAIN, JSON.stringify(threadIds))
+    .map((row) => decodeThreadRow(owner, row));
+}
+
 export function decodeThreadRow(owner: ContentOwner, row: StoredThreadColumns): ThreadRow {
   return checked('thread-record', () => {
     const record = JSON.parse(row.record_json) as Record<string, unknown>;
@@ -158,6 +201,25 @@ export function listThreadRows(
   return tx
     .all<StoredThreadColumns>(`${SELECT_THREAD} WHERE id > ? ORDER BY id LIMIT ?`, afterId, limit)
     .map((row) => decodeThreadRow(owner, row));
+}
+
+/** Reads one page of the owner's Threads in primary-key rowid order without sorting. */
+export function listThreadRowsAfterRowid(
+  tx: StorageReadTx,
+  owner: ContentOwner,
+  afterRowid: number,
+  limit: number
+): (ThreadRow & { readonly rowid: number })[] {
+  const rows = tx.all<StoredThreadColumns & { readonly rowid: number }>(
+    `SELECT rowid, id, workspace_id, status, schema_version, revision, record_json
+     FROM control_threads
+     WHERE rowid > ?
+     ORDER BY rowid ASC
+     LIMIT ?`,
+    afterRowid,
+    limit
+  );
+  return rows.map((row) => ({ ...decodeThreadRow(owner, row), rowid: row.rowid }));
 }
 
 const SELECT_TURN = `SELECT id, thread_id, status, schema_version, revision, record_json, admission_order
@@ -353,13 +415,19 @@ export function readItemEntry(
   readonly entry: HistoryEntry<Item>;
   readonly turnId: string;
   readonly threadId: string;
+  readonly contentBytes: number;
 } | null {
   const row = tx.get<StoredEntryColumns>(
     `${SELECT_ENTRY} WHERE e.kind = 'item' AND e.id = ? AND e.is_current = 1`,
     itemId
   );
   return row
-    ? { entry: decodeItemEntry(owner, row), turnId: row.turn_id, threadId: row.thread_id }
+    ? {
+        entry: decodeItemEntry(owner, row),
+        turnId: row.turn_id,
+        threadId: row.thread_id,
+        contentBytes: Buffer.byteLength(row.content_json, 'utf8'),
+      }
     : null;
 }
 

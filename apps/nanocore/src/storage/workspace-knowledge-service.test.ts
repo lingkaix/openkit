@@ -1709,7 +1709,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       async () => authoritySnapshot(ownerCtx),
       () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: ownerCtx })
     );
-    expect(ownerHits.map((r) => `${r.kind}:${r.id}`).sort()).toEqual([
+    expect(ownerHits.items.map((r) => `${r.kind}:${r.id}`).sort()).toEqual([
       'knowledge:marsh',
       'knowledge:private-heron',
     ]);
@@ -1724,7 +1724,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       async () => authoritySnapshot(memberCtx),
       () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: closedCtx })
     );
-    expect(memberHits.map((r) => `${r.kind}:${r.id}`)).toEqual(['knowledge:marsh']);
+    expect(memberHits.items.map((r) => `${r.kind}:${r.id}`)).toEqual(['knowledge:marsh']);
 
     const outsiderId = allocateEntityId('usr');
     const outsiderCtx = makeContext(fixture.workspaceId, outsiderId);
@@ -1746,7 +1746,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       },
       () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: outsiderCtx })
     );
-    expect(outsiderHits).toEqual([]);
+    expect(outsiderHits.items).toEqual([]);
   });
 
   it('R2-A1: keeps Workspace admission until an aborted cold file-worker mutation finishes and isolates replacement worker tasks', async () => {

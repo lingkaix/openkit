@@ -61,7 +61,11 @@ export type PiHostResponse =
       readonly result: Readonly<Record<string, unknown>>;
     }
   | {
-      readonly error: { readonly code: string; readonly message: string };
+      readonly error: {
+        readonly code: string;
+        readonly message: string;
+        readonly skillIndex?: number;
+      };
       readonly id: number | null;
       readonly ok: false;
     };
@@ -185,9 +189,23 @@ export function parsePiHostFrame(line: string): PiParsedFrame {
       return { kind: 'invalid' };
     }
     const message = typeof value.error.message === 'string' ? value.error.message : '';
+    const skillIndex =
+      typeof value.error.skillIndex === 'number' &&
+      Number.isSafeInteger(value.error.skillIndex) &&
+      value.error.skillIndex >= 0
+        ? value.error.skillIndex
+        : undefined;
     return {
       kind: 'response',
-      response: { error: { code: value.error.code, message }, id, ok: false },
+      response: {
+        error: {
+          code: value.error.code,
+          message,
+          ...(skillIndex === undefined ? {} : { skillIndex }),
+        },
+        id,
+        ok: false,
+      },
     };
   }
   return { kind: 'invalid' };
