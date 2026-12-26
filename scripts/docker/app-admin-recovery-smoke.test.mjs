@@ -235,6 +235,41 @@ test('app image runs stopped-server administrator recovery through disposable mo
   process.stdout.write('OpenKit app image administrator recovery smoke PASS\n');
 });
 
+test('app image runs the update-helper backup inventory script in its own working directory', {
+  skip: process.env.OPENKIT_TEST_APP_IMAGE_RECOVERY !== '1',
+}, () => {
+  const helperText = readFileSync(new URL('./app-update-helper.py', import.meta.url), 'utf8');
+  const script = /GETTING_STARTED_BACKUP_INVENTORY = r"""\n([\s\S]*?)\n"""\n/u.exec(
+    helperText
+  )?.[1];
+  if (typeof script !== 'string') throw new Error('The update helper carries no inventory script.');
+  const backupDir = /GETTING_STARTED_BACKUP_DIR = "([^"]+)"/u.exec(helperText)?.[1];
+  if (typeof backupDir !== 'string')
+    throw new Error('The update helper names no backup directory.');
+  const backupRoot = mkdtempSync(join(tmpdir(), 'openkit-inventory-backup-'));
+  temporaryDirectories.push(backupRoot);
+  const inventoryArgs = (mode) => [
+    'run',
+    '--rm',
+    '--workdir',
+    '/app/nanocore',
+    '--mount',
+    `type=bind,source=${backupRoot},target=${backupDir}`,
+    image,
+    'node',
+    '--input-type=module',
+    '--eval',
+    script,
+    '--',
+    backupDir,
+    mode,
+  ];
+  const initialized = runDocker(inventoryArgs('initialize')).stdout;
+  assert.match(initialized, /^[a-f0-9]{64}$/u);
+  assert.equal(runDocker(inventoryArgs('verify')).stdout, initialized);
+  process.stdout.write('OpenKit app image backup inventory smoke PASS\n');
+});
+
 test('the disposable App built in CI identifies its checkout through OCI labels', {
   skip: process.env.OPENKIT_TEST_APP_IMAGE_RECOVERY !== '1' || !process.env.GITHUB_SHA,
 }, () => {
