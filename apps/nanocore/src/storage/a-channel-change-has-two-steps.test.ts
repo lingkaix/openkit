@@ -16,6 +16,7 @@ const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
 const TIME = '2026-12-22T00:00:00.000Z';
 const SECRET_PLACE = 'the-outside-place';
 const KEY = 'a'.repeat(32);
+const id = '00000000-0000-4000-8000-000000000004';
 const as: OperationInvocationContext = {
   kind: 'public',
   actor: { kind: 'session', userId: MEMBER },
@@ -31,7 +32,7 @@ afterEach(() => fixture.close());
 
 function setup(shared: Partial<Connection> = {}) {
   const connection: Connection = {
-    ...{ id: 'connection', name: 'Bridge', program: 'own', settings: {}, by: MEMBER },
+    ...{ id, name: 'Bridge', program: 'own', settings: {}, by: MEMBER },
     ...{ owner: { kind: 'user', id: MEMBER }, account: 'account', enabled: true, held: null },
     ...shared,
   };
@@ -52,7 +53,9 @@ function setup(shared: Partial<Connection> = {}) {
       const { settings: _, by: _by, held: problem, ...shown } = connection;
       return {
         channels: [{ id, connection: on, inside, outside, state, since, expiresAt: null }],
-        connections: [{ ...shown, ready: true, input: true, problem, lastRequestAt: TIME }],
+        connections: [
+          { ...shown, keyId: KEY, ready: true, input: true, problem, lastRequestAt: TIME },
+        ],
       };
     },
     'connection-stop': () => true,
@@ -176,7 +179,6 @@ it('makes no change before Core has compared the Tokens with the records', async
   expect(await list()).toMatchObject({ state: 'open', problem: null });
 });
 
-const id = 'connection';
 const key = { kind: 'extension-key', id: `${id}.${KEY}` } as const;
 const shared = () => ({ owner: { kind: 'workspace' as const, id: fixture.workspaceId } });
 const settings = { kind: 'settings', name: 'Bridge', settings: {}, enabled: false } as const;

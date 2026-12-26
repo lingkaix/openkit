@@ -289,7 +289,8 @@ describe('Access tokens administration', () => {
 
   describe('the keys of programs', () => {
     const key = (id: string, name = 'Bridge') => ({
-      ...{ kind: 'extension-key', id: `connection.${id.repeat(32)}`, name, lastUsedAt: null },
+      id: `${id.repeat(8)}-0000-4000-8000-000000000000.${id.repeat(32)}`,
+      ...{ kind: 'extension-key', name, lastUsedAt: null },
     });
     const list = (items: object[], more: object = {}) => ({
       ...{ canManageServerCredentials: false, items, ...more },
@@ -299,14 +300,17 @@ describe('Access tokens administration', () => {
       ...{ launchId: 'launch', status: 'open', issuedAt: TIMESTAMP, expiresAt: null },
     };
 
-    it('tells two keys with the same name apart, and ends the one that was reviewed', async () => {
+    it('tells the keys of two connections with the same name apart, and ends the one that was reviewed', async () => {
       const user = userEvent.setup();
       const client = makeClient({
-        'credential.list': vi.fn().mockResolvedValue(list([key('a'), key('b')])),
+        'credential.list': vi
+          .fn()
+          .mockResolvedValue(list([key('a'), key('b'), key('c', 'Printer')])),
       });
       renderScreen(client);
       await user.click(await screen.findByRole('button', { name: 'Records' }));
-      expect(screen.getByText(/ID aaaaaaaa/u)).toBeVisible();
+      expect(screen.getByText('Program key · Bridge, ID aaaaaaaa')).toBeVisible();
+      expect(screen.getByText('Program key · Printer')).toBeVisible();
       await user.click(screen.getByRole('button', { name: 'Review ending: Bridge, ID bbbbbbbb' }));
       expect(screen.getByText(/End this key: Bridge, ID bbbbbbbb\?/u)).toBeVisible();
       expect(client.operations['credential.revoke']).not.toHaveBeenCalled();
@@ -317,6 +321,26 @@ describe('Access tokens administration', () => {
           id: key('b').id,
         })
       );
+    });
+
+    it('offers the end of a key only after the person is verified', async () => {
+      const user = userEvent.setup();
+      const verified = Promise.withResolvers<void>();
+      const client = makeClient({
+        'caller.read': (async () => {
+          await verified.promise;
+          return { userId: RECORD.ownerUserId, credential: { kind: 'local' } };
+        }) as never,
+        'credential.list': vi.fn().mockResolvedValue(list([key('a')])),
+      });
+      renderScreen(client);
+      await user.click(await screen.findByRole('button', { name: 'Records' }));
+      expect(screen.getByRole('button', { name: /^Review ending/u })).toBeDisabled();
+      verified.resolve();
+      // The page starts again for the verified person.
+      await waitFor(() => expect(screen.queryByRole('button', { name: /^Review/u })).toBeNull());
+      await user.click(screen.getByRole('button', { name: 'Records' }));
+      expect(screen.getByRole('button', { name: /^Review ending/u })).toBeEnabled();
     });
 
     async function endOnly(after: () => Promise<unknown>, revoke: () => Promise<unknown>) {
@@ -338,9 +362,7 @@ describe('Access tokens administration', () => {
     it('keeps the warning about an uncertain end when the keys are missing afterwards', async () => {
       await endOnly(async () => list([run], { extensionKeysUnavailable: true }), unanswered);
       expect(await screen.findByText(/keys of external programs can't be read/u)).toBeVisible();
-      expect(
-        screen.getByText(/Couldn't confirm that this key was ended: Bridge, ID aaaaaaaa/u)
-      ).toBeVisible();
+      expect(screen.getByText(/Couldn't confirm that this key was ended: Bridge\./u)).toBeVisible();
       expect(screen.getByText('Worker run')).toBeVisible();
     });
 
@@ -356,7 +378,7 @@ describe('Access tokens administration', () => {
         async () => ({ status: 'revoked' })
       );
       await waitFor(() => expect(screen.queryByText('Other connections')).toBeNull());
-      expect(screen.getByRole('status')).toHaveTextContent('Key ended: Bridge, ID aaaaaaaa.');
+      expect(screen.getByRole('status')).toHaveTextContent('Key ended: Bridge.');
     });
   });
 

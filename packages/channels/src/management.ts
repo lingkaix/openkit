@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
-import { channelList } from './channel-list.js';
+import { channelList, keyIdOf } from './channel-list.js';
 import type { Confirmations } from './confirmation.js';
 import type { ChannelFiles } from './files.js';
 import { type Channel, type Connection, sinceNow, waitAgain } from './records.js';
@@ -127,9 +127,6 @@ const channelOf = ({ files }: ManagementContext, { id, owner }: Owned) =>
 const connectionOf = ({ files }: ManagementContext, id: string) =>
   files.configuration.connections.find((c) => c.id === id);
 const withoutKey = ({ keyHash: _, ...connection }: Connection): Connection => connection;
-/** Names one issued key outside the extension. It opens nothing, and nobody can get the hash from it. */
-const keyIdOf = ({ keyHash }: Connection) =>
-  keyHash === undefined ? null : sha256Hex(`openkit.channels.key-id:${keyHash}`).slice(0, 32);
 
 /** The key of a person's own program. Only its hash is stored. */
 function newKey() {

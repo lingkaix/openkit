@@ -199476,8 +199476,7 @@
                     },
                     "id": {
                       "type": "string",
-                      "minLength": 1,
-                      "maxLength": 256
+                      "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\.[0-9a-f]{32}$"
                     },
                     "name": {
                       "type": "string",
@@ -202545,5 +202544,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:82bd50ad87fa597b81c81fd4127da32ef2f32ba9d7c49e7cbc1ed0713f70988a"
+  "x-openkit-source-digest": "sha256:ce0b83ff8471feac03e13ad5e4d95e65d004987e5cccb606e0e2e845243a3853"
 }

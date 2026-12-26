@@ -112,7 +112,11 @@ it('is shown to nobody who cannot manage its connection, and they cannot end it'
   // A member can use the connection of the Server, but not change it.
   expect(await connectionOf(core, member, shared.id)).toMatchObject({ canManage: false });
   expect((await end(core, member, sharedKey)).status).toBe(403);
-  await startProgram(core, own.key);
+  const program = await startProgram(core, own.key);
+  // Only the complete name of one key is a request to end it.
+  for (const part of [own.id, `${own.id}.`, `${ownKey}.more`, ownKey.slice(0, -1)])
+    expect((await end(core, member, part)).status, part).toBe(400);
+  await program.ready();
   await startProgram(core, shared.key);
 });
 

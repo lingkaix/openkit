@@ -68,10 +68,13 @@ type Selection =
 type Issued = { token: string; expiresAt: string; cutoff?: string | null };
 type ExtensionKey = Extract<InboundCredentialRecord, { kind: 'extension-key' }>;
 /** What happened to the key that this person last tried to end. */
-type KeyResult = { userId: string | undefined; key: ExtensionKey; isEnded: boolean };
+type KeyResult = { userId: string; name: string; isEnded: boolean };
 
-/** Names can be equal. The end of the identifier tells two keys apart. */
-const keyName = ({ name, id }: ExtensionKey) => `${name}, ID ${id.slice(-8)}`;
+/** The end of the identifier tells keys with the same name apart. */
+const keyName = ({ name, id }: ExtensionKey, all: readonly InboundCredentialRecord[]) =>
+  all.some((item) => item.kind === 'extension-key' && item.name === name && item.id !== id)
+    ? `${name}, ID ${id.slice(-8)}`
+    : name;
 
 function FollowingAccess({ other = false }: { other?: boolean }) {
   if (other)
@@ -172,12 +175,12 @@ export function AccessTokensScreen() {
       />
       {shownResult?.isEnded === true ? (
         <p role="status" className="break-words">
-          Key ended: {keyName(shownResult.key)}.
+          Key ended: {shownResult.name}.
         </p>
       ) : null}
       {shownResult?.isEnded === false ? (
         <InlineAlert
-          message={`Couldn't confirm that this key was ended: ${keyName(shownResult.key)}. Its program may still use it. Try again.`}
+          message={`Couldn't confirm that this key was ended: ${shownResult.name}. Its program may still use it. Try again.`}
         />
       ) : null}
       {inventory.isError ? (
@@ -207,7 +210,7 @@ export function AccessTokensScreen() {
             (item) => item.kind !== 'auth-session' && item.kind !== 'access-token'
           )}
           isIncomplete={inventory.data.extensionKeysUnavailable === true}
-          onKeyResult={(key, isEnded) => setKeyResult({ userId: caller?.userId, key, isEnded })}
+          onKeyResult={setKeyResult}
           admin={inventory.data.canManageServerCredentials}
           canDelegate={current?.canManageOperationsDelegation === true}
           blocked={!current}
@@ -233,7 +236,7 @@ function Credentials({
   tokens: Token[];
   other: Exclude<InboundCredentialRecord, { kind: 'auth-session' | 'access-token' }>[];
   isIncomplete: boolean;
-  onKeyResult: (key: ExtensionKey, isEnded: boolean) => void;
+  onKeyResult: (result: KeyResult) => void;
   admin: boolean;
   canDelegate: boolean;
   blocked: boolean;
@@ -317,6 +320,11 @@ function Credentials({
     onSuccess: () => setCreating(false),
     onSettled: refresh,
   });
+  // A key can be ended only after the person is verified, so the result has its person.
+  const reportKey = (item: InboundCredentialRecord, isEnded: boolean) => {
+    if (caller && item.kind === 'extension-key')
+      onKeyResult({ userId: caller.userId, name: keyName(item, other), isEnded });
+  };
   const revoke = useMutation({
     retry: false,
     mutationFn: async ({ kind, id }: InboundCredentialRecord) => {
@@ -330,11 +338,9 @@ function Credentials({
     },
     onSuccess: (_result, item) => {
       setReviewId(null);
-      if (item.kind === 'extension-key') onKeyResult(item, true);
+      reportKey(item, true);
     },
-    onError: (_error, item) => {
-      if (item.kind === 'extension-key') onKeyResult(item, false);
-    },
+    onError: (_error, item) => reportKey(item, false),
     onSettled: refresh,
   });
   const busy = blocked || connection.failed || write.isPending || revoke.isPending;
@@ -620,7 +626,7 @@ function Credentials({
                 .filter((item) =>
                   matchesLoadedRow(filter, {
                     outcome: credentialStatus(item),
-                    title: item.kind === 'extension-key' ? keyName(item) : item.kind,
+                    title: item.kind === 'extension-key' ? keyName(item, other) : item.kind,
                     at: credentialTime(item),
                   })
                 )
@@ -644,9 +650,10 @@ function Credentials({
                     return (
                       <ExtensionKeyRow
                         key={item.id}
-                        item={item}
+                        name={keyName(item, other)}
+                        lastUsedAt={item.lastUsedAt}
                         reviewing={reviewing}
-                        busy={busy}
+                        busy={busy || !caller}
                         onReview={review}
                         onRevoke={() => revoke.mutate(item)}
                       />
@@ -851,27 +858,27 @@ function NanoHostTokenRow({
 
 /** A key that lets a person's own program reach OpenKit. */
 function ExtensionKeyRow({
-  item,
+  name,
+  lastUsedAt,
   reviewing,
   busy,
   onReview,
   onRevoke,
 }: {
-  item: ExtensionKey;
+  name: string;
+  lastUsedAt: string | null;
   reviewing: boolean;
   busy: boolean;
   onReview: () => void;
   onRevoke: () => void;
 }) {
-  const name = keyName(item);
   return (
     <ListRow className="flex-wrap">
       <div className="min-w-0 flex-1 basis-full sm:basis-auto">
-        <p className="truncate text-sm font-bold text-fg-strong">Program key · {item.name}</p>
+        <p className="break-words text-sm font-bold text-fg-strong">Program key · {name}</p>
         <p className="text-xs text-fg-muted">
-          ID {item.id.slice(-8)} ·{' '}
-          {item.lastUsedAt
-            ? `Last used ${localTime(item.lastUsedAt)}`
+          {lastUsedAt
+            ? `Last used ${localTime(lastUsedAt)}`
             : 'Not used since the server or the connection last changed'}
         </p>
         {reviewing ? (

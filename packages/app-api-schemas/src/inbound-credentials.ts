@@ -12,7 +12,9 @@ import { OpenKitAccessTokenRecordSchema } from './auth.js';
 import { NanoHostTransportTokenRecordSchema } from './nanohost.js';
 
 /** Names one issued key of an extension. It is not the key, and a later key has another name. */
-const ExtensionKeyIdSchema = z.string().min(1).max(256);
+const ExtensionKeyIdSchema = z
+  .string()
+  .regex(/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[0-9a-f]{32}$/u);
 
 /** One redacted projection over the original inbound credential owners. */
 export const InboundCredentialRecordSchema = z.discriminatedUnion('kind', [

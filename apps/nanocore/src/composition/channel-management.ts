@@ -314,7 +314,7 @@ export function createChannelManagementModule(
       return membership ? { by: userId, membership } : invalid(NO_STAY);
     }
 
-    const accessTo = ({ owner }: Connection): 'manage' | 'use' | null => {
+    const accessTo = ({ owner }: Pick<Connection, 'owner'>): 'manage' | 'use' | null => {
       if (mayManage(owner)) return 'manage';
       if (owner.kind === 'server') return 'use';
       return owner.kind === 'workspace' && readable.has(owner.id) ? 'use' : null;
@@ -416,7 +416,7 @@ export function createChannelManagementModule(
       const { connections: known } = rights.records;
       let isUnfinished = !isDeepStrictEqual(records, rights.records);
       const connections = listed.connections.flatMap(
-        ({ account, problem, lastRequestAt, ...shown }) => {
+        ({ account, problem, lastRequestAt, keyId: _, ...shown }) => {
           const connection = known.find(({ id }) => id === shown.id);
           const access = connection && rights.accessTo(connection);
           if (!access) return [];
@@ -766,15 +766,13 @@ export function createChannelManagementModule(
       const { userId } = publicOperationActor(context);
       const listed = await ask('list', { user: userId });
       const records = await ask('configuration', null);
-      const lastUse = new Map(listed.connections.map((c) => [c.id, c.lastRequestAt]));
       return () =>
         withRightsTo(records, context, ({ accessTo }) =>
-          records.connections.flatMap((connection) => {
-            const { id, name, keyId } = connection;
-            return keyId && accessTo(connection) === 'manage'
-              ? [{ id: keySelector(id, keyId), name, lastUsedAt: lastUse.get(id) ?? null }]
-              : [];
-          })
+          listed.connections.flatMap(({ id, name, owner, keyId, lastRequestAt }) =>
+            keyId && accessTo({ owner }) === 'manage'
+              ? [{ id: keySelector(id, keyId), name, lastUsedAt: lastRequestAt }]
+              : []
+          )
         );
     },
     end: (selector, context) =>
