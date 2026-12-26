@@ -14,7 +14,7 @@ import { openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';
 
 describe('server bootstrap token', () => {
-  it('announces completed one-time delivery without material or location and keeps the file header truthful', async () => {
+  it('announces completed one-time delivery with its location and never the value, and keeps the file header truthful', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-bootstrap-notice-'));
     onTestFinished(async () => {
       await shutdownAllCoreStorageClients();
@@ -31,12 +31,15 @@ describe('server bootstrap token', () => {
       const emission = writeServerBootstrapTokenEmission(dataRoot, issued!);
       const notice = notices.flatMap((spy) => spy.mock.calls.flat().map(String)).join(' ');
 
-      // Server-mode bootstrap ceremony: the notice states lifetime and recovery limits safely.
+      // Server-mode bootstrap ceremony: the notice names the file once, states lifetime and
+      // recovery limits, and never carries the value. The path itself is no secret: it is the
+      // documented fixed location under the Data Root, and the operator has to find it.
       expect.soft(/one[- ]time/i.test(notice)).toBe(true);
       expect.soft(/expir/i.test(notice)).toBe(true);
       expect.soft(/cannot be recovered/i.test(notice)).toBe(true);
-      for (const privateValue of [issued!.token, emission.path, dataRoot])
-        expect(notice.includes(privateValue)).toBe(false);
+      expect(notice.includes(emission.path)).toBe(true);
+      expect(notice.includes(issued!.token)).toBe(false);
+      expect(notices.flatMap((spy) => spy.mock.calls)).toHaveLength(1);
       const contents = readFileSync(emission.path, 'utf8');
       expect(contents.includes(issued!.token)).toBe(true);
       expect.soft(/never stored in plaintext/i.test(contents.split('\n')[0] ?? '')).toBe(false);

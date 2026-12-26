@@ -72,7 +72,7 @@ export function writeServerBootstrapTokenEmission(
     ].join('\n')
   );
   console.warn(
-    `OpenKit server bootstrap credential delivered through its one-time owner-readable file. It expires at ${issue.expiresAt} and cannot be recovered from NanoCore.`
+    `OpenKit server bootstrap credential delivered through its one-time owner-readable file at ${emission.path}. It expires at ${issue.expiresAt} and cannot be recovered from NanoCore.`
   );
 
   return emission;
