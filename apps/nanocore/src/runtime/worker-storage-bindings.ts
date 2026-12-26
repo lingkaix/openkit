@@ -23,6 +23,7 @@ import {
   type WorkerStorageTarget,
   workerStorageCarriage,
   workerStorageLayoutDigest,
+  workerStorageRevisionConflict,
   workerStorageScopeDigest,
 } from './worker-storage-binding-records.js';
 
@@ -353,22 +354,27 @@ export async function reserveWorkerStorageAttachment(
 export async function admitWorkerStorageContributor(
   coreDb: Pick<CoreDb, 'dataRoot'>,
   input: Omit<WorkerStorageAudienceSelection, 'expectedRevision'> & {
+    readonly expectedRevision?: number | undefined;
     readonly now?: string;
     readonly reuseWorkSlotRef?: string;
   },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
-  const { authorizeContributors, ...facts } = input;
+  const { authorizeContributors, expectedRevision, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributors };
   const publish = prepareAttachmentPublisher(coreDb, owner);
   const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
+  const effectiveExpectedRevision = expectedRevision ?? binding.revision;
+  if (binding.revision !== effectiveExpectedRevision) {
+    throw workerStorageRevisionConflict();
+  }
   const now = snapshot.now ?? new Date().toISOString();
   const admitted = await admittedSelection(binding, snapshot, now, binding.attachmentGeneration);
   return publish(
     {
       ...admitted.input,
       storageRef: binding.storageRef,
-      expectedRevision: binding.revision,
+      expectedRevision: effectiveExpectedRevision,
       kind: 'admit-contributor',
     },
     binding,

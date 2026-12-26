@@ -508,6 +508,7 @@ export async function selectWorkerPlace(
       access.cause === 'busy' &&
       binding?.state === 'attached' &&
       binding.currentSandboxBindingRef !== null &&
+      (choice.expectedRevision === undefined || binding.revision === choice.expectedRevision) &&
       input.canShareAttachedStorage?.(binding.storageRef, binding.currentSandboxBindingRef) &&
       (choice.reuseWorkSlotRef === undefined ||
         binding.contributors.some((one) => one.workSlotRef === choice.reuseWorkSlotRef))

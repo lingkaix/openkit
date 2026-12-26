@@ -1160,6 +1160,8 @@ const SandboxLifecycleInputSchema = z.discriminatedUnion('kind', [
     imageDigest: sha256Schema,
     storageRef: z.string().min(1),
     attachmentGeneration: z.number().int().positive(),
+    /** Optional caller-selected Volume revision checked atomically before any fresh participant claim. */
+    expectedStorageRevision: z.number().int().nonnegative().optional(),
     workSlotRef: z.string().min(1),
     harnessInstanceId: z.string().min(1),
     harnessHandleId: z.string().min(1),
@@ -4094,6 +4096,26 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           )
         ) {
           refuseExecution('worker_storage_fenced', 'sandbox-join-duplicate-thread', 'execute');
+        }
+        if (openParticipants.some((p) => p.workSlotRef === input.workSlotRef)) {
+          refuseExecution('worker_storage_fenced', 'sandbox-join-duplicate-work-slot', 'execute');
+        }
+        if (input.expectedStorageRevision !== undefined) {
+          const attachedVolume = readAttachedVolumeForSandbox(
+            ctx.readTx,
+            sandbox.sandboxBindingRef
+          );
+          if (
+            !attachedVolume ||
+            attachedVolume.storageRef !== input.storageRef ||
+            attachedVolume.revision !== input.expectedStorageRevision
+          ) {
+            refuseExecution(
+              'worker_storage_conflict',
+              'sandbox-join-storage-revision-mismatch',
+              'execute'
+            );
+          }
         }
         const sharing = input.sharing;
         if (allParticipants.length > 0 && !sharing) {

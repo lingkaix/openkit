@@ -63,6 +63,7 @@ import { useTool } from '../test-support/worker-tools.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { listOpenExecutionSandboxesOffMain } from './execution-turn-storage-ops.js';
 import { serverStoragePath } from './fs-layout.js';
+import { readWorkerStorageBindingsByRefsOffMain } from './worker-storage-binding-storage-ops.js';
 
 const PI_AGENT = 'agent_pi';
 const MULTI_HARNESS_REPORT = {
@@ -118,7 +119,8 @@ async function startAgentTask(
   caller: Readonly<Record<string, string>>,
   agentId: string,
   words = 'Do the work.',
-  existingThreadId?: string
+  existingThreadId?: string,
+  extra?: Readonly<Record<string, unknown>>
 ): Promise<WorkerTask> {
   const threadId =
     existingThreadId ??
@@ -130,7 +132,11 @@ async function startAgentTask(
       )
     ).id as string);
   const { turn } = ok(
-    await core.call('task.start', { workspaceId, threadId, input: words, agentId }, caller)
+    await core.call(
+      'task.start',
+      { workspaceId, threadId, input: words, agentId, ...extra },
+      caller
+    )
   );
   return { workspaceId, threadId, turnId: turn.id as string };
 }
@@ -2197,6 +2203,286 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     host.stops = true;
     expect((await endOfTask(core, host, task2, owner)).status).toBe('completed');
     expect((await endOfTask(core, host, task3, owner)).status).toBe('completed');
+    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    expect(host.failure).toBeUndefined();
+  }, 240_000);
+
+  it('persists durable Draining with the first sibling cutoff after a transient write failure and preserves it across restart', async () => {
+    // A-SBX-34: a transient drain write failure must keep admission closed in memory, retry
+    // against current membership while the sibling remains at work, store the durable Draining
+    // intent with the first deadline before the sibling finishes, and survive Core restart.
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+    const ctrl = makeControlledWorker(host);
+
+    const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+    const turnA = await workerTurn(host, taskA);
+    const taskB = await startAgentTask(core, workspaceId, owner.session, PI_AGENT);
+    const turnB = await workerTurn(host, taskB);
+    expect(turnB.place.spec.sandboxId).toBe(turnA.place.spec.sandboxId);
+    const sbxId = String(turnA.place.spec.sandboxId);
+
+    // Block durable `sbx-drain:` insert initially to simulate a transient storage write failure.
+    {
+      const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
+      try {
+        nh.exec(`
+          CREATE TRIGGER test_block_drain_once
+          BEFORE INSERT ON lifecycle_original_commits
+          WHEN NEW.original_key = 'sbx-drain:${sbxId}'
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated_transient_drain_write_failure');
+          END;
+        `);
+      } finally {
+        nh.close();
+      }
+    }
+
+    // Make A's individual close fail (unproved member stop) so Core enters Draining while B works.
+    const prevAnswer = host.answer;
+    let aCloseAttempted!: () => void;
+    const aCloseAttemptedPromise = new Promise<void>((resolve) => {
+      aCloseAttempted = resolve;
+    });
+    host.answer = (command, ordinary) => {
+      if (
+        command.operation === 'session.close' &&
+        String(command.body.launchId) === turnA.lineage.launchId
+      ) {
+        aCloseAttempted();
+        return { disposition: 'refused', body: { reasonCode: 'cleanup_required' } };
+      }
+      return prevAnswer(command, ordinary);
+    };
+
+    ctrl.finish(taskA.turnId);
+    await aCloseAttemptedPromise;
+    expect((await endOfTask(core, host, taskA, owner)).status).toBe('completed');
+    await new Promise((resolve) => setTimeout(resolve, 400));
+
+    // Admission MUST stay closed in memory even while the durable drain write is blocked: a new
+    // Worker C must land in Sandbox 2, NEVER in the draining Sandbox 1!
+    const taskC = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+    const turnC = await workerTurn(host, taskC);
+    expect(turnC.place.spec.sandboxId).not.toBe(sbxId);
+    ctrl.finish(taskC.turnId);
+    expect((await endOfTask(core, host, taskC, owner)).status).toBe('completed');
+
+    // Clear the transient failure while B is STILL running -> Core's reconcile pass MUST retry and
+    // durably commit `sbx-drain:${sbxId}` with B's first cutoff BEFORE B finishes!
+    {
+      const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
+      try {
+        nh.exec(`DROP TRIGGER IF EXISTS test_block_drain_once;`);
+      } finally {
+        nh.close();
+      }
+    }
+    await expect
+      .poll(
+        async () => {
+          const open = await listOpenExecutionSandboxesOffMain(core.dataRoot);
+          const sbx = open.find((s) => s.sandboxRuntimeId === sbxId);
+          return sbx?.drainState === 'draining' && sbx.drainCutoffAt !== null
+            ? sbx.drainCutoffAt
+            : null;
+        },
+        { timeout: 15_000, interval: 100 }
+      )
+      .not.toBeNull();
+
+    const storedBeforeRestart = (await listOpenExecutionSandboxesOffMain(core.dataRoot)).find(
+      (s) => s.sandboxRuntimeId === sbxId
+    )!;
+    expect(storedBeforeRestart.drainState).toBe('draining');
+    expect(storedBeforeRestart.wholeRetirementPinned).toBe(true);
+    const originalCutoff = storedBeforeRestart.drainCutoffAt!;
+    expect(originalCutoff).toBeTruthy();
+
+    // Kill Core abruptly while B is still running and restart Core: durable Draining and the exact
+    // original cutoff MUST survive restart without admitting any new Worker or extending cutoff!
+    await core.kill();
+    await host.disconnect();
+
+    const restarted = await startCore({
+      dataRoot: core.dataRoot,
+      mode: 'server',
+      identified: true,
+    });
+    const storedAfterRestart = (await listOpenExecutionSandboxesOffMain(restarted.dataRoot)).find(
+      (s) => s.sandboxRuntimeId === sbxId
+    )!;
+    expect(storedAfterRestart.drainState).toBe('draining');
+    expect(storedAfterRestart.wholeRetirementPinned).toBe(true);
+    expect(storedAfterRestart.drainCutoffAt).toBe(originalCutoff);
+
+    host.answer = prevAnswer;
+    host.worker = completeTurn;
+    await host.connect();
+    await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
+    expect(host.failure).toBeUndefined();
+    await host.disconnect();
+    await restarted.stop();
+  }, 240_000);
+
+  it('preserves explicit selected storage revision and fresh storage choice on shared placement without stale claims', async () => {
+    // A-STO-74 / T2: after another Thread advances Volume V to revision R+1, explicit V/R leaves
+    // zero claims, exact V/(R+1) joins with a distinct slot, explicit fresh never attaches to V
+    // (waits on a 1-slot Host and gets new storage), and implicit compatible sharing still joins.
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 1);
+
+    // 1. Complete an initial Turn to create Volume V and capture its idle revision R.
+    host.worker = completeTurn;
+    const seedTask = await startAgentTask(
+      core,
+      workspaceId,
+      owner.session,
+      WORKER_AGENT,
+      'Initialize Volume V.'
+    );
+    const seedTurn = await workerTurn(host, seedTask);
+    expect((await endOfTask(core, host, seedTask, owner)).status).toBe('completed');
+    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+
+    const volumeRef = String(
+      (seedTurn.place.spec.storage as { readonly storageRef: string }).storageRef
+    );
+    const [idleBinding] = await readWorkerStorageBindingsByRefsOffMain(core.dataRoot, [volumeRef]);
+    expect(idleBinding).toBeDefined();
+    const staleRevision = idleBinding!.revision;
+
+    // 2. Start Thread A on Volume V using its own distinct slot, advancing V's revision to R+1
+    //    and holding V attached in an open accepting shared Sandbox S (1-slot Host, 4 places).
+    const ctrl = makeControlledWorker(host);
+    const taskA = await startAgentTask(
+      core,
+      workspaceId,
+      owner.session,
+      WORKER_AGENT,
+      'Hold Volume V at next revision.',
+      undefined,
+      {
+        workerStorageChoice: {
+          kind: 'selected',
+          storageRef: volumeRef,
+          expectedRevision: staleRevision,
+          purpose: 'work',
+        },
+      }
+    );
+    const turnA = await workerTurn(host, taskA);
+    const sbxId = String(turnA.place.spec.sandboxId);
+    const [attachedBinding] = await readWorkerStorageBindingsByRefsOffMain(core.dataRoot, [
+      volumeRef,
+    ]);
+    expect(attachedBinding).toBeDefined();
+    const currentRevision = attachedBinding!.revision;
+    expect(currentRevision).toBeGreaterThan(staleRevision);
+
+    // 3. Stale explicit selection V/staleRevision MUST fail cleanly and leave ZERO participant
+    //    claim on Sandbox S! If an unpatched runner erroneously launches it on the Host, finish it
+    //    immediately so the assertion fails fast instead of waiting on the manual turn gate.
+    const controlledWorker = host.worker;
+    let staleTaskTurnId: string | null = null;
+    host.worker = async (turn) => {
+      if (staleTaskTurnId !== null && turn.lineage.turnId === staleTaskTurnId) {
+        return completeTurn(turn);
+      }
+      return controlledWorker(turn);
+    };
+    const staleTask = await startAgentTask(
+      core,
+      workspaceId,
+      owner.session,
+      PI_AGENT,
+      'Attempt stale V revision.',
+      undefined,
+      {
+        workerStorageChoice: {
+          kind: 'selected',
+          storageRef: volumeRef,
+          expectedRevision: staleRevision,
+          purpose: 'work',
+        },
+      }
+    );
+    staleTaskTurnId = staleTask.turnId;
+    const staleEnd = await endOfTask(core, host, staleTask, owner);
+    expect(staleEnd.status).toBe('failed');
+    const openAfterStale = (await listOpenExecutionSandboxesOffMain(core.dataRoot)).find(
+      (s) => s.sandboxRuntimeId === sbxId
+    )!;
+    expect(openAfterStale.participants.map((p) => p.threadId)).toEqual([taskA.threadId]);
+
+    // 4. Exact explicit selection V/currentRevision MUST join S with a distinct work slot.
+    const exactTask = await startAgentTask(
+      core,
+      workspaceId,
+      owner.session,
+      PI_AGENT,
+      'Join V at current revision.',
+      undefined,
+      {
+        workerStorageChoice: {
+          kind: 'selected',
+          storageRef: volumeRef,
+          expectedRevision: currentRevision,
+          purpose: 'work',
+        },
+      }
+    );
+    const turnExact = await workerTurn(host, exactTask);
+    expect(turnExact.place.spec.sandboxId).toBe(sbxId);
+    expect(worktreePathOf(turnExact)).not.toBe(worktreePathOf(turnA));
+    ctrl.finish(exactTask.turnId);
+    expect((await endOfTask(core, host, exactTask, owner)).status).toBe('completed');
+
+    // 5. Implicit compatible Turn (no storageChoice) STILL joins S immediately on the 1-slot Host,
+    //    whereas explicit `{ kind: 'fresh' }` MUST NOT join S / attach to V: it waits with
+    //    `host_places_in_use` while S holds the only slot, and once S stops it starts on a NEW
+    //    Volume (`storageRef !== volumeRef`) and NEW Sandbox!
+    const implicitTask = await startAgentTask(
+      core,
+      workspaceId,
+      owner.session,
+      PI_AGENT,
+      'Implicit compatible sharing.'
+    );
+    const turnImplicit = await workerTurn(host, implicitTask);
+    expect(turnImplicit.place.spec.sandboxId).toBe(sbxId);
+    ctrl.finish(implicitTask.turnId);
+    expect((await endOfTask(core, host, implicitTask, owner)).status).toBe('completed');
+
+    const freshTask = await startAgentTask(
+      core,
+      workspaceId,
+      owner.session,
+      PI_AGENT,
+      'Explicit fresh environment.',
+      undefined,
+      { workerStorageChoice: { kind: 'fresh' } }
+    );
+    await expect
+      .poll(async () => {
+        const read = await readTask(core, freshTask, owner);
+        return (read as { readonly startWait?: { readonly reason?: string } }).startWait?.reason;
+      }, PATIENCE)
+      .toBe('host_places_in_use');
+
+    // Once Thread A finishes and Sandbox S stops, explicit fresh MUST start on a NEW Volume
+    // (storageRef !== volumeRef) and NEW Sandbox!
+    ctrl.finish(taskA.turnId);
+    expect((await endOfTask(core, host, taskA, owner)).status).toBe('completed');
+    const turnFresh = await workerTurn(host, freshTask);
+    expect(turnFresh.place.spec.sandboxId).not.toBe(sbxId);
+    expect(
+      String((turnFresh.place.spec.storage as { readonly storageRef: string }).storageRef)
+    ).not.toBe(volumeRef);
+    ctrl.finish(freshTask.turnId);
+    expect((await endOfTask(core, host, freshTask, owner)).status).toBe('completed');
+
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
     expect(host.failure).toBeUndefined();
   }, 240_000);

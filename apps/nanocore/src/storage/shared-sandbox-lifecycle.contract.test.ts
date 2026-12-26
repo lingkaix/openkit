@@ -27,6 +27,11 @@ import {
   type WorkerStorageLayout,
   workerStorageLayoutDigest,
 } from '../runtime/worker-storage-binding-records.js';
+import { admitWorkerStorageContributor } from '../runtime/worker-storage-bindings.js';
+import {
+  flushPendingSandboxDrainAttempt,
+  type PendingSandboxDrainState,
+} from '../runtime/worker-turn-runner.js';
 import {
   recordUnavailableWorkerFiles,
   type WorkspaceCollectionIdentity,
@@ -2246,6 +2251,843 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       'sp_owned_c',
       'sp_owned_d',
     ]);
+  });
+
+  it('refuses a fresh join on a live work slot held by a claimed or closing participant while allowing distinct slots, exact replay, and reuse after disposal (A-SBX-15, A-SBX-64)', async () => {
+    const userId = allocateEntityId('usr');
+    const fixture = createStorageFixture([userId]);
+    cleanupFns.push(() => fixture.close());
+    const nhPath = attachNanoHost(fixture);
+    seedActiveUser(fixture.core, userId);
+    const tokenId = allocateEntityId('tok');
+    seedAccessToken(fixture.core, {
+      tokenId,
+      ownerUserId: userId,
+      workspaceIds: [fixture.workspaceId],
+    });
+
+    const workerA = await seedAdmittedAttempt(fixture, {
+      userId,
+      agentId: 'codex-slot-a',
+      credentialRef: { kind: 'token', id: tokenId },
+    });
+    const workerB = await seedAdmittedAttempt(fixture, {
+      userId,
+      agentId: 'pi-slot-b',
+      credentialRef: { kind: 'token', id: tokenId },
+    });
+    const workerC = await seedAdmittedAttempt(fixture, {
+      userId,
+      agentId: 'codex-slot-c',
+      credentialRef: { kind: 'token', id: tokenId },
+    });
+
+    const sbx = await setupOnlineHostAndReadySandbox(fixture, {
+      userId,
+      creator: workerA,
+      maxActiveTurns: 3,
+    });
+
+    const open0 = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).find(
+      (s) => s.sandboxRuntimeId === sbx.sandboxRuntimeId
+    )!;
+    const creatorParticipantId = 'sp_slot_a';
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'join-participant',
+      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      sandboxBindingRef: sbx.sandboxBindingRef,
+      workspaceId: fixture.workspaceId,
+      threadId: workerA.threadId,
+      turnId: workerA.turnId,
+      attemptId: workerA.attemptId,
+      launchId: workerA.launchId,
+      agentId: 'codex-slot-a',
+      principalId: userId,
+      adapterId: 'codex',
+      adapterVersion: '0.169.0',
+      runtimeFamily: 'codex',
+      imageDigest: IMAGE_DIGEST,
+      storageRef: sbx.storageRef,
+      attachmentGeneration: sbx.attachmentGeneration,
+      workSlotRef: 'slot_live_a',
+      harnessInstanceId: 'hinst_slot_a',
+      harnessHandleId: 'hnd_slot_a',
+      participantId: creatorParticipantId,
+      sharing: {
+        expectedMembershipRevision: open0.membershipRevision,
+        expectedCompatibilityKey: sbx.compatKey,
+        sharingGroup: SHARING_GROUP_TOKEN,
+        exposureDigest: EXPOSURE_DIGEST_SHARED,
+        exposureVersion: '2' as const,
+        launchSpecDigest: LAUNCH_SPEC_DIGEST,
+      },
+    });
+
+    const readCounts = () => {
+      const db = new Database(nhPath, { readonly: true });
+      try {
+        const participants = (
+          db
+            .prepare(
+              'SELECT COUNT(*) AS count FROM sandbox_participants WHERE sandbox_incarnation = ?'
+            )
+            .get(sbx.sandboxRuntimeId) as { count: number }
+        ).count;
+        const harnesses = (
+          db
+            .prepare(
+              'SELECT COUNT(*) AS count FROM harness_instance_records WHERE sandbox_runtime_id = ?'
+            )
+            .get(sbx.sandboxRuntimeId) as { count: number }
+        ).count;
+        const handles = (
+          db.prepare('SELECT COUNT(*) AS count FROM harness_handles').get() as { count: number }
+        ).count;
+        return { participants, harnesses, handles };
+      } finally {
+        db.close();
+      }
+    };
+
+    const open1 = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).find(
+      (s) => s.sandboxRuntimeId === sbx.sandboxRuntimeId
+    )!;
+    // Control 1: distinct Thread B with distinct slotB commits 2 active rows and 2 distinct slots.
+    const joinBInput = {
+      kind: 'join-participant' as const,
+      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      sandboxBindingRef: sbx.sandboxBindingRef,
+      workspaceId: fixture.workspaceId,
+      threadId: workerB.threadId,
+      turnId: workerB.turnId,
+      attemptId: workerB.attemptId,
+      launchId: workerB.launchId,
+      agentId: 'pi-slot-b',
+      principalId: userId,
+      adapterId: 'pi',
+      adapterVersion: '1.5.2',
+      runtimeFamily: 'pi',
+      imageDigest: IMAGE_DIGEST,
+      storageRef: sbx.storageRef,
+      attachmentGeneration: sbx.attachmentGeneration,
+      workSlotRef: 'slot_live_b',
+      harnessInstanceId: 'hinst_slot_b',
+      harnessHandleId: 'hnd_slot_b',
+      participantId: 'sp_slot_b',
+      sharing: {
+        expectedMembershipRevision: open1.membershipRevision,
+        expectedCompatibilityKey: sbx.compatKey,
+        sharingGroup: SHARING_GROUP_TOKEN,
+        exposureDigest: EXPOSURE_DIGEST_SHARED,
+        exposureVersion: '2' as const,
+        launchSpecDigest: LAUNCH_SPEC_DIGEST,
+      },
+    };
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, joinBInput);
+
+    const open2 = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).find(
+      (s) => s.sandboxRuntimeId === sbx.sandboxRuntimeId
+    )!;
+    expect(open2.participants).toHaveLength(2);
+    expect(new Set(open2.participants.map((p) => p.workSlotRef))).toEqual(
+      new Set(['slot_live_a', 'slot_live_b'])
+    );
+    const countsAfterB = readCounts();
+
+    // Control 2: duplicate Thread A with distinct slot is refused with duplicate-thread.
+    await expect(
+      mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'join-participant',
+        sandboxRuntimeId: sbx.sandboxRuntimeId,
+        sandboxBindingRef: sbx.sandboxBindingRef,
+        workspaceId: fixture.workspaceId,
+        threadId: workerA.threadId,
+        turnId: workerC.turnId,
+        attemptId: workerC.attemptId,
+        launchId: workerC.launchId,
+        agentId: 'codex-slot-a2',
+        principalId: userId,
+        adapterId: 'codex',
+        adapterVersion: '0.169.0',
+        runtimeFamily: 'codex',
+        imageDigest: IMAGE_DIGEST,
+        storageRef: sbx.storageRef,
+        attachmentGeneration: sbx.attachmentGeneration,
+        workSlotRef: 'slot_live_b_unused',
+        harnessInstanceId: 'hinst_slot_a2',
+        harnessHandleId: 'hnd_slot_a2',
+        participantId: 'sp_slot_a2',
+        sharing: {
+          expectedMembershipRevision: open2.membershipRevision,
+          expectedCompatibilityKey: sbx.compatKey,
+          sharingGroup: SHARING_GROUP_TOKEN,
+          exposureDigest: EXPOSURE_DIGEST_SHARED,
+          exposureVersion: '2' as const,
+          launchSpecDigest: LAUNCH_SPEC_DIGEST,
+        },
+      })
+    ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
+
+    // Control 3: distinct Thread C attempting to claim A's live slot_live_a while A is claimed
+    // MUST be refused and write zero participant, Harness, or handle rows.
+    await expect(
+      mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'join-participant',
+        sandboxRuntimeId: sbx.sandboxRuntimeId,
+        sandboxBindingRef: sbx.sandboxBindingRef,
+        workspaceId: fixture.workspaceId,
+        threadId: workerC.threadId,
+        turnId: workerC.turnId,
+        attemptId: workerC.attemptId,
+        launchId: workerC.launchId,
+        agentId: 'codex-slot-c',
+        principalId: userId,
+        adapterId: 'codex',
+        adapterVersion: '0.169.0',
+        runtimeFamily: 'codex',
+        imageDigest: IMAGE_DIGEST,
+        storageRef: sbx.storageRef,
+        attachmentGeneration: sbx.attachmentGeneration,
+        workSlotRef: 'slot_live_a',
+        harnessInstanceId: 'hinst_slot_c',
+        harnessHandleId: 'hnd_slot_c',
+        participantId: 'sp_slot_c',
+        sharing: {
+          expectedMembershipRevision: open2.membershipRevision,
+          expectedCompatibilityKey: sbx.compatKey,
+          sharingGroup: SHARING_GROUP_TOKEN,
+          exposureDigest: EXPOSURE_DIGEST_SHARED,
+          exposureVersion: '2' as const,
+          launchSpecDigest: LAUNCH_SPEC_DIGEST,
+        },
+      })
+    ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
+    expect(readCounts()).toEqual(countsAfterB);
+    const openAfterClaimedRefusal = (
+      await listOpenExecutionSandboxesOffMain(fixture.dataRoot)
+    ).find((s) => s.sandboxRuntimeId === sbx.sandboxRuntimeId)!;
+    expect(openAfterClaimedRefusal.membershipRevision).toBe(open2.membershipRevision);
+
+    // Control 4: exact replay of B on slot_live_b STILL succeeds with zero writes.
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, joinBInput);
+    expect(readCounts()).toEqual(countsAfterB);
+
+    // Control 5: while A is closing (J1 recorded, not yet disposed), Thread C on slot_live_a MUST
+    // still be refused with zero writes.
+    const closeRefA = 'close_slot_a_1';
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'close-participant',
+      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      participantId: creatorParticipantId,
+      closeRef: closeRefA,
+      closeDeadlineAt: new Date(Date.now() + 30_000).toISOString(),
+    });
+    const openClosing = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).find(
+      (s) => s.sandboxRuntimeId === sbx.sandboxRuntimeId
+    )!;
+    await expect(
+      mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'join-participant',
+        sandboxRuntimeId: sbx.sandboxRuntimeId,
+        sandboxBindingRef: sbx.sandboxBindingRef,
+        workspaceId: fixture.workspaceId,
+        threadId: workerC.threadId,
+        turnId: workerC.turnId,
+        attemptId: workerC.attemptId,
+        launchId: workerC.launchId,
+        agentId: 'codex-slot-c',
+        principalId: userId,
+        adapterId: 'codex',
+        adapterVersion: '0.169.0',
+        runtimeFamily: 'codex',
+        imageDigest: IMAGE_DIGEST,
+        storageRef: sbx.storageRef,
+        attachmentGeneration: sbx.attachmentGeneration,
+        workSlotRef: 'slot_live_a',
+        harnessInstanceId: 'hinst_slot_c',
+        harnessHandleId: 'hnd_slot_c',
+        participantId: 'sp_slot_c',
+        sharing: {
+          expectedMembershipRevision: openClosing.membershipRevision,
+          expectedCompatibilityKey: sbx.compatKey,
+          sharingGroup: SHARING_GROUP_TOKEN,
+          exposureDigest: EXPOSURE_DIGEST_SHARED,
+          exposureVersion: '2' as const,
+          launchSpecDigest: LAUNCH_SPEC_DIGEST,
+        },
+      })
+    ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
+    expect(readCounts()).toEqual(countsAfterB);
+
+    // Control 6: after A records its Files handoff and is disposed (J2), Thread C MAY reuse slot_live_a cleanly.
+    await mutateWorkerBackendSessionOffMain(fixture.dataRoot, {
+      kind: 'materializing',
+      attemptId: workerA.attemptId,
+      identity: {
+        launchId: workerA.launchId,
+        backendKind: 'openshell',
+        backendSessionId: sbx.sandboxRuntimeId,
+        deploymentId: 'dep_s8',
+        packageSnapshotId: workerA.packageSnapshotId,
+        runtimeTargetId: sbx.targetId,
+        stagingDirectoryRef: `server/runtime/worker-backend-sessions/${workerA.packageSnapshotId}`,
+        transientProviderInstanceId: null,
+      },
+      backendVersion: '1.0.0',
+      backendLineage: { kind: 'reference', imageRef: `fixture@${IMAGE_DIGEST}` },
+      lineage: {
+        workspaceId: fixture.workspaceId,
+        threadId: workerA.threadId,
+        turnId: workerA.turnId,
+      },
+      sandboxBindingRef: sbx.sandboxBindingRef,
+      observedAt: BASE_TIME,
+    });
+    const colA = allocateEntityId('col');
+    writeMinimalWorkspaceReceipt(fixture.workspace, {
+      workspaceId: fixture.workspaceId,
+      storageRef: sbx.storageRef,
+      scopeDigest: sbx.scopeDigest,
+      attachmentGeneration: sbx.attachmentGeneration,
+      sandboxId: sbx.sandboxRuntimeId,
+      workSlot: 'slot_live_a',
+      collectionId: colA,
+      threadId: workerA.threadId,
+      turnId: workerA.turnId,
+      launchId: workerA.launchId,
+      packageSnapshotId: workerA.packageSnapshotId,
+    });
+    await recordSandboxReleaseHandoffOffMain(fixture.dataRoot, {
+      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      sandboxBindingRef: sbx.sandboxBindingRef,
+      workspaceId: fixture.workspaceId,
+      threadId: workerA.threadId,
+      turnId: workerA.turnId,
+      attemptId: workerA.attemptId,
+      launchId: workerA.launchId,
+      packageSnapshotId: workerA.packageSnapshotId,
+      storageRef: sbx.storageRef,
+      scopeDigest: sbx.scopeDigest,
+      attachmentGeneration: sbx.attachmentGeneration,
+      workSlot: 'slot_live_a',
+      collectionId: colA,
+    });
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'dispose-participant',
+      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      participantId: creatorParticipantId,
+      closeRef: closeRefA,
+      proof: {
+        kind: 'member-stopped',
+        physicalEpoch: PHYSICAL_EPOCH,
+        receiptStoreId: RECEIPT_STORE_ID,
+      },
+    });
+    const openAfterDispose = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).find(
+      (s) => s.sandboxRuntimeId === sbx.sandboxRuntimeId
+    )!;
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'join-participant',
+      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      sandboxBindingRef: sbx.sandboxBindingRef,
+      workspaceId: fixture.workspaceId,
+      threadId: workerC.threadId,
+      turnId: workerC.turnId,
+      attemptId: workerC.attemptId,
+      launchId: workerC.launchId,
+      agentId: 'codex-slot-c',
+      principalId: userId,
+      adapterId: 'codex',
+      adapterVersion: '0.169.0',
+      runtimeFamily: 'codex',
+      imageDigest: IMAGE_DIGEST,
+      storageRef: sbx.storageRef,
+      attachmentGeneration: sbx.attachmentGeneration,
+      workSlotRef: 'slot_live_a',
+      harnessInstanceId: 'hinst_slot_c',
+      harnessHandleId: 'hnd_slot_c',
+      participantId: 'sp_slot_c',
+      sharing: {
+        expectedMembershipRevision: openAfterDispose.membershipRevision,
+        expectedCompatibilityKey: sbx.compatKey,
+        sharingGroup: SHARING_GROUP_TOKEN,
+        exposureDigest: EXPOSURE_DIGEST_SHARED,
+        exposureVersion: '2' as const,
+        launchSpecDigest: LAUNCH_SPEC_DIGEST,
+      },
+    });
+    const openFinal = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).find(
+      (s) => s.sandboxRuntimeId === sbx.sandboxRuntimeId
+    )!;
+    const liveFinal = openFinal.participants.filter((p) => p.state !== 'disposed');
+    expect(liveFinal.map((p) => [p.participantId, p.workSlotRef])).toEqual([
+      ['sp_slot_b', 'slot_live_b'],
+      ['sp_slot_c', 'slot_live_a'],
+    ]);
+  });
+
+  it('refuses a fresh join and contributor admission when an explicit selected storage revision is stale and admits exact matching revision (A-STO-74)', async () => {
+    const userId = allocateEntityId('usr');
+    const fixture = createStorageFixture([userId]);
+    cleanupFns.push(() => fixture.close());
+    const nhPath = attachNanoHost(fixture);
+    seedActiveUser(fixture.core, userId);
+    const tokenId = allocateEntityId('tok');
+    seedAccessToken(fixture.core, {
+      tokenId,
+      ownerUserId: userId,
+      workspaceIds: [fixture.workspaceId],
+    });
+
+    const workerA = await seedAdmittedAttempt(fixture, {
+      userId,
+      agentId: 'codex-rev-a',
+      credentialRef: { kind: 'token', id: tokenId },
+    });
+    const workerB = await seedAdmittedAttempt(fixture, {
+      userId,
+      agentId: 'pi-rev-b',
+      credentialRef: { kind: 'token', id: tokenId },
+    });
+    const workerC = await seedAdmittedAttempt(fixture, {
+      userId,
+      agentId: 'pi-rev-c',
+      credentialRef: { kind: 'token', id: tokenId },
+    });
+
+    const sbx = await setupOnlineHostAndReadySandbox(fixture, {
+      userId,
+      creator: workerA,
+      maxActiveTurns: 3,
+    });
+    const staleRevision = sbx.storageRevision;
+
+    // Join A on slot A and admit a distinct contributor B to advance the attached Volume revision.
+    const open0 = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).find(
+      (s) => s.sandboxRuntimeId === sbx.sandboxRuntimeId
+    )!;
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'join-participant',
+      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      sandboxBindingRef: sbx.sandboxBindingRef,
+      workspaceId: fixture.workspaceId,
+      threadId: workerA.threadId,
+      turnId: workerA.turnId,
+      attemptId: workerA.attemptId,
+      launchId: workerA.launchId,
+      agentId: 'codex-rev-a',
+      principalId: userId,
+      adapterId: 'codex',
+      adapterVersion: '0.169.0',
+      runtimeFamily: 'codex',
+      imageDigest: IMAGE_DIGEST,
+      storageRef: sbx.storageRef,
+      attachmentGeneration: sbx.attachmentGeneration,
+      workSlotRef: 'slot_rev_a',
+      harnessInstanceId: 'hinst_rev_a',
+      harnessHandleId: 'hnd_rev_a',
+      participantId: 'sp_rev_a',
+      sharing: {
+        expectedMembershipRevision: open0.membershipRevision,
+        expectedCompatibilityKey: sbx.compatKey,
+        sharingGroup: SHARING_GROUP_TOKEN,
+        exposureDigest: EXPOSURE_DIGEST_SHARED,
+        exposureVersion: '2' as const,
+        launchSpecDigest: LAUNCH_SPEC_DIGEST,
+      },
+    });
+
+    const advancedBinding = await admitWorkerStorageContributor(
+      { dataRoot: fixture.dataRoot },
+      {
+        storageRef: sbx.storageRef,
+        workspaceId: fixture.workspaceId,
+        layout: BASE_LAYOUT,
+        responsibleUserId: userId,
+        threadId: workerB.threadId,
+        purpose: 'work',
+        expectedRevision: staleRevision,
+        authorizeContributors: async (contributors) => ({
+          authorizedContributorRefs: contributors.map((one) => one.contributorRef),
+          proof: null,
+        }),
+      }
+    );
+    const currentRevision = advancedBinding.revision;
+    expect(currentRevision).toBeGreaterThan(staleRevision);
+
+    const readCounts = () => {
+      const db = new Database(nhPath, { readonly: true });
+      try {
+        return {
+          participants: (
+            db
+              .prepare(
+                'SELECT COUNT(*) AS count FROM sandbox_participants WHERE sandbox_incarnation = ?'
+              )
+              .get(sbx.sandboxRuntimeId) as { count: number }
+          ).count,
+          harnesses: (
+            db
+              .prepare(
+                'SELECT COUNT(*) AS count FROM harness_instance_records WHERE sandbox_runtime_id = ?'
+              )
+              .get(sbx.sandboxRuntimeId) as { count: number }
+          ).count,
+        };
+      } finally {
+        db.close();
+      }
+    };
+
+    const open1 = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).find(
+      (s) => s.sandboxRuntimeId === sbx.sandboxRuntimeId
+    )!;
+    const beforeStale = readCounts();
+
+    // Concurrent revision advance before claim: stale expectedStorageRevision MUST fail before
+    // writing any participant or Harness row.
+    await expect(
+      mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'join-participant',
+        sandboxRuntimeId: sbx.sandboxRuntimeId,
+        sandboxBindingRef: sbx.sandboxBindingRef,
+        workspaceId: fixture.workspaceId,
+        threadId: workerC.threadId,
+        turnId: workerC.turnId,
+        attemptId: workerC.attemptId,
+        launchId: workerC.launchId,
+        agentId: 'pi-rev-c',
+        principalId: userId,
+        adapterId: 'pi',
+        adapterVersion: '1.5.2',
+        runtimeFamily: 'pi',
+        imageDigest: IMAGE_DIGEST,
+        storageRef: sbx.storageRef,
+        attachmentGeneration: sbx.attachmentGeneration,
+        expectedStorageRevision: staleRevision,
+        workSlotRef: 'slot_rev_c',
+        harnessInstanceId: 'hinst_rev_c',
+        harnessHandleId: 'hnd_rev_c',
+        participantId: 'sp_rev_c',
+        sharing: {
+          expectedMembershipRevision: open1.membershipRevision,
+          expectedCompatibilityKey: sbx.compatKey,
+          sharingGroup: SHARING_GROUP_TOKEN,
+          exposureDigest: EXPOSURE_DIGEST_SHARED,
+          exposureVersion: '2' as const,
+          launchSpecDigest: LAUNCH_SPEC_DIGEST,
+        },
+      })
+    ).rejects.toMatchObject({ code: 'worker_storage_conflict' });
+    expect(readCounts()).toEqual(beforeStale);
+
+    // Storage owner admitWorkerStorageContributor MUST ALSO reject stale expectedRevision rather
+    // than substituting the current live revision.
+    await expect(
+      admitWorkerStorageContributor(
+        { dataRoot: fixture.dataRoot },
+        {
+          storageRef: sbx.storageRef,
+          workspaceId: fixture.workspaceId,
+          layout: BASE_LAYOUT,
+          responsibleUserId: userId,
+          threadId: workerC.threadId,
+          purpose: 'work',
+          expectedRevision: staleRevision,
+          authorizeContributors: async (contributors) => ({
+            authorizedContributorRefs: contributors.map((one) => one.contributorRef),
+            proof: null,
+          }),
+        }
+      )
+    ).rejects.toMatchObject({ code: 'revision_conflict' });
+
+    // Exact currentRevision MUST succeed on both join-participant and admitWorkerStorageContributor.
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'join-participant',
+      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      sandboxBindingRef: sbx.sandboxBindingRef,
+      workspaceId: fixture.workspaceId,
+      threadId: workerC.threadId,
+      turnId: workerC.turnId,
+      attemptId: workerC.attemptId,
+      launchId: workerC.launchId,
+      agentId: 'pi-rev-c',
+      principalId: userId,
+      adapterId: 'pi',
+      adapterVersion: '1.5.2',
+      runtimeFamily: 'pi',
+      imageDigest: IMAGE_DIGEST,
+      storageRef: sbx.storageRef,
+      attachmentGeneration: sbx.attachmentGeneration,
+      expectedStorageRevision: currentRevision,
+      workSlotRef: 'slot_rev_c',
+      harnessInstanceId: 'hinst_rev_c',
+      harnessHandleId: 'hnd_rev_c',
+      participantId: 'sp_rev_c',
+      sharing: {
+        expectedMembershipRevision: open1.membershipRevision,
+        expectedCompatibilityKey: sbx.compatKey,
+        sharingGroup: SHARING_GROUP_TOKEN,
+        exposureDigest: EXPOSURE_DIGEST_SHARED,
+        exposureVersion: '2' as const,
+        launchSpecDigest: LAUNCH_SPEC_DIGEST,
+      },
+    });
+    const admittedC = await admitWorkerStorageContributor(
+      { dataRoot: fixture.dataRoot },
+      {
+        storageRef: sbx.storageRef,
+        workspaceId: fixture.workspaceId,
+        layout: BASE_LAYOUT,
+        responsibleUserId: userId,
+        threadId: workerC.threadId,
+        purpose: 'work',
+        expectedRevision: currentRevision,
+        authorizeContributors: async (contributors) => ({
+          authorizedContributorRefs: contributors.map((one) => one.contributorRef),
+          proof: null,
+        }),
+      }
+    );
+    expect(admittedC.revision).toBeGreaterThan(currentRevision);
+  });
+
+  it('retries pending durable Draining across one-time list read failure, write failure, and lost acknowledgement using the first sibling deadlines and stored cutoff (A-SBX-34)', async () => {
+    const runDrainScenario = async (mode: 'list-fails-once' | 'write-fails-once' | 'lost-ack') => {
+      const userId = allocateEntityId('usr');
+      const fixture = createStorageFixture([userId]);
+      try {
+        const nhPath = attachNanoHost(fixture);
+        seedActiveUser(fixture.core, userId);
+        const tokenId = allocateEntityId('tok');
+        seedAccessToken(fixture.core, {
+          tokenId,
+          ownerUserId: userId,
+          workspaceIds: [fixture.workspaceId],
+        });
+
+        const workerA = await seedAdmittedAttempt(fixture, {
+          userId,
+          agentId: 'codex-drain-a',
+          credentialRef: { kind: 'token', id: tokenId },
+        });
+        const workerB = await seedAdmittedAttempt(fixture, {
+          userId,
+          agentId: 'pi-drain-b',
+          credentialRef: { kind: 'token', id: tokenId },
+        });
+        const sbx = await setupOnlineHostAndReadySandbox(fixture, {
+          userId,
+          creator: workerA,
+          maxActiveTurns: 2,
+        });
+
+        const open0 = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).find(
+          (s) => s.sandboxRuntimeId === sbx.sandboxRuntimeId
+        )!;
+        await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+          kind: 'join-participant',
+          sandboxRuntimeId: sbx.sandboxRuntimeId,
+          sandboxBindingRef: sbx.sandboxBindingRef,
+          workspaceId: fixture.workspaceId,
+          threadId: workerA.threadId,
+          turnId: workerA.turnId,
+          attemptId: workerA.attemptId,
+          launchId: workerA.launchId,
+          agentId: 'codex-drain-a',
+          principalId: userId,
+          adapterId: 'codex',
+          adapterVersion: '0.169.0',
+          runtimeFamily: 'codex',
+          imageDigest: IMAGE_DIGEST,
+          storageRef: sbx.storageRef,
+          attachmentGeneration: sbx.attachmentGeneration,
+          workSlotRef: 'slot_drain_a',
+          harnessInstanceId: 'hinst_drain_a',
+          harnessHandleId: 'hnd_drain_a',
+          participantId: 'sp_drain_a',
+          sharing: {
+            expectedMembershipRevision: open0.membershipRevision,
+            expectedCompatibilityKey: sbx.compatKey,
+            sharingGroup: SHARING_GROUP_TOKEN,
+            exposureDigest: EXPOSURE_DIGEST_SHARED,
+            exposureVersion: '2' as const,
+            launchSpecDigest: LAUNCH_SPEC_DIGEST,
+          },
+        });
+        const open1 = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).find(
+          (s) => s.sandboxRuntimeId === sbx.sandboxRuntimeId
+        )!;
+        await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+          kind: 'join-participant',
+          sandboxRuntimeId: sbx.sandboxRuntimeId,
+          sandboxBindingRef: sbx.sandboxBindingRef,
+          workspaceId: fixture.workspaceId,
+          threadId: workerB.threadId,
+          turnId: workerB.turnId,
+          attemptId: workerB.attemptId,
+          launchId: workerB.launchId,
+          agentId: 'pi-drain-b',
+          principalId: userId,
+          adapterId: 'pi',
+          adapterVersion: '1.5.2',
+          runtimeFamily: 'pi',
+          imageDigest: IMAGE_DIGEST,
+          storageRef: sbx.storageRef,
+          attachmentGeneration: sbx.attachmentGeneration,
+          workSlotRef: 'slot_drain_b',
+          harnessInstanceId: 'hinst_drain_b',
+          harnessHandleId: 'hnd_drain_b',
+          participantId: 'sp_drain_b',
+          sharing: {
+            expectedMembershipRevision: open1.membershipRevision,
+            expectedCompatibilityKey: sbx.compatKey,
+            sharingGroup: SHARING_GROUP_TOKEN,
+            exposureDigest: EXPOSURE_DIGEST_SHARED,
+            exposureVersion: '2' as const,
+            launchSpecDigest: LAUNCH_SPEC_DIGEST,
+          },
+        });
+        await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+          kind: 'close-participant',
+          sandboxRuntimeId: sbx.sandboxRuntimeId,
+          participantId: 'sp_drain_a',
+          closeRef: 'drain-close:sp_drain_a',
+          closeDeadlineAt: new Date(Date.now() + 30_000).toISOString(),
+        });
+
+        const originalBDeadline = '2099-01-01T00:15:00.000Z';
+        let liveDeadlineForB = originalBDeadline;
+        const pending: PendingSandboxDrainState = {
+          reason: 'member-stop-unproved',
+          triggerParticipantId: 'sp_drain_a',
+          firstRequestedAtMs: 1_000,
+          capturedDeadlines: { sp_drain_b: originalBDeadline },
+        };
+        let listCalls = 0;
+        let writeCalls = 0;
+        let retriesScheduled = 0;
+        const scheduledCutoffs: string[] = [];
+        let budgetExhausted = 0;
+
+        const callAttempt = (clockMs: number) =>
+          flushPendingSandboxDrainAttempt({
+            sandboxRuntimeId: sbx.sandboxRuntimeId,
+            workspaceId: fixture.workspaceId,
+            pending,
+            isWholeStopping: () => false,
+            readDeadlineForParticipant: () => liveDeadlineForB,
+            listOpenSandboxes: async () => {
+              listCalls += 1;
+              if (mode === 'list-fails-once' && listCalls === 1) {
+                throw new Error('simulated_list_read_failure');
+              }
+              return listOpenExecutionSandboxesOffMain(fixture.dataRoot);
+            },
+            commitBeginDrain: async (drainInput) => {
+              writeCalls += 1;
+              if (mode === 'write-fails-once' && writeCalls === 1) {
+                throw new Error('simulated_write_failure');
+              }
+              const res = await mutateExecutionSandboxLifecycleOffMain(
+                fixture.dataRoot,
+                drainInput
+              );
+              if (mode === 'lost-ack' && writeCalls === 1) {
+                throw new Error('simulated_lost_ack');
+              }
+              return res;
+            },
+            scheduleCutoff: (_id, cutoffIso) => {
+              scheduledCutoffs.push(cutoffIso);
+            },
+            scheduleRetry: () => {
+              retriesScheduled += 1;
+            },
+            onBudgetExhausted: () => {
+              budgetExhausted += 1;
+            },
+            onProblem: () => {},
+            nowMs: () => clockMs,
+          });
+
+        // Attempt 1 fails transiently: MUST NOT settle, MUST NOT schedule a local unstored cutoff,
+        // and MUST schedule retry.
+        const first = await callAttempt(1_000);
+        expect(first).toEqual({ settled: false, cutoffIso: null });
+        expect(retriesScheduled).toBe(1);
+        expect(scheduledCutoffs).toEqual([]);
+        expect(budgetExhausted).toBe(0);
+
+        // Even if B's in-memory deadline were later observed differently, retry MUST reuse the first
+        // captured deadline and never extend the cutoff.
+        liveDeadlineForB = '2099-01-01T00:59:00.000Z';
+        const second = await callAttempt(1_200);
+        expect(second).toEqual({ settled: true, cutoffIso: originalBDeadline });
+        expect(scheduledCutoffs).toEqual([originalBDeadline]);
+        expect(writeCalls).toBe(mode === 'list-fails-once' || mode === 'lost-ack' ? 1 : 2);
+
+        // Verify exactly one durable `sbx-drain:` intent in SQLite containing B with its original deadline.
+        const db = new Database(nhPath, { readonly: true });
+        try {
+          const rows = db
+            .prepare(`SELECT intent_json FROM lifecycle_original_commits WHERE original_key = ?`)
+            .all(`sbx-drain:${sbx.sandboxRuntimeId}`) as { intent_json: string }[];
+          expect(rows).toHaveLength(1);
+          const intent = JSON.parse(rows[0]!.intent_json) as {
+            admittedParticipants: Array<{ participantId: string; deadlineAt: string | null }>;
+          };
+          expect(intent.admittedParticipants).toEqual([
+            {
+              participantId: 'sp_drain_b',
+              attemptId: workerB.attemptId,
+              turnId: workerB.turnId,
+              deadlineAt: originalBDeadline,
+            },
+          ]);
+        } finally {
+          db.close();
+        }
+      } finally {
+        await fixture.close();
+      }
+    };
+
+    await runDrainScenario('list-fails-once');
+    await runDrainScenario('write-fails-once');
+    await runDrainScenario('lost-ack');
+
+    // Bounded retry exhaustion control: once the retry budget elapses without proving storage,
+    // `onBudgetExhausted` triggers whole-Sandbox stop rather than running unrecorded forever.
+    let exhaustedCalled = 0;
+    const exhaustedPending: PendingSandboxDrainState = {
+      reason: 'member-stop-unproved',
+      firstRequestedAtMs: 1_000,
+      capturedDeadlines: {},
+    };
+    const exhaustedResult = await flushPendingSandboxDrainAttempt({
+      sandboxRuntimeId: 'sbxi_exhausted',
+      workspaceId: 'ws_exhausted',
+      pending: exhaustedPending,
+      isWholeStopping: () => false,
+      readDeadlineForParticipant: () => null,
+      listOpenSandboxes: async () => {
+        throw new Error('persistent_storage_outage');
+      },
+      commitBeginDrain: async () => {},
+      scheduleCutoff: () => {},
+      scheduleRetry: () => {},
+      onBudgetExhausted: () => {
+        exhaustedCalled += 1;
+      },
+      onProblem: () => {},
+      nowMs: () => 20_000,
+      retryBudgetMs: 15_000,
+    });
+    expect(exhaustedResult).toEqual({ settled: false, cutoffIso: null });
+    expect(exhaustedCalled).toBe(1);
   });
 
   it('enforces Draining monotonicity, derived cutoff without duplicate storage, restart survival, missing-deadline fallback, legacy sp-j1 decode, durable token fence, and corrupt intent fail-closed (A-SBX-34..40)', async () => {
