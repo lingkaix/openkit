@@ -140,7 +140,7 @@ async function handle(method, body) {
     return { id: sessionId };
   }
   if (method === 'session.get') {
-    if (scenario === 'stale-idle' && !existsSync(join(dir, 'proceed'))) {
+    if (scenario === 'stale-idle' && promptSeq > 0 && !existsSync(join(dir, 'proceed'))) {
       mark('stale-idle-seen');
       return {
         id: sessionId,

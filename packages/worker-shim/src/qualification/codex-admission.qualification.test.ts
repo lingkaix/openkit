@@ -351,6 +351,8 @@ describe('Codex admission qualification', () => {
           ],
         },
       ] as const;
+    await observeFirst?.(...request(secondRendered, firstRendered));
+    expect(consumed).toEqual([]);
     await observeFirst?.(...request(firstRendered, secondRendered));
     await observeSecond?.(...request(secondRendered, firstRendered));
     await observeFirst?.(...request(secondRendered, firstRendered));

@@ -421,6 +421,8 @@ describe('OpenCode admission qualification', () => {
         },
         'primary',
       ] as const;
+    await observeFirst?.(...request(secondRendered, firstRendered));
+    expect(consumed).toEqual([]);
     await observeFirst?.(...request(firstRendered, secondRendered));
     await observeSecond?.(...request(secondRendered, firstRendered));
     await observeFirst?.(...request(secondRendered, firstRendered));
@@ -551,12 +553,23 @@ describe('OpenCode admission qualification', () => {
     const session = await prep.open();
     const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
     const before = await turn.settled;
-    expect(before.status).toBe('completed');
+    const frozen = {
+      status: before.status,
+      assistantText: before.assistantText,
+      stopReason: before.stopReason,
+      interruptRequested: before.interruptRequested,
+    };
+    expect(frozen.status).toBe('completed');
     await turn.interrupt();
     await writeFile(join(prep.root, 'later-interrupt'), '1');
     await waitMark(prep.root, 'later-interrupt-seen');
     const after = await turn.settled;
-    expect(after).toEqual(before);
+    expect({
+      status: after.status,
+      assistantText: after.assistantText,
+      stopReason: after.stopReason,
+      interruptRequested: after.interruptRequested,
+    }).toEqual(frozen);
     expect(after.status).toBe('completed');
   }, 30_000);
 
