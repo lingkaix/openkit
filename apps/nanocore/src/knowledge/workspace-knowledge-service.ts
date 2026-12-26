@@ -3757,6 +3757,7 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
               createdAt: entry.latestVersion.createdAt,
               source: {
                 type: 'knowledge',
+                ownerScope: { kind: 'workspace', workspaceId },
                 knowledgeProposalId: entry.proposalId,
                 versionNumber: entry.latestVersion.versionNumber,
                 baseRevision: entry.latestVersion.baseRevision,
@@ -3784,6 +3785,7 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
             createdAt: entry.latestVersion.createdAt,
             source: {
               type: 'knowledge',
+              ownerScope: { kind: 'workspace', workspaceId },
               knowledgeProposalId: entry.proposalId,
               versionNumber: entry.latestVersion.versionNumber,
               baseRevision: entry.latestVersion.baseRevision,
@@ -3817,6 +3819,7 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
               createdAt: entry.createdAt,
               source: {
                 type: 'knowledge',
+                ownerScope: { kind: 'workspace', workspaceId },
                 knowledgeProposalId: entry.proposalId,
                 workspaceId,
                 status: 'recovery_required',
@@ -3834,6 +3837,7 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
               severity: 'blocked',
               source: {
                 type: 'knowledge',
+                ownerScope: { kind: 'workspace', workspaceId },
                 knowledgeProposalId: proposalId,
                 workspaceId,
                 status: 'recovery_required',

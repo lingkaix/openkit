@@ -106,6 +106,10 @@ export function decodeTurnRow(owner: ContentOwner, row: StoredTurnColumns): Turn
     ) {
       throw historyIntegrityError('turn-identity');
     }
+    const frontier = stored.knowledgeMaintenance?.learnedThroughAdmissionOrder;
+    if (frontier !== undefined && frontier >= row.admission_order) {
+      throw historyIntegrityError('turn-knowledge-maintenance-frontier');
+    }
     const {
       schemaVersion: _version,
       items: _items,
@@ -115,6 +119,7 @@ export function decodeTurnRow(owner: ContentOwner, row: StoredTurnColumns): Turn
       agentScope: _scope,
       fileInputsTurn: _files,
       knowledgeTraces: _traces,
+      knowledgeMaintenance: _knowledgeMaintenance,
       runOccurrenceId: _run,
       cancel_reason: _cancel,
       abort_deadline_at: _deadline,

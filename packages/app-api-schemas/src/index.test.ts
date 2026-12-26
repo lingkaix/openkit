@@ -5009,6 +5009,10 @@ describe('app api schemas', () => {
         createdAt: timestamp,
         source: {
           type: 'knowledge',
+          ownerScope: {
+            kind: 'workspace',
+            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          },
           knowledgeProposalId: 'knowledge_proposal_demo',
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
           versionNumber: 1,

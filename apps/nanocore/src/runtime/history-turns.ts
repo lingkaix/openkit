@@ -15,6 +15,7 @@ import {
 import { retainedItemState } from '../storage/retained-work-items-v1.js';
 import {
   GIVEN_TURN_FILES_FEATURE,
+  type StoredKnowledgeMaintenance,
   type StoredKnowledgeTrace,
   TURN_KNOWLEDGE_FEATURE,
   type TurnState,
@@ -226,6 +227,31 @@ export function addKnowledgeTrace(
   if (namesKnowledgeTrace(row, trace)) return;
   if (knowledgeTraces.some(({ id }) => id === trace.id)) refuseHistoryConflict('knowledge-trace');
   writeTurnFacts(writer, row, { knowledgeTraces: [...knowledgeTraces, trace] });
+}
+
+/** Whether a Turn already holds this exact Core-internal Knowledge maintenance state. */
+export function hasKnowledgeMaintenance(
+  { stored }: TurnRow,
+  knowledgeMaintenance: StoredKnowledgeMaintenance
+): boolean {
+  return isDeepStrictEqual(stored.knowledgeMaintenance, knowledgeMaintenance);
+}
+
+/** Records Core-internal Knowledge maintenance frontier and waiting-tell state on a live Turn. */
+export function setKnowledgeMaintenance(
+  writer: HistoryWriter,
+  turnId: string,
+  knowledgeMaintenance: StoredKnowledgeMaintenance
+): void {
+  const row = requireTurn(writer, turnId);
+  if (
+    knowledgeMaintenance.learnedThroughAdmissionOrder !== undefined &&
+    knowledgeMaintenance.learnedThroughAdmissionOrder >= row.admissionOrder
+  ) {
+    refuseHistoryConflict('knowledge-maintenance-frontier');
+  }
+  if (hasKnowledgeMaintenance(row, knowledgeMaintenance)) return;
+  writeTurnFacts(writer, row, { knowledgeMaintenance });
 }
 
 /** Says for good which observation of a live Turn was the first that its record had no room for. */

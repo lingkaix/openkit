@@ -20,7 +20,8 @@ export const ATTENTION_OPERATION_DEFINITIONS = {
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
-    description: 'List unified human-attention rows for one Workspace.',
+    description:
+      "List unified human-attention rows for one Workspace. When queried for the caller's personal Workspace, also includes the caller's own User Memory Proposals and, for deployment administrators, open Server Knowledge Proposals.",
     inputSchema: z.object(workspaceSelector).strict(),
     outputSchema: ListHumanAttentionResponseSchema,
     credentials: publicCredentials,

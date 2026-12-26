@@ -574,6 +574,10 @@ const KNOWLEDGE_PROPOSAL_ROW = {
   recommendedAction: 'Accept, reject, or defer the knowledge proposal.',
   source: {
     type: 'knowledge',
+    ownerScope: {
+      kind: 'workspace',
+      workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
+    },
     knowledgeProposalId: 'kp_exact',
     versionNumber: 1,
     baseRevision: 'saved-base-commit',
@@ -594,6 +598,10 @@ const KNOWLEDGE_PROPOSAL_ROW_B = {
   title: 'Review knowledge proposal for workspace B',
   source: {
     ...KNOWLEDGE_PROPOSAL_ROW.source,
+    ownerScope: {
+      kind: 'workspace',
+      workspaceId: WORKSPACE_B.id,
+    },
     knowledgeProposalId: 'kp_b',
     workspaceId: WORKSPACE_B.id,
   },

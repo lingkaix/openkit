@@ -7,7 +7,9 @@ import {
   DELEGATED_BY_MAX_ENTRIES,
   DeploymentIdSchema,
   ItemIdSchema,
+  KnowledgeSourceIdSchema,
   RETAINED_FORMAT_VERSION,
+  RetainedKnowledgeNotebookRevisionSchema,
   RetrievalTraceIdSchema,
   refineDelegatedByEntries,
   ThreadIdSchema,
@@ -318,6 +320,72 @@ export const StoredKnowledgeTraceV1Schema = z
   .strip();
 export type StoredKnowledgeTrace = z.infer<typeof StoredKnowledgeTraceV1Schema>;
 
+/** Upper bound on running conversation Turns carried across the learning frontier. */
+export const MAX_DEFERRED_RUNNING_TURNS = 64;
+/** Upper bound on waiting tell-channel Sources carried across maintenance runs. */
+export const MAX_PENDING_TELL_SOURCES = 256;
+
+const uniqueIds = (ids: readonly string[]) => new Set(ids).size === ids.length;
+
+/**
+ * Core-internal Knowledge maintenance frontier and waiting-tell state stored on `control_turns`.
+ * Stripped by `decodeTurnRow` so `turn.read` and `workspace.export` never expose other people's
+ * waiting Sources or database-local `admission_order` numbers.
+ */
+export const StoredKnowledgeMaintenanceV1Schema = z
+  .object({
+    /**
+     * Highest `control_turns.admission_order` in the same SQLite database that this completed
+     * maintenance Turn accounted for. Strictly below this Turn's own `admission_order`, only
+     * recorded when the run did not fail; absent means nothing learned yet.
+     */
+    learnedThroughAdmissionOrder: z.number().int().nonnegative().optional(),
+    /**
+     * Conversation Turns at or below `learnedThroughAdmissionOrder` that were still running when
+     * the frontier passed them; carried forward until each ends. When full (64), the frontier
+     * stops before the next running Turn instead of dropping one.
+     */
+    deferredRunningTurnIds: z
+      .array(TurnIdSchema)
+      .max(MAX_DEFERRED_RUNNING_TURNS)
+      .refine(uniqueIds, 'Deferred running Turn IDs must be unique.')
+      .optional(),
+    /** Conversation Turns skipped visibly as poison pills after repeated message failures. */
+    skippedTurnIds: z
+      .array(TurnIdSchema)
+      .refine(uniqueIds, 'Skipped Turn IDs must be unique.')
+      .optional(),
+    /** Tell-channel Sources received as input by this maintenance Turn. */
+    toldSourceIds: z
+      .array(KnowledgeSourceIdSchema)
+      .refine(uniqueIds, 'Told Source IDs must be unique.')
+      .optional(),
+    /** Tell-channel Sources skipped visibly as poison pills after repeated message failures. */
+    skippedSourceIds: z
+      .array(KnowledgeSourceIdSchema)
+      .refine(uniqueIds, 'Skipped Source IDs must be unique.')
+      .optional(),
+    /**
+     * Notebook Git revision up to which all tell-channel Sources were accounted for on this
+     * completed run (this run's baseRevision, or an older revision if capped). If absent from the
+     * notebook after restore, conversion, or damage, the next run scans all present tell Sources
+     * once without failing or treating them as done.
+     */
+    settledThroughRevision: RetainedKnowledgeNotebookRevisionSchema.optional(),
+    /**
+     * Tell-channel Sources at `settledThroughRevision` that still wait (other person, over batch
+     * limit, or deferred during a Proposal revision). Capped at 256; further tells are refused
+     * before storage instead of dropping an entry.
+     */
+    pendingTellSourceIds: z
+      .array(KnowledgeSourceIdSchema)
+      .max(MAX_PENDING_TELL_SOURCES)
+      .refine(uniqueIds, 'Pending tell Source IDs must be unique.')
+      .optional(),
+  })
+  .strip();
+export type StoredKnowledgeMaintenance = z.infer<typeof StoredKnowledgeMaintenanceV1Schema>;
+
 export const StoredTurnRowV1Schema = StoredTurnBaseV1Schema.omit({
   status: true,
 })
@@ -334,6 +402,8 @@ export const StoredTurnRowV1Schema = StoredTurnBaseV1Schema.omit({
      * what the Turn was given: it is from before the list, or it lost it (`losesKnowledge`).
      */
     knowledgeTraces: z.array(StoredKnowledgeTraceV1Schema).optional(),
+    /** Core-internal Knowledge maintenance frontier and waiting-tell state, never exposed publicly. */
+    knowledgeMaintenance: StoredKnowledgeMaintenanceV1Schema.optional(),
     runOccurrenceId: z.string().min(1).optional(),
     cancel_reason: z.string().min(1).optional(),
     abort_deadline_at: TimestampSchema.optional(),
