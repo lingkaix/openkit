@@ -581,11 +581,16 @@ export async function startCore(options: CoreStart) {
     vitest?.onTestFailed(() => {
       // Only the causes whose text `logRedactedErrorCause` chose, and how each Turn of a Worker ended.
       // A case can look for secrets in the rest.
-      const records = wrote.output.match(/^[a-z][a-z0-9_]* \{(?: .*\}|\n[\s\S]*?\n\})$/gm) ?? [];
+      const records =
+        wrote.output.match(
+          /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)* \{(?: .*\}|\n[\s\S]*?\n\})$/gm
+        ) ?? [];
       const causes = records
         .filter((record) => /^worker_turn_ended |\bcauses: /.test(record))
         .slice(-10);
-      if (causes.length > 0) console.error(`Causes that Core recorded:\n${causes.join('\n')}`);
+      // The TAP reporter omits intercepted console output on failure.
+      if (causes.length > 0)
+        process.stderr.write(`Causes that Core recorded:\n${causes.join('\n')}\n`);
     });
   } catch {
     // A Core that a hook starts belongs to no single case.
