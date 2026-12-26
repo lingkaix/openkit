@@ -26,7 +26,7 @@ describe('NanoHost object-exchange contract bounds parity', () => {
   it('keeps maxObjects, maxSnapshotBytes, objectsPerSandboxBudget, and transportRevision aligned across JSON, TypeScript, and Rust', () => {
     const contract = JSON.parse(readText('docs/core/nanohost-object-contract.json'));
     const revisionFile = Number(
-      readText('apps/nanocore/src/auth/nanohost-transport-revision.json').trim()
+      readText('apps/nanocore/src/hosts/nanohost-transport-revision.json').trim()
     );
     const tsSource = readText('packages/worker-protocol/src/nanohost-objects.ts');
     const rustSource = readText('apps/nanohost/src/contract/object_contract.rs');
