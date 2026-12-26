@@ -310,8 +310,13 @@ async function filesWithoutChecks(end: 'vault.secret-revoke' | 'vault.grant-revo
   const { referenceId, grantId } = secret;
   let core = await restart();
   const id = end === 'vault.secret-revoke' ? { referenceId } : { grantId };
-  // Nobody can prove the end of the Sandbox while its Host is away. The Vault gives the secret no more.
-  expect((await core.call(end, { workspaceId, ...id }, administrator.session)).status).toBe(409);
+  // Ordinary withdrawal succeeds without a connected Host and names the uncollected holder Turn.
+  const revoked = ok(await core.call(end, { workspaceId, ...id }, administrator.session));
+  expect(revoked.keptByTurns).toEqual({
+    turns: [{ threadId: task.threadId, turnId: task.turnId }],
+    hiddenCount: 0,
+    complete: true,
+  });
   const list = end === 'vault.secret-revoke' ? 'vault.reference-list' : 'vault.grant-list';
   const { items } = ok(await core.call(list, { workspaceId }, administrator.session));
   expect(items).toContainEqual(expect.objectContaining({ ...id, status: 'revoked' }));

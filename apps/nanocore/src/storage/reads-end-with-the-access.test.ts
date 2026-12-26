@@ -3,10 +3,11 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ActionCalls } from '../action-calls.js';
+import { createActionCalls } from '../action-calls.js';
 import { createActionOperations } from '../action-operations.js';
 import { createAppSearchOperation } from '../app-search.js';
 import type { Actor } from '../auth/identity.js';
+import { createMcpOffMain, updateMcpBindingOffMain } from '../catalog/supply-storage.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
@@ -18,6 +19,7 @@ import { createStorageFixture, type StorageFixture } from './test-support/storag
  * decides before it opens an App. The change here comes after the last of these decisions.
  */
 const beforeApps = vi.hoisted(() => ({ run: async () => {} }));
+const beforeCatalog = vi.hoisted(() => ({ run: async () => {} }));
 vi.mock('../generative-kernel/commands.js', async (load) => {
   const real = await load<typeof import('../generative-kernel/commands.js')>();
   return {
@@ -27,6 +29,18 @@ vi.mock('../generative-kernel/commands.js', async (load) => {
     ) {
       await beforeApps.run();
       yield* real.currentLightAppActions({ ...access, recheckAdmission: undefined }, appId);
+    },
+  };
+});
+vi.mock('../catalog/supply-storage.js', async (load) => {
+  const real = await load<typeof import('../catalog/supply-storage.js')>();
+  return {
+    ...real,
+    async readWorkspaceCatalogOffMain(
+      ...args: Parameters<typeof real.readWorkspaceCatalogOffMain>
+    ) {
+      await beforeCatalog.run();
+      return await real.readWorkspaceCatalogOffMain(...args);
     },
   };
 });
@@ -140,16 +154,17 @@ describe('a read of Actions during which the right to call them ends', () => {
     ]);
     const prohibited = JSON.parse(await readFile(config, 'utf8'));
     let openKitConfig = {};
+    const admissionOwner = {
+      dataRoot,
+      runtimeConfig: { current: () => ({ openKitConfig, workspaceConfigs: [] }) as never },
+      readers: {},
+    };
     const invoke = createOperationEngine(
       {
         ...createKernelOperations(dataRoot, () => false),
-        ...createActionOperations(dataRoot, {} as ActionCalls),
+        ...createActionOperations(dataRoot, createActionCalls(admissionOwner)),
       },
-      {
-        dataRoot,
-        runtimeConfig: { current: () => ({ openKitConfig, workspaceConfigs: [] }) as never },
-        readers: {},
-      }
+      admissionOwner
     );
     const as = (userId: string): OperationInvocationContext => ({
       kind: 'public',
@@ -175,6 +190,71 @@ describe('a read of Actions during which the right to call them ends', () => {
       },
       prohibit: () => {
         openKitConfig = prohibited;
+      },
+      publishExternalMcp: async () => {
+        const caller = {
+          kind: 'user' as const,
+          userId: OWNER,
+          isDeploymentAdministrator: false,
+        };
+        const sender = {
+          actor: { kind: 'user' as const, id: OWNER },
+        };
+        const { value: created } = await createMcpOffMain(dataRoot, {
+          caller,
+          sender,
+          command: {
+            workspaceId,
+            requestId: randomUUID(),
+            id: 'notes',
+            displayName: 'Notes',
+            allowedTools: [],
+            declaration: {
+              kind: 'http',
+              endpoint: 'https://mcp.example.test/v1',
+            },
+            expectedRevision: 0,
+          },
+        });
+        await updateMcpBindingOffMain(dataRoot, {
+          caller,
+          sender,
+          command: {
+            workspaceId,
+            requestId: randomUUID(),
+            mcpId: 'notes',
+            expectedRevision: created.revision,
+            bindingRevision: 0,
+            allowedTools: ['read_note', 'write_note'],
+            enabled: true,
+            schemaPolicy: 'tracking',
+            timeoutMs: 10_000,
+            credentialBindings: [],
+            personActions: {
+              tools: [
+                {
+                  name: 'read_note',
+                  effect: 'read',
+                  definition: {
+                    name: 'read_note',
+                    description: 'External read note.',
+                    inputSchema: { type: 'object', properties: {} },
+                  },
+                },
+                {
+                  name: 'write_note',
+                  effect: 'write',
+                  definition: {
+                    name: 'write_note',
+                    description: 'External write note.',
+                    inputSchema: { type: 'object', properties: {} },
+                  },
+                },
+              ],
+              credentialBindings: [],
+            },
+          },
+        });
       },
       publish: (purpose: string) =>
         invoke(
@@ -213,6 +293,7 @@ describe('a read of Actions during which the right to call them ends', () => {
   }
   afterEach(() => {
     beforeApps.run = async () => {};
+    beforeCatalog.run = async () => {};
   });
 
   it.each([
@@ -237,5 +318,36 @@ describe('a read of Actions during which the right to call them ends', () => {
     expect(await describe(known!)).toMatchObject({ purpose: 'Published before.' });
     beforeApps.run = async () => prohibit();
     await expect(describe(known!)).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('hides an external MCP write Action from search when the right to call ends mid-read while keeping readable external Actions', async () => {
+    // A-POL-23
+    const { search, publishExternalMcp, prohibit } = await arrange();
+    await publishExternalMcp();
+    const initial = await search();
+    expect(new Set(initial.map(({ purpose }) => purpose))).toEqual(
+      new Set(['External read note.', 'External write note.'])
+    );
+
+    // Ending action.execute mid-read drops the external MCP write Action from search while keeping the read Action.
+    beforeCatalog.run = async () => prohibit();
+    const afterProhibit = await search();
+    expect(afterProhibit.map(({ purpose }) => purpose)).toEqual(['External read note.']);
+  });
+
+  it('describes no external MCP write Action whose right to call ended meanwhile', async () => {
+    // A-POL-23
+    const { search, describe, publishExternalMcp, prohibit } = await arrange();
+    await publishExternalMcp();
+    const writeAction = (await search()).find(
+      (item) => item.key.origin === 'mcp' && item.key.toolName === 'write_note'
+    )!;
+    expect(await describe(writeAction)).toMatchObject({
+      purpose: 'External write note.',
+      requiresApproval: true,
+    });
+
+    beforeCatalog.run = async () => prohibit();
+    await expect(describe(writeAction)).rejects.toMatchObject({ code: 'not_found' });
   });
 });

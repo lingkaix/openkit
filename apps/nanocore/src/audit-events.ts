@@ -471,6 +471,82 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
     validateOutput: (value: unknown) => value as AuditPage,
     handler: (ctx, payload: AuditPagePayload) => readPage(ctx.tx, payload),
   },
+  /** Records a server Audit event once per `(action, resource)` in one atomic transaction (`S-6`). */
+  recordOnceForResource: {
+    kind: 'write',
+    op: 'audit.record-once-for-resource',
+    families: ['core'],
+    validateInput: (value: unknown): AuditRecordPayload => {
+      const payload = value as AuditRecordPayload;
+      const event = KernelAuditEventSchema.parse(payload.event) as PreparedAuditEvent;
+      if (!event.resource) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'resource',
+          stage: 'validate',
+        });
+      }
+      return { dbKey: 'core', event };
+    },
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true, grant: null }),
+    validateOutput: (value: unknown) => value as { readonly recorded: boolean },
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx, payload: AuditRecordPayload) => {
+      const existing = ctx.tx.get(
+        `SELECT 1 FROM audit_events
+         WHERE action = ? AND resource = ? AND outcome = 'succeeded' LIMIT 1`,
+        payload.event.action,
+        payload.event.resource
+      );
+      if (existing) return { recorded: false };
+      appendAuditEvent(ctx.tx, payload.event);
+      return { recorded: true };
+    },
+  },
+  /** Reads the newest succeeded timestamp for one server Audit action (and optional exact resource). */
+  lastActionTimestamp: {
+    kind: 'read',
+    op: 'audit.last-action-timestamp',
+    families: ['core'],
+    validateInput: (value: unknown): { readonly action: string; readonly resource?: string } => {
+      const payload = value as { action?: unknown; resource?: unknown };
+      if (typeof payload?.action !== 'string' || payload.action.length === 0) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'action',
+          stage: 'validate',
+        });
+      }
+      return {
+        action: payload.action,
+        ...(typeof payload.resource === 'string' && payload.resource.length > 0
+          ? { resource: payload.resource }
+          : {}),
+      };
+    },
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true, grant: null }),
+    validateOutput: (value: unknown) => value as string | null,
+    handler: (ctx, payload: { readonly action: string; readonly resource?: string }) => {
+      const row = payload.resource
+        ? ctx.tx.get<{ occurredAt: string }>(
+            `SELECT occurred_at AS occurredAt FROM audit_events
+             WHERE action = ? AND resource = ? AND outcome = 'succeeded'
+             ORDER BY created_at DESC LIMIT 1`,
+            payload.action,
+            payload.resource
+          )
+        : ctx.tx.get<{ occurredAt: string }>(
+            `SELECT occurred_at AS occurredAt FROM audit_events
+             WHERE action = ? AND outcome = 'succeeded'
+             ORDER BY created_at DESC LIMIT 1`,
+            payload.action
+          );
+      return row?.occurredAt ?? null;
+    },
+  },
   /** Server events of one Workspace. Membership and Threads are read from that Workspace. */
   pageOfWorkspace: {
     kind: 'read',
@@ -562,6 +638,35 @@ export async function recordServerAuditEventOnce(
     coreTarget(dataRoot),
     prepareAuditEvent(input),
     deduplicate
+  );
+}
+
+/** Records a server Audit event once per `(action, resource)` inside one Core transaction. */
+export async function recordServerAuditEventOnceForResource(
+  dataRoot: string,
+  input: AuditEventInput & { readonly resource: string }
+): Promise<{ readonly recorded: boolean; readonly event: AuditEvent }> {
+  assertNotebookAuditScope(input.notebookAdmission, { kind: 'server' });
+  const event = prepareAuditEvent(input);
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    auditStorageOperations.ops.recordOnceForResource,
+    { dbKey: 'core', event }
+  );
+  return { recorded: value.recorded, event };
+}
+
+/** Reads the newest succeeded server Audit timestamp for an action (and optional exact resource). */
+export async function readLastServerAuditTimestampOffMain(
+  dataRoot: string,
+  action: string,
+  options?: { readonly resource?: string | undefined; readonly signal?: AbortSignal | undefined }
+): Promise<string | null> {
+  return await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    auditStorageOperations.ops.lastActionTimestamp,
+    { action, ...(options?.resource ? { resource: options.resource } : {}) },
+    { signal: options?.signal }
   );
 }
 

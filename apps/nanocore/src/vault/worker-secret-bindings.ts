@@ -1,4 +1,4 @@
-import type { OperationOutput } from '@openkit/app-api-schemas';
+import type { CredentialHolders, OperationOutput } from '@openkit/app-api-schemas';
 import {
   type WorkerCredentialReceipt,
   WorkerCredentialReceiptSchema,
@@ -14,7 +14,9 @@ import {
   getVaultInjectionPlanOffMain,
   getVaultInjectionReceiptOffMain,
   getVaultReferenceOffMain,
-  revokeVaultBindingOffMain,
+  markPlanLaunchStopRequestedOffMain,
+  recoverRevokedVaultBindingOffMain,
+  VaultWithdrawalUnfinishedError,
 } from './vault-storage.js';
 import {
   governWorkspaceVaultEffect,
@@ -142,6 +144,8 @@ export async function replaceSecretBinding(
         workspaceId,
         requestId,
         actor: context.actorRef,
+        ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+        ...(context.authentication ? { authentication: context.authentication } : {}),
         action: 'vault.binding-replace',
         resource: `vault-injection-plan:${planId}`,
         vaultGrantId: grant.grantId,
@@ -155,12 +159,17 @@ export async function replaceSecretBinding(
   );
 }
 
-/** Withdraws the use of a secret at the start of one Worker, and returns when that Worker is proved to be stopped. */
+/** Withdraws the use of a secret at the start of one Worker, stops that Worker, and reports holder status. */
 export type WithdrawFromWorker = (
   use: { readonly planId: string; readonly launchId: string },
   store: () => Promise<void>,
-  record: RecordVaultChange
-) => Promise<void>;
+  record: RecordVaultChange,
+  context: AdmittedOperationContext,
+  auditScope: { readonly workspaceId: string; readonly resource: string; readonly grantId: string }
+) => Promise<{
+  readonly stoppedTurns: CredentialHolders;
+  readonly stillMayHave: CredentialHolders;
+}>;
 
 /**
  * Takes a secret back from the one Worker that got it at its start, when the Policy of its Workspace
@@ -202,7 +211,7 @@ export async function revokeSecretBinding(
       'This receipt does not count any more. Read vault.injection-receipt-list and name the active one of this plan. When it has none, OpenKit already asked the Worker to stop.',
       409
     );
-  await governWorkspaceVaultEffect(owner, context, {
+  const { stoppedTurns, stillMayHave } = await governWorkspaceVaultEffect(owner, context, {
     operation: 'vault.binding-revoke',
     right: 'vault.use',
     workspaceId,
@@ -218,8 +227,25 @@ export async function revokeSecretBinding(
         { planId, launchId },
         async () => {
           await beforeSubmit();
-          if (!isRevoked)
-            await revokeVaultBindingOffMain(dataRoot, { planId, launchId, receiptId });
+          const { markedCount } = await markPlanLaunchStopRequestedOffMain(dataRoot, {
+            ownerScope: 'workspace',
+            workspaceId,
+            planId,
+            launchId,
+          });
+          if (markedCount === 0 && !isRevoked)
+            throw new OperationError(
+              'recovery_required',
+              'OpenKit could not record the stop request for this Worker secret use.',
+              409
+            );
+          if (!isRevoked) {
+            try {
+              await recoverRevokedVaultBindingOffMain(dataRoot, { planId, launchId });
+            } catch (error) {
+              throw new VaultWithdrawalUnfinishedError(undefined, { cause: error });
+            }
+          }
         },
         (outcome) =>
           recordVaultAuditEvent({
@@ -227,6 +253,8 @@ export async function revokeSecretBinding(
             workspaceId,
             requestId,
             actor: context.actorRef,
+            ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+            ...(context.authentication ? { authentication: context.authentication } : {}),
             action: 'vault.binding-revoke',
             resource: `vault-injection-plan:${planId}`,
             vaultGrantId: grant.grantId,
@@ -237,10 +265,21 @@ export async function revokeSecretBinding(
               failed: 'The use of a secret by one Worker was not revoked.',
               unknown: 'Nobody knows whether the use of a secret by one Worker was revoked.',
             }[outcome],
-          })
+          }),
+        context,
+        { workspaceId, resource: `vault-injection-plan:${planId}`, grantId: grant.grantId }
       ),
   });
-  return { planId, receiptId, state: 'removed', fenceRef: null };
+  const allStopped =
+    stillMayHave.turns.length === 0 && stillMayHave.hiddenCount === 0 && stillMayHave.complete;
+  return {
+    planId,
+    receiptId,
+    state: allStopped ? 'removed' : 'stopping',
+    fenceRef: null,
+    stoppedTurns,
+    stillMayHave,
+  };
 }
 
 /**
@@ -283,6 +322,8 @@ export async function readSecretDelivery(
     workspaceId,
     requestId,
     actor: context.actorRef,
+    ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+    ...(context.authentication ? { authentication: context.authentication } : {}),
     action: 'vault.binding-deliver',
     resource: `vault-injection-plan:${planId}`,
     vaultGrantId: grant.grantId,

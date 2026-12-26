@@ -241,7 +241,9 @@ export function TimelineToasts() {
       attentionLoaded: attention.data !== undefined,
       rows,
       claimObject: (objectId) =>
-        objectId.startsWith('turn-failure:') || objectId.startsWith('turn-completion:')
+        objectId.startsWith('turn-failure:') ||
+        objectId.startsWith('turn-completion:') ||
+        objectId.startsWith('attempt-recovery:')
           ? claimCrossTabToast(objectId)
           : true,
     });
@@ -284,16 +286,9 @@ function policyRow(
   const viewerWaitsOn = row.origin?.viewerWaitsOn === true;
   const viewerCaused = row.origin?.viewerCausedHandoff === true;
   const event = open ? classifyAttentionEvent(row, { viewerWaitsOn, viewerCaused }) : 'ignore';
-  const rowTurnId =
-    row.turnId ??
-    ('turnId' in row.source && typeof row.source.turnId === 'string' ? row.source.turnId : null);
-  // Canonical objectId shared with the Turn-outcome stream so one failed Turn toasts at most once
-  // regardless of whether the stream event or the attention row arrives first (B-3).
-  const objectId =
-    event === 'failure' && rowTurnId ? `turn-failure:${rowTurnId}` : attentionObjectId(row);
   return {
     id: row.id,
-    objectId,
+    objectId: attentionObjectId(row),
     blocking: row.blocking === true,
     threadId,
     threadName:

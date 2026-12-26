@@ -7,6 +7,9 @@ import {
 } from './action-declaration.js';
 import {
   digestMcpConfig,
+  McpPersonActionsReaderSchema,
+  McpPersonActionsSchema,
+  McpPersonActionsViewSchema,
   mcpCatalogContainsRawSecret,
   WorkspaceMcpCredentialBindingSchema,
   WorkspaceMcpToolNameSchema,
@@ -311,6 +314,8 @@ export const McpBindingRecordSchema = z
     enabled: z.boolean(),
     entryId: ResourceCatalogIdSchema,
     packageDataKey: z.string().min(1),
+    /** Additive administrator opening of exact tools and separate grants to people; never enforces subset-of-allowedTools in the stored reader. */
+    personActions: McpPersonActionsSchema.optional(),
     pinnedSchemaSnapshotId: z.string().min(1).nullable().default(null),
     revision: z.number().int().nonnegative(),
     schemaPolicy: z.enum(['pinned', 'tracking']),
@@ -432,9 +437,32 @@ const PluginInstallationRecordReaderSchema = PluginInstallationRecordSchema.safe
 const McpConfigVersionRecordReaderSchema = McpConfigVersionRecordSchema.safeExtend({
   provenance: McpConfigVersionRecordSchema.shape.provenance.passthrough(),
 }).passthrough();
+const McpBindingRecordReaderSchema = z
+  .object({
+    ...McpBindingRecordSchema.shape,
+    personActions: McpPersonActionsReaderSchema.optional(),
+  })
+  .passthrough()
+  .superRefine((binding, context) => {
+    // Retired authority is not descriptive extension content.
+    for (const field of ['approvalRequiredTools', 'deniedTools']) {
+      if (Object.hasOwn(binding, field))
+        context.addIssue({
+          code: 'custom',
+          path: [field],
+          message: 'MCP permissions belong to Policy statements.',
+        });
+    }
+  });
+const McpBindingRecordViewSchema = z
+  .object({
+    ...McpBindingRecordSchema.shape,
+    personActions: McpPersonActionsViewSchema.optional(),
+  })
+  .strip();
 
 /** Retained catalog reader preserving owned descriptive history while keeping effect declarations exact. */
-export const ResourceCatalogDocumentReaderSchema = ResourceCatalogDocumentSchema.safeExtend({
+export const ResourceCatalogDocumentReaderSchema = ResourceCatalogDocumentSchema.extend({
   connectors: ConnectorCatalogSchema.safeExtend({
     entries: z.array(ConnectorEntrySchema.passthrough()),
     versions: z.array(ConnectorVersionSchema.passthrough()),
@@ -470,22 +498,8 @@ export const ResourceCatalogDocumentReaderSchema = ResourceCatalogDocumentSchema
     })
     .passthrough(),
   mcp: ResourceCatalogDocumentSchema.shape.mcp
-    .safeExtend({
-      bindings: z
-        .array(
-          McpBindingRecordSchema.passthrough().superRefine((binding, context) => {
-            // Retired authority is not descriptive extension content.
-            for (const field of ['approvalRequiredTools', 'deniedTools']) {
-              if (Object.hasOwn(binding, field))
-                context.addIssue({
-                  code: 'custom',
-                  path: [field],
-                  message: 'MCP permissions belong to Policy statements.',
-                });
-            }
-          })
-        )
-        .default([]),
+    .extend({
+      bindings: z.array(McpBindingRecordReaderSchema).default([]),
       entries: z.array(McpEntryRecordSchema.passthrough()).default([]),
       versions: z.array(McpConfigVersionRecordReaderSchema).default([]),
     })
@@ -511,7 +525,7 @@ export const ResourceCatalogDocumentReaderSchema = ResourceCatalogDocumentSchema
   });
 
 /** Known catalog projection for public and effect consumers; retained annotations stay at the owner. */
-export const ResourceCatalogDocumentViewSchema = ResourceCatalogDocumentSchema.safeExtend({
+export const ResourceCatalogDocumentViewSchema = ResourceCatalogDocumentSchema.extend({
   connectors: ConnectorCatalogSchema.safeExtend({
     entries: z.array(ConnectorEntrySchema.strip()),
     versions: z.array(ConnectorVersionSchema.strip()),
@@ -582,8 +596,8 @@ export const ResourceCatalogDocumentViewSchema = ResourceCatalogDocumentSchema.s
     })
     .strip(),
   mcp: ResourceCatalogDocumentSchema.shape.mcp
-    .safeExtend({
-      bindings: z.array(McpBindingRecordSchema.strip()).default([]),
+    .extend({
+      bindings: z.array(McpBindingRecordViewSchema).default([]),
       entries: z.array(McpEntryRecordSchema.strip()).default([]),
       versions: z
         .array(
@@ -700,7 +714,7 @@ export const PortableSkillPayloadSchema = z
   .strict();
 
 /** Parsed resource catalog document. */
-export type ResourceCatalogDocument = z.infer<typeof ResourceCatalogDocumentSchema>;
+export type ResourceCatalogDocument = z.infer<typeof ResourceCatalogDocumentViewSchema>;
 /** Parsed reusable Light App definition entry. */
 export type LightAppDefinitionEntryRecord = z.infer<typeof LightAppDefinitionEntryRecordSchema>;
 /** Parsed immutable Light App template revision. */
@@ -723,7 +737,7 @@ export type McpValidatedDeclaration = z.infer<typeof McpValidatedDeclarationSche
 /** Parsed MCP configuration version. */
 export type McpConfigVersionRecord = z.infer<typeof McpConfigVersionRecordSchema>;
 /** Parsed MCP binding. */
-export type McpBindingRecord = z.infer<typeof McpBindingRecordSchema>;
+export type McpBindingRecord = z.infer<typeof McpBindingRecordViewSchema>;
 /** Parsed plugin version. */
 export type PluginVersionRecord = z.infer<typeof PluginVersionRecordSchema>;
 /** Parsed plugin installation. */

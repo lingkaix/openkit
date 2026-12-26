@@ -694,6 +694,7 @@ test('one catalog covers the checked App API and public Core projection', async 
       'token.create',
       'token.rotate',
       'user.registration-invite',
+      'vault.secret-emergency-revoke',
       'workspace.archive-download',
       'workspace.backup-download',
     ]
@@ -1045,6 +1046,7 @@ test('one catalog covers the checked App API and public Core projection', async 
       'backup.create',
       'backup.verify',
       'diagnostics.app',
+      'diagnostics.security-posture',
       'diagnostics.setup',
       'knowledge.server.maintain',
       'knowledge.server.mask',
@@ -4926,7 +4928,6 @@ test('Web OPERATION_DISPOSITIONS never labels an unwired NanoCore operation as l
     '../apps/nanocore/dist/operation-invocation.js'
   );
   const unwired = new Set(Object.keys(INTENTIONALLY_UNWIRED_OPERATIONS));
-  assert.ok(unwired.size > 0, 'expected at least one intentionally unwired JSON operation');
 
   const dispositionsSource = readFileSync(
     join(repoRoot, 'apps/web/src/app/operation-dispositions.ts'),
@@ -4937,18 +4938,20 @@ test('Web OPERATION_DISPOSITIONS never labels an unwired NanoCore operation as l
   ].map(([, key, kind]) => ({ key, kind }));
   assert.ok(entries.length > 0, 'expected parsed Web operation dispositions');
 
-  const findUnwiredLive = (rows) =>
+  const findUnwiredLive = (rows, unwiredSet = unwired) =>
     rows
-      .filter(({ key, kind }) => (kind === 'live' || kind === 'workflow') && unwired.has(key))
+      .filter(({ key, kind }) => (kind === 'live' || kind === 'workflow') && unwiredSet.has(key))
       .map(({ key, kind }) => `${key} (${kind})`);
 
   assert.deepEqual(findUnwiredLive(entries), []);
-  // Negative control: labeling an unwired operation live or workflow must fail closed.
-  const [sampleUnwired] = unwired;
-  assert.deepEqual(findUnwiredLive([{ key: sampleUnwired, kind: 'live' }]), [
+  // Negative control: labeling an unwired operation live or workflow must fail closed,
+  // independent of whether any real operation currently remains unwired.
+  const sampleUnwired = [...unwired][0] ?? 'synthetic.unwired-operation';
+  const controlUnwired = new Set([sampleUnwired]);
+  assert.deepEqual(findUnwiredLive([{ key: sampleUnwired, kind: 'live' }], controlUnwired), [
     `${sampleUnwired} (live)`,
   ]);
-  assert.deepEqual(findUnwiredLive([{ key: sampleUnwired, kind: 'workflow' }]), [
+  assert.deepEqual(findUnwiredLive([{ key: sampleUnwired, kind: 'workflow' }], controlUnwired), [
     `${sampleUnwired} (workflow)`,
   ]);
 });

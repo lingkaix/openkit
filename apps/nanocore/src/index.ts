@@ -290,6 +290,7 @@ function compose(): CoreComposition {
           dataRoot,
           nanoHostListenerCertificateNotAfter: listeners?.nanoHostCertificateNotAfter() ?? null,
         }),
+      listenerPosture: () => required(listeners, 'listeners').snapshot(),
       shutdown: stopping.signal,
     },
     facts
