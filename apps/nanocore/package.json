@@ -37,6 +37,7 @@
     "@modelcontextprotocol/server": "2.6.0",
     "@napi-rs/canvas": "1.2.1",
     "@openkit/app-api-schemas": "workspace:*",
+    "@openkit/channels": "workspace:*",
     "@openkit/config-schema": "workspace:*",
     "@openkit/models-dev-catalog": "workspace:*",
     "@openkit/policy-kernel": "workspace:*",

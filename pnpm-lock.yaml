@@ -104,6 +104,9 @@ importers:
       '@openkit/app-api-schemas':
         specifier: workspace:*
         version: link:../../packages/app-api-schemas
+      '@openkit/channels':
+        specifier: workspace:*
+        version: link:../../packages/channels
       '@openkit/config-schema':
         specifier: workspace:*
         version: link:../../packages/config-schema
