@@ -12,6 +12,7 @@ import type { StorageResult } from '../storage/storage-owner.js';
 import type { NanoHostCalls } from './nanohost-calls.js';
 import { endedInSilence } from './nanohost-physical-connections.js';
 import { completeAdmittedTransportAllocation } from './nanohost-place.js';
+import { createRefusalLog } from './nanohost-refusal-log.js';
 import type {
   AllocateNanoHostRuntimeTargetConnectionGenerationInput,
   NanoHostRuntimeTargetRecord,
@@ -492,13 +493,7 @@ export function registerNanoHostTransportAdmissionRoutes({
   readonly sessionAuthority: NanoHostTransportSessionAuthority;
   readonly calls: NanoHostCalls;
 }): void {
-  // A refused Host calls again and again, so each reason is logged once until a Host is admitted.
-  const loggedRefusals = new Set<string>();
-  const logRefusal = (reason: string): void => {
-    if (loggedRefusals.has(reason)) return;
-    loggedRefusals.add(reason);
-    console.error(`nanohost_transport_admission_refused reason=${reason}`);
-  };
+  const refusals = createRefusalLog();
 
   app.post('/api/nanohost/transport/session/admit', async (c) => {
     if (nativeStorage?.state !== 'ready') {
@@ -516,7 +511,7 @@ export function registerNanoHostTransportAdmissionRoutes({
 
     const secret = readBearerSecret(c);
     if (!secret) {
-      logRefusal('missing_token');
+      refusals.refused('missing_token');
       return asApiError(
         'NanoHost transport Token required.',
         'nanohost_transport_admission_unauthorized',
@@ -541,7 +536,7 @@ export function registerNanoHostTransportAdmissionRoutes({
 
     const parsed = parseAdmitBody(body);
     if (!parsed.ok) {
-      logRefusal('invalid_request');
+      refusals.refused('invalid_request');
       return asInvalidRequestError(
         new Error(parsed.message),
         'nanohost_transport_admission_invalid_request'
@@ -569,7 +564,7 @@ export function registerNanoHostTransportAdmissionRoutes({
 
     if (!admitted.ok) {
       if (admitted.reason === 'storage_unavailable') return unavailableAdmission();
-      logRefusal(admitted.reason);
+      refusals.refused(admitted.reason);
       if (admitted.reason === 'nanohost_protocol_mismatch') {
         return asApiError(
           'NanoHost transport revision does not match NanoCore.',
@@ -607,7 +602,7 @@ export function registerNanoHostTransportAdmissionRoutes({
       );
     }
 
-    loggedRefusals.clear();
+    refusals.admitted();
     if (physicalConnection) {
       const connection = physicalConnection as Http2Session;
       calls.bind(connection, admitted.tokenId);

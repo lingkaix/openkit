@@ -123,7 +123,8 @@ fn an_image_pull_reports_its_result_after_a_failed_exchange() {
 
 async fn answer_a_worker_after_core_had_no_storage() {
     const POLL: &str = "/worker-control/harness/poll";
-    const REFUSED: usize = 3;
+    // The Host asks again after half a second, so this lasts about ten seconds.
+    const REFUSED: usize = 20;
 
     let root = FixtureRoot::new("open-request");
     let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);

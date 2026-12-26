@@ -1,6 +1,8 @@
 // openkit-test-platform: posix
+import { rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { disposeCores, fixtureRoot, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   activateImage,
@@ -13,6 +15,24 @@ import {
   startTask,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
+
+/** A module for each thread of Core: the storage thread works, and its answers wait while this file exists. */
+function lateStorageAnswers(file: string): string {
+  const module = `import { existsSync } from 'node:fs';
+import { parentPort, workerData } from 'node:worker_threads';
+if (parentPort && workerData?.dataRoot) {
+  const send = parentPort.postMessage.bind(parentPort);
+  const waiting = [];
+  const flush = () => {
+    if (existsSync(${JSON.stringify(file)})) return setTimeout(flush, 50);
+    for (const message of waiting.splice(0)) send(...message);
+  };
+  parentPort.postMessage = (...message) => {
+    if (waiting.push(message) === 1) flush();
+  };
+}`;
+  return `data:text/javascript,${encodeURIComponent(module)}`;
+}
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -104,6 +124,52 @@ describe('a prepared Worker image', () => {
     const task = await startTask(core, workspaceId, owner);
     expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
   }, 180_000);
+
+  it('keeps its one result when Core stored the exchange with it and answered too late', async () => {
+    // A-FLT-57, A-FLT-58
+    const { workspaceId, owner, administrator } = seed.team;
+    const slow = join(await fixtureRoot(), 'slow-disk');
+    const { core, host } = await openWorkers(seed, undefined, {
+      env: { NODE_OPTIONS: `--import=${lateStorageAnswers(slow)}` },
+    });
+    const { session } = administrator;
+    const imageJobs = () => host.reported.filter((report) => report === 'image succeeded').length;
+    await prepareImage(core, host, administrator);
+    const undisturbed = imageJobs();
+    host.answersImages = false;
+    const input = await preparationOfTheImage(core, administrator);
+    const accepted = ok(await core.call('worker-environment.prepare', input, session));
+    const turn = {
+      workspaceId: accepted.workspaceId,
+      threadId: input.administrationThreadId,
+      turnId: accepted.turnId,
+    };
+    await eventually('the attempt', async () => (host.openImages > 0 ? true : undefined), host);
+
+    // Core stores what the Host reports, and says 503 because it does not know that in time.
+    await writeFile(slow, '');
+    host.answersImages = true;
+    await expect.poll(() => host.unstoredExchanges, { timeout: 40_000 }).toBeGreaterThan(0);
+    await rm(slow);
+
+    const { state, result } = await eventually(
+      'the end of the preparation',
+      async () => {
+        const { preparation } = ok(await core.call('turn.read', turn, session));
+        return preparation && preparation.state !== 'pending' ? preparation : undefined;
+      },
+      host
+    );
+    expect(state).toBe('resolved');
+    // Core asked the Host for no image twice.
+    expect(imageJobs()).toBe(2 * undisturbed);
+    expect(core.output()).toMatch(
+      /nanohost_object_exchange_storage_unavailable \{[^}]*durationMs: 1[45]\d{3}/
+    );
+    ok(await activateImage(core, administrator, result));
+    const task = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+  }, 120_000);
 });
 
 describe('Worker software that Core does not work with', () => {

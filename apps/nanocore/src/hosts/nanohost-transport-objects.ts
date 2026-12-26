@@ -793,7 +793,23 @@ export function createNanoHostTransferStagers(input: {
   };
 }
 
-function projectObjectRouteError(error: unknown, outgoing?: Http2ServerResponse): Response {
+/** Tells why Core answers 503, and how long the Host waited for that answer. */
+function logStorageUnavailable(error: unknown, code: string, startedAt?: number): void {
+  try {
+    logRedactedErrorCause('nanohost_object_exchange_storage_unavailable', error, {
+      code,
+      ...(startedAt === undefined ? {} : { durationMs: Math.round(performance.now() - startedAt) }),
+    });
+  } catch {
+    // A cause log cannot replace the fixed result.
+  }
+}
+
+function projectObjectRouteError(
+  error: unknown,
+  outgoing?: Http2ServerResponse,
+  startedAt?: number
+): Response {
   if (outgoing && (outgoing.headersSent || outgoing.destroyed || outgoing.stream.closed)) {
     if (!outgoing.stream.closed && !outgoing.stream.destroyed) {
       outgoing.stream.close(http2Constants.NGHTTP2_INTERNAL_ERROR);
@@ -802,15 +818,7 @@ function projectObjectRouteError(error: unknown, outgoing?: Http2ServerResponse)
   }
   if (error instanceof NanoHostObjectExchangeError) {
     if (error.status === 503) {
-      try {
-        logRedactedErrorCause(
-          'nanohost_object_exchange_storage_unavailable',
-          error.cause ?? error,
-          { code: error.code }
-        );
-      } catch {
-        // A cause log cannot replace the fixed result.
-      }
+      logStorageUnavailable(error.cause ?? error, error.code, startedAt);
     }
     return asApiError(error.message, error.code, error.status);
   }
@@ -818,26 +826,14 @@ function projectObjectRouteError(error: unknown, outgoing?: Http2ServerResponse)
     return asApiError(error.message, error.code, error.status);
   }
   if (error instanceof WorkerImageSettlementDeferred) {
-    try {
-      logRedactedErrorCause('nanohost_object_exchange_storage_unavailable', error, {
-        code: 'nanohost_object_storage_unavailable',
-      });
-    } catch {
-      // A cause log cannot replace the fixed result.
-    }
+    logStorageUnavailable(error, 'nanohost_object_storage_unavailable', startedAt);
     return asApiError(error.message, 'nanohost_object_storage_unavailable', 503);
   }
   if (error instanceof WorkerImageSettlementConflict) {
     return asApiError(error.message, 'nanohost_image_settlement_conflict', 409);
   }
   if (error instanceof ControlStoreBusyError || error instanceof ControlStoreNoSpaceError) {
-    try {
-      logRedactedErrorCause('nanohost_object_exchange_storage_unavailable', error, {
-        code: 'nanohost_object_storage_unavailable',
-      });
-    } catch {
-      // A cause log cannot replace the fixed result.
-    }
+    logStorageUnavailable(error, 'nanohost_object_storage_unavailable', startedAt);
     return asApiError(
       'Core durable desired-object storage is unavailable.',
       'nanohost_object_storage_unavailable',
@@ -854,11 +850,7 @@ function projectObjectRouteError(error: unknown, outgoing?: Http2ServerResponse)
     const code =
       status === 503 ? 'nanohost_object_storage_unavailable' : 'nanohost_object_protocol_fault';
     if (status === 503) {
-      try {
-        logRedactedErrorCause('nanohost_object_exchange_storage_unavailable', error, { code });
-      } catch {
-        // A cause log cannot replace the fixed result.
-      }
+      logStorageUnavailable(error, code, startedAt);
     }
     return asApiError('NanoHost object storage refused the request.', code, status);
   }
@@ -920,6 +912,7 @@ export function registerNanoHostTransportObjectRoutes(input: {
 
   input.app.all('/api/nanohost/transport/objects/exchange', async (c) => {
     if (c.req.method !== 'POST') return c.body(null, 405, { allow: 'POST' });
+    const startedAt = performance.now();
     const outgoing = (c.env as { readonly outgoing?: Http2ServerResponse } | undefined)?.outgoing;
     try {
       requireNativeEffectResponse(c.env);
@@ -935,7 +928,7 @@ export function registerNanoHostTransportObjectRoutes(input: {
       const desired = await input.objectExchange.exchange(connection, new Uint8Array(bytes));
       return c.body(canonicalJsonText(desired), 200, { 'content-type': 'application/json' });
     } catch (error) {
-      return projectObjectRouteError(error, outgoing);
+      return projectObjectRouteError(error, outgoing, startedAt);
     }
   });
 
