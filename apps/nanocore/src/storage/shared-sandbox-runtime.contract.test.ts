@@ -2525,7 +2525,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     // 2. Park 4 incompatible Turns (member, different person from both A0 and B0) at V1 capacity
     //    wait. Because they are parked at V1, activePrepCount drops back below maxConcurrentPreps
     //    while all 4 stay counted in waitingTurns.
-    const parkedTasks: Array<{ readonly threadId: string; readonly turnId: string }> = [];
+    const parkedTasks: WorkerTask[] = [];
     for (let i = 0; i < 4; i += 1) {
       const parked = await startAgentTask(
         core,

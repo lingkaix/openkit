@@ -670,7 +670,7 @@ async function setupCapacityAndPressureRunner(options: {
           syncObject,
           syncAll,
           fetchImportBytes: async (objectId: string) => {
-            let captured = new Uint8Array(0);
+            let captured: Uint8Array = new Uint8Array(0);
             await exchange.fetchTransferImportBytes(
               physicalConnection,
               new Request('http://nanohost.local/transfer/import-bytes', {
@@ -682,7 +682,9 @@ async function setupCapacityAndPressureRunner(options: {
               async (stream, commit) => {
                 let wrote = false;
                 await commit(() => {
-                  captured = Uint8Array.from(stream.payload.body);
+                  if (stream.payload.body) {
+                    captured = Buffer.from(stream.payload.body);
+                  }
                   wrote = true;
                 });
                 return wrote;
@@ -2085,7 +2087,11 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
         slotCount: 2,
         inspectImageOverride: async ({ physicalEpoch, defaultResult }) => {
           inspectedEpochs.push(physicalEpoch);
-          if (secondEpoch !== null && physicalEpoch === secondEpoch) {
+          if (
+            secondEpoch !== null &&
+            physicalEpoch === secondEpoch &&
+            defaultResult.environmentDefaults
+          ) {
             return {
               ...defaultResult,
               environmentDefaults: {
@@ -2299,12 +2305,12 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
         expect(sandboxIdAfter).toBe(sandboxIdBefore);
         expect(bindingRevisionBefore).not.toBeNull();
         expect(bindingRevisionAfter).toBe(bindingRevisionBefore);
-        if (capturedOriginalBytes) {
-          expect(fetchedHostBytes).not.toBeNull();
-          expect(Buffer.from(fetchedHostBytes!).equals(Buffer.from(capturedOriginalBytes))).toBe(
-            true
-          );
-          expect(capturedOriginalBytes.some((b) => b !== 0)).toBe(true);
+        const originalBytes = capturedOriginalBytes as Uint8Array | null;
+        const hostBytes = fetchedHostBytes as Uint8Array | null;
+        if (originalBytes) {
+          expect(hostBytes).not.toBeNull();
+          expect(Buffer.from(hostBytes!).equals(Buffer.from(originalBytes))).toBe(true);
+          expect(originalBytes.some((b: number) => b !== 0)).toBe(true);
         }
         started.finish('completed');
         await expect
@@ -2355,8 +2361,10 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
               sha256: `sha256:${sha256Hex('0123456789abcdef')}`,
             },
             importPayload: {
-              body: new TextEncoder().encode('0123456789abcdef'),
-              contentType: 'application/octet-stream',
+              entryKind: 'file',
+              byteLength: 16,
+              sha256: `sha256:${sha256Hex('0123456789abcdef')}`,
+              body: Buffer.from('0123456789abcdef', 'utf8'),
             },
             deliveryDeadlineUnixMs: Date.now() + 10_000,
             signal: cancelCtrl.signal,
