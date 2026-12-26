@@ -37,7 +37,7 @@ export function ask<T>(
     const fail = () => {
       // Order cancellation before the caller's next command. The reply port can close later.
       if (message.op === 'request')
-        target.postMessage({ op: 'cancel', id: message.id } satisfies Cancel);
+        target.postMessage({ op: 'cancel', id: message.id } satisfies Cancel, []);
       finish(null);
     };
     const timer = setTimeout(fail, timeout);
