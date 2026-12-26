@@ -20,7 +20,7 @@
     "X": "pre-reset durable execution and control store owner"
   },
   "nanoHostPhysicalAddress": {
-    "owner": "apps/nanohost/src/openshell_address.rs",
+    "owner": "apps/nanohost/src/contract/openshell_address.rs",
     "scope": "One private gateway and its default provider workspace per physical Epoch. The Core-issued canonical lowercase sbxi_ UUIDv7 is the only Sandbox identity.",
     "sandboxNameV1": "nh- plus unpadded lowercase RFC 4648 base32 of the first 10 SHA-256 bytes over ASCII openkit/openshell-sandbox-name/v1, one NUL byte and all 41 ASCII bytes of the incarnation.",
     "labels": {
@@ -40,7 +40,7 @@
       "collision": "Force sbxi_019af584-1234-7abc-8123-456789abcdee to the same name as v1. Refuse both orders in overlapping scope, including a stopped predecessor. Issue zero provider calls.",
       "upgrade": "Install v0.2.0 on a fresh root. Reject prerelease locator and package-binding identities. Read the frozen v1 vector unchanged. Reject mappingVersion 2 even on another actionable row in scope. Refuse a missing label or either label from a successor. Never fall back to name lookup."
     },
-    "fixtureSources": "apps/nanohost/src/openshell_address.rs tests"
+    "fixtureSources": "apps/nanohost/src/contract/openshell_address.rs tests"
   },
   "sqliteAuthorityFamilies": [
     {
@@ -70,7 +70,7 @@
       "class": "canonical ordered product history",
       "versionMarkerOrIdentity": "Descriptor schema_version 1; Item/event body schemaVersion 1; closed representation tag; J(scope)",
       "readerBoundary": "C/runtime/history-records.ts checks the marker before C/storage/retained-work-items-v1.ts and C/storage/retained-work-events-v1.ts decode the body. The Item of an instruction (user-message) may keep three private members beside its public content: steerDelivery, the command that carried it, whose digest covers the text with the mark of its submission as the Worker gets it; steerDisposition, the one answer to the person; and steerReport, what the Worker reported, with the SHA-256 of the report and with isLate when it came after that answer. An Item without steerReport proves no report. A stored Knowledge maintenance outcome on a Status Item may carry optional `versionNumber`; absent means the result predates Proposal versions, never version 1.",
-      "fixtureSources": "P/conformance/{item,event-envelope}.json",
+      "fixtureSources": "P/conformance/item.json; P/conformance/event-envelope.json",
       "gapOrLimit": "JSONL logs are not current authority. Wire examples do not replace stored-body or cross-release fixtures."
     },
     {
@@ -170,7 +170,7 @@
       "class": "retained evidence",
       "versionMarkerOrIdentity": "Ordinary Audit requires schema_version 1 in J(core) single `0000_baseline` (including nullable `supply_publication_json` with version 1 and nullable `delegated_by_json`); boot and Vault Audit retain their separate marker boundaries",
       "readerBoundary": "C/policy/retained-records-v1.ts checks ordinary Audit before decoding; notebook, mediated, and Supply publication v1 semantics stay closed. Containment Audit records use system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}` and action `security.containment`",
-      "fixtureSources": "C/bootstrap/audit.test.ts; C/knowledge/notebook-audit.test.ts; C/storage/supply-storage.contract.test.ts",
+      "fixtureSources": "C/bootstrap/audit.test.ts; C/policy/retained-records-v1.test.ts; C/storage/supply-storage.contract.test.ts",
       "gapOrLimit": "Ordinary Audit markers do not qualify the separate boot/Vault Audit families or a release pair."
     },
     {
@@ -400,7 +400,7 @@
       "class": "retained attributable evidence",
       "versionMarkerOrIdentity": "J(user) single `0000_baseline` (including nullable `delegated_by_json`); required schema_version 1",
       "readerBoundary": "C/audit-events.ts and C/policy/retained-records-v1.ts check the frozen Audit marker before decoding, then User scope, optional delegatedBy (read by column name; damaged values fail closed; absent never backfilled), and notebook semantics",
-      "fixtureSources": "C/knowledge/notebook-audit.test.ts",
+      "fixtureSources": "C/policy/retained-records-v1.test.ts; C/storage/user-memory-service.test.ts; C/storage/user-memory-decision.contract.test.ts",
       "gapOrLimit": "Actual User-store reopen checks do not qualify a release pair."
     },
     {
@@ -420,7 +420,7 @@
       "class": "canonical decisions and evidence",
       "versionMarkerOrIdentity": "J(workspace) single `0000_baseline` (including nullable `supply_publication_json` with version 1 and nullable `delegated_by_json`); Audit and PermissionDecision require schema_version 1 (including atomic artifact.publish events with category artifact, resource artifact:<artifactId>, and resourceRevision equal to accepted_version_id written in acceptArtifactVersion); Vault use retains its own boundary",
       "readerBoundary": "C/policy/retained-records-v1.ts checks frozen Audit/decision records before decoding (reading delegated_by_json by column name and failing closed on damaged values without backfilling); C/audit-events.ts omits delegated_by_json when absent; C/storage/artifacts/artifact-version-records.ts writes artifact.publish in the same transaction as artifact_version_heads; C/storage/vault-native-codecs.ts retains its own validator",
-      "fixtureSources": "C/knowledge/notebook-audit.test.ts; C/storage/supply-storage.contract.test.ts; C/storage/artifact-publish-audit.contract.test.ts; C/storage/delegation-chain-pre-update.contract.test.ts",
+      "fixtureSources": "C/policy/retained-records-v1.test.ts; C/storage/retained-notebook-revisions-readback.contract.test.ts; C/storage/supply-storage.contract.test.ts; C/storage/artifact-publish-audit.contract.test.ts; C/storage/delegation-chain-pre-update.contract.test.ts",
       "gapOrLimit": "Same-format scope and coherence checks have no qualified historical reader pair. Artifact versions accepted before artifact.publish landed have no back-filled event and remain readable without one. Workspace Sync Review backing records in staged_workspace_reviews emit workspace.review.stage rather than artifact.publish (A-EVD-6)."
     },
     {
@@ -490,7 +490,7 @@
       "class": "canonical content graph",
       "versionMarkerOrIdentity": "J(workspace); revision identity and content digest",
       "readerBoundary": "C/workspace-materials.ts validates SQL-owned immutable text, graph and lineage; no common envelope",
-      "fixtureSources": "C/workspace-materials.test.ts",
+      "fixtureSources": "C/storage/workspace-materials-storage.test.ts",
       "gapOrLimit": "Revision identity is not a family format version."
     },
     {
@@ -510,7 +510,7 @@
       "class": "canonical attributable judgement on an exact target",
       "versionMarkerOrIdentity": "schemaVersion 1 per judgement",
       "readerBoundary": "packages/app-api-schemas/src/evaluation-judgement-operations.ts defines the closed kinds, targets and choices; C/evaluation/evaluation-storage.ts validates them. Owner-local readers ignore descriptive additions and writers retain existing raw history",
-      "fixtureSources": "API/evaluation.test.ts; C/material-range-corrections.test.ts",
+      "fixtureSources": "API/evaluation.test.ts; C/storage/evaluation.contract.test.ts",
       "gapOrLimit": "No independent generic judgement store or qualified release-pair fixture."
     },
     {
