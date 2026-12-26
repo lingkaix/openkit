@@ -2486,4 +2486,129 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
     expect(host.failure).toBeUndefined();
   }, 240_000);
+
+  it('dispatches compatible shared-Sandbox joins past V1-parked Turns while keeping all unplaced Turns inside the server wait limit', async () => {
+    const { workspaceId, owner, administrator, member } = seed.team;
+    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+    const ctrl = makeControlledWorker(host);
+
+    // 1. Occupy both Host slots with two distinct shareable Sandboxes: A0 (owner session) and
+    //    B0 (owner access token — incompatible credential with A0 and member).
+    const issued = ok(
+      await core.call(
+        'token.create',
+        {
+          scope: 'workspace',
+          workspaceIds: [workspaceId],
+          ownerUserId: owner.userId,
+          expiresAt: '2999-01-01T00:00:00.000Z',
+        },
+        administrator.session
+      )
+    ) as { readonly token: string };
+    const ownerTokenCaller = { authorization: `Bearer ${issued.token}` };
+
+    const taskA0 = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT, 'Hold A0.');
+    const turnA0 = await workerTurn(host, taskA0);
+    const sbxA0 = String(turnA0.place.spec.sandboxId);
+
+    const taskB0 = await startAgentTask(
+      core,
+      workspaceId,
+      ownerTokenCaller,
+      WORKER_AGENT,
+      'Hold B0.'
+    );
+    const turnB0 = await workerTurn(host, taskB0);
+    expect(String(turnB0.place.spec.sandboxId)).not.toBe(sbxA0);
+
+    // 2. Park 4 incompatible Turns (member, different person from both A0 and B0) at V1 capacity
+    //    wait. Because they are parked at V1, activePrepCount drops back below maxConcurrentPreps
+    //    while all 4 stay counted in waitingTurns.
+    const parkedTasks: Array<{ readonly threadId: string; readonly turnId: string }> = [];
+    for (let i = 0; i < 4; i += 1) {
+      const parked = await startAgentTask(
+        core,
+        workspaceId,
+        member.session,
+        WORKER_AGENT,
+        `Parked member Turn ${i + 1}.`
+      );
+      parkedTasks.push(parked);
+    }
+    for (const parked of parkedTasks) {
+      await expect
+        .poll(async () => {
+          const read = await readTask(core, parked, member);
+          return (read as { readonly startWait?: { readonly reason?: string } }).startWait?.reason;
+        }, PATIENCE)
+        .toBe('host_places_in_use');
+    }
+
+    // 3. Enqueue compatible Turn A1 (same owner as A0): MUST join A0 and complete BEFORE A0, B0,
+    //    or any of the 4 V1-parked Turns end!
+    const taskA1 = await startAgentTask(
+      core,
+      workspaceId,
+      owner.session,
+      PI_AGENT,
+      'Join A0 past four V1-parked Turns.'
+    );
+    const turnA1 = await workerTurn(host, taskA1);
+    expect(String(turnA1.place.spec.sandboxId)).toBe(sbxA0);
+    ctrl.finish(taskA1.turnId);
+    expect((await endOfTask(core, host, taskA1, owner)).status).toBe('completed');
+
+    // 4. Fill remaining server-wide wait slots up to 20 total waiting Turns (4 parked at V1 + 16
+    //    more incompatible member Turns = 20), then assert the 21st Turn is refused 409
+    //    `scheduler_queue_full` (proving V1-parked Turns never escape the server wait cap).
+    for (let i = 4; i < 20; i += 1) {
+      const parked = await startAgentTask(
+        core,
+        workspaceId,
+        member.session,
+        WORKER_AGENT,
+        `Parked member Turn ${i + 1}.`
+      );
+      parkedTasks.push(parked);
+    }
+    const thread21Id = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Work 21', visibility: 'workspace' },
+        member.session
+      )
+    ).id as string;
+    const refused21st = await core.call(
+      'task.start',
+      {
+        workspaceId,
+        threadId: thread21Id,
+        agentId: WORKER_AGENT,
+        input: '21st Turn must be refused scheduler_queue_full.',
+      },
+      member.session,
+      randomUUID()
+    );
+    expect(refused21st.status).toBe(409);
+    expect((refused21st.body as { readonly code?: string }).code).toBe('scheduler_queue_full');
+
+    // 5. Interrupt all 20 waiting Turns and finish A0 + B0 -> 0 open Sandboxes.
+    for (const parked of parkedTasks) {
+      await core.call(
+        'turn.interrupt',
+        { workspaceId, threadId: parked.threadId, turnId: parked.turnId },
+        member.session,
+        randomUUID()
+      );
+    }
+    ctrl.finish(taskA0.turnId);
+    ctrl.finish(taskB0.turnId);
+    expect((await endOfTask(core, host, taskA0, owner)).status).toBe('completed');
+    expect((await endOfTask(core, host, taskB0, owner)).status).toBe('completed');
+    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    expect(host.failure).toBeUndefined();
+    await host.disconnect();
+    await core.stop();
+  }, 240_000);
 });

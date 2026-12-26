@@ -32,7 +32,7 @@ import {
 import {
   createNanoHostObjectExchange,
   type NanoHostObjectExchange,
-  type NanoHostObjectExchangeError,
+  NanoHostObjectExchangeError,
   waitableCapacityRefusalKind,
 } from '../hosts/nanohost-object-exchange.js';
 import { OperationError } from '../operation-error.js';
@@ -140,8 +140,28 @@ async function setupCapacityAndPressureRunner(options: {
     readonly operation: string;
     readonly seedRemovingObjects: (count: number) => Promise<string[]>;
   }) => Promise<void>;
-  readonly onAfterInspectImage?: (input: { readonly callIndex: number }) => Promise<void>;
+  readonly inspectImageOverride?: (input: {
+    readonly callIndex: number;
+    readonly physicalEpoch: string;
+    readonly defaultResult: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>;
+  }) => Promise<Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>>;
+  readonly onAfterInspectImage?: (input: {
+    readonly callIndex: number;
+    readonly physicalEpoch: string;
+    readonly replaceHostEpoch: () => Promise<string>;
+  }) => Promise<void>;
   readonly inspectStorage?: WorkerEnvironmentRuntimeEffects['inspectStorage'];
+  readonly onReferenceImport?: (input: {
+    readonly req: Parameters<NanoHostObjectExchange['runTransferObject']>[0];
+    readonly exchange: NanoHostObjectExchange;
+    readonly syncObject: (status: HostObjectStatus) => Promise<void>;
+    readonly syncAll: () => Promise<void>;
+    readonly fetchImportBytes: (objectId: string) => Promise<Uint8Array>;
+    readonly seedLargeRemovingObjects: (count: number, padBytes: number) => Promise<string[]>;
+    readonly forgetObjects: (objectIds: readonly string[]) => Promise<void>;
+    readonly dataRoot: string;
+    readonly targetId: string;
+  }) => Promise<Record<string, unknown>>;
   readonly mutateStartSandboxSpec?: (spec: HostSandboxObjectSpec) => HostSandboxObjectSpec;
   readonly onBeforeStartSandbox?: (input: {
     readonly spec: HostSandboxObjectSpec;
@@ -187,8 +207,8 @@ async function setupCapacityAndPressureRunner(options: {
     deploymentId: target.deploymentId,
     observedAt: now,
   });
-  const connectionGeneration = target.connectionGeneration + 1;
-  const physicalEpoch = allocateEntityId('hepoch');
+  let connectionGeneration = target.connectionGeneration + 1;
+  let physicalEpoch = allocateEntityId('hepoch');
   const receiptStoreId = target.receiptStoreId ?? STORE_ID;
   await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
     kind: 'ready',
@@ -207,8 +227,8 @@ async function setupCapacityAndPressureRunner(options: {
   });
 
   const shutdown = new AbortController();
-  const leaseLoss = new AbortController();
-  const readiness = {
+  let leaseLoss = new AbortController();
+  let readiness = {
     targetId: target.targetId,
     identityId: target.identityId,
     deploymentId: target.deploymentId,
@@ -222,7 +242,7 @@ async function setupCapacityAndPressureRunner(options: {
     supportedFeatures: [],
   };
 
-  const pinnedReady = {
+  let pinnedReady = {
     deploymentId: target.deploymentId,
     identityId: target.identityId,
     targetId: target.targetId,
@@ -236,7 +256,7 @@ async function setupCapacityAndPressureRunner(options: {
     now: () => new Date().toISOString(),
     requireExchangeReadiness: () => readiness,
     readCurrentReadiness: () => readiness,
-    readHostLease: () => ({ physicalEpoch, loss: leaseLoss.signal }),
+    readHostLease: () => ({ physicalEpoch: readiness.physicalEpoch, loss: leaseLoss.signal }),
     readFallbackTargetId: () => target.targetId,
     readNativeStorage: () => undefined,
     readCoreDb: () => ({ dataRoot }),
@@ -245,7 +265,7 @@ async function setupCapacityAndPressureRunner(options: {
     settlePreparedImage: async () => {},
   });
 
-  const physicalConnection = {};
+  let physicalConnection = {};
   let hostSyncSeq = 0;
   let hostAppliedRevision = 0;
   const hostStatuses = new Map<string, HostObjectStatus>();
@@ -262,8 +282,8 @@ async function setupCapacityAndPressureRunner(options: {
           JSON.stringify({
             schemaVersion: 1,
             session: {
-              physicalEpoch,
-              connectionGeneration,
+              physicalEpoch: readiness.physicalEpoch,
+              connectionGeneration: readiness.connectionGeneration,
               receiptStoreId,
             },
             seq: hostSyncSeq,
@@ -298,6 +318,57 @@ async function setupCapacityAndPressureRunner(options: {
     runSyncStep(() => {
       hostStatuses.set(status.id, status);
     });
+
+  const replaceHostEpoch = async (): Promise<string> => {
+    const prevLoss = leaseLoss;
+    leaseLoss = new AbortController();
+    prevLoss.abort();
+    connectionGeneration += 1;
+    physicalEpoch = allocateEntityId('hepoch');
+    const replacedAt = new Date().toISOString();
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: target.targetId,
+      identityId: target.identityId,
+      deploymentId: target.deploymentId,
+      observedAt: replacedAt,
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: target.targetId,
+      identityId: target.identityId,
+      deploymentId: target.deploymentId,
+      connectionGeneration,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch,
+      receiptStoreId,
+      hostSequence: 1,
+      observedAt: replacedAt,
+      slotCount: options.slotCount,
+    });
+    readiness = {
+      ...readiness,
+      physicalEpoch,
+      connectionGeneration,
+      connectionId: `conn_${connectionGeneration}`,
+      readySince: replacedAt,
+    };
+    pinnedReady = {
+      ...pinnedReady,
+      physicalEpoch,
+      connectionGeneration,
+      connectionId: readiness.connectionId,
+    };
+    physicalConnection = {};
+    hostSyncSeq = 0;
+    hostAppliedRevision = 0;
+    hostStatuses.clear();
+    forgetReceivedIds.clear();
+    await syncAll();
+    return physicalEpoch;
+  };
 
   // Complete initial empty sync so `waitForSessionReady` resolves cleanly.
   await syncAll();
@@ -592,6 +663,39 @@ async function setupCapacityAndPressureRunner(options: {
         }
         return { outcome: 'no_new_head', unstable: false };
       }
+      if (req.operation === 'reference.import' && options.onReferenceImport) {
+        return options.onReferenceImport({
+          req,
+          exchange,
+          syncObject,
+          syncAll,
+          fetchImportBytes: async (objectId: string) => {
+            let captured = new Uint8Array(0);
+            await exchange.fetchTransferImportBytes(
+              physicalConnection,
+              new Request('http://nanohost.local/transfer/import-bytes', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ objectId }),
+              }),
+              () => {},
+              async (stream, commit) => {
+                let wrote = false;
+                await commit(() => {
+                  captured = Uint8Array.from(stream.payload.body);
+                  wrote = true;
+                });
+                return wrote;
+              }
+            );
+            return captured;
+          },
+          seedLargeRemovingObjects,
+          forgetObjects,
+          dataRoot,
+          targetId: target.targetId,
+        });
+      }
       return { ok: true };
     },
     stopSandboxObject: async (req) => {
@@ -677,9 +781,21 @@ async function setupCapacityAndPressureRunner(options: {
       inspectImage: async (input) => {
         const callIndex = inspectImageCalls;
         inspectImageCalls += 1;
-        const result = await baseInspectImage(input);
+        const currentEpoch = readiness.physicalEpoch;
+        const defaultResult = await baseInspectImage(input);
+        const result = options.inspectImageOverride
+          ? await options.inspectImageOverride({
+              callIndex,
+              physicalEpoch: currentEpoch,
+              defaultResult,
+            })
+          : defaultResult;
         if (options.onAfterInspectImage) {
-          await options.onAfterInspectImage({ callIndex });
+          await options.onAfterInspectImage({
+            callIndex,
+            physicalEpoch: currentEpoch,
+            replaceHostEpoch,
+          });
         }
         return result;
       },
@@ -999,6 +1115,7 @@ async function setupCapacityAndPressureRunner(options: {
     forgetSettledImages,
     syncAll,
     syncObject,
+    replaceHostEpoch,
     close: async () => {
       shutdown.abort();
       leaseLoss.abort();
@@ -1937,4 +2054,409 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
       }
     }
   }, 90_000);
+
+  it('re-inspects and re-confirms image layout on a replacement Host Epoch before the first V1 reservation while caching unchanged Epochs', async () => {
+    // 1. Control: unchanged Epoch inspects once and completes cleanly.
+    {
+      const ctx = await setupCapacityAndPressureRunner({ slotCount: 2 });
+      try {
+        const turn = await ctx.enqueueTurn('Unchanged Epoch inspects once');
+        const started = await ctx.waitForStart(turn.turnId);
+        expect(ctx.getInspectImageCalls()).toBe(1);
+        started.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+      } finally {
+        await ctx.close();
+      }
+    }
+
+    // 2. Host Epoch replaced right after Step 4 (E1 inspection) and BEFORE Step 5b's first V1
+    //    reservation, with mismatching defaultsDigest on E2: must inspect E2, fail with
+    //    `worker_image_mismatch`, and leave the selected storage binding and revision untouched.
+    {
+      const inspectedEpochs: string[] = [];
+      let secondEpoch: string | null = null;
+      const ctx = await setupCapacityAndPressureRunner({
+        slotCount: 2,
+        inspectImageOverride: async ({ physicalEpoch, defaultResult }) => {
+          inspectedEpochs.push(physicalEpoch);
+          if (secondEpoch !== null && physicalEpoch === secondEpoch) {
+            return {
+              ...defaultResult,
+              environmentDefaults: {
+                ...defaultResult.environmentDefaults,
+                defaultsDigest: `sha256:${'f'.repeat(64)}`,
+              },
+            };
+          }
+          return defaultResult;
+        },
+        onAfterInspectImage: async ({ callIndex, replaceHostEpoch }) => {
+          // Call 0 is the seed Turn on E1; call 1 is Turn 2's Step 4 on E1 -> replace to E2
+          // right before Step 5b's first reservation.
+          if (callIndex === 1) {
+            secondEpoch = await replaceHostEpoch();
+          }
+        },
+      });
+      try {
+        const seedTurn = await ctx.enqueueTurn('Seed reusable Volume before Epoch change');
+        const startedSeed = await ctx.waitForStart(seedTurn.turnId);
+        startedSeed.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, seedTurn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+        const [volume] = await listWorkerStorageBindingsOffMain(
+          ctx.dataRoot,
+          seed.team.workspaceId
+        );
+        expect(volume).toBeDefined();
+        const revisionBefore = volume!.revision;
+        const createsBefore = ctx.createCalls.length;
+
+        const turn2 = await ctx.enqueueTurn('Replaced Epoch before first V1 fails mismatch', {
+          storageChoice: {
+            kind: 'selected',
+            storageRef: volume!.storageRef,
+            expectedRevision: revisionBefore,
+            purpose: 'work',
+          },
+        });
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turn2.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('failed');
+        const meta = await getTurnMetadata(ctx.scope, turn2.turnId);
+        expect(meta?.error?.code).toBe('worker_image_mismatch');
+        expect(secondEpoch).not.toBeNull();
+        expect(inspectedEpochs).toEqual([ctx.physicalEpoch, ctx.physicalEpoch, secondEpoch!]);
+        expect(ctx.createCalls).toHaveLength(createsBefore);
+        expect(await listOpenExecutionSandboxesOffMain(ctx.dataRoot)).toHaveLength(0);
+
+        // Selected Volume binding and revision remain completely untouched (zero V1 write on E2).
+        const [volumeAfter] = await listWorkerStorageBindingsOffMain(
+          ctx.dataRoot,
+          seed.team.workspaceId
+        );
+        expect(volumeAfter?.revision).toBe(revisionBefore);
+        expect(volumeAfter?.state).toBe('idle');
+      } finally {
+        await ctx.close();
+      }
+    }
+  }, 120_000);
+
+  it('waits pre-commit inside runTransferObject on aggregate snapshot_bytes shortage, preserves payload bytes, cancels promptly, and keeps overlarge transfers terminal', async () => {
+    const computePadForFreeBytes = async (
+      dataRoot: string,
+      targetId: string,
+      freeBytes: number
+    ): Promise<number> => {
+      const currentSet = await readNanoHostDesiredSetOffMain(dataRoot, targetId);
+      const probeId = allocateEntityId('sbxi');
+      const probeObjects = [
+        ...currentSet.objects,
+        {
+          id: probeId,
+          kind: 'sandbox' as const,
+          want: 'absent' as const,
+          spec: {
+            ...((currentSet.objects[0] as { spec: Record<string, unknown> }).spec ?? {}),
+            incarnationId: probeId,
+            sandboxId: probeId,
+            policyIntent: { pad: 'p' },
+          },
+        },
+      ];
+      const baseBytes = Buffer.byteLength(
+        canonicalJsonText({
+          schemaVersion: 1,
+          session: {
+            physicalEpoch: 'hepoch_00000000-0000-7000-8000-000000000000',
+            connectionGeneration: 9007199254740991,
+          },
+          revision: 9007199254740991,
+          objects: probeObjects,
+        }),
+        'utf8'
+      );
+      return Math.max(1, 1_048_576 - baseBytes - freeBytes);
+    };
+
+    const runRealImportCase = async (freeBytes: number, forgetDelayMs: number | null) => {
+      let handledFirstImport = false;
+      let capturedOriginalBytes: Uint8Array | null = null;
+      let fetchedHostBytes: Uint8Array | null = null;
+      let bindingRevisionBefore: number | null = null;
+      let bindingRevisionAfter: number | null = null;
+      let sandboxIdBefore: string | null = null;
+      let sandboxIdAfter: string | null = null;
+      let stopCallsAtImportEnd = -1;
+
+      const ctx = await setupCapacityAndPressureRunner({
+        slotCount: 2,
+        onReferenceImport: async ({
+          req,
+          exchange,
+          syncObject,
+          syncAll,
+          fetchImportBytes,
+          seedLargeRemovingObjects,
+          forgetObjects,
+          dataRoot,
+          targetId,
+        }) => {
+          if (handledFirstImport) {
+            return { ok: true };
+          }
+          handledFirstImport = true;
+          capturedOriginalBytes = req.importPayload?.body
+            ? Uint8Array.from(req.importPayload.body)
+            : null;
+          const [bindingBefore] = await listWorkerStorageBindingsOffMain(
+            dataRoot,
+            seed.team.workspaceId
+          );
+          bindingRevisionBefore = bindingBefore?.revision ?? null;
+          const openBefore = await listOpenExecutionSandboxesOffMain(dataRoot);
+          sandboxIdBefore = openBefore[0]?.sandboxRuntimeId ?? null;
+
+          // Seed 6 large removing objects + 7th object leaving exact `freeBytes` in the 1 MiB snapshot.
+          const largeSix = await seedLargeRemovingObjects(6, 165_000);
+          const pad7 = await computePadForFreeBytes(dataRoot, targetId, freeBytes);
+          const seventh = await seedLargeRemovingObjects(1, pad7);
+          const allLarge = [...largeSix, ...seventh];
+
+          // Arrange independent forget BEFORE awaiting runTransferObject so the test exercises
+          // the real pre-commit admission wait without relying on catching an error.
+          let forgetTimer: ReturnType<typeof setTimeout> | undefined;
+          if (forgetDelayMs !== null) {
+            forgetTimer = setTimeout(() => {
+              void forgetObjects(allLarge.slice(0, 1)).catch(() => {});
+            }, forgetDelayMs);
+          }
+
+          // Simulate the Host observing the admitted transfer object, streaming its import payload,
+          // and reporting succeeded once Core admits it into the desired set.
+          let settled = false;
+          const hostWorker = (async () => {
+            for (let i = 0; i < 200 && !settled; i += 1) {
+              const rec = await exchange.readTransferObjectStatus(req.objectId, targetId);
+              if (rec) {
+                await syncAll();
+                if (req.importPayload) {
+                  fetchedHostBytes = await fetchImportBytes(req.objectId);
+                }
+                await syncObject({
+                  id: req.objectId,
+                  kind: 'transfer',
+                  phase: 'succeeded',
+                  attempt: 1,
+                  result: { ok: true },
+                });
+                return;
+              }
+              await new Promise((r) => setTimeout(r, 20));
+            }
+          })();
+
+          try {
+            const result = await exchange.runTransferObject(req);
+            settled = true;
+            await hostWorker;
+            const [bindingAfter] = await listWorkerStorageBindingsOffMain(
+              dataRoot,
+              seed.team.workspaceId
+            );
+            bindingRevisionAfter = bindingAfter?.revision ?? null;
+            const openAfter = await listOpenExecutionSandboxesOffMain(dataRoot);
+            sandboxIdAfter = openAfter[0]?.sandboxRuntimeId ?? null;
+            stopCallsAtImportEnd = ctx.stopCalls.length;
+            return result;
+          } finally {
+            settled = true;
+            if (forgetTimer !== undefined) clearTimeout(forgetTimer);
+          }
+        },
+      });
+      try {
+        const turn = await ctx.enqueueTurn(`Real reference.import freeBytes=${freeBytes}`);
+        const started = await ctx.waitForStart(turn.turnId);
+        expect(handledFirstImport).toBe(true);
+        expect(ctx.createCalls).toHaveLength(1);
+        expect(stopCallsAtImportEnd).toBe(0);
+        expect(sandboxIdBefore).not.toBeNull();
+        expect(sandboxIdAfter).toBe(sandboxIdBefore);
+        expect(bindingRevisionBefore).not.toBeNull();
+        expect(bindingRevisionAfter).toBe(bindingRevisionBefore);
+        if (capturedOriginalBytes) {
+          expect(fetchedHostBytes).not.toBeNull();
+          expect(Buffer.from(fetchedHostBytes!).equals(Buffer.from(capturedOriginalBytes))).toBe(
+            true
+          );
+          expect(capturedOriginalBytes.some((b) => b !== 0)).toBe(true);
+        }
+        started.finish('completed');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
+            timeout: 15_000,
+            interval: 50,
+          })
+          .toBe('completed');
+      } finally {
+        await ctx.close();
+      }
+    };
+
+    // 1. Control (2,048 free bytes): admits immediately and completes cleanly.
+    await runRealImportCase(2_048, null);
+
+    // 2. Shortage (120 free bytes) with independent forget at 400 ms: waits pre-commit on the
+    //    same Turn, attempt, Sandbox, binding revision, and untouched payload bytes, then finishes.
+    await runRealImportCase(120, 400);
+
+    // 3. Cancellation during pre-commit transfer byte wait + 4. Single overlarge transfer object (413).
+    {
+      const ctx = await setupCapacityAndPressureRunner({ slotCount: 2 });
+      try {
+        const largeSix = await ctx.seedLargeRemovingObjects(6, 165_000);
+        const pad7 = await computePadForFreeBytes(ctx.dataRoot, ctx.targetId, 120);
+        const seventh = await ctx.seedLargeRemovingObjects(1, pad7);
+        const allLarge = [...largeSix, ...seventh];
+
+        const cancelCtrl = new AbortController();
+        const cancelTimer = setTimeout(() => cancelCtrl.abort(new Error('cancelled-by-test')), 200);
+        const cancelObjectId = sha256Hex(`transfer-cancel-${randomUUID()}`);
+        const cancelStartedAt = Date.now();
+        let cancelError: unknown;
+        try {
+          await ctx.exchange.runTransferObject({
+            objectId: cancelObjectId,
+            operation: 'reference.import',
+            spec: {
+              operation: 'import',
+              incarnationId: allocateEntityId('sbxi'),
+              sandboxId: allocateEntityId('sbxi'),
+              attachmentGeneration: 1,
+              slot: 'context',
+              relativePath: 'cancel-check.txt',
+              entryKind: 'file',
+              byteLength: 16,
+              sha256: `sha256:${sha256Hex('0123456789abcdef')}`,
+            },
+            importPayload: {
+              body: new TextEncoder().encode('0123456789abcdef'),
+              contentType: 'application/octet-stream',
+            },
+            deliveryDeadlineUnixMs: Date.now() + 10_000,
+            signal: cancelCtrl.signal,
+          });
+        } catch (error) {
+          cancelError = error;
+        } finally {
+          clearTimeout(cancelTimer);
+        }
+        expect(Date.now() - cancelStartedAt).toBeLessThan(2_000);
+        expect(cancelError).toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+        expect(waitableCapacityRefusalKind(cancelError)).toBe('snapshot_bytes');
+        expect(
+          await ctx.exchange.readTransferObjectStatus(cancelObjectId, ctx.targetId)
+        ).toBeNull();
+
+        // Free all removing objects, then submit one single overlarge transfer object (> 1 MiB) -> 413 terminal!
+        await ctx.forgetObjects(allLarge);
+        const hugeObjectId = sha256Hex(`transfer-huge-${randomUUID()}`);
+        const hugeStartedAt = Date.now();
+        let hugeError: unknown;
+        try {
+          await ctx.exchange.runTransferObject({
+            objectId: hugeObjectId,
+            operation: 'workspace.collect',
+            spec: {
+              operation: 'collect',
+              incarnationId: allocateEntityId('sbxi'),
+              sandboxId: allocateEntityId('sbxi'),
+              mode: 'capture',
+              storageRef: allocateEntityId('wst'),
+              scopeDigest: `sha256:${'a'.repeat(64)}`,
+              attachmentGeneration: 1,
+              workSlot: 'work',
+              collectionId: `col_${randomUUID()}`,
+              acceptedBase: {
+                a: 'z'.repeat(360_000),
+                b: 'z'.repeat(360_000),
+                c: 'z'.repeat(360_000),
+              },
+              lastCaptured: null,
+              hasCredentialChecks: false,
+              attemptNonce: allocateEntityId('attempt'),
+            },
+            deliveryDeadlineUnixMs: Date.now() + 10_000,
+          });
+        } catch (error) {
+          hugeError = error;
+        }
+        expect(Date.now() - hugeStartedAt).toBeLessThan(2_000);
+        expect(hugeError).toBeInstanceOf(NanoHostObjectExchangeError);
+        expect(waitableCapacityRefusalKind(hugeError)).toBeNull();
+        expect((hugeError as NanoHostObjectExchangeError).status).toBe(413);
+        expect((hugeError as NanoHostObjectExchangeError).code).toBe(
+          'nanohost_object_payload_too_large'
+        );
+        expect(await ctx.exchange.readTransferObjectStatus(hugeObjectId, ctx.targetId)).toBeNull();
+      } finally {
+        await ctx.close();
+      }
+    }
+  }, 150_000);
+
+  it('counts V1-parked Turns and scheduled Automation Turns together inside the 20-Turn server wait limit', async () => {
+    const ctx = await setupCapacityAndPressureRunner({
+      slotCount: 2,
+      useRealInspectImage: true,
+    });
+    try {
+      await ctx.seedRemovingObjects(
+        NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS - NANOHOST_OBJECTS_PER_SANDBOX_BUDGET
+      );
+      const userTurns: Array<{ readonly threadId: string; readonly turnId: string }> = [];
+      for (let i = 0; i < 19; i += 1) {
+        userTurns.push(await ctx.enqueueTurn(`Wait-cap user Turn ${i + 1}`));
+      }
+      // Wait for at least the first Turn to park in V1 capacity wait (in preparingTurnIds + readyForV1Waiters).
+      await expect
+        .poll(() => ctx.runner.turnExecution.startWait(userTurns[0]!.turnId)?.reason ?? null, {
+          timeout: 15_000,
+          interval: 50,
+        })
+        .toBe('host_places_in_use');
+      expect(ctx.runner.turnExecution.canWait()).toBe(true);
+
+      // Scheduled Automation takes the 20th wait slot -> server wait cap is now full (canWait() === false).
+      const autoTurn = await ctx.enqueueAutomationTurn('Wait-cap Automation 20th Turn');
+      expect(ctx.runner.turnExecution.canWait()).toBe(false);
+
+      // Interrupt one waiting Turn -> wait capacity reopens immediately.
+      await ctx.runner.turnExecution.stop({
+        workspaceId: seed.team.workspaceId,
+        threadId: autoTurn.threadId,
+        turnId: autoTurn.turnId,
+      });
+      await expect
+        .poll(() => ctx.runner.turnExecution.canWait(), { timeout: 5_000, interval: 25 })
+        .toBe(true);
+    } finally {
+      await ctx.close();
+    }
+  }, 120_000);
 });

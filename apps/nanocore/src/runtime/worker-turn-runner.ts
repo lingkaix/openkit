@@ -854,8 +854,8 @@ export function createWorkerTurnRunner(deps: {
   const capacityWaiters = new Set<() => void>();
   /** True when `runPump` found waiting work blocked on Host slots or desired-object headroom. */
   let pumpBlockedByCapacity = false;
-  /** How many Turns are currently waiting inside `storageRelease` for an earlier Turn's storage. */
-  let waitingForStorageReleaseCount = 0;
+  /** Turns currently waiting inside `storageRelease` for an earlier Turn's storage. */
+  const storageReleaseTurnIds = new Set<string>();
   /** How many Turns wait until the one before them in their Thread gave everything back. */
   let turnsBeforeClaim = 0;
   /** How many Turns are just being stored by somebody else, who gives them to this runner afterwards. */
@@ -1297,7 +1297,7 @@ export function createWorkerTurnRunner(deps: {
     pumpBlockedByCapacity ||
     readyForV1Waiters.size > 0 ||
     queue.length > 0 ||
-    waitingForStorageReleaseCount > 0 ||
+    storageReleaseTurnIds.size > 0 ||
     turnsBeforeClaim > 0 ||
     isCredentialEnded;
   const activeRuns = new Map<string, ActiveWorkerRun>();
@@ -2920,12 +2920,13 @@ export function createWorkerTurnRunner(deps: {
     return async () => {
       if (remainingTimeMs(deadline) <= 0) return false;
       noteStartWait(turnId, 'earlier_worker_ending');
-      waitingForStorageReleaseCount += 1;
+      storageReleaseTurnIds.add(turnId);
+      wakeCapacityWatchers();
       try {
         void triggerReconcileUnreleasedSandboxes();
         await waitForCapacitySignal(SLOT_POLL_INTERVAL_MS, signal);
       } finally {
-        waitingForStorageReleaseCount -= 1;
+        storageReleaseTurnIds.delete(turnId);
       }
       return true;
     };
@@ -2945,6 +2946,7 @@ export function createWorkerTurnRunner(deps: {
       isPreparing = false;
       preparingTurnIds.delete(turnId);
       readyForV1Waiters.delete(turnId);
+      storageReleaseTurnIds.delete(turnId);
       wakeCapacityWatchers();
     };
     // Known before anything waits, so that a person can stop the Turn while it is prepared.
@@ -3377,30 +3379,6 @@ export function createWorkerTurnRunner(deps: {
       }
     };
 
-    let inspected: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>;
-    try {
-      inspected = await ensureImageInspected();
-    } catch (error) {
-      if (error instanceof TurnEndedBeforePlacementError) return;
-      if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
-      logRedactedErrorCause('worker_image_inspect_failed', error, { workspaceId, turnId });
-      await updateWorkerAttemptOffMain(dataRoot, {
-        kind: 'close',
-        attemptId,
-        terminalCause: 'image_inspect_failed',
-      }).catch(() => {});
-      await safeEndTurn(workspaceId, turnId, {
-        outcome: 'failed',
-        completedAt: new Date().toISOString(),
-        error: {
-          code: 'worker_image_unavailable',
-          message: errorMessageOf(error, 'Worker image inspection failed.'),
-        },
-        requestId: start.requestId,
-      });
-      return;
-    }
-
     const expectedDefaultsDigest = imageEnv.defaults.defaultsDigest;
     const assertConfirmedImage = async (
       candidate: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>
@@ -3430,7 +3408,55 @@ export function createWorkerTurnRunner(deps: {
       return candidate.layout;
     };
 
-    let storageLayout = await assertConfirmedImage(inspected);
+    // Single pair helper for (ready Host Epoch, confirmed image & storage layout). Reuses the
+    // cached inspection on an unchanged (targetId, physicalEpoch) and re-inspects/re-confirms
+    // before any storage reservation whenever the ready Epoch changed.
+    const ensureReadyEpochAndImageLayout = async (options?: {
+      readonly forceReadyCheck?: boolean;
+    }): Promise<WorkerStorageLayout | null> => {
+      const liveReadiness = hosts.readCurrentReadiness();
+      const needsReady =
+        options?.forceReadyCheck === true ||
+        !liveReadiness ||
+        liveReadiness.targetId !== slot.targetId ||
+        liveReadiness.physicalEpoch !== slot.physicalEpoch ||
+        liveReadiness.receiptStoreId !== slot.receiptStoreId;
+      if (needsReady) {
+        try {
+          slot = await awaitLiveReadyHost(turnId, untilStopped);
+        } catch (error) {
+          if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return null;
+          throw error;
+        }
+        if (await closeIfTurnAlreadyEnded()) return null;
+        if (await closeIfRefused()) return null;
+      }
+      try {
+        const candidate = await ensureImageInspected();
+        return await assertConfirmedImage(candidate);
+      } catch (error) {
+        if (error instanceof TurnEndedBeforePlacementError) return null;
+        if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return null;
+        logRedactedErrorCause('worker_image_inspect_failed', error, { workspaceId, turnId });
+        await updateWorkerAttemptOffMain(dataRoot, {
+          kind: 'close',
+          attemptId,
+          terminalCause: 'image_inspect_failed',
+        }).catch(() => {});
+        await safeEndTurn(workspaceId, turnId, {
+          outcome: 'failed',
+          completedAt: new Date().toISOString(),
+          error: {
+            code: 'worker_image_unavailable',
+            message: errorMessageOf(error, 'Worker image inspection failed.'),
+          },
+          requestId: start.requestId,
+        });
+        return null;
+      }
+    };
+
+    let storageLayout = await ensureReadyEpochAndImageLayout();
     if (!storageLayout) return;
 
     const credentialEnd = () => credentialEndOf(launchId);
@@ -4492,25 +4518,6 @@ export function createWorkerTurnRunner(deps: {
           return;
         }
       }
-      const liveReadinessForCreator = hosts.readCurrentReadiness();
-      const needsFreshSlot =
-        waitedInStep5a ||
-        !liveReadinessForCreator ||
-        liveReadinessForCreator.targetId !== slot.targetId ||
-        liveReadinessForCreator.physicalEpoch !== slot.physicalEpoch ||
-        liveReadinessForCreator.receiptStoreId !== slot.receiptStoreId;
-      if (needsFreshSlot) {
-        try {
-          slot = await awaitLiveReadyHost(turnId, untilStopped);
-        } catch (error) {
-          if (shutdown.aborted) return;
-          if (await closeIfTurnAlreadyEnded()) return;
-          throw error;
-        }
-        if (await closeIfTurnAlreadyEnded()) return;
-        if (await closeIfRefused()) return;
-      }
-
       creatorSharing = allowSharingForPackage
         ? await evaluateCreatorSharingEnvelope({
             owner: { dataRoot, runtimeConfig },
@@ -4518,6 +4525,12 @@ export function createWorkerTurnRunner(deps: {
           })
         : null;
       effectiveMaxActiveTurns = creatorSharing ? maxActiveTurnsPerSandbox : 1;
+
+      const creatorLayout = await ensureReadyEpochAndImageLayout({
+        forceReadyCheck: waitedInStep5a,
+      });
+      if (!creatorLayout) return;
+      storageLayout = creatorLayout;
 
       let cachedStorageOnHost: {
         readonly targetId: string;
@@ -4624,37 +4637,11 @@ export function createWorkerTurnRunner(deps: {
           if (waitableCapacityRefusalKind(error) !== null) {
             await waitForV1Capacity(turnId, untilStopped);
             if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
-            try {
-              const nextSlot = await awaitLiveReadyHost(turnId, untilStopped);
-              slot = nextSlot;
-              if (await closeIfRefused()) return;
-              const refreshed = await ensureImageInspected();
-              const refreshedLayout = await assertConfirmedImage(refreshed);
-              if (!refreshedLayout) return;
-              storageLayout = refreshedLayout;
-            } catch (waitError) {
-              if (waitError instanceof TurnEndedBeforePlacementError) return;
-              if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
-              logRedactedErrorCause('worker_image_inspect_failed', waitError, {
-                workspaceId,
-                turnId,
-              });
-              await updateWorkerAttemptOffMain(dataRoot, {
-                kind: 'close',
-                attemptId,
-                terminalCause: 'image_inspect_failed',
-              }).catch(() => {});
-              await safeEndTurn(workspaceId, turnId, {
-                outcome: 'failed',
-                completedAt: new Date().toISOString(),
-                error: {
-                  code: 'worker_image_unavailable',
-                  message: errorMessageOf(waitError, 'Worker image inspection failed.'),
-                },
-                requestId: start.requestId,
-              });
-              return;
-            }
+            const refreshedLayout = await ensureReadyEpochAndImageLayout({
+              forceReadyCheck: true,
+            });
+            if (!refreshedLayout) return;
+            storageLayout = refreshedLayout;
             continue;
           }
           logRedactedErrorCause('worker_storage_not_reserved', error, { workspaceId, turnId });
@@ -6515,6 +6502,14 @@ export function createWorkerTurnRunner(deps: {
       }
 
       const maxConcurrentPreps = Math.max(4, cap.slotCount * 2);
+      // Active preparations exclude Turns parked at V1 capacity or waiting on Thread storage
+      // release, while `preparingTurnIds` keeps all unplaced Turns in the server-wide wait cap.
+      let activePrepCount = 0;
+      for (const id of preparingTurnIds) {
+        if (!readyForV1Waiters.has(id) && !storageReleaseTurnIds.has(id)) {
+          activePrepCount += 1;
+        }
+      }
       const canJobJoinOpenSharedSandbox = (item: QueuedWorkerJob): boolean => {
         const maxTurns = Math.max(
           1,
@@ -6545,7 +6540,7 @@ export function createWorkerTurnRunner(deps: {
             )
         );
       };
-      if (queue.length > 0 && preparingTurnIds.size < maxConcurrentPreps) {
+      if (queue.length > 0 && activePrepCount < maxConcurrentPreps) {
         const joinIdx = queue.findIndex(canJobJoinOpenSharedSandbox);
         if (joinIdx >= 0) {
           const [nextJoiner] = queue.splice(joinIdx, 1);
@@ -6583,11 +6578,11 @@ export function createWorkerTurnRunner(deps: {
       }
 
       if (queue.length > 0) {
-        const freeSlots = cap.slotCount - cap.occupiedSlots - preparingTurnIds.size;
+        const freeSlots = cap.slotCount - cap.occupiedSlots - activePrepCount;
         const maxByBudget = Math.floor(cap.remainingFree / NANOHOST_OBJECTS_PER_SANDBOX_BUDGET);
         if (freeSlots > 0 && maxByBudget > 0 && cap.hasHeadroom) {
           pumpBlockedByCapacity = false;
-          if (preparingTurnIds.size > 0) {
+          if (activePrepCount > 0) {
             const elapsedMs = Date.now() - lastPrepLaunchedAt;
             if (elapsedMs < PREP_FIFO_GRACE_MS) {
               await waitForPumpWake(PREP_FIFO_GRACE_MS - elapsedMs);
@@ -6600,7 +6595,10 @@ export function createWorkerTurnRunner(deps: {
           void runJob(next);
           continue;
         }
-        pumpBlockedByCapacity = true;
+        pumpBlockedByCapacity =
+          cap.occupiedSlots + activePrepCount >= cap.slotCount ||
+          !cap.hasHeadroom ||
+          maxByBudget <= 0;
         await waitForPumpWake(hasUnowned || !cap.hasHeadroom ? SLOT_POLL_INTERVAL_MS : 1_000);
       }
     }
@@ -6624,6 +6622,7 @@ export function createWorkerTurnRunner(deps: {
     } finally {
       preparingTurnIds.delete(turn.turnId);
       readyForV1Waiters.delete(turn.turnId);
+      storageReleaseTurnIds.delete(turn.turnId);
       queueWait.finish('unknown');
       clearStartWait(turn.turnId);
       interruptRequested.delete(turn.turnId);

@@ -4141,7 +4141,47 @@ export function createNanoHostObjectExchange(
         deadlineTimer.unref?.();
       }
       const effectiveSignal = combinedController?.signal ?? externalSignal;
-      const admitted = await admitTransferObject(request);
+      const waitForTransferCapacity = (ms: number, signal?: AbortSignal): Promise<void> => {
+        if (signal?.aborted) return Promise.resolve();
+        return new Promise((resolve) => {
+          let unsubscribe: (() => void) | undefined;
+          let abortCleanup: Disposable | undefined;
+          const done = () => {
+            clearTimeout(timer);
+            unsubscribe?.();
+            abortCleanup?.[Symbol.dispose]();
+            resolve();
+          };
+          const timer = setTimeout(done, ms);
+          timer.unref?.();
+          unsubscribe = subscribeDesiredCommits(done);
+          if (signal) {
+            abortCleanup = addAbortListener(signal, done);
+            if (signal.aborted) done();
+          }
+        });
+      };
+      let admitted: HostObjectAdmitResult;
+      for (;;) {
+        try {
+          admitted = await admitTransferObject(request);
+          break;
+        } catch (error) {
+          if (
+            !(error instanceof NanoHostEffectNotEnqueuedError) ||
+            error.waitableBoundKind === undefined
+          ) {
+            throw error;
+          }
+          if (effectiveSignal?.aborted) {
+            throw error;
+          }
+          await waitForTransferCapacity(500, effectiveSignal);
+          if (effectiveSignal?.aborted) {
+            throw error;
+          }
+        }
+      }
       const existingRecord = await readDesiredObject(admitted.targetId, admitted.objectId);
       if (admitted.status) {
         if (admitted.status.phase === 'succeeded') {
@@ -4221,6 +4261,7 @@ export function createNanoHostObjectExchange(
       if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
       externalAbort?.[Symbol.dispose]();
       callerImportBody?.fill(0);
+      request.importPayload?.body?.fill(0);
     }
   }
 
