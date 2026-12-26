@@ -43,7 +43,7 @@ const restrict = (target: string, readers: readonly Person[]) =>
 /** The reads through which one member sees the Thread or its name. */
 async function seenThrough(threadId: string, { session }: Person): Promise<string[]> {
   const { workspaceId } = team;
-  const seen = [];
+  const seen: string[] = [];
   for (const [operation, input] of [
     ['thread.read', { workspaceId, threadId }],
     ['thread.items', { workspaceId, threadId }],

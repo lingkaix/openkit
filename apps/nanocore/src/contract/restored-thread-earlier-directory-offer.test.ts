@@ -486,7 +486,9 @@ describe('earlierDirectory on thread.read and /mcp thread_read', () => {
     const { items } = ok(
       await again.call('worker-environment.list', { workspaceId }, administrator.session)
     );
-    const [{ storageRef, revision }] = items as { storageRef: string; revision: number }[];
+    const listedStorage = (items as { storageRef: string; revision: number }[])[0];
+    expect(listedStorage).toBeDefined();
+    const { storageRef, revision } = listedStorage!;
     const refused = await runAndLeave(again, host, null, threadId, {
       workerStorageChoice: {
         kind: 'selected',
@@ -602,7 +604,9 @@ describe('earlierDirectory on thread.read and /mcp thread_read', () => {
     const { items } = ok(
       await core.call('worker-environment.list', { workspaceId }, administrator.session)
     );
-    const [{ storageRef, revision }] = items as { storageRef: string; revision: number }[];
+    const listedStorage = (items as { storageRef: string; revision: number }[])[0];
+    expect(listedStorage).toBeDefined();
+    const { storageRef, revision } = listedStorage!;
     const refused = await runAndLeave(core, host, null, threadId, {
       workerStorageChoice: {
         kind: 'selected',

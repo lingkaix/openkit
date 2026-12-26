@@ -208,14 +208,14 @@ function makeAep(input: {
   readonly userId: string;
   readonly agentId: string;
   readonly runtimeKind: 'codex' | 'pi';
-  readonly preferredModel?: string;
-  readonly routeModels?: readonly string[];
-  readonly providerInstanceId?: string;
-  readonly reuse?: 'never' | 'same-thread' | 'same-launch';
-  readonly llmMode?: 'gateway' | 'harness';
-  readonly declarations?: AgentEnvironmentPackage['credentials']['declarations'];
-  readonly mcpServers?: AgentEnvironmentPackage['supply']['mcpServers'];
-  readonly triggerActor?: AgentEnvironmentPackage['scope']['triggerActor'];
+  readonly preferredModel?: string | undefined;
+  readonly routeModels?: readonly string[] | undefined;
+  readonly providerInstanceId?: string | undefined;
+  readonly reuse?: 'never' | 'same-thread' | 'same-launch' | undefined;
+  readonly llmMode?: 'gateway' | 'harness' | undefined;
+  readonly declarations?: AgentEnvironmentPackage['credentials']['declarations'] | undefined;
+  readonly mcpServers?: AgentEnvironmentPackage['supply']['mcpServers'] | undefined;
+  readonly triggerActor?: AgentEnvironmentPackage['scope']['triggerActor'] | undefined;
 }): AgentEnvironmentPackage {
   const snapshotId = `aep_${input.turnId}`;
   const preferredModel = input.preferredModel ?? 'gpt-5';
@@ -467,7 +467,7 @@ async function setupSharingFixture() {
       reuse: opts.reuse,
       llmMode: opts.llmMode,
       declarations: opts.declarations,
-      mcpServers: opts.mcpServers,
+      ...(opts.mcpServers !== undefined ? { mcpServers: opts.mcpServers } : {}),
     });
     return {
       participantId,

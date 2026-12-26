@@ -137,10 +137,10 @@ function inventoryOf(text: string): InventoryEntry[] {
 }
 
 interface InjectionLine {
-  readonly planId?: string;
-  readonly status?: string;
-  readonly receiptId?: string;
-  readonly revocationStatus?: string;
+  readonly planId?: string | undefined;
+  readonly status?: string | undefined;
+  readonly receiptId?: string | undefined;
+  readonly revocationStatus?: string | undefined;
 }
 
 function field(entry: object, key: string): string | undefined {
