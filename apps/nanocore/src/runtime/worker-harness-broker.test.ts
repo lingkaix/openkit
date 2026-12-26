@@ -643,7 +643,7 @@ it('serves a ready sibling immediately while another Harness is preparing an asy
     { harnessInstanceId: 'hinst_b' }
   );
 
-  // Poll 1 MUST serve B's ready session.close immediately without blocking on A's pending body preparation!
+  // Poll 1 MUST serve B's ready plain session.close immediately without waiting on A's decision.
   const cmdB0 = await Promise.race([
     poll([]),
     new Promise<never>((_, reject) =>
@@ -656,8 +656,9 @@ it('serves a ready sibling immediately while another Harness is preparing an asy
   );
   expect(await closeB0Promise).toEqual({ disposition: 'succeeded', body: CLOSED });
 
-  // Poll 2 arrives while B is idle and waits on A's preparation; queuing a command on idle sibling B
-  // sends it on THIS SAME POLL (200, not 204).
+  // Poll 2 waits up to 1,000 ms for A's pending decision, then answers 204 so a sibling queued
+  // during the wait is served on Poll 3 well inside its 3,000 ms close limit.
+  const poll2Start = Date.now();
   const poll2 = poll([{ harnessInstanceId: 'hinst_b', nextSequence: 1 }]);
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(prepareBodyA).toHaveBeenCalledTimes(1);
@@ -668,10 +669,13 @@ it('serves a ready sibling immediately while another Harness is preparing an asy
     undefined,
     { harnessInstanceId: 'hinst_b' }
   );
+  expect(await poll2).toBeNull();
+  expect(Date.now() - poll2Start).toBeLessThan(2_000);
+
   const cmdB1 = await Promise.race([
-    poll2,
+    poll([{ harnessInstanceId: 'hinst_b', nextSequence: 1 }]),
     new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('Waiting poll did not wake for ready sibling B')), 300)
+      setTimeout(() => reject(new Error('Follow-up poll did not serve ready sibling B')), 300)
     ),
   ]);
   expect(cmdB1).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 1 });
@@ -703,8 +707,57 @@ it('serves a ready sibling immediately while another Harness is preparing an asy
   ).toBe(204);
   expect(await steerAPromise).toMatchObject({ disposition: 'succeeded' });
 
+  // A 400 ms decision goes out within the single 1,000 ms poll wait.
+  const turnA400 = allocateEntityId('tu');
+  const itemA400 = allocateEntityId('it');
+  const steer400Promise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'turn.steer',
+    async () => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return {
+        workspaceId: workspaceA,
+        threadId: threadA,
+        launchId: launchA,
+        packageSnapshotId: `aep_${turnA400}`,
+        harnessHandleId: 'hnd_a',
+        turnId: turnA400,
+        turnSequence: 2,
+        leaseId: 'att_a',
+        inputItemId: itemA400,
+        inputDigest: inputDigestA,
+        input: 'Steer taking 400ms',
+      };
+    },
+    undefined,
+    {
+      harnessInstanceId: 'hinst_a',
+      record: async ({ fingerprint }) => fingerprint,
+    }
+  );
+  const cmdA400 = (await poll([
+    { harnessInstanceId: 'hinst_a', nextSequence: 1 },
+    { harnessInstanceId: 'hinst_b', nextSequence: 2 },
+  ]))!;
+  expect(cmdA400).toMatchObject({ harnessInstanceId: 'hinst_a', sequence: 1 });
+  expect(
+    (
+      await post('result', {
+        ...cmdA400,
+        disposition: 'succeeded',
+        body: {
+          state: 'accepted',
+          turnId: turnA400,
+          inputItemId: itemA400,
+          inputDigest: inputDigestA,
+        },
+      })
+    ).status
+  ).toBe(204);
+  expect(await steer400Promise).toMatchObject({ disposition: 'succeeded' });
+
   // Cancelling an async-body command while it prepares rejects cleanly with HarnessCommandUnsentError
-  // and leaves sibling B operational.
+  // and returns 204 immediately.
   const cancelA = new AbortController();
   const neverResolves = new Promise<never>(() => {});
   const cancelledA = broker.sendHarnessCommand(
@@ -719,7 +772,7 @@ it('serves a ready sibling immediately while another Harness is preparing an asy
     }
   );
   const poll3 = poll([
-    { harnessInstanceId: 'hinst_a', nextSequence: 1 },
+    { harnessInstanceId: 'hinst_a', nextSequence: 2 },
     { harnessInstanceId: 'hinst_b', nextSequence: 2 },
   ]);
   await new Promise((resolve) => setTimeout(resolve, 20));
@@ -730,7 +783,7 @@ it('serves a ready sibling immediately while another Harness is preparing an asy
   broker.unregisterHarness(sandboxBindingRef);
 });
 
-it('returns 204 promptly when a busy sibling completes during or before a pending poll so the next poll dispatches its close', async () => {
+it('bounds dynamic decision wait so a sibling going busy to ready gets its close inside its deadline in every order', async () => {
   const broker = createWorkerHarnessBroker({
     dataRoot: '/nonexistent',
     gateway: {} as GatewayModule,
@@ -800,11 +853,12 @@ it('returns 204 promptly when a busy sibling completes during or before a pendin
 
   // Queue a slow async-body turn.steer on A.
   const neverResolves = new Promise<never>(() => {});
+  const prepareA = vi.fn(() => neverResolves);
   const cancelA = new AbortController();
   const steerAPromise = broker.sendHarnessCommand(
     sandboxBindingRef,
     'turn.steer',
-    () => neverResolves,
+    prepareA,
     undefined,
     {
       harnessInstanceId: 'hinst_a',
@@ -813,8 +867,10 @@ it('returns 204 promptly when a busy sibling completes during or before a pendin
     }
   );
 
-  // Case 1: Poll starts with B advertised busy; DURING the wait, B posts its result (204) and Core
-  // queues B's close. The stale poll MUST return 204 promptly so the Shim can re-poll with B ready.
+  // Case 1: Poll starts with B advertised busy; during the bounded 1,000 ms wait, B finishes its
+  // command (204) and Core queues B's close. Poll 1 returns 204 within the bound and Poll 2 serves
+  // B's close immediately, well inside B's 3,000 ms close limit.
+  const t1 = Date.now();
   const pollWhileBBusy = poll([
     { harnessInstanceId: 'hinst_a', nextSequence: 0, busy: false },
     { harnessInstanceId: 'hinst_b', nextSequence: 0, busy: true },
@@ -831,27 +887,17 @@ it('returns 204 promptly when a busy sibling completes during or before a pendin
     undefined,
     { harnessInstanceId: 'hinst_b' }
   );
-  const stalePoll1 = await Promise.race([
-    pollWhileBBusy,
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('Stale busy poll stayed blocked while A prepared')), 300)
-    ),
+  expect(await pollWhileBBusy).toBeNull();
+  const bCmd1 = await poll([
+    { harnessInstanceId: 'hinst_a', nextSequence: 0, busy: false },
+    { harnessInstanceId: 'hinst_b', nextSequence: 1, busy: false },
   ]);
-  expect(stalePoll1).toBeNull();
-
-  // The fresh poll advertising B idle immediately receives B's sequence 1 close while A still prepares.
-  const bCmd1 = await Promise.race([
-    poll([
-      { harnessInstanceId: 'hinst_a', nextSequence: 0, busy: false },
-      { harnessInstanceId: 'hinst_b', nextSequence: 1, busy: false },
-    ]),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('Fresh poll blocked on A instead of serving B')), 300)
-    ),
-  ]);
+  expect(Date.now() - t1).toBeLessThan(2_500);
   expect(bCmd1).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 1 });
 
-  // Case 2: B's result and next close arrive BEFORE a stale poll that still calls B busy.
+  // Case 2: B's result and next close arrive BEFORE a poll that still advertises B busy.
+  // The bounded 1,000 ms poll returns 204 (sharing A's single running question without calling
+  // prepareA twice!) and the fresh poll serves B's sequence 2 close well inside 3,000 ms.
   expect((await post('result', { ...bCmd1!, disposition: 'succeeded', body: CLOSED })).status).toBe(
     204
   );
@@ -863,26 +909,19 @@ it('returns 204 promptly when a busy sibling completes during or before a pendin
     undefined,
     { harnessInstanceId: 'hinst_b' }
   );
-  const staleAtEntry = await Promise.race([
-    poll([
+  const t2 = Date.now();
+  expect(
+    await poll([
       { harnessInstanceId: 'hinst_a', nextSequence: 0, busy: false },
       { harnessInstanceId: 'hinst_b', nextSequence: 1, busy: true },
-    ]),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('Poll stale at entry blocked on A')), 300)
-    ),
+    ])
+  ).toBeNull();
+  expect(prepareA).toHaveBeenCalledTimes(1);
+  const bCmd2 = await poll([
+    { harnessInstanceId: 'hinst_a', nextSequence: 0, busy: false },
+    { harnessInstanceId: 'hinst_b', nextSequence: 2, busy: false },
   ]);
-  expect(staleAtEntry).toBeNull();
-
-  const bCmd2 = await Promise.race([
-    poll([
-      { harnessInstanceId: 'hinst_a', nextSequence: 0, busy: false },
-      { harnessInstanceId: 'hinst_b', nextSequence: 2, busy: false },
-    ]),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('Follow-up poll did not serve B sequence 2')), 300)
-    ),
-  ]);
+  expect(Date.now() - t2).toBeLessThan(2_500);
   expect(bCmd2).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 2 });
   expect((await post('result', { ...bCmd2!, disposition: 'succeeded', body: CLOSED })).status).toBe(
     204
@@ -894,7 +933,7 @@ it('returns 204 promptly when a busy sibling completes during or before a pendin
   broker.unregisterHarness(sandboxBindingRef);
 });
 
-it('asks concurrent async Harnesses together, drops decisions settled with no waiting poll, and rechecks before dispatch and redelivery', async () => {
+it('asks concurrent async Harnesses together, drops late positive answers, ends refusals immediately without a poll, and rechecks before redelivery', async () => {
   const broker = createWorkerHarnessBroker({
     dataRoot: '/nonexistent',
     gateway: {} as GatewayModule,
@@ -1034,8 +1073,8 @@ it('asks concurrent async Harnesses together, drops decisions settled with no wa
   ).toBe(204);
   expect(await steerBPromise).toMatchObject({ disposition: 'succeeded' });
 
-  // Case 2: A's first decision resolves while NO poll is waiting, then the decision flips to refused
-  // before Poll 2 arrives. Poll 2 MUST recheck and refuse A instead of sending the dropped decision.
+  // Case 2: A's first decision resolves positive while NO poll waits -> dropped; decision flips to
+  // refused before Poll 2 -> Poll 2 asks again and refuses A instead of sending the dropped body.
   releaseA1();
   await new Promise((resolve) => setTimeout(resolve, 20));
   allowA = false;
@@ -1047,8 +1086,52 @@ it('asks concurrent async Harnesses together, drops decisions settled with no wa
   expect(prepareA).toHaveBeenCalledTimes(2);
   await expect(steerAPromise).rejects.toBeInstanceOf(HarnessCommandUnsentError);
 
-  // Case 3: Never two concurrent questions for one command, AND lost-command redelivery rechecks
-  // when a prior decision settled while no poll was waiting.
+  // Case 3: A refusal from a running question ends the command IMMEDIATELY even when NO poll waits.
+  let rejectNoPoll!: (error: Error) => void;
+  const noPollGate = new Promise<never>((_resolve, reject) => {
+    rejectNoPoll = reject;
+  });
+  const bodyB2 = steerBody('hnd_b2', 'Immediate sibling B2');
+  const noPollRefused = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'turn.steer',
+    () => noPollGate,
+    undefined,
+    { harnessInstanceId: 'hinst_a', record: async ({ fingerprint }) => fingerprint }
+  );
+  const immediateB2 = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'turn.steer',
+    async () => bodyB2,
+    undefined,
+    { harnessInstanceId: 'hinst_b', record: async ({ fingerprint }) => fingerprint }
+  );
+  const cmdB2 = (await poll([
+    { harnessInstanceId: 'hinst_a', nextSequence: 0 },
+    { harnessInstanceId: 'hinst_b', nextSequence: 1 },
+  ]))!;
+  expect(cmdB2).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 1 });
+  expect(
+    (
+      await post('result', {
+        ...cmdB2,
+        disposition: 'succeeded',
+        body: {
+          state: 'accepted',
+          turnId: bodyB2.turnId,
+          inputItemId: bodyB2.inputItemId,
+          inputDigest: bodyB2.inputDigest,
+        },
+      })
+    ).status
+  ).toBe(204);
+  expect(await immediateB2).toMatchObject({ disposition: 'succeeded' });
+  // No poll is running; rejecting A's open decision ends the command at once without another poll.
+  rejectNoPoll(new Error('Refused with no waiting poll'));
+  await expect(noPollRefused).rejects.toBeInstanceOf(HarnessCommandUnsentError);
+
+  // Case 4: Lost-command redelivery shares a running question across polls and rechecks when a
+  // prior positive answer settled while no poll waited.
   let allowLost = true;
   let releaseLost!: () => void;
   const gateLost = new Promise<void>((resolve) => {
@@ -1067,71 +1150,61 @@ it('asks concurrent async Harnesses together, drops decisions settled with no wa
     undefined,
     { harnessInstanceId: 'hinst_a', record: async ({ fingerprint }) => fingerprint }
   );
-  // First delivery succeeds (sequence 0), then is simulated lost (next poll still expects sequence 0).
   const firstDelivery = (await poll([
     { harnessInstanceId: 'hinst_a', nextSequence: 0 },
-    { harnessInstanceId: 'hinst_b', nextSequence: 1 },
+    { harnessInstanceId: 'hinst_b', nextSequence: 2 },
   ]))!;
   expect(firstDelivery).toMatchObject({ harnessInstanceId: 'hinst_a', sequence: 0 });
   expect(prepareLost).toHaveBeenCalledTimes(1);
 
-  // Poll 3 starts the lost-command redelivery check (call #2, pending on gateLost), then idle B
-  // gets a close queued during the wait and takes Poll 3.
-  const poll3 = poll([
-    { harnessInstanceId: 'hinst_a', nextSequence: 0 },
-    { harnessInstanceId: 'hinst_b', nextSequence: 1 },
-  ]);
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  expect(prepareLost).toHaveBeenCalledTimes(2);
-  const closeBPromise = broker.sendHarnessCommand(
+  // Poll 3 starts the lost redelivery question (call #2) alongside B's dynamic decision, serving B.
+  const bodyB3 = steerBody('hnd_b3', 'Sibling B3 during lost check');
+  const siblingB3 = broker.sendHarnessCommand(
     sandboxBindingRef,
-    'session.close',
-    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_b_close' },
+    'turn.steer',
+    async () => bodyB3,
     undefined,
-    { harnessInstanceId: 'hinst_b' }
+    { harnessInstanceId: 'hinst_b', record: async ({ fingerprint }) => fingerprint }
   );
-  const cmdBClose = await poll3;
-  expect(cmdBClose).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 1 });
-  expect(
-    (await post('result', { ...cmdBClose!, disposition: 'succeeded', body: CLOSED })).status
-  ).toBe(204);
-  expect(await closeBPromise).toEqual({ disposition: 'succeeded', body: CLOSED });
-
-  // While call #2 is STILL pending, Poll 4 arrives: it waits on the open question instead of starting
-  // a second concurrent call (still 2 calls total!), and if aborted before settlement, does not send.
-  const abortPoll4 = new AbortController();
-  const poll4Promise = routes.request('http://local/worker-control/harness/poll', {
-    method: 'POST',
-    headers,
-    signal: abortPoll4.signal,
-    body: JSON.stringify({
-      schemaVersion: 2,
-      report: {
-        contract: 'openkit-worker-v2',
-        adapters: [
-          { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
-          { kind: 'pi', nativeVersion: '1.5.2', features: [] },
-        ],
-      },
-      harnesses: [
-        { harnessInstanceId: 'hinst_a', nextSequence: 0 },
-        { harnessInstanceId: 'hinst_b', nextSequence: 2 },
-      ],
-    }),
-  });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  const cmdB3 = (await poll([
+    { harnessInstanceId: 'hinst_a', nextSequence: 0 },
+    { harnessInstanceId: 'hinst_b', nextSequence: 2 },
+  ]))!;
+  expect(cmdB3).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 2 });
   expect(prepareLost).toHaveBeenCalledTimes(2);
-  abortPoll4.abort();
-  await poll4Promise.catch(() => {});
+  expect(
+    (
+      await post('result', {
+        ...cmdB3,
+        disposition: 'succeeded',
+        body: {
+          state: 'accepted',
+          turnId: bodyB3.turnId,
+          inputItemId: bodyB3.inputItemId,
+          inputDigest: bodyB3.inputDigest,
+        },
+      })
+    ).status
+  ).toBe(204);
+  expect(await siblingB3).toMatchObject({ disposition: 'succeeded' });
 
-  // Now call #2 resolves while no poll waits -> dropped; decision flips to refused -> Poll 5 rechecks
-  // (call #3) and refuses redelivery instead of re-sending the stale cached decision.
+  // While call #2 is STILL open, Poll 4 shares the same running question (never asks twice at once).
+  expect(
+    await poll([
+      { harnessInstanceId: 'hinst_a', nextSequence: 0 },
+      { harnessInstanceId: 'hinst_b', nextSequence: 3 },
+    ])
+  ).toBeNull();
+  expect(prepareLost).toHaveBeenCalledTimes(2);
+
+  // Call #2 resolves positive while no poll waits -> dropped; decision flips to refused -> Poll 5
+  // asks again (call #3) and refuses redelivery instead of re-sending the stale cached decision.
   releaseLost();
   await new Promise((resolve) => setTimeout(resolve, 20));
   allowLost = false;
   const poll5 = await poll([
     { harnessInstanceId: 'hinst_a', nextSequence: 0 },
-    { harnessInstanceId: 'hinst_b', nextSequence: 2 },
+    { harnessInstanceId: 'hinst_b', nextSequence: 3 },
   ]);
   expect(poll5).toBeNull();
   expect(prepareLost).toHaveBeenCalledTimes(3);

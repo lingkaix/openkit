@@ -463,28 +463,48 @@ it('runs dispatch and holdInstruction twice for the same instruction without cha
     { harnessInstanceId: 'hinst_a', record: async ({ fingerprint }) => fingerprint }
   );
 
-  const poll1 = poll([]);
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  expect(prepareCount).toBe(1);
-  const closeBPromise = broker.sendHarnessCommand(
+  // Poll 1 asks A and sibling B concurrently; B resolves immediately so Poll 1 serves B while A's
+  // first real dispatch+holdInstruction is still pending.
+  const siblingTurnId = allocateEntityId('tu');
+  const siblingItemId = allocateEntityId('it');
+  const siblingDigest = 'c'.repeat(64);
+  const siblingBPromise = broker.sendHarnessCommand(
     sandboxBindingRef,
-    'session.close',
-    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_b' },
+    'turn.steer',
+    async () => ({
+      workspaceId,
+      threadId: brokerSteerInput.threadId,
+      launchId: allocateEntityId('launch'),
+      packageSnapshotId: `aep_${siblingTurnId}`,
+      harnessHandleId: 'hnd_b',
+      turnId: siblingTurnId,
+      turnSequence: 1,
+      leaseId: 'att_b',
+      inputItemId: siblingItemId,
+      inputDigest: siblingDigest,
+      input: 'Fast sibling steer B',
+    }),
     undefined,
-    { harnessInstanceId: 'hinst_b' }
+    { harnessInstanceId: 'hinst_b', record: async ({ fingerprint }) => fingerprint }
   );
-  const servedB = (await poll1)!;
+  const servedB = (await poll([]))!;
+  expect(prepareCount).toBe(1);
   expect(servedB).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 0 });
   expect(
     (
       await post('result', {
         ...servedB,
         disposition: 'succeeded',
-        body: { childState: 'absent', privateState: 'absent', state: 'closed' },
+        body: {
+          state: 'accepted',
+          turnId: siblingTurnId,
+          inputItemId: siblingItemId,
+          inputDigest: siblingDigest,
+        },
       })
     ).status
   ).toBe(204);
-  expect(await closeBPromise).toMatchObject({ disposition: 'succeeded' });
+  expect(await siblingBPromise).toMatchObject({ disposition: 'succeeded' });
 
   // Release first dispatch+holdInstruction while no poll waits -> writes once, dropped by broker.
   releaseFirstRun();
