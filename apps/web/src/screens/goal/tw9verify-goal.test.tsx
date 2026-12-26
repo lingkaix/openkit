@@ -62,10 +62,10 @@ describe('TW9VERIFY Goal narrative links', () => {
         initial.earlierUnread = {
           count: 1,
           capped: false,
-          oldest: { turnId: TURN, itemId: EARLY },
+          oldest: { turnId: TURN, itemId: OUTSIDE },
         };
       }
-      const expectedId = kind === 'earlier unread' ? EARLY : RECENT;
+      const expectedId = kind === 'earlier unread' ? OUTSIDE : RECENT;
       const destinationText = `Only the ${kind} addressed window contains this note`;
       const read = vi.fn(async (input: { anchor?: { kind: string; itemId?: string } }) => {
         if (input.anchor?.kind !== 'item') return initial;
@@ -107,8 +107,8 @@ describe('TW9VERIFY Goal narrative links', () => {
       );
       await screen.findByText('Boundary note B');
       await screen.findByRole('button', { name: 'Mark read' });
-      const link = await screen.findByRole('button', {
-        name: kind === 'earlier unread' ? '1 earlier unread ›' : '3 new messages',
+      const link = await screen.findByRole(kind === 'earlier unread' ? 'link' : 'button', {
+        name: kind === 'earlier unread' ? 'Earlier new messages · Load' : '3 new messages',
       });
       await userEvent.click(link);
       await waitFor(() =>

@@ -1,0 +1,186 @@
+import { expandRestrictedOperations } from '@openkit/config-schema';
+import {
+  type PolicyDocumentV1,
+  type PolicyPermissionV1Schema,
+  policyGroupMemberSet,
+} from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
+import type { z } from 'zod';
+import { isServerUserProhibitionStatement } from './default-policy.js';
+
+/** Pre-indexed active Server Policy human prohibition for O(1) per-operation lookup. */
+export interface CompiledServerUserProhibition {
+  readonly statement: z.infer<typeof PolicyPermissionV1Schema>;
+  readonly notAfterMs: number | null;
+  readonly expandedOperations: readonly string[];
+}
+
+/**
+ * Static compilation index built once per immutable validated Policy document revision.
+ *
+ * Holds only static facts derived from the frozen document (exposure switches, pre-filtered user
+ * prohibitions indexed by operation, author/human IDs, and lazy canonical digest). Live checks
+ * (author authority, anchor state, expiry clock, admission snapshot) always run fresh per call.
+ */
+export interface CompiledPolicyDocument {
+  readonly document: PolicyDocumentV1;
+  readonly closedExposureGroups: ReadonlySet<string>;
+  readonly hasActiveStatements: boolean;
+  readonly serverUserProhibitions: readonly CompiledServerUserProhibition[];
+  readonly serverUserProhibitionsByOperation: ReadonlyMap<
+    string,
+    readonly CompiledServerUserProhibition[]
+  >;
+  readonly authorIds: readonly string[];
+  readonly referencedHumanIds: readonly string[];
+  /** Computed lazily once on first digest read for this immutable frozen document. */
+  digest?: string | undefined;
+}
+
+const validatedPolicyDocuments = new WeakMap<object, CompiledPolicyDocument>();
+const compiledDocumentIndexes = new WeakMap<object, CompiledPolicyDocument>();
+
+/** Recursively freezes a newly parsed Policy document so cached validation can never go stale. */
+export function deepFreezePolicy<T>(value: T): T {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  if (Array.isArray(value)) {
+    for (const item of value) deepFreezePolicy(item);
+  } else {
+    for (const entry of Object.values(value as Record<string, unknown>)) {
+      deepFreezePolicy(entry);
+    }
+  }
+  return value;
+}
+
+function compilePolicyDocumentIndex(document: PolicyDocumentV1): CompiledPolicyDocument {
+  const closedExposureGroups = new Set<string>();
+  let hasActiveStatements = false;
+  const serverUserProhibitions: CompiledServerUserProhibition[] = [];
+  const byOperation = new Map<string, CompiledServerUserProhibition[]>();
+  const authors = new Set<string>();
+  const referencedHumans = new Set<string>();
+
+  // Prime the O(1) group membership Set index once for frozen group arrays.
+  if (document.groups && document.groups.length > 0 && Object.isFrozen(document.groups)) {
+    policyGroupMemberSet(document.groups, document.groups[0]!.id);
+  }
+
+  for (const statement of document.statements) {
+    if (statement.state !== 'inactive') {
+      hasActiveStatements = true;
+    }
+    if (statement.author.kind === 'human') {
+      authors.add(statement.author.id);
+      referencedHumans.add(statement.author.id);
+    }
+    for (const subject of statement.scope.subjects) {
+      if (subject.kind === 'human') referencedHumans.add(subject.id);
+    }
+    for (const resource of statement.scope.resources) {
+      if (resource.kind === 'container' && resource.container.owner.kind === 'user') {
+        referencedHumans.add(resource.container.owner.userId);
+      }
+      if (
+        statement.kind === 'permission' &&
+        statement.state === 'active' &&
+        statement.effect === 'prohibit' &&
+        resource.kind === 'container' &&
+        resource.container.kind === 'route-group-switch'
+      ) {
+        closedExposureGroups.add(resource.container.id);
+      }
+    }
+    if (statement.kind === 'permission' && isServerUserProhibitionStatement(statement)) {
+      const notAfterMs =
+        statement.lifetime.notAfter !== undefined ? Date.parse(statement.lifetime.notAfter) : null;
+      const expandedOperations = expandRestrictedOperations(statement.scope.actions);
+      const compiled: CompiledServerUserProhibition = {
+        statement,
+        notAfterMs,
+        expandedOperations,
+      };
+      serverUserProhibitions.push(compiled);
+      for (const op of expandedOperations) {
+        let bucket = byOperation.get(op);
+        if (!bucket) {
+          bucket = [];
+          byOperation.set(op, bucket);
+        }
+        bucket.push(compiled);
+      }
+    }
+  }
+
+  return {
+    document,
+    closedExposureGroups,
+    hasActiveStatements,
+    serverUserProhibitions,
+    serverUserProhibitionsByOperation: byOperation,
+    authorIds: [...authors],
+    referencedHumanIds: [...referencedHumans],
+  };
+}
+
+/**
+ * Returns the already-validated frozen document when `input` is an exact deep-frozen Policy
+ * previously returned by `validatePolicyDocument`, or `undefined` for any unvalidated or mutable
+ * caller object.
+ */
+export function getValidatedPolicyDocument(input: unknown): CompiledPolicyDocument | undefined {
+  if (input === null || typeof input !== 'object') return undefined;
+  return validatedPolicyDocuments.get(input);
+}
+
+/**
+ * Deep-freezes a freshly validated Policy document, compiles its static index once, and registers
+ * it for O(1) re-validation hits. Only `validatePolicyDocument` may call this.
+ */
+export function registerValidatedPolicyDocument(document: PolicyDocumentV1): PolicyDocumentV1 {
+  const frozen = deepFreezePolicy(document);
+  if (!validatedPolicyDocuments.has(frozen)) {
+    const compiled = compilePolicyDocumentIndex(frozen);
+    validatedPolicyDocuments.set(frozen, compiled);
+    compiledDocumentIndexes.set(frozen, compiled);
+  }
+  return frozen;
+}
+
+/**
+ * Deep-freezes an already-parsed Workspace Policy document and caches its static read-only index
+ * without marking it as `validatePolicyDocument`-validated.
+ */
+export function registerCompiledPolicyDocument(document: PolicyDocumentV1): PolicyDocumentV1 {
+  const frozen = deepFreezePolicy(document);
+  if (!compiledDocumentIndexes.has(frozen)) {
+    compiledDocumentIndexes.set(frozen, compilePolicyDocumentIndex(frozen));
+  }
+  return frozen;
+}
+
+/**
+ * Returns the static compilation index for `document`: O(1) on every registered frozen document,
+ * and computed on the fly without caching for mutable caller-constructed test documents.
+ */
+export function compiledPolicyDocument(document: PolicyDocumentV1): CompiledPolicyDocument {
+  return (
+    validatedPolicyDocuments.get(document) ??
+    compiledDocumentIndexes.get(document) ??
+    compilePolicyDocumentIndex(document)
+  );
+}
+
+/**
+ * Returns the canonical `policyDigest(document)`, memoized once on registered frozen documents
+ * and computed fresh on mutable documents.
+ */
+export function compiledPolicyDigest(document: PolicyDocumentV1): string {
+  const cached = validatedPolicyDocuments.get(document) ?? compiledDocumentIndexes.get(document);
+  if (!cached) return policyDigest(document);
+  if (cached.digest === undefined) {
+    cached.digest = policyDigest(document);
+  }
+  return cached.digest;
+}

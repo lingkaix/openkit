@@ -22,15 +22,16 @@ import {
 } from '@openkit/config-schema';
 import {
   allocateEntityId,
+  compareCodeUnits,
   deriveEntityId,
   type PolicyDocumentV1,
   type Turn,
 } from '@openkit/protocol';
-import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
+import { policyDigest, sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
-import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
+import { type ResolvedAgentSetup, resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
 import {
   createMcpOffMain,
   createServerMcpOffMain,
@@ -163,12 +164,18 @@ function makeRuntimeConfig(
     profiles: [],
   }));
   const compiledServerPolicy = compileServerPolicy(options?.serverPolicy);
+  const serverMediation =
+    options?.serverPolicy !== undefined
+      ? compiledServerPolicy.invalidError
+        ? options.serverPolicy
+        : compiledServerPolicy.document
+      : undefined;
   return {
     current: () =>
       ({
         openKitConfig: {
           schemaVersion: 1,
-          ...(options?.serverPolicy ? { policy: { mediation: options.serverPolicy } } : {}),
+          ...(serverMediation !== undefined ? { policy: { mediation: serverMediation } } : {}),
         },
         compiledServerPolicy,
         agentManifests: manifests,
@@ -2211,6 +2218,346 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       `S8_CALL_PARITY_BENCHMARK_2_WORKERS: n=${samplesMs.length} median=${medianMs.toFixed(2)}ms p95=${p95Ms.toFixed(2)}ms max=${samplesMs.at(-1)!.toFixed(2)}ms`
     );
     expect(medianMs).toBeLessThan(250);
+  });
+
+  it('updates Sandbox sharing parity immediately on a member-only Policy group edit (sprint-access 4.2)', async () => {
+    const f = await setupSharingFixture();
+    const workerA = f.makeWorker({
+      threadId: f.threadA,
+      agentId: 'agent-a',
+      runtimeKind: 'codex',
+    });
+    const workerB = f.makeWorker({
+      threadId: f.threadB,
+      agentId: 'agent-b',
+      runtimeKind: 'pi',
+    });
+    const groupStatement: PolicyDocumentV1['statements'][number] = {
+      id: 'srv_prohibit_contractors_tool',
+      kind: 'permission',
+      state: 'active',
+      author: { kind: 'human', id: f.userId },
+      authority: { kind: 'human', userId: f.userId },
+      authoredAt: BASE_TIME,
+      lifetime: {
+        anchor: {
+          kind: 'workspace',
+          id: f.fixture.workspaceId,
+          owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
+        },
+      },
+      scope: {
+        subjects: [{ kind: 'group', id: 'contractors' }],
+        resources: [
+          {
+            kind: 'mcp-tool',
+            workspaceId: f.fixture.workspaceId,
+            serverId: 'openkit-work',
+            toolName: 'work.artifact.submit',
+          },
+        ],
+        actions: ['tool.use'],
+      },
+      effect: 'prohibit',
+      grant: { kind: 'ordinary' },
+    };
+
+    // 1. User not in group: two Workers share one Sandbox cleanly.
+    const withoutMember: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      groups: [{ id: 'contractors', members: [] }],
+      statements: [groupStatement],
+    };
+    admitServerPolicyInCore(f.fixture.core, withoutMember, f.userId);
+    const ownerWithout = {
+      dataRoot: f.fixture.dataRoot,
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, { serverPolicy: withoutMember }),
+    };
+    const admitted = await evaluateSandboxSharingAdmission({
+      owner: ownerWithout,
+      candidate: workerB,
+      candidateManifest: f.manifest,
+      sandbox: f.makeOpenSandbox(workerA),
+      sandboxManifest: f.manifest,
+      openResidents: [workerA],
+    });
+    expect(admitted.decision).toBe('admit');
+    if (admitted.decision !== 'admit') throw new Error('Expected admit');
+
+    // 2. Workspace-anchored Server Policy group prohibition: member-only edit adds `f.userId` to
+    //    `contractors` (statement bytes unchanged) -> live exposureDigest changes immediately,
+    //    and moving `f.userId` back out restores the original exposureDigest.
+    const withMember: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      groups: [{ id: 'contractors', members: [f.userId] }],
+      statements: [groupStatement],
+    };
+    admitServerPolicyInCore(f.fixture.core, withMember, f.userId);
+    const ownerWith = {
+      dataRoot: f.fixture.dataRoot,
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, { serverPolicy: withMember }),
+    };
+    const freshAdmitWithMember = await evaluateSandboxSharingAdmission({
+      owner: ownerWith,
+      candidate: workerB,
+      candidateManifest: f.manifest,
+      sandbox: f.makeOpenSandbox(workerA),
+      sandboxManifest: f.manifest,
+      openResidents: [workerA],
+    });
+    expect(freshAdmitWithMember.decision).toBe('admit');
+    if (freshAdmitWithMember.decision !== 'admit') throw new Error('Expected admit');
+    expect(freshAdmitWithMember.exposureDigest).not.toBe(admitted.exposureDigest);
+
+    const backOut = await evaluateSandboxSharingAdmission({
+      owner: ownerWithout,
+      candidate: workerB,
+      candidateManifest: f.manifest,
+      sandbox: f.makeOpenSandbox(workerA),
+      sandboxManifest: f.manifest,
+      openResidents: [workerA],
+    });
+    expect(backOut.decision).toBe('admit');
+    if (backOut.decision !== 'admit') throw new Error('Expected admit');
+    expect(backOut.exposureDigest).toBe(admitted.exposureDigest);
+
+    // 3. Workspace Policy Thread prohibition naming a group:
+    //    Before adding `f.userId`, two Workers of `agent-a` in threadA and threadB share cleanly at join and call time.
+    //    After a member-only edit adds `f.userId` to `thread-a-blocked` (statement bytes unchanged),
+    //    join refuses sharing and live call parity immediately returns `refuse-and-stop`.
+    const workerAOnB = f.makeWorker({
+      threadId: f.threadB,
+      agentId: 'agent-a',
+      runtimeKind: 'codex',
+    });
+    const threadABoundary: PolicyDocumentV1['statements'][number] = {
+      id: 'ws_boundary_thread_a_group',
+      kind: 'managed-boundary',
+      state: 'active',
+      author: { kind: 'human', id: f.userId },
+      authority: { kind: 'human', userId: f.userId },
+      authoredAt: BASE_TIME,
+      lifetime: {
+        anchor: {
+          kind: 'workspace',
+          id: f.fixture.workspaceId,
+          owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
+        },
+      },
+      scope: {
+        subjects: [],
+        resources: [
+          {
+            kind: 'container',
+            container: {
+              kind: 'thread',
+              id: f.threadA,
+              owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
+            },
+          },
+        ],
+        actions: [],
+      },
+    };
+    const threadAAllowAgent: PolicyDocumentV1['statements'][number] = {
+      id: 'ws_allow_agent_a_thread_a',
+      kind: 'permission',
+      state: 'active',
+      author: { kind: 'human', id: f.userId },
+      authority: { kind: 'human', userId: f.userId },
+      authoredAt: BASE_TIME,
+      lifetime: {
+        anchor: {
+          kind: 'workspace',
+          id: f.fixture.workspaceId,
+          owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
+        },
+      },
+      scope: {
+        subjects: [{ kind: 'human', id: f.userId }],
+        resources: [
+          {
+            kind: 'container',
+            container: {
+              kind: 'thread',
+              id: f.threadA,
+              owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
+            },
+          },
+        ],
+        actions: ['thread.read', 'workspace.write', 'network.egress', 'vault.use'],
+      },
+      effect: 'allow',
+      grant: { kind: 'agent-process', agentId: 'agent-a' },
+    };
+    const threadGroupStatement: PolicyDocumentV1['statements'][number] = {
+      id: 'ws_prohibit_group_thread_a',
+      kind: 'permission',
+      state: 'active',
+      author: { kind: 'human', id: f.userId },
+      authority: { kind: 'human', userId: f.userId },
+      authoredAt: BASE_TIME,
+      lifetime: {
+        anchor: {
+          kind: 'workspace',
+          id: f.fixture.workspaceId,
+          owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
+        },
+      },
+      scope: {
+        subjects: [{ kind: 'group', id: 'thread-a-blocked' }],
+        resources: [
+          {
+            kind: 'container',
+            container: {
+              kind: 'thread',
+              id: f.threadA,
+              owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
+            },
+          },
+        ],
+        actions: ['thread.read'],
+      },
+      effect: 'prohibit',
+      grant: { kind: 'ordinary' },
+    };
+    const wsStatements = [threadABoundary, threadAAllowAgent, threadGroupStatement];
+    const wsOwnerWithout = {
+      dataRoot: f.fixture.dataRoot,
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
+        serverPolicy: withoutMember,
+        workspacePolicy: {
+          schemaVersion: 1,
+          groups: [{ id: 'thread-a-blocked', members: [] }],
+          statements: wsStatements,
+        },
+      }),
+    };
+    const wsAdmitBefore = await evaluateSandboxSharingAdmission({
+      owner: wsOwnerWithout,
+      candidate: workerAOnB,
+      candidateManifest: f.manifest,
+      sandbox: f.makeOpenSandbox(workerA),
+      sandboxManifest: f.manifest,
+      openResidents: [workerA],
+    });
+    expect(wsAdmitBefore, JSON.stringify(wsAdmitBefore)).toMatchObject({ decision: 'admit' });
+    expect(
+      await evaluateSharedSandboxCallParity({
+        owner: wsOwnerWithout,
+        sandboxRuntimeId: 'sbx_ws_group_edit',
+        storedState: {
+          fenced: false,
+          openParticipants: [storedRefOf(workerA), storedRefOf(workerAOnB)],
+        },
+        openWorkers: [workerA, workerAOnB],
+      })
+    ).toMatchObject({ allowed: true });
+
+    const wsOwnerWith = {
+      dataRoot: f.fixture.dataRoot,
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
+        serverPolicy: withoutMember,
+        workspacePolicy: {
+          schemaVersion: 1,
+          groups: [{ id: 'thread-a-blocked', members: [f.userId] }],
+          statements: wsStatements,
+        },
+      }),
+    };
+    expect(
+      await evaluateSandboxSharingAdmission({
+        owner: wsOwnerWith,
+        candidate: workerAOnB,
+        candidateManifest: f.manifest,
+        sandbox: f.makeOpenSandbox(workerA),
+        sandboxManifest: f.manifest,
+        openResidents: [workerA],
+      })
+    ).toMatchObject({ decision: 'separate-sandbox', reason: 'resident-authority-invalid' });
+    expect(
+      await evaluateSharedSandboxCallParity({
+        owner: wsOwnerWith,
+        sandboxRuntimeId: 'sbx_ws_group_edit',
+        storedState: {
+          fenced: false,
+          openParticipants: [storedRefOf(workerA), storedRefOf(workerAOnB)],
+        },
+        openWorkers: [workerA, workerAOnB],
+      })
+    ).toEqual({
+      allowed: false,
+      fastPath: false,
+      action: 'refuse-and-stop',
+      reason: 'candidate-authority-invalid',
+      neighbourMessage: SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
+    });
+
+    // R3 control: an unchanged group-free Policy produces the exact pre-groups v2 exposureDigest
+    // (bare 64-hex statement segment, no duplicate `sha256:` prefix).
+    const groupFreeWsStatements = [threadABoundary, threadAAllowAgent];
+    const groupFreeOwner = {
+      dataRoot: f.fixture.dataRoot,
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
+        workspacePolicy: {
+          schemaVersion: 1,
+          statements: groupFreeWsStatements,
+        },
+      }),
+    };
+    const groupFreeAdmit = await evaluateSandboxSharingAdmission({
+      owner: groupFreeOwner,
+      candidate: workerAOnB,
+      candidateManifest: f.manifest,
+      sandbox: f.makeOpenSandbox(workerA),
+      sandboxManifest: f.manifest,
+      openResidents: [workerA],
+    });
+    expect(groupFreeAdmit.decision).toBe('admit');
+    if (groupFreeAdmit.decision !== 'admit') throw new Error('expected admit');
+    const preGroupsStatementProjection = (withExtraShaPrefix: boolean) =>
+      groupFreeWsStatements
+        .map(
+          (statement) =>
+            `${statement.kind}:${statement.id}:${withExtraShaPrefix ? 'sha256:' : ''}${sha256CanonicalJson(statement)}`
+        )
+        .sort(compareCodeUnits);
+    const baseExpectedPayload = {
+      version: SHARED_SANDBOX_EXPOSURE_VERSION,
+      workspaceRole: groupFreeAdmit.subject.workspaceRole,
+      isAdministrator: groupFreeAdmit.subject.isAdministrator,
+      mayNetwork: true,
+      mayUseVault: true,
+      closedThreadIds: [],
+      effectiveWorkspacePolicyStatements: preGroupsStatementProjection(false),
+      effectiveServerPolicyStatements: [],
+      liveServerPolicyToolDecisions: [],
+      liveAllowedLogicalModelIds: 'all',
+      packageAllowedLogicalModels: ['claude-sonnet', 'gpt-5'],
+      llmMode: 'gateway',
+      suppliedMcpServers: [],
+      liveTeamToolAccess: [],
+      sandboxPolicy: {
+        filesystem: { default: 'deny', rules: [] },
+        network: { default: 'deny', rules: [] },
+        process: { default: 'deny', rules: [] },
+        secrets: { visibility: 'placeholder-only' },
+        artifacts: { outputsMustBeDeclared: true },
+      },
+      liveNetworkGrants: resolveAgentSandboxNetwork(undefined, undefined),
+      reachableWorkspaceVaultGrants: [],
+      reachableServerMcpGrants: [],
+      declaredSecrets: [],
+    };
+    expect(groupFreeAdmit.exposureDigest).toBe(
+      `sha256:${sha256CanonicalJson(baseExpectedPayload)}`
+    );
+    expect(groupFreeAdmit.exposureDigest).not.toBe(
+      `sha256:${sha256CanonicalJson({
+        ...baseExpectedPayload,
+        effectiveWorkspacePolicyStatements: preGroupsStatementProjection(true),
+      })}`
+    );
   });
 
   it('refuses only the single call (never stops siblings) on missing-required-fact or stored-participants-mismatch and recovers on the next call', async () => {

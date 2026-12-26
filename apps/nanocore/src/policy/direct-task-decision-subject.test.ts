@@ -529,6 +529,7 @@ describe('direct-Task Kernel baseline and observer selection (gh-908)', () => {
     const emptyDoc = validatePolicyDocument({ schemaVersion: 1, statements: [] });
     const policyBase = {
       document: emptyDoc,
+      documentScope: 'server' as const,
       now: NOW_MS,
       authorCurrent: () => true,
       anchorCurrent: () => true,

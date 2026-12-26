@@ -361,6 +361,12 @@ describe('Now', () => {
     ).toBe('Stopping…');
   });
 
+  it('does not use the start of a run as the time it stopped or finished', () => {
+    const startedAt = new Date(NOW - 20 * 60 * 1000).toISOString();
+    expect(deriveNow({ ...base, turn: { status: 'interrupted', startedAt } }).text).toBe('Stopped');
+    expect(deriveNow({ ...base, turn: { status: 'completed', startedAt } }).text).toBeUndefined();
+  });
+
   it('says a run ended with a problem within 24 hours', () => {
     const model = deriveNow({
       ...base,

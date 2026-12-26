@@ -183,6 +183,7 @@ describe('P1 quarantine lifetime through the public Policy statement owner', () 
       mutating: false,
       policy: {
         document: admitted,
+        documentScope: 'server' as const,
         subject,
         now: Date.parse('2026-11-14T12:00:00Z'),
         authorCurrent: (_id: string) => false,

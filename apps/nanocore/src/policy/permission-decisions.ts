@@ -3,6 +3,7 @@ import {
   type AuditEvent,
   allocateEntityId,
   type PolicyDecisionV1,
+  type PolicyEvaluatedRulesV1,
   type PolicyInvocationV1,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
@@ -78,6 +79,8 @@ export interface RecordProductPermissionDecisionInput<User extends UserScope = U
   enforcementPoint: string;
   /** Exact mediated evaluation, absent on specialized records. */
   mediation?: PolicyDecisionV1;
+  /** Bounded authored Policy statements evaluated for this decision. */
+  evaluatedRules?: PolicyEvaluatedRulesV1;
   /** Gate participant evidence published on this decision's existing linked Audit. */
   policyInvocation?: PolicyInvocationV1;
   /** Ephemeral limits consumed by this final allowing Workspace decision. */
@@ -241,6 +244,7 @@ export function recordGatewayPolicyDecision(
     result: input.result,
     reasonCode: input.reasonCode,
     enforcementPoint: 'llm.gateway.policy',
+    evaluatedRules: { schemaVersion: 1, entries: [], truncated: false },
     ...(input.now ? { now: input.now } : {}),
   });
 }

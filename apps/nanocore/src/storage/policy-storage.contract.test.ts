@@ -16,7 +16,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, type PolicyDocumentV1, PolicyDocumentV1Schema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -28,6 +28,7 @@ import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   compileServerPolicy,
   EMPTY_COMPILED_SERVER_POLICY,
+  readAdmittedPolicyDocumentOffMain,
   readAdmittedServerPolicy,
   registerLoadedServerPolicy,
   runWithAdmittedPolicySnapshot,
@@ -50,6 +51,8 @@ import {
   recordBootPolicySelfCheckDecisions,
   recordProductPermissionDecision,
 } from '../policy/permission-decisions.js';
+import { policyCopy } from '../policy/policy-copy.js';
+import { readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
   type SchedulerAdmissionAuthorityRecord,
@@ -57,9 +60,9 @@ import {
 } from '../policy/worker-lineage-authorizer.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
-import { bindWorkspaceSqlite, openCoreDb, type UserDb } from './db.js';
+import { bindWorkspaceSqlite, openCoreDb, openUserDb, openWorkspaceDb, type UserDb } from './db.js';
 import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { applyMigrations, applyNativeScopeMigrations } from './migrate.js';
+import { applyMigrations, applyNativeScopeMigrations, applyScopedMigrations } from './migrate.js';
 
 const roots: string[] = [];
 const handles: Database.Database[] = [];
@@ -1522,5 +1525,162 @@ describe('Policy Tier 1 storage contracts', () => {
         statementRef
       )
     ).toBe(1);
+  });
+
+  it('enforces evaluated_rules_json SQL CHECK in core, workspace, and user databases, keeps legacy NULL rows readable, and fails closed on damaged JSON in copy verification', () => {
+    const { dataRoot, coreDb, workspaceId, ownerUserId } = setupCoreWithUserAndWorkspace(
+      'openkit-pol-eval-rules-check-'
+    );
+    const wsDb = openWorkspaceDb(dataRoot, workspaceId);
+    const userDb = openUserDb(dataRoot, ownerUserId);
+    applyScopedMigrations(wsDb);
+    applyScopedMigrations(userDb);
+    const insertSql = `INSERT INTO permission_decisions (
+      decision_id, schema_version, owner_scope, workspace_id, policy_engine_version,
+      policy_snapshot_id, subject_summary_json, action, resource_summary_json,
+      context_summary_json, result, reason_code, enforcement_point, mediation_json,
+      evaluated_rules_json, required_approval_kind, approval_id, audit_event_id, created_at
+    ) VALUES (?, 1, ?, ?, 'fixture:v1', 'snap', '{}', 'tool.use', '{}', '{}', 'allow', 'granted', 'test', NULL, ?, NULL, NULL, NULL, '2026-12-26T00:00:00.000Z')`;
+    try {
+      for (const [db, scope, wsId] of [
+        [coreDb.sqlite, 'server', null],
+        [wsDb.sqlite, 'workspace', workspaceId],
+        [userDb.sqlite, 'user', null],
+      ] as const) {
+        expect(() =>
+          db
+            .prepare(insertSql)
+            .run('pd_00000000-0000-7000-8000-000000000101', scope, wsId, 'not-json')
+        ).toThrow();
+        expect(() =>
+          db.prepare(insertSql).run('pd_00000000-0000-7000-8000-000000000102', scope, wsId, '[]')
+        ).toThrow();
+        const legacyId = 'pd_00000000-0000-7000-8000-000000000103';
+        db.prepare(insertSql).run(legacyId, scope, wsId, null);
+        const legacyRow = db
+          .prepare('SELECT * FROM permission_decisions WHERE decision_id = ?')
+          .get(legacyId);
+        expect(readPermissionDecisionRowV1(legacyRow).evaluatedRules).toBeUndefined();
+      }
+
+      const damagedId = 'pd_00000000-0000-7000-8000-000000000199';
+      wsDb.sqlite
+        .prepare(insertSql)
+        .run(
+          damagedId,
+          'workspace',
+          workspaceId,
+          JSON.stringify({ schemaVersion: 1, entries: [], truncated: true })
+        );
+      const damagedRows = wsDb.sqlite
+        .prepare('SELECT * FROM permission_decisions WHERE decision_id = ?')
+        .all(damagedId) as Record<string, unknown>[];
+      expect(() => readPermissionDecisionRowV1(damagedRows[0])).toThrow();
+      expect(() =>
+        policyCopy[0]!.verify({
+          rows: (table: string) => (table === 'permission_decisions' ? damagedRows : []),
+        } as unknown as Parameters<NonNullable<(typeof policyCopy)[0]['verify']>>[0])
+      ).toThrow();
+    } finally {
+      wsDb.sqlite.close();
+      userDb.sqlite.close();
+    }
+  });
+
+  it('reuses only the deep-frozen compiled document in readAdmittedPolicyDocumentOffMain and refuses in-place mutations on rawInput identically to fresh copies', async () => {
+    const { dataRoot, coreDb, workspaceId, ownerUserId, memberUserId } =
+      setupCoreWithUserAndWorkspace('openkit-pol-offmain-mutable-');
+    const rawPolicy = {
+      schemaVersion: 1 as const,
+      groups: [{ id: 'contractors', members: [] as string[] }],
+      statements: [
+        {
+          id: 'prohibit-tool-contractors',
+          kind: 'permission' as const,
+          state: 'active' as const,
+          author: { kind: 'human' as const, id: ownerUserId },
+          authority: { kind: 'human' as const, userId: ownerUserId },
+          authoredAt: '2026-12-26T00:00:00.000Z',
+          lifetime: {
+            anchor: {
+              kind: 'workspace' as const,
+              id: workspaceId,
+              owner: { kind: 'workspace' as const, workspaceId },
+            },
+          },
+          scope: {
+            subjects: [{ kind: 'group' as const, id: 'contractors' }],
+            resources: [
+              {
+                kind: 'mcp-tool' as const,
+                workspaceId,
+                serverId: 'openkit-work',
+                toolName: 'work.artifact.submit',
+              },
+            ],
+            actions: ['tool.use'],
+          },
+          effect: 'prohibit' as const,
+          grant: { kind: 'ordinary' as const },
+        },
+      ],
+    };
+    const compiled = compileServerPolicy(rawPolicy);
+    expect(compiled.invalidError).toBeUndefined();
+    expect(compiled.hasActiveStatements).toBe(true);
+    await recordProductPermissionDecision({
+      coreDb,
+      decisionId: allocateEntityId('pd'),
+      ownerScope: 'server',
+      policyEngineVersion: 'nanocore-policy:v1',
+      policySnapshotId: compiled.revision,
+      subjectSummary: { kind: 'user', id: ownerUserId },
+      action: 'workspace.configure',
+      resourceSummary: { kind: 'policy', policyRevision: compiled.revision },
+      contextSummary: { operation: 'policy.write' },
+      result: 'allow',
+      reasonCode: 'granted',
+      enforcementPoint: 'policy.write@decide',
+      auditActor: { kind: 'user', id: ownerUserId },
+    });
+
+    // Mutate the original raw input in place after compiling and admitting the empty-group revision.
+    rawPolicy.groups[0]!.members.push(memberUserId);
+    const freshCopy: PolicyDocumentV1 = structuredClone(rawPolicy);
+
+    // Both the mutated original raw object and a fresh copy of those bytes fail closed as unadmitted.
+    for (const candidate of [rawPolicy, freshCopy]) {
+      await expect(
+        readAdmittedPolicyDocumentOffMain(dataRoot, candidate, compiled)
+      ).rejects.toMatchObject({
+        code: 'policy_admission_unavailable',
+        status: 503,
+      });
+    }
+
+    // Passing the deep-frozen compiled document hits the O(1) fast path without re-parsing.
+    const parseSpy = vi.spyOn(PolicyDocumentV1Schema, 'parse');
+    try {
+      const admitted = await readAdmittedPolicyDocumentOffMain(
+        dataRoot,
+        compiled.document,
+        compiled
+      );
+      expect(admitted).toBe(compiled.document);
+      expect(parseSpy).not.toHaveBeenCalled();
+    } finally {
+      parseSpy.mockRestore();
+    }
+
+    // An invalid compiled Policy still fails closed with 503 on its rawInput.
+    const brokenRaw = { schemaVersion: 1, statements: 'not-an-array' };
+    const brokenCompiled = compileServerPolicy(brokenRaw);
+    expect(brokenCompiled.invalidError).toBeDefined();
+    await expect(
+      readAdmittedPolicyDocumentOffMain(dataRoot, brokenRaw, brokenCompiled)
+    ).rejects.toMatchObject({
+      code: 'policy_admission_unavailable',
+      status: 503,
+    });
   });
 });

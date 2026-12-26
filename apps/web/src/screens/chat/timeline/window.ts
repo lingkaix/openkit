@@ -7,7 +7,7 @@ import type {
 import type { ThreadItem } from '../data';
 import { noteAdmittedArgumentDigest } from './argument-digest';
 import { recordedFailureText } from './owner-error';
-import { outcomeLine, recordedCount } from './present';
+import { isStepItem, outcomeLine, recordedCount } from './present';
 import type { AgentProfileId } from './profiles';
 import type { TimelineEntry } from './source';
 
@@ -419,6 +419,9 @@ export function previewItems(run: TimelineRunEntry): TimelineItem[] {
 /** A preview drawn at its narrative position. `afterItemId` null means it is first. */
 export interface NarrativePreview {
   id: string;
+  type: TimelineItem['type'];
+  field: Extract<TimelineItem['detail'], { kind: 'preview' }>['field'];
+  loadFailed?: boolean;
   afterItemId: string | null;
   text: string;
   truncated: boolean;
@@ -428,19 +431,26 @@ export interface NarrativePreview {
 /** Every preview, including one that is not truncated, in read order. */
 export function narrativePreviews(items: readonly TimelineItem[]): NarrativePreview[] {
   const previews: NarrativePreview[] = [];
-  let afterItemId: string | null = null;
+  // The step disclosure and the narrative are separate reading orders.
+  const previous: Record<NarrativePreview['placement'], string | null> = {
+    narrative: null,
+    step: null,
+  };
   for (const item of items) {
     if (item.detail.kind === 'preview') {
       previews.push({
         id: item.id,
-        afterItemId,
+        type: item.type,
+        field: item.detail.field,
+        afterItemId: previous[item.placement],
         text: item.detail.text,
         truncated: item.detail.truncated,
         placement: item.placement,
       });
       continue;
     }
-    afterItemId = item.id;
+    // Core also pages summaries and knowledge with steps. Neither has a row in the step list.
+    if (item.placement === 'narrative' || isStepItem(item)) previous[item.placement] = item.id;
   }
   return previews;
 }
@@ -484,6 +494,7 @@ export function entryFromRun(run: TimelineRunEntry): TimelineEntry {
   const failedStepCount = recordedCount(run.statistics.failedStepCount);
   return {
     turnId: run.id,
+    status: run.status,
     header: { copyKey: 'run-trigger' },
     narrative: run.narrative.map((item) => ({ kind: item.type, itemId: item.id })),
     notes: run.noteItemIds.map((itemId) => ({
@@ -515,17 +526,6 @@ export function entryFromRun(run: TimelineRunEntry): TimelineEntry {
       ...(run.plan ? [{ id: run.plan.id, policy: run.plan.policy ?? null }] : []),
     ],
   };
-}
-
-export function turnHasCompletedAnswer(runs: readonly TimelineRunEntry[], turnId: string): boolean {
-  const run = runs.find((candidate) => candidate.id === turnId);
-  if (!run) return false;
-  return run.narrative.some(
-    (item) =>
-      item.type === 'assistant-message' &&
-      item.status === 'completed' &&
-      item.detail.kind === 'complete'
-  );
 }
 
 export function runHasDecision(run: TimelineRunEntry): boolean {

@@ -5,11 +5,20 @@ import type {
 } from '@openkit/app-api-schemas';
 import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
 
-/** Plain-text exact effect used by inline, overview, and phone approval decisions. */
+/** Each value stays separate from its label, even if the value looks like another field. */
+export type ApprovalField = {
+  position: number;
+  label: string;
+  itemCount?: number;
+  depth: number;
+  value: string | number | boolean | null | undefined;
+};
+
+/** One projection for the decision surfaces and the plain-text grant preview. */
 export type PlainApprovalEffect = {
-  /** Complete effect detail with object structure rendered as labeled lines. */
-  detailText: string;
-  /** Bounded summary followed by `detailText`. */
+  summary: string;
+  notice: string | null;
+  fields: ApprovalField[];
   text: string;
 };
 
@@ -73,20 +82,21 @@ export function approvedCallEnd(
   return undefined;
 }
 
-/** What Core wrote when an undecided request ended on a later run. */
-export function endedApprovalText(
-  items: ListThreadItemsResponse['items'],
-  requestItemId: string
-): string | undefined {
-  for (const item of items)
+/** Core's published endings by request Item, including those recorded on a later run. */
+export function approvalEndings(items: ListThreadItemsResponse['items']): Map<string, string> {
+  const endings = new Map<string, string>();
+  for (const item of items) {
     if (
       item.type === 'status' &&
-      item.causationId === requestItemId &&
+      item.causationId &&
       ENDED_STATUS_TITLES.has(item.title) &&
-      item.summary
-    )
-      return item.summary;
-  return undefined;
+      item.summary &&
+      !endings.has(item.causationId)
+    ) {
+      endings.set(item.causationId, item.summary);
+    }
+  }
+  return endings;
 }
 
 const KEY_ORDER = [
@@ -115,43 +125,31 @@ const MAX_STRUCTURE_DEPTH = 512;
 
 class EffectDepthExceeded extends Error {}
 
-/**
- * Projects canonical detail JSON into labeled plain-text lines.
- *
- * Every object entry, array item, and scalar remains represented with its exact
- * key, type, and value boundary. Immutable Goal Plan bytes are themselves JSON,
- * so only the typed `goal.plan.approve` bytes field is decoded into the same
- * labeled form; the surrounding digest still names the exact bytes. Malformed,
- * non-object, or excessively nested detail cannot support a grant and returns null.
- */
-export function approvalEffectDetailPlainText(detail: string): string | null {
-  const value = parseJson(detail);
+/** Projects only the authorized effect. Invalid or excessively nested detail cannot support a grant. */
+export function plainApprovalEffect(
+  effect: ApprovalEffectPreview | null | undefined
+): PlainApprovalEffect | null {
+  if (effect?.status !== 'available') return null;
+  const value = parseJson(effect.detail);
   if (!isRecord(value)) return null;
-  const lines: string[] = [];
-  if (isRecord(value.goalDomain)) {
-    lines.push(
-      'This approval includes a scoped grant. Review who may act, the actions, the resources, and when the grant ends.',
-      ''
-    );
-  }
+  const fields: ApprovalField[] = [];
   try {
-    renderObjectEntries(value, 0, lines, value.operation === 'goal.plan.approve');
+    collectFields(value, 0, fields, value.operation === 'goal.plan.approve');
   } catch (error) {
     if (error instanceof EffectDepthExceeded) return null;
     throw error;
   }
-  return lines.length > 0 ? lines.join('\n') : null;
-}
-
-/** Projects the authorized server preview, or null when its detail cannot be shown completely. */
-export function plainApprovalEffect(
-  effect: ApprovalEffectPreview | null | undefined
-): PlainApprovalEffect | null {
-  if (!effect || effect.status !== 'available') return null;
-  const detailText = approvalEffectDetailPlainText(effect.detail);
-  if (detailText === null) return null;
   const summary = effect.summary.trim();
-  return { detailText, text: summary ? `${summary}\n${detailText}` : detailText };
+  const notice = isRecord(value.goalDomain)
+    ? 'This approval includes a scoped grant. Review who may act, the actions, the resources, and when the grant ends.'
+    : null;
+  const lines = fields.map(({ depth, label, value, itemCount }) => {
+    const key = /^[\w .-]+$/.test(label) && label.trim() === label ? label : JSON.stringify(label);
+    const scalar = value === undefined ? '' : ` ${JSON.stringify(value)}`;
+    const line = `${'  '.repeat(depth)}${key}:${itemCount == null ? scalar : ` [${itemCount}]`}`;
+    return line.replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029');
+  });
+  return { summary, notice, fields, text: [summary, notice, ...lines].filter(Boolean).join('\n') };
 }
 
 function parseJson(text: string): unknown {
@@ -166,81 +164,43 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function renderObjectEntries(
-  value: Record<string, unknown>,
-  indent: number,
-  lines: string[],
+/** Keep the recorded keys and array positions. Only Goal Plan bytes contain a second JSON document. */
+function collectFields(
+  value: Record<string, unknown> | unknown[],
+  depth: number,
+  fields: ApprovalField[],
   decodePlanBytes = false
 ): void {
-  const entries = Object.entries(value).toSorted(
-    ([left], [right]) =>
-      (KEY_RANK.get(left) ?? KEY_ORDER.length) - (KEY_RANK.get(right) ?? KEY_ORDER.length)
-  );
-  if (entries.length === 0) {
-    lines.push(`${spaces(indent)}No fields.`);
-    return;
-  }
-  for (const [key, original] of entries) {
-    const isPlanBytes = decodePlanBytes && key === 'bytes';
-    const item = isPlanBytes ? planBytesDisplayValue(original) : original;
-    const label = labelForKey(key, isPlanBytes);
-    const prefix = `${spaces(indent)}${label}:`;
-    if (isScalar(item)) {
-      appendScalar(lines, `${prefix} `, item, indent + 2);
-    } else if (isEmptyStructured(item)) {
-      lines.push(
-        `${prefix} ${Array.isArray(item) ? 'array with no items' : 'object with no fields'}`
+  if (depth > MAX_STRUCTURE_DEPTH) throw new EffectDepthExceeded();
+  const entries = Array.isArray(value)
+    ? value.map((item, index) => [`Item ${index + 1}`, item] as const)
+    : Object.entries(value).toSorted(
+        ([left], [right]) =>
+          (KEY_RANK.get(left) ?? KEY_ORDER.length) - (KEY_RANK.get(right) ?? KEY_ORDER.length)
       );
-    } else {
-      lines.push(`${prefix} ${Array.isArray(item) ? 'array' : 'object'}`);
-      renderStructured(item, indent + 2, lines);
-    }
-  }
-}
-
-function renderStructured(value: unknown, indent: number, lines: string[]): void {
-  // Nested arguments originate outside this client. Bound projection recursion;
-  // the approval remains visible but fails closed instead of risking the decision surface.
-  if (indent > MAX_STRUCTURE_DEPTH * 2) throw new EffectDepthExceeded();
-  if (Array.isArray(value)) {
-    if (value.length === 0) {
-      lines.push(`${spaces(indent)}No items.`);
-      return;
-    }
-    value.forEach((item, index) => {
-      const prefix = `${spaces(indent)}Item ${index + 1}:`;
-      if (isScalar(item)) {
-        appendScalar(lines, `${prefix} `, item, indent + 2);
-      } else if (isEmptyStructured(item)) {
-        lines.push(
-          `${prefix} ${Array.isArray(item) ? 'array with no items' : 'object with no fields'}`
-        );
-      } else {
-        lines.push(`${prefix} ${Array.isArray(item) ? 'array' : 'object'}`);
-        renderStructured(item, indent + 2, lines);
-      }
+  if (!entries.length)
+    fields.push({
+      position: fields.length,
+      label: Array.isArray(value) ? 'No items.' : 'No fields.',
+      depth,
+      value: undefined,
     });
-    return;
+  for (const [key, original] of entries) {
+    const plan = decodePlanBytes && key === 'bytes';
+    const item = plan ? planBytesDisplayValue(original) : original;
+    const label = plan ? 'Plan content (bytes)' : key;
+    if (isScalar(item)) fields.push({ position: fields.length, label, depth, value: item });
+    else if (Array.isArray(item) || isRecord(item)) {
+      fields.push({
+        position: fields.length,
+        label,
+        depth,
+        value: undefined,
+        itemCount: Array.isArray(item) ? item.length : undefined,
+      });
+      collectFields(item, depth + 1, fields);
+    }
   }
-  if (isRecord(value)) renderObjectEntries(value, indent, lines);
-}
-
-function appendScalar(
-  lines: string[],
-  prefix: string,
-  value: string | number | boolean | null,
-  continuationIndent: number
-): void {
-  const [first, ...rest] = scalarText(value).split('\n');
-  lines.push(`${prefix}${first}`);
-  for (const line of rest) lines.push(`${spaces(continuationIndent)}${line}`);
-}
-
-function scalarText(value: string | number | boolean | null): string {
-  if (value === null) return 'null';
-  if (typeof value === 'boolean') return `boolean ${value ? 'yes' : 'no'}`;
-  if (typeof value === 'number') return `number ${String(value)}`;
-  return `text ${quotedExactText(value)}`;
 }
 
 function planBytesDisplayValue(value: unknown): unknown {
@@ -251,25 +211,6 @@ function planBytesDisplayValue(value: unknown): unknown {
 
 function isScalar(value: unknown): value is string | number | boolean | null {
   return value === null || ['string', 'number', 'boolean'].includes(typeof value);
-}
-
-function isEmptyStructured(value: unknown): boolean {
-  return Array.isArray(value)
-    ? value.length === 0
-    : isRecord(value) && Object.keys(value).length === 0;
-}
-
-function labelForKey(key: string, planBytes: boolean): string {
-  const exactKey = `field ${quotedExactText(key)}`;
-  return planBytes ? `Plan content (${exactKey})` : `Field ${quotedExactText(key)}`;
-}
-
-function quotedExactText(value: string): string {
-  return JSON.stringify(value).replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029');
-}
-
-function spaces(count: number): string {
-  return ' '.repeat(count);
 }
 
 /** Both decision surfaces require the full source and the complete rendered effect. */

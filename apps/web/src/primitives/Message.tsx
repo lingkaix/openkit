@@ -39,13 +39,14 @@ export interface UserMessageProps {
   author: string;
   /** True only for the authenticated human account. */
   isSelf: boolean;
+  time?: ReactNode;
   /** The actual body element for the conversation owner's viewport observation. */
   bodyRef?: Ref<HTMLDivElement>;
   children: ReactNode;
 }
 
 /** Human message with a circular identity row and a bubble; only the viewer aligns right. */
-export function UserMessage({ author, isSelf, bodyRef, children }: UserMessageProps) {
+export function UserMessage({ author, isSelf, time, bodyRef, children }: UserMessageProps) {
   return (
     <article
       aria-label={`Message from ${author}${isSelf ? ' (You)' : ''}`}
@@ -56,16 +57,17 @@ export function UserMessage({ author, isSelf, bodyRef, children }: UserMessagePr
       >
         <Avatar
           hue="you"
-          initials={Array.from(author).slice(0, 2).join('').toUpperCase()}
+          initials={Array.from(author).slice(0, 1).join('').toUpperCase()}
           name={author}
           size="sm"
         />
         <span className="min-w-0 font-bold text-fg">{author}</span>
-        {isSelf ? <span>You</span> : null}
+        {isSelf && author !== 'You' ? <span>You</span> : null}
+        {time}
       </div>
       <div
         ref={bodyRef}
-        className="max-w-[min(100%,620px)] whitespace-pre-wrap rounded-ok-xl bg-sunken px-4 py-2.5 text-base text-fg"
+        className="max-w-[min(100%,620px)] whitespace-pre-wrap rounded-ok-xl border border-separator bg-card px-4 py-2.5 text-base text-fg"
       >
         {children}
       </div>
@@ -81,7 +83,7 @@ export interface AssistantMessageProps {
   /** Author display name. */
   author: string;
   /** Relative time, e.g. "2m ago". */
-  time?: string;
+  time?: ReactNode;
   /** Origin channel; renders a quiet "via …" tag when set. */
   via?: string;
   /** The actual body element; Markdown rendering and author metadata remain separate. */

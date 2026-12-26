@@ -26,15 +26,22 @@
     {
       "idx": 3,
       "version": "6",
-      "when": 1798370000000,
-      "tag": "0003_vault_owner_records",
+      "when": 1798360000000,
+      "tag": "0003_permission_decision_evaluated_rules",
       "breakpoints": true
     },
     {
       "idx": 4,
       "version": "6",
+      "when": 1798370000000,
+      "tag": "0004_vault_owner_records",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
       "when": 1798370001000,
-      "tag": "0004_vault_owner_values",
+      "tag": "0005_vault_owner_values",
       "breakpoints": true
     }
   ]

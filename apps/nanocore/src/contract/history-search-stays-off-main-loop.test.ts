@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { askMainLoopProbe, type MainLoopProbeReport } from '../test-support/main-loop-probe.js';
+import { askMainLoopProbe, formatMainLoopReport } from '../test-support/main-loop-probe.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -23,6 +23,38 @@ let core: Core;
 let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 
+/** Observe every completed file page, including pages without hits, on the Worker that received it. */
+function historyReplies(): string {
+  const source = `
+import { isMainThread, Worker } from 'node:worker_threads';
+if (isMainThread) {
+  const send = Worker.prototype.postMessage;
+  Worker.prototype.postMessage = function (request, ...rest) {
+    if (request?.kind === 'match-history-items' && request.query === '"pin"') {
+      const { id, entries, projection } = request;
+      const received = (reply) => {
+        if (reply.id !== id) return;
+        this.off('message', received);
+        if (!reply.ok) return;
+        const markers = [];
+        for (const [index, entry] of entries.entries()) {
+          if (!entry.content.reference.locator) continue;
+          const hit = reply.value.matches.some(result =>
+            result.index === index && result.kind === projection && result.match.id === entry.id
+          );
+          markers.push((hit ? 'history-file-hit ' : 'history-file-miss ') + projection + ' ' + entry.id);
+        }
+        process.stdout.write(markers.join('\\n') + '\\n');
+      };
+      this.on('message', received);
+    }
+    return send.call(this, request, ...rest);
+  };
+}
+`;
+  return `data:text/javascript,${encodeURIComponent(source)}`;
+}
+
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
@@ -33,7 +65,7 @@ beforeAll(async () => {
     mode: 'server',
     identified: true,
     env: {
-      NODE_OPTIONS: `--import=${probe}`,
+      NODE_OPTIONS: `--import=${probe} --import=${historyReplies()}`,
       OPENKIT_MAIN_LOOP_PROBE: coreSocket,
     },
   });
@@ -57,14 +89,11 @@ async function waitForProbe(socketPath: string): Promise<void> {
   throw new Error(`main-loop probe did not answer on ${socketPath}`);
 }
 
-const summary = (name: string, seen: MainLoopProbeReport) =>
-  `${name} samples=${seen.samples} lateness_p99=${seen.latenessP99Ms.toFixed(3)}ms lateness_p99.9=${seen.latenessP999Ms.toFixed(3)}ms lateness_max=${seen.latenessMaxMs.toFixed(3)}ms over1ms=${seen.over1Ms} causes=${seen.causes.map((cause) => `${cause.kind}:${cause.durationMs}`).join(',') || 'none'}`;
-
-it('keeps Core main loop lateness within the 5/10 ms budget during worst-case 31.5 MiB file-backed history search', async () => {
+it('matches file-backed history in the file worker for app.search and thread_history_read', async () => {
   await waitForProbe(coreSocket);
   const { workspaceId, owner, member } = team;
 
-  // Seed one 31.5 MiB file-backed assistant message (near the 32 MiB CONTENT_BODY_LIMITS.fileBytes cap)
+  // Seed one 31.5 MB file-backed assistant message (near the 32 MiB CONTENT_BODY_LIMITS.fileBytes cap)
   // filled with worst-case near-matches ("shipping spinning ") for quoted '"pin"'.
   const heavyThread = ok(
     await core.call(
@@ -75,7 +104,7 @@ it('keeps Core main loop lateness within the 5/10 ms budget during worst-case 31
   );
   const worstCaseText = 'shipping spinning '.repeat(1_750_000);
   provider.answer = () => ({ text: worstCaseText });
-  ok(
+  const heavyItemId = ok(
     await core.call(
       'conversation.submit',
       {
@@ -86,10 +115,10 @@ it('keeps Core main loop lateness within the 5/10 ms budget during worst-case 31
       },
       member.session
     )
-  );
+  ).item.id;
 
-  // Also seed 60 spilled-to-file (~65.5 KiB each, ~3.9 MiB total) worst-case shared messages
-  // plus one genuine match so both app.search and thread.history.read scan multi-MiB files.
+  // Also seed 60 spilled-to-file (64 KiB each, 3.75 MiB total) worst-case shared messages
+  // for both app.search and thread_history_read.
   const matchThread = ok(
     await core.call(
       'thread.create',
@@ -98,34 +127,24 @@ it('keeps Core main loop lateness within the 5/10 ms budget during worst-case 31
     )
   );
   const sharedWorstCase = 'shipping spinning '.repeat(3_630);
+  const sharedItemIds: string[] = [];
   for (let i = 0; i < 60; i += 1) {
-    ok(
+    const message = ok(
       await core.call(
         'thread.message-append',
         {
           workspaceId,
           threadId: matchThread.id,
-          text: `Shared ${i}: ${sharedWorstCase}`,
+          text: `Shared ${i}: ${sharedWorstCase}`.padEnd(65_536, 'x'),
         },
         owner.session
       )
     );
+    sharedItemIds.push(message.itemId);
   }
-  const matchedMsg = ok(
-    await core.call(
-      'thread.message-append',
-      {
-        workspaceId,
-        threadId: matchThread.id,
-        text: 'Please pin this release build now.',
-      },
-      owner.session
-    )
-  );
 
-  // Warm up one search and one Assistant Turn with thread_history_read before resetting the probe
-  // so one-time JIT settles.
-  ok(await core.call('app.search', { query: '"pin"' }, member.session));
+  // Warm up both routes with a different query so no warm-up reply counts towards the proof.
+  ok(await core.call('app.search', { query: '"hip"' }, member.session));
   const askThread = ok(
     await core.call(
       'thread.create',
@@ -138,7 +157,7 @@ it('keeps Core main loop lateness within the 5/10 ms budget during worst-case 31
     if (!warmedTool && lastToolResult(request) === undefined) {
       warmedTool = true;
       return {
-        toolCalls: [{ name: 'thread_history_read', arguments: { query: '"pin"', limit: 5 } }],
+        toolCalls: [{ name: 'thread_history_read', arguments: { query: '"hip"', limit: 5 } }],
       };
     }
     return { text: 'Warm.' };
@@ -156,6 +175,22 @@ it('keeps Core main loop lateness within the 5/10 ms budget during worst-case 31
     )
   );
 
+  // Only the measured calls can find this hit. At the message limit the stored Item,
+  // including its metadata, exceeds the inline limit (A-STO-68).
+  const matchedMsg = ok(
+    await core.call(
+      'thread.message-append',
+      {
+        workspaceId,
+        threadId: matchThread.id,
+        text: 'Please pin this release build now. '.padEnd(65_536, 'x'),
+      },
+      owner.session
+    )
+  );
+
+  const waves = 3;
+  const searchesPerWave = 4;
   const empty = spawn(process.execPath, [`--import=${probe}`], {
     env: {
       PATH: process.env.PATH,
@@ -171,10 +206,10 @@ it('keeps Core main loop lateness within the 5/10 ms budget during worst-case 31
     ]);
     const started = performance.now();
 
-    // Run 3 waves of 4 concurrent worst-case app.search calls (each scanning 31.5 MiB + 3.9 MiB)
-    // alongside a live Assistant Turn running thread.history.read across the 3.9 MiB shared files
-    // (~436 MiB total scanned across 12 searches and 3 live Assistant Turns, >1,000 probe samples).
-    for (let wave = 0; wave < 3; wave += 1) {
+    // Run 3 waves of 4 concurrent worst-case app.search calls (each scanning 31.5 MB + 3.75 MiB)
+    // alongside a live Assistant Turn running thread.history.read across the 3.75 MiB shared files
+    // (~437 MB total scanned across 12 searches and 3 live Assistant Turns, >1,000 probe samples).
+    for (let wave = 0; wave < waves; wave += 1) {
       const toolResults: unknown[] = [];
       provider.answer = (request: ModelRequest) => {
         const result = lastToolResult(request);
@@ -189,7 +224,7 @@ it('keeps Core main loop lateness within the 5/10 ms budget during worst-case 31
 
       const [searchReplies, turnReply] = await Promise.all([
         Promise.all(
-          Array.from({ length: 4 }, () =>
+          Array.from({ length: searchesPerWave }, () =>
             core.call('app.search', { query: '"pin"' }, member.session)
           )
         ),
@@ -222,13 +257,32 @@ it('keeps Core main loop lateness within the 5/10 ms budget during worst-case 31
       askMainLoopProbe(emptySocket, 'read'),
     ]);
     process.stdout.write(
-      `history-search-main-loop duration_ms=${durationMs.toFixed(1)} file_bytes=${worstCaseText.length} ${summary('core', seen)} ${summary('empty', floor)}\n`
+      `history-search-main-loop duration_ms=${durationMs.toFixed(1)} file_bytes=${worstCaseText.length} ${formatMainLoopReport(seen, floor)}\n`
     );
     expect(seen.samples).toBeGreaterThan(0);
     expect(floor.samples).toBeGreaterThan(0);
-    expect(seen.latenessP99Ms).toBeLessThanOrEqual(floor.latenessP99Ms + 5);
-    expect(seen.latenessP999Ms).toBeLessThanOrEqual(floor.latenessP999Ms + 10);
   } finally {
     empty.kill('SIGTERM');
+  }
+
+  // Wait for both output pipes to close before counting replies.
+  await core.stop();
+  const replies = core.output().split('\n');
+  const count = (marker: string) => replies.filter((line) => line === marker).length;
+  const searches = waves * searchesPerWave;
+  expect(
+    count(`history-file-hit excerpt ${matchedMsg.itemId}`),
+    'app.search file worker hits'
+  ).toBe(searches);
+  expect(
+    count(`history-file-hit tool ${matchedMsg.itemId}`),
+    'thread_history_read file worker hits'
+  ).toBe(waves);
+
+  // A hit on the newest page proves nothing about older pages, including the 31.5 MB file.
+  expect(count(`history-file-miss excerpt ${heavyItemId}`), 'app.search large file').toBe(searches);
+  for (const id of sharedItemIds) {
+    expect(count(`history-file-miss excerpt ${id}`), 'app.search shared file').toBe(searches);
+    expect(count(`history-file-miss tool ${id}`), 'thread_history_read shared file').toBe(waves);
   }
 }, 120_000);

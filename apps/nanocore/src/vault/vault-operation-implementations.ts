@@ -1064,6 +1064,7 @@ export function createVaultOperationImplementations(dependencies: {
       const policyInput: InterceptionInput = {
         userDb,
         document,
+        documentScope: 'server',
         proposal,
         ...(context.delegatedBy === undefined ? {} : { auditDelegatedBy: context.delegatedBy }),
         authorizationRevision: authorityRevision,

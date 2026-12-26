@@ -46039,6 +46039,32 @@
                         "type": "number",
                         "const": 1
                       },
+                      "groups": {
+                        "maxItems": 256,
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string",
+                              "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+                            },
+                            "members": {
+                              "maxItems": 1024,
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              }
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "members"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
                       "statements": {
                         "type": "array",
                         "items": {
@@ -46986,6 +47012,24 @@
                                               "workspaceId",
                                               "threadId",
                                               "turnId"
+                                            ],
+                                            "additionalProperties": false
+                                          },
+                                          {
+                                            "type": "object",
+                                            "properties": {
+                                              "kind": {
+                                                "type": "string",
+                                                "const": "group"
+                                              },
+                                              "id": {
+                                                "type": "string",
+                                                "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+                                              }
+                                            },
+                                            "required": [
+                                              "kind",
+                                              "id"
                                             ],
                                             "additionalProperties": false
                                           }
@@ -48915,6 +48959,32 @@
                         "type": "number",
                         "const": 1
                       },
+                      "groups": {
+                        "maxItems": 256,
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string",
+                              "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+                            },
+                            "members": {
+                              "maxItems": 1024,
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              }
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "members"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
                       "statements": {
                         "type": "array",
                         "items": {
@@ -49862,6 +49932,24 @@
                                               "workspaceId",
                                               "threadId",
                                               "turnId"
+                                            ],
+                                            "additionalProperties": false
+                                          },
+                                          {
+                                            "type": "object",
+                                            "properties": {
+                                              "kind": {
+                                                "type": "string",
+                                                "const": "group"
+                                              },
+                                              "id": {
+                                                "type": "string",
+                                                "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+                                              }
+                                            },
+                                            "required": [
+                                              "kind",
+                                              "id"
                                             ],
                                             "additionalProperties": false
                                           }
@@ -165539,6 +165627,13 @@
                 "items": {
                   "type": "object",
                   "properties": {
+                    "document": {
+                      "type": "string",
+                      "enum": [
+                        "server",
+                        "workspace"
+                      ]
+                    },
                     "statementId": {
                       "type": "string",
                       "minLength": 1
@@ -165574,6 +165669,9 @@
                 "type": "null"
               }
             ]
+          },
+          "rulesTruncated": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -200811,5 +200909,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:82261dda6f4a90f527bc49bb8cfaf3a2cc2ab8be9741f1a6b8ed8dfcb9f17be4"
+  "x-openkit-source-digest": "sha256:315a113e6ad7a47488e907abefa9b4bdca6e7949d923178fb2a1b073e041e09c"
 }

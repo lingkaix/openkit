@@ -45,6 +45,8 @@ export const permissionDecisions = sqliteTable(
     enforcementPoint: text('enforcement_point').notNull(),
     /** Exact typed mediated evaluation, absent for specialized producers. */
     mediationJson: text('mediation_json'),
+    /** Bounded list of authored Policy rules evaluated for this decision (NULL on older rows). */
+    evaluatedRulesJson: text('evaluated_rules_json'),
     /** Approval kind required when result is require_approval. */
     requiredApprovalKind: text('required_approval_kind'),
     /** Linked approval id when present. */

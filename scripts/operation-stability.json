@@ -1732,7 +1732,7 @@
     "workspace.resource-access-request": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:d36305472d5da3594109277cd1bb6e7df02ebcf2cc5bd22cbbca3bfdf45517a5"
+      "digest": "sha256:bd2ebb3894ba6d52bf6b343451f15a2c47125ae1b1dd686a32c54f4975e999f4"
     },
     "workspace.resources": {
       "stability": "settled",

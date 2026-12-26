@@ -11,9 +11,13 @@ import {
   threadPath,
   threadRouteState,
   useConversationTargets,
+  useThreadDashboard,
   useWorkspaceSummaries,
   useWorkspaces,
 } from './data';
+import { runStatusLabel } from './timeline/copy';
+import { plainActorName, visibleStatusSummary } from './timeline/present';
+import { TimelineTime } from './timeline/TimelineTime';
 
 type StatusItem = Extract<ThreadItem, { type: 'status' }>;
 type UserInputResponseItem = Extract<ThreadItem, { type: 'user-input-response' }>;
@@ -313,6 +317,42 @@ export function AssistantHandoffQuestion({
   );
 }
 
+const handoffState = {
+  in_progress: 'In progress',
+  completed: 'Completed',
+  failed: 'Failed',
+  declined: 'Declined',
+};
+
+/** The recorded handoff state is not the receiving agent's execution state. */
+export function AgentHandoff({
+  item,
+  name,
+}: {
+  item: Extract<ThreadItem, { type: 'agent-handoff' }>;
+  name?: string;
+}) {
+  const agents = useAgents(
+    !name && item.owner.kind === 'workspace' ? item.owner.workspaceId : null
+  );
+  const recipient =
+    name ??
+    (agents.kind === 'observed'
+      ? agents.data.find((agent) => agent.id === item.toAgentId)?.name
+      : undefined);
+  return (
+    <details>
+      <summary className="cursor-pointer py-2 font-medium">
+        Handoff to {plainActorName(recipient, 'agent')} · {handoffState[item.status]}
+      </summary>
+      <p className="ok-meta">
+        <TimelineTime iso={item.createdAt} /> ·{' '}
+        {visibleStatusSummary(item.reason) ?? 'Task status unavailable.'}
+      </p>
+    </details>
+  );
+}
+
 /** Link shown after the exact receiving Thread has been proved through public projections. */
 export function AssistantTaskHandoffLink({ item }: { item: StatusItem }) {
   const target = useAssistantTaskHandoffTarget(item);
@@ -327,13 +367,43 @@ export function AssistantTaskHandoffLink({ item }: { item: StatusItem }) {
       />
     );
   }
-  if (!target.data) return null;
+  if (!target.data) return <p>Task details unavailable.</p>;
+  return <ReceivingTask {...target.data} />;
+}
+
+function ReceivingTask({ workspaceId, threadId }: AssistantHandoffTarget) {
+  const dashboard = useThreadDashboard(workspaceId, threadId, true, 'while-active');
+  const data = dashboard.isError ? undefined : dashboard.data;
+  const run = data?.turns.at(-1);
+  const agent = data?.participants.find(
+    (actor) => actor.kind === 'agent' && actor.id === run?.agentId
+  );
   return (
-    <Link
-      to={threadPath(target.data.workspaceId, target.data.threadId)}
-      state={threadRouteState('task')}
-    >
-      Open the receiving Thread
-    </Link>
+    <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+      <details className="min-w-0 flex-auto">
+        <summary className="cursor-pointer py-2 font-medium">
+          {data?.thread.name || 'Task'} ·{' '}
+          {dashboard.isPending ? 'Checking status…' : runStatusLabel(run?.status)}
+        </summary>
+        {data ? (
+          <p className="ok-meta">
+            {plainActorName(agent?.displayName, 'worker')} ·{' '}
+            {visibleStatusSummary(data.now?.step?.title ?? data.thread.preview) ??
+              'No further details.'}
+          </p>
+        ) : null}
+        {dashboard.isError ? (
+          <InlineAlert message="Couldn’t read the Task." onRetry={() => void dashboard.refetch()} />
+        ) : null}
+      </details>
+      <Link
+        to={threadPath(workspaceId, threadId)}
+        state={threadRouteState('task')}
+        aria-label="Open the receiving Thread"
+        className="text-sm font-medium underline"
+      >
+        Open Task
+      </Link>
+    </div>
   );
 }
