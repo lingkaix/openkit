@@ -8,10 +8,10 @@ import type {
   ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import { type ActorRef, type AuditEvent, responsibleUserIdForActor } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { OperationError } from '../operation-error.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
+import { normalizeExactOrigin, originOfEndpoint } from '../vault/destination.js';
 import { allowsGrantUse } from '../vault/grant-use.js';
 import {
   actionMcpCapability,
@@ -20,18 +20,15 @@ import {
   isServerMcpGrant,
   serverConnectorCapability,
 } from '../vault/server-mcp-authority.js';
-import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
+import { claimVaultValue, recordVaultUseDeliveredOffMain } from '../vault/vault-claim.js';
 import type { VaultGrantRecord } from '../vault/vault-grants.js';
 import type { VaultReferenceRecord } from '../vault/vault-references.js';
 import {
-  createVaultInjectionPlanOffMain,
-  createVaultInjectionReceiptOffMain,
   getVaultGrantOffMain,
   getVaultReferenceOffMain,
   hasOpenStopRequestForLaunchOffMain,
 } from '../vault/vault-storage.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
-import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import type { WorkerMcpGatewayCredentials } from './worker-mcp-gateway.js';
 
 /** What Core does at a tool server. A grant can name one of them. */
@@ -116,6 +113,14 @@ export function isPersonActionGrantEligible(
     grant.targetCapabilityId !== expectedCapability ||
     !grant.allowedInjectionPaths.includes('gateway-only')
   ) {
+    return false;
+  }
+  if (grant.destination == null) return false;
+  try {
+    if (normalizeExactOrigin(grant.destination) !== originOfEndpoint(use.endpoint)) {
+      return false;
+    }
+  } catch {
     return false;
   }
   if (isShared) {
@@ -208,28 +213,27 @@ interface OpenedPlannedVaultGrants {
 }
 
 /**
- * Single Vault plan/use/receipt opener shared by Workers, person MCP Actions, and Connector reads.
- * Keeps injection-plan and injection-receipt lifecycle in one owner.
+ * Single Vault claim/delivery opener shared by Workers, person MCP Actions, and Connector reads.
+ * Every secret leaves storage exclusively through `claimVaultValue` (`A-VLT-9`, `A-VLT-33`).
  */
-async function openPlannedVaultGrants(
+async function openClaimedVaultGrants(
   dataRoot: string,
   input: {
     readonly slots: readonly {
       readonly slot: string;
       readonly grantId: string;
       readonly capabilityId: (grant: VaultGrantRecord) => string;
-      readonly recordIdParts: (grant: VaultGrantRecord) => readonly string[];
-      readonly recordPrefix: 'mcp' | 'conn';
-      readonly backendCapabilityRequirement: string;
-      readonly receiptSummary: string;
+      readonly deliverySummary: string;
     }[];
     readonly isShared: boolean;
     readonly workspaceId: string;
     readonly callId: string;
     readonly actor: ActorRef;
     readonly delegatedBy?: AuditEvent['delegatedBy'];
-    readonly packageSnapshotId: string | null;
+    readonly agentId: string | null;
     readonly launchId: string | null;
+    readonly destination?: string | undefined;
+    readonly connectorDigestVerified?: boolean | undefined;
     readonly requireDistinctReferences?: boolean | undefined;
     readonly requireCurrent: (
       slot: string,
@@ -262,13 +266,13 @@ async function openPlannedVaultGrants(
     readonly slot: string;
     readonly grant: VaultGrantRecord;
     readonly version: number;
-    readonly planId: string;
-    readonly receiptId: string;
+    readonly useId: string;
     readonly summary: string;
   }[] = [];
   const seenReferences = new Set<string>();
+  const responsibleUserId = responsibleUserIdForActor(input.actor);
   try {
-    if (input.isShared && !responsibleUserIdForActor(input.actor)) {
+    if (input.isShared && !responsibleUserId) {
       throw new Error('Nobody is responsible for this use of a shared credential.');
     }
     if (
@@ -288,51 +292,35 @@ async function openPlannedVaultGrants(
         }
         seenReferences.add(reference.referenceId);
       }
-      const recordId = (kind: 'plan' | 'receipt') =>
-        `${kind}_${entry.recordPrefix}_${sha256CanonicalJson(entry.recordIdParts(grant)).slice('sha256:'.length, 31)}`;
-      const planId = recordId('plan');
-      await createVaultInjectionPlanOffMain(dataRoot, {
-        planId,
+      const claimed = await claimVaultValue({
+        dataRoot,
+        backend,
+        owner,
+        ...(input.isShared ? { consumerWorkspaceId: input.workspaceId } : {}),
+        referenceId: reference.referenceId,
+        expectedVersion: reference.currentVersion,
+        resolvingPath: 'grant',
         grantId: grant.grantId,
+        injectionPath: 'gateway-only',
+        ...(input.destination !== undefined ? { destination: input.destination } : {}),
+        ...(input.connectorDigestVerified ? { connectorDigestVerified: true } : {}),
+        ...(input.agentId !== null ? { agentId: input.agentId } : {}),
+        ...(input.launchId !== null ? { launchId: input.launchId } : {}),
         capabilityId: entry.capabilityId(grant),
-        ...(input.packageSnapshotId === null ? {} : { packageSnapshotId: input.packageSnapshotId }),
-        injectionVisibility: 'gateway-only',
-        expirationBehavior: grant.expiresAt ? `expires-at:${grant.expiresAt}` : 'grant-lifetime',
-        revocationBehavior: 'close-gateway-session',
-        redactionRule: 'exact-resolved-material',
-        backendCapabilityRequirement: entry.backendCapabilityRequirement,
+        capabilityCallId: input.callId,
+        ...(responsibleUserId ? { responsibleUserId } : {}),
+        actor: input.actor,
+        ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
       });
-      const value = vaultSecretMaterialToString(
-        await createVaultUseAuditedBackend({
-          backend,
-          db: input.isShared
-            ? { dataRoot }
-            : { dataRoot, scope: 'workspace', workspaceId: input.workspaceId },
-          ownerScope: owner.ownerScope,
-          ...(input.isShared
-            ? { consumerWorkspaceId: input.workspaceId }
-            : { workspaceId: input.workspaceId }),
-          actor: input.actor,
-          ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
-          resolvingPath: 'grant',
-          grantId: grant.grantId,
-          planId,
-          ...(input.launchId === null ? {} : { launchId: input.launchId }),
-          capabilityCallId: input.callId,
-        }).resolve({
-          referenceId: reference.referenceId,
-          version: reference.currentVersion,
-          reference,
-        })
-      );
+      const value = claimed.value.toString('utf8');
+      claimed.value.fill(0);
       values[entry.slot] = value;
       opened.push({
         slot: entry.slot,
         grant,
-        version: reference.currentVersion,
-        planId,
-        receiptId: recordId('receipt'),
-        summary: entry.receiptSummary,
+        version: claimed.reference.currentVersion,
+        useId: claimed.use.useId,
+        summary: entry.deliverySummary,
       });
     }
   } catch (error) {
@@ -374,20 +362,12 @@ async function openPlannedVaultGrants(
       }
     },
     delivered: async () => {
-      const injectedAt = new Date().toISOString();
-      for (const { grant, planId, receiptId, summary } of opened) {
-        await createVaultInjectionReceiptOffMain(dataRoot, {
-          receiptId,
-          planId,
-          grantId: grant.grantId,
-          ...(input.launchId === null ? {} : { launchId: input.launchId }),
-          capabilityCallId: input.callId,
-          backendSummary: summary,
-          injectedAt,
-          expiresAt: grant.expiresAt,
-          revocationStatus: 'active',
-        });
-      }
+      const deliveredAt = new Date().toISOString();
+      await recordVaultUseDeliveredOffMain(dataRoot, owner, {
+        useIds: opened.map(({ useId }) => useId),
+        deliveredAt,
+        deliveryProof: { summary: opened[0]?.summary ?? 'mcp-gateway:http' },
+      });
     },
   };
 }
@@ -404,12 +384,12 @@ async function openBoundMcpCredentials(
     }[];
     readonly isShared: boolean;
     readonly workspaceId: string;
-    readonly serverId: string;
+    readonly endpoint: string;
     readonly operation: string;
     readonly callId: string;
     readonly actor: ActorRef;
     readonly delegatedBy?: AuditEvent['delegatedBy'];
-    readonly packageSnapshotId: string | null;
+    readonly agentId: string | null;
     readonly launchId: string | null;
     readonly requireCurrent: (
       slot: string,
@@ -433,29 +413,30 @@ async function openBoundMcpCredentials(
       delivered: async () => {},
     };
   }
-  const planned = await openPlannedVaultGrants(dataRoot, {
+  let destinationOrigin: string;
+  try {
+    destinationOrigin = originOfEndpoint(input.endpoint);
+  } catch (error) {
+    logRedactedErrorCause(input.logEvent, error, {});
+    throw new OperationError(input.refusalCode, input.refusalMessage, input.refusalStatus, {
+      cause: error,
+    });
+  }
+  const claimed = await openClaimedVaultGrants(dataRoot, {
     slots: input.bindings.map((binding) => ({
       slot: binding.slot,
       grantId: binding.vaultGrantId,
       capabilityId: (grant) => grant.targetCapabilityId ?? input.operation,
-      recordIdParts: (grant) => [
-        input.callId,
-        input.serverId,
-        input.operation,
-        binding.slot,
-        grant.grantId,
-      ],
-      recordPrefix: 'mcp',
-      backendCapabilityRequirement: 'mcp-gateway:http',
-      receiptSummary: `mcp-gateway:http:${binding.sink.kind}`,
+      deliverySummary: `mcp-gateway:http:${binding.sink.kind}`,
     })),
     isShared: input.isShared,
     workspaceId: input.workspaceId,
     callId: input.callId,
     actor: input.actor,
     ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
-    packageSnapshotId: input.packageSnapshotId,
+    agentId: input.agentId,
     launchId: input.launchId,
+    destination: destinationOrigin,
     requireCurrent: input.requireCurrent,
     logEvent: input.logEvent,
     refusalCode: input.refusalCode,
@@ -468,7 +449,7 @@ async function openBoundMcpCredentials(
   let bearer: string | undefined;
   try {
     for (const { slot, sink, presentation } of input.bindings) {
-      const value = planned.values[slot] ?? '';
+      const value = claimed.values[slot] ?? '';
       if (presentation === 'bearer') {
         if (!value) throw new Error('A credential of a tool server is empty.');
         bearer = value;
@@ -489,10 +470,10 @@ async function openBoundMcpCredentials(
       ...(Object.keys(headers).length ? { headers } : {}),
       ...(Object.keys(query).length ? { query } : {}),
     },
-    grantIds: planned.grantIds,
-    credentialVersions: planned.credentialVersions,
-    check: planned.check,
-    delivered: planned.delivered,
+    grantIds: claimed.grantIds,
+    credentialVersions: claimed.credentialVersions,
+    check: claimed.check,
+    delivered: claimed.delivered,
   };
 }
 
@@ -586,7 +567,7 @@ export async function openConnectorActionCredentials(
     );
   }
   const { grants, ...connectionWithoutGrants } = use.pin.connection;
-  const planned = await openPlannedVaultGrants(dataRoot, {
+  const claimed = await openClaimedVaultGrants(dataRoot, {
     slots: (['appKey', 'secretKey'] as const).map((slot) => ({
       slot,
       grantId: grants[slot],
@@ -597,18 +578,16 @@ export async function openConnectorActionCredentials(
           connection: connectionWithoutGrants,
           slot,
         }),
-      recordIdParts: (grant) => [use.callId, use.pin.key.entryId, slot, grant.grantId],
-      recordPrefix: 'conn',
-      backendCapabilityRequirement: 'connector-gateway:http',
-      receiptSummary: 'connector-gateway:http',
+      deliverySummary: 'connector-gateway:http',
     })),
     isShared: true,
     workspaceId: use.workspaceId,
     callId: use.callId,
     actor: use.actor,
     ...(use.delegatedBy === undefined ? {} : { delegatedBy: use.delegatedBy }),
-    packageSnapshotId: null,
+    agentId: null,
     launchId: null,
+    connectorDigestVerified: true,
     requireDistinctReferences: true,
     requireCurrent: async (slot) => {
       const current = await requireCurrentServerConnectorSlot(
@@ -628,9 +607,9 @@ export async function openConnectorActionCredentials(
     refusalMessage: 'Action not found. Search again for the Actions that you may call now.',
   });
   return {
-    appKey: planned.values.appKey ?? '',
-    secretKey: planned.values.secretKey ?? '',
-    delivered: planned.delivered,
+    appKey: claimed.values.appKey ?? '',
+    secretKey: claimed.values.secretKey ?? '',
+    delivered: claimed.delivered,
   };
 }
 
@@ -651,16 +630,17 @@ export async function openToolCredentials(
   const owner = isShared
     ? ({ ownerScope: 'server' } as const)
     : ({ ownerScope: 'workspace', workspaceId } as const);
+  const endpoint = server.transport.kind === 'http' ? server.transport.endpoint : '';
 
   return openBoundMcpCredentials(dataRoot, {
     bindings: server.credentialBindings,
     isShared,
     workspaceId,
-    serverId: server.id,
+    endpoint,
     operation,
     callId,
     actor,
-    packageSnapshotId: environment.snapshotId,
+    agentId: environment.agent.agentId,
     launchId,
     requireCurrent: async (_slot, grantId) => {
       const grant = await getVaultGrantOffMain(dataRoot, owner, grantId);
@@ -696,7 +676,7 @@ export async function openToolCredentials(
 
 /**
  * Opens the separate person-Action credentials of one HTTP MCP server for a person or their agent.
- * Records real actor attribution with null packageSnapshotId and null launchId (never a Worker).
+ * Records real actor attribution with null launchId (never a Worker).
  */
 export async function openPersonActionCredentials(
   dataRoot: string,
@@ -712,12 +692,12 @@ export async function openPersonActionCredentials(
     bindings: use.credentialBindings,
     isShared,
     workspaceId: use.workspaceId,
-    serverId: use.serverId,
+    endpoint: use.endpoint,
     operation: use.operation,
     callId: use.callId,
     actor: use.actor,
     ...(use.delegatedBy === undefined ? {} : { delegatedBy: use.delegatedBy }),
-    packageSnapshotId: null,
+    agentId: null,
     launchId: null,
     requireCurrent: async (slot, grantId) => {
       const grant = await getVaultGrantOffMain(dataRoot, owner, grantId);

@@ -33,7 +33,10 @@ The transaction in `vault-storage.ts` changes the reference and its encrypted va
 - `vault-backend.ts` defines the Vault operations. `vault-unlock-state.ts` owns the key and serializes changes and unlocks. A lock invalidates earlier handles.
 - `legacy-vault.ts`, `vault-encrypted-file-store.ts` and `vault-store-directory.ts` read and remove old entries. Workspace deletion removes remaining entries even while locked. See [Storage](../storage/README.md).
 - `vault-references.ts` and `vault-grants.ts` own non-secret durable Vault records.
-- `vault-use-audited-backend.ts` checks the reference before and after recording a use.
+- `vault-claim.ts` owns `claimVaultValue` (the single serialized claim step across all value-opening sites), delivery proof recording, later-epoch and restart holder closure, and first-open upgrade backfill of pre-upgrade Worker holders.
+- `destination.ts` owns item destination normalization, tool-server origin validation (`A-VLT-33`), and field/destination grant checks.
+- `program-place.ts` owns Worker and Core program holder places and known holder-end proof codecs.
+- `connection-secrets.ts` owns the internal `core-connection` port for channel connection programs and `vault-endings.ts` owns awaited ending wake-ups.
 - `vault-steps.ts` gives the file worker the key source and the one-way upgrade steps.
 
 - `recorded-vault-change.ts` is the one place that decides how a change of the Vault ended (`succeeded`, `failed` or `unknown`) and writes its one Audit event. The steps below it only return or throw. A record that is written in the same transaction as its change stays there: the narrowing of a grant and the changes of Server MCP secrets and grants. The grant of a shared Login has its record there too, and only a failure or an unknown end is written to the Audit of the person. The creation and the rotation of a Server MCP secret use both, under one Audit id: the transaction holds the record of a change that is made, and a failure gets its record afterwards.
@@ -50,7 +53,7 @@ The transaction in `vault-storage.ts` changes the reference and its encrypted va
 
 - `workspace-vault-policy.ts` lets the saved Policy of a Workspace decide about one effect on its Vault, right before the effect: for a person who issues a grant, replaces a file or takes a secret back from one Worker, and for a Worker each time that a secret is opened for it (`vault.binding-deliver`).
 - `credential-helper-use.ts` reads a stored credential in the form of one credential program, or signs for the SSH agent. It decides nothing and records nothing.
-- `worker-secret-bindings.ts` decides and records what a person asks about one secret of one Worker. A replacement gives a file its current version; Execution makes the change (`../runtime/worker-secrets.ts`) and proves it. A revocation takes a secret that the Worker got at its start back from that one Worker: it passes through `withdrawEmergency` like every other emergency withdrawal, marks a durable stop wish on the Worker's Vault uses before closing the plan and receipt, stops the Worker, and keeps the grant. `vault.binding-deliver` only reads the proof of a file, because the start of a Worker is the one place that delivers.
+- `worker-secret-bindings.ts` decides and records what a person asks about one secret of one Worker, keyed by `useId` on `vault_use_records`. A replacement gives a file its current version; Execution makes the change (`../runtime/worker-secrets.ts`) and proves it. A revocation takes a secret that the Worker got at its start back from that one Worker: it passes through `withdrawEmergency` like every other emergency withdrawal, marks a durable stop wish (`stop_requested_at`) on that use in the Workspace database, stops the Worker, and keeps the grant. `vault.binding-deliver` only reads the delivery proof of a file, because the start of a Worker is the one place that delivers.
 
 - `vault-admin-audit-events.ts` and `vault-operation-implementations.ts` own administrative audit projection and App API behavior.
 

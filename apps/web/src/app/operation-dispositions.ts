@@ -255,8 +255,6 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'vault.grant-request-list', disposition: { kind: 'live', surface: 'vault' } },
   { key: 'vault.grant-revoke', disposition: { kind: 'live', surface: 'vault' } },
   { key: 'vault.grant-withdraw', disposition: { kind: 'roadmap', issue: 352 } },
-  { key: 'vault.injection-plan-list', disposition: { kind: 'live', surface: 'vault' } },
-  { key: 'vault.injection-receipt-list', disposition: { kind: 'live', surface: 'vault' } },
   { key: 'vault.login-list', disposition: { kind: 'roadmap', issue: 604 } },
   { key: 'vault.login-quarantine', disposition: { kind: 'roadmap', issue: 604 } },
   { key: 'vault.login-release', disposition: { kind: 'roadmap', issue: 604 } },

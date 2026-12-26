@@ -43,11 +43,10 @@ const vault: WorkspaceRecords = {
       mapVaultGrantRow(row);
     for (const row of copy.rows<VaultUseRow>('vault_use_records')) mapVaultUseRow(row);
   },
-  // The names and the use of secrets, and never what they hold.
+  // The names and the use of secrets, never their values, Host places, or stop wishes.
   exports: {
     leftOut: { vault_material: 'A Workspace export holds no secret values.' },
-    rows: ['vault_use_records'],
-    written: ['vault_references', 'vault_grants'],
+    written: ['vault_references', 'vault_grants', 'vault_use_records'],
     write: async (copy, out) => {
       await out.lines(
         'records/vault-references.jsonl',
@@ -66,6 +65,25 @@ const vault: WorkspaceRecords = {
         projected(
           copy.rows<{ readonly copy_rowid?: number }>('vault_grants', EXPORTED_GRANT),
           ({ copy_rowid: _position, ...grant }) => grant
+        )
+      );
+      await out.lines(
+        'records/tables/vault_use_records.jsonl',
+        projected(
+          copy.rows<VaultUseRow & { readonly copy_rowid?: number }>('vault_use_records'),
+          ({
+            copy_rowid: _position,
+            holder_place_json: _place,
+            stop_requested_at: _stopWish,
+            ...row
+          }) => ({
+            ...row,
+            ...(row.holder_kind !== null &&
+            row.holder_kind !== undefined &&
+            (row.holder_ended_at === null || row.holder_ended_at === undefined)
+              ? { holder_end_proof: 'not-followed' }
+              : {}),
+          })
         )
       );
     },

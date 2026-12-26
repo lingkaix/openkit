@@ -30,16 +30,15 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { originOfEndpoint } from '../vault/destination.js';
 import { isActiveServerMcpReference } from '../vault/server-mcp-authority.js';
-import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import {
-  createVaultInjectionPlanOffMain,
-  createVaultInjectionReceiptOffMain,
-  getVaultGrantOffMain,
-  getVaultReferenceOffMain,
-} from '../vault/vault-storage.js';
+  claimVaultValue,
+  recordVaultUseDeliveredOffMain,
+  VaultClaimError,
+} from '../vault/vault-claim.js';
+import { getVaultGrantOffMain, getVaultReferenceOffMain } from '../vault/vault-storage.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
-import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 
 type Input = OperationInput<'administration.mcp-discovery-preview'>;
 
@@ -167,8 +166,7 @@ export async function previewMcpDiscovery(
       grantId: string;
       referenceId: string;
       version: number;
-      planId: string;
-      receiptId: string;
+      useId: string;
       injectedAt: string;
       expiresAt: string | null;
     }> = [];
@@ -335,33 +333,44 @@ export async function previewMcpDiscovery(
           signal.throwIfAborted();
         };
         await recheck();
-        const planId = `plan_${randomUUID()}`;
-        await createVaultInjectionPlanOffMain(dataRoot, {
-          planId,
-          grantId: grant.grantId,
-          capabilityId: 'mcp.list-tools',
-          injectionVisibility: 'gateway-only',
-          expirationBehavior: grant.expiresAt ? `expires-at:${grant.expiresAt}` : 'grant-lifetime',
-          revocationBehavior: 'close-temporary-gateway-session',
-          redactionRule: 'exact-resolved-material',
-          backendCapabilityRequirement: `mcp-gateway:${transport.kind}`,
-        });
-        await recheck();
-        const material = await createVaultUseAuditedBackend({
-          backend: backend!,
-          db: owner,
-          ownerScope: scope.kind,
-          ...(workspaceId ? { workspaceId } : {}),
-          actor: context.actorRef,
-          resolvingPath: 'grant',
-          grantId: grant.grantId,
-          planId,
-        }).resolve({
-          referenceId: reference.referenceId,
-          version: reference.currentVersion,
-          reference,
-        });
-        const value = vaultSecretMaterialToString(material);
+        const destinationOrigin = originOfEndpoint(transport.endpoint);
+        let claimed: Awaited<ReturnType<typeof claimVaultValue>>;
+        try {
+          claimed = await claimVaultValue({
+            dataRoot,
+            backend: backend!,
+            owner: vaultOwner,
+            referenceId: reference.referenceId,
+            resolvingPath: 'grant',
+            expectedVersion: reference.currentVersion,
+            grantId: grant.grantId,
+            injectionPath: 'gateway-only',
+            destination: destinationOrigin,
+            capabilityId: 'mcp.list-tools',
+            actor: context.actorRef,
+            ...(context.delegatedBy ? { delegatedBy: context.delegatedBy } : {}),
+          });
+        } catch (error) {
+          if (
+            error instanceof VaultClaimError &&
+            error.refusalCode === 'grant-destination-missing'
+          ) {
+            throw new OperationError(
+              'forbidden',
+              `This tool-server grant has no approved destination and must be re-approved for ${destinationOrigin}.`,
+              403,
+              { cause: error }
+            );
+          }
+          throw new OperationError(
+            'forbidden',
+            'MCP preview credential authority is unavailable.',
+            403,
+            { cause: error }
+          );
+        }
+        const value = claimed.value.toString('utf8');
+        claimed.value.fill(0);
         await recheck();
         if (!value.length) {
           throw new OperationError(
@@ -377,8 +386,7 @@ export async function previewMcpDiscovery(
           grantId: grant.grantId,
           referenceId: reference.referenceId,
           version: reference.currentVersion,
-          planId,
-          receiptId: `receipt_${randomUUID()}`,
+          useId: claimed.use.useId,
           injectedAt: new Date().toISOString(),
           expiresAt: grant.expiresAt,
         });
@@ -485,6 +493,14 @@ export async function previewMcpDiscovery(
 
     try {
       if (delivered) {
+        const deliveredAt = new Date().toISOString();
+        if (injections.length > 0) {
+          await recordVaultUseDeliveredOffMain(dataRoot, vaultOwner, {
+            useIds: injections.map((item) => item.useId),
+            deliveredAt,
+            deliveryProof: { transport: `mcp-gateway:${transport.kind}:preview` },
+          });
+        }
         for (const item of injections) {
           const auditEventId = allocateEntityId('aud');
           await recordServerAuditEvent(dataRoot, {
@@ -495,20 +511,10 @@ export async function previewMcpDiscovery(
             requestId: previewId,
             vaultGrantId: item.grantId,
             action: 'administration.mcp-discovery-preview.delivery',
-            resource: `vault-injection-plan:${item.planId}`,
+            resource: `vault-use:${item.useId}`,
             outcome: 'succeeded',
             summary:
               'Gateway-only material reached the temporary MCP transport; this does not prove preview success or tool execution.',
-          });
-          await createVaultInjectionReceiptOffMain(dataRoot, {
-            auditEventId,
-            receiptId: item.receiptId,
-            planId: item.planId,
-            grantId: item.grantId,
-            backendSummary: `mcp-gateway:${transport.kind}:preview`,
-            injectedAt: item.injectedAt,
-            expiresAt: item.expiresAt,
-            revocationStatus: 'active',
           });
         }
       }

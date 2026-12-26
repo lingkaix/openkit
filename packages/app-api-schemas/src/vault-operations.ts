@@ -1,11 +1,15 @@
 import { ActionMcpGrantTargetSchema } from '@openkit/config-schema/mcp-credentials';
-import { WorkerCredentialReceiptSchema } from '@openkit/config-schema/worker-credentials';
-import { VaultGrantIdSchema, VaultReferenceIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import {
+  VaultGrantIdSchema,
+  VaultReferenceIdSchema,
+  VaultUseIdSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
 import {
   CreateWorkspaceVaultGrantRequestSchema,
-  CreateWorkspaceVaultSecretRequestSchema,
+  CreateWorkspaceVaultSecretRequestShape,
   EmergencyRevokeWorkspaceVaultSecretResponseSchema,
   ListVaultLoginsResponseSchema,
   NarrowWorkspaceVaultGrantRequestSchema,
@@ -14,7 +18,8 @@ import {
   RevokeVaultBindingResponseSchema,
   RevokeWorkspaceVaultGrantResponseSchema,
   RevokeWorkspaceVaultSecretResponseSchema,
-  RotateWorkspaceVaultSecretRequestSchema,
+  RotateWorkspaceVaultSecretRequestShape,
+  refineSecretMaterialOrFields,
   SetProviderApiKeyRequestSchema,
   SetProviderApiKeyResponseSchema,
   VaultAdminBootstrapCodexAuthJsonRequestSchema,
@@ -27,6 +32,7 @@ import {
   VaultAdminUnlockRequestSchema,
   VaultAdminUnlockResponseSchema,
   VaultAdminWorkspaceReferenceSchema,
+  VaultBindingDeliveryProofSchema,
   VaultLoginReferenceRequestSchema,
   VaultLoginViewSchema,
   WithdrawalPreviewRequestSchema,
@@ -41,11 +47,7 @@ import {
 } from './vault-grant-requests.js';
 import {
   ListWorkspaceVaultGrantsResponseSchema,
-  ListWorkspaceVaultInjectionPlansResponseSchema,
-  ListWorkspaceVaultInjectionReceiptsResponseSchema,
   WorkspaceVaultGrantSchema,
-  WorkspaceVaultInjectionPlanSchema,
-  WorkspaceVaultInjectionReceiptSchema,
 } from './vault-injection.js';
 import {
   ListServerVaultUseRecordsResponseSchema,
@@ -113,13 +115,12 @@ export const VAULT_OPERATION_DEFINITIONS = {
       .object({
         workspaceId: WorkspaceIdSchema,
         bindingThreadId: z.string().min(1),
-        planId: z.string().min(1).max(4096),
-        receiptId: z.string().min(1).max(4096),
+        useId: VaultUseIdSchema,
         materialVersion: z.number().int().positive().safe(),
         requestId: z.uuid(),
       })
       .strict(),
-    outputSchema: z.union([WorkerCredentialReceiptSchema, WorkspaceVaultInjectionReceiptSchema]),
+    outputSchema: VaultBindingDeliveryProofSchema,
     credentials: [
       'local-user',
       'user-session',
@@ -152,13 +153,12 @@ export const VAULT_OPERATION_DEFINITIONS = {
       .object({
         workspaceId: WorkspaceIdSchema,
         bindingThreadId: z.string().min(1),
-        planId: z.string().min(1).max(4096),
-        expectedReceiptId: z.string().min(1).max(4096),
+        useId: VaultUseIdSchema,
         materialVersion: z.number().int().positive().safe(),
         requestId: z.uuid(),
       })
       .strict(),
-    outputSchema: z.union([WorkerCredentialReceiptSchema, WorkspaceVaultInjectionReceiptSchema]),
+    outputSchema: VaultBindingDeliveryProofSchema,
     credentials: [
       'local-user',
       'user-session',
@@ -191,8 +191,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
       .object({
         workspaceId: WorkspaceIdSchema,
         bindingThreadId: z.string().min(1),
-        planId: z.string().min(1).max(4096),
-        expectedReceiptId: z.string().min(1).max(4096),
+        useId: VaultUseIdSchema,
         requestId: z.uuid(),
       })
       .strict(),
@@ -217,34 +216,6 @@ export const VAULT_OPERATION_DEFINITIONS = {
       gateResults: ['allow', 'deny'],
       gateFailures: ['error'],
     },
-  },
-  'vault.server-mcp-injection-plan-list': {
-    stability: 'release-coupled',
-    description: 'List redacted Server shared-MCP planned credential delivery evidence.',
-    binding: 'json',
-    returnsOneTimeSecret: false,
-    successStatus: 200,
-    inputSchema: z.object({}).strict(),
-    outputSchema: z.object({ items: z.array(WorkspaceVaultInjectionPlanSchema) }).strip(),
-    credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
-    scope: { kind: 'server' },
-    target: { kind: 'server' },
-    policyOperation: 'api.call',
-    mutating: false,
-  },
-  'vault.server-mcp-injection-receipt-list': {
-    stability: 'release-coupled',
-    description: 'List redacted Server shared-MCP completed credential delivery evidence.',
-    binding: 'json',
-    returnsOneTimeSecret: false,
-    successStatus: 200,
-    inputSchema: z.object({}).strict(),
-    outputSchema: z.object({ items: z.array(WorkspaceVaultInjectionReceiptSchema) }).strip(),
-    credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
-    scope: { kind: 'server' },
-    target: { kind: 'server' },
-    policyOperation: 'api.call',
-    mutating: false,
   },
   'vault.grant-request': {
     stability: 'settled',
@@ -384,9 +355,13 @@ export const VAULT_OPERATION_DEFINITIONS = {
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
-    inputSchema: CreateWorkspaceVaultSecretRequestSchema.safeExtend({
-      workspaceId: WorkspaceIdSchema,
-    }).strict(),
+    inputSchema: z
+      .object({
+        ...CreateWorkspaceVaultSecretRequestShape,
+        workspaceId: WorkspaceIdSchema,
+      })
+      .strict()
+      .superRefine(refineSecretMaterialOrFields),
     outputSchema: VaultAdminWorkspaceReferenceSchema,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
@@ -401,10 +376,14 @@ export const VAULT_OPERATION_DEFINITIONS = {
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
-    inputSchema: RotateWorkspaceVaultSecretRequestSchema.safeExtend({
-      workspaceId: WorkspaceIdSchema,
-      referenceId: VaultReferenceIdSchema,
-    }).strict(),
+    inputSchema: z
+      .object({
+        ...RotateWorkspaceVaultSecretRequestShape,
+        workspaceId: WorkspaceIdSchema,
+        referenceId: VaultReferenceIdSchema,
+      })
+      .strict()
+      .superRefine(refineSecretMaterialOrFields),
     outputSchema: VaultAdminWorkspaceReferenceSchema,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
@@ -592,64 +571,6 @@ export const VAULT_OPERATION_DEFINITIONS = {
     target: { kind: 'workspace' },
     policyOperation: 'vault.read',
     mutating: false,
-  },
-  'vault.injection-plan-list': {
-    stability: 'release-coupled',
-    description: 'List non-secret vault injection plans for one workspace.',
-    binding: 'json',
-    returnsOneTimeSecret: false,
-    successStatus: 200,
-    inputSchema: z.object({ workspaceId: WorkspaceIdSchema }).strict(),
-    outputSchema: ListWorkspaceVaultInjectionPlansResponseSchema,
-    credentials: [
-      'local-user',
-      'user-session',
-      'user-bearer',
-      'deployment-administrator',
-      'worker-package',
-      'coordinator',
-    ],
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
-    target: { kind: 'workspace' },
-    policyOperation: 'vault.read',
-    mutating: false,
-    insertionPoints: {
-      crossings: ['admission', 'disclosure'],
-      stages: ['propose', 'decide', 'commit', 'completed'],
-      modes: ['gate', 'observe'],
-      participantKinds: ['deterministic'],
-      gateResults: ['allow', 'deny'],
-      gateFailures: ['error'],
-    },
-  },
-  'vault.injection-receipt-list': {
-    stability: 'release-coupled',
-    description: 'List non-secret vault injection receipts for one workspace.',
-    binding: 'json',
-    returnsOneTimeSecret: false,
-    successStatus: 200,
-    inputSchema: z.object({ workspaceId: WorkspaceIdSchema }).strict(),
-    outputSchema: ListWorkspaceVaultInjectionReceiptsResponseSchema,
-    credentials: [
-      'local-user',
-      'user-session',
-      'user-bearer',
-      'deployment-administrator',
-      'worker-package',
-      'coordinator',
-    ],
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
-    target: { kind: 'workspace' },
-    policyOperation: 'vault.read',
-    mutating: false,
-    insertionPoints: {
-      crossings: ['admission', 'disclosure'],
-      stages: ['propose', 'decide', 'commit', 'completed'],
-      modes: ['gate', 'observe'],
-      participantKinds: ['deterministic'],
-      gateResults: ['allow', 'deny'],
-      gateFailures: ['error'],
-    },
   },
   'vault.use-list': {
     stability: 'release-coupled',

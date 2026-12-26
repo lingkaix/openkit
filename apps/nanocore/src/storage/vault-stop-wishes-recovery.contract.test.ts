@@ -129,19 +129,23 @@ describe('durable emergency withdrawal stop wishes', () => {
       const turn = await workerTurn(host, task);
       await workerStarted;
 
-      const initialReceipts = ok(
-        await core.call('vault.injection-receipt-list', { workspaceId }, administrator.session)
-      ).items as {
-        planId: string;
-        receiptId: string;
-        launchId: string;
-        revocationStatus: string;
+      const initialUses = ok(
+        await core.call('vault.use-list', { workspaceId }, administrator.session)
+      ).vaultUseRecords as {
+        useId: string;
+        launchId: string | null;
+        outcome: string;
+        deliveredAt: string | null;
       }[];
-      const matchedReceipt = initialReceipts.find(
-        (item) => item.launchId === turn.lineage.launchId && item.revocationStatus === 'active'
+      const matchedUse = initialUses.find(
+        (item) =>
+          item.launchId === turn.lineage.launchId &&
+          item.outcome === 'succeeded' &&
+          item.deliveredAt !== null
       );
-      expect(matchedReceipt).toBeDefined();
-      const { planId, receiptId, launchId } = matchedReceipt!;
+      expect(matchedUse).toBeDefined();
+      let activeUseId = matchedUse!.useId;
+      const launchId = matchedUse!.launchId!;
 
       if (variant === 'with-replacement') {
         ok(
@@ -152,14 +156,13 @@ describe('durable emergency withdrawal stop wishes', () => {
           )
         );
         const replaceRequestId = randomUUID();
-        ok(
+        const replaced = ok(
           await core.call(
             'vault.binding-replace',
             {
               workspaceId,
               bindingThreadId: task.threadId,
-              planId,
-              expectedReceiptId: receiptId,
+              useId: activeUseId,
               materialVersion: 2,
               requestId: replaceRequestId,
             },
@@ -167,9 +170,10 @@ describe('durable emergency withdrawal stop wishes', () => {
             replaceRequestId
           )
         );
+        activeUseId = replaced.useId;
       }
 
-      // Simulate crash right after Workspace DB recorded stop_requested_at and before Core closed plan/receipt.
+      // Simulate crash right after Workspace DB recorded stop_requested_at on the active use.
       await host.disconnect();
       await core.stop();
       const wsDb = new Database(activeWorkspaceDbPath(core.dataRoot, workspaceId));
@@ -177,15 +181,15 @@ describe('durable emergency withdrawal stop wishes', () => {
         const updated = wsDb
           .prepare(
             `UPDATE vault_use_records SET stop_requested_at = ?
-             WHERE plan_id = ? AND launch_id = ? AND outcome = 'succeeded'`
+             WHERE use_id = ? AND launch_id = ? AND outcome = 'succeeded'`
           )
-          .run(new Date().toISOString(), planId, launchId);
+          .run(new Date().toISOString(), activeUseId, launchId);
         expect(updated.changes).toBeGreaterThan(0);
       } finally {
         wsDb.close();
       }
 
-      // Restart Core and reconnect Host -> Core stops the Worker and closes plan + ALL active receipts.
+      // Restart Core and reconnect Host -> Core stops the Worker, records holder end, and preserves stop_requested_at.
       const restarted = await startCore({
         dataRoot: core.dataRoot,
         mode: 'server',
@@ -197,19 +201,25 @@ describe('durable emergency withdrawal stop wishes', () => {
         .poll(() => openStopWishRows(restarted.dataRoot, workspaceId).length, PATIENCE)
         .toBe(0);
 
-      const plans = ok(
-        await restarted.call('vault.injection-plan-list', { workspaceId }, administrator.session)
-      ).items as { planId: string; status: string }[];
-      expect(plans.find((item) => item.planId === planId)?.status).toBe('revoked');
-
-      const receipts = ok(
-        await restarted.call('vault.injection-receipt-list', { workspaceId }, administrator.session)
-      ).items as { planId: string; launchId: string; revocationStatus: string }[];
-      const activeForBinding = receipts.filter(
-        (item) =>
-          item.planId === planId && item.launchId === launchId && item.revocationStatus === 'active'
-      );
-      expect(activeForBinding).toEqual([]);
+      const wsDbAfter = new Database(activeWorkspaceDbPath(restarted.dataRoot, workspaceId), {
+        readonly: true,
+      });
+      try {
+        const row = wsDbAfter
+          .prepare(
+            'SELECT stop_requested_at, holder_ended_at, holder_end_proof FROM vault_use_records WHERE use_id = ?'
+          )
+          .get(activeUseId) as {
+          stop_requested_at: string | null;
+          holder_ended_at: string | null;
+          holder_end_proof: string | null;
+        };
+        expect(row.stop_requested_at).not.toBeNull();
+        expect(row.holder_ended_at).not.toBeNull();
+        expect(row.holder_end_proof).toBe('release');
+      } finally {
+        wsDbAfter.close();
+      }
 
       // The grant stays active after vault.binding-revoke: the next Worker of the same grant receives the secret.
       host.worker = async (turn) => {
@@ -220,10 +230,19 @@ describe('durable emergency withdrawal stop wishes', () => {
       expect(await endOfTask(restarted, host, nextTask, owner)).toMatchObject({
         status: 'completed',
       });
-      const latestReceipts = ok(
-        await restarted.call('vault.injection-receipt-list', { workspaceId }, administrator.session)
-      ).items as { planId: string; launchId: string }[];
-      expect(latestReceipts.some((item) => item.launchId !== launchId)).toBe(true);
+      const latestUses = ok(
+        await restarted.call('vault.use-list', { workspaceId }, administrator.session)
+      ).vaultUseRecords as {
+        launchId: string | null;
+        outcome: string;
+        deliveredAt: string | null;
+      }[];
+      expect(
+        latestUses.some(
+          (item) =>
+            item.launchId !== launchId && item.outcome === 'succeeded' && item.deliveredAt !== null
+        )
+      ).toBe(true);
     },
     180_000
   );
@@ -534,26 +553,35 @@ describe('durable emergency withdrawal stop wishes', () => {
     const turn = await workerTurn(host, task);
     await workerStarted;
 
-    const receipts = ok(
-      await core.call('vault.injection-receipt-list', { workspaceId }, administrator.session)
-    ).items as { planId: string; launchId: string; revocationStatus: string }[];
-    const matched = receipts.find(
-      (item) => item.launchId === turn.lineage.launchId && item.revocationStatus === 'active'
+    const uses = ok(await core.call('vault.use-list', { workspaceId }, administrator.session))
+      .vaultUseRecords as {
+      useId: string;
+      launchId: string | null;
+      outcome: string;
+      deliveredAt: string | null;
+    }[];
+    const matched = uses.find(
+      (item) =>
+        item.launchId === turn.lineage.launchId &&
+        item.outcome === 'succeeded' &&
+        item.deliveredAt !== null
     );
     expect(matched).toBeDefined();
-    const { planId, launchId } = matched!;
+    const { useId } = matched!;
+    const launchId = matched!.launchId!;
 
-    // Simulate crash after stop_requested_at was written and before Core closed plan/receipt.
+    // Simulate crash right after stop_requested_at was written on vault_use_records.
     await host.disconnect();
     await core.stop();
-    const wsDb = new Database(activeWorkspaceDbPath(core.dataRoot, workspaceId));
+    const wsDbPath = activeWorkspaceDbPath(core.dataRoot, workspaceId);
+    const wsDb = new Database(wsDbPath);
     try {
       const updated = wsDb
         .prepare(
           `UPDATE vault_use_records SET stop_requested_at = ?
-           WHERE plan_id = ? AND launch_id = ? AND outcome = 'succeeded'`
+           WHERE use_id = ? AND launch_id = ? AND outcome = 'succeeded'`
         )
-        .run(new Date().toISOString(), planId, launchId);
+        .run(new Date().toISOString(), useId, launchId);
       expect(updated.changes).toBeGreaterThan(0);
 
       // Verify both stop-wish queries use the partial index on the real migrated Workspace DB.
@@ -582,50 +610,43 @@ describe('durable emergency withdrawal stop wishes', () => {
       mode: 'server',
       identified: true,
     });
-    // Install the transient Core vault_injection_plans write fault after startup schema admission
-    // and before the Host reconnects and proves the Sandbox stopped.
-    const coreDb = new Database(coreDbPath(restarted.dataRoot));
+    // Install a transient holder-end write fault on Workspace vault_use_records before Host reconnects.
+    const wsDbFault = new Database(activeWorkspaceDbPath(restarted.dataRoot, workspaceId));
     try {
-      coreDb.exec(
-        "CREATE TRIGGER block_plan_close BEFORE UPDATE ON vault_injection_plans BEGIN SELECT RAISE(ABORT, 'plan_unwritable'); END"
+      wsDbFault.exec(
+        "CREATE TRIGGER block_holder_end BEFORE UPDATE ON vault_use_records WHEN NEW.holder_ended_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'holder_end_unwritable'); END"
       );
     } finally {
-      coreDb.close();
+      wsDbFault.close();
     }
     await host.connect();
-    // Sandbox stops, but because plan close failed, stop_requested_at MUST stay open and plan stays active.
+    // Sandbox stops, but because holder_ended_at write failed, the open stop wish stays open.
     await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
     await new Promise((resolve) => setTimeout(resolve, 1_500));
     expect(openStopWishRows(restarted.dataRoot, workspaceId).length).toBeGreaterThan(0);
-    const plansWhileBlocked = ok(
-      await restarted.call('vault.injection-plan-list', { workspaceId }, administrator.session)
-    ).items as { planId: string; status: string }[];
-    expect(plansWhileBlocked.find((item) => item.planId === planId)?.status).toBe('active');
 
-    // Clear the transient fault without restarting Core -> next retry closes plan/receipt and clears wish.
-    const coreDb2 = new Database(coreDbPath(restarted.dataRoot));
+    // Clear the transient fault without restarting Core -> next watcher pass settles holder_ended_at.
+    const wsDbFix = new Database(activeWorkspaceDbPath(restarted.dataRoot, workspaceId));
     try {
-      coreDb2.exec('DROP TRIGGER block_plan_close');
+      wsDbFix.exec('DROP TRIGGER block_holder_end');
     } finally {
-      coreDb2.close();
+      wsDbFix.close();
     }
 
     await expect
       .poll(() => openStopWishRows(restarted.dataRoot, workspaceId).length, PATIENCE)
       .toBe(0);
-    const plansAfterRecovery = ok(
-      await restarted.call('vault.injection-plan-list', { workspaceId }, administrator.session)
-    ).items as { planId: string; status: string }[];
-    expect(plansAfterRecovery.find((item) => item.planId === planId)?.status).toBe('revoked');
-    const receiptsAfterRecovery = ok(
-      await restarted.call('vault.injection-receipt-list', { workspaceId }, administrator.session)
-    ).items as { planId: string; launchId: string; revocationStatus: string }[];
-    expect(
-      receiptsAfterRecovery.filter(
-        (item) =>
-          item.planId === planId && item.launchId === launchId && item.revocationStatus === 'active'
-      )
-    ).toEqual([]);
+    const usesAfterRecovery = ok(
+      await restarted.call('vault.use-list', { workspaceId }, administrator.session)
+    ).vaultUseRecords as {
+      useId: string;
+      holderEndedAt: string | null;
+      holderEndProof: string | null;
+    }[];
+    expect(usesAfterRecovery.find((item) => item.useId === useId)).toMatchObject({
+      holderEndedAt: expect.any(String),
+      holderEndProof: 'release',
+    });
   }, 180_000);
 
   // f82875b8 #1: a failing read of open execution Sandboxes inside the stop-wish watcher loop
@@ -1143,76 +1164,72 @@ describe('durable emergency withdrawal stop wishes', () => {
     await workerTurn(host, task);
     await workerStarted;
 
-    const receiptsBefore = ok(
-      await core.call('vault.injection-receipt-list', { workspaceId }, administrator.session)
-    ).items as { planId: string; launchId: string; receiptId: string; revocationStatus: string }[];
-    const activeReceipt = receiptsBefore.find((item) => item.revocationStatus === 'active');
-    expect(activeReceipt).toBeDefined();
-    const { planId, launchId, receiptId } = activeReceipt!;
+    const usesBefore = ok(await core.call('vault.use-list', { workspaceId }, administrator.session))
+      .vaultUseRecords as {
+      useId: string;
+      launchId: string | null;
+      outcome: string;
+      deliveredAt: string | null;
+    }[];
+    const activeUse = usesBefore.find(
+      (item) => item.outcome === 'succeeded' && item.deliveredAt !== null
+    );
+    expect(activeUse).toBeDefined();
+    const { useId } = activeUse!;
 
-    // Block Core plan/receipt revocation write AFTER Workspace stop_requested_at succeeds.
-    const dbPath = coreDbPath(core.dataRoot);
-    const blockCore = new Database(dbPath);
+    // Block holder_ended_at recording in Workspace DB while vault.binding-revoke marks stop_requested_at and stops the Worker.
+    const wsDbPath = activeWorkspaceDbPath(core.dataRoot, workspaceId);
+    const blockWs = new Database(wsDbPath);
     try {
-      blockCore.pragma('busy_timeout = 5000');
-      blockCore.exec(
-        "CREATE TRIGGER block_binding_plan_close BEFORE UPDATE ON vault_injection_plans BEGIN SELECT RAISE(ABORT, 'core_plan_write_blocked'); END"
+      blockWs.pragma('busy_timeout = 5000');
+      blockWs.exec(
+        "CREATE TRIGGER block_binding_holder_end BEFORE UPDATE ON vault_use_records WHEN NEW.holder_ended_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'holder_end_write_blocked'); END"
       );
     } finally {
-      blockCore.close();
+      blockWs.close();
     }
 
     try {
       const requestId = randomUUID();
-      const revoked = await core.call(
-        'vault.binding-revoke',
-        {
-          workspaceId,
-          bindingThreadId: task.threadId,
-          planId,
-          expectedReceiptId: receiptId,
-          requestId,
-        },
-        administrator.session,
-        requestId
+      const revoked = ok(
+        await core.call(
+          'vault.binding-revoke',
+          {
+            workspaceId,
+            bindingThreadId: task.threadId,
+            useId,
+            requestId,
+          },
+          administrator.session,
+          requestId
+        )
       );
-      expect(revoked.status).toBe(409);
-      expect(revoked.body).toMatchObject({ code: 'recovery_required' });
-      // Even though the Core plan write failed, the Worker MUST already be stopped!
+      expect(revoked).toMatchObject({ useId, state: 'removed' });
+      // Even though holder_ended_at failed once, the Worker is stopped and the stop wish stays open until settled.
       await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+      expect(openStopWishRows(core.dataRoot, workspaceId).length).toBeGreaterThan(0);
     } finally {
-      const unblockCore = new Database(dbPath);
+      const unblockWs = new Database(wsDbPath);
       try {
-        unblockCore.pragma('busy_timeout = 5000');
-        unblockCore.exec('DROP TRIGGER IF EXISTS block_binding_plan_close');
+        unblockWs.pragma('busy_timeout = 5000');
+        unblockWs.exec('DROP TRIGGER IF EXISTS block_binding_holder_end');
       } finally {
-        unblockCore.close();
+        unblockWs.close();
       }
     }
 
-    // Without restarting Core or sending another request, the same Core watcher closes plan & receipts and clears the wish.
-    await expect
-      .poll(async () => {
-        const plans = ok(
-          await core.call('vault.injection-plan-list', { workspaceId }, administrator.session)
-        ).items as { planId: string; status: string }[];
-        return plans.find((item) => item.planId === planId)?.status;
-      }, PATIENCE)
-      .toBe('revoked');
-    await expect
-      .poll(async () => {
-        const receipts = ok(
-          await core.call('vault.injection-receipt-list', { workspaceId }, administrator.session)
-        ).items as { planId: string; launchId: string; revocationStatus: string }[];
-        return receipts.filter(
-          (item) =>
-            item.planId === planId &&
-            item.launchId === launchId &&
-            item.revocationStatus === 'active'
-        ).length;
-      }, PATIENCE)
-      .toBe(0);
+    // Without restarting Core or sending another request, the same Core watcher settles holder_ended_at and preserves stop_requested_at.
     await expect.poll(() => openStopWishRows(core.dataRoot, workspaceId).length, PATIENCE).toBe(0);
+    const usesAfter = ok(await core.call('vault.use-list', { workspaceId }, administrator.session))
+      .vaultUseRecords as {
+      useId: string;
+      holderEndedAt: string | null;
+      holderEndProof: string | null;
+    }[];
+    expect(usesAfter.find((item) => item.useId === useId)).toMatchObject({
+      holderEndedAt: expect.any(String),
+      holderEndProof: 'release',
+    });
   }, 180_000);
 
   // A-VLT-13: when both combined withdrawal+stop-request writes fail on vault_use_records

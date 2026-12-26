@@ -47,7 +47,11 @@ beforeAll(async () => {
   const secret = { material: SECRET };
   const { referenceId } = ok(await core.call('vault.server-mcp-secret-create', secret, operator));
   const { grantId } = ok(
-    await core.call('vault.server-mcp-grant-create', { referenceId }, operator)
+    await core.call(
+      'vault.server-mcp-grant-create',
+      { referenceId, destination: new URL(upstream.url).origin },
+      operator
+    )
   );
   const { entry, revision } = ok(
     await core.call('administration.server-mcp-read', { mcpId }, operator)

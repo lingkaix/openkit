@@ -1,4 +1,5 @@
 import {
+  type CredentialHolderProgram,
   type CredentialHolders,
   type CredentialHolderTurn,
   handsOutSecretValue,
@@ -7,7 +8,6 @@ import {
   type WithdrawalPreviewResponse,
 } from '@openkit/app-api-schemas';
 import { compareCodeUnits } from '@openkit/protocol';
-import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { authorizeWorkspace } from '../auth/operation-authorizer.js';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
@@ -21,27 +21,23 @@ import {
   openSandboxLaunchesOf,
 } from '../storage/execution-turn-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import type {
-  VaultInjectionPlanRecord,
-  VaultInjectionReceiptRecord,
-  VaultReferenceRecord,
-  VaultUseRecord,
-} from '../storage/vault-native-codecs.js';
+import type { VaultReferenceRecord, VaultUseRecord } from '../storage/vault-native-codecs.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import { isHolderEndProofKnown } from './program-place.js';
+import { ensureLegacyWorkerHoldersBackfilledOffMain } from './vault-claim.js';
 import {
-  getVaultInjectionPlanOffMain,
+  findVaultReferenceOffMain,
+  getVaultGrantOffMain,
   listVaultGrantsOffMain,
   listVaultHomesOffMain,
-  listVaultInjectionPlansOffMain,
-  listVaultInjectionReceiptsOffMain,
   listVaultUseRecordsOffMain,
   type VaultOwnerScopeTarget,
 } from './vault-storage.js';
 
 /** Credential target whose current holders or uses are inspected. */
 export type CredentialHolderTarget =
-  | { readonly planId: string; readonly launchId: string }
+  | { readonly useId: string; readonly launchId: string; readonly workspaceId: string }
   | { readonly grantId: string; readonly workspaceId: string }
   | {
       readonly referenceId: string;
@@ -66,6 +62,8 @@ export interface CredentialHoldersInspection {
   /** Workspaces that currently have at least one open execution Sandbox. */
   readonly openSandboxWorkspaceIds: ReadonlySet<string>;
   readonly mediatedLaunchIds: ReadonlySet<string>;
+  /** Open Core connection programs holding a value of this credential. */
+  readonly withValuePrograms: ReadonlyMap<string, CredentialHolderProgram>;
   readonly withValue: CredentialHolders;
   readonly mediated: CredentialHolders;
   /** Visible value-holder Turns with the launch ID(s) that hold the value for each Turn. */
@@ -83,39 +81,18 @@ export interface CredentialHoldersInspection {
 }
 
 /**
- * Single shared predicate deciding whether one recorded credential use only used the secret
- * through OpenKit (never handed out secret bytes to the Worker). Missing or mismatched plans fail
- * closed as value-bearing (`false`).
+ * Single shared predicate deciding whether one recorded Vault use stayed inside Core (never handed
+ * secret bytes to a Worker or program). Pre-upgrade rows without `injectionPath` fail closed as
+ * value-bearing unless `capabilityCallId` proves an MCP gateway call.
  */
-export function isMediatedCredentialPlan(
-  plan: Pick<VaultInjectionPlanRecord, 'grantId' | 'injectionVisibility'> | null,
-  grantId: string | null
+export function isMediatedVaultUse(
+  use: Pick<VaultUseRecord, 'holderKind' | 'injectionPath' | 'capabilityCallId'>
 ): boolean {
-  return (
-    plan !== null &&
-    grantId !== null &&
-    plan.grantId === grantId &&
-    !handsOutSecretValue(plan.injectionVisibility)
-  );
-}
-
-/**
- * Lists every injection plan whose recorded way does not hand out the secret value, using the same
- * predicate as `findCredentialHolders`. On read failure returns `[]` so stop-wish marking fails
- * closed and treats unreadable plans as value holders.
- */
-export async function listMediatedInjectionPlansOffMain(
-  dataRoot: string
-): Promise<readonly { readonly planId: string; readonly grantId: string }[]> {
-  try {
-    const plans = await listVaultInjectionPlansOffMain(dataRoot);
-    return plans
-      .filter((plan) => isMediatedCredentialPlan(plan, plan.grantId))
-      .map((plan) => ({ planId: plan.planId, grantId: plan.grantId }));
-  } catch (error) {
-    logRedactedErrorCause('vault.mediated_plan_list_failed', error);
-    return [];
+  if (use.holderKind !== null && use.holderKind !== undefined) return false;
+  if (use.injectionPath !== null && use.injectionPath !== undefined) {
+    return !handsOutSecretValue(use.injectionPath);
   }
+  return use.capabilityCallId !== null;
 }
 
 const SECRET_FILES_IMPACT_SUMMARY =
@@ -125,6 +102,8 @@ const GRANT_FILES_IMPACT_SUMMARY =
   'If OpenKit has not taken the files of these Workers, because it restarted or because the secret stands in one of them, no Worker starts in their directories again and the files there are not published until there is a grant for this secret again.';
 
 const turnKey = (turn: CredentialHolderTurn): string => `${turn.threadId}\0${turn.turnId}`;
+const programKey = (program: CredentialHolderProgram): string =>
+  `${program.connectionId}\0${program.sessionId ?? ''}`;
 
 const sortTurns = (turns: CredentialHolderTurn[]): CredentialHolderTurn[] =>
   turns.sort(
@@ -132,30 +111,48 @@ const sortTurns = (turns: CredentialHolderTurn[]): CredentialHolderTurn[] =>
       compareCodeUnits(left.threadId, right.threadId) || compareCodeUnits(left.turnId, right.turnId)
   );
 
+const sortPrograms = (programs: CredentialHolderProgram[]): CredentialHolderProgram[] =>
+  programs.sort(
+    (left, right) =>
+      compareCodeUnits(left.connectionId, right.connectionId) ||
+      compareCodeUnits(left.sessionId ?? '', right.sessionId ?? '')
+  );
+
 /**
- * Reads recorded uses, grants, and receipts for a secret or grant across Server and Workspace
- * databases. Any failure that could hide an open holder is captured in `unread`.
+ * Reads recorded uses and grants for a secret or grant across Core, Workspace, and User databases.
+ * Any failure that could hide an open holder is captured in `unread`.
  */
 async function readUseOf(
   dataRoot: string,
-  credential: Exclude<CredentialHolderTarget, { readonly planId: string }>
+  credential: Exclude<CredentialHolderTarget, { readonly useId: string }>
 ) {
   const grantIds = new Set<string>();
-  const evidence: (VaultUseRecord | VaultInjectionReceiptRecord)[] = [];
+  const evidence: VaultUseRecord[] = [];
   const unread: unknown[] = [];
+  const unreadWorkspaceIds = new Set<string>();
   const isGrant = 'grantId' in credential;
   if (isGrant) grantIds.add(credential.grantId);
 
-  const readFrom = async (owner: {
-    readonly ownerScope: 'server' | 'workspace';
-    readonly workspaceId?: string;
-  }) => {
+  const readFrom = async (owner: VaultOwnerScopeTarget) => {
     const reads = await Promise.allSettled([
       (async () => {
         const filter = isGrant
           ? { grantId: credential.grantId }
           : { vaultReferenceId: credential.referenceId };
-        for (const use of await listVaultUseRecordsOffMain(dataRoot, owner, filter)) {
+        let rows = await listVaultUseRecordsOffMain(dataRoot, owner, filter);
+        if (
+          rows.some(
+            (use) =>
+              use.outcome === 'succeeded' &&
+              use.holderKind === null &&
+              use.launchId !== null &&
+              !isMediatedVaultUse(use)
+          )
+        ) {
+          await ensureLegacyWorkerHoldersBackfilledOffMain(dataRoot, owner).catch(() => undefined);
+          rows = await listVaultUseRecordsOffMain(dataRoot, owner, filter);
+        }
+        for (const use of rows) {
           evidence.push(use);
           // A use names its grant even when the grant list itself cannot be read.
           if (use.grantId) grantIds.add(use.grantId);
@@ -174,12 +171,32 @@ async function readUseOf(
   try {
     unread.push(...(await readFrom({ ownerScope: 'server' })));
     let workspaceIds: readonly (string | null | undefined)[];
-    if (isGrant) workspaceIds = [credential.workspaceId];
-    else if (credential.owner.ownerScope === 'user')
-      workspaceIds = (await listVaultHomesOffMain(dataRoot)).workspaces.map(
-        ({ workspaceId }) => workspaceId
-      );
-    else workspaceIds = [credential.owner.workspaceId];
+    let userIdToRead: string | null = null;
+    if (isGrant) {
+      workspaceIds = [credential.workspaceId];
+      const grant = await getVaultGrantOffMain(
+        dataRoot,
+        { ownerScope: 'workspace', workspaceId: credential.workspaceId },
+        credential.grantId
+      ).catch(() => null);
+      if (grant) {
+        const ref = await findVaultReferenceOffMain(dataRoot, grant.vaultReferenceId).catch(
+          () => null
+        );
+        if (ref?.ownerScope === 'user' && ref.userId) userIdToRead = ref.userId;
+      }
+    } else if (credential.owner.ownerScope === 'user') {
+      userIdToRead = credential.owner.userId ?? null;
+      workspaceIds = (await listVaultHomesOffMain(dataRoot)).workspaces
+        .filter(({ lifecycleState }) => lifecycleState !== 'archived')
+        .map(({ workspaceId }) => workspaceId);
+    } else {
+      workspaceIds = [credential.owner.workspaceId];
+    }
+
+    if (userIdToRead) {
+      unread.push(...(await readFrom({ ownerScope: 'user', userId: userIdToRead })));
+    }
 
     const unreadWorkspaces = new Map<string, readonly unknown[]>();
     for (const workspaceId of workspaceIds) {
@@ -187,12 +204,6 @@ async function readUseOf(
       const failures = await readFrom({ ownerScope: 'workspace', workspaceId });
       if (failures.length > 0) unreadWorkspaces.set(workspaceId, failures);
     }
-    evidence.push(
-      ...(await listVaultInjectionReceiptsOffMain(
-        dataRoot,
-        isGrant ? { grantId: credential.grantId } : {}
-      ))
-    );
     if (unreadWorkspaces.size > 0) {
       // No Worker holds a credential in a Workspace without an open Sandbox, so nothing is hidden there.
       const open = await listOpenExecutionSandboxesOffMain(dataRoot);
@@ -203,13 +214,16 @@ async function readUseOf(
         ])
       );
       for (const [workspaceId, failures] of unreadWorkspaces) {
-        if (working.has(workspaceId)) unread.push(...failures);
+        if (working.has(workspaceId)) {
+          unreadWorkspaceIds.add(workspaceId);
+          unread.push(...failures);
+        }
       }
     }
   } catch (error) {
     unread.push(error);
   }
-  return { grantIds, evidence, unread };
+  return { grantIds, evidence, unread, unreadWorkspaceIds };
 }
 
 type ThreadReadability = 'allow' | 'hidden' | 'error';
@@ -275,65 +289,77 @@ async function canViewerReadThread(
 }
 
 /**
- * Single source of truth for finding which open Workers hold a credential value versus use it
- * through OpenKit. Shared by `vault.withdrawal-preview`, ordinary withdrawal, and emergency
- * withdrawal.
+ * Single source of truth for finding which open Workers and Core connection programs hold a
+ * credential value versus use it through OpenKit. Shared by `vault.withdrawal-preview`, ordinary
+ * withdrawal, and emergency withdrawal.
  */
 export async function findCredentialHolders(
   dataRoot: string,
   target: CredentialHolderTarget,
   viewer?: CredentialHolderViewer
 ): Promise<CredentialHoldersInspection> {
-  const isOneUse = 'planId' in target;
-  const { grantIds, evidence, unread } = isOneUse
-    ? { grantIds: new Set<string>(), evidence: [], unread: [] as unknown[] }
+  const isOneUse = 'useId' in target;
+  const { grantIds, evidence, unread, unreadWorkspaceIds } = isOneUse
+    ? {
+        grantIds: new Set<string>(),
+        evidence: [] as VaultUseRecord[],
+        unread: [] as unknown[],
+        unreadWorkspaceIds: new Set<string>(),
+      }
     : await readUseOf(dataRoot, target);
 
   const withValueLaunchIds = new Set<string>(isOneUse ? [target.launchId] : []);
   const mediatedLaunchIds = new Set<string>();
-  const planCache = new Map<string, VaultInjectionPlanRecord | null>();
+  const withValuePrograms = new Map<string, CredentialHolderProgram>();
   let gatewayExposure = false;
   let missingSession = false;
 
   for (const item of evidence) {
-    const { grantId, planId, launchId } = item;
-    if (grantId === null || !grantIds.has(grantId)) continue;
-    const isGiven = !('outcome' in item) || item.outcome === 'succeeded';
-    if (!isGiven) continue;
-
-    let plan: VaultInjectionPlanRecord | null = null;
-    let planReadFailed = false;
-    if (planId) {
-      if (planCache.has(planId)) {
-        plan = planCache.get(planId) ?? null;
-      } else {
-        try {
-          plan = await getVaultInjectionPlanOffMain(dataRoot, planId);
-          planCache.set(planId, plan);
-        } catch (error) {
-          unread.push(error);
-          planReadFailed = true;
-        }
-      }
+    if (item.outcome !== 'succeeded') continue;
+    if ('grantId' in target) {
+      if (item.grantId === null || !grantIds.has(item.grantId)) continue;
+    } else if ('referenceId' in target) {
+      if (
+        item.vaultReferenceId !== target.referenceId &&
+        (item.grantId === null || !grantIds.has(item.grantId))
+      )
+        continue;
     }
 
-    if (!planReadFailed && plan?.grantId === grantId) {
-      if (isMediatedCredentialPlan(plan, grantId)) {
-        if (plan.injectionVisibility === 'gateway-only') gatewayExposure = true;
-        if (launchId) mediatedLaunchIds.add(launchId);
-        continue;
-      }
-      if (launchId) withValueLaunchIds.add(launchId);
-      else missingSession = true;
+    // Core-internal admin or model-provider uses never hand values to Workers or connection programs.
+    if (item.resolvingPath === 'admin' || item.resolvingPath === 'provider') {
+      continue;
+    }
+    if (item.resolvingPath === 'person') {
+      gatewayExposure = true;
       continue;
     }
 
-    // Without a readable matching plan, fail closed: treat the use as value-bearing and incomplete.
-    if (!planReadFailed) {
-      unread.push(new Error(`Vault injection plan ${planId ?? 'missing'} could not be matched.`));
+    if (item.holderKind === 'program') {
+      if (!isHolderEndProofKnown(item.holderEndedAt, item.holderEndProof)) {
+        const program: CredentialHolderProgram = {
+          connectionId: item.connectionId ?? item.target ?? item.useId,
+          sessionId: item.holderId ?? null,
+        };
+        withValuePrograms.set(programKey(program), program);
+      }
+      continue;
     }
-    if (launchId) withValueLaunchIds.add(launchId);
-    else missingSession = true;
+
+    if (isMediatedVaultUse(item)) {
+      if (item.injectionPath === 'gateway-only' || item.injectionPath === null) {
+        gatewayExposure = true;
+      }
+      if (item.launchId) mediatedLaunchIds.add(item.launchId);
+      continue;
+    }
+
+    // Value-bearing Worker use (`worker`, `unknown`, or fail-closed legacy row without holderKind).
+    if (item.launchId) {
+      withValueLaunchIds.add(item.launchId);
+    } else if (!isHolderEndProofKnown(item.holderEndedAt, item.holderEndProof)) {
+      missingSession = true;
+    }
   }
 
   for (const launchId of withValueLaunchIds) mediatedLaunchIds.delete(launchId);
@@ -352,8 +378,18 @@ export async function findCredentialHolders(
     if (sandbox.workspaceId) openSandboxWorkspaceIds.add(sandbox.workspaceId);
     for (const member of sandbox.members) {
       openSandboxWorkspaceIds.add(member.workspaceId);
+      // Unknown exposure counts as exposed (A-VLT-13, A-VLT-21): if a Workspace's use records
+      // cannot be read, any open Sandbox in that Workspace can hold the credential and must be
+      // stopped on emergency revocation.
+      if (unreadWorkspaceIds.has(member.workspaceId)) {
+        withValueLaunchIds.add(member.launchId);
+      }
+    }
+    if (sandbox.launchId && sandbox.workspaceId && unreadWorkspaceIds.has(sandbox.workspaceId)) {
+      withValueLaunchIds.add(sandbox.launchId);
     }
   }
+  for (const launchId of withValueLaunchIds) mediatedLaunchIds.delete(launchId);
 
   const readabilityCache = new Map<string, ThreadReadability>();
   const projectGroup = async (launchIds: ReadonlySet<string>) => {
@@ -443,6 +479,7 @@ export async function findCredentialHolders(
   }
 
   const baseComplete = unread.length === 0 && !missingSession;
+  const sortedPrograms = sortPrograms([...withValuePrograms.values()]);
   return {
     grantIds,
     withValueLaunchIds,
@@ -450,10 +487,12 @@ export async function findCredentialHolders(
     openSandboxesReadable,
     openSandboxWorkspaceIds,
     mediatedLaunchIds,
+    withValuePrograms,
     withValue: {
       turns: withValueProjection.turns,
       hiddenCount: withValueProjection.hiddenKeys.size,
       complete: baseComplete && !withValueProjection.readabilityIncomplete,
+      ...(sortedPrograms.length > 0 ? { programs: sortedPrograms } : {}),
     },
     mediated: {
       turns: mediatedProjection.turns,
@@ -521,6 +560,19 @@ export function reconcileEmergencyHolders(
     }
   }
 
+  const stoppedPrograms: CredentialHolderProgram[] = [];
+  const remainingPrograms = new Map<string, CredentialHolderProgram>(after.withValuePrograms);
+  for (const [key, program] of before.withValuePrograms) {
+    if (remainingPrograms.has(key)) continue;
+    if (after.withValue.complete) {
+      stoppedPrograms.push(program);
+    } else {
+      remainingPrograms.set(key, program);
+    }
+  }
+  const sortedStoppedPrograms = sortPrograms(stoppedPrograms);
+  const sortedRemainingPrograms = sortPrograms([...remainingPrograms.values()]);
+
   const hasUnproved = [...stopOutcomes.values()].some((status) => status === 'unproved');
   const stillMayHaveTurns = sortTurns([...remainingVisible.values()]);
   const stillMayHaveComplete =
@@ -534,11 +586,13 @@ export function reconcileEmergencyHolders(
       turns: sortTurns(stoppedVisible),
       hiddenCount: stoppedHiddenCount,
       complete: before.withValue.complete && after.withValue.complete && !options.stopUnavailable,
+      ...(sortedStoppedPrograms.length > 0 ? { programs: sortedStoppedPrograms } : {}),
     },
     stillMayHave: {
       turns: stillMayHaveTurns,
       hiddenCount: remainingHidden.size,
       complete: stillMayHaveComplete,
+      ...(sortedRemainingPrograms.length > 0 ? { programs: sortedRemainingPrograms } : {}),
     },
   };
 }

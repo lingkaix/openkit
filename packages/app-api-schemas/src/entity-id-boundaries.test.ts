@@ -38,7 +38,7 @@ import { SkillCatalogCandidateSchema } from './resource-catalog.js';
 import { AgentNativeEnvironmentResponseSchema } from './runtime-config.js';
 import { DataRootBackupManifestSchema, WorkspaceExportManifestSchema } from './storage.js';
 import { TaskModeContextRefSchema } from './task-mode.js';
-import { WorkspaceVaultInjectionReceiptSchema } from './vault-injection.js';
+import { VaultBindingDeliveryProofSchema } from './vault-admin.js';
 import { VAULT_OPERATION_DEFINITIONS } from './vault-operations.js';
 import { ServerVaultUseRecordSchema, WorkspaceVaultUseRecordSchema } from './vault-use.js';
 import {
@@ -170,7 +170,7 @@ const fields = [
   { kind: 'drb', schema: DataRootBackupManifestSchema.shape.id, derived: false },
   { kind: 'aud', schema: WorkspaceVaultUseRecordSchema.shape.auditEventId, derived: true },
   { kind: 'aud', schema: ServerVaultUseRecordSchema.shape.auditEventId, derived: true },
-  { kind: 'aud', schema: WorkspaceVaultInjectionReceiptSchema.shape.auditEventId, derived: true },
+  { kind: 'vu', schema: VaultBindingDeliveryProofSchema.shape.useId, derived: false },
   {
     kind: 'ws',
     schema: AgentNativeEnvironmentResponseSchema.shape.applied.element.shape.workspaceId,

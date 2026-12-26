@@ -1,5 +1,7 @@
 import { PolicyInterception } from '../policy/interception.js';
+import { readCurrentProgramPlace } from '../vault/program-place.js';
 import { createServerMcpVaultOperationImplementations } from '../vault/server-mcp-vault-operations.js';
+import { closeProgramHoldersByPlaceOffMain } from '../vault/vault-claim.js';
 import { checkVaultGrantCommandIntentAsync } from '../vault/vault-grant-requests.js';
 import { createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -18,6 +20,9 @@ export function createVaultModule(
   const policyInterception = new PolicyInterception();
   return {
     owner: 'Vault',
+    recover: async () => {
+      await closeProgramHoldersByPlaceOffMain(dataRoot, readCurrentProgramPlace());
+    },
     commandIntentChecks: {
       'vault.grant-issue': (record, actor) =>
         checkVaultGrantCommandIntentAsync(

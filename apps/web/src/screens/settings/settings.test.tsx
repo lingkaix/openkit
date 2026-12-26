@@ -379,61 +379,6 @@ const VAULT_USE_RECORDS = {
   ],
 };
 
-const VAULT_INJECTION_PLANS = {
-  workspaceId: WORKSPACE.id,
-  token: 'plan-field-poison-should-never-render',
-  items: [
-    {
-      planId: 'plan_release_worker',
-      grantId: 'grant_00000000-0000-7904-88dd-6de9f2d54a4e',
-      packageSnapshotId: 'aepsnap_1',
-      capabilityId: null,
-      injectionVisibility: 'gateway-only',
-      targetPath: null,
-      targetEnvVarName: null,
-      expirationBehavior: `Expires with turn grant ${POISON_SECRET}`,
-      revocationBehavior: 'Detach provider.',
-      redactionRule: 'Do not expose token.',
-      backendCapabilityRequirement: 'OpenShell provider attachment.',
-      status: 'active',
-      createdAt: TIMESTAMP,
-      clientSecret: 'plan-row-poison-should-never-render',
-    },
-  ],
-};
-
-const VAULT_INJECTION_RECEIPTS = {
-  workspaceId: WORKSPACE.id,
-  password: 'receipt-field-poison-should-never-render',
-  items: [
-    {
-      receiptId: 'receipt_release_worker',
-      planId: 'plan_release_worker',
-      grantId: 'grant_00000000-0000-7904-88dd-6de9f2d54a4e',
-      launchId: 'launch_00000000-0000-7603-8225-d488b91d9938',
-      capabilityCallId: null,
-      backendSummary: `OpenShell attach ${POISON_SECRET}`,
-      injectedAt: TIMESTAMP,
-      expiresAt: null,
-      revocationStatus: 'active',
-      auditEventId: null,
-      accessToken: 'receipt-row-poison-should-never-render',
-    },
-    {
-      receiptId: 'receipt_stale_worker',
-      planId: 'plan_release_worker',
-      grantId: 'grant_00000000-0000-7904-88dd-6de9f2d54a4e',
-      launchId: 'launch_00000000-0000-7603-8225-d488b91d9938',
-      capabilityCallId: null,
-      backendSummary: 'OpenShell attach remains reachable after revoke.',
-      injectedAt: TIMESTAMP,
-      expiresAt: null,
-      revocationStatus: 'stale-session',
-      auditEventId: null,
-    },
-  ],
-};
-
 const VAULT_FIELD_POISONS = [
   'status-field-poison-should-never-render',
   'reference-field-poison-should-never-render',
@@ -832,8 +777,6 @@ function makeClient(
       'vault.reference-list': vi.fn().mockResolvedValue(VAULT_REFERENCES),
       'vault.grant-list': vi.fn().mockResolvedValue(VAULT_GRANTS),
       'vault.use-list': vi.fn().mockResolvedValue(VAULT_USE_RECORDS),
-      'vault.injection-plan-list': vi.fn().mockResolvedValue(VAULT_INJECTION_PLANS),
-      'vault.injection-receipt-list': vi.fn().mockResolvedValue(VAULT_INJECTION_RECEIPTS),
       'vault.server-use-list': vi.fn(),
       'vault.unlock': vi.fn(),
       'vault.lock': vi.fn(),
@@ -1109,26 +1052,11 @@ describe('Vault settings (board 15)', () => {
     const references = await screen.findByRole('region', { name: 'References' });
     const grants = screen.getByRole('region', { name: 'Grants' });
     const uses = screen.getByRole('region', { name: 'Recent use' });
-    const plans = screen.getByRole('region', { name: 'Injection plans' });
-    const receipts = screen.getByRole('region', { name: 'Injection receipts' });
     await openRecords(references);
     await openRecords(grants);
     await openRecords(uses);
-    await openRecords(plans);
-    await openRecords(receipts);
     expect(
       within(references).getByText('vault_00000000-0000-7fce-81f5-bbcd6886eec4', { exact: true })
-    ).toBeInTheDocument();
-    expect(within(plans).getByText('plan_release_worker', { exact: true })).toBeInTheDocument();
-    expect(within(plans).getByText('gateway-only', { exact: true })).toBeInTheDocument();
-    expect(
-      within(plans).getByText('Expires with turn grant [redacted]', { exact: true })
-    ).toBeInTheDocument();
-    expect(
-      within(receipts).getByText('receipt_release_worker', { exact: true })
-    ).toBeInTheDocument();
-    expect(
-      within(receipts).getByText('OpenShell attach [redacted]', { exact: true })
     ).toBeInTheDocument();
 
     const renderedText = document.body.textContent ?? '';
@@ -1166,32 +1094,15 @@ describe('Vault settings (board 15)', () => {
         rowChip(uses, 'vault_00000000-0000-7a31-b0e1-45f0875d4f6f'),
         rowChip(uses, 'vault_00000000-0000-718b-bed8-d5cdaac28798'),
       ],
-      plans: [
-        within(plans).getByText('plan_release_worker').parentElement!.parentElement!
-          .lastElementChild?.textContent,
-      ],
-      receipts: [
-        within(receipts).getByText('receipt_release_worker').parentElement!.parentElement!
-          .lastElementChild?.textContent,
-      ],
     }).toEqual({
       references: ['Ready', 'Cancelled', 'Blocked'],
       grants: ['Ready', 'Cancelled', 'Cancelled'],
       uses: ['Done', 'Rejected', 'Failed'],
-      plans: ['Ready'],
-      receipts: ['Ready'],
     });
-    const staleReceiptChip =
-      within(receipts).getByText('receipt_stale_worker').parentElement!.parentElement!
-        .lastElementChild?.textContent;
-    expect(staleReceiptChip).toMatch(/review|stale|warning|attention/i);
-    expect(staleReceiptChip).not.toMatch(/^(Failed|Ready|Cancelled|Done|Blocked|Rejected)$/);
     for (const [region, rawStatuses] of [
       [references, ['active', 'revoked', 'unbound']],
       [grants, ['active', 'revoked', 'expired']],
       [uses, ['succeeded', 'denied', 'failed']],
-      [plans, ['active']],
-      [receipts, ['active', 'stale-session']],
     ] as const) {
       for (const rawStatus of rawStatuses) {
         expect(within(region).queryByText(rawStatus, { exact: true })).not.toBeInTheDocument();
@@ -1209,13 +1120,6 @@ describe('Vault settings (board 15)', () => {
     ]) {
       expect(excludedRead).not.toHaveBeenCalled();
     }
-    expect({
-      plans: vi.mocked(client.operations['vault.injection-plan-list']).mock.calls,
-      receipts: vi.mocked(client.operations['vault.injection-receipt-list']).mock.calls,
-    }).toEqual({
-      plans: [[{ workspaceId: WORKSPACE.id }]],
-      receipts: [[{ workspaceId: WORKSPACE.id }]],
-    });
     for (const mutation of [
       client.operations['vault.unlock'],
       client.operations['vault.lock'],
@@ -1341,45 +1245,6 @@ describe('Vault settings (board 15)', () => {
     expect(
       within(references).getByText('vault_00000000-0000-7fce-81f5-bbcd6886eec4', { exact: true })
     ).toBeInTheDocument();
-  });
-
-  it('shows an explicit retry when injection-plan reads fail without dropping other Vault families after recovery', async () => {
-    const user = userEvent.setup();
-    const listWorkspaceVaultInjectionPlans = vi
-      .fn()
-      .mockRejectedValueOnce(
-        new ApiCallError(403, 'injection-plan-private failure', {
-          code: 'workspace_access_denied',
-        })
-      )
-      .mockResolvedValue(VAULT_INJECTION_PLANS);
-    renderApp(
-      '/workspace/vault',
-      makeClient({
-        app: {},
-        operations: { 'vault.injection-plan-list': listWorkspaceVaultInjectionPlans },
-      })
-    );
-
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(/couldn't load/i);
-    expect(alert).not.toHaveTextContent('injection-plan-private failure');
-    expect(alert).not.toHaveTextContent('workspace_access_denied');
-    expect(screen.queryByText('plan_release_worker', { exact: true })).not.toBeInTheDocument();
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(listWorkspaceVaultInjectionPlans).toHaveBeenCalledTimes(2));
-    expect(listWorkspaceVaultInjectionPlans).toHaveBeenCalledWith({ workspaceId: WORKSPACE.id });
-    const plans = await screen.findByRole('region', { name: 'Injection plans' });
-    await openRecords(plans);
-    expect(within(plans).getByText('plan_release_worker', { exact: true })).toBeInTheDocument();
-    const references = screen.getByRole('region', { name: 'References' });
-    await openRecords(references);
-    expect(
-      within(references).getByText('vault_00000000-0000-7fce-81f5-bbcd6886eec4', { exact: true })
-    ).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: 'Grants' })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: 'Recent use' })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: 'Injection receipts' })).toBeInTheDocument();
   });
 
   it('marks Workspace Vault metadata as stale while Core is disconnected', async () => {

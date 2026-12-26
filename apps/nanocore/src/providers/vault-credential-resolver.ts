@@ -6,11 +6,10 @@ import {
   type VaultBackend,
   VaultBackendError,
   VaultChangeUnknownError,
-  vaultSecretMaterialToString,
 } from '../vault/vault-backend.js';
+import { claimVaultValue, VaultClaimError } from '../vault/vault-claim.js';
 import { revokeVaultReference } from '../vault/vault-references.js';
 import { getVaultReferenceOffMain } from '../vault/vault-storage.js';
-import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import type { ProviderCredentialConfigured, ProviderCredentialResolver } from './registry.js';
 
 type VaultDataRootOwner = Pick<CoreDb, 'dataRoot'>;
@@ -54,18 +53,41 @@ export function createVaultProviderCredentialResolver(
     }
 
     try {
-      const auditedBackend = createVaultUseAuditedBackend({
-        ...context,
+      const claimed = await claimVaultValue({
+        dataRoot: input.coreDb.dataRoot,
         backend: input.vaultBackend(),
-        db: input.coreDb,
-        ownerScope: 'server',
+        owner: { ownerScope: 'server' },
+        referenceId,
         resolvingPath: 'provider',
+        ...(context?.actor ? { actor: context.actor } : {}),
+        ...(context?.consumerWorkspaceId
+          ? { consumerWorkspaceId: context.consumerWorkspaceId }
+          : {}),
+        ...(context?.launchId ? { launchId: context.launchId } : {}),
+        ...(context?.capabilityCallId ? { capabilityCallId: context.capabilityCallId } : {}),
+        ...(context?.destination ? { destination: context.destination } : {}),
         ...(input.now ? { now: input.now } : {}),
         ...(input.createUseId ? { createUseId: input.createUseId } : {}),
       });
-
-      return vaultSecretMaterialToString(await auditedBackend.resolve({ referenceId }));
+      try {
+        return claimed.value.toString('utf8');
+      } finally {
+        claimed.value.fill(0);
+      }
     } catch (error) {
+      if (error instanceof VaultClaimError) {
+        const backendError = error.toBackendError();
+        const code = backendError?.code ?? error.refusalCode;
+        throw new OpenAICompatibleProviderError(
+          {
+            code,
+            message: error.message,
+            status: code === 'vault-locked' ? 423 : 503,
+            type: 'provider_credential_error',
+          },
+          { cause: error }
+        );
+      }
       if (error instanceof VaultBackendError) {
         throw new OpenAICompatibleProviderError(
           {

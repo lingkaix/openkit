@@ -80,14 +80,20 @@ import {
   startTurnQueueWaitTelemetry,
   withLifecycleStageTelemetry,
 } from '../telemetry.js';
+import type { WorkerHolderPlace } from '../vault/program-place.js';
 import { VaultChangeUnknownError } from '../vault/vault-backend.js';
+import { recordVaultHolderEndedOffMain } from '../vault/vault-claim.js';
 import type {
   PendingStopWishMark,
   StopWorkerOutcome,
   StopWorkersOfOptions,
 } from '../vault/vault-operation-implementations.js';
-import { settleProvedStopWishesOffMain } from '../vault/vault-stop-wishes.js';
 import {
+  emitDelayedHoldersStoppedAuditOffMain,
+  settleProvedStopWishesOffMain,
+} from '../vault/vault-stop-wishes.js';
+import {
+  type EndedStopWishUseSummary,
   listOpenStopRequestedUsesOffMain,
   listVaultHomesOffMain,
   markReferenceStopRequestedOffMain,
@@ -345,6 +351,7 @@ interface ActiveWorkerRun {
   readonly sandboxRuntimeId: string;
   readonly launchId: string;
   readonly harnessHandleId: string;
+  readonly holderPlace: WorkerHolderPlace;
   readonly turnSequence: number;
   readonly identity: { readonly backendSessionId: string; readonly packageSnapshotId: string };
   /** The credentials that this process gave to the Worker. */
@@ -628,9 +635,13 @@ export function createWorkerTurnRunner(deps: {
     stopWishRetryPending ||
     unreadStopWishStores.size > 0;
   function pendingStopWishMarkKey(mark: PendingStopWishMark): string {
-    return mark.ownerScope === 'workspace'
-      ? `workspace:${mark.workspaceId ?? ''}:${mark.referenceId}`
-      : `all-workspaces:${mark.referenceId}`;
+    if (mark.ownerScope === 'workspace') {
+      return `workspace:${mark.workspaceId ?? ''}:${mark.referenceId}`;
+    }
+    if (mark.ownerScope === 'user') {
+      return `user:${mark.userId ?? ''}:${mark.referenceId}`;
+    }
+    return `all-workspaces:${mark.referenceId}`;
   }
   function registerPendingStopWishMarks(
     launchIds: readonly string[],
@@ -688,13 +699,29 @@ export function createWorkerTurnRunner(deps: {
       const payload = {
         referenceId: mark.referenceId,
         requestedAt: mark.requestedAt,
-        ...(mark.excludePlans !== undefined ? { excludePlans: mark.excludePlans } : {}),
         ...(mark.openLaunchIds !== undefined ? { openLaunchIds: mark.openLaunchIds } : {}),
         ...(mark.markUsedAtOrAfter !== undefined
           ? { markUsedAtOrAfter: mark.markUsedAtOrAfter }
           : {}),
       };
-      if (mark.ownerScope === 'workspace' && mark.workspaceId) {
+      if (mark.ownerScope === 'user' && mark.userId) {
+        try {
+          await markReferenceStopRequestedOffMain(
+            dataRoot,
+            { ownerScope: 'user', userId: mark.userId },
+            payload
+          );
+          pendingStopWishMarks.delete(key);
+          noteFlushed(`user:${mark.userId}`, mark.launchIds);
+          loggedProblems.delete(`stop_wish_backfill:${key}`);
+          flushedAny = true;
+        } catch (error) {
+          logProblemOnce('worker.stop_wish_backfill_failed', `stop_wish_backfill:${key}`, error, {
+            referenceId: mark.referenceId,
+            userId: mark.userId,
+          });
+        }
+      } else if (mark.ownerScope === 'workspace' && mark.workspaceId) {
         try {
           await markReferenceStopRequestedOffMain(
             dataRoot,
@@ -1331,10 +1358,10 @@ export function createWorkerTurnRunner(deps: {
 
   const replaceSecretFile: ReplaceSecretFile = async (place, replacement, beforeSubmit) => {
     const run = [...activeRuns.values()].find(
-      ({ turn, snapshotId }) =>
+      ({ turn, launchId }) =>
         turn.workspaceId === place.workspaceId &&
         turn.threadId === place.threadId &&
-        replacement.planId.startsWith(`plan_${snapshotId}_`)
+        launchId === place.launchId
     );
     if (!run) throw noSuchFile();
     if (!isAtWork(run))
@@ -1586,7 +1613,8 @@ export function createWorkerTurnRunner(deps: {
     workers: readonly WorkerWithFiles[],
     originPhysicalEpoch: string,
     stop: CompleteStop,
-    signal: AbortSignal
+    signal: AbortSignal,
+    affectedWorkspaceIds?: readonly string[]
   ): Promise<void> {
     const { stopProof } = stop;
     const successorPhysicalEpoch =
@@ -1602,6 +1630,58 @@ export function createWorkerTurnRunner(deps: {
       { kind: 'complete-stop', ...stop },
       signal
     );
+    if (
+      launchIds.length > 0 &&
+      (stopProof.kind === 'exact-stop' || stopProof.kind === 'epoch-replacement')
+    ) {
+      const proof =
+        stopProof.kind === 'epoch-replacement'
+          ? ({ kind: 'later-epoch' } as const)
+          : ({ kind: 'release' } as const);
+      const endedAt = new Date().toISOString();
+      const wsIds = new Set<string>(affectedWorkspaceIds ?? []);
+      for (const { worker } of workers) wsIds.add(worker.workspaceId);
+      const owners: Array<
+        | { readonly ownerScope: 'server' }
+        | { readonly ownerScope: 'workspace'; readonly workspaceId: string }
+        | { readonly ownerScope: 'user'; readonly userId: string }
+      > = [
+        { ownerScope: 'server' },
+        ...[...wsIds].map((wsId) => ({ ownerScope: 'workspace' as const, workspaceId: wsId })),
+      ];
+      try {
+        const homes = await listVaultHomesOffMain(dataRoot, true);
+        for (const uid of homes.userIds) owners.push({ ownerScope: 'user', userId: uid });
+      } catch {
+        // User holder endings will still reconcile via later-epoch or stop-wish scans.
+      }
+      const endedStopWishUses: EndedStopWishUseSummary[] = [];
+      for (const owner of owners) {
+        const res = await recordVaultHolderEndedOffMain(dataRoot, owner, {
+          mode: 'launches',
+          launchIds,
+          sandboxIncarnationId: stop.sandboxRuntimeId,
+          endedAt,
+          proof,
+        }).catch((error) => {
+          logRedactedErrorCause('worker.vault_holder_end_record_failed', error, {
+            ownerScope: owner.ownerScope,
+          });
+          return null;
+        });
+        if (res) endedStopWishUses.push(...res.endedStopWishUses);
+      }
+      const delayedStopWishUses = endedStopWishUses.filter(
+        (use) => !use.launchId || !activeStopWaits.has(use.launchId)
+      );
+      if (delayedStopWishUses.length > 0) {
+        await emitDelayedHoldersStoppedAuditOffMain(dataRoot, {
+          endedStopWishUses: delayedStopWishUses,
+        }).catch((error) =>
+          logRedactedErrorCause('vault.delayed_holders_stopped_audit_failed', error)
+        );
+      }
+    }
     for (const launchId of launchIds) {
       fileReplacementUnknownEnds.delete(launchId);
       needsInterruptRetry.delete(launchId);
@@ -1831,7 +1911,14 @@ export function createWorkerTurnRunner(deps: {
         receiptStoreId: observer.receiptStoreId,
         stopProof,
       },
-      signal
+      signal,
+      [
+        ...new Set(
+          [sandbox.workspaceId, ...sandbox.members.map((member) => member.workspaceId)].filter(
+            (id): id is string => Boolean(id)
+          )
+        ),
+      ]
     );
 
     if (
@@ -3161,12 +3248,20 @@ export function createWorkerTurnRunner(deps: {
           runtimeConfig,
           record: { ...launchAuthority, threadId, turnId },
         });
+        const workerHolderPlace: WorkerHolderPlace = {
+          kind: 'worker',
+          hostId: slot.targetId,
+          receiptStoreId: slot.receiptStoreId,
+          physicalEpoch: slot.physicalEpoch,
+          sandboxIncarnationId: incarnationId,
+        };
         const workerSecrets = await openWorkerSecrets(
           { dataRoot, runtimeConfig, vault },
           environmentPackage,
           launchAuthority,
           attemptId,
-          workerSupply.secretFiles
+          workerSupply.secretFiles,
+          workerHolderPlace
         );
         const registration = broker.registerWorkerSession(environmentPackage, sandboxBindingRef, {
           leaseId: attemptId,
@@ -3239,6 +3334,7 @@ export function createWorkerTurnRunner(deps: {
           sandboxRuntimeId: incarnationId,
           launchId,
           harnessHandleId,
+          holderPlace: workerHolderPlace,
           turnSequence: 0,
           identity,
           secrets: runSecrets,
@@ -4097,7 +4193,8 @@ export function createWorkerTurnRunner(deps: {
             receiptStoreId: stopStoreId,
             stopProof,
           },
-          shutdown
+          shutdown,
+          [workspaceId]
         );
         if (sandboxCreateAdmitted && stopProof?.kind === 'exact-stop') sandboxReleased = true;
         if (backendSessionState === 'cleanup-pending') {

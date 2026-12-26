@@ -94,7 +94,7 @@ async function prepareChange(
     context
   );
   const { grantId } = await vaultOps['vault.server-mcp-grant-create'](
-    { requestId: randomUUID(), referenceId },
+    { requestId: randomUUID(), referenceId, destination: new URL(server.url).origin },
     context
   );
   const ask = async (): Promise<unknown> => {

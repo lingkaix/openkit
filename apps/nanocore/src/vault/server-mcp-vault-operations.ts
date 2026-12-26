@@ -14,8 +14,16 @@ import type { StorageCaller } from '../storage/storage-caller.js';
 import {
   type VaultReferenceRecord,
   vaultCredentialWriterOf,
+  vaultReferenceFieldsOf,
+  vaultReferencePeopleMaySee,
+  vaultReferenceWorkersMayHold,
 } from '../storage/vault-native-codecs.js';
 import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
+import {
+  normalizeItemDestinations,
+  VaultGrantLimitError,
+  validateGrantFieldAndDestination,
+} from './destination.js';
 import { endUsesAfter } from './ended-credential-uses.js';
 import { isVaultRefusal, recordVaultChange } from './recorded-vault-change.js';
 import {
@@ -27,6 +35,7 @@ import {
 } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
+import { prepareCreateVaultFields, prepareRotateVaultFields } from './vault-material.js';
 import { closeRevokedCredentialBindings } from './vault-operation-implementations.js';
 import {
   advanceVaultReferenceOffMain,
@@ -74,6 +83,14 @@ function projectReference(value: VaultReferenceRecord) {
     secretKind: 'mcp-credential' as const,
     currentVersion: value.currentVersion,
     status: value.status,
+    displayName: value.displayName,
+    fields: vaultReferenceFieldsOf(value).map((field) => ({ id: field.id, type: field.type })),
+    workersMayHold: vaultReferenceWorkersMayHold(value),
+    peopleMaySee: vaultReferencePeopleMaySee(value),
+    destinations: value.destinations ? [...value.destinations] : null,
+    expiresAt: value.expiresAt ?? null,
+    endedAt: value.endedAt ?? null,
+    endedReason: value.endedReason ?? null,
   };
 }
 
@@ -95,6 +112,9 @@ function fail(error: unknown): never {
   }
   if (error instanceof VaultGrantNarrowingError) {
     throw new OperationError('invalid_request', error.message, error.status, { cause: error });
+  }
+  if (error instanceof VaultGrantLimitError) {
+    throw new OperationError(error.code, error.message, error.status, { cause: error });
   }
   if (error instanceof z.ZodError) {
     throw new OperationError(
@@ -243,6 +263,11 @@ export function createServerMcpVaultOperationImplementations(
     status: value.status,
     createdAt: value.createdAt,
     expiresAt: value.expiresAt,
+    field: value.field ?? null,
+    destination: value.destination ?? null,
+    connectionId: value.connectionId ?? null,
+    endedAt: value.endedAt ?? null,
+    endedReason: value.endedReason ?? null,
   });
 
   const requireGrant = async (id: string) => {
@@ -272,29 +297,96 @@ export function createServerMcpVaultOperationImplementations(
         const actor = publicOperationActor(context);
         const referenceId = allocateEntityId('vault');
         requireAdministratorOperation(coreOwner, actor, 'api.call', undefined, 'mcp');
+        let normalizedDestinations: readonly string[] | null | undefined;
+        if (input.destinations !== undefined) {
+          try {
+            normalizedDestinations = normalizeItemDestinations(input.destinations);
+          } catch (error) {
+            throw new OperationError(
+              'invalid_request',
+              error instanceof Error ? error.message : 'Invalid destination list.',
+              400,
+              { cause: error }
+            );
+          }
+        }
+        let expiresAtIso: string | null | undefined;
+        if (input.expiresAt !== undefined) {
+          if (input.expiresAt === null) {
+            expiresAtIso = null;
+          } else {
+            const expMs = Date.parse(input.expiresAt);
+            if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+              throw new OperationError(
+                'invalid_request',
+                'Vault item expiry must be in the future.',
+                400
+              );
+            }
+            expiresAtIso = new Date(expMs).toISOString();
+          }
+        }
+        let prepared: ReturnType<typeof prepareCreateVaultFields>;
+        try {
+          prepared = prepareCreateVaultFields({ material: input.material, fields: input.fields });
+        } catch (error) {
+          throw new OperationError(
+            'invalid_request',
+            error instanceof Error ? error.message : 'Invalid Vault fields.',
+            400,
+            { cause: error }
+          );
+        }
         await context.recheckAdmission?.();
         const event = auditEventOf(context, input.requestId, 'secret-create', referenceId);
-        const created = await recordFailure(event, 'created', () =>
-          vault.store(
-            { referenceId, material: input.material, metadata: { ownerScope: 'server' } },
-            async (_version, sealed) => {
-              const { reference } = await createVaultReferenceOffMain(dataRoot, {
-                sealed,
-                referenceId,
-                ownerScope: 'server',
-                secretKind: 'mcp-credential',
-                displayName: 'Shared MCP credential',
-                audit: prepareAuditEvent({
-                  ...event,
-                  outcome: 'succeeded',
-                  summary: 'Server MCP credential created.',
-                }),
-              });
-              return reference;
-            }
-          )
-        );
-        return projectReference(created);
+        const commitCreate = async (
+          _version: number,
+          sealed: Parameters<Parameters<typeof vault.store>[1]>[1]
+        ) => {
+          const { reference } = await createVaultReferenceOffMain(dataRoot, {
+            sealed,
+            referenceId,
+            ownerScope: 'server',
+            secretKind: 'mcp-credential',
+            displayName: input.displayName ?? 'Shared MCP credential',
+            fields: prepared.declarations,
+            ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
+            ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+            ...(normalizedDestinations !== undefined
+              ? { destinations: normalizedDestinations }
+              : {}),
+            ...(expiresAtIso !== undefined ? { expiresAt: expiresAtIso } : {}),
+            audit: prepareAuditEvent({
+              ...event,
+              outcome: 'succeeded',
+              summary: 'Server MCP credential created.',
+            }),
+          });
+          return reference;
+        };
+        try {
+          const created = await recordFailure(event, 'created', () =>
+            input.fields !== undefined && vault.storeFields
+              ? vault.storeFields(
+                  {
+                    referenceId,
+                    declarations: prepared.declarations,
+                    fields: prepared.values,
+                    metadata: { ownerScope: 'server' },
+                  },
+                  commitCreate
+                )
+              : vault.store(
+                  { referenceId, material: input.material!, metadata: { ownerScope: 'server' } },
+                  commitCreate
+                )
+          );
+          return projectReference(created);
+        } finally {
+          for (const entry of prepared.values) {
+            if (Buffer.isBuffer(entry.value)) entry.value.fill(0);
+          }
+        }
       } catch (error) {
         fail(error);
       }
@@ -304,29 +396,88 @@ export function createServerMcpVaultOperationImplementations(
       try {
         const { vault, value: current } = await requireCurrentBackendReference(input.referenceId);
         assertCoreMayRotateCredentialFamily(current);
+        let normalizedDestinations: readonly string[] | null | undefined;
+        if (input.destinations !== undefined) {
+          try {
+            normalizedDestinations = normalizeItemDestinations(input.destinations);
+          } catch (error) {
+            throw new OperationError(
+              'invalid_request',
+              error instanceof Error ? error.message : 'Invalid destination list.',
+              400,
+              { cause: error }
+            );
+          }
+        }
+        let expiresAtIso: string | null | undefined;
+        if (input.expiresAt !== undefined) {
+          if (input.expiresAt === null) {
+            expiresAtIso = null;
+          } else {
+            const expMs = Date.parse(input.expiresAt);
+            if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+              throw new OperationError(
+                'invalid_request',
+                'Vault item expiry must be in the future.',
+                400
+              );
+            }
+            expiresAtIso = new Date(expMs).toISOString();
+          }
+        }
+        let prepared: ReturnType<typeof prepareRotateVaultFields>;
+        try {
+          prepared = prepareRotateVaultFields(vaultReferenceFieldsOf(current), {
+            material: input.material,
+            fields: input.fields,
+          });
+        } catch (error) {
+          throw new OperationError(
+            'invalid_request',
+            error instanceof Error ? error.message : 'Invalid Vault replacement fields.',
+            400,
+            { cause: error }
+          );
+        }
         await context.recheckAdmission?.();
         const event = auditEventOf(context, input.requestId, 'secret-rotate', input.referenceId);
-        const updated = await changeCredential(() =>
-          recordFailure(event, 'rotated', () =>
-            vault.rotate(
-              { reference: current, material: input.material },
-              (currentVersion, sealed) =>
-                advanceVaultReferenceOffMain(dataRoot, {
-                  sealed,
-                  owner: { ownerScope: 'server' },
-                  referenceId: input.referenceId,
-                  currentVersion,
-                  expectedWriterGeneration: vaultCredentialWriterOf(current).generation,
-                  audit: prepareAuditEvent({
-                    ...event,
-                    outcome: 'succeeded',
-                    summary: 'Server MCP credential rotated.',
-                  }),
-                })
+        const commitRotate = (
+          currentVersion: number,
+          sealed: Parameters<Parameters<typeof vault.rotate>[1]>[1]
+        ) =>
+          advanceVaultReferenceOffMain(dataRoot, {
+            sealed,
+            actor: context.actorRef,
+            owner: { ownerScope: 'server' },
+            referenceId: input.referenceId,
+            currentVersion,
+            expectedWriterGeneration: vaultCredentialWriterOf(current).generation,
+            ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
+            ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+            ...(normalizedDestinations !== undefined
+              ? { destinations: normalizedDestinations }
+              : {}),
+            ...(expiresAtIso !== undefined ? { expiresAt: expiresAtIso } : {}),
+            audit: prepareAuditEvent({
+              ...event,
+              outcome: 'succeeded',
+              summary: 'Server MCP credential rotated.',
+            }),
+          });
+        try {
+          const updated = await changeCredential(() =>
+            recordFailure(event, 'rotated', () =>
+              (input.fields !== undefined || prepared.declarations.length > 1) && vault.rotateFields
+                ? vault.rotateFields({ reference: current, fields: prepared.values }, commitRotate)
+                : vault.rotate({ reference: current, material: input.material! }, commitRotate)
             )
-          )
-        );
-        return projectReference(updated);
+          );
+          return projectReference(updated);
+        } finally {
+          for (const entry of prepared.values) {
+            if (Buffer.isBuffer(entry.value)) entry.value.fill(0);
+          }
+        }
       } catch (error) {
         fail(error);
       }
@@ -393,6 +544,28 @@ export function createServerMcpVaultOperationImplementations(
         const caller = callerFromContext(context);
         const target = input.connectorTarget;
         const actionTarget = input.actionMcpTarget;
+        const initialRef = await getVaultReferenceOffMain(
+          dataRoot,
+          { ownerScope: 'server' },
+          input.referenceId
+        );
+        const validatedDestinationAndField = initialRef
+          ? validateGrantFieldAndDestination({
+              reference: initialRef,
+              injectionPath: 'gateway-only',
+              field: input.field,
+              destination: input.destination,
+              actionMcpEndpoint: actionTarget?.endpoint,
+              connectorDigestVerified: Boolean(target),
+            })
+          : {
+              field: input.field ?? null,
+              destination: target
+                ? null
+                : actionTarget
+                  ? actionTarget.endpoint
+                  : (input.destination ?? null),
+            };
         const commandInput = {
           caller,
           actor: context.actorRef,
@@ -415,6 +588,8 @@ export function createServerMcpVaultOperationImplementations(
               ? actionMcpCapability({ scope: { kind: 'server' }, ...actionTarget })
               : (input.targetCapabilityId ?? null),
           expiresAt: expiresAtIso,
+          field: validatedDestinationAndField.field,
+          destination: validatedDestinationAndField.destination,
         };
         const existingGrant = await findVaultGrantCommandReplayOffMain(dataRoot, commandInput);
         if (existingGrant) {
@@ -422,6 +597,16 @@ export function createServerMcpVaultOperationImplementations(
         }
         const { vault, value } = await requireCurrentBackendReference(input.referenceId);
         if (!(await isUsableSecret(vault, value))) throw requiresInspection();
+        const verifiedLimits = validateGrantFieldAndDestination({
+          reference: value,
+          injectionPath: 'gateway-only',
+          field: input.field,
+          destination: input.destination,
+          actionMcpEndpoint: actionTarget?.endpoint,
+          connectorDigestVerified: Boolean(target),
+        });
+        commandInput.field = verifiedLimits.field;
+        commandInput.destination = verifiedLimits.destination;
         if (expiresAtIso !== null && Date.parse(expiresAtIso) <= Date.now()) {
           throw new OperationError('invalid_request', 'Grant expiry must be in the future.', 400);
         }

@@ -1280,7 +1280,12 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     const grantForOwner = ok(
       await core.call(
         'vault.grant-create',
-        { workspaceId, referenceId: secretForOwner.referenceId, injectionPath: 'gateway-only' },
+        {
+          workspaceId,
+          referenceId: secretForOwner.referenceId,
+          injectionPath: 'gateway-only',
+          destination: 'https://tool.example.test',
+        },
         administrator.session
       )
     );
@@ -1294,7 +1299,12 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     const grantForAdmin = ok(
       await core.call(
         'vault.grant-create',
-        { workspaceId, referenceId: secretForAdmin.referenceId, injectionPath: 'gateway-only' },
+        {
+          workspaceId,
+          referenceId: secretForAdmin.referenceId,
+          injectionPath: 'gateway-only',
+          destination: 'https://tool.example.test',
+        },
         administrator.session
       )
     );
@@ -1536,14 +1546,9 @@ describe('Server Policy restricts named Users across credentials and contexts', 
         )
       ).id as string;
 
-    const lists = [
-      'vault.reference-list',
-      'vault.grant-list',
-      'vault.injection-plan-list',
-      'vault.injection-receipt-list',
-    ] as const;
+    const lists = ['vault.reference-list', 'vault.grant-list'] as const;
 
-    // Unrestricted plain member reads all four lists and consents to their own personal Login.
+    // Unrestricted plain member reads the Vault lists and consents to their own personal Login.
     for (const op of lists) {
       expect((await core.call(op, { workspaceId }, member.session)).status, op).toBe(200);
     }

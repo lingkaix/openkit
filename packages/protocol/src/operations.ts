@@ -745,34 +745,6 @@ export const OPERATION_METADATA = deepFreeze({
       gateFailures: ['error'],
     },
   },
-  'vault.server-mcp-injection-plan-list': {
-    binding: 'json',
-    scope: {
-      kind: 'server',
-    },
-    mutating: false,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'vault',
-      group: 'vault',
-    },
-  },
-  'vault.server-mcp-injection-receipt-list': {
-    binding: 'json',
-    scope: {
-      kind: 'server',
-    },
-    mutating: false,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'vault',
-      group: 'vault',
-    },
-  },
   'vault.grant-request': {
     binding: 'json',
     scope: {
@@ -1089,52 +1061,6 @@ export const OPERATION_METADATA = deepFreeze({
       kind: 'switchable',
       owner: 'vault',
       group: 'vault',
-    },
-  },
-  'vault.injection-plan-list': {
-    binding: 'json',
-    scope: {
-      kind: 'body-workspace',
-      field: 'workspaceId',
-    },
-    mutating: false,
-    policyOperation: 'vault.read',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'vault',
-      group: 'vault',
-    },
-    insertionPoints: {
-      crossings: ['admission', 'disclosure'],
-      stages: ['propose', 'decide', 'commit', 'completed'],
-      modes: ['gate', 'observe'],
-      participantKinds: ['deterministic'],
-      gateResults: ['allow', 'deny'],
-      gateFailures: ['error'],
-    },
-  },
-  'vault.injection-receipt-list': {
-    binding: 'json',
-    scope: {
-      kind: 'body-workspace',
-      field: 'workspaceId',
-    },
-    mutating: false,
-    policyOperation: 'vault.read',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'vault',
-      group: 'vault',
-    },
-    insertionPoints: {
-      crossings: ['admission', 'disclosure'],
-      stages: ['propose', 'decide', 'commit', 'completed'],
-      modes: ['gate', 'observe'],
-      participantKinds: ['deterministic'],
-      gateResults: ['allow', 'deny'],
-      gateFailures: ['error'],
     },
   },
   'vault.use-list': {
@@ -6018,8 +5944,6 @@ export const VAULT_OPERATION_IDS = Object.freeze([
   'vault.binding-deliver',
   'vault.binding-replace',
   'vault.binding-revoke',
-  'vault.server-mcp-injection-plan-list',
-  'vault.server-mcp-injection-receipt-list',
   'vault.grant-request',
   'vault.grant-request-list',
   'vault.grant-issue',
@@ -6040,8 +5964,6 @@ export const VAULT_OPERATION_IDS = Object.freeze([
   'vault.reference-rebind',
   'vault.reference-list',
   'vault.grant-list',
-  'vault.injection-plan-list',
-  'vault.injection-receipt-list',
   'vault.use-list',
   'vault.server-use-list',
 ] as const satisfies readonly ApiOperationId[]);

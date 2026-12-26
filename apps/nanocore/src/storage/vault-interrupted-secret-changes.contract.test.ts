@@ -70,7 +70,12 @@ it('an interrupted replacement changes nothing, and files ahead of Core close on
     call('vault.grant-create', { referenceId, injectionPath: 'runtime-env' });
   const thread = { workspaceId, name: 'Asks for a grant', visibility: 'workspace' };
   const { id: threadId } = ok(await core.call('thread.create', thread, owner.session));
-  const terms = { ownerScope: 'workspace', lifetime: 'workspace', injectionPath: 'gateway-only' };
+  const terms = {
+    ownerScope: 'workspace',
+    lifetime: 'workspace',
+    injectionPath: 'gateway-only',
+    destination: 'https://tool.example.test',
+  };
   const ask = (referenceId: string) => {
     const requestId = randomUUID();
     const input = { workspaceId, threadId, requestId, terms: { ...terms, referenceId } };

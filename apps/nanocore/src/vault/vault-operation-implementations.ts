@@ -64,24 +64,33 @@ import type {
   VaultGrantRecord,
   VaultReferenceRecord,
 } from '../storage/vault-native-codecs.js';
-import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
+import {
+  vaultCredentialWriterOf,
+  vaultReferenceFieldsOf,
+  vaultReferencePeopleMaySee,
+  vaultReferenceWorkersMayHold,
+} from '../storage/vault-native-codecs.js';
 import { refreshCodexLoginMaterial } from './codex-login-refresh.js';
 import {
   buildWithdrawalPreview,
   type CredentialHolderTarget,
   type CredentialHolderViewer,
   findCredentialHolders,
-  listMediatedInjectionPlansOffMain,
   reconcileEmergencyHolders,
 } from './credential-holders.js';
 import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
+import {
+  normalizeItemDestinations,
+  VaultGrantLimitError,
+  validateGrantFieldAndDestination,
+} from './destination.js';
 import {
   isVaultRefusal,
   type RecordVaultChange,
   recordVaultChange,
   VaultChangeUnrecordedError,
 } from './recorded-vault-change.js';
-import { actionMcpCapability, isServerMcpReference } from './server-mcp-authority.js';
+import { actionMcpCapability } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
 import {
   prepareVaultAdminAudit,
@@ -94,6 +103,11 @@ import {
   type GovernReviewedGrantIssue,
 } from './vault-grant-requests.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
+import {
+  type AuthoredSecretFieldInput,
+  prepareCreateVaultFields,
+  prepareRotateVaultFields,
+} from './vault-material.js';
 import { settleProvedStopWishesOffMain } from './vault-stop-wishes.js';
 import {
   advanceVaultReferenceOffMain,
@@ -105,8 +119,6 @@ import {
   listOpenStopRequestedUsesOffMain,
   listVaultGrantsOffMain,
   listVaultHomesOffMain,
-  listVaultInjectionPlansOffMain,
-  listVaultInjectionReceiptsOffMain,
   listVaultReferencesOffMain,
   listVaultUseRecordsOffMain,
   markReferenceStopRequestedOffMain,
@@ -138,8 +150,8 @@ const administrationStates = new WeakMap<
 
 /** What a withdrawal ended. Another grant can still give the same credential to Workers. */
 const endedBy = (credential: WithdrawnCredential, verb: 'gets' | 'has') =>
-  'planId' in credential
-    ? `The use of the secret under the plan ${credential.planId} is revoked.`
+  'useId' in credential
+    ? `The use of the secret ${credential.useId} is revoked.`
     : 'grantId' in credential
       ? `The grant ${credential.grantId} is withdrawn, and no Worker ${verb} the credential through it any more.`
       : `The credential is withdrawn, and no Worker ${verb} it any more.`;
@@ -155,10 +167,10 @@ export type StopWorkerOutcome = 'proved' | 'unproved';
 /** A stop-wish mark that could not be persisted during emergency withdrawal and must be retried by the watcher. */
 export interface PendingStopWishMark {
   readonly referenceId: string;
-  readonly ownerScope: 'workspace' | 'all-workspaces';
+  readonly ownerScope: 'workspace' | 'user' | 'all-workspaces';
   readonly workspaceId?: string;
+  readonly userId?: string;
   readonly requestedAt: string;
-  readonly excludePlans?: readonly { readonly planId: string; readonly grantId: string }[];
   readonly openLaunchIds?: readonly string[];
   readonly markUsedAtOrAfter?: string;
 }
@@ -216,7 +228,7 @@ export async function closeRevokedCredentialBindings(
       { cause: new Error('Data root is unavailable for revocation inspection.') }
     );
   }
-  const isOneUse = 'planId' in credential;
+  const isOneUse = 'useId' in credential;
   const inspected = await findCredentialHolders(dataRoot, credential, viewer);
   if (
     !isOneUse &&
@@ -465,7 +477,7 @@ export function createVaultOperationImplementations(dependencies: {
         throw error;
       }
     );
-    const isOneUse = 'planId' in credential;
+    const isOneUse = 'useId' in credential;
     const stopAndMeasure = async (): Promise<{
       readonly stoppedTurns: CredentialHolders;
       readonly stillMayHave: CredentialHolders;
@@ -483,15 +495,15 @@ export function createVaultOperationImplementations(dependencies: {
       let stopUnavailable = false;
       let stopOutcomes: ReadonlyMap<string, StopWorkerOutcome> = new Map();
       const targetLaunchIds = new Set<string>(before.withValueLaunchIds);
-      if ('planId' in credential) targetLaunchIds.add(credential.launchId);
+      if ('useId' in credential) targetLaunchIds.add(credential.launchId);
       const { uses: openWishUses } = await listOpenStopRequestedUsesOffMain(dataRoot).catch(() => ({
         uses: [] as const,
         unread: [] as const,
       }));
       for (const use of openWishUses) {
         if (!use.launchId) continue;
-        if ('planId' in credential) {
-          if (use.planId === credential.planId && use.launchId === credential.launchId)
+        if ('useId' in credential) {
+          if (use.useId === credential.useId && use.launchId === credential.launchId)
             targetLaunchIds.add(use.launchId);
         } else if ('referenceId' in credential) {
           if (use.vaultReferenceId === credential.referenceId) targetLaunchIds.add(use.launchId);
@@ -627,6 +639,7 @@ export function createVaultOperationImplementations(dependencies: {
       const allStopped =
         measured.stillMayHave.turns.length === 0 &&
         measured.stillMayHave.hiddenCount === 0 &&
+        (measured.stillMayHave.programs?.length ?? 0) === 0 &&
         measured.stillMayHave.complete;
       throw new OperationError(
         'recovery_required',
@@ -653,7 +666,12 @@ export function createVaultOperationImplementations(dependencies: {
   ): Promise<CreateVaultReferenceResult>;
   async function publicMutation(
     kind: 'reference-advance',
-    record: ControlVaultMainInputMap['reference-advance'],
+    record: ControlVaultMainInputMap['reference-advance'] & {
+      readonly workersMayHold?: boolean | undefined;
+      readonly peopleMaySee?: boolean | undefined;
+      readonly destinations?: readonly string[] | null | undefined;
+      readonly expiresAt?: string | null | undefined;
+    },
     context: AdmittedOperationContext,
     reference?: VaultReferenceRecord
   ): Promise<VaultReferenceRecord>;
@@ -662,9 +680,6 @@ export function createVaultOperationImplementations(dependencies: {
     record: ControlVaultMainInputMap['reference-revoke'] & {
       readonly audit?: PreparedAuditEvent | undefined;
       readonly markStopRequestedAt?: string | undefined;
-      readonly excludePlans?:
-        | readonly { readonly planId: string; readonly grantId: string }[]
-        | undefined;
       readonly openLaunchIds?: readonly string[] | undefined;
       readonly markUsedAtOrAfter?: string | undefined;
       readonly onStopWishMarkFailed?: ((error: unknown) => void) | undefined;
@@ -715,12 +730,22 @@ export function createVaultOperationImplementations(dependencies: {
           actor: context.actorRef,
         });
       case 'reference-advance': {
-        const input = record as ControlVaultMainInputMap['reference-advance'];
+        const input = record as ControlVaultMainInputMap['reference-advance'] & {
+          readonly workersMayHold?: boolean | undefined;
+          readonly peopleMaySee?: boolean | undefined;
+          readonly destinations?: readonly string[] | null | undefined;
+          readonly expiresAt?: string | null | undefined;
+        };
         return advanceVaultReferenceOffMain(coreDb!.dataRoot, {
+          actor: context.actorRef,
           referenceId: input.referenceId,
           currentVersion: input.currentVersion,
           sealed: input.sealed,
           expectedWriterGeneration: input.expectedWriterGeneration,
+          ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
+          ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+          ...(input.destinations !== undefined ? { destinations: input.destinations } : {}),
+          ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
           ...(ownerHint ? { owner: ownerHint } : {}),
         });
       }
@@ -728,9 +753,6 @@ export function createVaultOperationImplementations(dependencies: {
         const input = record as ControlVaultMainInputMap['reference-revoke'] & {
           readonly audit?: PreparedAuditEvent | undefined;
           readonly markStopRequestedAt?: string | undefined;
-          readonly excludePlans?:
-            | readonly { readonly planId: string; readonly grantId: string }[]
-            | undefined;
           readonly openLaunchIds?: readonly string[] | undefined;
           readonly markUsedAtOrAfter?: string | undefined;
           readonly onStopWishMarkFailed?: ((error: unknown) => void) | undefined;
@@ -742,7 +764,6 @@ export function createVaultOperationImplementations(dependencies: {
           ...(input.markStopRequestedAt !== undefined
             ? { markStopRequestedAt: input.markStopRequestedAt }
             : {}),
-          ...(input.excludePlans !== undefined ? { excludePlans: input.excludePlans } : {}),
           ...(input.openLaunchIds !== undefined ? { openLaunchIds: input.openLaunchIds } : {}),
           ...(input.markUsedAtOrAfter !== undefined
             ? { markUsedAtOrAfter: input.markUsedAtOrAfter }
@@ -769,71 +790,6 @@ export function createVaultOperationImplementations(dependencies: {
         });
       }
     }
-  }
-
-  /**
-   * Lists the plans or receipts of one Workspace. A person who may administer it sees that
-   * Workspace, and the read is an Audit event. A Worker sees a receipt of its own launch, and a
-   * plan only when one of those receipts names it. A Coordinator stays unanswered.
-   */
-  async function inspectBindings(
-    operation: 'vault.injection-plan-list' | 'vault.injection-receipt-list',
-    input: { workspaceId: string },
-    context: AdmittedOperationContext
-  ) {
-    if (!coreDb) {
-      throw new OperationError(
-        'credential_binding_unavailable',
-        'Vault inspection is unavailable.',
-        503
-      );
-    }
-    if (context.kind !== 'public' && context.kind !== 'worker') {
-      throw new OperationError(
-        'credential_binding_unavailable',
-        'Worker and Coordinator Vault inspection requires off-Main package and Goal readers.',
-        503
-      );
-    }
-    const grants = await listVaultGrantsOffMain(
-      coreDb.dataRoot,
-      { ownerScope: 'workspace', workspaceId: input.workspaceId },
-      { onlyTarget: true }
-    );
-    const grantIdSet = new Set(grants.map((grant) => grant.grantId));
-    const plans = (await listVaultInjectionPlansOffMain(coreDb.dataRoot)).filter((plan) =>
-      grantIdSet.has(plan.grantId)
-    );
-    const planIdSet = new Set(plans.map((plan) => plan.planId));
-    const receipts = (
-      await listVaultInjectionReceiptsOffMain(
-        coreDb.dataRoot,
-        context.kind === 'worker' ? { launchId: context.lineage.launchId } : undefined
-      )
-    ).filter((receipt) => planIdSet.has(receipt.planId));
-    const namedByThisLaunch = new Set(receipts.map((receipt) => receipt.planId));
-    const items =
-      operation === 'vault.injection-plan-list'
-        ? context.kind === 'worker'
-          ? plans.filter((plan) => namedByThisLaunch.has(plan.planId))
-          : plans
-        : receipts;
-    if (context.kind === 'public') {
-      await recordVaultAuditEvent({
-        coreDb,
-        workspaceId: input.workspaceId,
-        actor: context.actorRef,
-        ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-        action: operation,
-        outcome: 'succeeded',
-        resource: `workspace:${input.workspaceId}`,
-        summary:
-          operation === 'vault.injection-plan-list'
-            ? 'A person read which secrets were planned for Workers in this Workspace.'
-            : 'A person read which secrets were delivered to Workers in this Workspace.',
-      });
-    }
-    return { workspaceId: input.workspaceId, items };
   }
 
   /**
@@ -1378,24 +1334,39 @@ export function createVaultOperationImplementations(dependencies: {
           if (quarantined) {
             const requestedAt = new Date().toISOString();
             const markUsedAtOrAfter = new Date(Date.now() - 1_000).toISOString();
-            const [openSandboxes, excludePlans] = await Promise.all([
-              listOpenExecutionSandboxesOffMain(coreDb!.dataRoot).catch((error) => {
+            const openSandboxes = await listOpenExecutionSandboxesOffMain(coreDb!.dataRoot).catch(
+              (error) => {
                 logRedactedErrorCause('vault.login_quarantine_open_sandboxes_read_failed', error, {
                   referenceId,
                 });
                 return null;
-              }),
-              listMediatedInjectionPlansOffMain(coreDb!.dataRoot),
-            ]);
+              }
+            );
             const openLaunchIds = openSandboxes
               ? [...new Set(openSandboxes.flatMap(openSandboxLaunchesOf))]
               : undefined;
             const markPayload = {
               referenceId,
               requestedAt,
-              excludePlans,
               ...(openLaunchIds !== undefined ? { openLaunchIds, markUsedAtOrAfter } : {}),
             };
+            // Mark User-DB login uses first (owner database), then any pre-upgrade Workspace uses.
+            try {
+              await retryOnce(() =>
+                markReferenceStopRequestedOffMain(
+                  coreDb!.dataRoot,
+                  { ownerScope: 'user', userId: userId! },
+                  markPayload
+                )
+              );
+            } catch (error) {
+              homesFailed = true;
+              pendingMarks.push({ ownerScope: 'user', userId: userId!, ...markPayload });
+              logRedactedErrorCause('vault.login_quarantine_user_stop_wish_failed', error, {
+                userId: userId!,
+                referenceId,
+              });
+            }
             let homes: Awaited<ReturnType<typeof listVaultHomesOffMain>> | null = null;
             try {
               homes = await retryOnce(() => listVaultHomesOffMain(coreDb!.dataRoot));
@@ -1489,10 +1460,17 @@ export function createVaultOperationImplementations(dependencies: {
       workspaceId: string;
       referenceId?: string;
       grantId?: string;
-      material?: string;
+      material?: string | undefined;
+      fields?: readonly AuthoredSecretFieldInput[] | undefined;
+      displayName?: string | undefined;
+      workersMayHold?: boolean | undefined;
+      peopleMaySee?: boolean | undefined;
+      destinations?: readonly string[] | null | undefined;
       secretKind?: string;
-      expiresAt?: string | undefined;
+      expiresAt?: string | null | undefined;
       injectionPath?: 'gateway-only' | 'runtime-env' | 'runtime-file' | undefined;
+      field?: string | undefined;
+      destination?: string | undefined;
       targetAgentId?: string | undefined;
       targetLaunchId?: string | undefined;
       targetCapabilityId?: string | undefined;
@@ -1505,10 +1483,17 @@ export function createVaultOperationImplementations(dependencies: {
       workspaceId: string;
       referenceId?: string;
       grantId?: string;
-      material?: string;
+      material?: string | undefined;
+      fields?: readonly AuthoredSecretFieldInput[] | undefined;
+      displayName?: string | undefined;
+      workersMayHold?: boolean | undefined;
+      peopleMaySee?: boolean | undefined;
+      destinations?: readonly string[] | null | undefined;
       secretKind?: string;
-      expiresAt?: string | undefined;
+      expiresAt?: string | null | undefined;
       injectionPath?: 'gateway-only' | 'runtime-env' | 'runtime-file' | undefined;
+      field?: string | undefined;
+      destination?: string | undefined;
       targetAgentId?: string | undefined;
       targetLaunchId?: string | undefined;
       targetCapabilityId?: string | undefined;
@@ -1558,30 +1543,100 @@ export function createVaultOperationImplementations(dependencies: {
         return vaultFailure('Vault backend is not available.', 'vault_backend_not_available', 423);
       if (action === 'create') {
         const referenceId = allocateEntityId('vault');
-        const created = await backend.store(
-          {
-            referenceId,
-            material: input.material!,
-            metadata: { ownerScope: 'workspace', workspaceId },
-          },
-          async (_version, sealed) => {
-            const { inserted, reference } = await publicMutation(
-              'reference-create',
-              {
-                sealed,
-                referenceId,
-                ownerScope: 'workspace',
-                workspaceId,
-                secretKind: input.secretKind!,
-                displayName: input.secretKind!,
-              },
-              c
+        let normalizedDestinations: readonly string[] | null | undefined;
+        if (input.destinations !== undefined) {
+          try {
+            normalizedDestinations = normalizeItemDestinations(input.destinations);
+          } catch (error) {
+            return vaultFailure(
+              error instanceof Error ? error.message : 'Invalid destination list.',
+              'invalid_request',
+              400,
+              error
             );
-            if (!inserted) throw new Error('Reference conflict.');
-            return reference;
           }
-        );
-        return projectReference(created);
+        }
+        let expiresAtIso: string | null | undefined;
+        if (input.expiresAt !== undefined) {
+          if (input.expiresAt === null) {
+            expiresAtIso = null;
+          } else {
+            const expMs = Date.parse(input.expiresAt);
+            if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+              return vaultFailure(
+                'Vault item expiry must be in the future.',
+                'invalid_request',
+                400
+              );
+            }
+            expiresAtIso = new Date(expMs).toISOString();
+          }
+        }
+        let prepared: ReturnType<typeof prepareCreateVaultFields>;
+        try {
+          prepared = prepareCreateVaultFields({ material: input.material, fields: input.fields });
+        } catch (error) {
+          return vaultFailure(
+            error instanceof Error ? error.message : 'Invalid Vault fields.',
+            'invalid_request',
+            400,
+            error
+          );
+        }
+        const commitCreate = async (
+          _version: number,
+          sealed: Parameters<Parameters<typeof backend.store>[1]>[1]
+        ) => {
+          const { inserted, reference } = await publicMutation(
+            'reference-create',
+            {
+              sealed,
+              referenceId,
+              ownerScope: 'workspace',
+              workspaceId,
+              secretKind: input.secretKind!,
+              displayName: input.displayName ?? input.secretKind!,
+              fields: prepared.declarations,
+              ...(input.workersMayHold !== undefined
+                ? { workersMayHold: input.workersMayHold }
+                : {}),
+              ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+              ...(normalizedDestinations !== undefined
+                ? { destinations: normalizedDestinations }
+                : {}),
+              ...(expiresAtIso !== undefined ? { expiresAt: expiresAtIso } : {}),
+            },
+            c
+          );
+          if (!inserted) throw new Error('Reference conflict.');
+          return reference;
+        };
+        try {
+          const created =
+            input.fields !== undefined && backend.storeFields
+              ? await backend.storeFields(
+                  {
+                    referenceId,
+                    declarations: prepared.declarations,
+                    fields: prepared.values,
+                    metadata: { ownerScope: 'workspace', workspaceId },
+                  },
+                  commitCreate
+                )
+              : await backend.store(
+                  {
+                    referenceId,
+                    material: input.material!,
+                    metadata: { ownerScope: 'workspace', workspaceId },
+                  },
+                  commitCreate
+                );
+          return projectReference(created);
+        } finally {
+          for (const entry of prepared.values) {
+            if (Buffer.isBuffer(entry.value)) entry.value.fill(0);
+          }
+        }
       }
       const referenceId = input.referenceId!;
       const reference = await findVaultReferenceOffMain(coreDb.dataRoot, referenceId);
@@ -1631,6 +1686,24 @@ export function createVaultOperationImplementations(dependencies: {
             400
           );
         const actionTarget = input.actionMcpTarget;
+        const effectiveInjectionPath = actionTarget
+          ? 'gateway-only'
+          : (input.injectionPath ?? 'gateway-only');
+        let validatedGrant: { readonly field: string | null; readonly destination: string | null };
+        try {
+          validatedGrant = validateGrantFieldAndDestination({
+            reference,
+            injectionPath: effectiveInjectionPath,
+            field: input.field,
+            destination: input.destination,
+            actionMcpEndpoint: actionTarget?.endpoint,
+          });
+        } catch (error) {
+          if (error instanceof VaultGrantLimitError) {
+            return vaultFailure(error.message, error.code, error.status, error);
+          }
+          throw error;
+        }
         const grant = await publicMutation(
           'grant-create',
           {
@@ -1638,9 +1711,7 @@ export function createVaultOperationImplementations(dependencies: {
             vaultReferenceId: referenceId,
             ownerScope: 'workspace',
             workspaceId,
-            allowedInjectionPaths: [
-              actionTarget ? 'gateway-only' : (input.injectionPath ?? 'gateway-only'),
-            ],
+            allowedInjectionPaths: [effectiveInjectionPath],
             targetAgentId: actionTarget ? null : (input.targetAgentId ?? null),
             targetLaunchId: actionTarget ? null : (input.targetLaunchId ?? null),
             targetCapabilityId: actionTarget
@@ -1655,6 +1726,8 @@ export function createVaultOperationImplementations(dependencies: {
                   ? 'Worker GitHub CLI'
                   : 'Gateway-only credential',
             expiresAt: input.expiresAt ? new Date(input.expiresAt).toISOString() : null,
+            field: validatedGrant.field,
+            destination: validatedGrant.destination,
           },
           c,
           reference
@@ -1662,22 +1735,77 @@ export function createVaultOperationImplementations(dependencies: {
         return projectGrant(grant);
       }
       assertCoreMayRotateCredentialFamily(reference);
-      const result = await backend.rotate(
-        { reference, material: input.material! },
-        (currentVersion, sealed) =>
-          publicMutation(
-            'reference-advance',
-            {
-              sealed,
-              referenceId,
-              currentVersion,
-              expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
-            },
-            c,
-            reference
-          )
-      );
-      return projectReference(result);
+      let normalizedDestinations: readonly string[] | null | undefined;
+      if (input.destinations !== undefined) {
+        try {
+          normalizedDestinations = normalizeItemDestinations(input.destinations);
+        } catch (error) {
+          return vaultFailure(
+            error instanceof Error ? error.message : 'Invalid destination list.',
+            'invalid_request',
+            400,
+            error
+          );
+        }
+      }
+      let expiresAtIso: string | null | undefined;
+      if (input.expiresAt !== undefined) {
+        if (input.expiresAt === null) {
+          expiresAtIso = null;
+        } else {
+          const expMs = Date.parse(input.expiresAt);
+          if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+            return vaultFailure('Vault item expiry must be in the future.', 'invalid_request', 400);
+          }
+          expiresAtIso = new Date(expMs).toISOString();
+        }
+      }
+      let prepared: ReturnType<typeof prepareRotateVaultFields>;
+      try {
+        prepared = prepareRotateVaultFields(vaultReferenceFieldsOf(reference), {
+          material: input.material,
+          fields: input.fields,
+        });
+      } catch (error) {
+        return vaultFailure(
+          error instanceof Error ? error.message : 'Invalid Vault replacement fields.',
+          'invalid_request',
+          400,
+          error
+        );
+      }
+      const commitRotate = (
+        currentVersion: number,
+        sealed: Parameters<Parameters<typeof backend.rotate>[1]>[1]
+      ) =>
+        publicMutation(
+          'reference-advance',
+          {
+            sealed,
+            referenceId,
+            currentVersion,
+            expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
+            ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
+            ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+            ...(normalizedDestinations !== undefined
+              ? { destinations: normalizedDestinations }
+              : {}),
+            ...(expiresAtIso !== undefined ? { expiresAt: expiresAtIso } : {}),
+          },
+          c,
+          reference
+        );
+      try {
+        const result =
+          (input.fields !== undefined || prepared.declarations.length > 1) && backend.rotateFields
+            ? await backend.rotateFields({ reference, fields: prepared.values }, commitRotate)
+            : await backend.rotate({ reference, material: input.material! }, commitRotate);
+        return projectReference(result);
+      } finally {
+        for (const entry of prepared.values) {
+          if (Buffer.isBuffer(entry.value)) entry.value.fill(0);
+        }
+      }
     };
     const isWithdrawal = action === 'revoke' || action === 'revoke-grant';
     try {
@@ -1703,21 +1831,6 @@ export function createVaultOperationImplementations(dependencies: {
         error
       );
     }
-  }
-
-  /** Retained Server shared-MCP history stays scoped to the current supported reference family. */
-  async function serverMcpGrantIds(): Promise<Set<string>> {
-    if (!coreDb) return vaultFailure('Core DB is not available.', 'not_found', 404);
-    const [grants, references] = await Promise.all([
-      listVaultGrantsOffMain(coreDb.dataRoot, { ownerScope: 'server' }),
-      listVaultReferencesOffMain(coreDb.dataRoot, { ownerScope: 'server' }),
-    ]);
-    const mcpRefs = new Set(references.filter(isServerMcpReference).map((r) => r.referenceId));
-    return new Set(
-      grants
-        .filter((grant) => grant.ownerScope === 'server' && mcpRefs.has(grant.vaultReferenceId))
-        .map((grant) => grant.grantId)
-    );
   }
 
   return {
@@ -1751,25 +1864,6 @@ export function createVaultOperationImplementations(dependencies: {
         input,
         context
       ),
-    'vault.server-mcp-injection-plan-list': async () => {
-      const grantIds = await serverMcpGrantIds();
-      const plans = (await listVaultInjectionPlansOffMain(coreDb!.dataRoot)).filter((plan) =>
-        grantIds.has(plan.grantId)
-      );
-      return { items: plans };
-    },
-    'vault.server-mcp-injection-receipt-list': async () => {
-      const grantIds = await serverMcpGrantIds();
-      const planIds = new Set(
-        (await listVaultInjectionPlansOffMain(coreDb!.dataRoot))
-          .filter((plan) => grantIds.has(plan.grantId))
-          .map((plan) => plan.planId)
-      );
-      const receipts = (await listVaultInjectionReceiptsOffMain(coreDb!.dataRoot)).filter(
-        (receipt) => planIds.has(receipt.planId)
-      );
-      return { items: receipts };
-    },
     'vault.status': () => {
       return vaultAdminStatus();
     },
@@ -2300,14 +2394,6 @@ export function createVaultOperationImplementations(dependencies: {
         vaultReadFailure(error);
       }
     },
-    'vault.injection-plan-list': (input, context) =>
-      inspectBindings('vault.injection-plan-list', input, context) as Promise<
-        OperationOutput<'vault.injection-plan-list'>
-      >,
-    'vault.injection-receipt-list': (input, context) =>
-      inspectBindings('vault.injection-receipt-list', input, context) as Promise<
-        OperationOutput<'vault.injection-receipt-list'>
-      >,
     'vault.secret-create': (input, c) => mutate(input, c, 'create'),
     'vault.secret-rotate': (input, c) => mutate(input, c, 'rotate'),
     'vault.secret-revoke': (input, c) => mutate(input, c, 'revoke'),
@@ -2371,10 +2457,9 @@ export function createVaultOperationImplementations(dependencies: {
           pendingMarks.length = 0;
           const requestedAt = new Date().toISOString();
           const markUsedAtOrAfter = new Date(Date.now() - 1_000).toISOString();
-          const [openSandboxes, excludePlans] = await Promise.all([
-            listOpenExecutionSandboxesOffMain(coreDb.dataRoot).catch(() => null),
-            listMediatedInjectionPlansOffMain(coreDb.dataRoot),
-          ]);
+          const openSandboxes = await listOpenExecutionSandboxesOffMain(coreDb.dataRoot).catch(
+            () => null
+          );
           const openLaunchIds = openSandboxes
             ? [...new Set(openSandboxes.flatMap(openSandboxLaunchesOf))]
             : undefined;
@@ -2384,7 +2469,6 @@ export function createVaultOperationImplementations(dependencies: {
               referenceId,
               audit,
               markStopRequestedAt: requestedAt,
-              excludePlans,
               ...(openLaunchIds !== undefined ? { openLaunchIds, markUsedAtOrAfter } : {}),
               onStopWishMarkFailed: () => {
                 failedMarkWorkspaces.add(workspaceId);
@@ -2393,7 +2477,6 @@ export function createVaultOperationImplementations(dependencies: {
                   ownerScope: 'workspace',
                   workspaceId,
                   requestedAt,
-                  excludePlans,
                   ...(openLaunchIds !== undefined ? { openLaunchIds, markUsedAtOrAfter } : {}),
                 });
               },
@@ -2582,7 +2665,7 @@ function projectLogin(reference: VaultReferenceRecord): VaultLoginView {
   };
 }
 
-/** Select public metadata explicitly, excluding backend locators and display content; native Workspace creation and ownership checks establish the narrower type, and shared framing validates it. */
+/** Select public metadata explicitly, excluding backend locators and raw material; native Workspace creation and ownership checks establish the narrower type, and shared framing validates it. */
 function projectReference(reference: VaultReferenceRecord) {
   const { currentVersion, ownerScope, referenceId, secretKind, status, workspaceId } = reference;
   return {
@@ -2592,6 +2675,14 @@ function projectReference(reference: VaultReferenceRecord) {
     secretKind,
     status,
     workspaceId,
+    displayName: reference.displayName,
+    fields: vaultReferenceFieldsOf(reference).map((field) => ({ id: field.id, type: field.type })),
+    workersMayHold: vaultReferenceWorkersMayHold(reference),
+    peopleMaySee: vaultReferencePeopleMaySee(reference),
+    destinations: reference.destinations ? [...reference.destinations] : null,
+    expiresAt: reference.expiresAt ?? null,
+    endedAt: reference.endedAt ?? null,
+    endedReason: reference.endedReason ?? null,
   } as VaultAdminWorkspaceReference;
 }
 
@@ -2615,6 +2706,11 @@ function projectGrant(grant: import('../storage/vault-native-codecs.js').VaultGr
     status: grant.status,
     createdAt: grant.createdAt,
     expiresAt: grant.expiresAt,
+    field: grant.field ?? null,
+    destination: grant.destination ?? null,
+    connectionId: grant.connectionId ?? null,
+    endedAt: grant.endedAt ?? null,
+    endedReason: grant.endedReason ?? null,
   } as WorkspaceVaultGrant;
 }
 
@@ -2636,6 +2732,19 @@ function projectUseRecord(record: import('../storage/vault-native-codecs.js').Va
     failureCode: record.failureCode,
     auditEventId: record.auditEventId,
     usedAt: record.usedAt,
+    consumerWorkspaceId: record.consumerWorkspaceId ?? null,
+    shareId: record.shareId ?? null,
+    field: record.field ?? null,
+    injectionPath: record.injectionPath ?? null,
+    target: record.target ?? null,
+    connectionId: record.connectionId ?? null,
+    holderKind: record.holderKind ?? null,
+    holderId: record.holderId ?? null,
+    deliveredAt: record.deliveredAt ?? null,
+    deliveryProof: record.deliveryProof ?? null,
+    valueExpiresAt: record.valueExpiresAt ?? null,
+    holderEndedAt: record.holderEndedAt ?? null,
+    holderEndProof: record.holderEndProof ?? null,
   };
 }
 

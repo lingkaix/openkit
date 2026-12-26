@@ -173,7 +173,7 @@ async function setupWorkspaceMcpServer(
   const { grantId: workerGrantId } = ok(
     await core.call(
       'vault.grant-create',
-      { workspaceId, referenceId: workerRef },
+      { workspaceId, referenceId: workerRef, destination: new URL(options.endpoint).origin },
       administrator.session
     )
   );
@@ -624,27 +624,20 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       expect(call.packageSnapshotId ?? null).toBeNull();
       expect(JSON.stringify(call)).not.toContain('hello-write');
     }
-    const { items: plans } = ok(
+    const { vaultUseRecords: uses } = ok(
       await core.call(
-        'vault.injection-plan-list',
+        'vault.use-list',
         { workspaceId: team.workspaceId },
         team.administrator.session
       )
     );
-    const { items: receipts } = ok(
-      await core.call(
-        'vault.injection-receipt-list',
-        { workspaceId: team.workspaceId },
-        team.administrator.session
-      )
+    const delivered = (uses as Array<Record<string, unknown>>).filter(
+      (use) => use.outcome === 'succeeded' && use.deliveredAt !== null
     );
-    expect(plans.length).toBeGreaterThanOrEqual(2);
-    expect(receipts.length).toBeGreaterThanOrEqual(2);
-    for (const plan of plans as Array<Record<string, unknown>>) {
-      expect(plan.packageSnapshotId ?? null).toBeNull();
-    }
-    for (const receipt of receipts as Array<Record<string, unknown>>) {
-      expect(receipt.launchId ?? null).toBeNull();
+    expect(delivered.length).toBeGreaterThanOrEqual(2);
+    for (const use of delivered) {
+      expect(use.launchId ?? null).toBeNull();
+      expect(use.resolvingPath).toBe('grant');
     }
   });
 
@@ -2393,7 +2386,11 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       )
     );
     const { grantId: workerGrantId } = ok(
-      await core.call('vault.server-mcp-grant-create', { referenceId: workerRef }, operator)
+      await core.call(
+        'vault.server-mcp-grant-create',
+        { referenceId: workerRef, destination: new URL(stub.url).origin },
+        operator
+      )
     );
     const { referenceId: personRef } = ok(
       await core.call(

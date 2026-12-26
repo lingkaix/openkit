@@ -200,12 +200,23 @@ describe('Vault Tier 1 storage contracts', () => {
         const expiryA = new Date(Date.now() + 600_000).toISOString();
         const expiryB = new Date(Date.now() + 900_000).toISOString();
 
+        const destination = 'https://mcp.example.test';
         const first = await serverMcpOps['vault.server-mcp-grant-create'](
-          { requestId: createRequestId, referenceId: refA.referenceId, expiresAt: expiryA },
+          {
+            requestId: createRequestId,
+            referenceId: refA.referenceId,
+            destination,
+            expiresAt: expiryA,
+          },
           context
         );
         const replay = await serverMcpOps['vault.server-mcp-grant-create'](
-          { requestId: createRequestId, referenceId: refA.referenceId, expiresAt: expiryA },
+          {
+            requestId: createRequestId,
+            referenceId: refA.referenceId,
+            destination,
+            expiresAt: expiryA,
+          },
           context
         );
         expect(replay.grantId).toBe(first.grantId);
@@ -216,7 +227,12 @@ describe('Vault Tier 1 storage contracts', () => {
         // Changing expiry under the same requestId refuses 409 idempotency_key_conflict.
         await expect(
           serverMcpOps['vault.server-mcp-grant-create'](
-            { requestId: createRequestId, referenceId: refA.referenceId, expiresAt: expiryB },
+            {
+              requestId: createRequestId,
+              referenceId: refA.referenceId,
+              destination,
+              expiresAt: expiryB,
+            },
             context
           )
         ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
@@ -228,7 +244,12 @@ describe('Vault Tier 1 storage contracts', () => {
           context
         );
         const afterRevoke = await serverMcpOps['vault.server-mcp-grant-create'](
-          { requestId: createRequestId, referenceId: refA.referenceId, expiresAt: expiryA },
+          {
+            requestId: createRequestId,
+            referenceId: refA.referenceId,
+            destination,
+            expiresAt: expiryA,
+          },
           context
         );
         expect(afterRevoke.grantId).toBe(first.grantId);
@@ -403,6 +424,7 @@ describe('Vault Tier 1 storage contracts', () => {
               referenceId,
               lifetime: 'workspace',
               injectionPath: 'gateway-only',
+              destination: 'https://mcp.example.test',
               expiresAt: shortExpiry,
             },
           },

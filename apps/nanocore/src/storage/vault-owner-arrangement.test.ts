@@ -300,7 +300,11 @@ describe('Vault rows only the storage owner can arrange', () => {
         expect(wsList.items.some((item) => item.referenceId === wsRef.referenceId)).toBe(true);
 
         const wsGrant = await vaultOps['vault.grant-create'](
-          { workspaceId, referenceId: wsRef.referenceId },
+          {
+            workspaceId,
+            referenceId: wsRef.referenceId,
+            destination: 'https://mcp.example.test',
+          },
           context
         );
         replies.push(wsGrant);
@@ -321,7 +325,11 @@ describe('Vault rows only the storage owner can arrange', () => {
         expect(serverRotated.currentVersion).toBe(2);
 
         const serverGrant = await serverMcpOps['vault.server-mcp-grant-create'](
-          { requestId: randomUUID(), referenceId: serverRef.referenceId },
+          {
+            requestId: randomUUID(),
+            referenceId: serverRef.referenceId,
+            destination: 'https://mcp.example.test',
+          },
           context
         );
         replies.push(serverGrant);
@@ -442,6 +450,7 @@ describe('Vault rows only the storage owner can arrange', () => {
           referenceId,
           lifetime: 'workspace',
           injectionPath: 'gateway-only',
+          destination: 'https://mcp.example.test',
         },
         origin: { kind: 'public', actor: { kind: 'local', userId: ownerUserId } },
       },
@@ -556,6 +565,7 @@ describe('Vault rows only the storage owner can arrange', () => {
               referenceId,
               lifetime: 'workspace',
               injectionPath: 'gateway-only',
+              destination: 'https://mcp.example.test',
             },
           },
           context
@@ -583,6 +593,7 @@ describe('Vault rows only the storage owner can arrange', () => {
               referenceId,
               lifetime: 'workspace',
               injectionPath: 'gateway-only',
+              destination: 'https://mcp.example.test',
             },
           },
           context
@@ -702,6 +713,7 @@ describe('Vault rows only the storage owner can arrange', () => {
               referenceId,
               lifetime: 'workspace',
               injectionPath: 'gateway-only',
+              destination: 'https://mcp.example.test',
             },
             origin: { kind: 'public', actor: { kind: 'local', userId: ownerUserId } },
           },
@@ -838,6 +850,7 @@ describe('Vault rows only the storage owner can arrange', () => {
         referenceId,
         lifetime: 'workspace' as const,
         injectionPath: 'gateway-only' as const,
+        destination: 'https://mcp.example.test',
       };
       const { raisingTurnId } = await withWorkerWorkspaceMembership(
         { dataRoot },
@@ -920,10 +933,11 @@ describe('Vault rows only the storage owner can arrange', () => {
           context
         );
 
+        const destination = 'https://mcp.example.test';
         const requestId = randomUUID();
         const beforeCreate = Date.now();
         const created = await serverMcpOps['vault.server-mcp-grant-create'](
-          { referenceId: refA.referenceId, requestId },
+          { referenceId: refA.referenceId, destination, requestId },
           context
         );
         const afterCreate = Date.now();
@@ -933,7 +947,7 @@ describe('Vault rows only the storage owner can arrange', () => {
 
         // Exact replay returns the same allocated grantId without creating a second grant.
         const replayed = await serverMcpOps['vault.server-mcp-grant-create'](
-          { referenceId: refA.referenceId, requestId },
+          { referenceId: refA.referenceId, destination, requestId },
           context
         );
         expect(replayed.grantId).toBe(created.grantId);
@@ -944,7 +958,7 @@ describe('Vault rows only the storage owner can arrange', () => {
         // Conflicting input on the same requestId refuses 409 idempotency_key_conflict.
         await expect(
           serverMcpOps['vault.server-mcp-grant-create'](
-            { referenceId: refB.referenceId, requestId },
+            { referenceId: refB.referenceId, destination, requestId },
             context
           )
         ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
@@ -982,7 +996,7 @@ describe('Vault rows only the storage owner can arrange', () => {
           .run(requestId);
         await expect(
           serverMcpOps['vault.server-mcp-grant-create'](
-            { referenceId: refA.referenceId, requestId },
+            { referenceId: refA.referenceId, destination, requestId },
             context
           )
         ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });

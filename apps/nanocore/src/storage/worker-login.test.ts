@@ -48,7 +48,7 @@ import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import * as executionStorage from './execution-turn-storage-ops.js';
-import { workspaceGenerationPath } from './fs-layout.js';
+import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
 
@@ -235,16 +235,20 @@ async function runningWorker(
     leaseId: attemptId,
     turnSequence: 0,
   };
-  const receiptId = `receipt_${environment.snapshotId}_login`;
+  let lastUseId: string = allocateEntityId('vu');
   const requests = {
     acquire: { kind: 'acquire', reason: 'activate', ...run },
-    complete: { kind: 'complete', receiptId, materialGeneration: 1, ...run },
-    observe: {
-      kind: 'observe',
-      receiptId,
-      materialGeneration: 1,
-      observation: { state: 'available', windows: [], source: 'native-read' },
-      ...run,
+    get complete() {
+      return { kind: 'complete', receiptId: lastUseId, materialGeneration: 1, ...run };
+    },
+    get observe() {
+      return {
+        kind: 'observe',
+        receiptId: lastUseId,
+        materialGeneration: 1,
+        observation: { state: 'available', windows: [], source: 'native-read' },
+        ...run,
+      };
     },
   };
   /** Sends a request as the Host does: it adds the Sandbox that the request came from. */
@@ -259,19 +263,29 @@ async function runningWorker(
       body: JSON.stringify(body),
     });
     const text = await response.text();
+    const parsed = text ? (JSON.parse(text) as unknown) : null;
+    if (
+      response.status === 200 &&
+      parsed &&
+      typeof parsed === 'object' &&
+      'receiptId' in parsed &&
+      typeof (parsed as { receiptId?: unknown }).receiptId === 'string'
+    ) {
+      lastUseId = (parsed as { receiptId: string }).receiptId;
+    }
     return {
       status: response.status,
       cacheControl: response.headers.get('cache-control'),
-      body: text ? (JSON.parse(text) as unknown) : null,
+      body: parsed,
     };
   };
-  const receipts = () => vaultStorage.listVaultInjectionReceiptsOffMain(dataRoot, { grantId });
   const uses = () =>
     vaultStorage.listVaultUseRecordsOffMain(
       dataRoot,
-      { ownerScope: 'workspace', workspaceId },
+      { ownerScope: 'user', userId: ownerId },
       { grantId }
     );
+  const receipts = async () => (await uses()).filter((use) => use.deliveredAt !== null);
   return {
     ...{
       fixture,
@@ -407,20 +421,27 @@ it('gives the login to the Harness of the running Turn and records that it arriv
   });
   expect(started).toMatchObject({ disposition: 'succeeded' });
 
-  // The receipt follows the report of the Harness, not the answer of Core.
+  // Delivery proof follows the report of the Harness, not the answer of Core.
   expect(received).toEqual([
     {
       accessToken: ACCESS,
       accountId: ACCOUNT,
       planType: null,
-      receiptId: requests.complete.receiptId,
+      receiptId: expect.stringMatching(/^vu_/),
       materialGeneration: 1,
     },
     0,
   ]);
-  const receipts = await worker.receipts();
-  expect(receipts).toMatchObject([
-    { launchId, attemptId: worker.attemptId, revocationStatus: 'active' },
+  const acquiredUseId = (received[0] as { readonly receiptId: string }).receiptId;
+  const delivered = await worker.receipts();
+  expect(delivered).toMatchObject([
+    {
+      useId: acquiredUseId,
+      launchId,
+      holderKind: 'worker',
+      holderId: worker.attemptId,
+      deliveredAt: expect.any(String),
+    },
   ]);
   expect(await worker.uses()).toMatchObject([{ outcome: 'succeeded', launchId }]);
   const reference = await vaultStorage.findVaultReferenceOffMain(
@@ -431,8 +452,10 @@ it('gives the login to the Harness of the running Turn and records that it arriv
   // What the run leaves behind is checked for this value.
   expect(worker.secrets).toContain(ACCESS);
 
-  expect(await send(requests.complete)).toMatchObject({ status: 204 });
-  expect(await worker.receipts()).toEqual(receipts);
+  expect(await send({ ...requests.complete, receiptId: acquiredUseId })).toMatchObject({
+    status: 204,
+  });
+  expect(await worker.receipts()).toEqual(delivered);
   expectNoCredentialLeft(worker);
 });
 
@@ -516,14 +539,14 @@ it.each([
 // A-VLT-13
 it('refuses a login that its owner withdraws while Core opens it', async () => {
   const worker = await runningWorker();
-  const record = vaultStorage.createVaultUseRecordOffMain;
-  vi.spyOn(vaultStorage, 'createVaultUseRecordOffMain').mockImplementationOnce(async (...input) => {
-    const use = await record(...input);
+  const claim = vaultStorage.claimVaultMaterialOffMain;
+  vi.spyOn(vaultStorage, 'claimVaultMaterialOffMain').mockImplementationOnce(async (...input) => {
+    const claimed = await claim(...input);
     await vaultStorage.revokeVaultGrantOffMain(worker.dataRoot, {
       actor: { kind: 'system', id: 'core', responsibleUserId: null },
       grantId: worker.grantId,
     });
-    return use;
+    return claimed;
   });
   expect(await worker.send(worker.requests.acquire)).toEqual(refused);
   expect(await worker.uses()).toMatchObject([{ outcome: 'succeeded' }]);
@@ -596,7 +619,7 @@ it('keeps the Worker running on ordinary withdrawal and stops it on quarantine',
 });
 
 // A-VLT-22
-it('stops the Worker that a use names, and reports the holder list incomplete, when the plan of the use cannot be read', async () => {
+it('stops the Worker that a use names, and reports the holder list incomplete, when a Workspace use table cannot be read', async () => {
   const {
     dataRoot,
     referenceId,
@@ -608,10 +631,17 @@ it('stops the Worker that a use names, and reports the holder list incomplete, w
     vault,
     runtimeConfigManager,
   } = await runningWorker();
-  const { workspaceId, launchId } = environment.scope;
+  const { workspaceId, launchId, threadId, turnId } = environment.scope;
   expect(await send(requests.acquire)).toMatchObject({ status: 200 });
-  vi.spyOn(vaultStorage, 'getVaultInjectionPlanOffMain').mockRejectedValue(
-    new Error('Unreadable.')
+  vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain').mockResolvedValue([
+    { workspaceId, launchId, members: [{ workspaceId, launchId, threadId, turnId }] },
+  ] as never);
+  const listUses = vaultStorage.listVaultUseRecordsOffMain;
+  vi.spyOn(vaultStorage, 'listVaultUseRecordsOffMain').mockImplementation(
+    async (root, owner, filter) => {
+      if (owner.ownerScope === 'workspace') throw new Error('Unreadable.');
+      return listUses(root, owner, filter);
+    }
   );
   // Ordinary inspection reports incomplete instead of failing.
   const ordinary = await closeRevokedCredentialBindings({ dataRoot }, { grantId, workspaceId });
@@ -719,19 +749,15 @@ it('reports stillMayHave incomplete on vault.login-quarantine when stop-wish mar
     stopWorkersOf,
   });
 
-  // Case 1: Workspace vault_use_records is readable (so holder lookup succeeds) but unwritable (mark fails).
-  const wsDbPath = workspaceGenerationPath(
-    join(dataRoot, 'workspaces', workspaceId),
-    workspaceId,
-    1
-  );
-  const wsDb = new Database(wsDbPath);
+  // Case 1: User vault_use_records is readable (so holder lookup succeeds) but unwritable (mark fails).
+  const ownerDbPath = userDbPath(dataRoot, ownerId);
+  const ownerDb = new Database(ownerDbPath);
   try {
-    wsDb.exec(
+    ownerDb.exec(
       "CREATE TRIGGER block_stop_wish_mark BEFORE UPDATE ON vault_use_records BEGIN SELECT RAISE(ABORT, 'stop_wish_unwritable'); END"
     );
   } finally {
-    wsDb.close();
+    ownerDb.close();
   }
   try {
     const unwritable = await asOwner(dataRoot, ownerId, async () =>
@@ -744,7 +770,7 @@ it('reports stillMayHave incomplete on vault.login-quarantine when stop-wish mar
       complete: false,
     });
   } finally {
-    const cleanup = new Database(wsDbPath);
+    const cleanup = new Database(ownerDbPath);
     try {
       cleanup.exec('DROP TRIGGER IF EXISTS block_stop_wish_mark');
     } finally {
@@ -806,19 +832,16 @@ it('captures a Sandbox launchId even when members does not list it during vault.
     ops['vault.login-quarantine']({ referenceId }, personalContextOf(ownerId))
   );
   expect(quarantined.stillMayHave.turns).toEqual([{ threadId, turnId }]);
-  const wsDb = new Database(
-    workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1),
-    { readonly: true }
-  );
+  const ownerDb = new Database(userDbPath(dataRoot, ownerId), { readonly: true });
   try {
-    const wishes = wsDb
+    const wishes = ownerDb
       .prepare(
         'SELECT launch_id, stop_requested_at FROM vault_use_records WHERE stop_requested_at IS NOT NULL'
       )
       .all() as { readonly launch_id: string; readonly stop_requested_at: string }[];
     expect(wishes.some((row) => row.launch_id === launchId)).toBe(true);
   } finally {
-    wsDb.close();
+    ownerDb.close();
   }
 });
 
@@ -1059,18 +1082,6 @@ it('retries the combined emergency withdrawal write once on a transient uncommit
     allowedInjectionPaths: ['runtime-file'],
     lifetime: 'workspace',
   });
-  const wsPlanId = `plan_${randomUUID()}`;
-  await vaultStorage.createVaultInjectionPlanOffMain(dataRoot, {
-    planId: wsPlanId,
-    grantId: wsGrantId,
-    grantOwner: { ownerScope: 'workspace', workspaceId },
-    injectionVisibility: 'runtime-file',
-    targetPath: '/run/secrets/token',
-    expirationBehavior: 'fail-closed',
-    revocationBehavior: 'immediate-revoke',
-    redactionRule: 'no-secret-material',
-    backendCapabilityRequirement: 'runtime-file',
-  });
   await vaultStorage.createVaultUseRecordOffMain(dataRoot, {
     useId: allocateEntityId('vu'),
     ownerScope: 'workspace',
@@ -1079,7 +1090,9 @@ it('retries the combined emergency withdrawal write once on a transient uncommit
     materialVersion: 1,
     resolvingPath: 'grant',
     grantId: wsGrantId,
-    planId: wsPlanId,
+    injectionPath: 'runtime-file',
+    holderKind: 'worker',
+    holderId: launchId,
     launchId,
     outcome: 'succeeded',
     usedAt: new Date().toISOString(),
@@ -1219,11 +1232,11 @@ it('retries the combined emergency withdrawal write once on a transient uncommit
 // A-VLT-19
 it('refuses a login when the time of the Turn ends while Core opens it', async () => {
   const worker = await runningWorker();
-  const record = vaultStorage.createVaultUseRecordOffMain;
-  vi.spyOn(vaultStorage, 'createVaultUseRecordOffMain').mockImplementationOnce(async (...input) => {
-    const use = await record(...input);
+  const claim = vaultStorage.claimVaultMaterialOffMain;
+  vi.spyOn(vaultStorage, 'claimVaultMaterialOffMain').mockImplementationOnce(async (...input) => {
+    const claimed = await claim(...input);
     worker.endTime();
-    return use;
+    return claimed;
   });
   expect(await worker.send(worker.requests.acquire)).toEqual(refused);
   expect(await worker.uses()).toMatchObject([{ outcome: 'succeeded' }]);
@@ -1251,12 +1264,12 @@ it('asks for a new reading when it is unknown whether an observation was recorde
   });
 });
 
-// A-VLT-11
+// A-VLT-10
 it('says that a record is unknown and settles it when the Worker asks again', async () => {
   const worker = await runningWorker();
   expect((await worker.send(worker.requests.acquire)).status).toBe(200);
   const lost = vi
-    .spyOn(vaultStorage, 'createVaultInjectionReceiptOffMain')
+    .spyOn(vaultStorage, 'markVaultUseDeliveredOffMain')
     .mockRejectedValueOnce(new ControlStoreWorkerError('commit-unknown', 'unknown'));
   expect(await worker.send(worker.requests.complete)).toMatchObject({
     status: 503,

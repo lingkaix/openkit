@@ -614,11 +614,7 @@ it('keeps stored vault.admin bindings valid and selectable for grant issuance an
     actions: ['vault.admin'],
     resources: [{ kind: 'container' as const, container: workspaceContainer }],
   };
-  for (const operation of [
-    'vault.grant-issue',
-    'vault.injection-plan-list',
-    'vault.injection-receipt-list',
-  ] as const) {
+  for (const operation of ['vault.grant-issue'] as const) {
     const storedBinding: PolicyBindingV1 = {
       ...binding,
       id: `stored-${operation}`,
@@ -647,22 +643,7 @@ it('keeps stored vault.admin bindings valid and selectable for grant issuance an
       })
     ).toEqual([storedBinding]);
   }
-  // New bindings on Vault list operations may also name vault.read directly, whereas vault.grant-issue stays on vault.admin.
   const vaultReadScope = { ...vaultAdminScope, actions: ['vault.read'] };
-  for (const operation of ['vault.injection-plan-list', 'vault.injection-receipt-list'] as const) {
-    const readBinding: PolicyBindingV1 = {
-      ...binding,
-      id: `read-${operation}`,
-      operation,
-      failure: 'error',
-      scope: vaultReadScope,
-      inputDisclosure: vaultReadScope,
-      lifetime: { anchor: workspaceContainer },
-    };
-    expect(
-      validatePolicyDocument({ schemaVersion: 1, statements: [readBinding] }).statements
-    ).toEqual([readBinding]);
-  }
   expect(() =>
     validatePolicyDocument({
       schemaVersion: 1,

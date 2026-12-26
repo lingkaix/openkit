@@ -312,12 +312,12 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
           administrator.session
         )
     );
-    const [{ planId }] = ok(
-      await goal.core().call('vault.injection-plan-list', { workspaceId }, administrator.session)
-    ).items;
-    const [{ receiptId }] = ok(
-      await goal.core().call('vault.injection-receipt-list', { workspaceId }, administrator.session)
-    ).items;
+    const [{ useId }] = ok(
+      await goal.core().call('vault.use-list', { workspaceId }, administrator.session)
+    ).vaultUseRecords.filter(
+      (use: { outcome: string; deliveredAt: string | null }) =>
+        use.outcome === 'succeeded' && use.deliveredAt !== null
+    );
     const replaceRequestId = randomUUID();
     ok(
       await goal.core().call(
@@ -325,8 +325,7 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
         {
           workspaceId,
           bindingThreadId: threadId,
-          planId,
-          expectedReceiptId: receiptId,
+          useId,
           materialVersion: 2,
           requestId: replaceRequestId,
         },
@@ -708,18 +707,14 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
           administrator.session
         )
     );
-    const plans = ok(
-      await goal.core().call('vault.injection-plan-list', { workspaceId }, administrator.session)
-    ).items;
-    const latestPlan = plans.find(
-      (entry: { packageSnapshotId: string }) =>
-        entry.packageSnapshotId === worker2.lineage.packageSnapshotId
-    );
-    const receipts = ok(
-      await goal.core().call('vault.injection-receipt-list', { workspaceId }, administrator.session)
-    ).items;
-    const latestReceipt = receipts.find(
-      (entry: { planId: string }) => entry.planId === latestPlan.planId
+    const uses = ok(
+      await goal.core().call('vault.use-list', { workspaceId }, administrator.session)
+    ).vaultUseRecords;
+    const latestUse = uses.find(
+      (entry: { launchId: string | null; outcome: string; deliveredAt: string | null }) =>
+        entry.launchId === worker2.lineage.launchId &&
+        entry.outcome === 'succeeded' &&
+        entry.deliveredAt !== null
     );
     const cancelReplaceId = randomUUID();
     const replaceAfterCancel = await goal.core().call(
@@ -727,8 +722,7 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
       {
         workspaceId,
         bindingThreadId: threadId,
-        planId: latestPlan.planId,
-        expectedReceiptId: latestReceipt.receiptId,
+        useId: latestUse.useId,
         materialVersion: 2,
         requestId: cancelReplaceId,
       },

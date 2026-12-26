@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeMissingCheck } from '../test-support/conversation-policy.js';
 import { type Core, copyRoot, disposeCores, ok, type Reply } from '../test-support/core-process.js';
@@ -65,10 +66,12 @@ const asAdministrator = (
     input.requestId ?? randomUUID()
   );
 };
-const plansOf = async (core: Core) =>
-  ok(await asAdministrator(core, 'vault.injection-plan-list', {})).items;
-const receiptsOf = async (core: Core) =>
-  ok(await asAdministrator(core, 'vault.injection-receipt-list', {})).items;
+const usesOf = async (core: Core) =>
+  ok(await asAdministrator(core, 'vault.use-list', {})).vaultUseRecords as Array<
+    Record<string, unknown>
+  >;
+const deliveredUsesOf = async (core: Core) =>
+  (await usesOf(core)).filter((use) => use.outcome === 'succeeded' && use.deliveredAt !== null);
 const replacementsIn = async (core: Core) =>
   ok(await asAdministrator(core, 'audit.workspace-list', {}))
     .auditEvents.filter(({ action }: { action: string }) => action === 'vault.binding-replace')
@@ -84,10 +87,9 @@ async function workerAtWork(from: WorkerSeed = seed) {
   const worker = await workerWithSecretAtWork(from, secret);
   const { core, host, task } = worker;
   const [turn] = host.turns as [WorkerTurn];
-  const [{ planId }] = await plansOf(core);
-  const [{ receiptId }] = await receiptsOf(core);
+  const [{ useId }] = (await deliveredUsesOf(core)) as [{ useId: string }];
   const request = {
-    ...{ bindingThreadId: task.threadId, planId, expectedReceiptId: receiptId },
+    ...{ bindingThreadId: task.threadId, useId },
     ...{ materialVersion: 2, requestId: randomUUID() },
   };
   return { ...worker, turn, request };
@@ -114,15 +116,14 @@ describe('a stored secret that a Worker needs as a file', () => {
     // The Host looks for the value before Core takes any file of this Worker.
     expect(host.checks.map(({ runtimeEnv }) => runtimeEnv)).toEqual([[SECRET], [SECRET]]);
 
-    const [plan] = await plansOf(core);
-    expect(plan).toMatchObject({
-      ...{ grantId: secret.grantId, injectionVisibility: 'runtime-file' },
-      ...{ targetPath: SECRET_FILE, targetEnvVarName: null },
-    });
-    expect(await receiptsOf(core)).toMatchObject([
+    expect(await deliveredUsesOf(core)).toMatchObject([
       {
-        ...{ planId: plan.planId, grantId: secret.grantId, exposureClass: 'guest-direct-bytes' },
-        ...{ launchId: turn.lineage.launchId, revocationStatus: 'active' },
+        grantId: secret.grantId,
+        injectionPath: 'runtime-file',
+        target: SECRET_FILE,
+        holderKind: 'worker',
+        launchId: turn.lineage.launchId,
+        holderEndProof: 'release',
       },
     ]);
   });
@@ -137,7 +138,7 @@ describe('a stored secret that a Worker needs as a file', () => {
     expect((await endOfTask(core, host, task, owner)).status).toBe('interrupted');
     expect(await countOpenSandboxes(core, seed)).toBe(0);
     expect(host.turns).toEqual([]);
-    expect(await receiptsOf(core)).toEqual([]);
+    expect(await deliveredUsesOf(core)).toEqual([]);
   });
 
   it('keeps the Worker from starting when its grant ended', async () => {
@@ -203,22 +204,18 @@ describe('a rotated secret for a Worker that has the earlier one in a file', () 
     expect(await replacementsIn(core)).toEqual([
       ['succeeded', 'A running Worker got the current version of a secret in its file.'],
     ]);
-    expect(proof).toMatchObject({ planId: request.planId, materialVersion: 2 });
+    expect(proof).toMatchObject({ useId: expect.any(String), materialVersion: 2 });
+    expect(proof.useId).not.toBe(request.useId);
     expect(turn.place.secretFiles.get(SECRET_FILE)).toBe(ROTATED);
-    expect(
-      (await receiptsOf(core))
-        .map(({ receiptId, revocationStatus }: Record<string, string>) => [
-          receiptId,
-          revocationStatus,
-        ])
-        .sort()
-    ).toEqual(
-      [
-        [request.expectedReceiptId, 'revoked'],
-        [proof.receiptId, 'active'],
-      ].sort()
-    );
-    // The same request again changes nothing, and neither does one that names the earlier receipt.
+    expect(await deliveredUsesOf(core)).toMatchObject([
+      { useId: request.useId, materialVersion: 1 },
+      {
+        useId: proof.useId,
+        materialVersion: 2,
+        deliveryProof: expect.objectContaining({ previousUseId: request.useId }),
+      },
+    ]);
+    // The same request again changes nothing, and neither does one that names the earlier use.
     for (const again of [request, { ...request, requestId: randomUUID() }])
       expect((await asAdministrator(core, 'vault.binding-replace', again)).status).toBe(409);
 
@@ -238,8 +235,7 @@ describe('a rotated secret for a Worker that has the earlier one in a file', () 
       // Nobody rotated the secret yet.
       request,
       { ...request, bindingThreadId: `thread_${randomUUID()}` },
-      { ...request, planId: 'plan_unknown' },
-      { ...request, expectedReceiptId: 'receipt_unknown' },
+      { ...request, useId: allocateEntityId('vu') },
     ];
     for (const input of refused) {
       const { status } = await asAdministrator(core, 'vault.binding-replace', input);
@@ -301,25 +297,21 @@ describe('a rotated secret for a Worker that has the earlier one in a file', () 
     const { place } = await started;
     for (const { referenceId } of stored.values())
       ok(await asAdministrator(core, 'vault.secret-rotate', { referenceId, material: ROTATED }));
-    const before = await receiptsOf(core);
+    const before = await deliveredUsesOf(core);
     const requestId = randomUUID();
     const answers = await Promise.all(
-      before.map(({ planId, receiptId: expectedReceiptId }: Record<string, string>) =>
+      before.map(({ useId }) =>
         asAdministrator(core, 'vault.binding-replace', {
-          ...{ bindingThreadId: task.threadId, planId, expectedReceiptId },
+          ...{ bindingThreadId: task.threadId, useId: useId as string },
           ...{ materialVersion: 2, requestId },
         })
       )
     );
-    const given = answers.map((answer) => ok(answer).receiptId);
+    const given = answers.map((answer) => ok(answer).useId as string);
     expect(new Set(given).size).toBe(2);
     expect(paths.map((path) => place.secretFiles.get(path))).toEqual([ROTATED, ROTATED]);
-    const active = (await receiptsOf(core)).filter(
-      ({ revocationStatus }: Record<string, string>) => revocationStatus === 'active'
-    );
-    expect(active.map(({ receiptId }: Record<string, string>) => receiptId).sort()).toEqual(
-      given.sort()
-    );
+    const latest = (await deliveredUsesOf(core)).filter((use) => use.materialVersion === 2);
+    expect(latest.map(({ useId }) => useId as string).sort()).toEqual(given.sort());
     complete();
     expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
   }, 120_000);
@@ -336,9 +328,7 @@ describe('a rotated secret for a Worker that has the earlier one in a file', () 
       code: 'recovery_required',
       message: expect.stringMatching(/does not know/),
     });
-    expect(await receiptsOf(core)).toMatchObject([
-      { receiptId: request.expectedReceiptId, revocationStatus: 'stale-session' },
-    ]);
+    expect((await deliveredUsesOf(core)).filter((use) => use.materialVersion === 2)).toEqual([]);
     expect(await replacementsIn(core)).toEqual([
       ['unknown', 'Nobody knows whether a running Worker got a new version of a secret.'],
     ]);
@@ -398,13 +388,11 @@ describe('a rotated secret for a Worker that has the earlier one in a file', () 
     expect(inFileAtStart).toBe(SECRET);
 
     ok(await rotate(core));
-    const [{ planId }] = await plansOf(core);
-    const [{ receiptId }] = await receiptsOf(core);
+    const [{ useId }] = (await deliveredUsesOf(core)) as [{ useId: string }];
     ok(
       await asAdministrator(core, 'vault.binding-replace', {
         bindingThreadId: task.threadId,
-        planId,
-        expectedReceiptId: receiptId,
+        useId,
         materialVersion: 2,
         requestId: randomUUID(),
       })

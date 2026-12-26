@@ -97,12 +97,7 @@ describe('User owner grant withdrawal contract', () => {
     expect(previewInput.safeParse({ workspaceId, grantId }).success).toBe(true);
     expect(previewInput.safeParse({ workspaceId }).success).toBe(false);
     expect(previewInput.safeParse({ workspaceId, referenceId, grantId }).success).toBe(false);
-    for (const id of [
-      'vault.reference-list',
-      'vault.grant-list',
-      'vault.injection-plan-list',
-      'vault.injection-receipt-list',
-    ] as const)
+    for (const id of ['vault.reference-list', 'vault.grant-list'] as const)
       expect(OPERATION_DEFINITIONS[id]).toMatchObject({
         scope: { kind: 'body-workspace', field: 'workspaceId' },
         target: { kind: 'workspace' },

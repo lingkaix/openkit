@@ -657,15 +657,8 @@ export interface FileWorkerWriteExportInput extends FileWorkerExportPlace {
   readonly createdAt: string;
   /** What only Core knows of the Workspace. */
   readonly workspace: { readonly lifecycleState: string; readonly ownerUserId: string };
-  /**
-   * When the Workspace copy was taken. A plan or a receipt from after this time waits for the
-   * next export. The grants are the grants in that copy.
-   */
+  /** When the Workspace copy was taken. */
   readonly copiedAt: string;
-  /** Non-secret injection plans. The export writes the file even when this is empty. These lines authorize nothing. */
-  readonly vaultInjectionPlans?: readonly unknown[];
-  /** Non-secret injection receipts of those plans. The export writes the file even when this is empty. */
-  readonly vaultInjectionReceipts?: readonly unknown[];
 }
 
 /** Pre-flight byte forecast computed off-Main across the whole Workspace root before backup admission. */

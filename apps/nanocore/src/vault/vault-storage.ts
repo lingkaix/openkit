@@ -9,6 +9,7 @@ import {
 } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
+  handsOutSecretValue,
   InjectionVisibilitySchema,
   VaultCredentialExposureClassSchema,
 } from '@openkit/protocol/retained';
@@ -951,11 +952,12 @@ function markReferenceStopWishesInTx(
     readonly grant_id: string | null;
     readonly plan_id: string | null;
     readonly launch_id: string;
+    readonly capability_call_id: string | null;
     readonly used_at: string;
     readonly injection_path: string | null;
     readonly holder_kind: string | null;
   }>(
-    `SELECT use_id, grant_id, ${planCol}, launch_id, used_at, injection_path, holder_kind
+    `SELECT use_id, grant_id, ${planCol}, launch_id, capability_call_id, used_at, injection_path, holder_kind
      FROM vault_use_records
      WHERE vault_reference_id = ?
        AND outcome = 'succeeded'
@@ -966,8 +968,12 @@ function markReferenceStopWishesInTx(
   let markedCount = 0;
   const launchIds = new Set<string>();
   for (const row of rows) {
-    // New-style claims that stayed inside Core carry injection_path with holder_kind = NULL.
-    if (row.injection_path !== null && row.holder_kind === null) {
+    // Mediated uses that stayed inside Core never handed secret bytes to a Worker.
+    if (
+      row.holder_kind === null &&
+      ((row.injection_path !== null && !handsOutSecretValue(row.injection_path)) ||
+        (row.injection_path === null && row.capability_call_id !== null))
+    ) {
       continue;
     }
     if (
@@ -4012,6 +4018,10 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
             policyDecisionId: payload.policyDecisionId ?? null,
             approvalId: payload.approvalId ?? null,
             expiresAt: payload.expiresAt ?? null,
+            field: payload.field ?? null,
+            destination: payload.destination ?? null,
+            connectionId: payload.connectionId ?? null,
+            shareId: payload.shareId ?? null,
           },
           responseKind: 'vault-grant',
           responseId: payload.grantId,
@@ -4744,78 +4754,92 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       assertTargetMatchesOwner(ctx, payload);
       return { allowed: true as const, grant: null };
     },
-    validateOutput: (value: unknown) => value as { readonly endedCount: number },
-    answer: ANSWERS_NO_RECORD,
+    validateOutput: (value: unknown) => value as MarkVaultHolderEndedResult,
+    answer: {
+      requested: (
+        _ctx: StorageReadContext,
+        payload: z.infer<typeof UseMarkHolderEndedInputSchema>
+      ) => ownerDbKey(payload),
+      key: (result: MarkVaultHolderEndedResult) => result.ownerKey,
+    },
     receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, payload: z.infer<typeof UseMarkHolderEndedInputSchema>) => {
+    handler: (
+      ctx: StorageWriteContext,
+      payload: z.infer<typeof UseMarkHolderEndedInputSchema>
+    ): MarkVaultHolderEndedResult => {
       // Never clears `stop_requested_at`: the record preserves both the wish and the proved end.
+      const ownerKey = ownerDbKey(payload);
+      const endedStopWishUses: EndedStopWishUseSummary[] = [];
+      const markRowEnded = (useId: string, proof: string): number => {
+        const openStopWish = ctx.tx.get<{
+          readonly use_id: string;
+          readonly vault_reference_id: string;
+          readonly owner_scope: 'server' | 'workspace' | 'user';
+          readonly workspace_id: string | null;
+          readonly launch_id: string | null;
+        }>(
+          `SELECT use_id, vault_reference_id, owner_scope, workspace_id, launch_id
+           FROM vault_use_records
+           WHERE use_id = ? AND holder_ended_at IS NULL AND stop_requested_at IS NOT NULL`,
+          useId
+        );
+        const res = ctx.tx.run(
+          `UPDATE vault_use_records
+           SET holder_ended_at = COALESCE(holder_ended_at, ?),
+               holder_end_proof = COALESCE(holder_end_proof, ?)
+           WHERE use_id = ? AND holder_ended_at IS NULL`,
+          payload.endedAt,
+          proof,
+          useId
+        );
+        if (res.changes > 0 && openStopWish) {
+          endedStopWishUses.push({
+            useId: openStopWish.use_id,
+            vaultReferenceId: openStopWish.vault_reference_id,
+            ownerScope: openStopWish.owner_scope,
+            workspaceId: openStopWish.workspace_id,
+            userId: payload.ownerScope === 'user' ? (payload.userId ?? null) : null,
+            launchId: openStopWish.launch_id,
+          });
+        }
+        return res.changes;
+      };
       if (payload.mode === 'use-ids') {
         let endedCount = 0;
         for (const useId of [...new Set(payload.useIds)]) {
-          const res = ctx.tx.run(
-            `UPDATE vault_use_records
-             SET holder_ended_at = COALESCE(holder_ended_at, ?),
-                 holder_end_proof = COALESCE(holder_end_proof, ?)
-             WHERE use_id = ? AND holder_ended_at IS NULL`,
-            payload.endedAt,
-            payload.proof,
-            useId
-          );
-          endedCount += res.changes;
+          endedCount += markRowEnded(useId, payload.proof);
         }
-        return { endedCount };
+        return { ownerKey, endedCount, endedStopWishUses };
       }
       if (payload.mode === 'launches') {
         let endedCount = 0;
         for (const launchId of [...new Set(payload.launchIds)]) {
-          if (payload.sandboxIncarnationId) {
-            const rows = ctx.tx.all<{
-              readonly use_id: string;
-              readonly holder_place_json: string | null;
-            }>(
-              `SELECT use_id, holder_place_json FROM vault_use_records
-               WHERE launch_id = ? AND holder_ended_at IS NULL`,
-              launchId
-            );
-            for (const row of rows) {
-              if (row.holder_place_json) {
-                try {
-                  const place = VaultHolderPlaceSchema.parse(JSON.parse(row.holder_place_json));
-                  if (
-                    place.kind === 'worker' &&
-                    place.sandboxIncarnationId !== payload.sandboxIncarnationId
-                  ) {
-                    continue;
-                  }
-                } catch {
-                  // Unparseable place does not block release proof for the matching launch.
+          const rows = ctx.tx.all<{
+            readonly use_id: string;
+            readonly holder_place_json: string | null;
+          }>(
+            `SELECT use_id, holder_place_json FROM vault_use_records
+             WHERE launch_id = ? AND holder_ended_at IS NULL`,
+            launchId
+          );
+          for (const row of rows) {
+            if (payload.sandboxIncarnationId && row.holder_place_json) {
+              try {
+                const place = VaultHolderPlaceSchema.parse(JSON.parse(row.holder_place_json));
+                if (
+                  place.kind === 'worker' &&
+                  place.sandboxIncarnationId !== payload.sandboxIncarnationId
+                ) {
+                  continue;
                 }
+              } catch {
+                // Unparseable place does not block release proof for the matching launch.
               }
-              const res = ctx.tx.run(
-                `UPDATE vault_use_records
-                 SET holder_ended_at = COALESCE(holder_ended_at, ?),
-                     holder_end_proof = COALESCE(holder_end_proof, ?)
-                 WHERE use_id = ? AND holder_ended_at IS NULL`,
-                payload.endedAt,
-                payload.proof,
-                row.use_id
-              );
-              endedCount += res.changes;
             }
-          } else {
-            const res = ctx.tx.run(
-              `UPDATE vault_use_records
-               SET holder_ended_at = COALESCE(holder_ended_at, ?),
-                   holder_end_proof = COALESCE(holder_end_proof, ?)
-               WHERE launch_id = ? AND holder_ended_at IS NULL`,
-              payload.endedAt,
-              payload.proof,
-              launchId
-            );
-            endedCount += res.changes;
+            endedCount += markRowEnded(row.use_id, payload.proof);
           }
         }
-        return { endedCount };
+        return { ownerKey, endedCount, endedStopWishUses };
       }
       if (payload.mode === 'later-epoch') {
         // Later Epoch proves end ONLY for open Worker holders on the SAME hostId AND receiptStoreId
@@ -4845,34 +4869,26 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
             place.receiptStoreId === payload.receiptStoreId &&
             place.physicalEpoch !== payload.newPhysicalEpoch
           ) {
-            const res = ctx.tx.run(
-              `UPDATE vault_use_records
-               SET holder_ended_at = COALESCE(holder_ended_at, ?),
-                   holder_end_proof = COALESCE(holder_end_proof, 'later-epoch')
-               WHERE use_id = ? AND holder_ended_at IS NULL`,
-              payload.endedAt,
-              row.use_id
-            );
-            endedCount += res.changes;
+            endedCount += markRowEnded(row.use_id, 'later-epoch');
           }
         }
-        return { endedCount };
+        return { ownerKey, endedCount, endedStopWishUses };
       }
       if (payload.mode === 'program-session') {
-        const res = ctx.tx.run(
-          `UPDATE vault_use_records
-           SET holder_ended_at = COALESCE(holder_ended_at, ?),
-               holder_end_proof = COALESCE(holder_end_proof, ?)
+        const rows = ctx.tx.all<{ readonly use_id: string }>(
+          `SELECT use_id FROM vault_use_records
            WHERE holder_kind = 'program'
              AND holder_id = ?
              AND connection_id = ?
              AND holder_ended_at IS NULL`,
-          payload.endedAt,
-          payload.proof,
           payload.sessionId,
           payload.connectionId
         );
-        return { endedCount: res.changes };
+        let endedCount = 0;
+        for (const row of rows) {
+          endedCount += markRowEnded(row.use_id, payload.proof);
+        }
+        return { ownerKey, endedCount, endedStopWishUses };
       }
       // mode === 'program-place'
       const rows = ctx.tx.all<{
@@ -4895,18 +4911,10 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           continue;
         }
         if (place.kind === 'program' && isProgramPlaceEndedByRestart(place, payload.currentPlace)) {
-          const res = ctx.tx.run(
-            `UPDATE vault_use_records
-             SET holder_ended_at = COALESCE(holder_ended_at, ?),
-                 holder_end_proof = COALESCE(holder_end_proof, 'place')
-             WHERE use_id = ? AND holder_ended_at IS NULL`,
-            payload.endedAt,
-            row.use_id
-          );
-          endedCount += res.changes;
+          endedCount += markRowEnded(row.use_id, 'place');
         }
       }
-      return { endedCount };
+      return { ownerKey, endedCount, endedStopWishUses };
     },
   },
 
@@ -7330,6 +7338,21 @@ export async function markVaultUseDeliveredOffMain(
   return value;
 }
 
+export interface EndedStopWishUseSummary {
+  readonly useId: string;
+  readonly vaultReferenceId: string;
+  readonly ownerScope: 'server' | 'workspace' | 'user';
+  readonly workspaceId: string | null;
+  readonly userId: string | null;
+  readonly launchId: string | null;
+}
+
+export interface MarkVaultHolderEndedResult {
+  readonly ownerKey: string;
+  readonly endedCount: number;
+  readonly endedStopWishUses: readonly EndedStopWishUseSummary[];
+}
+
 /** Records a proved or declared holder end without clearing `stop_requested_at`. */
 export async function markVaultHolderEndedOffMain(
   dataRoot: string,
@@ -7360,7 +7383,7 @@ export async function markVaultHolderEndedOffMain(
         readonly currentPlace: z.infer<typeof ProgramHolderPlaceSchema>;
         readonly endedAt?: string;
       }
-): Promise<{ readonly endedCount: number }> {
+): Promise<MarkVaultHolderEndedResult> {
   const target = await resolveVaultTarget(dataRoot, owner, 'write');
   const base = {
     ownerScope: owner.ownerScope,
@@ -7658,10 +7681,14 @@ export async function listVaultUseRecordsOffMain(
   }
 ): Promise<VaultUseRecord[]> {
   const target = await resolveVaultTarget(dataRoot, owner, 'read');
-  return getCoreStorageClient(dataRoot).read(target, vaultOps.useList, {
+  const rows = await getCoreStorageClient(dataRoot).read(target, vaultOps.useList, {
     ...(filter ?? {}),
     dbKey: target.dbKey,
   });
+  if (owner.ownerScope === 'user' && owner.userId) {
+    return rows.map((row) => ({ ...row, userId: owner.userId }));
+  }
+  return rows;
 }
 
 export async function createVaultUseRecordOffMain(

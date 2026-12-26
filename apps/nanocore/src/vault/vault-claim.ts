@@ -24,7 +24,9 @@ import {
 import {
   backfillLegacyWorkerHoldersOffMain,
   claimVaultMaterialOffMain,
+  type EndedStopWishUseSummary,
   listVaultHomesOffMain,
+  type MarkVaultHolderEndedResult,
   markVaultHolderEndedOffMain,
   markVaultUseDecryptionFailedOffMain,
   markVaultUseDeliveredOffMain,
@@ -379,9 +381,13 @@ export async function closeWorkerHoldersByLaterEpochOffMain(
     readonly newPhysicalEpoch: string;
     readonly endedAt?: string;
   }
-): Promise<{ readonly endedCount: number }> {
+): Promise<{
+  readonly endedCount: number;
+  readonly endedStopWishUses: readonly EndedStopWishUseSummary[];
+}> {
   const endedAt = input.endedAt ?? new Date().toISOString();
   let endedCount = 0;
+  const endedStopWishUses: EndedStopWishUseSummary[] = [];
   const targets: VaultOwnerScopeTarget[] = [{ ownerScope: 'server' }];
   try {
     const homes = await listVaultHomesOffMain(dataRoot, true);
@@ -405,13 +411,14 @@ export async function closeWorkerHoldersByLaterEpochOffMain(
         endedAt,
       });
       endedCount += res.endedCount;
+      endedStopWishUses.push(...res.endedStopWishUses);
     } catch (error) {
       logRedactedErrorCause('vault.later_epoch_close_failed', error, {
         owner: ownerCacheKey(owner),
       });
     }
   }
-  return { endedCount };
+  return { endedCount, endedStopWishUses };
 }
 
 /** Closes open non-restored program holders whose recorded place differs from the current Core place (`holder_end_proof = 'place'`). */
@@ -419,9 +426,13 @@ export async function closeProgramHoldersByPlaceOffMain(
   dataRoot: string,
   currentPlace: ProgramHolderPlace,
   endedAt?: string
-): Promise<{ readonly endedCount: number }> {
+): Promise<{
+  readonly endedCount: number;
+  readonly endedStopWishUses: readonly EndedStopWishUseSummary[];
+}> {
   const now = endedAt ?? new Date().toISOString();
   let endedCount = 0;
+  const endedStopWishUses: EndedStopWishUseSummary[] = [];
   const targets: VaultOwnerScopeTarget[] = [{ ownerScope: 'server' }];
   try {
     const homes = await listVaultHomesOffMain(dataRoot, true);
@@ -443,13 +454,14 @@ export async function closeProgramHoldersByPlaceOffMain(
         endedAt: now,
       });
       endedCount += res.endedCount;
+      endedStopWishUses.push(...res.endedStopWishUses);
     } catch (error) {
       logRedactedErrorCause('vault.program_place_close_failed', error, {
         owner: ownerCacheKey(owner),
       });
     }
   }
-  return { endedCount };
+  return { endedCount, endedStopWishUses };
 }
 
 /** Records proved or declared holder end for exact uses or launches in one owner database. */
@@ -470,7 +482,7 @@ export async function recordVaultHolderEndedOffMain(
         readonly endedAt?: string;
         readonly proof: VaultHolderEndProof;
       }
-): Promise<{ readonly endedCount: number }> {
+): Promise<MarkVaultHolderEndedResult> {
   return markVaultHolderEndedOffMain(dataRoot, owner, input);
 }
 

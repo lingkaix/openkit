@@ -81,7 +81,11 @@ beforeAll(async () => {
     await core.call('vault.server-mcp-secret-create', { material: SECRET }, operator)
   );
   const { grantId } = ok(
-    await core.call('vault.server-mcp-grant-create', { referenceId }, operator)
+    await core.call(
+      'vault.server-mcp-grant-create',
+      { referenceId, destination: new URL(upstream.url).origin },
+      operator
+    )
   );
   await bind(core, {
     credentialBindings: [
@@ -204,9 +208,9 @@ it('reaches the server with its credential, which the Worker never sees, and rec
   });
 
   const operator = await openOperator(core, seed.team.administrator);
-  const receipts = ok(await core.call('vault.server-mcp-injection-receipt-list', {}, operator));
-  expect(receipts.items).toHaveLength(2);
-  expect(JSON.stringify(receipts)).not.toContain(SECRET);
+  const uses = ok(await core.call('vault.server-use-list', {}, operator));
+  expect(uses.vaultUseRecords).toHaveLength(2);
+  expect(JSON.stringify(uses)).not.toContain(SECRET);
 });
 
 /** The exact name of a call. `worker-tool-call-identity.contract.test.ts` states the rule. */
@@ -1128,7 +1132,11 @@ it('A-VLT-13: withdraws the credential of a Workspace server without a stop of t
   const secret = { workspaceId, secretKind: 'tool-server', material: SECRET };
   const { referenceId } = ok(await setup.call('vault.secret-create', secret, operator));
   const { grantId } = ok(
-    await setup.call('vault.grant-create', { workspaceId, referenceId }, operator)
+    await setup.call(
+      'vault.grant-create',
+      { workspaceId, referenceId, destination: new URL(upstream.url).origin },
+      operator
+    )
   );
   const { items } = ok(await setup.call('catalog.mcp-list', { workspaceId }, operator));
   const binding = {
@@ -1173,7 +1181,11 @@ it('stops a running Worker from using a Workspace server that an administrator c
   const secret = { workspaceId, secretKind: 'tool-server', material: SECRET };
   const { referenceId } = ok(await setup.call('vault.secret-create', secret, operator));
   const { grantId } = ok(
-    await setup.call('vault.grant-create', { workspaceId, referenceId }, operator)
+    await setup.call(
+      'vault.grant-create',
+      { workspaceId, referenceId, destination: new URL(upstream.url).origin },
+      operator
+    )
   );
   const { items } = ok(await setup.call('catalog.mcp-list', { workspaceId }, operator));
   const binding = {
@@ -1240,7 +1252,11 @@ it('A-VLT-13: refuses a Worker with an open stop request from opening an active 
   const secret = { workspaceId, secretKind: 'tool-server', material: SECRET };
   const { referenceId } = ok(await setup.call('vault.secret-create', secret, operator));
   const { grantId } = ok(
-    await setup.call('vault.grant-create', { workspaceId, referenceId }, operator)
+    await setup.call(
+      'vault.grant-create',
+      { workspaceId, referenceId, destination: new URL(upstream.url).origin },
+      operator
+    )
   );
   const { items } = ok(await setup.call('catalog.mcp-list', { workspaceId }, operator));
   ok(

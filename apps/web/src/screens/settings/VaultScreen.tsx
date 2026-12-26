@@ -15,12 +15,8 @@ import {
 import {
   useCurrentWorkspaceId,
   useVault,
-  useVaultInjectionPlans,
-  useVaultInjectionReceipts,
   useWorkspaces,
   type VaultGrantRow,
-  type VaultInjectionPlanRow,
-  type VaultInjectionReceiptRow,
   type VaultReferenceRow,
   type VaultUseRow,
 } from './data';
@@ -71,8 +67,6 @@ export function VaultScreen() {
   const workspaces = useWorkspaces();
   const workspaceId = useCurrentWorkspaceId();
   const vault = useVault(workspaceId);
-  const plans = useVaultInjectionPlans(workspaceId);
-  const receipts = useVaultInjectionReceipts(workspaceId);
   const { failed: disconnected } = useConnection();
   const [withdrawTarget, setWithdrawTarget] = useState<VaultWithdrawalTarget | null>(null);
   const [withdrawalStatus, setWithdrawalStatus] = useState<string | null>(null);
@@ -210,40 +204,6 @@ export function VaultScreen() {
           />
         </>
       ) : null}
-
-      <VaultList
-        id="vault-injection-plans"
-        title="Injection plans"
-        emptyTitle="No injection plans"
-        emptyHint="Workspace injection plans will appear here when granted."
-        isLoading={plans.isLoading}
-        isError={plans.isError}
-        errorMessage="Couldn't load injection plans."
-        onRetry={() => void plans.refetch()}
-        rows={(plans.data ?? []).map((plan) => ({
-          key: plan.planId,
-          outcome: plan.status,
-          title: plan.planId,
-          node: <PlanRow plan={plan} />,
-        }))}
-      />
-
-      <VaultList
-        id="vault-injection-receipts"
-        title="Injection receipts"
-        emptyTitle="No injection receipts"
-        emptyHint="Workspace injection receipts will appear here after attach."
-        isLoading={receipts.isLoading}
-        isError={receipts.isError}
-        errorMessage="Couldn't load injection receipts."
-        onRetry={() => void receipts.refetch()}
-        rows={(receipts.data ?? []).map((receipt) => ({
-          key: receipt.receiptId,
-          outcome: receipt.revocationStatus,
-          title: receipt.receiptId,
-          node: <ReceiptRow receipt={receipt} />,
-        }))}
-      />
 
       <VaultWithdrawalDialog
         workspaceId={workspaceId}
@@ -434,41 +394,6 @@ function UseRow({ use }: { use: VaultUseRow }) {
         </p>
       </div>
       <VaultStatusLight value={use.outcome} />
-    </ListRow>
-  );
-}
-
-/**
- * Renders one whitelisted Vault injection-plan row.
- *
- * @param props Safe injection-plan metadata.
- */
-function PlanRow({ plan }: { plan: VaultInjectionPlanRow }) {
-  return (
-    <ListRow>
-      <div className="min-w-0 flex-1">
-        <p className="text-sm font-bold text-fg-strong">{plan.planId}</p>
-        <p className="text-xs text-fg-muted">{plan.injectionVisibility}</p>
-        <p className="text-xs text-fg-muted">{plan.expirationBehavior}</p>
-      </div>
-      <VaultStatusLight value={plan.status} />
-    </ListRow>
-  );
-}
-
-/**
- * Renders one whitelisted Vault injection-receipt row.
- *
- * @param props Safe injection-receipt metadata.
- */
-function ReceiptRow({ receipt }: { receipt: VaultInjectionReceiptRow }) {
-  return (
-    <ListRow>
-      <div className="min-w-0 flex-1">
-        <p className="text-sm font-bold text-fg-strong">{receipt.receiptId}</p>
-        <p className="text-xs text-fg-muted">{receipt.backendSummary}</p>
-      </div>
-      <VaultStatusLight value={receipt.revocationStatus} />
     </ListRow>
   );
 }

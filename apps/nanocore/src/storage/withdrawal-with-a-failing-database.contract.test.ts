@@ -4,12 +4,7 @@ import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { type Core, disposeCores, ok, type Reply } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
-import {
-  endOfTask,
-  seedWorkers,
-  WORKER_AGENT,
-  type WorkerSeed,
-} from '../test-support/outside-host.js';
+import { endOfTask, seedWorkers, type WorkerSeed } from '../test-support/outside-host.js';
 import {
   countOpenSandboxes,
   type StoredSecret,
@@ -68,30 +63,22 @@ function workspaceDatabase({ dataRoot }: Core): string {
 
 const UNWRITABLE = {
   'its Audit event': "INSERT ON audit_events WHEN NEW.action LIKE 'vault.workspace_%'",
-  'the end of the plans in the server database': 'UPDATE ON vault_injection_plans',
 };
 
-it.each<[Withdrawal | 'vault.grant-narrow', keyof typeof UNWRITABLE]>([
+it.each<[Withdrawal, keyof typeof UNWRITABLE]>([
   ['vault.grant-revoke', 'its Audit event'],
   ['vault.secret-revoke', 'its Audit event'],
-  ['vault.grant-revoke', 'the end of the plans in the server database'],
-  ['vault.secret-revoke', 'the end of the plans in the server database'],
-  ['vault.grant-narrow', 'the end of the plans in the server database'],
 ])(
   'keeps the Worker running on ordinary %s when Core cannot write %s, does not claim no Worker has it, and completes when asked again',
   async (operation, missing) => {
     const { core, host, task, complete } = await workerAtWork();
-    const { workspaceId, administrator, owner } = seed.team;
+    const { administrator, owner } = seed.team;
     const { grantId } = secret;
     inServer(
       core,
       `CREATE TRIGGER unwritable BEFORE ${UNWRITABLE[missing]} BEGIN SELECT RAISE(ABORT, 'unwritable'); END`
     );
-    const isNarrowing = operation === 'vault.grant-narrow';
-    const narrowing = { workspaceId, grantId, constraints: { targetAgentId: WORKER_AGENT } };
-    const answer = isNarrowing
-      ? await core.call(operation, narrowing, administrator.session)
-      : await withdraw(core, operation);
+    const answer = await withdraw(core, operation);
     expect(answer.status).toBe(409);
     expect(answer.body).toMatchObject({
       code: 'recovery_required',
@@ -99,7 +86,7 @@ it.each<[Withdrawal | 'vault.grant-narrow', keyof typeof UNWRITABLE]>([
         operation === 'vault.secret-revoke'
           ? /^The credential is withdrawn, and no Worker gets it any more.*Send the same request again/
           : new RegExp(
-              `^The grant ${grantId} is withdrawn, and no Worker gets the credential through it any more.*${isNarrowing ? `Revoke the earlier grant ${grantId}` : 'Send the same request again'}`
+              `^The grant ${grantId} is withdrawn, and no Worker gets the credential through it any more.*Send the same request again`
             )
       ),
     });
@@ -110,7 +97,7 @@ it.each<[Withdrawal | 'vault.grant-narrow', keyof typeof UNWRITABLE]>([
     expect(grant).toEqual({ status: 'revoked' });
 
     inServer(core, 'DROP TRIGGER unwritable');
-    const retried = ok(await withdraw(core, isNarrowing ? 'vault.grant-revoke' : operation));
+    const retried = ok(await withdraw(core, operation));
     expect(retried.keptByTurns).toEqual({
       turns: [{ threadId: task.threadId, turnId: task.turnId }],
       hiddenCount: 0,
@@ -118,40 +105,10 @@ it.each<[Withdrawal | 'vault.grant-narrow', keyof typeof UNWRITABLE]>([
     });
     complete();
     expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+    void administrator;
   },
   120_000
 );
-
-it('stops the Worker on emergency withdrawal even when Core cannot write the end of the plans, and completes when asked again', async () => {
-  const { core, host, task } = await workerAtWork();
-  const { owner } = seed.team;
-  const { grantId } = secret;
-  inServer(
-    core,
-    `CREATE TRIGGER unwritable BEFORE ${UNWRITABLE['the end of the plans in the server database']} BEGIN SELECT RAISE(ABORT, 'unwritable'); END`
-  );
-  const answer = await withdraw(core, 'vault.secret-emergency-revoke');
-  expect(answer.status).toBe(409);
-  expect(answer.body).toMatchObject({
-    code: 'recovery_required',
-    message: expect.stringMatching(
-      /^The credential is withdrawn, and no Worker has it any more.*Send the same request again/
-    ),
-  });
-  expect(await openSandboxes(core)).toBe(0);
-  const grant = inDatabase(workspaceDatabase(core), (db) =>
-    db.prepare('SELECT status FROM vault_grants WHERE grant_id = ?').get(grantId)
-  );
-  expect(grant).toEqual({ status: 'revoked' });
-  expect(await endOfTask(core, host, task, owner)).toMatchObject({
-    status: 'interrupted',
-    error: { code: 'credential_withdrawn' },
-  });
-
-  inServer(core, 'DROP TRIGGER unwritable');
-  const completed = ok(await withdraw(core, 'vault.secret-emergency-revoke'));
-  expect(completed.stillMayHave).toEqual({ turns: [], hiddenCount: 0, complete: true });
-}, 120_000);
 
 it('marks preview, ordinary withdrawal, and emergency withdrawal incomplete while records of use cannot be read, and stops known holders on emergency', async () => {
   const { core, host, task } = await workerAtWork();
@@ -173,7 +130,7 @@ it('marks preview, ordinary withdrawal, and emergency withdrawal incomplete whil
   expect(await openSandboxes(core)).toBe(1);
 
   const emergency = ok(await withdraw(core, 'vault.secret-emergency-revoke'));
-  // Receipt lineage still lets emergency withdrawal stop the Worker; once no Sandbox remains in the Workspace, complete becomes true.
+  // Unknown exposure counts as exposed (A-VLT-13, A-VLT-21): emergency withdrawal stops open Sandboxes in the unreadable Workspace; once none remain, complete becomes true.
   expect((await endOfTask(core, host, task, owner)).status).toBe('interrupted');
   expect(await openSandboxes(core)).toBe(0);
   expect(emergency.stillMayHave.turns).toEqual([]);

@@ -30,7 +30,10 @@ import {
 import {
   CreateWorkspaceVaultGrantRequestSchema,
   NarrowWorkspaceVaultGrantRequestSchema,
+  RotateWorkspaceVaultSecretRequestShape,
+  refineSecretMaterialOrFields,
   VaultAdminWorkspaceReferenceSchema,
+  VaultSecretLimitsInputShape,
 } from './vault-admin.js';
 import { WorkspaceVaultGrantSchema } from './vault-injection.js';
 
@@ -44,7 +47,6 @@ const connectorTarget = z.strictObject({
   connection: ConnectorConnectionSchema.omit({ grants: true }),
   slot: ConnectorConnectionSchema.shape.grants.keyof(),
 });
-const material = z.string().min(1).max(65_536);
 const reference = z
   .object({
     ...VaultAdminWorkspaceReferenceSchema.shape,
@@ -224,7 +226,15 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
   ),
   'vault.server-mcp-secret-create': serverOperation(
     'Create a Server MCP credential from request-only material.',
-    request.safeExtend({ material }),
+    z
+      .object({
+        requestId: RequestIdSchema,
+        material: RotateWorkspaceVaultSecretRequestShape.material,
+        fields: RotateWorkspaceVaultSecretRequestShape.fields,
+        ...VaultSecretLimitsInputShape,
+      })
+      .strict()
+      .superRefine(refineSecretMaterialOrFields),
     reference,
     true,
     true,
@@ -232,7 +242,14 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
   ),
   'vault.server-mcp-secret-rotate': serverOperation(
     'Rotate a Server MCP credential.',
-    referenceRequest.safeExtend({ material }),
+    z
+      .object({
+        requestId: RequestIdSchema,
+        referenceId: VaultReferenceIdSchema,
+        ...RotateWorkspaceVaultSecretRequestShape,
+      })
+      .strict()
+      .superRefine(refineSecretMaterialOrFields),
     reference,
     true,
     true,
@@ -265,10 +282,11 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
         (input) =>
           !input.connectorTarget ||
           (!input.actionMcpTarget &&
+            !input.destination &&
             !input.targetCapabilityId &&
             !input.targetAgentId &&
             !input.targetLaunchId),
-        'A connector grant cannot include MCP, person Action, or Worker targets.'
+        'A connector grant cannot include MCP, destination, person Action, or Worker targets.'
       )
       .refine(
         (input) =>

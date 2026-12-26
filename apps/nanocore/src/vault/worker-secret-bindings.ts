@@ -1,22 +1,23 @@
-import type { CredentialHolders, OperationOutput } from '@openkit/app-api-schemas';
 import {
-  type WorkerCredentialReceipt,
-  WorkerCredentialReceiptSchema,
-} from '@openkit/config-schema';
+  type CredentialHolders,
+  type OperationOutput,
+  type VaultBindingDeliveryProof,
+  VaultBindingDeliveryProofSchema,
+} from '@openkit/app-api-schemas';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { readAgentEnvironmentPackageSnapshotByIdOffMain } from '../runtime/aep-snapshot-store.js';
+import { listOpenExecutionSandboxesOffMain } from '../storage/execution-turn-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { type RecordVaultChange, recordVaultChange } from './recorded-vault-change.js';
+import type { RecordVaultChange } from './recorded-vault-change.js';
+import { recordVaultChange } from './recorded-vault-change.js';
 import { recordVaultAuditEvent } from './vault-admin-audit-events.js';
 import {
   getVaultGrantOffMain,
-  getVaultInjectionPlanOffMain,
-  getVaultInjectionReceiptOffMain,
   getVaultReferenceOffMain,
-  markPlanLaunchStopRequestedOffMain,
-  recoverRevokedVaultBindingOffMain,
-  VaultWithdrawalUnfinishedError,
+  getVaultUseRecordOffMain,
+  listVaultUseRecordsOffMain,
+  markUseIdsStopRequestedOffMain,
 } from './vault-storage.js';
 import {
   governWorkspaceVaultEffect,
@@ -30,8 +31,7 @@ import {
 
 /** A newer version of a secret for a file that a Worker has. */
 export interface SecretFileReplacement {
-  readonly planId: string;
-  readonly expectedReceiptId: string;
+  readonly useId: string;
   readonly materialVersion: number;
   readonly requestId: string;
 }
@@ -46,10 +46,10 @@ export interface SecretFileReplacement {
  * @param beforeSubmit Runs before the new version leaves Core. When it fails, nothing leaves.
  */
 export type ReplaceSecretFile = (
-  place: { readonly workspaceId: string; readonly threadId: string },
+  place: { readonly workspaceId: string; readonly threadId: string; readonly launchId: string },
   replacement: SecretFileReplacement,
   beforeSubmit: () => Promise<void>
-) => Promise<WorkerCredentialReceipt>;
+) => Promise<VaultBindingDeliveryProof>;
 
 const UNAVAILABLE = {
   code: 'credential_binding_unavailable',
@@ -60,67 +60,120 @@ const UNAVAILABLE = {
 interface SecretUse {
   readonly workspaceId: string;
   readonly bindingThreadId: string;
-  readonly planId: string;
+  readonly useId: string;
 }
 
 /** Reads the use with its grant and its secret, or refuses names that do not belong together. */
 async function readSecretUse(
   dataRoot: string,
-  { workspaceId, bindingThreadId, planId }: SecretUse,
+  { workspaceId, bindingThreadId, useId }: SecretUse,
   signal?: AbortSignal
 ) {
-  const plan = await getVaultInjectionPlanOffMain(dataRoot, planId);
   const workspace = { ownerScope: 'workspace', workspaceId } as const;
-  const grant = plan && (await getVaultGrantOffMain(dataRoot, workspace, plan.grantId));
+  const use = await getVaultUseRecordOffMain(dataRoot, workspace, useId);
+  const grant =
+    use?.grantId && use.outcome === 'succeeded' && use.workspaceId === workspaceId
+      ? await getVaultGrantOffMain(dataRoot, workspace, use.grantId)
+      : null;
   const reference =
     grant && (await getVaultReferenceOffMain(dataRoot, workspace, grant.vaultReferenceId));
-  if (reference && plan.packageSnapshotId && grant.workspaceId === workspaceId) {
-    const { dbPath: databasePath } = await workspaceTarget(dataRoot, workspaceId, {
-      access: 'read',
-      signal,
-    });
-    const place = { workspaceId, databasePath };
-    const snapshotId = plan.packageSnapshotId;
-    const read = await readAgentEnvironmentPackageSnapshotByIdOffMain(place, snapshotId, signal);
-    if (read?.snapshot.scope.threadId === bindingThreadId) return { plan, grant, reference };
+
+  if (use && grant && reference && grant.workspaceId === workspaceId) {
+    const proof = use.deliveryProof;
+    if (proof && typeof proof.threadId === 'string') {
+      if (proof.threadId === bindingThreadId) return { use, grant, reference };
+    } else if (proof && typeof proof.packageSnapshotId === 'string') {
+      const { dbPath: databasePath } = await workspaceTarget(dataRoot, workspaceId, {
+        access: 'read',
+        signal,
+      });
+      const read = await readAgentEnvironmentPackageSnapshotByIdOffMain(
+        { workspaceId, databasePath },
+        proof.packageSnapshotId,
+        signal
+      );
+      if (read?.snapshot.scope.threadId === bindingThreadId) return { use, grant, reference };
+    } else if (use.launchId) {
+      const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, signal).catch(
+        () => []
+      );
+      const belongsToThread = openSandboxes.some(
+        (sandbox) =>
+          (sandbox.launchId === use.launchId &&
+            sandbox.workspaceId === workspaceId &&
+            sandbox.threadId === bindingThreadId) ||
+          sandbox.members.some(
+            (member) =>
+              member.launchId === use.launchId &&
+              member.workspaceId === workspaceId &&
+              member.threadId === bindingThreadId
+          )
+      );
+      if (belongsToThread) return { use, grant, reference };
+    }
   }
   throw new OperationError(
     'credential_binding_not_found',
-    'No Worker of this conversation has a use of a secret under this plan.',
+    'No Worker of this conversation has a use of a secret under this id.',
     404
   );
 }
 
 /** The facts behind a decision of the saved Policy about one use, as they are now. */
-const factsOf = ({ plan, grant, reference }: Awaited<ReturnType<typeof readSecretUse>>) => ({
-  planStatus: plan.status,
+const factsOf = ({ use, grant, reference }: Awaited<ReturnType<typeof readSecretUse>>) => ({
+  useOutcome: use.outcome,
+  stopRequestedAt: use.stopRequestedAt ?? null,
   grantStatus: grant.status,
   referenceStatus: reference.status,
   currentVersion: reference.currentVersion,
 });
+
+/** Returns whether a newer file delivery replaced `useId` on the same Worker launch. */
+async function isSupersededFileUse(
+  dataRoot: string,
+  workspaceId: string,
+  launchId: string,
+  useId: string
+): Promise<boolean> {
+  const uses = await listVaultUseRecordsOffMain(
+    dataRoot,
+    { ownerScope: 'workspace', workspaceId },
+    { launchId, outcome: 'succeeded' }
+  );
+  return uses.some(
+    (entry) => entry.useId !== useId && entry.deliveryProof?.previousUseId === useId
+  );
+}
 
 /** Replaces the secret in one file of a running Worker, when the Policy of its Workspace allows it. */
 export async function replaceSecretBinding(
   owner: WorkspaceVaultPolicyOwner & { readonly replaceSecretFile?: ReplaceSecretFile | undefined },
   { workspaceId, bindingThreadId: threadId, ...replacement }: SecretFileReplacement & SecretUse,
   context: AdmittedOperationContext
-): Promise<WorkerCredentialReceipt> {
+): Promise<VaultBindingDeliveryProof> {
   const { coreDb, replaceSecretFile } = owner;
   if (!coreDb || !replaceSecretFile)
     throw new OperationError(UNAVAILABLE.code, UNAVAILABLE.message, 503);
-  const { planId, expectedReceiptId, requestId } = replacement;
+  const { useId, requestId } = replacement;
   const readUse = () =>
     readSecretUse(
       coreDb.dataRoot,
-      { workspaceId, bindingThreadId: threadId, planId },
+      { workspaceId, bindingThreadId: threadId, useId },
       context.signal
     );
-  const { plan, grant, reference } = await readUse();
-  if (plan.injectionVisibility !== 'runtime-file')
+  const { use, grant, reference } = await readUse();
+  if (use.injectionPath !== 'runtime-file')
     throw new OperationError(
       UNAVAILABLE.code,
       'Only a secret in a file can be replaced while the Worker runs. The next Worker gets the current version.',
       409
+    );
+  const { launchId } = use;
+  if (!launchId)
+    throw new OperationError(
+      'credential_binding_not_found',
+      'No Worker of this conversation has a use of a secret under this id.',
+      404
     );
   return recordVaultChange(
     () =>
@@ -129,14 +182,17 @@ export async function replaceSecretBinding(
         right: 'vault.use',
         workspaceId,
         references: {
-          ...{ planId, workspaceId, requestId, receiptId: expectedReceiptId },
-          ...{ grantId: grant.grantId, referenceId: reference.referenceId },
+          useId,
+          workspaceId,
+          requestId,
+          grantId: grant.grantId,
+          referenceId: reference.referenceId,
         },
-        lineage: { contextSummary: { requestId, threadId, planId } },
+        lineage: { contextSummary: { requestId, threadId, useId } },
         unavailable: UNAVAILABLE,
         readFacts: async () => factsOf(await readUse()),
         run: (_decisionId, beforeSubmit) =>
-          replaceSecretFile({ workspaceId, threadId }, replacement, beforeSubmit),
+          replaceSecretFile({ workspaceId, threadId, launchId }, replacement, beforeSubmit),
       }),
     (outcome) =>
       recordVaultAuditEvent({
@@ -147,7 +203,7 @@ export async function replaceSecretBinding(
         ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
         ...(context.authentication ? { authentication: context.authentication } : {}),
         action: 'vault.binding-replace',
-        resource: `vault-injection-plan:${planId}`,
+        resource: `vault-use:${useId}`,
         vaultGrantId: grant.grantId,
         outcome,
         summary: {
@@ -161,7 +217,7 @@ export async function replaceSecretBinding(
 
 /** Withdraws the use of a secret at the start of one Worker, stops that Worker, and reports holder status. */
 export type WithdrawFromWorker = (
-  use: { readonly planId: string; readonly launchId: string },
+  use: { readonly useId: string; readonly launchId: string; readonly workspaceId: string },
   store: () => Promise<void>,
   record: RecordVaultChange,
   context: AdmittedOperationContext,
@@ -180,72 +236,64 @@ export type WithdrawFromWorker = (
  */
 export async function revokeSecretBinding(
   owner: WorkspaceVaultPolicyOwner & { readonly withdrawFromWorker: WithdrawFromWorker },
-  input: SecretUse & { readonly expectedReceiptId: string; readonly requestId: string },
+  input: SecretUse & { readonly requestId: string },
   context: AdmittedOperationContext
 ): Promise<OperationOutput<'vault.binding-revoke'>> {
   const { coreDb, withdrawFromWorker } = owner;
   if (!coreDb) throw new OperationError(UNAVAILABLE.code, UNAVAILABLE.message, 503);
   const { dataRoot } = coreDb;
-  const { workspaceId, bindingThreadId: threadId, planId, requestId } = input;
-  const { expectedReceiptId: receiptId } = input;
-  const { plan, grant, reference } = await readSecretUse(dataRoot, input, context.signal);
-  if (!['runtime-file', 'runtime-env'].includes(plan.injectionVisibility))
+  const { workspaceId, bindingThreadId: threadId, useId, requestId } = input;
+  const { use, grant, reference } = await readSecretUse(dataRoot, input, context.signal);
+  if (use.injectionPath !== 'runtime-file' && use.injectionPath !== 'runtime-env')
     throw new OperationError(
       UNAVAILABLE.code,
       'Only a secret that the Worker got at its start can be taken back from one Worker. For a credential program or the SSH agent, withdraw the grant with vault.grant-revoke: OpenKit then refuses the next request.',
       409
     );
-  const receipt = await getVaultInjectionReceiptOffMain(dataRoot, receiptId);
-  const launchId = receipt?.planId === planId && receipt.launchId;
+  const { launchId } = use;
   if (!launchId)
     throw new OperationError(
       'credential_binding_not_found',
-      'This use of a secret has no such receipt.',
+      'This use of a secret has no Worker launch.',
       404
     );
-  const isRevoked = plan.status === 'revoked';
-  // A withdrawal leaves the receipt that counted then as a stale session. A replacement revokes the one before.
-  if (receipt.revocationStatus !== (isRevoked ? 'stale-session' : 'active'))
+  if (await isSupersededFileUse(dataRoot, workspaceId, launchId, useId))
     throw new OperationError(
       'credential_binding_changed',
-      'This receipt does not count any more. Read vault.injection-receipt-list and name the active one of this plan. When it has none, OpenKit already asked the Worker to stop.',
+      'This use does not count any more. Read vault.use-list and name the current one for this file.',
       409
     );
+  const alreadyRequested = use.stopRequestedAt !== null || use.holderEndedAt !== null;
   const { stoppedTurns, stillMayHave } = await governWorkspaceVaultEffect(owner, context, {
     operation: 'vault.binding-revoke',
     right: 'vault.use',
     workspaceId,
     references: {
-      ...{ planId, workspaceId, requestId, receiptId },
-      ...{ grantId: grant.grantId, referenceId: reference.referenceId },
+      useId,
+      workspaceId,
+      requestId,
+      grantId: grant.grantId,
+      referenceId: reference.referenceId,
     },
-    lineage: { contextSummary: { requestId, threadId, planId } },
+    lineage: { contextSummary: { requestId, threadId, useId } },
     unavailable: UNAVAILABLE,
     readFacts: async () => factsOf(await readSecretUse(dataRoot, input, context.signal)),
     run: (_decisionId, beforeSubmit) =>
       withdrawFromWorker(
-        { planId, launchId },
+        { useId, launchId, workspaceId },
         async () => {
           await beforeSubmit();
-          const { markedCount } = await markPlanLaunchStopRequestedOffMain(dataRoot, {
-            ownerScope: 'workspace',
-            workspaceId,
-            planId,
-            launchId,
-          });
-          if (markedCount === 0 && !isRevoked)
+          const { markedCount } = await markUseIdsStopRequestedOffMain(
+            dataRoot,
+            { ownerScope: 'workspace', workspaceId },
+            [useId]
+          );
+          if (markedCount === 0 && !alreadyRequested)
             throw new OperationError(
               'recovery_required',
               'OpenKit could not record the stop request for this Worker secret use.',
               409
             );
-          if (!isRevoked) {
-            try {
-              await recoverRevokedVaultBindingOffMain(dataRoot, { planId, launchId });
-            } catch (error) {
-              throw new VaultWithdrawalUnfinishedError(undefined, { cause: error });
-            }
-          }
         },
         (outcome) =>
           recordVaultAuditEvent({
@@ -256,7 +304,7 @@ export async function revokeSecretBinding(
             ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
             ...(context.authentication ? { authentication: context.authentication } : {}),
             action: 'vault.binding-revoke',
-            resource: `vault-injection-plan:${planId}`,
+            resource: `vault-use:${useId}`,
             vaultGrantId: grant.grantId,
             outcome,
             summary: {
@@ -267,14 +315,16 @@ export async function revokeSecretBinding(
             }[outcome],
           }),
         context,
-        { workspaceId, resource: `vault-injection-plan:${planId}`, grantId: grant.grantId }
+        { workspaceId, resource: `vault-use:${useId}`, grantId: grant.grantId }
       ),
   });
   const allStopped =
-    stillMayHave.turns.length === 0 && stillMayHave.hiddenCount === 0 && stillMayHave.complete;
+    stillMayHave.turns.length === 0 &&
+    stillMayHave.hiddenCount === 0 &&
+    (stillMayHave.programs?.length ?? 0) === 0 &&
+    stillMayHave.complete;
   return {
-    planId,
-    receiptId,
+    useId,
     state: allStopped ? 'removed' : 'stopping',
     fenceRef: null,
     stoppedTurns,
@@ -289,32 +339,40 @@ export async function revokeSecretBinding(
 export async function readSecretDelivery(
   { coreDb }: Pick<WorkspaceVaultPolicyOwner, 'coreDb'>,
   input: SecretUse & {
-    readonly receiptId: string;
     readonly materialVersion: number;
     readonly requestId: string;
   },
   context: AdmittedOperationContext
-): Promise<WorkerCredentialReceipt> {
+): Promise<VaultBindingDeliveryProof> {
   if (!coreDb || context.kind !== 'public')
     throw new OperationError(UNAVAILABLE.code, UNAVAILABLE.message, 503);
   const { dataRoot } = coreDb;
-  const { workspaceId, planId, receiptId, materialVersion, requestId } = input;
-  const { plan, grant } = await readSecretUse(dataRoot, input, context.signal);
-  if (plan.injectionVisibility !== 'runtime-file')
+  const { workspaceId, useId, materialVersion, requestId } = input;
+  const { use, grant } = await readSecretUse(dataRoot, input, context.signal);
+  if (use.injectionPath !== 'runtime-file')
     throw new OperationError(
       UNAVAILABLE.code,
-      'Only the delivery of a file has a proof of its version and its protection. vault.injection-receipt-list shows the receipts of every other delivery.',
+      'Only the delivery of a file has a proof of its version and its protection. vault.use-list shows every other delivery.',
       409
     );
-  const receipt = await getVaultInjectionReceiptOffMain(dataRoot, receiptId);
-  const proof =
-    receipt?.planId === planId && receipt.revocationStatus === 'active'
-      ? WorkerCredentialReceiptSchema.parse(JSON.parse(receipt.backendSummary))
+  const superseded =
+    use.launchId !== null &&
+    (await isSupersededFileUse(dataRoot, workspaceId, use.launchId, useId));
+  const candidate =
+    !superseded && use.stopRequestedAt === null && use.deliveredAt !== null && use.deliveryProof
+      ? VaultBindingDeliveryProofSchema.safeParse({
+          declarationId: use.deliveryProof.declarationId,
+          useId: use.deliveryProof.useId,
+          materialVersion: use.deliveryProof.materialVersion,
+          access: use.deliveryProof.access,
+          realizedProtection: use.deliveryProof.realizedProtection,
+        })
       : null;
+  const proof = candidate?.success ? candidate.data : null;
   if (proof?.materialVersion !== materialVersion)
     throw new OperationError(
       'credential_binding_not_live',
-      'OpenKit has no current proof that a Worker got this version of the secret under this receipt. OpenKit gives a secret to a Worker only when it starts the Worker. To give a newer version to a running Worker, use vault.binding-replace.',
+      'OpenKit has no current proof that a Worker got this version of the secret under this use. OpenKit gives a secret to a Worker only when it starts the Worker. To give a newer version to a running Worker, use vault.binding-replace.',
       409
     );
   await recordVaultAuditEvent({
@@ -325,7 +383,7 @@ export async function readSecretDelivery(
     ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
     ...(context.authentication ? { authentication: context.authentication } : {}),
     action: 'vault.binding-deliver',
-    resource: `vault-injection-plan:${planId}`,
+    resource: `vault-use:${useId}`,
     vaultGrantId: grant.grantId,
     outcome: 'succeeded',
     summary: 'A person read the proof that a Worker got a secret in its file.',

@@ -14,6 +14,7 @@ import {
   listOpenConnectionProgramHoldersOffMain,
   type ManagedVaultConnectionSecretsPort,
 } from './connection-secrets.js';
+import { findCredentialHolders } from './credential-holders.js';
 import type { ProgramHolderPlace } from './program-place.js';
 import { claimVaultValue } from './vault-claim.js';
 import {
@@ -865,5 +866,90 @@ describe('Vault core-connection secrets port and program-holder endings (Fact 11
         destination: 'imap.example.org:993',
       })
     ).toMatchObject({ ok: false, code: 'grant_ended' });
+  });
+
+  it('reports open core-connection program holders in findCredentialHolders until exit or later container place', async () => {
+    const { fixture, port, setPlace } = await setup();
+    const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
+    const stored = await port.storeConnectionSecret({
+      owner: wsOwner,
+      connectionId: 'conn_preview_1',
+      displayName: 'Preview Mail Bot',
+      actor: ADMIN_ACTOR,
+      fields: [{ id: 'token', type: 'concealed', value: 'preview-bot-secret' }],
+      destinationsByField: { token: 'https://chat.example.org' },
+    });
+
+    port.registerSession({
+      sessionId: 'sess_preview_a',
+      connectionId: 'conn_preview_1',
+      owner: wsOwner,
+    });
+    const claimed = await port.claimConnectionField({
+      owner: wsOwner,
+      sessionId: 'sess_preview_a',
+      connectionId: 'conn_preview_1',
+      field: 'token',
+      destination: 'https://chat.example.org',
+    });
+    expect(claimed.ok).toBe(true);
+
+    // Withdrawal preview sees the active program holder before exit.
+    const beforeExit = await findCredentialHolders(fixture.dataRoot, {
+      owner: wsOwner,
+      referenceId: stored.referenceId,
+    });
+    expect(beforeExit.withValue.complete).toBe(true);
+    expect(beforeExit.withValue.programs).toEqual([
+      { connectionId: 'conn_preview_1', sessionId: 'sess_preview_a' },
+    ]);
+
+    // After OS exit proof, the program is no longer listed as holding the secret.
+    await port.reportConnectionSessionExited({
+      owner: wsOwner,
+      sessionId: 'sess_preview_a',
+      connectionId: 'conn_preview_1',
+    });
+    const afterExit = await findCredentialHolders(fixture.dataRoot, {
+      owner: wsOwner,
+      referenceId: stored.referenceId,
+    });
+    expect(afterExit.withValue.complete).toBe(true);
+    expect(afterExit.withValue.programs ?? []).toEqual([]);
+
+    // Another session opens and the container restarts to PLACE_B -> holder closes by place.
+    port.registerSession({
+      sessionId: 'sess_preview_b',
+      connectionId: 'conn_preview_1',
+      owner: wsOwner,
+    });
+    expect(
+      (
+        await port.claimConnectionField({
+          owner: wsOwner,
+          sessionId: 'sess_preview_b',
+          connectionId: 'conn_preview_1',
+          field: 'token',
+          destination: 'https://chat.example.org',
+        })
+      ).ok
+    ).toBe(true);
+    expect(
+      (
+        await findCredentialHolders(fixture.dataRoot, {
+          owner: wsOwner,
+          referenceId: stored.referenceId,
+        })
+      ).withValue.programs
+    ).toEqual([{ connectionId: 'conn_preview_1', sessionId: 'sess_preview_b' }]);
+
+    setPlace(PLACE_B);
+    await port.closeOpenProgramHoldersOnStartup();
+    const afterRestart = await findCredentialHolders(fixture.dataRoot, {
+      owner: wsOwner,
+      referenceId: stored.referenceId,
+    });
+    expect(afterRestart.withValue.complete).toBe(true);
+    expect(afterRestart.withValue.programs ?? []).toEqual([]);
   });
 });

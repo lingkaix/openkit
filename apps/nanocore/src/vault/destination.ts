@@ -1,3 +1,11 @@
+import {
+  isKnownVaultFieldType,
+  resolveVaultFieldDeclaration,
+  type VaultReferenceRecord,
+  vaultReferenceFieldsOf,
+  vaultReferenceWorkersMayHold,
+} from '../storage/vault-native-codecs.js';
+
 /*
  * Destination rules for Vault items and grants (`A-VLT-32`, `A-VLT-33`).
  *
@@ -180,7 +188,12 @@ export function isHelperHostAllowedByItem(
   if (!trimmed || hasControlOrSpace(trimmed)) return false;
   let parsedHelper: URL;
   try {
-    parsedHelper = new URL(`https://${trimmed}`);
+    if (trimmed.includes('://')) {
+      parsedHelper = new URL(trimmed);
+      if (parsedHelper.protocol !== 'https:') return false;
+    } else {
+      parsedHelper = new URL(`https://${trimmed}`);
+    }
   } catch {
     return false;
   }
@@ -212,4 +225,181 @@ function splitHostPort(canonicalHostPort: string): readonly [string, string] {
 /** Whether Core can enforce an item's non-null destination list on this delivery path (`A-VLT-33`). */
 export function injectionPathSupportsItemDestinations(path: string): boolean {
   return PATHS_SUPPORTING_DESTINATION_LIST.has(path);
+}
+
+/** Typed refusal error raised when a grant request or creation violates item limits or `A-VLT-33`. */
+export class VaultGrantLimitError extends Error {
+  public readonly status: 400 | 409;
+  public readonly code: string;
+
+  public constructor(code: string, message: string, status: 400 | 409 = 400) {
+    super(message);
+    this.name = 'VaultGrantLimitError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+/**
+ * Validates field selection, exact tool-server destination (`A-VLT-33`), item destination list,
+ * expiry, and `workers_may_hold` (`A-VLT-32`) before creating or issuing a Vault grant.
+ */
+export function validateGrantFieldAndDestination(input: {
+  readonly reference: VaultReferenceRecord;
+  readonly injectionPath: string;
+  readonly field?: string | null | undefined;
+  readonly destination?: string | null | undefined;
+  readonly actionMcpEndpoint?: string | undefined;
+  readonly connectorDigestVerified?: boolean | undefined;
+  readonly missingDestinationHintEndpoint?: string | undefined;
+  readonly missingDestinationStatus?: 400 | 409 | undefined;
+  readonly nowMs?: number | undefined;
+}): {
+  readonly field: string | null;
+  readonly destination: string | null;
+} {
+  const { reference, injectionPath } = input;
+  const nowMs = input.nowMs ?? Date.now();
+  if (reference.expiresAt != null) {
+    const expMs = Date.parse(reference.expiresAt);
+    if (!Number.isFinite(expMs) || expMs <= nowMs) {
+      throw new VaultGrantLimitError('vault_reference_not_active', 'Vault item has expired.', 409);
+    }
+  }
+  let resolvedField: ReturnType<typeof resolveVaultFieldDeclaration>;
+  try {
+    resolvedField = resolveVaultFieldDeclaration(
+      vaultReferenceFieldsOf(reference),
+      input.field ?? null
+    );
+  } catch (error) {
+    throw new VaultGrantLimitError(
+      'invalid_request',
+      error instanceof Error ? error.message : 'Vault field selection is invalid.',
+      400
+    );
+  }
+  if (!isKnownVaultFieldType(resolvedField.type)) {
+    throw new VaultGrantLimitError(
+      'invalid_request',
+      `Vault field "${resolvedField.id}" has an unsupported field type and cannot be granted.`,
+      400
+    );
+  }
+  const effectiveField = input.field ?? null;
+  const itemDestinations = reference.destinations ?? null;
+
+  if (input.connectorDigestVerified) {
+    if (input.destination != null) {
+      throw new VaultGrantLimitError(
+        'invalid_request',
+        'A connector grant fixes its connection by digest and does not accept a separate destination.',
+        400
+      );
+    }
+    return { field: effectiveField, destination: null };
+  }
+
+  if (input.actionMcpEndpoint) {
+    let origin: string;
+    try {
+      origin = originOfEndpoint(input.actionMcpEndpoint);
+    } catch (error) {
+      throw new VaultGrantLimitError(
+        'invalid_request',
+        error instanceof Error ? error.message : 'Action MCP endpoint is invalid.',
+        400
+      );
+    }
+    if (input.destination != null) {
+      let normalizedInput: string;
+      try {
+        normalizedInput = normalizeExactOrigin(input.destination);
+      } catch (error) {
+        throw new VaultGrantLimitError(
+          'invalid_request',
+          error instanceof Error ? error.message : 'Grant destination is invalid.',
+          400
+        );
+      }
+      if (normalizedInput !== origin) {
+        throw new VaultGrantLimitError(
+          'invalid_request',
+          'Grant destination does not match the Action MCP endpoint origin.',
+          400
+        );
+      }
+    }
+    if (itemDestinations !== null && !isDestinationAllowedByItem(itemDestinations, origin)) {
+      throw new VaultGrantLimitError(
+        'invalid_request',
+        'Grant destination is not in this Vault item’s allowed destinations.',
+        400
+      );
+    }
+    return { field: effectiveField, destination: origin };
+  }
+
+  if (injectionPath === 'gateway-only') {
+    if (!input.destination) {
+      const hint = input.missingDestinationHintEndpoint
+        ? ` Re-approve it for the current server endpoint (${input.missingDestinationHintEndpoint}).`
+        : '';
+      const status = input.missingDestinationStatus ?? 400;
+      throw new VaultGrantLimitError(
+        status === 409 ? 'vault_request_stale' : 'invalid_request',
+        `Tool-server grants require one exact destination origin (scheme://host[:port]).${hint}`,
+        status
+      );
+    }
+    let origin: string;
+    try {
+      origin = normalizeExactOrigin(input.destination);
+    } catch (error) {
+      throw new VaultGrantLimitError(
+        'invalid_request',
+        error instanceof Error ? error.message : 'Grant destination origin is invalid.',
+        400
+      );
+    }
+    if (itemDestinations !== null && !isDestinationAllowedByItem(itemDestinations, origin)) {
+      throw new VaultGrantLimitError(
+        'invalid_request',
+        'Grant destination is not in this Vault item’s allowed destinations.',
+        400
+      );
+    }
+    return { field: effectiveField, destination: origin };
+  }
+
+  if (input.destination != null) {
+    throw new VaultGrantLimitError(
+      'invalid_request',
+      'Only tool-server grants accept a destination origin.',
+      400
+    );
+  }
+  if (
+    (injectionPath === 'runtime-env' ||
+      injectionPath === 'runtime-file' ||
+      injectionPath === 'external-handle') &&
+    itemDestinations !== null
+  ) {
+    throw new VaultGrantLimitError(
+      'invalid_request',
+      'Items with a destination list cannot be used on this delivery path; use an item without a destination list if you accept this.',
+      400
+    );
+  }
+  if (
+    (injectionPath === 'runtime-env' || injectionPath === 'runtime-file') &&
+    !vaultReferenceWorkersMayHold(reference)
+  ) {
+    throw new VaultGrantLimitError(
+      'invalid_request',
+      'This Vault item does not allow Workers to hold its value.',
+      400
+    );
+  }
+  return { field: effectiveField, destination: null };
 }

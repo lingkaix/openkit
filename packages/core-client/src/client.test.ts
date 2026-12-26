@@ -1129,51 +1129,6 @@ function workspaceVaultGrantsResponse() {
   };
 }
 
-/** Returns one workspace injection plan metadata response fixture. */
-function workspaceInjectionPlansResponse() {
-  return {
-    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    items: [
-      {
-        planId: 'plan_github',
-        grantId: 'grant_00000000-0000-7fe9-9377-b84721e910b4',
-        packageSnapshotId: 'aepsnap_1',
-        capabilityId: null,
-        injectionVisibility: 'backend-provider',
-        targetPath: null,
-        targetEnvVarName: null,
-        expirationBehavior: 'Expires with turn grant.',
-        revocationBehavior: 'Detach provider.',
-        redactionRule: 'Do not expose token.',
-        backendCapabilityRequirement: 'OpenShell provider attachment.',
-        status: 'active',
-        createdAt: timestamp,
-      },
-    ],
-  };
-}
-
-/** Returns one workspace injection receipt metadata response fixture. */
-function workspaceInjectionReceiptsResponse() {
-  return {
-    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    items: [
-      {
-        receiptId: 'receipt_github',
-        planId: 'plan_github',
-        grantId: 'grant_00000000-0000-7fe9-9377-b84721e910b4',
-        launchId: 'launch_00000000-0000-7b98-8803-ea4242ad797b',
-        capabilityCallId: null,
-        backendSummary: 'OpenShell provider github attached.',
-        injectedAt: timestamp,
-        expiresAt: null,
-        revocationStatus: 'active',
-        auditEventId: null,
-      },
-    ],
-  };
-}
-
 /** Returns one server vault use records response fixture. */
 function serverVaultUseRecordsResponse() {
   return {
@@ -2898,12 +2853,6 @@ describe('createCoreClient', () => {
       'POST /api/app/operations/vault.grant-list': {
         body: workspaceVaultGrantsResponse(),
       },
-      'POST /api/app/operations/vault.injection-plan-list': {
-        body: workspaceInjectionPlansResponse(),
-      },
-      'POST /api/app/operations/vault.injection-receipt-list': {
-        body: workspaceInjectionReceiptsResponse(),
-      },
       'POST /api/app/operations/vault.use-list': {
         body: workspaceVaultUseRecordsResponse(),
       },
@@ -3404,16 +3353,6 @@ describe('createCoreClient', () => {
       })
     ).resolves.toEqual(workspaceVaultGrantsResponse());
     await expect(
-      client.operations['vault.injection-plan-list']({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      })
-    ).resolves.toEqual(workspaceInjectionPlansResponse());
-    await expect(
-      client.operations['vault.injection-receipt-list']({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      })
-    ).resolves.toEqual(workspaceInjectionReceiptsResponse());
-    await expect(
       client.operations['vault.use-list']({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       })
@@ -3751,8 +3690,6 @@ describe('createCoreClient', () => {
       'POST /api/app/operations/vault.reference-rebind',
       'POST /api/app/operations/vault.reference-list',
       'POST /api/app/operations/vault.grant-list',
-      'POST /api/app/operations/vault.injection-plan-list',
-      'POST /api/app/operations/vault.injection-receipt-list',
       'POST /api/app/operations/vault.use-list',
       'POST /api/app/operations/vault.server-use-list',
       'POST /api/app/operations/usage.read',

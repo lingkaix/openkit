@@ -466,6 +466,7 @@ describe('@openkit/protocol/retained U08 cohort', () => {
     expect(OpenKitAccessTokenScopeSchema.parse('server-admin')).toBe('server-admin');
     expect(OpenKitAccessTokenScopeSchema.safeParse('legacy-admin').success).toBe(false);
     expect(InjectionVisibilitySchema.parse('gateway-only')).toBe('gateway-only');
+    expect(InjectionVisibilitySchema.parse('core-connection')).toBe('core-connection');
     expect(VaultCredentialExposureClassSchema.parse('mediated-handle')).toBe('mediated-handle');
   });
 });

@@ -1,17 +1,10 @@
 import {
-  AuditEventIdSchema,
-  CapabilityCallIdSchema,
-  ExecutionAttemptIdSchema,
   LaunchIdSchema,
   PermissionDecisionIdSchema,
   VaultGrantIdSchema,
   VaultReferenceIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
-import {
-  InjectionVisibilitySchema,
-  VaultCredentialExposureClassSchema,
-} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { addRawSecretIssues } from './raw-secrets.js';
 
@@ -36,46 +29,11 @@ export const WorkspaceVaultGrantSchema = z
     status: z.enum(['active', 'revoked', 'expired']),
     createdAt: z.string().datetime(),
     expiresAt: z.string().datetime().nullable(),
-  })
-  .strict()
-  .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
-
-/** Non-secret workspace injection plan metadata exposed through the App API. */
-export const WorkspaceVaultInjectionPlanSchema = z
-  .object({
-    planId: z.string().min(1),
-    grantId: VaultGrantIdSchema,
-    packageSnapshotId: z.string().min(1).nullable(),
-    capabilityId: z.string().min(1).nullable(),
-    injectionVisibility: InjectionVisibilitySchema,
-    targetPath: z.string().min(1).nullable(),
-    targetEnvVarName: z.string().min(1).nullable(),
-    expirationBehavior: z.string().min(1),
-    revocationBehavior: z.string().min(1),
-    redactionRule: z.string().min(1),
-    backendCapabilityRequirement: z.string().min(1),
-    status: z.enum(['active', 'revoked', 'expired']),
-    createdAt: z.string().datetime(),
-  })
-  .strict()
-  .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
-
-/** Non-secret workspace injection receipt metadata exposed through the App API. */
-export const WorkspaceVaultInjectionReceiptSchema = z
-  .object({
-    receiptId: z.string().min(1),
-    planId: z.string().min(1),
-    grantId: VaultGrantIdSchema,
-    launchId: LaunchIdSchema.nullable(),
-    capabilityCallId: CapabilityCallIdSchema.nullable(),
-    backendSummary: z.string().min(1),
-    injectedAt: z.string().datetime(),
-    expiresAt: z.string().datetime().nullable(),
-    attemptId: ExecutionAttemptIdSchema.nullish(),
-    exposureClass: VaultCredentialExposureClassSchema.nullish(),
-    exposureEndedAt: z.string().datetime().nullish(),
-    revocationStatus: z.enum(['active', 'revoked', 'expired', 'stale-session']),
-    auditEventId: AuditEventIdSchema.nullable(),
+    field: z.string().min(1).nullable().optional(),
+    destination: z.string().min(1).nullable().optional(),
+    connectionId: z.string().min(1).nullable().optional(),
+    endedAt: z.string().datetime().nullable().optional(),
+    endedReason: z.string().min(1).nullable().optional(),
   })
   .strict()
   .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
@@ -95,41 +53,11 @@ export const ListWorkspaceVaultGrantsResponseSchema = z
   .strict()
   .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
 
-/** Workspace injection plan list response. */
-export const ListWorkspaceVaultInjectionPlansResponseSchema = z
-  .object({
-    workspaceId: WorkspaceIdSchema,
-    items: z.array(WorkspaceVaultInjectionPlanSchema),
-  })
-  .strict()
-  .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
-
-/** Workspace injection receipt list response. */
-export const ListWorkspaceVaultInjectionReceiptsResponseSchema = z
-  .object({
-    workspaceId: WorkspaceIdSchema,
-    items: z.array(WorkspaceVaultInjectionReceiptSchema),
-  })
-  .strict()
-  .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
-
 /** Non-secret workspace vault grant metadata. */
 export type WorkspaceVaultGrant = z.infer<typeof WorkspaceVaultGrantSchema>;
 /** Listed workspace vault grant metadata with derived delivery disclosure. */
 export type ListedWorkspaceVaultGrant = z.infer<typeof ListedWorkspaceVaultGrantSchema>;
-/** Non-secret workspace injection plan metadata. */
-export type WorkspaceVaultInjectionPlan = z.infer<typeof WorkspaceVaultInjectionPlanSchema>;
-/** Non-secret workspace injection receipt metadata. */
-export type WorkspaceVaultInjectionReceipt = z.infer<typeof WorkspaceVaultInjectionReceiptSchema>;
 /** Workspace vault grant list response. */
 export type ListWorkspaceVaultGrantsResponse = z.infer<
   typeof ListWorkspaceVaultGrantsResponseSchema
->;
-/** Workspace injection plan list response. */
-export type ListWorkspaceVaultInjectionPlansResponse = z.infer<
-  typeof ListWorkspaceVaultInjectionPlansResponseSchema
->;
-/** Workspace injection receipt list response. */
-export type ListWorkspaceVaultInjectionReceiptsResponse = z.infer<
-  typeof ListWorkspaceVaultInjectionReceiptsResponseSchema
 >;

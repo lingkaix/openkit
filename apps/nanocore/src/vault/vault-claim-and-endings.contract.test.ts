@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
+import { OpenAICompatibleProviderError } from '../llm/openai-compatible-client.js';
+import { createVaultProviderCredentialResolver } from '../providers/vault-credential-resolver.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   createStorageFixture,
@@ -900,5 +902,65 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
     expect(await getVaultReferenceOffMain(fixture.dataRoot, serverOwner, refId)).not.toBeNull();
     // Silence unused import helper check for workspaceTarget when needed by other tests.
     expect((await workspaceTarget(fixture.dataRoot, fixture.workspaceId)).scope).toBe('workspace');
+  });
+
+  it('refuses a provider API key retry immediately after withdrawal and enforces destination limits (Fact 8, A-VLT-33)', async () => {
+    const { fixture, unlock, backend } = await setupFixture();
+    const serverOwner = { ownerScope: 'server' as const };
+    const refId = allocateEntityId('vault');
+    await backend.store(
+      { referenceId: refId, material: 'provider-retry-secret-value', metadata: serverOwner },
+      async (_v, sealed) =>
+        (
+          await createVaultReferenceOffMain(fixture.dataRoot, {
+            ...serverOwner,
+            actor: ADMIN_ACTOR,
+            referenceId: refId,
+            displayName: 'Anthropic Key',
+            secretKind: 'provider-api-key',
+            destinations: ['https://api.anthropic.com'],
+            sealed,
+          })
+        ).reference
+    );
+
+    const resolver = createVaultProviderCredentialResolver({
+      coreDb: { dataRoot: fixture.dataRoot },
+      vaultBackend: () => unlock.backend(),
+    });
+
+    // Wrong destination is refused before decrypting or sending the key.
+    await expect(
+      resolver(`vault://${refId}`, {
+        actor: ADMIN_ACTOR,
+        destination: 'https://evil.example.com',
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof OpenAICompatibleProviderError && err.code === 'destination-mismatch'
+    );
+
+    // Matching origin succeeds on the first call.
+    const firstValue = await resolver(`vault://${refId}`, {
+      actor: ADMIN_ACTOR,
+      destination: 'https://api.anthropic.com',
+    });
+    expect(firstValue).toBe('provider-retry-secret-value');
+
+    // Withdraw the provider API key, then simulate a Gateway retry using the same secretRef.
+    await revokeVaultReferenceOffMain(fixture.dataRoot, {
+      owner: serverOwner,
+      referenceId: refId,
+      actor: ADMIN_ACTOR,
+    });
+    await expect(
+      resolver(`vault://${refId}`, {
+        actor: ADMIN_ACTOR,
+        destination: 'https://api.anthropic.com',
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof OpenAICompatibleProviderError && err.code === 'reference-revoked'
+    );
   });
 });

@@ -384,7 +384,7 @@ async function prepareChange(
       context
     );
     const { grantId } = await mcpOps['vault.server-mcp-grant-create'](
-      { requestId: requestId(), referenceId },
+      { requestId: requestId(), referenceId, destination: 'https://tool.example.test' },
       context
     );
     const changes: Partial<Record<VaultChangeCase, () => unknown>> = {
@@ -398,7 +398,10 @@ async function prepareChange(
       'server-mcp-secret-revoke': () =>
         mcpOps['vault.server-mcp-secret-revoke']({ requestId: requestId(), referenceId }, context),
       'server-mcp-grant-create': () =>
-        mcpOps['vault.server-mcp-grant-create']({ requestId: requestId(), referenceId }, context),
+        mcpOps['vault.server-mcp-grant-create'](
+          { requestId: requestId(), referenceId, destination: 'https://tool.example.test' },
+          context
+        ),
       'server-mcp-grant-revoke': () =>
         mcpOps['vault.server-mcp-grant-revoke']({ requestId: requestId(), grantId }, context),
       'server-mcp-grant-narrow': () =>
@@ -430,7 +433,10 @@ async function prepareChange(
   const secret = { workspaceId, secretKind: 'api-key', material: FIRST } as const;
   const { referenceId } = await vaultOps['vault.secret-create'](secret, context);
   const asked = { workspaceId, referenceId };
-  const { grantId } = await vaultOps['vault.grant-create'](asked, context);
+  const { grantId } = await vaultOps['vault.grant-create'](
+    { ...asked, destination: 'https://tool.example.test' },
+    context
+  );
   const setKey = (apiKey: string) =>
     vaultOps['vault.provider-api-key-set']({ providerId: 'openai', apiKey }, context);
   let target = referenceId;
@@ -480,7 +486,11 @@ async function prepareChange(
     'secret-create': () => vaultOps['vault.secret-create']({ ...secret, material }, context),
     'secret-rotate': () => vaultOps['vault.secret-rotate']({ ...asked, material }, context),
     'secret-revoke': () => vaultOps['vault.secret-revoke'](asked, context),
-    'grant-create': () => vaultOps['vault.grant-create'](asked, context),
+    'grant-create': () =>
+      vaultOps['vault.grant-create'](
+        { ...asked, destination: 'https://tool.example.test' },
+        context
+      ),
     'grant-revoke': () => vaultOps['vault.grant-revoke']({ workspaceId, grantId }, context),
     'grant-narrow': () =>
       vaultOps['vault.grant-narrow'](
@@ -669,12 +679,18 @@ describe.each<[asked: string, owner: 'workspace' | 'server' | 'user', inspect: s
       const vaultOps = operations();
       const give = {
         'vault.grant-create': () =>
-          vaultOps['vault.grant-create']({ workspaceId, referenceId }, context),
+          vaultOps['vault.grant-create'](
+            { workspaceId, referenceId, destination: 'https://tool.example.test' },
+            context
+          ),
         'vault.server-mcp-grant-create': () =>
           createServerMcpVaultOperationImplementations({
             dataRoot,
             vaultUnlockState: vault,
-          })['vault.server-mcp-grant-create']({ requestId: randomUUID(), referenceId }, context),
+          })['vault.server-mcp-grant-create'](
+            { requestId: randomUUID(), referenceId, destination: 'https://tool.example.test' },
+            context
+          ),
         'vault.grant-request': () =>
           vaultOps['vault.grant-request'](
             {
@@ -686,6 +702,7 @@ describe.each<[asked: string, owner: 'workspace' | 'server' | 'user', inspect: s
                 ownerScope: owner === 'server' ? 'server' : 'workspace',
                 lifetime: owner === 'server' ? 'server' : 'workspace',
                 injectionPath: owner === 'user' ? 'runtime-token' : 'gateway-only',
+                ...(owner === 'user' ? {} : { destination: 'https://tool.example.test' }),
               },
             },
             context

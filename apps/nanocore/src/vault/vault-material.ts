@@ -40,6 +40,147 @@ export interface VaultFieldValueInput {
   readonly value: string | Uint8Array;
 }
 
+/** Request-only field entry supplied through public secret create/rotate operations. */
+export interface AuthoredSecretFieldInput {
+  readonly id: string;
+  readonly type?: KnownVaultFieldType | undefined;
+  readonly value?: string | undefined;
+  readonly base64?: string | undefined;
+}
+
+function decodeStrictBase64(raw: string, fieldId: string): Buffer {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(trimmed)) {
+    throw new Error(`Vault field "${fieldId}" must contain valid canonical base64.`);
+  }
+  const bytes = Buffer.from(trimmed, 'base64');
+  if (bytes.toString('base64') !== trimmed) {
+    bytes.fill(0);
+    throw new Error(`Vault field "${fieldId}" must contain valid canonical base64.`);
+  }
+  return bytes;
+}
+
+/** Decodes public create input (`material` or `fields`) into immutable declarations and field values. */
+export function prepareCreateVaultFields(input: {
+  readonly material?: string | undefined;
+  readonly fields?: readonly AuthoredSecretFieldInput[] | undefined;
+}): {
+  readonly declarations: readonly VaultFieldDeclaration[];
+  readonly values: readonly VaultFieldValueInput[];
+} {
+  if (input.material !== undefined && input.fields !== undefined) {
+    throw new Error('Provide either material or fields, not both.');
+  }
+  if (input.material !== undefined) {
+    return {
+      declarations: SINGLE_CONCEALED_VALUE_FIELDS,
+      values: [{ id: 'value', value: input.material }],
+    };
+  }
+  if (!input.fields || input.fields.length === 0) {
+    throw new Error('At least one field or material value is required.');
+  }
+  const declarations: VaultFieldDeclaration[] = [];
+  const values: VaultFieldValueInput[] = [];
+  let total = 0;
+  for (const entry of input.fields) {
+    const type: KnownVaultFieldType = entry.type ?? 'concealed';
+    if (type === 'file' && entry.base64 === undefined) {
+      throw new Error(`Vault file field "${entry.id}" must be supplied as base64.`);
+    }
+    if ((entry.value !== undefined) === (entry.base64 !== undefined)) {
+      throw new Error(`Vault field "${entry.id}" must supply exactly one of value or base64.`);
+    }
+    const decoded =
+      entry.base64 !== undefined ? decodeStrictBase64(entry.base64, entry.id) : entry.value!;
+    total += typeof decoded === 'string' ? decoded.length : decoded.byteLength;
+    if (total > MAX_VAULT_FIELDS_TOTAL_CHARS) {
+      if (Buffer.isBuffer(decoded)) decoded.fill(0);
+      throw new Error(
+        `Vault item values exceed the ${MAX_VAULT_FIELDS_TOTAL_CHARS}-character input limit.`
+      );
+    }
+    declarations.push({ id: entry.id, type });
+    values.push({ id: entry.id, value: decoded });
+  }
+  return {
+    declarations: validateAuthoredVaultFieldDeclarations(declarations),
+    values,
+  };
+}
+
+/** Decodes public rotate/replace input against an item's immutable field declarations (`A-VLT-32`). */
+export function prepareRotateVaultFields(
+  declarations: readonly VaultFieldDeclaration[],
+  input: {
+    readonly material?: string | undefined;
+    readonly fields?: readonly AuthoredSecretFieldInput[] | undefined;
+  }
+): {
+  readonly declarations: readonly VaultFieldDeclaration[];
+  readonly values: readonly VaultFieldValueInput[];
+} {
+  if (input.material !== undefined && input.fields !== undefined) {
+    throw new Error('Provide either material or fields, not both.');
+  }
+  if (input.material !== undefined) {
+    if (declarations.length !== 1) {
+      throw new Error(
+        'Replacing a multi-field Vault item requires values for all declared fields.'
+      );
+    }
+    const only = declarations[0]!;
+    if (only.type === 'file') {
+      throw new Error(`Vault file field "${only.id}" must be supplied as base64.`);
+    }
+    if (input.material.length > MAX_VAULT_FIELDS_TOTAL_CHARS) {
+      throw new Error(
+        `Vault item values exceed the ${MAX_VAULT_FIELDS_TOTAL_CHARS}-character input limit.`
+      );
+    }
+    return { declarations, values: [{ id: only.id, value: input.material }] };
+  }
+  if (!input.fields || input.fields.length !== declarations.length) {
+    throw new Error('Every replacement must supply new values for all declared fields.');
+  }
+  const byId = new Map<string, AuthoredSecretFieldInput>();
+  for (const entry of input.fields) {
+    if (byId.has(entry.id)) {
+      throw new Error(`Duplicate Vault field "${entry.id}".`);
+    }
+    byId.set(entry.id, entry);
+  }
+  const values: VaultFieldValueInput[] = [];
+  let total = 0;
+  for (const decl of declarations) {
+    const entry = byId.get(decl.id);
+    if (!entry) {
+      throw new Error(`Missing replacement value for declared field "${decl.id}".`);
+    }
+    if (entry.type !== undefined && entry.type !== decl.type) {
+      throw new Error(`Field "${decl.id}" type cannot change after creation.`);
+    }
+    if (decl.type === 'file' && entry.base64 === undefined) {
+      throw new Error(`Vault file field "${decl.id}" must be supplied as base64.`);
+    }
+    if ((entry.value !== undefined) === (entry.base64 !== undefined)) {
+      throw new Error(`Vault field "${decl.id}" must supply exactly one of value or base64.`);
+    }
+    const decoded =
+      entry.base64 !== undefined ? decodeStrictBase64(entry.base64, decl.id) : entry.value!;
+    total += typeof decoded === 'string' ? decoded.length : decoded.byteLength;
+    if (total > MAX_VAULT_FIELDS_TOTAL_CHARS) {
+      if (Buffer.isBuffer(decoded)) decoded.fill(0);
+      throw new Error(
+        `Vault item values exceed the ${MAX_VAULT_FIELDS_TOTAL_CHARS}-character input limit.`
+      );
+    }
+    values.push({ id: decl.id, value: decoded });
+  }
+  return { declarations, values };
+}
+
 export interface MaterialIdentity extends VaultEntryMetadata {
   readonly referenceId: string;
   readonly version: number;

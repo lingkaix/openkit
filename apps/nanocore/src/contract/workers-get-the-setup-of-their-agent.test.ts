@@ -438,7 +438,7 @@ describe('a stored secret that a Worker needs', () => {
     for (const given of [turn.package, spec, [...files.values()].map(String)])
       expect(JSON.stringify(given)).not.toContain(SECRET);
 
-    for (const operation of ['vault.use-list', 'vault.injection-receipt-list']) {
+    for (const operation of ['vault.use-list']) {
       const { status, raw } = await core.call(operation, { workspaceId }, administrator.session);
       expect([status, raw.includes(grantId), raw.includes(SECRET)], operation).toEqual([
         200,

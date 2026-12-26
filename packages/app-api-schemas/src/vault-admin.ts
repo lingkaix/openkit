@@ -1,3 +1,4 @@
+import { WorkerCredentialProtectionSchema } from '@openkit/config-schema/worker-credentials';
 import {
   AgentIdSchema,
   LaunchIdSchema,
@@ -5,6 +6,7 @@ import {
   TurnIdSchema,
   VaultGrantIdSchema,
   VaultReferenceIdSchema,
+  VaultUseIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { handsOutSecretValue, InjectionVisibilitySchema } from '@openkit/protocol/retained';
@@ -101,6 +103,108 @@ export const VaultAdminRebindWorkspaceReferenceResponseSchema = z
     addRawSecretIssues(value, ctx, []);
   });
 
+/** Maximum byte size for a Vault secret create or replace HTTP request body (512 KiB). */
+export const VAULT_SECRET_REQUEST_MAX_BYTES = 512 * 1024;
+/** Maximum number of declared fields in one Vault item. */
+export const VAULT_MAX_FIELDS = 32;
+/** Maximum combined input length across all fields of one Vault item. */
+export const VAULT_COMBINED_INPUT_MAX_CHARS = 65_536;
+
+/** Closed field identifier format for Vault item fields. */
+export const VaultFieldIdSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[a-z][a-z0-9_-]*$/)
+  .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
+
+/** Supported field types accepted when creating a Vault item. */
+export const VaultFieldTypeSchema = z.enum([
+  'text',
+  'concealed',
+  'url',
+  'totp',
+  'private-key',
+  'file',
+  'json',
+]);
+
+/** Non-secret field declaration exposed on Vault item metadata (preserves future unknown types). */
+export const VaultFieldDeclarationSchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    type: z.string().min(1).max(64),
+  })
+  .strict()
+  .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
+
+/** One request-only field value supplied when creating or replacing a Vault item. */
+export const AuthoredVaultFieldInputSchema = z.union([
+  z
+    .object({
+      id: VaultFieldIdSchema,
+      type: VaultFieldTypeSchema.exclude(['file']).optional(),
+      value: z.string().min(1).max(VAULT_COMBINED_INPUT_MAX_CHARS),
+    })
+    .strict(),
+  z
+    .object({
+      id: VaultFieldIdSchema,
+      type: VaultFieldTypeSchema.optional(),
+      base64: z.string().min(1).max(131_072),
+    })
+    .strict(),
+]);
+
+/** Authored array of fields for a new or replaced Vault item with unique ids and combined input limit. */
+export const AuthoredVaultFieldsInputSchema = z
+  .array(AuthoredVaultFieldInputSchema)
+  .min(1)
+  .max(VAULT_MAX_FIELDS)
+  .superRefine((fields, ctx) => {
+    const seen = new Set<string>();
+    let total = 0;
+    for (let i = 0; i < fields.length; i++) {
+      const entry = fields[i]!;
+      if (seen.has(entry.id)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [i, 'id'],
+          message: `Duplicate Vault field id "${entry.id}".`,
+        });
+      }
+      seen.add(entry.id);
+      if ('value' in entry) {
+        total += entry.value.length;
+      } else {
+        const cleaned = entry.base64.trim();
+        if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [i, 'base64'],
+            message: 'Field base64 payload must be valid canonical base64.',
+          });
+        } else {
+          const padding = cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0;
+          total += Math.floor((cleaned.length * 3) / 4) - padding;
+        }
+      }
+    }
+    if (total > VAULT_COMBINED_INPUT_MAX_CHARS) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `Combined Vault field input exceeds the ${VAULT_COMBINED_INPUT_MAX_CHARS}-character limit.`,
+      });
+    }
+  });
+
+/** Vault destination string input (HTTP(S) origin or host:port). */
+export const VaultDestinationInputSchema = z
+  .string()
+  .min(1)
+  .max(2048)
+  .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
+
 /** Redacted workspace vault reference payload. */
 export const VaultAdminWorkspaceReferenceSchema = z
   .object({
@@ -110,6 +214,14 @@ export const VaultAdminWorkspaceReferenceSchema = z
     secretKind: z.string().min(1),
     status: z.enum(['active', 'revoked', 'unbound']),
     workspaceId: WorkspaceIdSchema,
+    displayName: z.string().min(1).optional(),
+    fields: z.array(VaultFieldDeclarationSchema).min(1).optional(),
+    workersMayHold: z.boolean().optional(),
+    peopleMaySee: z.boolean().optional(),
+    destinations: z.array(z.string().min(1)).nullable().optional(),
+    expiresAt: z.string().datetime().nullable().optional(),
+    endedAt: z.string().datetime().nullable().optional(),
+    endedReason: z.string().min(1).nullable().optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -121,16 +233,27 @@ export const CredentialHolderTurnSchema = z
   .object({ threadId: ThreadIdSchema, turnId: TurnIdSchema })
   .strict();
 
+/** One Core connection program holding a credential value. */
+export const CredentialHolderProgramSchema = z
+  .object({
+    connectionId: z.string().min(1),
+    sessionId: z.string().min(1).nullable(),
+  })
+  .strict()
+  .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
+
 /**
  * Uniform holder list used across withdrawal preview, ordinary withdrawal, and emergency withdrawal.
  * `turns` names holders whose Thread the caller may read; `hiddenCount` counts holders whose Thread
- * the caller may not read; `complete` is false whenever a use, plan, or Sandbox record could not be read.
+ * the caller may not read; `programs` names open connection programs holding the value when present;
+ * `complete` is false whenever a use or Sandbox record could not be read.
  */
 export const CredentialHoldersSchema = z
   .object({
     turns: z.array(CredentialHolderTurnSchema),
     hiddenCount: z.number().int().nonnegative(),
     complete: z.boolean(),
+    programs: z.array(CredentialHolderProgramSchema).optional(),
   })
   .strict();
 
@@ -162,11 +285,24 @@ export const EmergencyRevokeWorkspaceVaultSecretResponseSchema =
     providerRevocationUrl: z.string().nullable(),
   });
 
+/** Proof that a Worker got one version of a secret in its file, keyed by the Vault use id. */
+export const VaultBindingDeliveryProofSchema = z
+  .object({
+    declarationId: z.string().min(1).max(4096),
+    useId: VaultUseIdSchema,
+    materialVersion: z.number().int().positive().safe(),
+    access: z.literal('read-only'),
+    realizedProtection: WorkerCredentialProtectionSchema,
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    addRawSecretIssues(value, ctx, []);
+  });
+
 /** Revocation of one Worker's credential binding: stops that Worker and reports whether the stop is proved. */
 export const RevokeVaultBindingResponseSchema = z
   .object({
-    planId: z.string().min(1),
-    receiptId: z.string().min(1),
+    useId: VaultUseIdSchema,
     state: z.enum(['removed', 'stopping']),
     fenceRef: z.string().min(1).nullable(),
     stoppedTurns: CredentialHoldersSchema,
@@ -286,6 +422,8 @@ export type VaultAdminRebindWorkspaceReferenceResponse = z.infer<
 >;
 /** One Turn holding or using a credential. */
 export type CredentialHolderTurn = z.infer<typeof CredentialHolderTurnSchema>;
+/** One Core connection program holding a credential. */
+export type CredentialHolderProgram = z.infer<typeof CredentialHolderProgramSchema>;
 /** Uniform holder list projection. */
 export type CredentialHolders = z.infer<typeof CredentialHoldersSchema>;
 /** Revoked Workspace secret with erasure fact and Turns that keep it. */
@@ -300,6 +438,8 @@ export type RevokeWorkspaceVaultGrantResponse = z.infer<
 export type EmergencyRevokeWorkspaceVaultSecretResponse = z.infer<
   typeof EmergencyRevokeWorkspaceVaultSecretResponseSchema
 >;
+/** Proof that a Worker got one version of a secret in its file. */
+export type VaultBindingDeliveryProof = z.infer<typeof VaultBindingDeliveryProofSchema>;
 /** Revocation result for one Worker credential binding. */
 export type RevokeVaultBindingResponse = z.infer<typeof RevokeVaultBindingResponseSchema>;
 /** Preview request for withdrawing a Workspace secret or grant. */
@@ -321,25 +461,95 @@ export type VaultAdminLockResponse = z.infer<typeof VaultAdminLockResponseSchema
 /** Vault admin unlock response. */
 export type VaultAdminUnlockResponse = z.infer<typeof VaultAdminUnlockResponseSchema>;
 
+/** Optional limits shared by secret create, replace, and narrow-only edit inputs. */
+export const VaultSecretLimitsInputShape = {
+  displayName: z
+    .string()
+    .min(1)
+    .max(256)
+    .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []))
+    .optional(),
+  workersMayHold: z.boolean().optional(),
+  peopleMaySee: z.boolean().optional(),
+  destinations: z.array(VaultDestinationInputSchema).max(64).nullable().optional(),
+  expiresAt: z.string().datetime().nullable().optional(),
+};
+
+/** Validates that a secret create/replace request provides either single `material` or structured `fields`. */
+export function refineSecretMaterialOrFields(
+  value: {
+    readonly material?: string | undefined;
+    readonly fields?: readonly unknown[] | undefined;
+  },
+  ctx: z.RefinementCtx
+): void {
+  const hasMaterial = value.material !== undefined;
+  const hasFields = value.fields !== undefined;
+  if (hasMaterial === hasFields) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'Provide exactly one of material or fields.',
+    });
+  }
+}
+
+/** Shape for creating a Workspace Vault secret with either single material or structured fields. */
+export const CreateWorkspaceVaultSecretRequestShape = {
+  secretKind: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[a-z][a-z0-9-]*$/)
+    .superRefine((value, ctx) => addRawSecretIssues(value, ctx, [])),
+  material: z.string().min(1).max(VAULT_COMBINED_INPUT_MAX_CHARS).optional(),
+  fields: AuthoredVaultFieldsInputSchema.optional(),
+  ...VaultSecretLimitsInputShape,
+};
+
 /** Request-only secret material for a new workspace reference. */
 export const CreateWorkspaceVaultSecretRequestSchema = z
-  .object({
-    secretKind: z
-      .string()
-      .min(1)
-      .max(64)
-      .regex(/^[a-z][a-z0-9-]*$/)
-      .superRefine((value, ctx) => addRawSecretIssues(value, ctx, [])),
-    material: z.string().min(1).max(65_536),
-  })
-  .strict();
+  .object(CreateWorkspaceVaultSecretRequestShape)
+  .strict()
+  .superRefine(refineSecretMaterialOrFields);
+
+/** Shape for replacing all field values (and optionally updating limits) of an active secret. */
+export const RotateWorkspaceVaultSecretRequestShape = {
+  material: z.string().min(1).max(VAULT_COMBINED_INPUT_MAX_CHARS).optional(),
+  fields: AuthoredVaultFieldsInputSchema.optional(),
+  workersMayHold: z.boolean().optional(),
+  peopleMaySee: z.boolean().optional(),
+  destinations: z.array(VaultDestinationInputSchema).max(64).nullable().optional(),
+  expiresAt: z.string().datetime().nullable().optional(),
+};
 
 /** Request-only replacement material; reference identity and ownership are immutable. */
 export const RotateWorkspaceVaultSecretRequestSchema = z
-  .object({
-    material: z.string().min(1).max(65_536),
-  })
-  .strict();
+  .object(RotateWorkspaceVaultSecretRequestShape)
+  .strict()
+  .superRefine(refineSecretMaterialOrFields);
+
+/** Narrow-only edit of an active Workspace Vault item without entering new secret values. */
+export const EditWorkspaceVaultSecretRequestShape = {
+  ...VaultSecretLimitsInputShape,
+};
+
+export const EditWorkspaceVaultSecretRequestSchema = z
+  .object(EditWorkspaceVaultSecretRequestShape)
+  .strict()
+  .superRefine((value, ctx) => {
+    if (
+      value.displayName === undefined &&
+      value.workersMayHold === undefined &&
+      value.peopleMaySee === undefined &&
+      value.destinations === undefined &&
+      value.expiresAt === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Specify at least one property to update.',
+      });
+    }
+  });
 
 /** Exact restrictions supported by current Gateway and Worker credential consumers. */
 const WorkspaceVaultGrantTargets = {
@@ -358,6 +568,8 @@ export const CreateWorkspaceVaultGrantRequestSchema = z
     referenceId: VaultReferenceIdSchema,
     expiresAt: z.string().datetime().optional(),
     injectionPath: z.enum(['gateway-only', 'runtime-env', 'runtime-file']).optional(),
+    field: VaultFieldIdSchema.optional(),
+    destination: VaultDestinationInputSchema.optional(),
     ...WorkspaceVaultGrantTargets,
   })
   .strict();
@@ -392,6 +604,8 @@ export type CreateWorkspaceVaultSecretRequest = z.infer<
 export type RotateWorkspaceVaultSecretRequest = z.infer<
   typeof RotateWorkspaceVaultSecretRequestSchema
 >;
+/** Workspace secret edit input (narrowing only). */
+export type EditWorkspaceVaultSecretRequest = z.infer<typeof EditWorkspaceVaultSecretRequestSchema>;
 /** Workspace grant input with optional exact target restrictions. */
 export type CreateWorkspaceVaultGrantRequest = z.infer<
   typeof CreateWorkspaceVaultGrantRequestSchema

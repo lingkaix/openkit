@@ -46,31 +46,13 @@ export function ServerVaultSecretsPanel() {
     retry: false,
     queryFn: async () => {
       try {
-        const [references, grants, plans, receipts, uses] = await Promise.all([
+        const [references, grants, uses] = await Promise.all([
           client.operations['vault.server-mcp-reference-list']({}),
           client.operations['vault.server-mcp-grant-list']({}),
-          client.operations['vault.server-mcp-injection-plan-list']({}),
-          client.operations['vault.server-mcp-injection-receipt-list']({}),
           client.operations['vault.server-use-list']({}),
         ]);
         const referenceIds = new Set(references.items.map((reference) => reference.referenceId));
         return {
-          plans: plans.items.map(({ planId, grantId, injectionVisibility, status }) => ({
-            planId,
-            grantId,
-            injectionVisibility,
-            status,
-          })),
-          receipts: receipts.items.map(
-            ({ receiptId, planId, grantId, capabilityCallId, injectedAt, revocationStatus }) => ({
-              receiptId,
-              planId,
-              grantId,
-              capabilityCallId,
-              injectedAt,
-              revocationStatus,
-            })
-          ),
           uses: uses.vaultUseRecords
             .filter((use) => referenceIds.has(use.vaultReferenceId))
             .map(
@@ -78,20 +60,18 @@ export function ServerVaultSecretsPanel() {
                 useId,
                 vaultReferenceId,
                 grantId,
-                planId,
-                receiptId,
                 capabilityCallId,
                 outcome,
                 failureCode,
+                deliveredAt,
               }) => ({
                 useId,
                 vaultReferenceId,
                 grantId,
-                planId,
-                receiptId,
                 capabilityCallId,
                 outcome,
                 failureCode,
+                deliveredAt: deliveredAt ?? null,
               })
             ),
           references: references.items.map(({ referenceId, status, currentVersion }) => ({
@@ -370,34 +350,17 @@ export function ServerVaultSecretsPanel() {
           ) : null}
           <h3 className="font-bold text-fg">Shared MCP delivery evidence</h3>
           <p>
-            A plan describes intended delivery. A successful use records backend resolution. A
-            receipt confirms credential delivery, independently of the upstream work result.
+            A use record shows credential resolution and delivery independently of the upstream work
+            result.
           </p>
-          {inventory.data?.plans.map((plan) => (
-            <p key={plan.planId}>
-              Plan {plan.planId} · grant {plan.grantId} · {plan.injectionVisibility} · {plan.status}
-            </p>
-          ))}
           {inventory.data?.uses.map((use) => (
             <p key={use.useId}>
               Resolution {use.useId} · reference {use.vaultReferenceId} · grant{' '}
-              {use.grantId ?? 'None'} · plan {use.planId ?? 'None'} · receipt link{' '}
-              {use.receiptId ?? 'None'} · call {use.capabilityCallId ?? 'None'} · {use.outcome} ·{' '}
-              {use.failureCode ?? 'No resolution failure'}
+              {use.grantId ?? 'None'} · call {use.capabilityCallId ?? 'None'} · {use.outcome} ·{' '}
+              {use.deliveredAt ?? 'Not delivered'} · {use.failureCode ?? 'No resolution failure'}
             </p>
           ))}
-          {inventory.data?.receipts.map((receipt) => (
-            <p key={receipt.receiptId}>
-              Completed delivery {receipt.receiptId} · plan {receipt.planId} · grant{' '}
-              {receipt.grantId} · call {receipt.capabilityCallId ?? 'None'} · {receipt.injectedAt} ·{' '}
-              {receipt.revocationStatus}
-            </p>
-          ))}
-          {!inventory.data?.plans.length &&
-          !inventory.data?.uses.length &&
-          !inventory.data?.receipts.length ? (
-            <p>No shared MCP delivery evidence.</p>
-          ) : null}
+          {!inventory.data?.uses.length ? <p>No shared MCP delivery evidence.</p> : null}
         </>
       )}
     </Card>

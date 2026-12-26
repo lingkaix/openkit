@@ -712,8 +712,6 @@ describe('Vault secret administration', () => {
         ],
       }),
       'vault.use-list': vi.fn().mockResolvedValue({ workspaceId: wsId, vaultUseRecords: [] }),
-      'vault.injection-plan-list': vi.fn().mockResolvedValue({ workspaceId: wsId, items: [] }),
-      'vault.injection-receipt-list': vi.fn().mockResolvedValue({ workspaceId: wsId, items: [] }),
       'vault.grant-request-list': vi.fn().mockResolvedValue({ workspaceId: wsId, items: [] }),
       'vault.withdrawal-preview': vi.fn().mockResolvedValue(emptyPreview),
       'vault.secret-emergency-revoke': vi.fn().mockResolvedValue({

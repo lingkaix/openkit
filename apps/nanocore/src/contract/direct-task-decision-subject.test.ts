@@ -477,12 +477,12 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
         administrator.session
       )
     );
-    const [{ planId }] = ok(
-      await core.call('vault.injection-plan-list', { workspaceId }, administrator.session)
-    ).items;
-    const [{ receiptId }] = ok(
-      await core.call('vault.injection-receipt-list', { workspaceId }, administrator.session)
-    ).items;
+    const [{ useId }] = ok(
+      await core.call('vault.use-list', { workspaceId }, administrator.session)
+    ).vaultUseRecords.filter(
+      (use: { outcome: string; deliveredAt: string | null }) =>
+        use.outcome === 'succeeded' && use.deliveredAt !== null
+    );
     const replaceRequestId = randomUUID();
     ok(
       await core.call(
@@ -490,8 +490,7 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
         {
           workspaceId,
           bindingThreadId: worker.lineage.threadId,
-          planId,
-          expectedReceiptId: receiptId,
+          useId,
           materialVersion: 2,
           requestId: replaceRequestId,
         },
@@ -557,11 +556,9 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
     ]);
     expect((await goalWithoutVault.read()).tasks).toEqual([]);
     expect(goalWithoutVault.host.turns).toEqual([]);
-    const receipts = ok(
-      await goalWithoutVault
-        .core()
-        .call('vault.injection-receipt-list', { workspaceId }, administrator.session)
-    ).items;
-    expect(receipts).toEqual([]);
+    const uses = ok(
+      await goalWithoutVault.core().call('vault.use-list', { workspaceId }, administrator.session)
+    ).vaultUseRecords;
+    expect(uses).toEqual([]);
   }, 240_000);
 });

@@ -176,7 +176,12 @@ describe('Workspace-scoped administration MCP preview and connector operations (
     const { grantId } = ok(
       await core.call(
         'vault.grant-create',
-        { workspaceId, referenceId, injectionPath: 'gateway-only' },
+        {
+          workspaceId,
+          referenceId,
+          injectionPath: 'gateway-only',
+          destination: new URL(upstream.url).origin,
+        },
         operator
       )
     );

@@ -4,6 +4,7 @@ import {
 } from '@openkit/config-schema';
 import type { ProviderProfile } from '../config/providers-loader.js';
 import { probeLocalSupply } from '../local-ai/supply.js';
+import { originOfEndpoint } from '../vault/destination.js';
 import {
   gatewayCapabilitiesForProfile,
   isProviderProfileDispatchable,
@@ -54,22 +55,23 @@ export type RegistryGatewayProviderResolver = (
   registry: ProviderRegistry
 ) => ResolvedLLMProviderConfig | Promise<ResolvedLLMProviderConfig>;
 
-/**
- * Converts a runtime provider profile into the secret-bearing config used by LLM clients.
- *
- * @param profile Provider profile loaded from runtime config.
- * @param credentialResolver Optional secret-ref resolver.
- * @returns Resolved provider config for Gateway dispatch.
- */
-export async function resolveProviderProfileToLLMConfig(
+function safeOriginOfEndpoint(endpoint: string | null): string | undefined {
+  if (!endpoint) return undefined;
+  try {
+    return originOfEndpoint(endpoint);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Resolves non-secret provider metadata and capabilities without claiming any Vault value. */
+export function resolveProviderProfileMetadataToLLMConfig(
   profile: ProviderProfile,
-  credentialResolver?: ProviderCredentialResolver,
   modelId?: string
-): Promise<ResolvedLLMProviderConfig> {
+): ResolvedLLMProviderConfig {
   if (!isProviderProfileDispatchable(profile)) {
     throw new Error(`LLM provider is not dispatchable: ${profile.id}`);
   }
-
   const subscriptionProviderId = resolveProviderSubscriptionFamily(profile);
   const accountSlotId = profile.extensions?.openkit?.subscriptionAccount?.accountSlotId;
   const isSubscriptionProfile =
@@ -78,14 +80,12 @@ export async function resolveProviderProfileToLLMConfig(
     accountSlotId !== undefined &&
     profile.secretRef === undefined &&
     profile.baseUrl === undefined;
-  const apiKey = await resolveProviderSecretRef(profile, credentialResolver);
   const localBackend = profile.extensions?.openkit?.localBackend;
   const liveBaseUrl =
     localBackend && modelId ? probeLocalSupply(localBackend.backendId, modelId).baseUrl : null;
-
   return {
     adapterId: isSubscriptionProfile ? subscriptionProviderId : readProviderAdapterId(profile),
-    apiKey,
+    apiKey: null,
     baseUrl: liveBaseUrl ?? profile.baseUrl ?? null,
     displayName: profile.displayName,
     gatewayCapabilities: gatewayCapabilitiesForProfile(profile),
@@ -99,5 +99,35 @@ export async function resolveProviderProfileToLLMConfig(
         ? false
         : providerRequiresCredentials(profile),
     ...(isSubscriptionProfile ? { accountSlotId, subscriptionProviderId } : {}),
+  };
+}
+
+/**
+ * Converts a runtime provider profile into the secret-bearing config used by LLM clients.
+ *
+ * @param profile Provider profile loaded from runtime config.
+ * @param credentialResolver Optional secret-ref resolver.
+ * @returns Resolved provider config for Gateway dispatch.
+ */
+export async function resolveProviderProfileToLLMConfig(
+  profile: ProviderProfile,
+  credentialResolver?: ProviderCredentialResolver,
+  modelId?: string
+): Promise<ResolvedLLMProviderConfig> {
+  const metadata = resolveProviderProfileMetadataToLLMConfig(profile, modelId);
+  const destination = safeOriginOfEndpoint(metadata.baseUrl);
+  const apiKey = await resolveProviderSecretRef(
+    profile,
+    credentialResolver
+      ? (secretRef, context) =>
+          credentialResolver(secretRef, {
+            ...context,
+            ...(destination ? { destination } : {}),
+          })
+      : undefined
+  );
+  return {
+    ...metadata,
+    apiKey,
   };
 }

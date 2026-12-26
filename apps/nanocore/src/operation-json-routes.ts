@@ -162,28 +162,42 @@ export function bindRequestId(
   return 'requestId' in definition.inputSchema.shape ? { ...args, requestId } : args;
 }
 
-/** Reads JSON, counting composer.transcribe bytes before parse, including bodies without Content-Length. */
+const VAULT_SECRET_BODY_LIMITED_OPERATIONS: ReadonlySet<string> = new Set([
+  'vault.secret-create',
+  'vault.secret-rotate',
+  'vault.server-mcp-secret-create',
+  'vault.server-mcp-secret-rotate',
+]);
+const VAULT_SECRET_MAX_BODY_BYTES = 512 * 1024;
+
+/** Reads JSON, enforcing pre-parse byte limits on bounded operations including bodies without Content-Length. */
 async function readOperationBody(
   c: Context<{ Variables: AuthVariables }>,
   id: string
 ): Promise<unknown> {
-  if (id !== 'composer.transcribe') {
+  const maxBodyBytes =
+    id === 'composer.transcribe'
+      ? COMPOSER_TRANSCRIBE_MAX_BODY_BYTES
+      : VAULT_SECRET_BODY_LIMITED_OPERATIONS.has(id)
+        ? VAULT_SECRET_MAX_BODY_BYTES
+        : null;
+  if (maxBodyBytes === null) {
     return c.req.json().catch((error: unknown) => {
       if (error instanceof SyntaxError) return null;
       throw error;
     });
   }
+  const tooLargeMessage =
+    id === 'composer.transcribe'
+      ? 'Transcription audio exceeds the size limit.'
+      : 'Vault secret request exceeds the 512 KiB size limit.';
   const declared = c.req.header('content-length');
   if (declared !== undefined) {
     if (!/^\d+$/.test(declared)) {
       throw new OperationError('invalid_request', 'Invalid operation input.', 400);
     }
-    if (Number(declared) > COMPOSER_TRANSCRIBE_MAX_BODY_BYTES) {
-      throw new OperationError(
-        'payload_too_large',
-        'Transcription audio exceeds the size limit.',
-        413
-      );
+    if (Number(declared) > maxBodyBytes) {
+      throw new OperationError('payload_too_large', tooLargeMessage, 413);
     }
   }
   const reader = c.req.raw.body?.getReader();
@@ -194,13 +208,9 @@ async function readOperationBody(
     const { done, value } = await reader.read();
     if (done) break;
     total += value.byteLength;
-    if (total > COMPOSER_TRANSCRIBE_MAX_BODY_BYTES) {
+    if (total > maxBodyBytes) {
       await reader.cancel().catch(() => undefined);
-      throw new OperationError(
-        'payload_too_large',
-        'Transcription audio exceeds the size limit.',
-        413
-      );
+      throw new OperationError('payload_too_large', tooLargeMessage, 413);
     }
     chunks.push(value);
   }

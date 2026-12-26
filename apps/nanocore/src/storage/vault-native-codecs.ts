@@ -912,6 +912,8 @@ export interface VaultUseRecord {
   readonly ownerScope: VaultUseOwnerScope;
   /** Workspace id when ownerScope is workspace. */
   readonly workspaceId: string | null;
+  /** User id when ownerScope is user (populated by User-DB reads). */
+  readonly userId?: string | null | undefined;
   /** Vault reference used or attempted. */
   readonly vaultReferenceId: string;
   /** Secret material version resolved when known. */

@@ -3175,7 +3175,10 @@ export async function dispatchLogicalModel<T>(input: {
       'gateway_provider_authentication_failed',
       'reference-not-found',
       'reference-revoked',
+      'reference-expired',
       'version-expired',
+      'destination-mismatch',
+      'restore-confirmation-required',
     ].includes(code);
     await writeEntry({
       kind: 'unavailable',
@@ -3517,13 +3520,13 @@ export async function dispatchLogicalModel<T>(input: {
           resolutionFailures.delete(pKey);
           throw error;
         }
-        provider =
-          providers.get(pKey) ??
-          (await input.resolveGatewayProvider(
-            route.providerProfileId,
-            route.providerModel,
-            credentialUseContext
-          ));
+        // Always claim fresh from Vault on each attempt (including retries) so no earlier
+        // copy of a withdrawn or replaced credential is ever reused (`A-VLT-9`, Fact 8).
+        provider = await input.resolveGatewayProvider(
+          route.providerProfileId,
+          route.providerModel,
+          credentialUseContext
+        );
         providers.set(pKey, provider);
         resolvedByConcrete.set(`${route.providerProfileId}\0${route.providerModel}`, provider);
         bindingFingerprints.set(pKey, await resolveBindingFingerprint(provider));

@@ -37,8 +37,6 @@ function setup() {
     'agent.list': vi
       .fn()
       .mockResolvedValue({ items: [{ id: 'agent_review', name: 'Reviewer', status: 'enabled' }] }),
-    'vault.server-mcp-injection-plan-list': vi.fn().mockResolvedValue({ items: [] }),
-    'vault.server-mcp-injection-receipt-list': vi.fn().mockResolvedValue({ items: [] }),
     'vault.server-use-list': vi.fn().mockResolvedValue({ vaultUseRecords: [] }),
     'vault.server-mcp-reference-list': vi.fn().mockResolvedValue({ items: [reference] }),
     'vault.server-mcp-grant-list': vi.fn().mockResolvedValue({ items: [grant] }),

@@ -77,7 +77,11 @@ async function storeSecret(): Promise<{ readonly referenceId: string; readonly s
 }
 
 async function grant(referenceId: string, terms = {}): Promise<string> {
-  const issued = await administer('vault.server-mcp-grant-create', { referenceId, ...terms });
+  const issued = await administer('vault.server-mcp-grant-create', {
+    referenceId,
+    destination: new URL(upstream.url).origin,
+    ...terms,
+  });
   return issued.grantId;
 }
 
@@ -135,7 +139,11 @@ describe('a stored secret', () => {
     const grantId = await grant(referenceId);
     await administer('vault.server-mcp-secret-revoke', { referenceId });
     await expectUnusable(grantId);
-    const reply = await core.call('vault.server-mcp-grant-create', { referenceId }, operator);
+    const reply = await core.call(
+      'vault.server-mcp-grant-create',
+      { referenceId, destination: new URL(upstream.url).origin },
+      operator
+    );
     expect(reply.status).toBeGreaterThanOrEqual(400);
   });
 
@@ -317,6 +325,7 @@ describe('a stored secret', () => {
           workspaceId,
           referenceId: secretForOwner.referenceId,
           injectionPath: 'gateway-only',
+          destination: 'https://tool.example.test',
         },
         administrator.session
       )
@@ -335,6 +344,7 @@ describe('a stored secret', () => {
           workspaceId,
           referenceId: secretForAdmin.referenceId,
           injectionPath: 'gateway-only',
+          destination: 'https://tool.example.test',
         },
         administrator.session
       )
@@ -373,12 +383,6 @@ describe('a stored secret', () => {
       200
     );
     expect((await core.call('vault.grant-list', { workspaceId }, member.session)).status).toBe(200);
-    expect(
-      (await core.call('vault.injection-plan-list', { workspaceId }, member.session)).status
-    ).toBe(200);
-    expect(
-      (await core.call('vault.injection-receipt-list', { workspaceId }, member.session)).status
-    ).toBe(200);
     expect((await core.call('vault.use-list', { workspaceId }, member.session)).status).toBe(200);
     expect((await core.call('vault.login-list', {}, member.session)).status).toBe(200);
 

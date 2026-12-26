@@ -206,7 +206,11 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
     }
     return resolveProviderProfileToLLMConfig(
       profile,
-      (secretRef) => providerCredentialResolver(secretRef, context),
+      (secretRef, resolvedContext) =>
+        providerCredentialResolver(secretRef, {
+          ...context,
+          ...(resolvedContext?.destination ? { destination: resolvedContext.destination } : {}),
+        }),
       model
     );
   };

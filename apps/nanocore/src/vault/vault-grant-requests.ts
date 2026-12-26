@@ -71,6 +71,12 @@ import { findAdmissionOfWorkerRequestOffMain } from '../storage/execution-turn-s
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import type { VaultReferenceRecord } from '../storage/vault-native-codecs.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import {
+  normalizeExactOrigin,
+  originOfEndpoint,
+  VaultGrantLimitError,
+  validateGrantFieldAndDestination,
+} from './destination.js';
 import { isServerMcpReference } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
 import {
@@ -222,7 +228,11 @@ async function validateCurrentReference(
   dependencies: Pick<Dependencies, 'vaultUnlockState'>,
   workspaceId: string,
   terms: VaultGrantRequestTerms,
-  reference: VaultReferenceRecord | null
+  reference: VaultReferenceRecord | null,
+  options?: {
+    readonly missingDestinationHintEndpoint?: string | undefined;
+    readonly missingDestinationStatus?: 400 | 409 | undefined;
+  }
 ): Promise<VaultReferenceRecord> {
   const backend = dependencies.vaultUnlockState?.backend();
   if (!backend)
@@ -243,6 +253,26 @@ async function validateCurrentReference(
       'The requested expiry is no longer in the future.',
       409
     );
+  const validateLimits = (ref: VaultReferenceRecord): VaultReferenceRecord => {
+    try {
+      validateGrantFieldAndDestination({
+        reference: ref,
+        injectionPath: terms.injectionPath,
+        field: terms.field,
+        destination: terms.destination,
+        missingDestinationHintEndpoint: options?.missingDestinationHintEndpoint,
+        missingDestinationStatus: options?.missingDestinationStatus,
+      });
+    } catch (error) {
+      if (error instanceof VaultGrantLimitError) {
+        throw new PendingRequestCommandError(error.code, error.message, error.status, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+    return ref;
+  };
   if (terms.ownerScope === 'server') {
     if (!isServerMcpReference(reference) || !(await isUsableSecret(backend, reference)))
       throw new PendingRequestCommandError(
@@ -250,7 +280,7 @@ async function validateCurrentReference(
         'Current shared-MCP material authority is unavailable.',
         409
       );
-    return reference;
+    return validateLimits(reference);
   }
   if (personalLoginReference(reference, terms)) {
     if (!(await isUsableSecret(backend, reference)))
@@ -259,7 +289,7 @@ async function validateCurrentReference(
         'Current personal Login authority is unavailable.',
         409
       );
-    return reference;
+    return validateLimits(reference);
   }
   if (
     !reference ||
@@ -285,7 +315,7 @@ async function validateCurrentReference(
       'Runtime environment grants require a GitHub token reference.',
       400
     );
-  return reference;
+  return validateLimits(reference);
 }
 
 async function currentReferenceOffMain(
@@ -389,6 +419,13 @@ async function assertRequestSelectionOffMain(
       grant.workspaceId !== (terms.ownerScope === 'workspace' ? workspaceId : null)
     )
       throw denied();
+    if (
+      terms.destination !== undefined &&
+      current.transport.kind === 'http' &&
+      normalizeExactOrigin(terms.destination) !== originOfEndpoint(current.transport.endpoint)
+    ) {
+      throw denied();
+    }
     return;
   }
   if (
@@ -664,7 +701,23 @@ export async function checkVaultGrantCommandIntentAsync(
       await asRequester(() =>
         assertRequestSelectionOffMain(dependencies, record.workspaceId, terms, origin, reference)
       );
-      await validateCurrentReference(dependencies, record.workspaceId, terms, reference);
+      let hintEndpoint: string | undefined;
+      if (terms.injectionPath === 'gateway-only' && !terms.destination && terms.mcpSource) {
+        try {
+          const catalog = await readToolServersOffMain(dataRoot, record.workspaceId, CORE_CALLER);
+          const resolved = resolveWorkspaceMcpServer({
+            catalog,
+            serverId: terms.mcpSource.serverId,
+          });
+          if (resolved.transport.kind === 'http') hintEndpoint = resolved.transport.endpoint;
+        } catch {
+          hintEndpoint = undefined;
+        }
+      }
+      await validateCurrentReference(dependencies, record.workspaceId, terms, reference, {
+        missingDestinationHintEndpoint: hintEndpoint,
+        missingDestinationStatus: 409,
+      });
     }
   );
 }
@@ -877,11 +930,25 @@ export function createVaultGrantRequestImplementations(
       try {
         const dataRoot = resolveDataRoot(dependencies);
         const owner: AuthorityDataRoot = { dataRoot };
+        let normalizedDestination: string | undefined;
+        if (input.terms.destination !== undefined) {
+          try {
+            normalizedDestination = normalizeExactOrigin(input.terms.destination);
+          } catch (error) {
+            throw new PendingRequestCommandError(
+              'invalid_request',
+              error instanceof Error ? error.message : 'Grant destination origin is invalid.',
+              400,
+              { cause: error }
+            );
+          }
+        }
         const terms = VaultGrantRequestTermsSchema.parse({
           ...input.terms,
           ...(input.terms.expiresAt
             ? { expiresAt: new Date(input.terms.expiresAt).toISOString() }
             : {}),
+          ...(normalizedDestination !== undefined ? { destination: normalizedDestination } : {}),
         });
         const worker = context.kind === 'worker';
         const origin = worker
@@ -1003,12 +1070,14 @@ export function createVaultGrantRequestImplementations(
         const raisingTurnId = turn?.id ?? allocateEntityId('tu');
         const requestItemId = allocateEntityId('it');
         const disclosure = grantValueDisclosure([terms.injectionPath]);
+        const destinationClause = terms.destination ? ` Destination: ${terms.destination}.` : '';
+        const fieldClause = terms.field ? ` Field: ${terms.field}.` : '';
         const approval = {
           kind: 'permission' as const,
           title: 'Credential-use grant requested',
           description: disclosure
-            ? `Review exact terms. ${disclosure}`
-            : 'Review exact terms. This grant permits Gateway-only credential use.',
+            ? `Review exact terms.${fieldClause} ${disclosure}`
+            : `Review exact terms.${destinationClause}${fieldClause} This grant permits Gateway-only credential use.`,
         };
         preflightPendingRequest({
           requestId: input.requestId,
@@ -1238,6 +1307,8 @@ export function createVaultGrantRequestImplementations(
                     targetLaunchId: terms.targetLaunchId ?? null,
                     targetCapabilityId: terms.targetCapabilityId ?? null,
                     expiresAt: terms.expiresAt ?? null,
+                    field: terms.field ?? null,
+                    destination: terms.destination ?? null,
                     subjectSummary: 'Reviewed credential-use request',
                     policyDecisionId,
                     approvalId: claimedRequest.requestId,
