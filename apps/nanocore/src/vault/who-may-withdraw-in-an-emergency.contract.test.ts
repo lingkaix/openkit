@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -8,7 +9,11 @@ import { createOperationEngine } from '../operation-invocation.js';
 import { PolicyInterception } from '../policy/interception.js';
 import * as executionStorage from '../runtime/execution-turn-storage-ops.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import { coreDbPath, ensureConfigTemplateSurface } from '../storage/fs-layout.js';
+import {
+  coreDbPath,
+  ensureConfigTemplateSurface,
+  workspaceGenerationPath,
+} from '../storage/fs-layout.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   createLocalWorkspaceFixture,
@@ -119,6 +124,18 @@ async function secretStatus(): Promise<string | undefined> {
   return references.find((reference) => reference.referenceId === referenceId)?.status;
 }
 
+async function withdrawalEvents() {
+  const { dataRoot, workspaceId } = fixture;
+  return (await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER)).filter(
+    ({ action }) => action === 'vault.secret-emergency-revoke'
+  );
+}
+
+const namesTheToken = () => ({
+  actor: { kind: 'integration', id: tokenId, responsibleUserId: fixture.memberIds[0] },
+  authentication: { credentialKind: 'token', credentialId: tokenId },
+});
+
 /** Runs `change` after the withdrawal was admitted and before it stores anything. */
 function beforeTheLastStep(change: () => void) {
   const { listOpenExecutionSandboxesOffMain: list } = executionStorage;
@@ -157,19 +174,32 @@ it.each([
     expect(ran()).toBeGreaterThan(0);
     expect(await secretStatus()).toBe(code === null ? 'revoked' : 'active');
 
-    const { dataRoot, workspaceId } = fixture;
-    const events = (await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER)).filter(
-      ({ action }) => action === 'vault.secret-emergency-revoke'
+    // A refusal of the admission is no attempt that the Audit records as a withdrawal.
+    expect(await withdrawalEvents()).toMatchObject(
+      code === null ? [{ outcome: 'succeeded', ...namesTheToken() }] : []
     );
-    expect(events).toMatchObject([
-      {
-        outcome: code === null ? 'succeeded' : 'failed',
-        actor: { kind: 'integration', id: tokenId, responsibleUserId: fixture.memberIds[0] },
-        authentication: { credentialKind: 'token', credentialId: tokenId },
-      },
-    ]);
   }
 );
+
+// A-VLT-13
+it('names the administrator Token in the Audit event of a withdrawal that could not be stored', async () => {
+  const { dataRoot, workspaceId } = fixture;
+  const db = new Database(
+    workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1)
+  );
+  try {
+    db.exec(
+      "CREATE TRIGGER unwritable BEFORE UPDATE ON vault_references BEGIN SELECT RAISE(ABORT, 'unwritable'); END"
+    );
+  } finally {
+    db.close();
+  }
+  await expect(
+    withdraw({ kind: 'public', delivery: 'human', actor: administratorToken() })
+  ).rejects.toThrow();
+  expect(await secretStatus()).toBe('active');
+  expect(await withdrawalEvents()).toMatchObject([{ outcome: 'failed', ...namesTheToken() }]);
+});
 
 // A-VLT-13
 it('is refused for a Worker, a coordinator and a model whose person is an administrator', async () => {
@@ -193,7 +223,7 @@ it('is refused for a Worker, a coordinator and a model whose person is an admini
       kind: 'coordinator',
       actor: administratorToken(),
       ...lineage,
-      goalId: allocateEntityId('goal'),
+      goalId: '00000000-0000-4000-8000-000000000002',
       requestId,
     },
     model: { kind: 'public', delivery: 'model', actor: administratorToken() },
