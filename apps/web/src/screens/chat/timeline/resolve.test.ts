@@ -216,7 +216,11 @@ describe('timeline object resolver', () => {
       kind: 'attention',
       workspaceId: WS,
       rowId: 'knowledge:1',
-      source: source({ type: 'knowledge', workspaceId: WS }),
+      source: source({
+        type: 'knowledge',
+        ownerScope: { kind: 'workspace', workspaceId: WS },
+        workspaceId: WS,
+      }),
     });
     expect(knowledge).toMatchObject({
       path: '/knowledge',
@@ -297,5 +301,46 @@ describe('timeline object resolver', () => {
       search: 'card=card_1',
       focus: 'goal-card-card_1',
     });
+  });
+
+  it('routes Knowledge attention sources by ownerScope without sending non-Workspace scopes to /knowledge', () => {
+    const base = {
+      type: 'knowledge',
+      workspaceId: WS,
+      knowledgeProposalId: 'kp_1',
+      status: 'pending',
+    };
+    expect(
+      resolve({
+        kind: 'attention',
+        workspaceId: WS,
+        rowId: 'knowledge-proposal:kp_1',
+        source: source({ ...base, ownerScope: { kind: 'workspace', workspaceId: WS } }),
+      })
+    ).toMatchObject({ path: '/knowledge', notice: timelineNotices.opensKnowledge });
+    expect(
+      resolve({
+        kind: 'attention',
+        workspaceId: WS,
+        rowId: 'memory-proposal:kp_2',
+        source: source({ ...base, ownerScope: { kind: 'user', userId: 'usr_1' } }),
+      })
+    ).toMatchObject({ path: '/', notice: null });
+    expect(
+      resolve({
+        kind: 'attention',
+        workspaceId: WS,
+        rowId: 'server-knowledge-proposal:kp_3',
+        source: source({ ...base, ownerScope: { kind: 'server' } }),
+      })
+    ).toMatchObject({ path: '/', notice: null });
+    expect(
+      resolve({
+        kind: 'attention',
+        workspaceId: WS,
+        rowId: 'future-proposal:kp_4',
+        source: source({ ...base, ownerScope: { kind: 'future' } }),
+      })
+    ).toEqual({ unavailable: timelineNotices.noDestination });
   });
 });

@@ -29,6 +29,7 @@ import {
   type CheckKnowledgeHealthCommand,
   type CreateKnowledgeCommand,
   type DeleteKnowledgeCommand,
+  isWorkspaceKnowledgeProposalSource,
   type KnowledgeNotebookPage,
   type KnowledgeProposalDecisionInput,
   type KnowledgeStoreProjection,
@@ -455,7 +456,12 @@ export function KnowledgeScreen() {
   const livePageIds = new Set(pages.map((page) => page.id));
   const masksForbidden =
     masks.isError && masks.error instanceof ApiCallError && masks.error.status === 403;
-  const knowledgeProposals = attention.data?.filter((row) => row.source.type === 'knowledge') ?? [];
+  const knowledgeProposals =
+    attention.data?.filter(
+      (row) =>
+        row.source.type === 'knowledge' &&
+        isWorkspaceKnowledgeProposalSource(row.source, workspaceId)
+    ) ?? [];
 
   const [recorded, setRecorded] = useState<KnowledgeProposalDecisionInput | null>(null);
   const receipt = useRef<HTMLParagraphElement>(null);

@@ -327,12 +327,29 @@ function resolveAttention(
     };
   }
   if (source.type === 'knowledge') {
-    return {
-      path: '/knowledge',
-      search: '',
-      focus: null,
-      notice: timelineNotices.opensKnowledge,
-    };
+    const scope = source.ownerScope as
+      | { readonly kind?: unknown; readonly workspaceId?: unknown; readonly userId?: unknown }
+      | undefined;
+    if (scope?.kind === 'workspace' && scope.workspaceId === source.workspaceId) {
+      return {
+        path: '/knowledge',
+        search: '',
+        focus: null,
+        notice: timelineNotices.opensKnowledge,
+      };
+    }
+    if (
+      (scope?.kind === 'user' && typeof scope.userId === 'string' && scope.userId.length > 0) ||
+      scope?.kind === 'server'
+    ) {
+      return {
+        path: '/',
+        search: '',
+        focus: null,
+        notice: null,
+      };
+    }
+    return { unavailable: timelineNotices.noDestination };
   }
   if (source.type === 'agent_readiness') {
     return { path: '/agents', search: '', focus: null, notice: null };

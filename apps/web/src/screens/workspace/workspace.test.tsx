@@ -6246,6 +6246,7 @@ describe('Knowledge (board 14)', () => {
       title: 'Review knowledge proposal for workspace B',
       source: {
         ...KNOWLEDGE_PROPOSAL_ROW.source,
+        ownerScope: { kind: 'workspace' as const, workspaceId: WORKSPACE_B.id },
         knowledgeProposalId: 'kp_b',
         workspaceId: WORKSPACE_B.id,
       },
