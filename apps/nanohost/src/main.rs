@@ -2813,6 +2813,7 @@ async fn run_sessions(
                 // cancellation and is NOT joined across reconnect.
                 let readiness_input = coordinator
                     .prepare_readiness_check_with_control(&session_loop.control, &session_loop.sandbox_deps.vault);
+                let readiness_had_census = matches!(readiness_input, Ok(Some(_)));
                 let readiness_result: Result<(), &'static str> = match readiness_input {
                     Err(reason) => Err(reason),
                     Ok(None) => Ok(()),
@@ -3014,8 +3015,10 @@ async fn run_sessions(
                     };
                     #[cfg(test)]
                     crate::exec_core::test_points::hit_handshake_after_recv_async().await;
-                    coordinator.set_max_slots(established.effective_slot_count);
-                    session_loop.set_max_sandbox_slots(established.effective_slot_count);
+                    if readiness_had_census {
+                        coordinator.set_max_slots(established.effective_slot_count);
+                        session_loop.set_max_sandbox_slots(established.effective_slot_count);
+                    }
                     let generation = established.generation;
                     let authority = session_inputs.rendezvous_url.as_str();
 
