@@ -379,6 +379,7 @@ async function setupSharingFixture() {
   const adminToken = allocateEntityId('tok');
   const sessionA = allocateEntityId('auth');
   const sessionB = allocateEntityId('auth');
+  const otherUserSession = allocateEntityId('auth');
   const nowMs = Date.now();
   for (const [tokenId, scope, ownerUserId] of [
     [tokenA, 'workspace', userId],
@@ -401,12 +402,16 @@ async function setupSharingFixture() {
         BASE_TIME
       );
   }
-  for (const sid of [sessionA, sessionB]) {
+  for (const [sid, sidUserId] of [
+    [sessionA, userId],
+    [sessionB, userId],
+    [otherUserSession, otherUserId],
+  ] as const) {
     fixture.core
       .prepare(
         `INSERT INTO session (id, expires_at, token, created_at, updated_at, user_id) VALUES (?, ?, ?, ?, ?, ?)`
       )
-      .run(sid, nowMs + 86_400_000, `st-${sid}`, nowMs, nowMs, userId);
+      .run(sid, nowMs + 86_400_000, `st-${sid}`, nowMs, nowMs, sidUserId);
   }
 
   const history = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
@@ -557,6 +562,7 @@ async function setupSharingFixture() {
     adminToken,
     sessionA,
     sessionB,
+    otherUserSession,
     threadA,
     threadB,
     threadC,
@@ -635,12 +641,60 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     }
   });
 
-  it('refuses sharing across Session vs Token, two different Tokens, or mismatched admin Tokens while giving the joiner its own Sandbox (416e6323, 6fea68ab)', async () => {
+  it('refuses sharing across different people, different Workspaces, Session vs Token, two different Tokens, or mismatched admin Tokens while giving the joiner its own Sandbox (416e6323, 6fea68ab)', async () => {
     const f = await setupSharingFixture();
     const owner = {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
     };
+
+    // Single-variable negative case: different person in the same Workspace with equal Session kind.
+    const residentPersonA = f.makeWorker({
+      threadId: f.threadA,
+      agentId: 'agent-a',
+      runtimeKind: 'codex',
+      credentialRef: { kind: 'session', id: f.sessionA },
+    });
+    const candidatePersonB = f.makeWorker({
+      threadId: f.threadB,
+      agentId: 'agent-b',
+      runtimeKind: 'pi',
+      user: f.otherUserId,
+      credentialRef: { kind: 'session', id: f.otherUserSession },
+    });
+    expect(
+      await evaluateSandboxSharingAdmission({
+        owner,
+        candidate: candidatePersonB,
+        candidateManifest: f.manifest,
+        sandbox: f.makeOpenSandbox(residentPersonA),
+        sandboxManifest: f.manifest,
+        openResidents: [residentPersonA],
+      })
+    ).toMatchObject({ decision: 'separate-sandbox', reason: 'person-or-credential-mismatch' });
+
+    // Single-variable negative case: different Workspace for the same person and credential.
+    const otherWorkspaceId = allocateEntityId('ws');
+    const otherWorkspaceManifest = makeManifest(otherWorkspaceId);
+    const otherWorkspaceCandidate = {
+      ...f.makeWorker({
+        threadId: f.threadB,
+        agentId: 'agent-b',
+        runtimeKind: 'pi',
+        credentialRef: { kind: 'session', id: f.sessionB },
+      }),
+      workspaceId: otherWorkspaceId,
+    };
+    expect(
+      await evaluateSandboxSharingAdmission({
+        owner,
+        candidate: otherWorkspaceCandidate,
+        candidateManifest: otherWorkspaceManifest,
+        sandbox: f.makeOpenSandbox(residentPersonA),
+        sandboxManifest: f.manifest,
+        openResidents: [residentPersonA],
+      })
+    ).toMatchObject({ decision: 'separate-sandbox', reason: 'sandbox-static-manifest-mismatch' });
 
     const tokenResident = f.makeWorker({
       threadId: f.threadA,
