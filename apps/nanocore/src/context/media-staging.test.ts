@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { withStagedMediaSource } from '@openkit/storage';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
-import { FileAdmissionError, FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import { FileAdmissionError, FileStorageAdmission } from '../files/file-admission.js';
 import {
   type MediaByteSource,
   MediaProcessFailure,

@@ -42,12 +42,6 @@ import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Actor } from '../auth/identity.js';
-import { registerAppApiRoute } from '../openapi.js';
-import { OperationError, projectOperationError } from '../operation-error.js';
-import {
-  createCommandIntentCheck,
-  createPendingRequestOperationImplementations,
-} from '../pending-request-operations.js';
 import {
   createGate,
   executionCallIdForGate,
@@ -61,7 +55,13 @@ import {
   respondGate,
   startGateExpirySweep,
   sweepExpiredGates,
-} from '../runtime/gate.js';
+} from '../history/gate.js';
+import {
+  createCommandIntentCheck,
+  createPendingRequestOperationImplementations,
+} from '../history/pending-request-operations.js';
+import { registerAppApiRoute } from '../openapi.js';
+import { OperationError, projectOperationError } from '../operation-error.js';
 import { ControlStoreBusyError, controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {

@@ -10,11 +10,6 @@ import {
   startCapabilityCall,
 } from '../capability/usage-ledger.js';
 import {
-  admitModelRequest,
-  ModelRequestAdmissionError,
-  modelOutputReserveTokens,
-} from '../context/model-request-admission.js';
-import {
   GatewayAttemptFailure,
   LogicalModelRoutesExhaustedError,
 } from '../llm/gateway-execution.js';
@@ -31,6 +26,11 @@ import {
   resolveEffectiveModelMetadata,
 } from '../llm/logical-models.js';
 import { type ModelCaptureContext, ModelCaptureError } from '../llm/model-capture.js';
+import {
+  admitModelRequest,
+  ModelRequestAdmissionError,
+  modelOutputReserveTokens,
+} from '../llm/model-request-admission.js';
 import {
   OpenAICompatibleProviderError,
   type OpenAICompatibleResponsesResponse,

@@ -8,6 +8,8 @@ import { ApiErrorSchema, PROTOCOL_VERSION } from '@openkit/protocol';
 import type { MiddlewareHandler } from 'hono';
 import { recordServerAuditEvent } from '../audit-events.js';
 import type { CoreMode } from '../config/mode.js';
+import { NANOHOST_TRANSPORT_TOKEN_SCOPE } from '../hosts/nanohost-transport-token.js';
+import { permitsRemoteMcp } from '../policy/operation-authorizer.js';
 import {
   type Actor,
   type AuthSessionIdentity,
@@ -15,8 +17,6 @@ import {
   actorFromSession,
 } from './identity.js';
 import { isLoopbackHost } from './loopback-host.js';
-import { NANOHOST_TRANSPORT_TOKEN_SCOPE } from './nanohost-transport-token.js';
-import { permitsRemoteMcp } from './operation-authorizer.js';
 
 /**
  * Minimal Better Auth server surface used by NanoCore middleware.

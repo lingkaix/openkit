@@ -9,16 +9,16 @@ import type { Thread } from '@openkit/protocol';
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import type { AgentManifest } from '../agents/manifest.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import type { WorkspaceSnapshotCursor } from '../files/workspace-snapshot-chain.js';
+import { getThread, type HistoryScope } from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
-import type { AttachedWorkerGitSourceState } from '../storage/execution-turn-storage-ops.js';
 import {
   hasUnprovedWorkspaceSourcePolicy,
   requireWorkspaceRepositoryLocator,
   WORKSPACE_REPOSITORY_SOURCE,
   workspaceRepositorySource,
 } from '../workspace/repository-source.js';
-import { getThread, type HistoryScope } from './work-history.js';
-import type { WorkspaceSnapshotCursor } from './workspace-snapshot-chain.js';
+import type { AttachedWorkerGitSourceState } from './execution-turn-storage-ops.js';
 
 /*
  * The repository that a Worker works on.

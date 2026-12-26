@@ -15,14 +15,16 @@ import {
   type AsyncRuntimeConfigFileService,
   RuntimeConfigFileService,
 } from '../config/runtime-config-files.js';
+import { getTurn, listThreadTurns, workspaceHistory } from '../history/work-history.js';
+import { createTurn, endTurn } from '../history/work-history-writes.js';
+import { NanoHostEffectNotEnqueuedError } from '../hosts/nanohost-effect-identity.js';
+import { NanoHostObjectExchangeError } from '../hosts/nanohost-object-exchange.js';
 import type { OperationAdmissionOwner } from '../operation-admission.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { NanoHostEffectNotEnqueuedError } from '../runtime/nanohost-effect-identity.js';
-import { NanoHostObjectExchangeError } from '../runtime/nanohost-object-exchange.js';
-import { getTurn, listThreadTurns, workspaceHistory } from '../runtime/work-history.js';
-import { createTurn, endTurn } from '../runtime/work-history-writes.js';
+import { mutateExecutionSandboxLifecycleOffMain } from '../runtime/execution-turn-storage-ops.js';
 import type { PreparedWorkerEnvironmentImage } from '../runtime/worker-environment-runtime-effects.js';
 import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
+import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { createWorkerEnvironmentActivation } from '../worker-environments/worker-environment-activation.js';
 import {
   type CreateWorkerEnvironmentPreparationInput,
@@ -38,7 +40,6 @@ import {
   verifyPendingWorkerEnvironmentPrepareOffMain,
 } from '../worker-environments/worker-environment-storage-ops.js';
 import { commandInputHash } from './control-store-input.js';
-import { mutateExecutionSandboxLifecycleOffMain } from './execution-turn-storage-ops.js';
 import { serverStoragePath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 import {
@@ -51,7 +52,6 @@ import {
   sampleAgentManifestJson,
   setupAdminFixture,
 } from './test-support/worker-environment-fixture.js';
-import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 
 afterEach(closeWorkerEnvironmentFixtures);
 

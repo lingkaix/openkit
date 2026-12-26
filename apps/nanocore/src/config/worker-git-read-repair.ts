@@ -7,7 +7,7 @@ import { applyEdits, modify } from 'jsonc-parser';
 import { OperationError } from '../operation-error.js';
 import type { WorkerGitReadMaintenanceFacts } from '../policy/workspace-access.js';
 import { findAgentEnvironmentPackageSnapshotOffMain } from '../runtime/aep-snapshot-store.js';
-import { readEffectiveLaunchOffMain } from '../storage/execution-turn-storage-ops.js';
+import { readEffectiveLaunchOffMain } from '../runtime/execution-turn-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { RuntimeConfigFileServiceError } from './runtime-config-files.js';
 

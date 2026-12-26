@@ -5,10 +5,11 @@ import {
   type SubmitConversationResponse,
 } from '@openkit/app-api-schemas';
 import type { Turn } from '@openkit/protocol';
-import type { AttentionSource } from '../attention.js';
-import { authorizeWorkspace } from '../auth/operation-authorizer.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
+import type { AttentionSource } from '../entry/attention.js';
+import { readConversationPlace } from '../history/conversation-turns.js';
+import { workspaceHistory } from '../history/work-history.js';
 import {
   type AssistantTurns,
   acceptedTurnResponse,
@@ -20,11 +21,10 @@ import {
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { readConversationPlace } from '../runtime/conversation-turns.js';
-import type { TurnAdmission } from '../runtime/turn-admission.js';
+import { authorizeWorkspace } from '../policy/operation-authorizer.js';
+import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
+import type { TurnAdmission } from '../turns/turn-admission.js';
 import type { AssistantHandoffs } from './assistant-handoffs.js';
 import { ASSISTANT_TARGET_REF, createAssistantReplies } from './assistant-reply.js';
 import { type CheckMessage, createMessageFileBody, sendWithoutBytes } from './message-files.js';

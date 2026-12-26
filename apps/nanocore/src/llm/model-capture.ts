@@ -4,14 +4,14 @@ import { isDeepStrictEqual } from 'node:util';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { CapabilityLedgerOwner } from '../capability/usage-ledger.js';
 import { readReleaseIdentity } from '../diagnostics/release-identity.js';
-import type { NewTurnObservation } from '../runtime/turn-observation-records.js';
-import { recordTurnObservation } from '../runtime/turn-observations.js';
+import type { NewTurnObservation } from '../history/turn-observation-records.js';
+import { recordTurnObservation } from '../history/turn-observations.js';
 import {
   getTurnCaptureCoverage,
   type HistoryScope,
   serverHistory,
   workspaceHistory,
-} from '../runtime/work-history.js';
+} from '../history/work-history.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { checkLargeModelText, containsModelCredential } from './model-credential-check.js';
 import type { ModelSemanticEvent } from './model-semantic-content.js';

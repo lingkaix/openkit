@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { runDataRootRestoreCli } from './storage/data-root-restore-cli.js';
+import { runDataRootRestoreCli } from './workspace/data-root-restore-cli.js';
 
 const argv = process.argv.slice(2);
 

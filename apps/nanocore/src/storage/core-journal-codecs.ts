@@ -7,8 +7,8 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { ControlNanoHostDesiredObjectsInputSchema } from '../hosts/nanohost-desired-objects-codecs.js';
 import { CoreIdleDeleteReceiptSchema } from '../runtime/execution-step-journal.js';
-import { ControlNanoHostDesiredObjectsInputSchema } from './nanohost-desired-objects-codecs.js';
 
 const text = z.string().min(1);
 const stepRef = z

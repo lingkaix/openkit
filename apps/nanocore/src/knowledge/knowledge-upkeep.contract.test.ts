@@ -7,7 +7,6 @@ import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import { retrievalTraceRelativePath, writeRetrievalTrace } from '../storage/retrieval-traces.js';
 import {
   type Core,
   disposeCores,
@@ -20,6 +19,7 @@ import {
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { contentDigest, page } from '../test-support/workspace-content.js';
+import { retrievalTraceRelativePath, writeRetrievalTrace } from './retrieval-traces.js';
 
 /* How a person looks after the notebook of a Workspace: its indexes, its health and its Scope Schema. */
 

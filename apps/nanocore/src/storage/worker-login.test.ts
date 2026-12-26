@@ -22,15 +22,16 @@ import type { CoreApp, CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { workspaceContainerResource } from '../goals/goal-task-plan.js';
+import { workerInputId } from '../history/turn-command-operations.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread } from '../history/work-history-writes.js';
 import {
   createStructuredWorkerDelegationRequest,
   serializeStructuredWorkerDelegationRequest,
 } from '../internal-agents/delegation.js';
 import { PolicyInterception } from '../policy/interception.js';
-import { workspaceContainerResource } from '../runtime/goal-task-plan.js';
-import { workerInputId } from '../runtime/turn-command-operations.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread } from '../runtime/work-history-writes.js';
+import * as executionStorage from '../runtime/execution-turn-storage-ops.js';
 import {
   createWorkerHarnessBroker,
   type WorkerHarnessBroker,
@@ -47,7 +48,6 @@ import { inlineContentBody } from './content-body.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
-import * as executionStorage from './execution-turn-storage-ops.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
@@ -63,7 +63,7 @@ const cleanups: (() => Promise<void> | void)[] = [];
 vi.mock('../vault/vault-storage.js', async (original) => ({
   ...(await original<typeof vaultStorage>()),
 }));
-vi.mock('./execution-turn-storage-ops.js', async (original) => ({
+vi.mock('../runtime/execution-turn-storage-ops.js', async (original) => ({
   ...(await original<typeof executionStorage>()),
 }));
 

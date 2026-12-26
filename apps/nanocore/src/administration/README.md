@@ -15,7 +15,7 @@ This directory has two parts: the private conversation in which an administrator
 
 ## MCP servers of the server
 
-`server-mcp-operations.ts` creates, updates, selects and removes them in [the catalog](../catalog/README.md). `mcp-discovery-preview.ts` contacts one and shows its Tools before an administrator uses it.
+`../capability/server-mcp-operations.ts` creates, updates, selects and removes them in [the catalog](../catalog/README.md). `../capability/mcp-discovery-preview.ts` contacts one and shows its Tools before an administrator uses it.
 
 ## Verification
 

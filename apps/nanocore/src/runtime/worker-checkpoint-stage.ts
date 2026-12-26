@@ -1,6 +1,6 @@
 import type { StopReason } from '@openkit/protocol';
+import type { TurnRow } from '../history/history-records.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
-import type { TurnRow } from './history-records.js';
 import type { WorkerTurnStage } from './worker-stage.js';
 
 function isEndedTurnState(state: TurnRow['state']): boolean {

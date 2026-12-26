@@ -26,29 +26,29 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { CoreServices } from '../composition/core-module.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { workerInputId } from '../history/turn-command-operations.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import { OperationError } from '../operation-error.js';
-import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
+import {
+  listOpenExecutionSandboxesOffMain,
+  mutateExecutionSandboxLifecycleOffMain,
+} from '../runtime/execution-turn-storage-ops.js';
 import { createWorkPeerTools } from '../runtime/openkit-work-peers.js';
-import { workerInputId } from '../runtime/turn-command-operations.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
+import { mutateWorkerBackendSessionOffMain } from '../runtime/worker-backend-session-storage-ops.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
+import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import type { CallingWorker, ToolUse } from '../runtime/worker-tool-server.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
-import {
-  listOpenExecutionSandboxesOffMain,
-  mutateExecutionSandboxLifecycleOffMain,
-} from './execution-turn-storage-ops.js';
 import { serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
 import { recordNanoHostDatabase } from './user-database.js';
-import { mutateWorkerBackendSessionOffMain } from './worker-backend-session-storage-ops.js';
-import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 
 const BASE_TIME = '2026-12-25T12:00:00.000Z';
 const PHYSICAL_EPOCH = 'hepoch_00000000-0000-7000-8000-000000000003';

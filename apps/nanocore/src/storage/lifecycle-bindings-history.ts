@@ -1,4 +1,5 @@
 import { type CoreObjectName, type LifecycleEdgeId, LifecycleGateError } from '@openkit/protocol';
+import { decodeStoredTurnRow } from '../history/turn-record.js';
 import { toolCallNeedsRunningTurn } from '../runtime/built-in-tool-servers.js';
 import type { StorageReadTx } from './control-store.js';
 import {
@@ -11,7 +12,6 @@ import {
   startStateOnly,
 } from './lifecycle-binding.js';
 import { agentMayRun } from './lifecycle-bindings-agents.js';
-import { decodeStoredTurnRow } from './turn-record.js';
 
 /** Canonical stored `pending_requests` row loaded privately by the runner. */
 export interface StoredGateRow {

@@ -1,20 +1,17 @@
 import { responsibleUserIdForActor, type Turn } from '@openkit/protocol';
 import { agentRequiredPlanRights } from '../agents/setup-resolver.js';
-import {
-  type AutomationStore,
-  verifyAutomationQueueEntryForDispatch,
-} from '../lib/automation-store.js';
+import { goalTaskOperations } from '../goals/goal-task-operations.js';
+import { whyGoalTaskEnvelopeRefuses } from '../goals/goal-task-plan.js';
+import { evaluateTurnStartAuthority, type ThreadAccessOwner } from '../history/thread-access.js';
+import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { findSchedulerAdmissionForOccurrenceOffMain } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { goalTaskOperations } from './goal-task-operations.js';
-import { whyGoalTaskEnvelopeRefuses } from './goal-task-plan.js';
-import { evaluateTurnStartAuthority, type ThreadAccessOwner } from './thread-access.js';
+import { type AutomationStore, verifyAutomationQueueEntryForDispatch } from './automation-store.js';
+import { findSchedulerAdmissionForOccurrenceOffMain } from './scheduler-storage-ops.js';
 import type { AdmittedTurn, TurnStart } from './turn-execution.js';
-import { getThreadAudience, workspaceHistory } from './work-history.js';
 
 /** A Worker Turn that has not started yet, and what admitted it. */
 export interface WaitingLaunch {

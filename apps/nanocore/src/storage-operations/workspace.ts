@@ -46,7 +46,6 @@ import { z } from 'zod';
 import { appendAuditEvent, auditEventFromRow, prepareAuditEvent } from '../audit-events.js';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { resolveSessionDeploymentAdminTokenIdInTx } from '../auth/identity-tx.js';
-import { evaluateThreadVisibility } from '../auth/policy-port.js';
 import {
   projectWorkspaceInvitationRow,
   projectWorkspaceMemberRow,
@@ -55,10 +54,9 @@ import {
 } from '../auth/workspace-membership-context.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { BootConfigError } from '../config/mode.js';
-import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { endRequestsOfMember, memberRequestEffects } from '../runtime/gate-membership.js';
-import { isUnfinished } from '../runtime/gate-outcomes.js';
-import { SELECT_GATE_COLUMNS } from '../runtime/gate-records.js';
+import { endRequestsOfMember, memberRequestEffects } from '../history/gate-membership.js';
+import { isUnfinished } from '../history/gate-outcomes.js';
+import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
 import {
   decodeItemBody,
   listThreadRows,
@@ -66,18 +64,21 @@ import {
   listTurnRows,
   listUnfinishedTurnRows,
   readThreadRow,
-} from '../runtime/history-records.js';
-import { isEndedTurn } from '../runtime/history-turns.js';
+} from '../history/history-records.js';
+import { isEndedTurn } from '../history/history-turns.js';
+import {
+  StoredArtifactV1Schema,
+  StoredWorkspaceV1Schema,
+  TurnStateSchema,
+} from '../history/retained-work-metadata-v1.js';
 import {
   LocalCascadeAffectedSummarySchema,
   planAndProjectCascadeInTx,
-} from '../runtime/work-lineage.js';
+} from '../history/work-lineage.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { evaluateThreadVisibility } from '../policy/policy-port.js';
+import { readWorkerCheckpointInTx } from '../runtime/worker-checkpoint-storage-ops.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
-import {
-  archiveWorkEffects,
-  countUnfinishedWorkInTx,
-  settleWorkspaceWork,
-} from '../runtime/workspace-drain.js';
 import { CONTENT_BODY_LIMITS, contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -135,34 +136,33 @@ import {
   withReadOnlyTxInWorker,
 } from '../storage/migrate.js';
 import {
-  StoredArtifactV1Schema,
-  StoredWorkspaceV1Schema,
-  TurnStateSchema,
-} from '../storage/retained-work-metadata-v1.js';
-import {
   authorizeWorkspaceCaller,
   CORE_CALLER,
   parseStorageCaller,
   type StorageCaller,
   type UserStorageCaller,
 } from '../storage/storage-caller.js';
-import { sealWorkspaceVaultInTx } from '../storage/vault-derived-native.js';
-import { readWorkerCheckpointInTx } from '../storage/worker-checkpoint-storage-ops.js';
-import {
-  DATABASE_CHECK,
-  ServerWorkspaceBackupPurposeSchema,
-  verifyServerWorkspaceBackupSealSync,
-  workspaceBackupDir,
-} from '../storage/workspace-backup-bundle.js';
 import {
   coreTarget,
   nanohostTarget,
   workspaceTargetOperations,
 } from '../storage/workspace-target.js';
+import { sealWorkspaceVaultInTx } from '../vault/vault-derived-native.js';
+import {
+  DATABASE_CHECK,
+  ServerWorkspaceBackupPurposeSchema,
+  verifyServerWorkspaceBackupSealSync,
+  workspaceBackupDir,
+} from '../workspace/workspace-backup-bundle.js';
 import {
   readWorkspaceDeletionClosure,
   workspaceDeletionClosureRoot,
-} from '../workspace-deletion-evidence.js';
+} from '../workspace/workspace-deletion-evidence.js';
+import {
+  archiveWorkEffects,
+  countUnfinishedWorkInTx,
+  settleWorkspaceWork,
+} from '../workspace/workspace-drain.js';
 
 /** Minimal serializable Artifact origin facts passed into off-Main Workspace product projections. */
 export interface WorkspaceProjectionArtifactOriginInput {
