@@ -204,6 +204,9 @@ importers:
       '@hyperjump/json-schema':
         specifier: ^1.18.2
         version: 1.18.2(@hyperjump/browser@1.6.0)
+      '@openkit/core-client':
+        specifier: workspace:*
+        version: link:../../packages/core-client
       '@types/better-sqlite3':
         specifier: ^9.6.0
         version: 9.6.0

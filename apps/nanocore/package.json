@@ -72,6 +72,7 @@
   },
   "devDependencies": {
     "@hyperjump/json-schema": "^1.18.2",
+    "@openkit/core-client": "workspace:*",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.12",
     "@types/yauzl": "3.4.0",
