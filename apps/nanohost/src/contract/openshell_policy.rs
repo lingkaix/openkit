@@ -73,6 +73,87 @@ fn paths_overlap(left: &str, right: &str) -> bool {
         || right.starts_with(&format!("{left}/"))
 }
 
+const NON_PUBLIC_HOST_ALIASES: [&str; 5] = [
+    "localhost",
+    "host.openshell.internal",
+    "host.containers.internal",
+    "host.docker.internal",
+    "metadata.google.internal",
+];
+
+fn is_disallowed_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || octets[0] == 0
+        || octets[0] >= 240
+        // 100.64.0.0/10 (RFC 6598 shared address space / CGNAT)
+        || (octets[0] == 100 && (octets[1] & 0xC0) == 64)
+        // 192.0.0.0/24 (IETF protocol assignments)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        // 198.18.0.0/15 (RFC 2544 benchmarking)
+        || (octets[0] == 198 && (octets[1] & 0xFE) == 18)
+}
+
+fn is_disallowed_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // fe80::/10 link-local
+        || (segs[0] & 0xffc0) == 0xfe80
+        // fc00::/7 unique local addresses (ULA)
+        || (segs[0] & 0xfe00) == 0xfc00
+        // 64:ff9b:1::/48 local-use NAT64 translation prefix (RFC 8215)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+    {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_disallowed_ipv4(v4);
+    }
+    // Deprecated IPv4-compatible IPv6 ::/96
+    if segs[0..6] == [0; 6] {
+        let v4 = std::net::Ipv4Addr::from(((u32::from(segs[6])) << 16) | u32::from(segs[7]));
+        if is_disallowed_ipv4(v4) {
+            return true;
+        }
+    }
+    // 64:ff9b::/96 well-known NAT64 prefix (RFC 6052) embedding an IPv4 address
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4] {
+        let v4 = std::net::Ipv4Addr::from(((u32::from(segs[6])) << 16) | u32::from(segs[7]));
+        return is_disallowed_ipv4(v4);
+    }
+    false
+}
+
+/// Returns whether a Sandbox network endpoint host names a non-public IP literal or local alias.
+pub(super) fn is_disallowed_network_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(&trimmed);
+    let without_zone = unbracketed.split('%').next().unwrap_or(unbracketed);
+    if NON_PUBLIC_HOST_ALIASES.contains(&without_zone) || without_zone.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(v4) = without_zone.parse::<std::net::Ipv4Addr>() {
+        return is_disallowed_ipv4(v4);
+    }
+    if let Ok(v6) = without_zone.parse::<std::net::Ipv6Addr>() {
+        return is_disallowed_ipv6(v6);
+    }
+    false
+}
+
 /// Canonical destination identity for conflict checks, without URL or wildcard authority.
 fn canonical_network_host(host: &str) -> Result<String, &'static str> {
     let host = host.trim().trim_end_matches('.').to_lowercase();
@@ -101,14 +182,19 @@ fn canonical_network_host(host: &str) -> Result<String, &'static str> {
         .host_str()
         .ok_or("sandbox network intent host invalid")?
         .trim_end_matches('.');
-    if let Ok(address) = canonical
+    let normalized = if let Ok(address) = canonical
         .trim_matches(['[', ']'])
         .parse::<std::net::Ipv6Addr>()
         && let Some(mapped) = address.to_ipv4_mapped()
     {
-        return Ok(mapped.to_string());
+        mapped.to_string()
+    } else {
+        canonical.to_string()
+    };
+    if is_disallowed_network_host(&normalized) {
+        return Err("sandbox network intent host not public");
     }
-    Ok(canonical.to_string())
+    Ok(normalized)
 }
 
 /// Refuses mixed parser settings rather than letting native endpoint composition OR them.
@@ -546,14 +632,11 @@ fn parse_native_policy(value: &serde_json::Value) -> Result<SandboxPolicy, &'sta
         if protocol != "rest" {
             return Err("sandbox network policy protocol invalid");
         }
-        let host = text(
+        let host = canonical_network_host(&text(
             endpoint
                 .get("host")
                 .ok_or("sandbox network policy endpoint invalid")?,
-        )?;
-        if host.trim().is_empty() {
-            return Err("sandbox network policy host invalid");
-        }
+        )?)?;
         admit_encoded_slash_setting(
             &mut encoded_slash_settings,
             &host,
@@ -577,6 +660,11 @@ fn parse_native_policy(value: &serde_json::Value) -> Result<SandboxPolicy, &'sta
                     } as i32,
                     rules,
                     allow_encoded_slash: allow_encoded_slash.unwrap_or(false),
+                    // OpenShell 0.1.10 treats exact hostnames without `advisor_proposed = true`
+                    // as exempt from its public-only resolved-address rule (`ExactDeclaredHost`).
+                    // Setting it unconditionally keeps every rendered Sandbox endpoint on
+                    // `DefaultPublicOnly` (supervisor DNS resolution, rejecting internal IPs).
+                    advisor_proposed: true,
                     ..NetworkEndpoint::default()
                 }],
             },
@@ -830,8 +918,8 @@ mod tests {
     fn network_endpoint_rendering_uses_the_admitted_canonical_host() {
         for (canonical, equivalent) in [
             ("api.example.com", "API.EXAMPLE.COM."),
-            ("127.0.0.1", "::ffff:127.0.0.1"),
-            ("[::1]", "0:0:0:0:0:0:0:1"),
+            ("93.184.216.34", "::ffff:93.184.216.34"),
+            ("[2001:db8::1]", "2001:0db8:0:0:0:0:0:1"),
         ] {
             let mut intent = representative_intent();
             intent["additionalNetworkEndpoints"][0]["host"] = json!(canonical);
@@ -852,6 +940,76 @@ mod tests {
                 .unwrap()
                 .push(conflicting);
             assert!(render_sandbox_policy(&intent).is_err());
+        }
+    }
+
+    #[test]
+    fn sandbox_network_endpoint_contract_enforces_public_only_destinations() {
+        let policy =
+            render_sandbox_policy(&representative_intent()).expect("representative intent");
+        assert!(!policy.network_policies.is_empty());
+        for rule in policy.network_policies.values() {
+            for ep in &rule.endpoints {
+                assert!(
+                    ep.advisor_proposed,
+                    "rendered endpoint {} must enforce public-only resolution",
+                    ep.host
+                );
+                assert!(
+                    ep.allowed_ips.is_empty(),
+                    "rendered endpoint {} must not carry explicit allowed_ips",
+                    ep.host
+                );
+            }
+        }
+        for disallowed in [
+            "10.0.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "0.0.0.0",
+            "0.1.2.3",
+            "192.0.0.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "0x7f000001",
+            "2130706433",
+            "0177.0.0.1",
+            "::1",
+            "[::1]",
+            "0:0:0:0:0:0:0:1",
+            "::",
+            "[::]",
+            "fe80::1",
+            "[febf::1]",
+            "fc00::1",
+            "fd12:3456::1",
+            "::ffff:127.0.0.1",
+            "[::ffff:192.168.1.1]",
+            "[::ffff:100.64.0.1]",
+            "64:ff9b::10.0.0.1",
+            "[64:ff9b::192.168.1.1]",
+            "[64:ff9b::100.64.0.1]",
+            "64:ff9b:1::1",
+            "localhost",
+            "LOCALHOST.",
+            "sub.localhost",
+            "host.openshell.internal",
+            "HOST.OPENSHELL.INTERNAL.",
+            "host.containers.internal",
+            "host.docker.internal",
+            "metadata.google.internal",
+        ] {
+            let mut intent = representative_intent();
+            intent["additionalNetworkEndpoints"][0]["host"] = json!(disallowed);
+            assert!(
+                render_sandbox_policy(&intent).is_err(),
+                "render_sandbox_policy must refuse non-public host {disallowed}"
+            );
         }
     }
 

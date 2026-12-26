@@ -33,6 +33,7 @@ fn policy() -> SandboxPolicy {
         tls: NetworkTlsMode::Unspecified as i32,
         enforcement: NetworkEnforcementMode::Enforce as i32,
         access: NetworkAccessPreset::ReadOnly as i32,
+        advisor_proposed: true,
         ..Default::default()
     };
     let rule = NetworkPolicyRule {
@@ -183,7 +184,7 @@ fn provider_policy_digest_is_map_order_independent_and_binds_the_whole_policy() 
 #[test]
 fn provider_policy_missing_or_unsupported_authority_refuses_even_when_equal() {
     // Equal projections must not hide authority that this dormant adapter cannot enforce.
-    let mutations: [fn(&mut SandboxPolicy); 17] = [
+    let mutations: [fn(&mut SandboxPolicy); 20] = [
         |p| {
             p.version = 0;
         },
@@ -215,7 +216,16 @@ fn provider_policy_missing_or_unsupported_authority_refuses_even_when_equal() {
             endpoint(p).websocket_credential_rewrite = true;
         },
         |p| {
-            endpoint(p).advisor_proposed = true;
+            endpoint(p).advisor_proposed = false;
+        },
+        |p| {
+            endpoint(p).allowed_ips = vec!["10.0.0.0/8".into()];
+        },
+        |p| {
+            endpoint(p).host = "host.openshell.internal".into();
+        },
+        |p| {
+            endpoint(p).host = "100.64.0.1".into();
         },
         |p| {
             endpoint(p).credential_signing = "sigv4".into();

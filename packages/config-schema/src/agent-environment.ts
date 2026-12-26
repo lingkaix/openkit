@@ -1842,11 +1842,165 @@ function workerSandboxPathsOverlap(left: string, right: string): boolean {
   );
 }
 
+const NON_PUBLIC_SANDBOX_HOST_ALIASES = new Set([
+  'localhost',
+  'host.openshell.internal',
+  'host.containers.internal',
+  'host.docker.internal',
+  'metadata.google.internal',
+]);
+
+function isDisallowedIpv4Octets(first: number, second: number, third: number): boolean {
+  return (
+    first === 0 ||
+    first === 10 ||
+    first === 127 ||
+    first >= 224 ||
+    (first === 100 && second >= 64 && second <= 127) ||
+    (first === 169 && second === 254) ||
+    (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 0 && third === 0) ||
+    (first === 192 && second === 168) ||
+    (first === 198 && (second === 18 || second === 19))
+  );
+}
+
+function parseIpv4Octets(text: string): [number, number, number, number] | null {
+  const parts = text.split('.');
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) return null;
+    const value = Number(part);
+    if (!Number.isInteger(value) || value < 0 || value > 255) return null;
+    octets.push(value);
+  }
+  return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
+}
+
+function parseIpv6Segments(text: string): number[] | null {
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const parseSide = (side: string, allowIpv4Tail: boolean): number[] | null => {
+    if (side === '') return [];
+    const parts = side.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i]!;
+      if (allowIpv4Tail && i === parts.length - 1 && part.includes('.')) {
+        const octets = parseIpv4Octets(part);
+        if (!octets) return null;
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+        out.push(Number.parseInt(part, 16));
+      }
+    }
+    return out;
+  };
+  const left = parseSide(halves[0]!, halves.length === 1);
+  if (!left) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const right = parseSide(halves[1]!, true);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isDisallowedIpv6Segments(segs: number[]): boolean {
+  const allZeroPrefix6 =
+    segs[0] === 0 &&
+    segs[1] === 0 &&
+    segs[2] === 0 &&
+    segs[3] === 0 &&
+    segs[4] === 0 &&
+    segs[5] === 0;
+  // :: (unspecified) and ::1 (loopback)
+  if (allZeroPrefix6 && segs[6] === 0 && (segs[7] === 0 || segs[7] === 1)) return true;
+  // ff00::/8 multicast, fe80::/10 link-local, fc00::/7 ULA
+  if (
+    (segs[0]! & 0xff00) === 0xff00 ||
+    (segs[0]! & 0xffc0) === 0xfe80 ||
+    (segs[0]! & 0xfe00) === 0xfc00
+  ) {
+    return true;
+  }
+  // 64:ff9b:1::/48 local-use NAT64 translation prefix (RFC 8215)
+  if (segs[0] === 0x0064 && segs[1] === 0xff9b && segs[2] === 0x0001) return true;
+  // ::ffff:0:0/96 IPv4-mapped, ::/96 IPv4-compatible, and 64:ff9b::/96 NAT64 well-known
+  const embedsIpv4 =
+    (segs[0] === 0 &&
+      segs[1] === 0 &&
+      segs[2] === 0 &&
+      segs[3] === 0 &&
+      segs[4] === 0 &&
+      segs[5] === 0xffff) ||
+    allZeroPrefix6 ||
+    (segs[0] === 0x0064 &&
+      segs[1] === 0xff9b &&
+      segs[2] === 0 &&
+      segs[3] === 0 &&
+      segs[4] === 0 &&
+      segs[5] === 0);
+  if (embedsIpv4) {
+    const first = (segs[6]! >> 8) & 0xff;
+    const second = segs[6]! & 0xff;
+    const third = (segs[7]! >> 8) & 0xff;
+    if (isDisallowedIpv4Octets(first, second, third)) return true;
+  }
+  return false;
+}
+
 /**
- * Checks whether a network host is private or local-only for first-slice sandbox access.
+ * Checks whether a network host is non-public or local-only for sandbox access.
  *
- * @param host Hostname or IPv4 address.
- * @returns True when the host should be rejected for user-authored grants.
+ * Enforced at Turn policy admission, new/edited config writes, and NanoHost rendering.
+ *
+ * @param host Hostname or IP literal.
+ * @returns True when the host must not be used for public-only Sandbox network grants.
+ */
+export function isNonPublicWorkerSandboxNetworkHost(host: string): boolean {
+  const trimmed = host.trim().toLowerCase().replace(/\.+$/, '');
+  if (!trimmed) return true;
+  const unbracketed =
+    trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed;
+  const withoutZone = unbracketed.split('%')[0] ?? unbracketed;
+
+  const candidates = new Set<string>([withoutZone]);
+  try {
+    const authority = withoutZone.includes(':') ? `[${withoutZone}]` : withoutZone;
+    const parsedHost = new URL(`https://${authority}`).hostname.toLowerCase().replace(/\.+$/, '');
+    const parsedUnbracketed =
+      parsedHost.startsWith('[') && parsedHost.endsWith(']') ? parsedHost.slice(1, -1) : parsedHost;
+    candidates.add(parsedUnbracketed);
+  } catch {
+    // Non-URL candidate falls through to direct literal/alias checks below.
+  }
+
+  for (const candidate of candidates) {
+    if (NON_PUBLIC_SANDBOX_HOST_ALIASES.has(candidate) || candidate.endsWith('.localhost')) {
+      return true;
+    }
+    const v4 = parseIpv4Octets(candidate);
+    if (v4 && isDisallowedIpv4Octets(v4[0], v4[1], v4[2])) {
+      return true;
+    }
+    if (candidate.includes(':')) {
+      const v6 = parseIpv6Segments(candidate);
+      if (v6 && isDisallowedIpv6Segments(v6)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Retained stored-file check for `WorkerSandboxNetworkGrantSchema` (DA-1).
+ *
+ * Keeps previously readable authored files parseable so existing Agents and Workspaces stay
+ * listed; stricter non-public host enforcement runs at write time, Turn admission, and Host render.
  */
 function isPrivateWorkerSandboxNetworkHost(host: string): boolean {
   const lower = host.trim().toLowerCase();

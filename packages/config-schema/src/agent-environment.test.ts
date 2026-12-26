@@ -12,6 +12,7 @@ import {
   AgentEnvironmentRuntimeCommandSchema,
   AgentEnvironmentRuntimeSchema,
   AgentEnvironmentSupplySchema,
+  isNonPublicWorkerSandboxNetworkHost,
   OPENKIT_WORKER_CONTROL_POST_PATHS,
   RetainedAgentEnvironmentPackageSchema,
   redactAgentEnvironmentPackageSnapshot,
@@ -19,6 +20,7 @@ import {
   WORKER_RUNTIME_PROVENANCE_FEATURE,
   WorkerGovernanceBackendCapabilitiesSchema,
   WorkerSandboxAccessSchema,
+  WorkerSandboxNetworkGrantSchema,
 } from './index.js';
 
 /**
@@ -2628,4 +2630,87 @@ describe('version 1 explicit Codex harness Login schema', () => {
     const server = { ...openshellPackageFixture().supply.mcpServers[0]!, ...patch };
     expect(AgentEnvironmentMcpServerSchema.safeParse(server).success).toBe(false);
   });
+
+  it.each([
+    '10.0.0.1',
+    '127.0.0.1',
+    '169.254.169.254',
+    '172.16.0.1',
+    '192.168.1.1',
+    '100.64.0.1',
+    '100.127.255.254',
+    '0.0.0.0',
+    '0.1.2.3',
+    '192.0.0.1',
+    '198.18.0.1',
+    '224.0.0.1',
+    '255.255.255.255',
+    '0x7f000001',
+    '2130706433',
+    '0177.0.0.1',
+    '::1',
+    '[::1]',
+    '0:0:0:0:0:0:0:1',
+    '::',
+    '[::]',
+    'fe80::1',
+    '[febf::1]',
+    'fe80::1%eth0',
+    'fc00::1',
+    'fd12:3456::1',
+    '::ffff:127.0.0.1',
+    '[::ffff:192.168.1.1]',
+    '[::ffff:100.64.0.1]',
+    '[::ffff:c0a8:101]',
+    '64:ff9b::10.0.0.1',
+    '[64:ff9b::192.168.1.1]',
+    '[64:ff9b::100.64.0.1]',
+    '64:ff9b:1::1',
+    'localhost',
+    'LOCALHOST.',
+    'sub.localhost',
+    'host.openshell.internal',
+    'HOST.OPENSHELL.INTERNAL.',
+    'host.containers.internal',
+    'host.docker.internal',
+    'metadata.google.internal',
+  ])('Sandbox network endpoint contract classifies non-public host %s', (host) => {
+    expect(isNonPublicWorkerSandboxNetworkHost(host)).toBe(true);
+  });
+
+  it.each(['api.github.com', 'registry.npmjs.org', '93.184.216.34'])(
+    'Sandbox network endpoint contract accepts public host %s',
+    (host) => {
+      expect(isNonPublicWorkerSandboxNetworkHost(host)).toBe(false);
+      const result = WorkerSandboxNetworkGrantSchema.safeParse({
+        id: 'grant_check',
+        host,
+        port: 443,
+        protocol: 'rest',
+        binaries: ['/usr/bin/curl'],
+        access: 'read-only',
+        purpose: 'check',
+        scope: 'session',
+      });
+      expect(result.success).toBe(true);
+    }
+  );
+
+  it.each(['100.64.0.1', 'host.openshell.internal', '64:ff9b::10.0.0.1'])(
+    'retained WorkerSandboxNetworkGrantSchema keeps previously readable host %s parseable (DA-1)',
+    (host) => {
+      expect(isNonPublicWorkerSandboxNetworkHost(host)).toBe(true);
+      const result = WorkerSandboxNetworkGrantSchema.safeParse({
+        id: 'grant_retained',
+        host,
+        port: 443,
+        protocol: 'rest',
+        binaries: ['/usr/bin/curl'],
+        access: 'read-only',
+        purpose: 'retained check',
+        scope: 'session',
+      });
+      expect(result.success).toBe(true);
+    }
+  );
 });

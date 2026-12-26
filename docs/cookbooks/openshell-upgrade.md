@@ -10,7 +10,7 @@ Start from an official immutable OpenShell release and record its version, resol
 
 Before classifying a lost reply as a substrate limit, verify `mutationAdmission` in the [transport assumptions](../../apps/nanohost/openshell/transport-assumptions.json) against the candidate protobuf, SDK request builders and server. Exercise a repeated Create and Delete with the same key, a changed payload, a same-name replacement and an expired replay window. Check the returned native ID. Use raw gRPC for keyed admission when the curated client leaves `request_id` empty. Gateway replay alone cannot settle a Volume writer. Run the [Sandbox name and label vectors](../core/retained-format-register.json) before switching versions.
 
-Rebind and review the three source-backed forward, relay, and pairing entries in `apps/nanohost/openshell/transport-assumptions.json` against every candidate commit, even when their values are unchanged. Review queue multiplicity together with frame size and pairing-buffer size per direction; matching source hashes prove identity and staleness only. Keep the smallest Git object closure needed to verify those entries. Do not add protobuf copies, compile probes, RPC inventories, authentication catalogs, upstream history, or a general source review.
+Rebind and review the three source-backed forward, relay, and pairing entries in `apps/nanohost/openshell/transport-assumptions.json` and the Sandbox network endpoint policy clauses in `apps/nanohost/openshell/network-endpoint-assumptions.json` against every candidate commit, even when their values are unchanged. Review queue multiplicity together with frame size and pairing-buffer size per direction, and verify that rendered endpoints with `advisor_proposed = true` still select `AddressAuthorization::DefaultPublicOnly`; matching source hashes prove identity and staleness only. Keep the smallest Git object closure needed to verify those entries. Do not add protobuf copies, compile probes, RPC inventories, authentication catalogs, upstream history, or a general source review.
 
 From the OpenKit repository root, use a complete clean checkout of the candidate's immutable release source. Resolve the tag and root tree, then use `git ls-tree` down each of the three recorded source paths to identify the commit, required directory trees, and file blobs:
 
@@ -77,8 +77,9 @@ The real-stock run must use the candidate's official Gateway and Supervisor with
 - slow consumption and recovery with exact byte comparison and bounded outstanding bytes;
 - all eight inference streams and the complete 2 MiB inference in-flight ceiling held continuously for at least 60 seconds on every session the observation spans while interrupt and heartbeat observations are collected;
 - cancellation during active transfer with prompt capacity release and no replay;
-- bridge loss, predecessor fencing, and successor readiness inside the accepted recovery bound; and
-- the fixed bootstrap monitor and single-file Interactive helper through their success and ambiguous-failure paths.
+- bridge loss, predecessor fencing, and successor readiness inside the accepted recovery bound;
+- the fixed bootstrap monitor and single-file Interactive helper through their success and ambiguous-failure paths; and
+- Sandbox network endpoint contract enforcement: confirm that rendered endpoints carrying `advisor_proposed = true` still select OpenShell's public-only resolved-address rule (`DefaultPublicOnly`) and refuse connections whose resolved address is non-public.
 
 Always run teardown after a live attempt, including collection or caller failure, using the command in the real-use host cookbook.
 
