@@ -3,6 +3,14 @@ import { isDeepStrictEqual } from 'node:util';
 import { LaunchIdSchema, ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import {
+  type EvidenceBundleRow,
+  evidenceBundleFromRow,
+  recordEvidenceBundleInTx,
+} from '../files/evidence-bundle-records.js';
+import { type HistoryWriter, refuseHistoryConflict } from '../history/history-events.js';
+import { historyIntegrityError, readTurnRow, type TurnRow } from '../history/history-records.js';
+import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { publishImmutableFile, readVerifiedFile } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -14,20 +22,12 @@ import {
   type StorageWriteContext,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
-import {
-  type EvidenceBundleRow,
-  evidenceBundleFromRow,
-  recordEvidenceBundleInTx,
-} from '../storage/evidence-bundle-records.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type AgentEnvironmentPackageSnapshotReadRecord,
   admittedPolicyDigest,
 } from './aep-snapshot-worker-ops.js';
-import { type HistoryWriter, refuseHistoryConflict } from './history-events.js';
-import { historyIntegrityError, readTurnRow, type TurnRow } from './history-records.js';
 import { type RuntimeEvidence, recordRuntimeEvidenceInTx } from './runtime-evidence-v1.js';
-import type { WorkspaceHistoryScope } from './work-history.js';
 import { deriveWorkerCheckpointStage } from './worker-checkpoint-stage.js';
 
 /** What Core knows about one file that a Worker writes about its Turn, before it looks at its records. */

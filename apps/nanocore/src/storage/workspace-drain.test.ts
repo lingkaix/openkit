@@ -7,14 +7,13 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import type { AdmittedOperationContext } from '../operation-contract.js';
-import { stopAgent, stopAgentEffects } from '../runtime/agent-stop.js';
-import { agentOperations } from '../runtime/agent-storage.js';
-import { createGate, getGate } from '../runtime/gate.js';
-import { goalOperations } from '../runtime/goal-commands.js';
-import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
-import { turnCommandOperations } from '../runtime/turn-command-operations.js';
-import { getTurn, listTurnItems, workspaceHistory } from '../runtime/work-history.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
+import { goalOperations } from '../goals/goal-commands.js';
+import { stopAgent, stopAgentEffects } from '../history/agent-stop.js';
+import { agentOperations } from '../history/agent-storage.js';
+import { createGate, getGate } from '../history/gate.js';
+import { turnCommandOperations } from '../history/turn-command-operations.js';
+import { getTurn, listTurnItems, workspaceHistory } from '../history/work-history.js';
 import {
   cancelTurn,
   createThread,
@@ -22,12 +21,15 @@ import {
   endTurn,
   recordTurn,
   startWorkerTurn,
-} from '../runtime/work-history-writes.js';
-import { previewCascadeImpact } from '../runtime/work-lineage.js';
+} from '../history/work-history-writes.js';
+import { previewCascadeImpact } from '../history/work-lineage.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
+import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
@@ -39,15 +41,14 @@ import {
   recoverWorkspaceLifecyclesOffMain,
   stopWorkspaceLifecycles,
   unarchiveWorkspaceOffMain,
-} from '../workspace-lifecycle-service.js';
-import { createWorkspaceOperations } from '../workspace-operations.js';
-import { createWorkspaceOffMain } from '../workspace-provisioning.js';
+} from '../workspace/workspace-lifecycle-service.js';
+import { createWorkspaceOperations } from '../workspace/workspace-operations.js';
+import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
   restoreWorkspaceBackupOffMain,
   withWorkspacePublisherGate,
-} from '../workspace-snapshot-service.js';
-import { FileStorageAdmission } from './artifacts/file-admission.js';
+} from '../workspace/workspace-snapshot-service.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { contentMount } from './content-body.js';
 import { controlStoreFor } from './control-store.js';
@@ -63,7 +64,6 @@ import { agentScopeKey } from './lifecycle-bindings-agents.js';
 import { assertLifecycleEffects, declareLifecycleEffects } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 vi.mock('./file-worker-client.js', async (importOriginal) => {

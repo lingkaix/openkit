@@ -13,8 +13,26 @@ import {
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
-import { createNanoHostCalls } from '../auth/nanohost-calls.js';
-import { admitNativeNanoHostTransportConnection } from '../auth/nanohost-transport-admission.js';
+import type { CoreServices } from '../composition/core-module.js';
+import { createHostsModule } from '../composition/hosts.js';
+import { createModules } from '../composition/modules.js';
+import { createNanoHostCalls } from '../hosts/nanohost-calls.js';
+import {
+  mutateNanoHostDesiredObjectsOffMain,
+  readNanoHostDesiredObjectOffMain,
+  readNanoHostDesiredSetOffMain,
+  readNanoHostObjectBlobOffMain,
+  readWorkerImageSettlementOffMain,
+  reconcileNanoHostHandoffOutboxOffMain,
+  recordWorkerImageSettlementOffMain,
+} from '../hosts/nanohost-desired-objects-storage-ops.js';
+import {
+  ControlRuntimeTargetInputSchema,
+  mutateNanoHostRuntimeTargetOffMain,
+  readNanoHostFencingTargetOffMain,
+  readNanoHostRuntimeTargetOffMain,
+} from '../hosts/nanohost-lifecycle.js';
+import { admitNativeNanoHostTransportConnection } from '../hosts/nanohost-transport-admission.js';
 import {
   getNanoHostTransportDeliveryOffMain,
   getNanoHostTransportIdentityOffMain,
@@ -24,26 +42,22 @@ import {
   mutateNanoHostTransportOffMain,
   recordNanoHostTransportAuditOffMain,
   verifyCurrentDeploymentAdminOffMain,
-} from '../auth/nanohost-transport-native.js';
-import transportRevision from '../auth/nanohost-transport-revision.json' with { type: 'json' };
+} from '../hosts/nanohost-transport-native.js';
+import {
+  type AdmittedNanoHostTransportStorage,
+  createTargetPublicationBarrier,
+  transitionAdmittedNanoHostRuntimeTarget,
+} from '../hosts/nanohost-transport-owner.js';
+import transportRevision from '../hosts/nanohost-transport-revision.json' with { type: 'json' };
 import {
   consumeNanoHostPhysicalConnectionAdmission,
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
-} from '../auth/nanohost-transport-session.js';
+} from '../hosts/nanohost-transport-session.js';
 import {
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,
-} from '../auth/nanohost-transport-token.js';
-import type { CoreServices } from '../composition/core-module.js';
-import { createHostsModule } from '../composition/hosts.js';
-import { createModules } from '../composition/modules.js';
-import {
-  ControlRuntimeTargetInputSchema,
-  mutateNanoHostRuntimeTargetOffMain,
-  readNanoHostFencingTargetOffMain,
-  readNanoHostRuntimeTargetOffMain,
-} from '../runtime/nanohost-lifecycle.js';
+} from '../hosts/nanohost-transport-token.js';
 import {
   requireCompatibleWorkerContract,
   WorkerReleaseIncompatibleError,
@@ -59,20 +73,6 @@ import {
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { HOST_BINDING } from './lifecycle-bindings-hosts.js';
 import { applyNativeScopeMigrations, applyServerOwnerJournal } from './migrate.js';
-import {
-  mutateNanoHostDesiredObjectsOffMain,
-  readNanoHostDesiredObjectOffMain,
-  readNanoHostDesiredSetOffMain,
-  readNanoHostObjectBlobOffMain,
-  readWorkerImageSettlementOffMain,
-  reconcileNanoHostHandoffOutboxOffMain,
-  recordWorkerImageSettlementOffMain,
-} from './nanohost-desired-objects-storage-ops.js';
-import {
-  type AdmittedNanoHostTransportStorage,
-  createTargetPublicationBarrier,
-  transitionAdmittedNanoHostRuntimeTarget,
-} from './nanohost-transport-owner.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { fenceHost } from './test-support/fenced-host.js';
 

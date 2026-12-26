@@ -1,12 +1,12 @@
-import { createAppSearchOperation, type SearchSource } from '../app-search.js';
-import { type AttentionSource, createAttentionOperations } from '../attention.js';
-import { createAuditOperations } from '../audit-operations.js';
+import { createMcpOAuth } from '../auth/mcp-oauth.js';
 import { isStartupInProgress } from '../bootstrap/readiness.js';
-import { createCallerOperationImplementations } from '../caller-operation-implementations.js';
-import { readOwnedWorkspace } from '../caller-workspace.js';
-import { createMcpOAuth } from '../mcp-oauth.js';
-import { registerRemoteMcpRoutes } from '../remote-mcp-routes.js';
-import { registerServiceRoutes } from '../service-routes.js';
+import { createAppSearchOperation, type SearchSource } from '../entry/app-search.js';
+import { type AttentionSource, createAttentionOperations } from '../entry/attention.js';
+import { createAuditOperations } from '../entry/audit-operations.js';
+import { createCallerOperationImplementations } from '../entry/caller-operation-implementations.js';
+import { readOwnedWorkspace } from '../entry/caller-workspace.js';
+import { registerRemoteMcpRoutes } from '../entry/remote-mcp-routes.js';
+import { registerServiceRoutes } from '../entry/service-routes.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Entry: health, service metadata, the entry for outside agents, who the caller is, and what waits for a person. */

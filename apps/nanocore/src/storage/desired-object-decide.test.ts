@@ -12,7 +12,7 @@ import {
   type DesiredObjectDecideOutput as Output,
   type DesiredObjectRecordState as Row,
   type DesiredObjectDecisionState as State,
-} from './desired-object-decide.js';
+} from '../hosts/desired-object-decide.js';
 import {
   NanoHostDesiredObjectsRefusal,
   type ParsedStoredOutboxRow,
@@ -21,7 +21,7 @@ import {
   parseStoredSettlementMetaJson,
   type StoredRefusedEvidenceEntry,
   type StoredSettlementMeta,
-} from './nanohost-desired-objects-codecs.js';
+} from '../hosts/nanohost-desired-objects-codecs.js';
 
 // Target-level decide. Handoff, step outcome, and sent revisions are loaded facts.
 // settlement_meta_json does not mirror them. Sync is one apply-sync event.

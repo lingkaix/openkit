@@ -14,7 +14,7 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { resolveSessionDeploymentAdminTokenIdInTx } from '../auth/identity-tx.js';
-import type { AnswerGateInput, GateRecord, RespondGateInput } from '../runtime/gate.js';
+import type { AnswerGateInput, GateRecord, RespondGateInput } from '../history/gate.js';
 import {
   ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,

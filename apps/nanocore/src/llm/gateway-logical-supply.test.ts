@@ -12,11 +12,11 @@ import { type AuthVariables, createAuthMiddleware } from '../auth/middleware.js'
 import { computeBootReadinessSnapshot } from '../bootstrap/readiness.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { createDiagnosticsOperationImplementations } from '../diagnostics/diagnostics-operations.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn } from '../history/work-history-writes.js';
 import { compileServerPolicy, registerLoadedServerPolicy } from '../policy/admitted-document.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn } from '../runtime/work-history-writes.js';
 import {
   WorkerControlGateway,
   WorkerControlGatewayError,

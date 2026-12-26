@@ -1,4 +1,4 @@
-import { waitableCapacityRefusalKind } from './nanohost-object-exchange.js';
+import { waitableCapacityRefusalKind } from '../hosts/nanohost-object-exchange.js';
 import type { WorkerStorageInspector } from './worker-environment-runtime-effects.js';
 import {
   type WorkerStorageBinding,

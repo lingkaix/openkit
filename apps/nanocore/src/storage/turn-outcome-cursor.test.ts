@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { historyReadOperations, isViewerWaitingOnTurnInTx } from '../runtime/history-operations.js';
-import { readViewerTurnOutcomesInTx } from '../runtime/work-lineage.js';
+import { historyReadOperations, isViewerWaitingOnTurnInTx } from '../history/history-operations.js';
+import { readViewerTurnOutcomesInTx } from '../history/work-lineage.js';
 import {
   createStorageOperationRegistry,
   executeRegisteredStorageRead,

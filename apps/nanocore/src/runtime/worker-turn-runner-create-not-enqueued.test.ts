@@ -5,32 +5,32 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { workerInputId } from '../history/turn-command-operations.js';
+import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn, recordTurn } from '../history/work-history-writes.js';
+import { readWorkerImageEnvironmentOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
+import { NanoHostEffectNotEnqueuedError } from '../hosts/nanohost-effect-identity.js';
+import {
+  mutateNanoHostRuntimeTargetOffMain,
+  readNanoHostRuntimeTargetOffMain,
+} from '../hosts/nanohost-lifecycle.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import {
-  listOpenExecutionSandboxesOffMain,
-  listOpenWorkerAttemptsOffMain,
-} from '../storage/execution-turn-storage-ops.js';
-import { readWorkerImageEnvironmentOffMain } from '../storage/nanohost-desired-objects-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { listWorkerStorageBindingsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import { copyRoot, disposeCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { seedWorkers, WORKER_AGENT, type WorkerSeed } from '../test-support/outside-host.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
-import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
 import {
-  mutateNanoHostRuntimeTargetOffMain,
-  readNanoHostRuntimeTargetOffMain,
-} from './nanohost-lifecycle.js';
-import { workerInputId } from './turn-command-operations.js';
-import { getTurnMetadata, workspaceHistory } from './work-history.js';
-import { createThread, createTurn, recordTurn } from './work-history-writes.js';
+  listOpenExecutionSandboxesOffMain,
+  listOpenWorkerAttemptsOffMain,
+} from './execution-turn-storage-ops.js';
 import { createWorkerHarnessBroker } from './worker-harness-broker.js';
 import {
   type WorkerStorageLayout,
   workerStorageLayoutDigest,
 } from './worker-storage-binding-records.js';
+import { listWorkerStorageBindingsOffMain } from './worker-storage-binding-storage-ops.js';
 import { createWorkerTurnRunner } from './worker-turn-runner.js';
 
 const STORE_ID = '0'.repeat(64);

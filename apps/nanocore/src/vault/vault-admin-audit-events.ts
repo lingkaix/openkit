@@ -10,8 +10,8 @@ import {
 import { auditAuthenticationFromActor, resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import type { CoreDb, UserScope, WorkspaceDb } from '../storage/db.js';
-import type { VAULT_ADMIN_ACTIONS } from '../storage/vault-native-codecs.js';
 import type { VaultBackendKind } from './vault-backend.js';
+import type { VAULT_ADMIN_ACTIONS } from './vault-native-codecs.js';
 
 /** Input for recording one server-owned vault admin audit event. */
 export interface RecordVaultAdminAuditEventInput {

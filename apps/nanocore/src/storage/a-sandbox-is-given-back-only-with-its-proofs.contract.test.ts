@@ -2,10 +2,18 @@
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { mutateNanoHostDesiredObjectsOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
 import {
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
-} from '../runtime/nanohost-lifecycle.js';
+} from '../hosts/nanohost-lifecycle.js';
+import {
+  listOpenExecutionSandboxesOffMain,
+  mutateExecutionSandboxLifecycleOffMain,
+  type OpenExecutionSandboxSummary,
+  recordSandboxReleaseHandoffOffMain,
+} from '../runtime/execution-turn-storage-ops.js';
+import { readWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { type Core, disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -19,15 +27,7 @@ import {
 import * as files from '../test-support/worker-files.js';
 import { crash, PATIENCE, restart, type WorkWithFiles } from '../test-support/worker-files.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
-import {
-  listOpenExecutionSandboxesOffMain,
-  mutateExecutionSandboxLifecycleOffMain,
-  type OpenExecutionSandboxSummary,
-  recordSandboxReleaseHandoffOffMain,
-} from './execution-turn-storage-ops.js';
 import { coreDbPath, serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
-import { mutateNanoHostDesiredObjectsOffMain } from './nanohost-desired-objects-storage-ops.js';
-import { readWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 
 /*
  * Core gives the place of a Sandbox back only with two proofs: a record of the files of each Worker in

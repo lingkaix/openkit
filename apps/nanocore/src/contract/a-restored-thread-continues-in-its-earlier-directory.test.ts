@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { EMPTY_DIRECTORY, sameWorkspaceSnapshot } from '../runtime/workspace-collect-wire.js';
+import { EMPTY_DIRECTORY, sameWorkspaceSnapshot } from '../files/workspace-collect-wire.js';
 import { serverStoragePath } from '../storage/fs-layout.js';
 import { type Core, disposeCores, ok, startCore, stopCores } from '../test-support/core-process.js';
 import hostCandidates from '../test-support/host-workspace-candidates.json' with { type: 'json' };

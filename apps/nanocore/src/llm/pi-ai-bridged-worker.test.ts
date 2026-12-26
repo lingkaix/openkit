@@ -15,9 +15,8 @@ import {
 } from '@earendil-works/pi-ai';
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-
-import { admitModelRequest } from '../context/model-request-admission.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
+import { admitModelRequest } from './model-request-admission.js';
 import { GatewayUnsupportedFeatureError, PiAiGatewayClient } from './pi-ai-client.js';
 import { REASONING_ATTRIBUTION_LIMIT, ReasoningAttribution } from './reasoning-attribution.js';
 

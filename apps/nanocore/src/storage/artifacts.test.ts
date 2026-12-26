@@ -6,7 +6,6 @@ import { Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { deriveEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { readArtifactFolder } from '../artifact-folders.js';
 import {
   commitArtifactVersion,
   importArtifact,
@@ -17,11 +16,12 @@ import {
   openArtifactContent,
   readArtifact,
   withUploadedFile,
-} from '../artifacts.js';
-import { openThread } from '../runtime/thread-commands.js';
-import { listThreadItems, workspaceHistory } from '../runtime/work-history.js';
-import { FileStorageAdmission } from './artifacts/file-admission.js';
-import { artifactFilePayloadPath } from './artifacts/file-records.js';
+} from '../files/artifacts.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
+import { artifactFilePayloadPath } from '../files/file-records.js';
+import { readArtifactFolder } from '../history/artifact-folders.js';
+import { openThread } from '../history/thread-commands.js';
+import { listThreadItems, workspaceHistory } from '../history/work-history.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';

@@ -14,44 +14,44 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import { AutomationStore } from '../lib/automation-store.js';
-import { OperationError } from '../operation-error.js';
-import { ControlStoreBusyError } from '../storage/control-store-config.js';
-import { commandInputHash } from '../storage/control-store-input.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import type { CoreDb } from '../storage/db.js';
-import {
-  listOpenExecutionSandboxesOffMain,
-  listOpenWorkerAttemptsOffMain,
-} from '../storage/execution-turn-storage-ops.js';
+import { EMPTY_DIRECTORY } from '../files/workspace-collect-wire.js';
+import { workerInputId } from '../history/turn-command-operations.js';
+import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn, recordTurn } from '../history/work-history-writes.js';
 import {
   mutateNanoHostDesiredObjectsOffMain,
   readNanoHostCapacityProjectionOffMain,
   readNanoHostDesiredSetOffMain,
   readWorkerImageEnvironmentOffMain,
-} from '../storage/nanohost-desired-objects-storage-ops.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { listWorkerStorageBindingsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
-import { copyRoot, disposeCores } from '../test-support/core-process.js';
-import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
-import { seedWorkers, WORKER_AGENT, type WorkerSeed } from '../test-support/outside-host.js';
-import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
-import { runAutomationScanOnce } from './automation-admission.js';
-import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
+} from '../hosts/nanohost-desired-objects-storage-ops.js';
+import { NanoHostEffectNotEnqueuedError } from '../hosts/nanohost-effect-identity.js';
 import {
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
-} from './nanohost-lifecycle.js';
+} from '../hosts/nanohost-lifecycle.js';
 import {
   createNanoHostObjectExchange,
   type NanoHostObjectExchange,
   type NanoHostObjectExchangeError,
   waitableCapacityRefusalKind,
-} from './nanohost-object-exchange.js';
-import { workerInputId } from './turn-command-operations.js';
+} from '../hosts/nanohost-object-exchange.js';
+import { OperationError } from '../operation-error.js';
+import { ControlStoreBusyError } from '../storage/control-store-config.js';
+import { commandInputHash } from '../storage/control-store-input.js';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import type { CoreDb } from '../storage/db.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { copyRoot, disposeCores } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import { seedWorkers, WORKER_AGENT, type WorkerSeed } from '../test-support/outside-host.js';
+import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
+import { runAutomationScanOnce } from './automation-admission.js';
+import { AutomationStore } from './automation-store.js';
+import {
+  listOpenExecutionSandboxesOffMain,
+  listOpenWorkerAttemptsOffMain,
+} from './execution-turn-storage-ops.js';
 import type { TurnStart } from './turn-execution.js';
-import { getTurnMetadata, workspaceHistory } from './work-history.js';
-import { createThread, createTurn, recordTurn } from './work-history-writes.js';
 import {
   createWorkerEnvironmentRuntimeEffects,
   type WorkerEnvironmentRuntimeEffects,
@@ -65,8 +65,8 @@ import {
   type WorkerStorageLayout,
   workerStorageLayoutDigest,
 } from './worker-storage-binding-records.js';
+import { listWorkerStorageBindingsOffMain } from './worker-storage-binding-storage-ops.js';
 import { createWorkerTurnRunner } from './worker-turn-runner.js';
-import { EMPTY_DIRECTORY } from './workspace-collect-wire.js';
 
 const projectionHook = vi.hoisted(() => ({
   projectionCalls: 0,
@@ -74,9 +74,9 @@ const projectionHook = vi.hoisted(() => ({
   beforeProjectionRead: null as null | (() => void),
 }));
 
-vi.mock('../storage/nanohost-desired-objects-storage-ops.js', async (importOriginal) => {
+vi.mock('../hosts/nanohost-desired-objects-storage-ops.js', async (importOriginal) => {
   const actual =
-    await importOriginal<typeof import('../storage/nanohost-desired-objects-storage-ops.js')>();
+    await importOriginal<typeof import('../hosts/nanohost-desired-objects-storage-ops.js')>();
   return {
     ...actual,
     readNanoHostDesiredSetOffMain: async (

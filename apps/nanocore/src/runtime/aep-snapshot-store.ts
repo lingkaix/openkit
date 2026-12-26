@@ -1,9 +1,5 @@
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
-  AgentEnvironmentSnapshotPreparationError,
-  AgentEnvironmentSnapshotReadError,
-} from '../storage/agent-environment-snapshot-errors.js';
-import {
   FileWorkerError,
   fileWorkerFindAepSnapshot,
   fileWorkerListAepSnapshots,
@@ -15,6 +11,10 @@ import type {
   AgentEnvironmentPackageSnapshotReadRecord,
   AgentEnvironmentPackageSnapshotRecord,
 } from './aep-snapshot-worker-ops.js';
+import {
+  AgentEnvironmentSnapshotPreparationError,
+  AgentEnvironmentSnapshotReadError,
+} from './agent-environment-snapshot-errors.js';
 
 export { admittedPolicyDigest } from './aep-snapshot-worker-ops.js';
 export {

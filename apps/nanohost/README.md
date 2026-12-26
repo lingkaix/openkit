@@ -31,7 +31,7 @@ Each directory of `src/` uses only the ones above it in this table. `main.rs` jo
 
 The code calls some parts "dormant": the renewal of provider credentials by OpenShell (`contract/openshell_provider*.rs`). Production does not use them to renew a credential.
 
-NanoHost and NanoCore must come from the same release. Both have the same transport revision in `apps/nanocore/src/auth/nanohost-transport-revision.json`, and a difference ends the connection before any work (`nanohost_protocol_mismatch`).
+NanoHost and NanoCore must come from the same release. Both have the same transport revision in `apps/nanocore/src/hosts/nanohost-transport-revision.json`, and a difference ends the connection before any work (`nanohost_protocol_mismatch`).
 
 ## Install and operate
 

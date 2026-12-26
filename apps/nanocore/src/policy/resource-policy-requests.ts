@@ -20,7 +20,6 @@ import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { applyEdits, modify, parse } from 'jsonc-parser';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
-import { authorizeWorkspace, requireCurrentDeploymentAdmin } from '../auth/operation-authorizer.js';
 import {
   resolveWorkspaceAuthoritySnapshot,
   resolveWorkspaceMembershipSnapshot,
@@ -28,21 +27,22 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
-import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { runApprovedCommand } from '../runtime/approved-commands.js';
+import { runApprovedCommand } from '../history/approved-commands.js';
 import {
   createGate,
   type GateReadCaller,
   getGate,
   type PendingRequestRecord,
   preflightPendingRequest,
-} from '../runtime/gate.js';
-import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import { mayUseThread, policyAuthorFacts } from '../runtime/thread-access.js';
-import { getThreadAudience, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
-import { findSchedulerAdmissionForTurnOffMain } from '../storage/scheduler-storage-ops.js';
+} from '../history/gate.js';
+import { PendingRequestCommandError } from '../history/pending-request-error.js';
+import { mayUseThread, policyAuthorFacts } from '../history/thread-access.js';
+import { getThreadAudience, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { findSchedulerAdmissionForTurnOffMain } from '../runtime/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { authorizeWorkspace, requireCurrentDeploymentAdmin } from './operation-authorizer.js';
 import { EMPTY_POLICY_DOCUMENT } from './statements.js';
 import {
   currentWorkerLineageWorkspaceAuthority,

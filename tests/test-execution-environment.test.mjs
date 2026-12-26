@@ -1026,7 +1026,7 @@ test('NanoHost build and lint cache inputs include the shared transport revision
       Object.keys(task.inputs).some(
         (input) =>
           resolve(repoRoot, 'apps/nanohost', input) ===
-          join(repoRoot, 'apps/nanocore/src/auth/nanohost-transport-revision.json')
+          join(repoRoot, 'apps/nanocore/src/hosts/nanohost-transport-revision.json')
       ),
       `NanoHost ${name} cache omits its embedded transport revision`
     );

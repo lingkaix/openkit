@@ -16,7 +16,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { HostDesiredSetSchema } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
-import transportRevision from '../auth/nanohost-transport-revision.json' with { type: 'json' };
+import transportRevision from '../hosts/nanohost-transport-revision.json' with { type: 'json' };
 import {
   configuredCorePorts,
   disposeCores,

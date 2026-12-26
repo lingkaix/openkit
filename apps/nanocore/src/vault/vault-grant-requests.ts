@@ -24,31 +24,11 @@ import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
-import {
-  type AuthorityDataRoot,
-  authorizeWorkspace,
-  evaluateOwnedUserOperation,
-  isCurrentDeploymentAdministrator,
-  readCurrentWorkspacePolicy,
-  requireCurrentDeploymentAdmin,
-} from '../auth/operation-authorizer.js';
-import { evaluatePolicyKernel, readThreadPolicyFacts } from '../auth/policy-port.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
-import {
-  type AdmittedOperationContext,
-  type OperationImplementations,
-  publicOperationActor,
-} from '../operation-contract.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import {
-  currentWorkerLineageWorkspaceAuthority,
-  selectorForSchedulerAdmission,
-} from '../policy/worker-lineage-authorizer.js';
-import { findAgentEnvironmentPackageSnapshotOffMain } from '../runtime/aep-snapshot-store.js';
-import { runApprovedCommand } from '../runtime/approved-commands.js';
+import { runApprovedCommand } from '../history/approved-commands.js';
 import {
   createGate,
   type GateReadCaller,
@@ -56,23 +36,43 @@ import {
   listGates,
   type PendingRequestRecord,
   preflightPendingRequest,
-} from '../runtime/gate.js';
-import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import { policyAuthorFacts } from '../runtime/thread-access.js';
+} from '../history/gate.js';
+import { PendingRequestCommandError } from '../history/pending-request-error.js';
+import { policyAuthorFacts } from '../history/thread-access.js';
 import {
   getActiveTurn,
   getThread,
   getThreadAudience,
   getTurnMetadata,
   workspaceHistory,
-} from '../runtime/work-history.js';
-import { createTurn, endTurn } from '../runtime/work-history-writes.js';
-import { findAdmissionOfWorkerRequestOffMain } from '../storage/execution-turn-storage-ops.js';
+} from '../history/work-history.js';
+import { createTurn, endTurn } from '../history/work-history-writes.js';
+import {
+  type AdmittedOperationContext,
+  type OperationImplementations,
+  publicOperationActor,
+} from '../operation-contract.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import {
+  type AuthorityDataRoot,
+  authorizeWorkspace,
+  evaluateOwnedUserOperation,
+  isCurrentDeploymentAdministrator,
+  readCurrentWorkspacePolicy,
+  requireCurrentDeploymentAdmin,
+} from '../policy/operation-authorizer.js';
+import { evaluatePolicyKernel, readThreadPolicyFacts } from '../policy/policy-port.js';
+import {
+  currentWorkerLineageWorkspaceAuthority,
+  selectorForSchedulerAdmission,
+} from '../policy/worker-lineage-authorizer.js';
+import { findAgentEnvironmentPackageSnapshotOffMain } from '../runtime/aep-snapshot-store.js';
+import { findAdmissionOfWorkerRequestOffMain } from '../runtime/execution-turn-storage-ops.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import type { VaultReferenceRecord } from '../storage/vault-native-codecs.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { isServerMcpReference } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
+import type { VaultReferenceRecord } from './vault-native-codecs.js';
 import {
   createVaultGrantOffMain,
   findVaultGrantOffMain,

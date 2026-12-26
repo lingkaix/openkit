@@ -20,24 +20,24 @@ import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
 import type { Actor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
-import type { AdmittedOperationContext } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
-import { readMaintenancePriorState, retryInputs } from '../runtime/knowledge-learning-read.js';
-import {
-  KNOWLEDGE_MAINTENANCE,
-  MEMORY_MAINTENANCE,
-  SERVER_KNOWLEDGE_MAINTENANCE,
-} from '../runtime/knowledge-work-operations.js';
-import { readSourcesOpenToEveryMember } from '../runtime/source-lineage-read.js';
+import { MAX_PENDING_TELL_SOURCES } from '../history/retained-work-metadata-v1.js';
+import { readSourcesOpenToEveryMember } from '../history/source-lineage-read.js';
 import {
   type HistoryScope,
   listThreads,
   type WorkspaceHistoryScope,
-} from '../runtime/work-history.js';
+} from '../history/work-history.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { OperationError } from '../operation-error.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { fileWorkerReadVerifiedText } from '../storage/file-worker-client.js';
-import { MAX_PENDING_TELL_SOURCES } from '../storage/retained-work-metadata-v1.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { readMaintenancePriorState, retryInputs } from './knowledge-learning-read.js';
+import {
+  KNOWLEDGE_MAINTENANCE,
+  MEMORY_MAINTENANCE,
+  SERVER_KNOWLEDGE_MAINTENANCE,
+} from './knowledge-work-operations.js';
 import type { NotebookPages } from './notebook-pages.js';
 import { parseScopeKnowledgeSchema } from './okf.js';
 import { loadReadOnly } from './server-knowledge-service.js';

@@ -4,12 +4,12 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createServerMcpOperationImplementations } from '../administration/server-mcp-operations.js';
 import type { Actor } from '../auth/identity.js';
 import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
+import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
 import * as resourceCatalog from '../catalog/resource-catalog.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule } from '../composition/gateway.js';

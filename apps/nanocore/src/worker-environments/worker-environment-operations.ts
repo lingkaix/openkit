@@ -16,18 +16,26 @@ import {
 } from '@openkit/app-api-schemas';
 import { ZodError } from 'zod';
 import type { Actor } from '../auth/identity.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { readNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
+import { type OperationAdmissionOwner, workspaceAuthority } from '../operation-admission.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   isWorkspaceOperationAuthorized,
   requireCurrentDeploymentAdmin,
-} from '../auth/operation-authorizer.js';
-import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { type OperationAdmissionOwner, workspaceAuthority } from '../operation-admission.js';
-import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { readNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
+} from '../policy/operation-authorizer.js';
+import { listWorkspaceSchedulerAdmissionsOffMain } from '../runtime/scheduler-storage-ops.js';
 import type {
   VolumeErasureProof,
   WorkerEnvironmentRuntimeEffects,
 } from '../runtime/worker-environment-runtime-effects.js';
+import {
+  findWorkerStoragePurgeCommitOffMain,
+  listWorkerStorageBindingsOffMain,
+  mutateWorkerStorageBindingOffMain,
+  readWorkerStorageBindingOffMain,
+  selectWorkerStorageBindingOffMain,
+} from '../runtime/worker-storage-binding-storage-ops.js';
 import {
   type WorkerStorageBinding,
   WorkerStorageBindingError,
@@ -40,15 +48,7 @@ import {
   deadlineFromTimeoutMs,
   hasRemainingTime,
 } from '../storage/core-write-time.js';
-import { listWorkspaceSchedulerAdmissionsOffMain } from '../storage/scheduler-storage-ops.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-import {
-  findWorkerStoragePurgeCommitOffMain,
-  listWorkerStorageBindingsOffMain,
-  mutateWorkerStorageBindingOffMain,
-  readWorkerStorageBindingOffMain,
-  selectWorkerStorageBindingOffMain,
-} from '../storage/worker-storage-binding-storage-ops.js';
 import {
   checkWorkerEnvironmentPurgeReceiptOffMain,
   type PurgeResult,

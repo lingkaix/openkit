@@ -3,8 +3,8 @@ import { pendingFor, pendingIn, requestPath } from '../channels/discord-pending.
 import type { createDiscordRestTransport } from '../channels/discord-rest.js';
 import { discordStorage } from '../channels/discord-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
+import { type GateRecord, watchPendingRequests } from '../history/gate.js';
 import { OperationError } from '../operation-error.js';
-import { type GateRecord, watchPendingRequests } from '../runtime/gate.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets, coreTarget } from '../storage/workspace-target.js';

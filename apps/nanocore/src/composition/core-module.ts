@@ -1,12 +1,17 @@
 import type { BootReadinessSnapshot, JsonOperationId, OperationId } from '@openkit/app-api-schemas';
 import type { Hono, MiddlewareHandler } from 'hono';
-import type { SearchSource } from '../app-search.js';
-import type { AttentionSource } from '../attention.js';
 import type { AuthVariables } from '../auth/middleware.js';
 import type { CoreListenerSnapshot } from '../bootstrap/listeners.js';
 import type { CoreMode } from '../config/mode.js';
 import type { createRuntimeConfigManager, RuntimeConfigManager } from '../config/runtime-config.js';
 import type { readReleaseIdentity } from '../diagnostics/release-identity.js';
+import type { SearchSource } from '../entry/app-search.js';
+import type { AttentionSource } from '../entry/attention.js';
+import type { FileStorageAdmission } from '../files/file-admission.js';
+import type {
+  CommandIntentCheck,
+  CommandIntentChecks,
+} from '../history/pending-request-operations.js';
 import type {
   AdmissionReaders,
   OperationAdmissionOwner,
@@ -15,9 +20,7 @@ import type {
 import type { OperationImplementations } from '../operation-contract.js';
 import type { EntryPort } from '../operation-invocation.js';
 import type { FileBodyHandler } from '../operation-json-routes.js';
-import type { CommandIntentCheck, CommandIntentChecks } from '../pending-request-operations.js';
 import type { WaitingResults } from '../runtime/turn-execution.js';
-import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 
 /**

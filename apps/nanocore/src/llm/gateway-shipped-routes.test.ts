@@ -20,14 +20,14 @@ import {
 } from '../capability/gateway-storage.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { createDiagnosticsOperationImplementations } from '../diagnostics/diagnostics-operations.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn } from '../history/work-history-writes.js';
 import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-provider.js';
 import { prepareInternalAgentContext } from '../internal-agents/rolling-context.js';
 import { compileServerPolicy, registerLoadedServerPolicy } from '../policy/admitted-document.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import { resolveProviderProfileToLLMConfig } from '../providers/llm-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn } from '../runtime/work-history-writes.js';
 import { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
 import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';

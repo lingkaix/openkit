@@ -1,9 +1,9 @@
 import { join } from 'node:path';
 import { compareCodeUnits } from '@openkit/protocol';
 import { readKeptPresentation } from '../generative-ui/presentations.js';
-import { openAppDbReadOnly } from '../storage/app-db.js';
 import { LIGHT_APP_DB_BASENAME } from '../storage/migrate.js';
 import { projected, type WorkspaceCopy, type WorkspaceRecords } from '../storage/workspace-copy.js';
+import { openAppDbReadOnly } from './app-db.js';
 import {
   type AppMetadataRow,
   METADATA_SQL,

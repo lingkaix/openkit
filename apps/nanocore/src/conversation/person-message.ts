@@ -1,15 +1,15 @@
 import type { SubmitConversationRequest } from '@openkit/app-api-schemas';
 import type { ActorRef, DelegatedBy, Item, Thread, Turn } from '@openkit/protocol';
-import { openArtifactContent, readArtifact } from '../artifacts.js';
 import type { Actor } from '../auth/identity.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
+import { openArtifactContent, readArtifact } from '../files/artifacts.js';
+import type { ConversationMessage } from '../history/conversation-turns.js';
+import { openTurnFile } from '../history/turn-files.js';
+import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { type AssistantRun, assistantResultItem } from '../internal-agents/assistant-turn.js';
 import { OperationError } from '../operation-error.js';
-import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
-import type { ConversationMessage } from '../runtime/conversation-turns.js';
-import { openTurnFile } from '../runtime/turn-files.js';
-import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
+import { QUICK_CHAT_AGENT_ID } from './quick-chat-agent.js';
 
 /*
  * One message of a person: what a receiver stores of it, the words that a receiver reads, and what

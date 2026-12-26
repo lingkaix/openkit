@@ -31,9 +31,36 @@ import type { HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import {
-  type AutomationStore,
-  verifyAutomationQueueEntryForDispatch,
-} from '../lib/automation-store.js';
+  createWorkerFiles,
+  FILES_LOST,
+  type FilesSettlement,
+} from '../files/workspace-collection.js';
+import type { TurnEnding } from '../history/history-turns.js';
+import { getTurn, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
+import { endTurn, startWorkerTurn } from '../history/work-history-writes.js';
+import { settleHostFencesOffMain } from '../hosts/host-fence-storage.js';
+import {
+  type NanoHostCapacityProjection,
+  readNanoHostCapacityProjectionOffMain,
+  readWorkerImageEnvironmentOffMain,
+  withdrawClosedSandboxDesiredObjectsOffMain,
+} from '../hosts/nanohost-desired-objects-storage-ops.js';
+import {
+  createNanoHostEffectRequest,
+  deriveNanoHostSandboxDeleteRequestId,
+  NANOHOST_SANDBOX_DELETE_OPERATION,
+  NanoHostEffectNotEnqueuedError,
+} from '../hosts/nanohost-effect-identity.js';
+import {
+  NanoHostObjectExchangeError,
+  waitableCapacityRefusalKind,
+} from '../hosts/nanohost-object-exchange.js';
+import {
+  createTurnSandbox,
+  deriveTurnSandboxCreate,
+  executeTurnSandboxObject,
+} from '../hosts/nanohost-sandbox-objects.js';
+import { executeTurnTransferObject } from '../hosts/nanohost-transfer-objects.js';
 import { OperationError } from '../operation-error.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import { commandInputHash } from '../storage/control-store-input.js';
@@ -44,44 +71,8 @@ import {
   remainingTimeMs,
   scheduleMonotonicTimer,
 } from '../storage/core-write-time.js';
-import {
-  type CollectedWorker,
-  claimWorkerTurnOffMain,
-  isBusyRefusalAttemptRow,
-  listOpenExecutionSandboxesOffMain,
-  listOpenWorkerAttemptsOffMain,
-  listUnfinishedWorkerTurnsOffMain,
-  listUnsettledStoppedSandboxesOffMain,
-  MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS,
-  mutateExecutionSandboxLifecycleOffMain,
-  type OpenExecutionSandboxMember,
-  type OpenExecutionSandboxSummary,
-  openSandboxLaunchesOf,
-  readEffectiveLaunchOffMain,
-  readSandboxTokenFenceOffMain,
-  updateWorkerAttemptOffMain,
-  type WorkerTurnClaim,
-  type WorkerTurnClaimResult,
-} from '../storage/execution-turn-storage-ops.js';
-import {
-  type NanoHostCapacityProjection,
-  readNanoHostCapacityProjectionOffMain,
-  readWorkerImageEnvironmentOffMain,
-  withdrawClosedSandboxDesiredObjectsOffMain,
-} from '../storage/nanohost-desired-objects-storage-ops.js';
-import {
-  findSchedulerAdmissionForOccurrenceOffMain,
-  findSchedulerAdmissionForStartOffMain,
-  WAITING_TURN_LIMIT,
-} from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { refusalOf, type StorageRefusal, untilStored } from '../storage/until-stored.js';
-import { mutateWorkerBackendSessionOffMain } from '../storage/worker-backend-session-storage-ops.js';
-import {
-  beginWorkerCheckpointOffMain,
-  bindWorkerCheckpointOffMain,
-  recordTakenContextOffMain,
-} from '../storage/worker-checkpoint-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type LifecycleOutcome,
@@ -90,6 +81,8 @@ import {
   startTurnQueueWaitTelemetry,
   withLifecycleStageTelemetry,
 } from '../telemetry.js';
+import { readWorkerInput, submittedInput, type WorkerInput } from '../turns/turn-commands.js';
+import type { SteerResult } from '../turns/turn-steer-operations.js';
 import { VaultChangeUnknownError } from '../vault/vault-backend.js';
 import type {
   PendingStopWishMark,
@@ -110,25 +103,27 @@ import {
   findAgentEnvironmentPackageSnapshotOffMain,
   recordAgentEnvironmentPackageSnapshotOffMain,
 } from './aep-snapshot-store.js';
-import type { TurnEnding } from './history-turns.js';
-import { settleHostFencesOffMain } from './host-fence-storage.js';
+import { type AutomationStore, verifyAutomationQueueEntryForDispatch } from './automation-store.js';
+import {
+  type CollectedWorker,
+  claimWorkerTurnOffMain,
+  isBusyRefusalAttemptRow,
+  listOpenExecutionSandboxesOffMain,
+  listOpenWorkerAttemptsOffMain,
+  listUnfinishedWorkerTurnsOffMain,
+  listUnsettledStoppedSandboxesOffMain,
+  MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS,
+  mutateExecutionSandboxLifecycleOffMain,
+  type OpenExecutionSandboxMember,
+  type OpenExecutionSandboxSummary,
+  openSandboxLaunchesOf,
+  readEffectiveLaunchOffMain,
+  readSandboxTokenFenceOffMain,
+  updateWorkerAttemptOffMain,
+  type WorkerTurnClaim,
+  type WorkerTurnClaimResult,
+} from './execution-turn-storage-ops.js';
 import { checkLaunchPermission, type LaunchRefusal } from './launch-permission.js';
-import {
-  createNanoHostEffectRequest,
-  deriveNanoHostSandboxDeleteRequestId,
-  NANOHOST_SANDBOX_DELETE_OPERATION,
-  NanoHostEffectNotEnqueuedError,
-} from './nanohost-effect-identity.js';
-import {
-  NanoHostObjectExchangeError,
-  waitableCapacityRefusalKind,
-} from './nanohost-object-exchange.js';
-import {
-  createTurnSandbox,
-  deriveTurnSandboxCreate,
-  executeTurnSandboxObject,
-} from './nanohost-sandbox-objects.js';
-import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
 import { createReportedTurns } from './reported-turns.js';
 import {
   computeSandboxCompatibilityKeyV2,
@@ -141,9 +136,13 @@ import {
   SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
   SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE,
 } from './sandbox-sharing-admission.js';
+import {
+  findSchedulerAdmissionForOccurrenceOffMain,
+  findSchedulerAdmissionForStartOffMain,
+  WAITING_TURN_LIMIT,
+} from './scheduler-storage-ops.js';
 import type { ReadToolGrant } from './team-tools.js';
 import type { ToolGrants } from './tool-definition-review.js';
-import { readWorkerInput, submittedInput, type WorkerInput } from './turn-commands.js';
 import {
   type AdmittedTurn,
   STEER_REFUSALS,
@@ -156,9 +155,7 @@ import {
   type WaitingResults,
 } from './turn-execution.js';
 import { concludeInstruction, holdInstruction } from './turn-steer-obligations.js';
-import type { SteerResult } from './turn-steer-operations.js';
-import { getTurn, getTurnMetadata, workspaceHistory } from './work-history.js';
-import { endTurn, startWorkerTurn } from './work-history-writes.js';
+import { mutateWorkerBackendSessionOffMain } from './worker-backend-session-storage-ops.js';
 import {
   createWorkerCheckValueReader,
   keepWorkerCheckValues,
@@ -166,6 +163,11 @@ import {
   type WorkerCheckValues,
   withNewSecret,
 } from './worker-check-values.js';
+import {
+  beginWorkerCheckpointOffMain,
+  bindWorkerCheckpointOffMain,
+  recordTakenContextOffMain,
+} from './worker-checkpoint-storage-ops.js';
 import {
   type ContextFile,
   inWorkspace,
@@ -232,7 +234,6 @@ import {
   selectWorkerPlace,
   type WorkerWorkPlace,
 } from './worker-work-place.js';
-import { createWorkerFiles, FILES_LOST, type FilesSettlement } from './workspace-collection.js';
 
 function createDeferred<T>(): {
   readonly promise: Promise<T>;
