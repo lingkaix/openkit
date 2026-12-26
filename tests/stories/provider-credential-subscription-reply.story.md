@@ -16,7 +16,9 @@ requires_real_codex: false
 anchors:
   - A-VLT-2
   - A-VLT-7
-  - unresolved:docs/core/mediation.md
+  - A-MED-38
+  - A-MED-39
+  - A-WRK-26
 ---
 
 ## Intent
