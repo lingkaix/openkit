@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { type ProgramServices, programRequest } from './program-endpoint.js';
 import { startProgram } from './program-process.js';
@@ -87,7 +88,8 @@ export class OfficialPrograms {
         drain = setTimeout(() => child.stopNow(), 10_000);
       }
       if (parsed.method === 'initialize' && 'result' in reply) {
-        if (source() !== owner || !permitted()) return child.stopNow();
+        // Saving a different connection also reconstructs this object. Compare only this launch's data.
+        if (!isDeepStrictEqual(source(), owner) || !permitted()) return child.stopNow();
         if (
           !child.write({
             ...reply,
