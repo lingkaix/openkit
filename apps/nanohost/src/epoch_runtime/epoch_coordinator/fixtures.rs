@@ -613,6 +613,7 @@ impl EpochCoordinator {
             &self.runtime,
             &self.client,
             &self.image_backend,
+            &mut [],
             deadline,
         )?;
         if install {

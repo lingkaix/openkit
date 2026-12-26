@@ -70,8 +70,7 @@ async function command(name, executable, args, options = {}) {
   return result.stdout;
 }
 
-/** Observe the filesystems the running NanoHost sees, including their available bytes. */
-async function observeEpochMounts() {
+async function nanoHostPid() {
   const pid = (
     await command('nanohost-main-pid', 'systemctl', [
       'show',
@@ -81,6 +80,12 @@ async function observeEpochMounts() {
     ])
   ).trim();
   assert.match(pid, /^[1-9]\d*$/, 'NanoHost must be running for mount evidence');
+  return pid;
+}
+
+/** Observe the filesystems the running NanoHost sees, including their available bytes. */
+async function observeEpochMounts() {
+  const pid = await nanoHostPid();
   await command('nanohost-epoch-mounts', 'nsenter', [
     '--target',
     pid,
@@ -92,6 +97,74 @@ async function observeEpochMounts() {
     '/run/openkit/nanohost',
     '/var/lib/openkit/nanohost',
   ]);
+}
+
+/** Only the service and its children see the loopback mapping, starting with the next Epoch. */
+async function refuseStartRegistry() {
+  const release = JSON.parse(await fs.readFile('apps/nanohost/openshell/release.json', 'utf8'));
+  const pins = [release.supervisor, release.sandboxRuntime].map((image) => {
+    const digest = image.platformDigests[`linux/${process.env.ARCHITECTURE}`];
+    return { name: `${image.repository}:${release.version}@${digest}`, digest };
+  });
+  const registry = release.supervisor.repository.split('/')[0];
+  assert.ok(pins.every(({ name }) => name.startsWith(`${registry}/`)));
+  const hosts = path.join(root, 'offline-hosts');
+  await fs.writeFile(hosts, `127.0.0.1 localhost ${registry}\n::1 localhost\n`, { flag: 'wx' });
+  await fs.appendFile(
+    '/etc/systemd/system/openkit-nanohost.service.d/golden-path.conf',
+    `BindReadOnlyPaths=${hosts}:/etc/hosts\n`
+  );
+  await command('offline-reload', 'systemctl', ['daemon-reload']);
+  return { pins, registry };
+}
+
+function requireRegistryRefusal({ exitCode, stderr }) {
+  assert.equal(exitCode, 7, 'The registry connection must fail');
+  assert.match(stderr, /Trying 127\.0\.0\.1:443/);
+  assert.match(stderr, /Connection refused/);
+}
+
+/** Prove the refusal where dockerd runs and inspect the same names the Gateway uses. */
+async function checkOfflineStart({ pins, registry }) {
+  const run = `/proc/${await nanoHostPid()}/root/run/openkit/nanohost`;
+  const epochs = (await fs.readdir(run)).filter((name) => name.startsWith('epoch-'));
+  assert.equal(epochs.length, 1, 'One fresh private Docker is required');
+  const epoch = path.join(run, epochs[0]);
+  const pid = (await fs.readFile(path.join(epoch, 'dockerd.pid'), 'utf8')).trim();
+  assert.match(pid, /^[1-9]\d*$/);
+  assert.equal(await fs.readlink(`/proc/${pid}/exe`), '/usr/bin/dockerd');
+  const probe = await execute(
+    'nsenter',
+    [
+      '--target',
+      pid,
+      '--mount',
+      '--net',
+      '--',
+      'curl',
+      '--noproxy',
+      '*',
+      '-sv',
+      '--max-time',
+      '5',
+      `https://${registry}/v2/`,
+    ],
+    { timeout: 10_000 }
+  );
+  requireRegistryRefusal(probe);
+  for (const { name, digest } of pins) {
+    const actual = await command(`offline-pin-${digest.slice(7, 19)}`, 'docker', [
+      '--host',
+      `unix://${epoch}/docker.sock`,
+      'image',
+      'inspect',
+      '--format',
+      '{{.Descriptor.digest}}',
+      name,
+    ]);
+    assert.equal(actual.trim(), digest, `Private Docker must resolve ${name}`);
+  }
+  console.log('The private registry connection was refused and both OpenShell pins resolved');
 }
 
 /** Retry transient release-host failures (5xx, 429, network, abort) over up to 87s; every other status fails at once (#988). */
@@ -660,8 +733,10 @@ async function install(providerPort) {
     ]);
     process.env.WORKER_DIGEST = digest;
   }
+  const started = Date.now();
   await command('host-start', 'systemctl', ['start', 'openkit-nanohost.service']);
   await readiness();
+  console.log(`First NanoHost start took ${Date.now() - started} ms`);
 }
 
 /** Wait for App boot without treating an unavailable boot response as product success. */
@@ -1185,8 +1260,11 @@ async function run() {
     await command('host-stop', 'systemctl', ['stop', 'openkit-nanohost.service']);
     await command('app-restart', 'docker', ['restart', 'golden-path-app']);
     await health();
+    // Published bundles can pin a different OpenShell release from this checkout.
+    const offline = process.env.IMAGES === 'build' ? await refuseStartRegistry() : null;
     await command('host-restart', 'systemctl', ['start', 'openkit-nanohost.service']);
     await readiness();
+    if (offline) await checkOfflineStart(offline);
     await turn('second-turn', 'GOLDEN SECOND OK');
     await lostTurn('core-loss', /^Core restarted while the Worker was running/, async () => {
       await command('app-kill', 'docker', ['kill', '--signal', 'KILL', 'golden-path-app']);
@@ -1728,6 +1806,10 @@ async function checkPreparationObservation() {
 
 /** Admit the actual public-record oracle against stable non-product targets. */
 async function selfCheck() {
+  const refused = { exitCode: 7, stderr: 'Trying 127.0.0.1:443... Connection refused' };
+  requireRegistryRefusal(refused);
+  assert.throws(() => requireRegistryRefusal({ ...refused, exitCode: 0 }));
+  assert.throws(() => requireRegistryRefusal({ ...refused, stderr: 'Connection refused' }));
   const realFetch = globalThis.fetch;
   const oldSelector = selector;
   const oldBearer = bearer;

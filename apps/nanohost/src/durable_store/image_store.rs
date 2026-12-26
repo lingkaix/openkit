@@ -499,7 +499,7 @@ impl ImageStore {
             Err(StoreError::InvalidMetadata) => {}
             Err(error) => return Err(error),
         }
-        if self.recover_retained_locked(digest, lineage.clone(), acquired_at)? {
+        if self.recover_retained_locked(digest, lineage.clone(), acquired_at, None)? {
             return Ok(());
         }
         let capacity = self.capacity_locked()?;
@@ -535,7 +535,7 @@ impl ImageStore {
             let _ = sync_dir(&self.content_root);
             return Err(StoreError::DigestMismatch);
         }
-        self.publish_staged_locked(digest, &mut staged, lineage, acquired_at)
+        self.publish_staged_locked(digest, &mut staged, lineage, acquired_at, None)
     }
 
     /// Streams one verified OCI archive directly into the staged store file under the root lock,
@@ -552,26 +552,42 @@ impl ImageStore {
     where
         F: FnOnce(&mut PacedFileWriter<'_>) -> Result<u64, StoreError>,
     {
+        self.admit_archive(
+            digest,
+            lineage,
+            acquired_at,
+            Some(expected_size),
+            None,
+            |writer, _| write_archive(writer),
+        )
+    }
+
+    /// A Docker export has no declared tar length. Limit the stream to the space
+    /// left under the same lock that covers staging, verification and publication.
+    pub(crate) fn admit_archive(
+        &self,
+        digest: &str,
+        lineage: StoreLineage,
+        acquired_at: u64,
+        expected_size: Option<u64>,
+        deadline: Option<Instant>,
+        write_archive: impl FnOnce(&mut PacedFileWriter<'_>, u64) -> Result<u64, StoreError>,
+    ) -> Result<(), StoreError> {
         validate_digest(digest)?;
-        if expected_size == 0 || expected_size > crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES
-        {
+        let max = crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES;
+        if expected_size.is_some_and(|size| size == 0 || size > max) {
             return Err(StoreError::DigestMismatch);
         }
         let _lock = self.try_lock()?;
-        match self.open_verified_locked(digest, None) {
+        match self.open_or_recover_locked(digest, lineage.clone(), acquired_at, deadline) {
             Ok(_) => return Ok(()),
-            Err(StoreError::Missing | StoreError::Corrupt | StoreError::InvalidMetadata) => {}
+            Err(StoreError::Missing | StoreError::Corrupt) => {}
             Err(error) => return Err(error),
         }
-        if self.recover_retained_locked(digest, lineage.clone(), acquired_at)? {
-            return Ok(());
-        }
-        let capacity = self.capacity_locked()?;
-        let used = self.physical_usage_locked()?;
-        let projected = used
-            .checked_add(expected_size)
-            .ok_or(StoreError::Capacity)?;
-        if projected > capacity {
+        let available = self
+            .capacity_locked()?
+            .saturating_sub(self.physical_usage_locked()?);
+        if available == 0 || expected_size.is_some_and(|size| size > available) {
             return Err(StoreError::Capacity);
         }
         let stem = digest_stem(digest)?;
@@ -579,7 +595,7 @@ impl ImageStore {
         let mut staged = open_new_private(&staged_path)?;
         let written = {
             let mut paced = PacedFileWriter::new(&mut staged);
-            match write_archive(&mut paced) {
+            match write_archive(&mut paced, available.min(max)) {
                 Ok(written) => {
                     paced.finish();
                     written
@@ -591,12 +607,13 @@ impl ImageStore {
                 }
             }
         };
-        if written != expected_size || staged.metadata()?.len() != expected_size {
+        if expected_size.is_some_and(|size| size != written) || staged.metadata()?.len() != written
+        {
             let _ = fs::remove_file(&staged_path);
             let _ = sync_dir(&self.content_root);
             return Err(StoreError::DigestMismatch);
         }
-        self.publish_staged_locked(digest, &mut staged, lineage, acquired_at)
+        self.publish_staged_locked(digest, &mut staged, lineage, acquired_at, deadline)
     }
 
     /// Admits a local manifest or selected index child through the existing staged-content owner.
@@ -646,7 +663,7 @@ impl ImageStore {
             Err(error) => return Err(error.into()),
         }
         let lineage = StoreLineage::LocalArchive(digest.clone());
-        if self.recover_retained_locked(&digest, lineage.clone(), acquired_at)? {
+        if self.recover_retained_locked(&digest, lineage.clone(), acquired_at, None)? {
             return Ok(digest);
         }
         let size = import_projection_size(&digest, &manifest, &descriptor_sizes)?;
@@ -686,7 +703,7 @@ impl ImageStore {
             let _ = sync_dir(&self.content_root);
             return Err(StoreError::DigestMismatch.into());
         }
-        self.publish_staged_locked(&digest, &mut staged, lineage, acquired_at)?;
+        self.publish_staged_locked(&digest, &mut staged, lineage, acquired_at, None)?;
         Ok(digest)
     }
 
@@ -697,13 +714,14 @@ impl ImageStore {
         staged: &mut File,
         lineage: StoreLineage,
         acquired_at: u64,
+        deadline: Option<Instant>,
     ) -> Result<(), StoreError> {
         let staged_path = self
             .content_root
             .join(format!("{}.content.tmp", digest_stem(digest)?));
         staged.sync_all()?;
         staged.seek(SeekFrom::Start(0))?;
-        if let Err(error) = super::oci_archive::verify_oci_archive(staged, Some(digest)) {
+        if let Err(error) = verify_content(staged, digest, deadline) {
             return self.handle_staged_archive_failure(&staged_path, error);
         }
         if self.physical_usage_locked()? > self.capacity_locked()? {
@@ -743,6 +761,44 @@ impl ImageStore {
         result
     }
 
+    /// Recover an interrupted export under the same lock, keeping the verified
+    /// file open for Docker even if an administrator subsequently removes the pin.
+    pub(crate) fn read_start_image(
+        &self,
+        digest: &str,
+        lineage: StoreLineage,
+        acquired_at: u64,
+        deadline: Instant,
+    ) -> Result<File, StoreError> {
+        validate_digest(digest)?;
+        let _lock = self.try_lock()?;
+        self.open_or_recover_locked(digest, lineage, acquired_at, Some(deadline))
+    }
+
+    /// Choose recovery before hashing. Recovery itself verifies the selected archive.
+    fn open_or_recover_locked(
+        &self,
+        digest: &str,
+        lineage: StoreLineage,
+        acquired_at: u64,
+        deadline: Option<Instant>,
+    ) -> Result<File, StoreError> {
+        match self.open_indexed_locked(digest) {
+            Ok((content, true)) => {
+                let bound = deadline.map(crate::exec_core::ExecDeadline::from_std_deadline);
+                self.verify_opened_locked(digest, content, bound.as_ref())
+            }
+            Ok((_, false)) | Err(StoreError::InvalidMetadata) => {
+                if self.recover_retained_locked(digest, lineage, acquired_at, deadline)? {
+                    open_regular_nofollow(&self.content_path_checked(digest)?)
+                } else {
+                    Err(StoreError::Corrupt)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Finishes the content that an interrupted admission left, when all of it is there.
     ///
     /// Returns whether the store holds the image now. Incomplete content is removed.
@@ -758,7 +814,7 @@ impl ImageStore {
     ) -> Result<bool, StoreError> {
         validate_digest(digest)?;
         let _lock = self.try_lock()?;
-        self.recover_retained_locked(digest, lineage, acquired_at)
+        self.recover_retained_locked(digest, lineage, acquired_at, None)
     }
 
     /// Opens and re-verifies one retained archive bounded by `ExecCtx` (D5).
@@ -860,6 +916,16 @@ impl ImageStore {
         digest: &str,
         deadline: Option<&crate::exec_core::ExecDeadline>,
     ) -> Result<File, StoreError> {
+        let (content, complete) = self.open_indexed_locked(digest)?;
+        let content = self.verify_opened_locked(digest, content, deadline)?;
+        if !complete {
+            return Err(StoreError::InvalidMetadata);
+        }
+        Ok(content)
+    }
+
+    /// Return the file and whether publication completed, without trusting its bytes.
+    fn open_indexed_locked(&self, digest: &str) -> Result<(File, bool), StoreError> {
         let content_path = self.content_path_checked(digest)?;
         let index_path = self.index_path(digest)?;
         let staged_path = self
@@ -887,11 +953,21 @@ impl ImageStore {
             Err(StoreEntryReadError::Malformed) => return Err(StoreError::InvalidMetadata),
             Err(StoreEntryReadError::Unavailable(error)) => return Err(error),
         };
-        let mut content = open_regular_nofollow(&content_path)?;
+        let content = open_regular_nofollow(&content_path)?;
         let size = content.metadata()?.len();
         if entry.digest != digest {
             return Err(StoreError::InvalidMetadata);
         }
+        let complete = entry.size == size && !path_exists_nofollow(&staged_index_path)?;
+        Ok((content, complete))
+    }
+
+    fn verify_opened_locked(
+        &self,
+        digest: &str,
+        mut content: File,
+        deadline: Option<&crate::exec_core::ExecDeadline>,
+    ) -> Result<File, StoreError> {
         let verification = match deadline {
             Some(deadline) => super::oci_archive::verify_oci_archive_with_deadline(
                 &mut content,
@@ -904,12 +980,6 @@ impl ImageStore {
             drop(content);
             return self.handle_archive_failure(digest, error);
         }
-        if entry.size != size {
-            return Err(StoreError::InvalidMetadata);
-        }
-        if path_exists_nofollow(&staged_index_path)? {
-            return Err(StoreError::InvalidMetadata);
-        }
         content.seek(SeekFrom::Start(0))?;
         Ok(content)
     }
@@ -919,12 +989,13 @@ impl ImageStore {
         digest: &str,
         lineage: StoreLineage,
         acquired_at: u64,
+        deadline: Option<Instant>,
     ) -> Result<bool, StoreError> {
         let stem = digest_stem(digest)?;
         let final_path = self.content_root.join(stem);
         let staged_path = self.content_root.join(format!("{stem}.content.tmp"));
-        let final_state = inspect_retained_content(&final_path, digest)?;
-        let staged_state = inspect_retained_content(&staged_path, digest)?;
+        let final_state = inspect_retained_content(&final_path, digest, deadline)?;
+        let staged_state = inspect_retained_content(&staged_path, digest, deadline)?;
         let (selected_size, selected_is_staged) = match (final_state, staged_state) {
             (RetainedContentState::Valid(size), _) => (size, false),
             (_, RetainedContentState::Valid(size)) => (size, true),
@@ -1235,12 +1306,30 @@ fn read_entry_file(path: &Path) -> Result<StoreEntry, StoreEntryReadError> {
     StoreEntry::decode(&contents).map_err(|_| StoreEntryReadError::Malformed)
 }
 
-fn inspect_retained_content(path: &Path, digest: &str) -> Result<RetainedContentState, StoreError> {
+fn verify_content(
+    file: &mut File,
+    digest: &str,
+    deadline: Option<Instant>,
+) -> Result<(), AcquisitionError> {
+    match deadline {
+        Some(deadline) => {
+            super::oci_archive::verify_oci_archive_before(file, Some(digest), deadline)
+        }
+        None => super::oci_archive::verify_oci_archive(file, Some(digest)),
+    }
+    .map(|_| ())
+}
+
+fn inspect_retained_content(
+    path: &Path,
+    digest: &str,
+    deadline: Option<Instant>,
+) -> Result<RetainedContentState, StoreError> {
     if !path_exists_nofollow(path)? {
         return Ok(RetainedContentState::Absent);
     }
     let mut content = open_regular_nofollow(path)?;
-    match super::oci_archive::verify_oci_archive(&mut content, Some(digest)) {
+    match verify_content(&mut content, digest, deadline) {
         Ok(_) => Ok(RetainedContentState::Valid(content.metadata()?.len())),
         Err(AcquisitionError::DigestMismatch) | Err(AcquisitionError::InvalidOciResult) => {
             Ok(RetainedContentState::Invalid)

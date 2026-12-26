@@ -9,7 +9,7 @@ Web recovery controls check current access before offering effects. If a current
 
 Operate only the selected deployment and requested effect. For ordinary replacement, keep its persistent Data Root, external Vault key, protected authentication configuration and NanoHost transport credentials intact. An update refusal never grants authority to reset or delete data. NanoCore/Web replacement does not authorize NanoHost, unrelated containers or host reverse-proxy maintenance.
 
-NanoHost startup and Worker-image availability are separate checks. The stock OpenShell Supervisor bootstrap may contact the registry that [the OpenShell release pin](https://github.com/lingkaix/openkit/blob/main/apps/nanohost/openshell/release.json) names before readiness; a locally retained Worker image does not remove that dependency. Follow [NanoHost Runtime](nanocore-deployment-modes.en.md#nanohost-runtime) when diagnosing registry-related startup failure. NanoCore/Web updates do not authorize a NanoHost restart to test this behavior.
+[NanoHost Runtime](nanocore-deployment-modes.en.md#nanohost-runtime) explains when startup needs registry access. NanoCore and Web updates do not authorize a NanoHost restart to test this behavior.
 
 ## Pin A Reusable Worker In A Workspace
 
@@ -403,6 +403,8 @@ sudo /usr/lib/openkit/nanohost image remove sha256:<exact-manifest-digest>
 ```
 
 Replace placeholders with the reviewed archive, exact lowercase digest or positive integer byte count before execution. Import verifies the archive and does not fetch missing images or run its contents. Before pointing an Agent at a newly imported Worker image, admit it through the administrator CLI operations `worker-environment.prepare` and `worker-environment.activate`; local import alone does not admit its environment defaults, and direct Agent-file edits do not replace those operations. The current default capacity is 200 GiB; changes take effect without a restart. Lowering it below usage keeps all stored images and running Workers but refuses further growth. Images are not automatically evicted. Listing includes incomplete entries and attributed temporary content so an interrupted import can be inspected and explicitly removed by exact digest. A busy store fails the current command; wait for the active transaction and make a fresh authorized request.
+
+Allow room for the new OpenShell images alongside the working release during an upgrade. The `image list` output identifies downloaded OpenShell images by their registry, repository, version and digest in `lineage=registry:...`. Compare the digest for the machine architecture with each release you still need before removing an old image. Removing an installed pin makes the next start depend on a fresh download. The service journal identifies the missing image.
 
 Before removing an image, inspect affected Agent configurations through public operations. The local command cannot determine which NanoCore configurations reference it. Removal can block later admissions, and local-only content may not be recoverable without its source archive. It does not delete backend containers, retained Worker volumes or running processes. Never remove the whole store or restart NanoHost to resolve capacity pressure.
 

@@ -5,7 +5,7 @@
 
 use super::fault::EpochFault;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::durable_store::{ImageStore, OciArchive, StoreError};
+use crate::durable_store::{ImageStore, OciArchive, StoreError, StoreLineage};
+use crate::exec_core::{ExecDeadline, SystemClock};
 
 /// Absolute hard bound shared by archive-name verification and one cold image load.
 pub const MID_EPOCH_IMPORT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -186,6 +187,26 @@ fn run_bounded_probe_cancellable(
     Ok(status.success())
 }
 
+fn start_store_error(error: StoreError) -> &'static str {
+    match error {
+        StoreError::Capacity => {
+            "image store capacity exceeded. Increase it with 'nanohost image capacity <bytes>' or explicitly remove an unused image"
+        }
+        StoreError::Busy => "image store busy. Wait for the active image operation to finish",
+        StoreError::DigestMismatch | StoreError::Corrupt => {
+            "OpenShell archive verification failed. Check the release pin and the Docker export"
+        }
+        StoreError::Io(error) => {
+            crate::durable_store::AcquisitionError::Io(error)
+                .report_effect_failure(&mut io::stderr().lock());
+            "could not read or save the OpenShell archive. Check the Docker log, free disk space and image store permissions"
+        }
+        _ => {
+            "invalid OpenShell image or store metadata. Inspect 'nanohost image list' and the installed release"
+        }
+    }
+}
+
 /// Direct Docker CLI projection bound to the epoch-private socket.
 #[derive(Clone)]
 pub struct DockerImageBackend {
@@ -197,6 +218,142 @@ pub struct DockerImageBackend {
 }
 
 impl DockerImageBackend {
+    /// Prepare one embedded release pin before the Gateway sees the fresh Docker.
+    /// A digest-only export has no repository name when Docker loads it again.
+    pub(super) fn prepare_start_image(
+        &self,
+        store: &ImageStore,
+        pin: &str,
+        deadline: Instant,
+    ) -> Result<(), &'static str> {
+        let (tag, digest) = pin.split_once('@').ok_or("invalid OpenShell image pin")?;
+        let (repository, _) = tag
+            .rsplit_once(':')
+            .ok_or("missing OpenShell image version")?;
+        let lineage = StoreLineage::Registry(pin.to_owned());
+        let acquired_at = SystemClock::wall_now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "check the Host system clock")?
+            .as_secs();
+        match store.read_start_image(digest, lineage.clone(), acquired_at, deadline) {
+            Ok(content) => {
+                self.import_verified_before(content, deadline)
+                    .map_err(|_| "private Docker could not load the verified image. Check the Docker log and free disk space")?;
+                let mut command = self.command();
+                command.args(["image", "tag", digest, tag]);
+                run_image_metadata_command(command, deadline).map_err(
+                    |_| "private Docker could not tag the loaded image. Check the Docker log",
+                )?;
+            }
+            Err(error @ (StoreError::Missing | StoreError::Corrupt)) => {
+                let capacity = store.capacity().map_err(start_store_error)?;
+                if capacity.used >= capacity.limit {
+                    return Err(start_store_error(StoreError::Capacity));
+                }
+                let damaged = error == StoreError::Corrupt;
+                let state = if damaged { "damaged" } else { "missing" };
+                eprintln!("NanoHost startup found a {state} OpenShell image. Downloading {pin}");
+                let mut pull = self.command();
+                pull.env(
+                    "DOCKER_CONFIG",
+                    self.docker_socket
+                        .parent()
+                        .ok_or("invalid private Docker socket")?,
+                )
+                .args([
+                    "image",
+                    "pull",
+                    "--quiet",
+                    &format!("{repository}@{digest}"),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+                let child = ExecDeadline::from_std_deadline(deadline)
+                    .spawn_pgid(&mut pull)
+                    .map_err(|_| "startup deadline expired before the registry download")?
+                    .map_err(
+                        |_| "could not start the Docker client. Check the Host installation",
+                    )?;
+                let status = child.wait_blocking().map_err(|reason| match reason {
+                    crate::exec_core::ExecAbortReason::DeadlineExceeded => {
+                        "registry download exceeded the startup deadline. Check DNS and HTTPS access to the registry"
+                    }
+                    _ => "registry download interrupted. Check the Docker log",
+                })?;
+                if !status.success() {
+                    return Err(if damaged {
+                        "stored image damaged and registry download failed. Check DNS and HTTPS access to the registry"
+                    } else {
+                        "image missing and registry download failed. Check DNS and HTTPS access to the registry"
+                    });
+                }
+                store
+                    .admit_archive(
+                        digest,
+                        lineage,
+                        acquired_at,
+                        None,
+                        Some(deadline),
+                        |writer, limit| self.save_start_image(digest, writer, limit, deadline),
+                    )
+                    .map_err(start_store_error)?;
+            }
+            Err(error) => return Err(start_store_error(error)),
+        }
+        let actual = self.inspect_manifest(pin, deadline).map_err(
+            |_| "private Docker could not resolve the OpenShell release name. Check the Docker log",
+        )?;
+        if actual != digest {
+            return Err(
+                "private Docker returned the wrong manifest for the OpenShell release name",
+            );
+        }
+        Ok(())
+    }
+
+    /// Stream the one platform manifest directly into the store's paced writer.
+    fn save_start_image(
+        &self,
+        digest: &str,
+        writer: &mut impl Write,
+        limit: u64,
+        deadline: Instant,
+    ) -> Result<u64, StoreError> {
+        let bound = ExecDeadline::from_std_deadline(deadline);
+        let (mut stream, output) = UnixStream::pair()?;
+        let mut command = self.command();
+        command
+            .args(["image", "save", digest])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(OwnedFd::from(output)))
+            .stderr(Stdio::inherit());
+        let timeout = |_| io::Error::from(io::ErrorKind::TimedOut);
+        let child = bound.spawn_pgid(&mut command).map_err(timeout)??;
+        drop(command);
+        let mut written = 0;
+        let mut buffer = [0; OciArchive::CHUNK_BYTES];
+        loop {
+            bound.check().map_err(timeout)?;
+            stream.set_read_timeout(Some(bound.remaining()))?;
+            let count = match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
+            written += count as u64;
+            if written > limit {
+                return Err(StoreError::Capacity);
+            }
+            writer.write_all(&buffer[..count])?;
+        }
+        if !child.wait_blocking().map_err(timeout)?.success() {
+            return Err(io::Error::other("Docker image save failed").into());
+        }
+        Ok(written)
+    }
+
     /// Creates one direct backend projection for the epoch-private daemon.
     pub fn new(docker_socket: PathBuf) -> Self {
         Self {

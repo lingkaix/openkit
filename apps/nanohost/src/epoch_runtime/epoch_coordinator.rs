@@ -345,6 +345,7 @@ pub struct EpochPlan {
     gateway_auth_path: PathBuf,
     gateway_config_path: PathBuf,
     gateway_config_contents: String,
+    gateway_images: [String; 2],
     gateway_program: PathBuf,
     resolver_path: PathBuf,
     resolver_contents: String,
@@ -387,8 +388,16 @@ impl EpochPlan {
             .iter()
             .map(|address| format!("nameserver {address}\n"))
             .collect();
-        let gateway_config_contents =
-            gateway_config(&run_root.join("gateway-docker.sock"), &gateway_auth_path)?;
+        let invalid_release = || io::Error::other("OpenShell release metadata is invalid");
+        let gateway_images = [
+            crate::contract::Contract::supervisor_image().ok_or_else(invalid_release)?,
+            crate::contract::Contract::sandbox_runtime_image().ok_or_else(invalid_release)?,
+        ];
+        let gateway_config_contents = gateway_config(
+            &run_root.join("gateway-docker.sock"),
+            &gateway_auth_path,
+            &gateway_images,
+        );
         let containerd_namespace = format!("openkit-{epoch_name}");
         let containerd_plugins_namespace = format!("openkit-plugins-{epoch_name}");
         let members = vec![
@@ -493,6 +502,7 @@ impl EpochPlan {
             gateway_auth_path,
             gateway_config_path,
             gateway_config_contents,
+            gateway_images,
             gateway_program,
             resolver_path,
             resolver_contents,
@@ -1169,12 +1179,8 @@ impl EpochMemberMonitor {
             if let Some(failure) = Self::watched_task_failure(harness_tasks) {
                 return Some(EpochFault::MemberExited(Some(failure)));
             }
-            for (index, child) in children.iter_mut().enumerate() {
-                if let Some(failure) =
-                    super::fault::member_failure_from_child_wait(index, child.try_wait())
-                {
-                    return Some(EpochFault::MemberExited(Some(failure)));
-                }
+            if let Some(fault) = Self::child_failure(children) {
+                return Some(fault);
             }
             match requests.recv_timeout(Duration::from_millis(50)) {
                 Ok(Some(fault)) => return Some(fault),
@@ -1182,6 +1188,13 @@ impl EpochMemberMonitor {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
+    }
+
+    fn child_failure(children: &mut [Child]) -> Option<EpochFault> {
+        children.iter_mut().enumerate().find_map(|(index, child)| {
+            super::fault::member_failure_from_child_wait(index, child.try_wait())
+                .map(|failure| EpochFault::MemberExited(Some(failure)))
+        })
     }
 
     /// Classifies a poisoned lock or the first finished watched task.
@@ -1380,20 +1393,39 @@ async fn await_gateway_startup_readiness(
     .await
 }
 
+/// Before the monitor takes ownership, a child can exit even during a pending RPC.
+async fn watch_startup_members(
+    children: &mut [Child],
+    readiness: impl std::future::Future<Output = Result<(), EpochFault>>,
+) -> Result<(), EpochFault> {
+    tokio::pin!(readiness);
+    loop {
+        if let Some(fault) = EpochMemberMonitor::child_failure(children) {
+            return Err(fault);
+        }
+        tokio::select! {
+            result = &mut readiness => return result,
+            () = crate::exec_core::ExecCtx::sleep_async_step(Duration::from_millis(50)) => {}
+        }
+    }
+}
+
 /// After the process-start predecessor fence, prove the successor empty before any work.
 fn observe_fresh_writer_renewal(
     runtime: &Handle,
     client: &NanoHostOpenShellClient,
     docker: &DockerImageBackend,
+    children: &mut [Child],
     startup_deadline: tokio::time::Instant,
 ) -> Result<WriterAbsenceProof<'static>, EpochFault> {
     crate::exec_core::AttemptRuntime::run_startup_block_in_place(|| {
-        runtime.block_on(await_gateway_health(startup_deadline, async {
+        let inventory = await_gateway_health(startup_deadline, async {
             if !client.report_inventory().await?.observed.is_empty() {
                 return Err(EpochFault::PartialStart);
             }
             Ok(())
-        }))?;
+        });
+        runtime.block_on(watch_startup_members(children, inventory))?;
         let left = startup_deadline.saturating_duration_since(SystemClock::tokio_now());
         docker.prove_empty_containers(SystemClock::std_now() + left.min(Duration::from_secs(2)))?;
         Ok(WriterAbsenceProof::for_renewal())
@@ -1571,6 +1603,20 @@ impl EpochCoordinator {
                 fence_failed_startup(EpochFault::PartialStart, &mut children);
                 return Err(EpochFault::PartialStart);
             }
+            for pin in &plan.gateway_images {
+                let prepared = crate::exec_core::AttemptRuntime::run_startup_block_in_place(|| {
+                    image_backend.prepare_start_image(
+                        &image_store,
+                        pin,
+                        startup_deadline.into_std(),
+                    )
+                });
+                if let Err(reason) = prepared {
+                    fence_failed_startup(EpochFault::PartialStart, &mut children);
+                    eprintln!("NanoHost could not prepare {pin} for the Gateway. {reason}");
+                    return Err(EpochFault::PartialStart);
+                }
+            }
             let source_projection = match super::source_projection::SourceProjection::start(
                 Arc::clone(&private_namespaces.mount),
                 plan.run_root().join("sources"),
@@ -1610,32 +1656,28 @@ impl EpochCoordinator {
                 || !children
                     .first_mut()
                     .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+                || client
+                    .bind_network_namespace(Arc::clone(&private_namespaces.network))
+                    .is_err()
             {
-                fence_failed_startup(EpochFault::PartialStart, &mut children);
-                return Err(EpochFault::PartialStart);
-            }
-            if client
-                .bind_network_namespace(Arc::clone(&private_namespaces.network))
-                .is_err()
-            {
-                fence_failed_startup(EpochFault::PartialStart, &mut children);
-                return Err(EpochFault::PartialStart);
+                let fault = EpochMemberMonitor::child_failure(&mut children)
+                    .unwrap_or(EpochFault::PartialStart);
+                fence_failed_startup(fault.clone(), &mut children);
+                return Err(fault);
             }
 
             let health = crate::exec_core::AttemptRuntime::run_startup_block_in_place(|| {
                 runtime.block_on(async {
-                    await_gateway_startup_readiness(startup_deadline, async || {
+                    let readiness = await_gateway_startup_readiness(startup_deadline, async || {
                         client.connect().await?;
                         client.health().await
-                    })
-                    .await
+                    });
+                    watch_startup_members(&mut children, readiness).await
                 })
             });
-            let members_running = children
-                .iter_mut()
-                .all(|child| matches!(child.try_wait(), Ok(None)));
-            if health.is_err() || !members_running || docker_ingress.finish_startup().is_err() {
-                let fault = health.err().unwrap_or(EpochFault::PartialStart);
+            let failure = EpochMemberMonitor::child_failure(&mut children).or(health.err());
+            if failure.is_some() || docker_ingress.finish_startup().is_err() {
+                let fault = failure.unwrap_or(EpochFault::PartialStart);
                 fence_failed_startup(fault.clone(), &mut children);
                 return Err(fault);
             }
@@ -1650,19 +1692,22 @@ impl EpochCoordinator {
 
         let (runtime, private_namespaces, docker_ingress, source_projection, member_failure_signal) =
             runtime;
-        let renewed_writer_proof =
-            match observe_fresh_writer_renewal(&runtime, &client, &image_backend, startup_deadline)
-            {
-                Ok(proof) => proof,
-                Err(_) => {
-                    fence_initiated(
-                        &mut children,
-                        &EpochFault::PartialStart,
-                        Path::new(REBUILD_FENCE_STARTED_PATH),
-                    );
-                    return Err(EpochFault::PartialStart);
-                }
-            };
+        let renewal = observe_fresh_writer_renewal(
+            &runtime,
+            &client,
+            &image_backend,
+            &mut children,
+            startup_deadline,
+        );
+        let renewed_writer_proof = match (EpochMemberMonitor::child_failure(&mut children), renewal)
+        {
+            (None, Ok(proof)) => proof,
+            (failure, _) => {
+                let fault = failure.unwrap_or(EpochFault::PartialStart);
+                fence_initiated(&mut children, &fault, Path::new(REBUILD_FENCE_STARTED_PATH));
+                return Err(fault);
+            }
+        };
         // The handle comes from the owned Gateway child after its health proof.
         let inspection = children.last().and_then(|gateway| {
             crate::observe::InspectionState::new(physical_epoch.clone(), gateway.id()).ok()
@@ -3959,16 +4004,16 @@ fn path_arg(path: &Path) -> String {
 }
 
 /// Renders the Gateway configuration for one private epoch.
-fn gateway_config(docker_socket: &Path, auth_path: &Path) -> io::Result<String> {
-    let supervisor_image = crate::contract::Contract::supervisor_image()
-        .ok_or_else(|| io::Error::other("OpenShell release metadata is invalid"))?;
-    let sandbox_runtime_image = crate::contract::Contract::sandbox_runtime_image()
-        .ok_or_else(|| io::Error::other("OpenShell release metadata is invalid"))?;
-    Ok(format!(
+fn gateway_config(
+    docker_socket: &Path,
+    auth_path: &Path,
+    [supervisor_image, sandbox_runtime_image]: &[String; 2],
+) -> String {
+    format!(
         "[openshell]\nversion = 2\n\n[openshell.gateway]\ncompute_driver = \"docker\"\nguest_tls_ca = \"{auth}/ca.crt\"\n\n[openshell.gateway.tls]\ncert_path = \"{auth}/server/tls.crt\"\nkey_path = \"{auth}/server/tls.key\"\nclient_ca_path = \"{auth}/ca.crt\"\n\n[openshell.gateway.mtls_auth]\nenabled = true\n\n[openshell.gateway.gateway_jwt]\nsigning_key_path = \"{auth}/jwt/signing.pem\"\npublic_key_path = \"{auth}/jwt/public.pem\"\nkid_path = \"{auth}/jwt/kid\"\ngateway_id = \"openkit-nanohost\"\nttl_secs = 3600\n\n[openshell.drivers.docker]\nsocket_path = \"{}\"\nsupervisor_image = \"{supervisor_image}\"\nsandbox_runtime_image = \"{sandbox_runtime_image}\"\nallow_driver_config = true\nenable_bind_mounts = true\n\n[openshell.drivers.docker.resource_admission]\nenabled = false\n",
         docker_socket.display(),
         auth = auth_path.display(),
-    ))
+    )
 }
 
 /// Creates one new private directory and refuses an existing epoch root.
@@ -6699,6 +6744,55 @@ mod tests {
         };
         assert_eq!(original_error, Err("post-readiness session failed"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn gateway_startup_exit_interrupts_an_in_flight_health_check() {
+        let mut gateway = Command::new("sh")
+            .args(["-c", "read line; exit 7"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut release = gateway.stdin.take();
+        let mut children = ReapTestChildren(vec![
+            shell_child("exec sleep 30"),
+            shell_child("exec sleep 30"),
+            shell_child("exec sleep 30"),
+            gateway,
+        ]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let readiness = super::await_gateway_startup_readiness(deadline, async || {
+            drop(release.take());
+            std::future::pending().await
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::watch_startup_members(&mut children.0, readiness),
+        )
+        .await
+        .expect("Gateway exit must interrupt the pending health check");
+        assert_failed_member(
+            &result.unwrap_err(),
+            "subject=openshell-gateway;observation=exit-code;code=7",
+        );
+        assert!(children.0[3].try_wait().unwrap().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_startup_live_process_keeps_the_original_deadline() {
+        let mut children = ReapTestChildren(vec![
+            shell_child("exec sleep 30"),
+            shell_child("exec sleep 30"),
+            shell_child("exec sleep 30"),
+            shell_child("exec sleep 30"),
+        ]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let readiness =
+            super::await_gateway_startup_readiness(deadline, async || std::future::pending().await);
+        let result = super::watch_startup_members(&mut children.0, readiness).await;
+        assert_eq!(result, Err(EpochFault::PartialStart));
+        assert_eq!(tokio::time::Instant::now(), deadline);
+        assert!(children.0[3].try_wait().unwrap().is_none());
     }
 
     #[tokio::test(start_paused = true)]
