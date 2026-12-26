@@ -1,0 +1,248 @@
+// openkit-test-platform: posix
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as wait } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { imitateEndpoint } from '../test-support/programs/imitated-endpoint.js';
+import { imitateTelegram } from '../test-support/programs/imitated-telegram.js';
+
+const path = (name: string) => fileURLToPath(new URL(name, import.meta.url));
+type Endpoint = Awaited<ReturnType<typeof imitateEndpoint>>;
+type Telegram = Awaited<ReturnType<typeof imitateTelegram>>;
+
+function run(endpoint: Endpoint, telegram: Telegram, ...options: string[]) {
+  const child = spawn(
+    process.execPath,
+    [
+      '--import',
+      path('../test-support/programs/short-waits.mjs'),
+      path('telegram.mjs'),
+      ...options,
+    ],
+    {
+      env: {
+        OPENKIT_URL: endpoint.url,
+        OPENKIT_KEY: endpoint.key,
+        TELEGRAM_URL: telegram.url,
+        TELEGRAM_TOKEN: telegram.token,
+      },
+    }
+  );
+  let output = '';
+  child.stdout.on('data', (chunk) => {
+    output += chunk;
+  });
+  child.stderr.on('data', (chunk) => {
+    output += chunk;
+  });
+  const exit = once(child, 'close').then(([code]) => code as number | null);
+  return {
+    exit,
+    output: () => output,
+    stop: () => child.kill('SIGTERM'),
+    async [Symbol.asyncDispose]() {
+      child.kill('SIGKILL');
+      await exit;
+    },
+  };
+}
+
+const isReady = ({ state }: { readonly state: string }) => state === 'ready';
+
+describe('The example program', () => {
+  it('carries messages both ways, ends in order, and logs neither a secret nor a text', async () => {
+    await using telegram = await imitateTelegram();
+    await using endpoint = await imitateEndpoint({
+      receive: ({ place, text }) =>
+        endpoint.offer(place, `You wrote: ${text}`, 'https://a.example/1'),
+    });
+    await using program = run(endpoint, telegram);
+    expect(await endpoint.request('status')).toMatchObject({
+      state: 'ready',
+      account: { id: '100', name: 'Helper' },
+    });
+
+    telegram.write({ text: 'of a group', chat: { id: 1, type: 'group' } });
+    telegram.write({ text: 'of a bot', from: { id: 2, is_bot: true } });
+    telegram.write({ text: 'Private words 🌍', date: 1_800_000_000 - 100_000_000 });
+    telegram.write({ caption: 'Under a picture' });
+    telegram.write({ photo: [] });
+    await endpoint.request('next', ({ after }) => after === 3);
+    const messages = endpoint.requests.flatMap((r) => (r.method === 'message' ? [r.params] : []));
+    expect(messages.map(({ id, text }) => [id, text])).toEqual([
+      ['100/700/12', 'Private words 🌍'],
+      ['100/700/13', 'Under a picture'],
+      ['100/700/14', ''],
+    ]);
+    expect(messages[0]).toMatchObject({
+      place: '700',
+      sender: '300',
+      time: '2023-11-14T22:13:20.000Z',
+    });
+    expect(telegram.sent[0]).toEqual({
+      chat_id: '700',
+      text: 'You wrote: Private words 🌍\nhttps://a.example/1',
+      link_preview_options: { is_disabled: true },
+    });
+
+    program.stop();
+    expect(await program.exit).toBe(0);
+    expect(endpoint.requests.at(-1)).toMatchObject({
+      method: 'status',
+      params: { state: 'stopped', after: 3, outcome: { result: 'sent', text: null } },
+    });
+    for (const secret of [endpoint.key, telegram.token, 'Private words', 'You wrote', '700'])
+      expect(program.output()).not.toContain(secret);
+  });
+
+  it('reports what is certain about each message and sends none twice', async () => {
+    await using telegram = await imitateTelegram();
+    await using endpoint = await imitateEndpoint();
+    await using _program = run(endpoint, telegram);
+    await endpoint.request('status', isReady);
+    const answers = [
+      [{ status: 403 }, 'refused'],
+      [{ status: 429 }, 'not-sent'],
+      [{ status: 502 }, 'unknown'],
+      [null, 'unknown'],
+      [{ status: 200, body: {} }, 'sent'],
+    ] as const;
+    for (const [index, [answer, result]] of answers.entries()) {
+      telegram.answer = () => answer;
+      endpoint.offer('700', `message ${index}`);
+      const { outcome } = await endpoint.request('next', ({ after }) => after === index + 1);
+      expect(outcome?.result, `message ${index}`).toBe(result);
+    }
+    expect(telegram.sent.map(({ text }) => text)).toEqual(
+      answers.map((_answer, index) => `message ${index}`)
+    );
+  });
+
+  it('repeats exactly the same request when its answer is lost', async () => {
+    await using telegram = await imitateTelegram();
+    await using endpoint = await imitateEndpoint();
+    const faults = new Set(['initialize', 'status', 'message', 'next']);
+    endpoint.fault = ({ method }) => (faults.delete(method) ? 'answer lost' : null);
+    endpoint.offer('700', 'only once');
+    telegram.write({ text: 'Hello' });
+    await using _program = run(endpoint, telegram);
+    await endpoint.request('next', ({ after }) => after === 1);
+    await endpoint.request('message');
+    for (const method of ['initialize', 'status', 'message']) {
+      const [first, second] = endpoint.requests.filter((request) => request.method === method);
+      expect(second, method).toEqual(first);
+    }
+    expect(telegram.sent).toHaveLength(1);
+  });
+
+  it('waits for another copy, and takes over after its orderly end or at the word of the operator', async () => {
+    await using telegram = await imitateTelegram();
+    await using endpoint = await imitateEndpoint();
+    await using first = run(endpoint, telegram);
+    const { session } = await endpoint.request('status', isReady);
+    await using second = run(endpoint, telegram);
+    const waiting = await endpoint.request('initialize', (params) => params.session !== session);
+    first.stop();
+    expect(await first.exit).toBe(0);
+    await endpoint.request('status', (params) => isReady(params) && params.session !== session);
+    const starts = endpoint.requests.flatMap((r) => (r.method === 'initialize' ? [r.params] : []));
+    expect(starts.at(-1)).toMatchObject({ session: waiting.session, replaces: session });
+
+    await using _third = run(endpoint, telegram, '--take-over');
+    // The second copy hears that it was replaced, and does not come back.
+    expect(await second.exit).toBe(0);
+    expect(second.output()).toContain('session_ended');
+  });
+
+  it('brings a message again that was not confirmed when its session ended', async () => {
+    await using telegram = await imitateTelegram();
+    await using endpoint = await imitateEndpoint();
+    await using _program = run(endpoint, telegram);
+    const { session } = await endpoint.request('status', isReady);
+    endpoint.fault = (request) => {
+      if (request.method === 'message' && request.params.session === session) endpoint.end();
+      return null;
+    };
+    telegram.write({ text: 'Hello' });
+    const again = await endpoint.request('message', (params) => params.session !== session);
+    expect(again).toMatchObject({ id: '100/700/10', text: 'Hello' });
+  });
+
+  it.each([
+    [{ code: -32005, message: 'id_conflict', data: { field: 'id' } }],
+    [{ code: -32600, message: 'Invalid Request' }],
+    [{ code: -32601, message: 'Method not found' }],
+    [{ code: -32602, message: 'Invalid params', data: { field: 'time' } }],
+  ])('confirms a message that OpenKit refuses with $code and goes on', async (error) => {
+    await using telegram = await imitateTelegram();
+    await using endpoint = await imitateEndpoint();
+    endpoint.fault = (request) =>
+      request.method === 'message' && request.params.text === 'first' ? { error } : null;
+    await using program = run(endpoint, telegram);
+    telegram.write({ text: 'first' });
+    telegram.write({ text: 'second' });
+    await endpoint.request('message', ({ text }) => text === 'second');
+    expect(endpoint.requests.filter(({ method }) => method === 'message')).toHaveLength(2);
+    expect(program.output()).toContain(String(error.code));
+  });
+
+  it.each([
+    ['the key has ended', { status: 401 }, 1],
+    ['the version is unknown', { error: { code: -32003, message: 'version_not_supported' } }, 1],
+    ['OpenKit is away', { status: 502 }, 2],
+    ['OpenKit has a fault', { error: { code: -32603, message: 'Internal error' } }, 2],
+    [
+      'OpenKit says later',
+      { error: { code: -32004, message: 'later', data: { retryAfterSeconds: 1 } } },
+      2,
+    ],
+    ['the connection is off', { error: { code: -32006, message: 'connection_off' } }, 2],
+  ])('does the right thing when %s', async (_name, fault, starts) => {
+    await using telegram = await imitateTelegram();
+    await using endpoint = await imitateEndpoint();
+    let isFirst = true;
+    endpoint.fault = () => {
+      if (!isFirst) return null;
+      isFirst = false;
+      return fault;
+    };
+    await using program = run(endpoint, telegram);
+    if (starts === 1) expect(await program.exit).toBe(0);
+    else await endpoint.request('status', isReady);
+    const sessions = endpoint.requests.flatMap((r) =>
+      r.method === 'initialize' ? [r.params.session] : []
+    );
+    expect(sessions).toHaveLength(starts);
+    // Only after "off" it is a new start. Everything else repeats the same request.
+    const isOff = 'error' in fault && fault.error.code === -32006;
+    expect(new Set(sessions).size).toBe(isOff ? 2 : 1);
+  });
+
+  it('reports a platform that is away, leaves messages in OpenKit, and goes on after it', async () => {
+    await using telegram = await imitateTelegram();
+    await using endpoint = await imitateEndpoint({ hold: 50 });
+    telegram.status = 502;
+    await using _program = run(endpoint, telegram);
+    await endpoint.request('status', ({ state }) => state === 'problem');
+    // A question from before the problem can still be open.
+    await wait(200);
+    endpoint.offer('700', 'waits');
+    await wait(200);
+    expect(telegram.sent).toEqual([]);
+    telegram.status = 200;
+    await endpoint.request('status', (params) => isReady(params) && params.report === 3);
+    await endpoint.request('next', ({ after }) => after === 1);
+  });
+
+  it('tries a refused token only once', async () => {
+    await using telegram = await imitateTelegram();
+    await using endpoint = await imitateEndpoint();
+    telegram.status = 401;
+    await using program = run(endpoint, telegram);
+    expect(await program.exit).toBe(0);
+    expect(endpoint.requests.at(-1)).toMatchObject({
+      params: { state: 'problem', text: 'Telegram refused the token.' },
+    });
+  });
+});
