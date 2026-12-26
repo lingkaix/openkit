@@ -192,7 +192,7 @@ const registry = createStorageOperationRegistry([
     claim: {
       kind: 'write',
       op: 'vault.claim',
-      families: ['core', 'workspace', 'user'] as const,
+      families: ['core', 'workspace', 'user'],
       readsCore: true,
       readsOwnerOf: (payload: {
         readonly userId: string;
@@ -210,7 +210,14 @@ const registry = createStorageOperationRegistry([
       validateOutput: (value: unknown) => value,
       receipt: { mode: 'none' },
       answer: ANSWERS_NO_RECORD,
-      handler: ({ coreTx, ownerTx }, payload) => {
+      handler: (
+        { coreTx, ownerTx },
+        payload: {
+          readonly userId: string;
+          readonly workspaceId: string;
+          readonly attemptMutate?: 'core' | 'owner';
+        }
+      ) => {
         if (payload.attemptMutate === 'core') {
           return coreTx!.get(`UPDATE users SET status = 'disabled' RETURNING 1`);
         }

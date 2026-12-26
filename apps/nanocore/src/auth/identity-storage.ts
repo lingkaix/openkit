@@ -13,6 +13,7 @@ import type { WorkspaceRegistryStatus } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { isServerUserProhibitionStatement } from '../policy/default-policy.js';
 import { canPersonChangePolicy } from '../policy/workspace-access.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -27,6 +28,7 @@ import {
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 import { coreTarget } from '../storage/workspace-target.js';
+import { notifyVaultEnding } from '../vault/vault-endings.js';
 import {
   ControlAccessTokenVerificationSchema,
   evaluateOpenKitAccessTokenUsability,
@@ -1875,17 +1877,34 @@ export async function disableCanonicalUserOffMain(
     readonly serverPolicy?: PolicyDocumentV1 | undefined;
   }
 ): Promise<{ readonly replayed: boolean; readonly value: DisabledCanonicalUser }> {
-  return getCoreStorageClient(dataRoot).write(
-    coreStorageTarget(dataRoot),
-    identityStorageOps.userDisable,
-    {
-      actor: presentControlFacts(input.actor),
-      targetUserId: input.targetUserId,
-      requestId: input.requestId,
-      ...(input.serverMode !== undefined ? { serverMode: input.serverMode } : {}),
-      ...(input.serverPolicy ? { serverPolicy: input.serverPolicy } : {}),
+  try {
+    const result = await getCoreStorageClient(dataRoot).write(
+      coreStorageTarget(dataRoot),
+      identityStorageOps.userDisable,
+      {
+        actor: presentControlFacts(input.actor),
+        targetUserId: input.targetUserId,
+        requestId: input.requestId,
+        ...(input.serverMode !== undefined ? { serverMode: input.serverMode } : {}),
+        ...(input.serverPolicy ? { serverPolicy: input.serverPolicy } : {}),
+      }
+    );
+    await notifyVaultEnding(dataRoot, {
+      kind: 'owner-disabled',
+      userId: input.targetUserId,
+      outcome: 'stored',
+    });
+    return result;
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
+      await notifyVaultEnding(dataRoot, {
+        kind: 'owner-disabled',
+        userId: input.targetUserId,
+        outcome: 'unknown',
+      });
     }
-  );
+    throw error;
+  }
 }
 
 export async function applyAdminRecoveryOffMain(

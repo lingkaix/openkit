@@ -17,7 +17,7 @@ import {
   type VaultStoreInput,
   vaultOwnerOf,
 } from './vault-backend.js';
-import { notifyVaultEnding } from './vault-claim.js';
+import { notifyVaultEnding } from './vault-endings.js';
 import {
   openMaterial,
   openMaterialField,

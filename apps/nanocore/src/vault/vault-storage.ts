@@ -114,6 +114,7 @@ import {
   VaultHolderPlaceSchema,
   WorkerHolderPlaceSchema,
 } from './program-place.js';
+import { notifyVaultEnding } from './vault-endings.js';
 
 /** Scope identity of a Vault home database (server=core, workspace, or user). */
 export interface VaultOwnerScopeTarget {
@@ -310,7 +311,7 @@ const GrantCreateInputSchema = VaultOwnerTargetSchema.extend({
   targetLaunchId: z.string().nullable().optional(),
   targetCapabilityId: z.string().nullable().optional(),
   allowedInjectionPaths: z.array(z.string().min(1)).min(1),
-  lifetime: z.enum(['capability-call', 'turn', 'launch', 'workspace', 'server']),
+  lifetime: z.enum(['capability-call', 'turn', 'launch', 'workspace', 'server', 'user']),
   policyDecisionId: z.string().nullable().optional(),
   approvalId: z.string().nullable().optional(),
   expiresAt: z.string().nullable().optional(),
@@ -613,7 +614,14 @@ const UseMarkDecryptionFailedInputSchema = VaultOwnerTargetSchema.extend({
 }).strict();
 
 const UseMarkDeliveredInputSchema = VaultOwnerTargetSchema.extend({
-  useIds: z.array(z.string().min(1)).min(1),
+  useIds: z.array(z.string().min(1)).optional(),
+  programSession: z
+    .object({
+      sessionId: z.string().min(1),
+      connectionId: z.string().min(1),
+    })
+    .strict()
+    .optional(),
   deliveredAt: z.string().min(1),
   deliveryProof: z.record(z.string(), z.unknown()).nullable().optional(),
 }).strict();
@@ -644,7 +652,49 @@ const UseMarkHolderEndedInputSchema = z.discriminatedUnion('mode', [
     currentPlace: ProgramHolderPlaceSchema,
     endedAt: z.string().min(1),
   }).strict(),
+  VaultOwnerTargetSchema.extend({
+    mode: z.literal('program-session'),
+    sessionId: z.string().min(1),
+    connectionId: z.string().min(1),
+    endedAt: z.string().min(1),
+    proof: z.string().min(1),
+  }).strict(),
 ]);
+
+const ConnectionStoreInputSchema = z.discriminatedUnion('mode', [
+  VaultOwnerTargetSchema.extend({
+    mode: z.literal('create'),
+    actor: ActorRefSchema,
+    connectionId: z.string().min(1),
+    displayName: z.string().min(1),
+    referenceId: z.string().min(1),
+    fields: VaultFieldDeclarationsSchema,
+    destinationsByField: z.record(z.string().min(1), z.string().min(1)),
+    grantIdsByField: z.record(z.string().min(1), z.string().min(1)),
+    expiresAt: z.string().min(1).nullable().optional(),
+    sealed: StoredMaterialSchema,
+    now: z.string().min(1).optional(),
+  }).strict(),
+  VaultOwnerTargetSchema.extend({
+    mode: z.literal('replace'),
+    actor: ActorRefSchema,
+    connectionId: z.string().min(1),
+    displayName: z.string().min(1),
+    referenceId: z.string().min(1),
+    expectedVersion: z.number().int().positive(),
+    fields: VaultFieldDeclarationsSchema,
+    destinationsByField: z.record(z.string().min(1), z.string().min(1)),
+    expiresAt: z.string().min(1).nullable().optional(),
+    sealed: StoredMaterialSchema,
+    now: z.string().min(1).optional(),
+  }).strict(),
+]);
+
+const ConnectionRemoveInputSchema = VaultOwnerTargetSchema.extend({
+  actor: ActorRefSchema,
+  connectionId: z.string().min(1),
+  now: z.string().min(1).optional(),
+}).strict();
 
 const LegacyWorkerPlacementEntrySchema = z
   .object({
@@ -4638,7 +4688,23 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           ? JSON.stringify(payload.deliveryProof)
           : null;
       let updatedCount = 0;
-      for (const useId of [...new Set(payload.useIds)]) {
+      if (payload.programSession) {
+        const res = ctx.tx.run(
+          `UPDATE vault_use_records
+           SET delivered_at = COALESCE(delivered_at, ?),
+               delivery_proof_json = COALESCE(delivery_proof_json, ?)
+           WHERE holder_kind = 'program'
+             AND holder_id = ?
+             AND connection_id = ?
+             AND outcome = 'succeeded'`,
+          payload.deliveredAt,
+          proofJson,
+          payload.programSession.sessionId,
+          payload.programSession.connectionId
+        );
+        updatedCount += res.changes;
+      }
+      for (const useId of [...new Set(payload.useIds ?? [])]) {
         const res = ctx.tx.run(
           `UPDATE vault_use_records
            SET delivered_at = COALESCE(delivered_at, ?),
@@ -4661,7 +4727,9 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     validateInput: (payload: unknown): z.infer<typeof UseMarkHolderEndedInputSchema> => {
       const parsed = UseMarkHolderEndedInputSchema.parse(payload);
       if (
-        (parsed.mode === 'use-ids' || parsed.mode === 'launches') &&
+        (parsed.mode === 'use-ids' ||
+          parsed.mode === 'launches' ||
+          parsed.mode === 'program-session') &&
         parseHolderEndProof(parsed.proof) === null
       ) {
         refuse('invalid_request', 'holder-end-proof-unknown', 'validate');
@@ -4790,6 +4858,22 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         }
         return { endedCount };
       }
+      if (payload.mode === 'program-session') {
+        const res = ctx.tx.run(
+          `UPDATE vault_use_records
+           SET holder_ended_at = COALESCE(holder_ended_at, ?),
+               holder_end_proof = COALESCE(holder_end_proof, ?)
+           WHERE holder_kind = 'program'
+             AND holder_id = ?
+             AND connection_id = ?
+             AND holder_ended_at IS NULL`,
+          payload.endedAt,
+          payload.proof,
+          payload.sessionId,
+          payload.connectionId
+        );
+        return { endedCount: res.changes };
+      }
       // mode === 'program-place'
       const rows = ctx.tx.all<{
         readonly use_id: string;
@@ -4823,6 +4907,362 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         }
       }
       return { endedCount };
+    },
+  },
+
+  connectionStore: {
+    kind: 'write',
+    op: 'vault.connection.store',
+    families: ['core', 'workspace', 'user'],
+    validateInput: (payload: unknown): z.infer<typeof ConnectionStoreInputSchema> => {
+      const parsed = ConnectionStoreInputSchema.parse(payload);
+      const fieldIds = new Set(parsed.fields.map((f) => f.id));
+      const destKeys = Object.keys(parsed.destinationsByField);
+      if (destKeys.length !== fieldIds.size || destKeys.some((k) => !fieldIds.has(k))) {
+        refuse('invalid_request', 'connection-destinations-mismatch', 'validate');
+      }
+      if (parsed.mode === 'create') {
+        const grantKeys = Object.keys(parsed.grantIdsByField);
+        if (grantKeys.length !== fieldIds.size || grantKeys.some((k) => !fieldIds.has(k))) {
+          refuse('invalid_request', 'connection-grant-ids-mismatch', 'validate');
+        }
+      }
+      for (const dest of Object.values(parsed.destinationsByField)) {
+        try {
+          normalizeDestination(dest);
+        } catch (cause) {
+          refuse('invalid_request', 'connection-destination-invalid', 'validate', cause);
+        }
+      }
+      if (parsed.expiresAt !== undefined && parsed.expiresAt !== null) {
+        if (!canonicalIsoOrNull(parsed.expiresAt)) {
+          refuse('invalid_request', 'connection-expiry-invalid', 'validate');
+        }
+      }
+      return parsed;
+    },
+    bindSubject: (payload: z.infer<typeof ConnectionStoreInputSchema>) => ownerDbKey(payload),
+    authorize: (ctx: StorageReadContext, payload: z.infer<typeof ConnectionStoreInputSchema>) => {
+      assertTargetMatchesOwner(ctx, payload);
+      return { allowed: true as const, grant: null };
+    },
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly reference: VaultReferenceRecord;
+        readonly version: number;
+        readonly grantIdsByField: Readonly<Record<string, string>>;
+        readonly replacedPrior: boolean;
+        readonly priorReferenceIds: readonly string[];
+      },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: z.infer<typeof ConnectionStoreInputSchema>) =>
+        payload.referenceId,
+      key: (result: { readonly reference: VaultReferenceRecord }) => result.reference.referenceId,
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: z.infer<typeof ConnectionStoreInputSchema>) => {
+      const scope = ctx.scope as 'core' | 'workspace' | 'user';
+      const timestamp = payload.now ?? new Date().toISOString();
+      const actorJson = JSON.stringify(payload.actor);
+      const normalizedByField: Record<string, string> = {};
+      const uniqueDestinations: string[] = [];
+      const seenDest = new Set<string>();
+      for (const field of payload.fields) {
+        const normalized = normalizeDestination(payload.destinationsByField[field.id]!);
+        normalizedByField[field.id] = normalized;
+        if (!seenDest.has(normalized)) {
+          seenDest.add(normalized);
+          uniqueDestinations.push(normalized);
+        }
+      }
+
+      if (payload.mode === 'replace') {
+        const existing = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
+        if (!existing || existing.status !== 'active') {
+          refuse('vault_reference_inactive', 'connection-replace-inactive');
+        }
+        if (existing.currentVersion !== payload.expectedVersion) {
+          refuse('vault_reference_conflict', 'connection-replace-version');
+        }
+        const activeGrants = ctx.tx.all<{
+          readonly grant_id: string;
+          readonly field: string | null;
+          readonly destination: string | null;
+        }>(
+          `SELECT grant_id, field, destination FROM vault_grants
+           WHERE connection_id = ? AND vault_reference_id = ? AND status = 'active'`,
+          payload.connectionId,
+          payload.referenceId
+        );
+        const grantIdsByField: Record<string, string> = {};
+        for (const row of activeGrants) {
+          if (row.field) grantIdsByField[row.field] = row.grant_id;
+        }
+        for (const field of payload.fields) {
+          const matching = activeGrants.find((g) => g.field === field.id);
+          if (
+            !matching ||
+            !matching.destination ||
+            normalizeDestination(matching.destination) !== normalizedByField[field.id]
+          ) {
+            refuse('vault_grant_conflict', 'connection-replace-grants-changed');
+          }
+        }
+        const nextVersion = payload.expectedVersion + 1;
+        ctx.tx.run(
+          `UPDATE vault_references
+           SET current_version = ?,
+               display_name = ?,
+               destinations_json = ?,
+               expires_at = ?,
+               updated_at = ?
+           WHERE reference_id = ? AND status = 'active' AND current_version = ?`,
+          nextVersion,
+          payload.displayName,
+          JSON.stringify(uniqueDestinations),
+          payload.expiresAt ?? null,
+          timestamp,
+          payload.referenceId,
+          payload.expectedVersion
+        );
+        putMaterial(ctx.tx, payload.referenceId, nextVersion, payload.sealed, timestamp);
+        const updated = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
+        if (!updated) refuse('vault_reference_not_found', 'connection-replace-readback');
+        return {
+          reference: updated,
+          version: nextVersion,
+          grantIdsByField,
+          replacedPrior: true,
+          priorReferenceIds: [payload.referenceId],
+        };
+      }
+
+      // mode === 'create': end any existing active core-connection grants & sole-use references for this connectionId.
+      const priorGrants = ctx.tx.all<{
+        readonly grant_id: string;
+        readonly vault_reference_id: string;
+      }>(
+        `SELECT grant_id, vault_reference_id FROM vault_grants
+         WHERE connection_id = ? AND status = 'active'`,
+        payload.connectionId
+      );
+      const priorRefIds = [...new Set(priorGrants.map((g) => g.vault_reference_id))];
+      if (priorGrants.length > 0) {
+        ctx.tx.run(
+          `UPDATE vault_grants
+           SET status = 'revoked',
+               ended_at = COALESCE(ended_at, ?),
+               ended_by_json = COALESCE(ended_by_json, ?),
+               ended_reason = COALESCE(ended_reason, 'replaced')
+           WHERE connection_id = ? AND status = 'active'`,
+          timestamp,
+          actorJson,
+          payload.connectionId
+        );
+        for (const priorRefId of priorRefIds) {
+          const remaining = ctx.tx.get<{ readonly count: number }>(
+            `SELECT COUNT(*) AS count FROM vault_grants
+             WHERE vault_reference_id = ? AND status = 'active'`,
+            priorRefId
+          );
+          if ((remaining?.count ?? 0) === 0) {
+            ctx.tx.run(
+              `UPDATE vault_references
+               SET status = 'revoked',
+                   ended_at = COALESCE(ended_at, ?),
+                   ended_by_json = COALESCE(ended_by_json, ?),
+                   ended_reason = COALESCE(ended_reason, 'replaced'),
+                   updated_at = ?
+               WHERE reference_id = ? AND status = 'active'`,
+              timestamp,
+              actorJson,
+              timestamp,
+              priorRefId
+            );
+            deleteVaultValue(ctx.tx, priorRefId);
+          }
+        }
+      }
+
+      // Insert new custom item (workers_may_hold = 0, people_may_see = 0) + material + sole core-connection grants.
+      ctx.tx.run(
+        `INSERT INTO vault_references (
+          reference_id,
+          display_name,
+          secret_kind,
+          status,
+          current_version,
+          fields_json,
+          workers_may_hold,
+          people_may_see,
+          destinations_json,
+          expires_at,
+          created_by_json,
+          created_at,
+          updated_at
+        ) VALUES (?, ?, 'custom', 'active', 1, ?, 0, 0, ?, ?, ?, ?, ?)`,
+        payload.referenceId,
+        payload.displayName,
+        JSON.stringify(payload.fields),
+        JSON.stringify(uniqueDestinations),
+        payload.expiresAt ?? null,
+        actorJson,
+        timestamp,
+        timestamp
+      );
+      putMaterial(ctx.tx, payload.referenceId, 1, payload.sealed, timestamp);
+
+      const refOrigin: VaultSupplyOrigin =
+        scope === 'core'
+          ? { scope: 'server', id: 'server', generation: 1 }
+          : scope === 'workspace'
+            ? { scope: 'workspace', id: payload.workspaceId!, generation: ctx.generation ?? 1 }
+            : { scope: 'user', id: payload.userId!, generation: 1 };
+      const lifetime = payload.ownerScope;
+      const grantIdsByField: Record<string, string> = {};
+      for (const field of payload.fields) {
+        const grantId = payload.grantIdsByField[field.id]!;
+        grantIdsByField[field.id] = grantId;
+        if (scope === 'workspace') {
+          ctx.tx.run(
+            `INSERT INTO vault_grants (
+              schema_version, grant_id, issuance, vault_reference_id,
+              reference_scope, reference_owner_id, reference_generation,
+              subject_summary, target_agent_id, target_launch_id, target_capability_id,
+              allowed_injection_paths, lifetime, policy_decision_id, approval_id,
+              status, created_at, expires_at, field, destination, connection_id, share_id
+            ) VALUES (?, ?, 'target', ?, ?, ?, ?, ?, NULL, NULL, NULL, '["core-connection"]', ?, NULL, NULL, 'active', ?, ?, ?, ?, ?, NULL)`,
+            writeRetainedV1({}).schemaVersion,
+            grantId,
+            payload.referenceId,
+            refOrigin.scope,
+            refOrigin.id,
+            refOrigin.generation,
+            `Core connection ${payload.connectionId} (${field.id})`,
+            lifetime,
+            timestamp,
+            payload.expiresAt ?? null,
+            field.id,
+            normalizedByField[field.id]!,
+            payload.connectionId
+          );
+        } else {
+          ctx.tx.run(
+            `INSERT INTO vault_grants (
+              schema_version, grant_id, issuance, vault_reference_id,
+              reference_scope, reference_owner_id, reference_generation,
+              subject_summary, target_agent_id, target_launch_id, target_capability_id,
+              allowed_injection_paths, lifetime, policy_decision_id, approval_id,
+              status, created_at, expires_at, field, destination, connection_id
+            ) VALUES (?, ?, 'target', ?, ?, ?, ?, ?, NULL, NULL, NULL, '["core-connection"]', ?, NULL, NULL, 'active', ?, ?, ?, ?, ?)`,
+            writeRetainedV1({}).schemaVersion,
+            grantId,
+            payload.referenceId,
+            refOrigin.scope,
+            refOrigin.id,
+            refOrigin.generation,
+            `Core connection ${payload.connectionId} (${field.id})`,
+            lifetime,
+            timestamp,
+            payload.expiresAt ?? null,
+            field.id,
+            normalizedByField[field.id]!,
+            payload.connectionId
+          );
+        }
+      }
+      const created = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
+      if (!created) refuse('vault_reference_not_found', 'connection-create-readback');
+      return {
+        reference: created,
+        version: 1,
+        grantIdsByField,
+        replacedPrior: priorGrants.length > 0,
+        priorReferenceIds: priorRefIds,
+      };
+    },
+  },
+
+  connectionRemove: {
+    kind: 'write',
+    op: 'vault.connection.remove',
+    families: ['core', 'workspace', 'user'],
+    validateInput: (payload: unknown): z.infer<typeof ConnectionRemoveInputSchema> =>
+      ConnectionRemoveInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof ConnectionRemoveInputSchema>) => ownerDbKey(payload),
+    authorize: (ctx: StorageReadContext, payload: z.infer<typeof ConnectionRemoveInputSchema>) => {
+      assertTargetMatchesOwner(ctx, payload);
+      return { allowed: true as const, grant: null };
+    },
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly connectionId: string;
+        readonly revokedGrantCount: number;
+        readonly revokedReferenceIds: readonly string[];
+      },
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: z.infer<typeof ConnectionRemoveInputSchema>) =>
+        payload.connectionId,
+      key: (result: { readonly connectionId: string }) => result.connectionId,
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: z.infer<typeof ConnectionRemoveInputSchema>) => {
+      const timestamp = payload.now ?? new Date().toISOString();
+      const actorJson = JSON.stringify(payload.actor);
+      const activeGrants = ctx.tx.all<{
+        readonly grant_id: string;
+        readonly vault_reference_id: string;
+      }>(
+        `SELECT grant_id, vault_reference_id FROM vault_grants
+         WHERE connection_id = ? AND status = 'active'`,
+        payload.connectionId
+      );
+      const revokedGrants = ctx.tx.run(
+        `UPDATE vault_grants
+         SET status = 'revoked',
+             ended_at = COALESCE(ended_at, ?),
+             ended_by_json = COALESCE(ended_by_json, ?),
+             ended_reason = COALESCE(ended_reason, 'withdrawn')
+         WHERE connection_id = ? AND status = 'active'`,
+        timestamp,
+        actorJson,
+        payload.connectionId
+      );
+      const refIds = [...new Set(activeGrants.map((g) => g.vault_reference_id))];
+      const revokedReferenceIds: string[] = [];
+      for (const refId of refIds) {
+        const res = ctx.tx.run(
+          `UPDATE vault_references
+           SET status = 'revoked',
+               ended_at = COALESCE(ended_at, ?),
+               ended_by_json = COALESCE(ended_by_json, ?),
+               ended_reason = COALESCE(ended_reason, 'withdrawn'),
+               updated_at = ?
+           WHERE reference_id = ? AND status = 'active'`,
+          timestamp,
+          actorJson,
+          timestamp,
+          refId
+        );
+        if (res.changes > 0) {
+          deleteVaultValue(ctx.tx, refId);
+          revokedReferenceIds.push(refId);
+        }
+      }
+      ctx.tx.run(
+        `UPDATE vault_use_records
+         SET stop_requested_at = COALESCE(stop_requested_at, ?)
+         WHERE connection_id = ?
+           AND holder_kind = 'program'
+           AND holder_ended_at IS NULL`,
+        timestamp,
+        payload.connectionId
+      );
+      return {
+        connectionId: payload.connectionId,
+        revokedGrantCount: revokedGrants.changes,
+        revokedReferenceIds,
+      };
     },
   },
 
@@ -5609,32 +6049,51 @@ export async function advanceVaultReferenceOffMain(
         ? input.now()
         : input.now
       : undefined;
-  const { value } = await decidedWrite(
-    () =>
-      getCoreStorageClient(dataRoot).write(target, vaultOps.referenceAdvance, {
-        ...(input.actor !== undefined ? { actor: input.actor } : {}),
-        ownerScope: owner.ownerScope,
-        ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
-        ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
+  let value: VaultReferenceRecord;
+  try {
+    ({ value } = await decidedWrite(
+      () =>
+        getCoreStorageClient(dataRoot).write(target, vaultOps.referenceAdvance, {
+          ...(input.actor !== undefined ? { actor: input.actor } : {}),
+          ownerScope: owner.ownerScope,
+          ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
+          ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
+          referenceId: input.referenceId,
+          currentVersion: input.currentVersion,
+          expectedWriterGeneration: input.expectedWriterGeneration,
+          sealed: input.sealed,
+          ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
+          ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+          ...(input.destinations !== undefined
+            ? { destinations: input.destinations === null ? null : [...input.destinations] }
+            : {}),
+          ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+          ...(nowStr !== undefined ? { now: nowStr } : {}),
+          ...(input.audit !== undefined ? { audit: input.audit } : {}),
+        }),
+      async () => {
+        const item = await readVaultItem(dataRoot, owner, input.referenceId);
+        const reference = committedReference(item, input.currentVersion, input.sealed);
+        return reference && { value: reference };
+      }
+    ));
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
+      await notifyVaultEnding(dataRoot, {
+        kind: 'reference-replaced',
+        owner,
         referenceId: input.referenceId,
-        currentVersion: input.currentVersion,
-        expectedWriterGeneration: input.expectedWriterGeneration,
-        sealed: input.sealed,
-        ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
-        ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
-        ...(input.destinations !== undefined
-          ? { destinations: input.destinations === null ? null : [...input.destinations] }
-          : {}),
-        ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
-        ...(nowStr !== undefined ? { now: nowStr } : {}),
-        ...(input.audit !== undefined ? { audit: input.audit } : {}),
-      }),
-    async () => {
-      const item = await readVaultItem(dataRoot, owner, input.referenceId);
-      const reference = committedReference(item, input.currentVersion, input.sealed);
-      return reference && { value: reference };
+        outcome: 'unknown',
+      });
     }
-  );
+    throw error;
+  }
+  await notifyVaultEnding(dataRoot, {
+    kind: 'reference-replaced',
+    owner,
+    referenceId: input.referenceId,
+    outcome: 'stored',
+  });
   return value;
 }
 
@@ -5654,22 +6113,48 @@ export async function editVaultReferenceOffMain(
   }
 ): Promise<VaultReferenceRecord> {
   const target = await resolveVaultTarget(dataRoot, input.owner, 'write');
-  const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.referenceEdit, {
-    ownerScope: input.owner.ownerScope,
-    ...(input.owner.workspaceId !== undefined ? { workspaceId: input.owner.workspaceId } : {}),
-    ...(input.owner.userId !== undefined ? { userId: input.owner.userId } : {}),
-    actor: input.actor,
-    referenceId: input.referenceId,
-    ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
-    ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
-    ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
-    ...(input.destinations !== undefined
-      ? { destinations: input.destinations === null ? null : [...input.destinations] }
-      : {}),
-    ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
-    ...(input.now !== undefined ? { now: input.now } : {}),
-    ...(input.audit !== undefined ? { audit: input.audit } : {}),
-  });
+  const narrowsLimits =
+    input.workersMayHold !== undefined ||
+    input.peopleMaySee !== undefined ||
+    input.destinations !== undefined ||
+    input.expiresAt !== undefined;
+  let value: VaultReferenceRecord;
+  try {
+    ({ value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.referenceEdit, {
+      ownerScope: input.owner.ownerScope,
+      ...(input.owner.workspaceId !== undefined ? { workspaceId: input.owner.workspaceId } : {}),
+      ...(input.owner.userId !== undefined ? { userId: input.owner.userId } : {}),
+      actor: input.actor,
+      referenceId: input.referenceId,
+      ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
+      ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
+      ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+      ...(input.destinations !== undefined
+        ? { destinations: input.destinations === null ? null : [...input.destinations] }
+        : {}),
+      ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+      ...(input.now !== undefined ? { now: input.now } : {}),
+      ...(input.audit !== undefined ? { audit: input.audit } : {}),
+    }));
+  } catch (error) {
+    if (narrowsLimits && error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
+      await notifyVaultEnding(dataRoot, {
+        kind: 'reference-narrowed',
+        owner: input.owner,
+        referenceId: input.referenceId,
+        outcome: 'unknown',
+      });
+    }
+    throw error;
+  }
+  if (narrowsLimits) {
+    await notifyVaultEnding(dataRoot, {
+      kind: 'reference-narrowed',
+      owner: input.owner,
+      referenceId: input.referenceId,
+      outcome: 'stored',
+    });
+  }
   return value;
 }
 
@@ -5843,14 +6328,37 @@ export async function revokeVaultReferenceOffMain(
       }
     }
   };
-  const { value } = await decidedWrite(
-    () => writeRevoke(true),
-    async () =>
-      (await getVaultReferenceOffMain(dataRoot, owner, input.referenceId))?.status === 'revoked'
-        ? // It is stored with its record. The same write again only tells what follows from it.
-          writeRevoke(false)
-        : null
-  );
+  let value: {
+    readonly reference: VaultReferenceRecord;
+    readonly revokedGrantIds: readonly string[];
+    readonly origin: VaultSupplyOrigin;
+  };
+  try {
+    ({ value } = await decidedWrite(
+      () => writeRevoke(true),
+      async () =>
+        (await getVaultReferenceOffMain(dataRoot, owner, input.referenceId))?.status === 'revoked'
+          ? // It is stored with its record. The same write again only tells what follows from it.
+            writeRevoke(false)
+          : null
+    ));
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
+      await notifyVaultEnding(dataRoot, {
+        kind: 'reference-ended',
+        owner,
+        referenceId: input.referenceId,
+        outcome: 'unknown',
+      });
+    }
+    throw error;
+  }
+  await notifyVaultEnding(dataRoot, {
+    kind: 'reference-ended',
+    owner,
+    referenceId: input.referenceId,
+    outcome: 'stored',
+  });
   // The server database holds its grants, plans and receipts together, so that write did everything.
   if (owner.ownerScope === 'server') return value.reference;
   return finishWithdrawal(value.reference, async (attempt) => {
@@ -6153,18 +6661,39 @@ export async function revokeVaultGrantOffMain(
     reason: input.reason,
     ...(nowStr !== undefined ? { now: nowStr } : {}),
   };
-  const { value } = await decidedWrite(
-    () =>
-      getCoreStorageClient(dataRoot).write(target, vaultOps.grantRevoke, {
-        ...request,
-        ...(input.audit !== undefined ? { audit: input.audit } : {}),
-      }),
-    async () =>
-      (await getVaultGrantOffMain(dataRoot, owner, input.grantId))?.status === 'revoked'
-        ? // It is stored with its record. The same write again only tells what follows from it.
-          getCoreStorageClient(dataRoot).write(target, vaultOps.grantRevoke, request)
-        : null
-  );
+  let value: { readonly grant: VaultGrantRecord; readonly origin: VaultSupplyOrigin };
+  try {
+    ({ value } = await decidedWrite(
+      () =>
+        getCoreStorageClient(dataRoot).write(target, vaultOps.grantRevoke, {
+          ...request,
+          ...(input.audit !== undefined ? { audit: input.audit } : {}),
+        }),
+      async () =>
+        (await getVaultGrantOffMain(dataRoot, owner, input.grantId))?.status === 'revoked'
+          ? // It is stored with its record. The same write again only tells what follows from it.
+            getCoreStorageClient(dataRoot).write(target, vaultOps.grantRevoke, request)
+          : null
+    ));
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
+      await notifyVaultEnding(dataRoot, {
+        kind: 'grant-ended',
+        owner,
+        grantId: input.grantId,
+        outcome: 'unknown',
+      });
+    }
+    throw error;
+  }
+  await notifyVaultEnding(dataRoot, {
+    kind: 'grant-ended',
+    owner,
+    grantId: input.grantId,
+    referenceId: value.grant.vaultReferenceId,
+    connectionId: value.grant.connectionId ?? null,
+    outcome: 'stored',
+  });
   if (owner.ownerScope === 'server') return value.grant;
   return finishWithdrawal(value.grant, (attempt) =>
     attempt(() => cascadeGrantRevocationOffMain(dataRoot, input.grantId, value.origin, nowStr))
@@ -6244,18 +6773,45 @@ export async function narrowVaultGrantOffMain(
       ...(nowStr !== undefined ? { now: nowStr } : {}),
       ...(input.audit !== undefined ? { audit: input.audit } : {}),
     };
-    const { value } = await decidedWrite(
-      () => getCoreStorageClient(dataRoot).write(target, vaultOps.grantNarrow, request),
-      async () => {
-        const [revokedGrant, grant] = await Promise.all([
-          getVaultGrantOffMain(dataRoot, sourceGrant, input.grantId),
-          getVaultGrantOffMain(dataRoot, sourceGrant, input.replacementGrantId),
-        ]);
-        return revokedGrant && grant
-          ? { value: { revokedGrant, grant, origin: originOfGrant(sourceGrant, target) } }
-          : null;
+    let value: {
+      readonly revokedGrant: VaultGrantRecord;
+      readonly grant: VaultGrantRecord;
+      readonly origin: VaultSupplyOrigin;
+    };
+    try {
+      ({ value } = await decidedWrite(
+        () => getCoreStorageClient(dataRoot).write(target, vaultOps.grantNarrow, request),
+        async () => {
+          const [revokedGrant, grant] = await Promise.all([
+            getVaultGrantOffMain(dataRoot, sourceGrant, input.grantId),
+            getVaultGrantOffMain(dataRoot, sourceGrant, input.replacementGrantId),
+          ]);
+          return revokedGrant && grant
+            ? { value: { revokedGrant, grant, origin: originOfGrant(sourceGrant, target) } }
+            : null;
+        }
+      ));
+    } catch (error) {
+      if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
+        await notifyVaultEnding(dataRoot, {
+          kind: 'grant-ended',
+          owner: sourceGrant,
+          grantId: input.grantId,
+          referenceId: sourceGrant.vaultReferenceId,
+          connectionId: sourceGrant.connectionId ?? null,
+          outcome: 'unknown',
+        });
       }
-    );
+      throw error;
+    }
+    await notifyVaultEnding(dataRoot, {
+      kind: 'grant-ended',
+      owner: sourceGrant,
+      grantId: input.grantId,
+      referenceId: sourceGrant.vaultReferenceId,
+      connectionId: sourceGrant.connectionId ?? null,
+      outcome: 'stored',
+    });
     const narrowed = { revokedGrant: value.revokedGrant, grant: value.grant };
     if (sourceGrant.ownerScope === 'server') return narrowed;
     return await finishWithdrawal(narrowed, (attempt) =>
@@ -6415,21 +6971,45 @@ export async function narrowVaultGrantCommandOffMain(
       ...(nowStr !== undefined ? { now: nowStr } : {}),
       ...(input.audit !== undefined ? { audit: input.audit } : {}),
     };
-    const { value, replayed } = await decidedWrite<{
-      readonly value: { revokedGrant: VaultGrantRecord; grant: VaultGrantRecord };
-      readonly replayed: boolean;
-    }>(
-      () => getCoreStorageClient(dataRoot).write(target, vaultOps.grantNarrowCommand, request),
-      async () => {
-        const made = await getCoreStorageClient(dataRoot).findReplay(
-          target,
-          vaultOps.grantNarrowCommand,
-          request
-        );
-        // It is this command itself, so what follows from it is still to be done.
-        return made && { value: made.value, replayed: false };
+    let value: { revokedGrant: VaultGrantRecord; grant: VaultGrantRecord };
+    let replayed: boolean;
+    try {
+      ({ value, replayed } = await decidedWrite<{
+        readonly value: { revokedGrant: VaultGrantRecord; grant: VaultGrantRecord };
+        readonly replayed: boolean;
+      }>(
+        () => getCoreStorageClient(dataRoot).write(target, vaultOps.grantNarrowCommand, request),
+        async () => {
+          const made = await getCoreStorageClient(dataRoot).findReplay(
+            target,
+            vaultOps.grantNarrowCommand,
+            request
+          );
+          // It is this command itself, so what follows from it is still to be done.
+          return made && { value: made.value, replayed: false };
+        }
+      ));
+    } catch (error) {
+      if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
+        await notifyVaultEnding(dataRoot, {
+          kind: 'grant-ended',
+          owner: sourceGrant,
+          grantId: input.grantId,
+          referenceId: sourceGrant.vaultReferenceId,
+          connectionId: sourceGrant.connectionId ?? null,
+          outcome: 'unknown',
+        });
       }
-    );
+      throw error;
+    }
+    await notifyVaultEnding(dataRoot, {
+      kind: 'grant-ended',
+      owner: sourceGrant,
+      grantId: input.grantId,
+      referenceId: sourceGrant.vaultReferenceId,
+      connectionId: sourceGrant.connectionId ?? null,
+      outcome: 'stored',
+    });
     if (!replayed && sourceGrant.ownerScope !== 'server') {
       await cascadeGrantRevocationOffMain(
         dataRoot,
@@ -7149,10 +7729,202 @@ export async function sealWorkspaceVaultOffMain(
   workspaceId: string,
   now?: string
 ): Promise<void> {
-  await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.supplySealWorkspace, {
+  try {
+    await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.supplySealWorkspace, {
+      workspaceId,
+      ...(now !== undefined ? { now } : {}),
+    });
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
+      await notifyVaultEnding(dataRoot, {
+        kind: 'workspace-closed',
+        workspaceId,
+        reason: 'deleted',
+        outcome: 'unknown',
+      });
+    }
+    throw error;
+  }
+  await notifyVaultEnding(dataRoot, {
+    kind: 'workspace-closed',
     workspaceId,
-    ...(now !== undefined ? { now } : {}),
+    reason: 'deleted',
+    outcome: 'stored',
   });
+}
+
+/** Stores or replaces a connection's secret item and `core-connection` grant(s) atomically. */
+export async function storeConnectionSecretOffMain(
+  dataRoot: string,
+  input: z.infer<typeof ConnectionStoreInputSchema>
+): Promise<{
+  readonly reference: VaultReferenceRecord;
+  readonly version: number;
+  readonly grantIdsByField: Readonly<Record<string, string>>;
+  readonly replacedPrior: boolean;
+}> {
+  const owner: VaultOwnerScopeTarget = {
+    ownerScope: input.ownerScope,
+    ...(input.workspaceId !== undefined ? { workspaceId: input.workspaceId } : {}),
+    ...(input.userId !== undefined ? { userId: input.userId } : {}),
+  };
+  const target = await resolveVaultTarget(dataRoot, owner, 'write');
+  let value: {
+    readonly reference: VaultReferenceRecord;
+    readonly version: number;
+    readonly grantIdsByField: Readonly<Record<string, string>>;
+    readonly replacedPrior: boolean;
+    readonly priorReferenceIds: readonly string[];
+  };
+  try {
+    ({ value } = await getCoreStorageClient(dataRoot).write(
+      target,
+      vaultOps.connectionStore,
+      input
+    ));
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
+      await notifyVaultEnding(dataRoot, {
+        kind: 'reference-replaced',
+        owner,
+        referenceId: input.referenceId,
+        outcome: 'unknown',
+      });
+    }
+    throw error;
+  }
+  if (value.replacedPrior) {
+    for (const priorRefId of value.priorReferenceIds) {
+      await notifyVaultEnding(dataRoot, {
+        kind: 'reference-replaced',
+        owner,
+        referenceId: priorRefId,
+        outcome: 'stored',
+      });
+    }
+  }
+  return {
+    reference: value.reference,
+    version: value.version,
+    grantIdsByField: value.grantIdsByField,
+    replacedPrior: value.replacedPrior,
+  };
+}
+
+/** Ends a connection's active grants and secret item atomically and wakes active sessions. */
+export async function removeConnectionSecretsOffMain(
+  dataRoot: string,
+  input: {
+    readonly owner: VaultOwnerScopeTarget;
+    readonly actor: ActorRef;
+    readonly connectionId: string;
+    readonly now?: string | undefined;
+  }
+): Promise<{
+  readonly revokedGrantCount: number;
+  readonly revokedReferenceIds: readonly string[];
+}> {
+  const target = await resolveVaultTarget(dataRoot, input.owner, 'write');
+  const payload = {
+    ownerScope: input.owner.ownerScope,
+    ...(input.owner.workspaceId !== undefined ? { workspaceId: input.owner.workspaceId } : {}),
+    ...(input.owner.userId !== undefined ? { userId: input.owner.userId } : {}),
+    actor: input.actor,
+    connectionId: input.connectionId,
+    ...(input.now !== undefined ? { now: input.now } : {}),
+  };
+  let value: {
+    readonly revokedGrantCount: number;
+    readonly revokedReferenceIds: readonly string[];
+  };
+  try {
+    ({ value } = await decidedWrite(
+      () => getCoreStorageClient(dataRoot).write(target, vaultOps.connectionRemove, payload),
+      async () => {
+        const grants = await listVaultGrantsOffMain(dataRoot, input.owner, { status: 'active' });
+        const remaining = grants.filter((g) => g.connectionId === input.connectionId);
+        return remaining.length === 0
+          ? {
+              replayed: false,
+              value: {
+                connectionId: input.connectionId,
+                revokedGrantCount: 0,
+                revokedReferenceIds: [],
+              },
+            }
+          : null;
+      }
+    ));
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
+      await notifyVaultEnding(dataRoot, {
+        kind: 'connection-removed',
+        owner: input.owner,
+        connectionId: input.connectionId,
+        outcome: 'unknown',
+      });
+    }
+    throw error;
+  }
+  await notifyVaultEnding(dataRoot, {
+    kind: 'connection-removed',
+    owner: input.owner,
+    connectionId: input.connectionId,
+    outcome: 'stored',
+  });
+  return value;
+}
+
+/** Records history-only arrival (`delivered_at`) for all open uses of one connection program session. */
+export async function markProgramSessionDeliveredOffMain(
+  dataRoot: string,
+  owner: VaultOwnerScopeTarget,
+  input: {
+    readonly sessionId: string;
+    readonly connectionId: string;
+    readonly deliveredAt?: string | undefined;
+  }
+): Promise<{ readonly updatedCount: number }> {
+  const target = await resolveVaultTarget(dataRoot, owner, 'write');
+  const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.useMarkDelivered, {
+    ownerScope: owner.ownerScope,
+    ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
+    ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
+    programSession: {
+      sessionId: input.sessionId,
+      connectionId: input.connectionId,
+    },
+    deliveredAt: input.deliveredAt ?? new Date().toISOString(),
+  });
+  return value;
+}
+
+/** Records OS-verified process exit (`holder_end_proof = 'exit'`) for one connection program session. */
+export async function markProgramSessionExitedOffMain(
+  dataRoot: string,
+  owner: VaultOwnerScopeTarget,
+  input: {
+    readonly sessionId: string;
+    readonly connectionId: string;
+    readonly endedAt?: string | undefined;
+  }
+): Promise<{ readonly endedCount: number }> {
+  const target = await resolveVaultTarget(dataRoot, owner, 'write');
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    target,
+    vaultOps.useMarkHolderEnded,
+    {
+      mode: 'program-session',
+      ownerScope: owner.ownerScope,
+      ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
+      ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
+      sessionId: input.sessionId,
+      connectionId: input.connectionId,
+      endedAt: input.endedAt ?? new Date().toISOString(),
+      proof: encodeHolderEndProof({ kind: 'exit' }),
+    }
+  );
+  return value;
 }
 
 export async function readIssuedGrantIdOffMain(

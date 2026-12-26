@@ -29,6 +29,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
+import { notifyVaultEnding } from './vault/vault-endings.js';
 import { remainingBackupIds } from './workspace/backup-removal.js';
 import { settleInterruptedWorkspaceExports } from './workspace/export-service.js';
 import { readWorkspaceMemberStatusOffMain, throwWorkspaceError } from './workspace-provisioning.js';
@@ -479,6 +480,17 @@ export async function archiveWorkspaceOffMain(
         }
         // A Turn that still ends wakes the archive itself.
         if (!waits.get(client)?.has(input.workspaceId)) goOnLater(client, input.workspaceId);
+        if (
+          currentRecord.lifecycleState === 'archiving' ||
+          (error instanceof ControlStoreWorkerError && error.commit === 'unknown')
+        ) {
+          await notifyVaultEnding(dataRoot, {
+            kind: 'workspace-closed',
+            workspaceId: input.workspaceId,
+            reason: 'archived',
+            outcome: 'unknown',
+          });
+        }
         throwUnfinished(
           error,
           currentRecord.lifecycleState === 'archiving'
@@ -497,6 +509,12 @@ export async function archiveWorkspaceOffMain(
           409
         );
       }
+      await notifyVaultEnding(dataRoot, {
+        kind: 'workspace-closed',
+        workspaceId: input.workspaceId,
+        reason: currentRecord.lifecycleState === 'deleted' ? 'deleted' : 'archived',
+        outcome: 'stored',
+      });
       return {
         workspaceId: input.workspaceId,
         state: currentRecord.lifecycleState,
@@ -841,6 +859,12 @@ async function deleteUnderGate(
           check: 'retired',
         });
         invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
+        await notifyVaultEnding(dataRoot, {
+          kind: 'workspace-closed',
+          workspaceId: input.workspaceId,
+          reason: 'deleted',
+          outcome: 'stored',
+        });
         const left = await cleanUpDeletedWorkspaces(dataRoot, [
           {
             edge: 'W8',
@@ -1130,6 +1154,12 @@ async function deleteUnderGate(
           check: 'retired',
         });
         invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
+        await notifyVaultEnding(dataRoot, {
+          kind: 'workspace-closed',
+          workspaceId: input.workspaceId,
+          reason: 'deleted',
+          outcome: 'stored',
+        });
 
         // W8 has committed. Reap only the verified retired root off-Main; a cleanup hold leaves it retired for a later attempt.
         const left = await cleanUpDeletedWorkspaces(dataRoot, [

@@ -762,7 +762,7 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
           peopleMaySee: true,
           destinations: null,
           expiresAt: '2026-12-27T00:00:00.000Z',
-          now: '2026-12-26T01:30:00.000Z',
+          now: () => '2026-12-26T01:30:00.000Z',
         })
     );
     expect(replaced.currentVersion).toBe(2);

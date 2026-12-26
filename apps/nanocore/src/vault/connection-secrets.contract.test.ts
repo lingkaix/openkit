@@ -1,0 +1,869 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
+import { afterEach, describe, expect, it } from 'vitest';
+import { disableCanonicalUserOffMain } from '../auth/identity-storage.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
+import {
+  type ConnectionSecretEndingNotice,
+  createVaultConnectionSecretsPort,
+  listOpenConnectionProgramHoldersOffMain,
+  type ManagedVaultConnectionSecretsPort,
+} from './connection-secrets.js';
+import type { ProgramHolderPlace } from './program-place.js';
+import { claimVaultValue } from './vault-claim.js';
+import {
+  createVaultGrantOffMain,
+  createVaultReferenceOffMain,
+  getVaultUseRecordOffMain,
+  listVaultUseRecordsOffMain,
+  revokeVaultReferenceOffMain,
+  sealWorkspaceVaultOffMain,
+} from './vault-storage.js';
+import { createVaultUnlockState } from './vault-unlock-state.js';
+
+const ADMIN_ACTOR = {
+  kind: 'user' as const,
+  id: 'usr_00000000-0000-7000-8000-000000000001',
+};
+
+const SECOND_USER_ID = 'usr_00000000-0000-7000-8000-000000000002';
+
+const PLACE_A: ProgramHolderPlace = {
+  kind: 'program',
+  bootId: 'boot-container-a',
+  pidNamespace: 'pid:[4026531900]',
+  initStartTime: '1000',
+};
+
+const PLACE_B: ProgramHolderPlace = {
+  kind: 'program',
+  bootId: 'boot-container-b',
+  pidNamespace: 'pid:[4026532100]',
+  initStartTime: '10',
+};
+
+describe('Vault core-connection secrets port and program-holder endings (Fact 11)', () => {
+  const fixtures: StorageFixture[] = [];
+  const ports: ManagedVaultConnectionSecretsPort[] = [];
+
+  afterEach(async () => {
+    while (ports.length > 0) {
+      ports.pop()!.dispose();
+    }
+    while (fixtures.length > 0) {
+      await fixtures.pop()!.close();
+    }
+  });
+
+  async function setup(place: ProgramHolderPlace = PLACE_A) {
+    const fixture = createStorageFixture([ADMIN_ACTOR.id, SECOND_USER_ID]);
+    fixtures.push(fixture);
+    fixture.core
+      .prepare(
+        `INSERT OR IGNORE INTO users (id, display_name, email, status)
+         VALUES (?, 'Ada', 'ada@example.com', 'active')`
+      )
+      .run(ADMIN_ACTOR.id);
+    fixture.core
+      .prepare(
+        `INSERT OR IGNORE INTO users (id, display_name, email, status)
+         VALUES (?, 'Grace', 'grace@example.com', 'active')`
+      )
+      .run(SECOND_USER_ID);
+    const unlock = createVaultUnlockState({ dataRoot: fixture.dataRoot });
+    await unlock.unlock({ masterKey: randomBytes(32) });
+    let activePlace = place;
+    const port = createVaultConnectionSecretsPort({
+      dataRoot: fixture.dataRoot,
+      vaultBackend: () => unlock.backend(),
+      currentProgramPlace: () => activePlace,
+    });
+    ports.push(port);
+    return {
+      fixture,
+      unlock,
+      port,
+      setPlace(next: ProgramHolderPlace) {
+        activePlace = next;
+      },
+    };
+  }
+
+  it('isolates core-connection grants from Workers, tool servers, other connections, and other paths across server, workspace, and user owners', async () => {
+    const { fixture, unlock, port } = await setup();
+
+    const owners = [
+      { ownerScope: 'server' as const },
+      { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId },
+      { ownerScope: 'user' as const, userId: ADMIN_ACTOR.id },
+    ];
+
+    for (const owner of owners) {
+      const connectionId = `conn_${owner.ownerScope}_1`;
+      const stored = await port.storeConnectionSecret({
+        owner,
+        connectionId,
+        displayName: `Mail ${owner.ownerScope}`,
+        actor: ADMIN_ACTOR,
+        fields: [
+          { id: 'botToken', type: 'concealed', value: `bot-val-${owner.ownerScope}` },
+          { id: 'smtpPass', type: 'concealed', value: `smtp-val-${owner.ownerScope}` },
+        ],
+        destinationsByField: {
+          botToken: 'https://discord.com:443',
+          smtpPass: 'smtp.example.org:465',
+        },
+      });
+      expect(stored.version).toBe(1);
+      const tokenGrantId = stored.grantIdsByField.botToken!;
+
+      // Refused to a Worker (runtime-file).
+      await expect(
+        claimVaultValue({
+          dataRoot: fixture.dataRoot,
+          backend: unlock.backend(),
+          owner,
+          referenceId: stored.referenceId,
+          resolvingPath: 'grant',
+          grantId: tokenGrantId,
+          field: 'botToken',
+          injectionPath: 'runtime-file',
+          destination: 'https://discord.com',
+        })
+      ).rejects.toMatchObject({ refusalCode: 'grant-inactive' });
+
+      // Refused to a tool server (gateway-only).
+      await expect(
+        claimVaultValue({
+          dataRoot: fixture.dataRoot,
+          backend: unlock.backend(),
+          owner,
+          referenceId: stored.referenceId,
+          resolvingPath: 'grant',
+          grantId: tokenGrantId,
+          field: 'botToken',
+          injectionPath: 'gateway-only',
+          destination: 'https://discord.com',
+        })
+      ).rejects.toMatchObject({ refusalCode: 'grant-inactive' });
+
+      // Refused to another connectionId.
+      await expect(
+        claimVaultValue({
+          dataRoot: fixture.dataRoot,
+          backend: unlock.backend(),
+          owner,
+          referenceId: stored.referenceId,
+          resolvingPath: 'grant',
+          grantId: tokenGrantId,
+          field: 'botToken',
+          injectionPath: 'core-connection',
+          connectionId: 'conn_other',
+          destination: 'https://discord.com',
+        })
+      ).rejects.toMatchObject({ refusalCode: 'connection-mismatch' });
+
+      // Matching registered session succeeds for both fields (origin and host:port), and refuses wrong destination.
+      const sessionId = `sess_${owner.ownerScope}_1`;
+      port.registerSession({ sessionId, connectionId, owner });
+
+      const badDest = await port.claimConnectionField({
+        owner,
+        sessionId,
+        connectionId,
+        field: 'botToken',
+        destination: 'https://evil.example.com',
+      });
+      expect(badDest).toMatchObject({ ok: false, code: 'destination_mismatch' });
+
+      const claimedBot = await port.claimConnectionField({
+        owner,
+        sessionId,
+        connectionId,
+        field: 'botToken',
+        destination: 'HTTPS://DISCORD.COM',
+      });
+      expect(claimedBot).toMatchObject({
+        ok: true,
+        referenceId: stored.referenceId,
+        grantId: tokenGrantId,
+        value: `bot-val-${owner.ownerScope}`,
+      });
+
+      const claimedSmtp = await port.claimConnectionField({
+        owner,
+        sessionId,
+        connectionId,
+        field: 'smtpPass',
+        destination: 'SMTP.EXAMPLE.ORG:465',
+      });
+      expect(claimedSmtp).toMatchObject({
+        ok: true,
+        value: `smtp-val-${owner.ownerScope}`,
+      });
+
+      await port.reportConnectionSessionExited({ owner, sessionId, connectionId });
+    }
+
+    // A grant for another path (gateway-only) is refused when claimed via core-connection.
+    const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
+    const gwRefId = allocateEntityId('vault');
+    await unlock.backend().storeFields!(
+      {
+        referenceId: gwRefId,
+        declarations: [{ id: 'token', type: 'concealed' }],
+        fields: [{ id: 'token', value: 'tool-val-1' }],
+        metadata: wsOwner,
+      },
+      async (_v, sealed) =>
+        (
+          await createVaultReferenceOffMain(fixture.dataRoot, {
+            ...wsOwner,
+            actor: ADMIN_ACTOR,
+            referenceId: gwRefId,
+            displayName: 'Tool API',
+            secretKind: 'mcp-credential',
+            fields: [{ id: 'token', type: 'concealed' }],
+            workersMayHold: false,
+            peopleMaySee: false,
+            sealed,
+          })
+        ).reference
+    );
+    const gwGrantId = allocateEntityId('grant');
+    await createVaultGrantOffMain(fixture.dataRoot, {
+      ...wsOwner,
+      grantId: gwGrantId,
+      vaultReferenceId: gwRefId,
+      allowedInjectionPaths: ['gateway-only'],
+      lifetime: 'workspace',
+      field: 'token',
+      destination: 'https://api.example.com',
+    });
+    await expect(
+      claimVaultValue({
+        dataRoot: fixture.dataRoot,
+        backend: unlock.backend(),
+        owner: wsOwner,
+        referenceId: gwRefId,
+        resolvingPath: 'grant',
+        grantId: gwGrantId,
+        field: 'token',
+        injectionPath: 'core-connection',
+        connectionId: 'conn_hijack',
+        destination: 'https://api.example.com',
+      })
+    ).rejects.toMatchObject({ refusalCode: 'grant-inactive' });
+  });
+
+  it('wakes and stops running programs on replacement, withdrawal, vault lock, expiry, owner disable, and workspace closure', async () => {
+    const { fixture, unlock, port } = await setup();
+    const notices: ConnectionSecretEndingNotice[] = [];
+    let allowEndingReturn = true;
+    const events: string[] = [];
+
+    port.onEnding(async (notice) => {
+      events.push(`listener-start:${notice.reason}`);
+      notices.push(notice);
+      if (!allowEndingReturn) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      events.push(`listener-done:${notice.reason}`);
+    });
+
+    // 1. Replacement wakes and stops running session; new session claims version 2.
+    const serverOwner = { ownerScope: 'server' as const };
+    const first = await port.storeConnectionSecret({
+      owner: serverOwner,
+      connectionId: 'conn_chat_1',
+      displayName: 'Server Chat Bot',
+      actor: ADMIN_ACTOR,
+      fields: [{ id: 'token', type: 'concealed', value: 'bot-v1' }],
+      destinationsByField: { token: 'https://chat.example.com' },
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    port.registerSession({ sessionId: 'sess_v1', connectionId: 'conn_chat_1', owner: serverOwner });
+    const c1 = await port.claimConnectionField({
+      owner: serverOwner,
+      sessionId: 'sess_v1',
+      connectionId: 'conn_chat_1',
+      field: 'token',
+      destination: 'https://chat.example.com',
+    });
+    expect(c1).toMatchObject({ ok: true, value: 'bot-v1', expiresAt: '2099-01-01T00:00:00.000Z' });
+
+    allowEndingReturn = false;
+    const second = await port.storeConnectionSecret({
+      owner: serverOwner,
+      connectionId: 'conn_chat_1',
+      displayName: 'Server Chat Bot',
+      actor: ADMIN_ACTOR,
+      fields: [{ id: 'token', type: 'concealed', value: 'bot-v2' }],
+      destinationsByField: { token: 'https://chat.example.com' },
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    events.push('store-returned');
+    allowEndingReturn = true;
+    expect(second.referenceId).toBe(first.referenceId);
+    expect(second.version).toBe(2);
+    // Ending listener MUST finish BEFORE the replacement returns to the caller!
+    expect(events.indexOf('listener-done:replaced')).toBeLessThan(events.indexOf('store-returned'));
+    expect(port.isSessionStopped('sess_v1')).toBe(true);
+    expect(notices.at(-1)).toMatchObject({
+      reason: 'replaced',
+      connectionIds: ['conn_chat_1'],
+      sessionIds: ['sess_v1'],
+      outcomeUnknown: false,
+    });
+
+    // Stopped session cannot claim again; once OS reports exit, it leaves live sessions and new session claims version 2.
+    expect(
+      await port.claimConnectionField({
+        owner: serverOwner,
+        sessionId: 'sess_v1',
+        connectionId: 'conn_chat_1',
+        field: 'token',
+        destination: 'https://chat.example.com',
+      })
+    ).toMatchObject({ ok: false, code: 'session_stopped' });
+    await port.reportConnectionSessionExited({
+      owner: serverOwner,
+      sessionId: 'sess_v1',
+      connectionId: 'conn_chat_1',
+    });
+
+    port.registerSession({ sessionId: 'sess_v2', connectionId: 'conn_chat_1', owner: serverOwner });
+    expect(
+      await port.claimConnectionField({
+        owner: serverOwner,
+        sessionId: 'sess_v2',
+        connectionId: 'conn_chat_1',
+        field: 'token',
+        destination: 'https://chat.example.com',
+      })
+    ).toMatchObject({ ok: true, value: 'bot-v2' });
+
+    // 2. Removal stops sess_v2 and refuses new sessions.
+    await port.removeConnectionSecrets({
+      owner: serverOwner,
+      connectionId: 'conn_chat_1',
+      actor: ADMIN_ACTOR,
+    });
+    expect(port.isSessionStopped('sess_v2')).toBe(true);
+    expect(notices.at(-1)).toMatchObject({
+      reason: 'connection_removed',
+      connectionIds: ['conn_chat_1'],
+      sessionIds: ['sess_v2'],
+      outcomeUnknown: false,
+    });
+    port.registerSession({ sessionId: 'sess_v3', connectionId: 'conn_chat_1', owner: serverOwner });
+    expect(
+      await port.claimConnectionField({
+        owner: serverOwner,
+        sessionId: 'sess_v3',
+        connectionId: 'conn_chat_1',
+        field: 'token',
+        destination: 'https://chat.example.com',
+      })
+    ).toMatchObject({ ok: false, code: 'grant_ended' });
+
+    // 3. Expiry: an expired item refuses new claims with secret_expired.
+    await port.storeConnectionSecret({
+      owner: serverOwner,
+      connectionId: 'conn_exp_1',
+      displayName: 'Expired Bot',
+      actor: ADMIN_ACTOR,
+      fields: [{ id: 'token', type: 'concealed', value: 'bot-exp' }],
+      destinationsByField: { token: 'https://chat.example.com' },
+      expiresAt: '2020-01-01T00:00:00.000Z',
+    });
+    port.registerSession({
+      sessionId: 'sess_exp',
+      connectionId: 'conn_exp_1',
+      owner: serverOwner,
+    });
+    expect(
+      await port.claimConnectionField({
+        owner: serverOwner,
+        sessionId: 'sess_exp',
+        connectionId: 'conn_exp_1',
+        field: 'token',
+        destination: 'https://chat.example.com',
+      })
+    ).toMatchObject({ ok: false, code: 'secret_expired' });
+
+    // 4. Disabled User owner stops user connection sessions immediately.
+    const userOwner = { ownerScope: 'user' as const, userId: SECOND_USER_ID };
+    await port.storeConnectionSecret({
+      owner: userOwner,
+      connectionId: 'conn_user_mail',
+      displayName: 'Personal Mail',
+      actor: { kind: 'user', id: SECOND_USER_ID },
+      fields: [{ id: 'pass', type: 'concealed', value: 'mail-secret-1' }],
+      destinationsByField: { pass: 'imap.example.org:993' },
+    });
+    port.registerSession({
+      sessionId: 'sess_user_1',
+      connectionId: 'conn_user_mail',
+      owner: userOwner,
+    });
+    expect(
+      await port.claimConnectionField({
+        owner: userOwner,
+        sessionId: 'sess_user_1',
+        connectionId: 'conn_user_mail',
+        field: 'pass',
+        destination: 'imap.example.org:993',
+      })
+    ).toMatchObject({ ok: true, value: 'mail-secret-1' });
+    await disableCanonicalUserOffMain(fixture.dataRoot, {
+      actor: {
+        kind: 'local',
+        userId: ADMIN_ACTOR.id,
+      },
+      targetUserId: SECOND_USER_ID,
+      requestId: randomUUID(),
+      serverMode: false,
+    });
+    expect(port.isSessionStopped('sess_user_1')).toBe(true);
+    expect(notices.at(-1)).toMatchObject({
+      reason: 'owner_disabled',
+      owner: userOwner,
+      sessionIds: ['sess_user_1'],
+    });
+    port.registerSession({
+      sessionId: 'sess_user_2',
+      connectionId: 'conn_user_mail',
+      owner: userOwner,
+    });
+    expect(
+      await port.claimConnectionField({
+        owner: userOwner,
+        sessionId: 'sess_user_2',
+        connectionId: 'conn_user_mail',
+        field: 'pass',
+        destination: 'imap.example.org:993',
+      })
+    ).toMatchObject({ ok: false, code: 'owner_disabled' });
+
+    // 5. Workspace closure stops Workspace connection sessions, and Vault lock stops remaining sessions.
+    const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
+    await port.storeConnectionSecret({
+      owner: wsOwner,
+      connectionId: 'conn_ws_1',
+      displayName: 'Workspace Bot',
+      actor: ADMIN_ACTOR,
+      fields: [{ id: 'token', type: 'concealed', value: 'ws-bot-1' }],
+      destinationsByField: { token: 'https://bot.example.com' },
+    });
+    port.registerSession({ sessionId: 'sess_ws_1', connectionId: 'conn_ws_1', owner: wsOwner });
+    expect(
+      await port.claimConnectionField({
+        owner: wsOwner,
+        sessionId: 'sess_ws_1',
+        connectionId: 'conn_ws_1',
+        field: 'token',
+        destination: 'https://bot.example.com',
+      })
+    ).toMatchObject({ ok: true, value: 'ws-bot-1' });
+    await sealWorkspaceVaultOffMain(fixture.dataRoot, fixture.workspaceId);
+    expect(port.isSessionStopped('sess_ws_1')).toBe(true);
+    expect(notices.at(-1)).toMatchObject({
+      reason: 'workspace_closed',
+      owner: wsOwner,
+      sessionIds: ['sess_ws_1'],
+    });
+
+    // Vault lock stops active server session synchronously.
+    await port.storeConnectionSecret({
+      owner: serverOwner,
+      connectionId: 'conn_lock_1',
+      displayName: 'Lock Test Bot',
+      actor: ADMIN_ACTOR,
+      fields: [{ id: 'token', type: 'concealed', value: 'lock-bot-1' }],
+      destinationsByField: { token: 'https://lock.example.com' },
+    });
+    port.registerSession({
+      sessionId: 'sess_lock_1',
+      connectionId: 'conn_lock_1',
+      owner: serverOwner,
+    });
+    expect(
+      await port.claimConnectionField({
+        owner: serverOwner,
+        sessionId: 'sess_lock_1',
+        connectionId: 'conn_lock_1',
+        field: 'token',
+        destination: 'https://lock.example.com',
+      })
+    ).toMatchObject({ ok: true, value: 'lock-bot-1' });
+
+    unlock.lock();
+    expect(port.isSessionStopped('sess_lock_1')).toBe(true);
+    expect(notices.at(-1)).toMatchObject({
+      reason: 'vault_locked',
+    });
+    expect(notices.at(-1)?.sessionIds).toContain('sess_lock_1');
+  });
+
+  it('handles start-time ordering with delayed notification, unknown-outcome stop of running and starting sessions, and recovery when withdrawal was not stored', async () => {
+    const { fixture, port } = await setup();
+    const serverOwner = { ownerScope: 'server' as const };
+    const notices: ConnectionSecretEndingNotice[] = [];
+    port.onEnding((notice) => {
+      notices.push(notice);
+    });
+
+    const stored = await port.storeConnectionSecret({
+      owner: serverOwner,
+      connectionId: 'conn_race_1',
+      displayName: 'Race Bot',
+      actor: ADMIN_ACTOR,
+      fields: [{ id: 'token', type: 'concealed', value: 'race-val-1' }],
+      destinationsByField: { token: 'https://race.example.com' },
+    });
+
+    // Case 1: value claimed before ending and handed over before stop -> allowed, then named & stopped.
+    port.registerSession({
+      sessionId: 'sess_running',
+      connectionId: 'conn_race_1',
+      owner: serverOwner,
+    });
+    const handed = await port.claimConnectionField({
+      owner: serverOwner,
+      sessionId: 'sess_running',
+      connectionId: 'conn_race_1',
+      field: 'token',
+      destination: 'https://race.example.com',
+    });
+    expect(handed).toMatchObject({ ok: true, value: 'race-val-1' });
+
+    // Also register a second session that is STILL STARTING (no claim completed yet).
+    port.registerSession({
+      sessionId: 'sess_starting',
+      connectionId: 'conn_race_1',
+      owner: serverOwner,
+    });
+
+    // Simulate withdrawal with lost answer AND failed confirmation read -> unknown outcome, NOT committed!
+    const client = getCoreStorageClient(fixture.dataRoot);
+    const originalWrite = client.write.bind(client);
+    const originalRead = client.read.bind(client);
+    let intercepted = false;
+    client.write = (async (target, op, payload, options) => {
+      if (op.op === 'vault.reference.revoke' && !intercepted) {
+        intercepted = true;
+        throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+      }
+      return originalWrite(target, op, payload, options);
+    }) as typeof client.write;
+    client.read = (async (target, op, payload, options) => {
+      if (op.op === 'vault.reference.get' && intercepted) {
+        throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      }
+      return originalRead(target, op, payload, options);
+    }) as typeof client.read;
+
+    try {
+      await expect(
+        revokeVaultReferenceOffMain(fixture.dataRoot, {
+          owner: serverOwner,
+          actor: ADMIN_ACTOR,
+          referenceId: stored.referenceId,
+        })
+      ).rejects.toMatchObject({ code: 'commit-unknown', commit: 'unknown' });
+    } finally {
+      client.write = originalWrite;
+      client.read = originalRead;
+    }
+
+    // Both the running session AND the starting session MUST be stopped with outcomeUnknown: true!
+    expect(port.isSessionStopped('sess_running')).toBe(true);
+    expect(port.isSessionStopped('sess_starting')).toBe(true);
+    const unknownNotice = notices.at(-1);
+    expect(unknownNotice).toMatchObject({
+      reason: 'outcome_unknown',
+      outcomeUnknown: true,
+    });
+    expect(unknownNotice?.sessionIds).toContain('sess_running');
+    expect(unknownNotice?.sessionIds).toContain('sess_starting');
+
+    // Neither stopped session gets a secret afterwards.
+    expect(
+      await port.claimConnectionField({
+        owner: serverOwner,
+        sessionId: 'sess_starting',
+        connectionId: 'conn_race_1',
+        field: 'token',
+        destination: 'https://race.example.com',
+      })
+    ).toMatchObject({ ok: false, code: 'session_stopped' });
+
+    // Running session's use record is STILL open (not prematurely reported ended before OS exit!).
+    const openBeforeExit = await listOpenConnectionProgramHoldersOffMain(fixture.dataRoot, {
+      owner: serverOwner,
+      referenceId: stored.referenceId,
+    });
+    expect(openBeforeExit).toHaveLength(1);
+    expect(openBeforeExit[0]).toMatchObject({
+      connectionId: 'conn_race_1',
+      sessionId: 'sess_running',
+    });
+
+    // Because the withdrawal turned out NOT to be stored, a NEW session registers and claims cleanly!
+    port.registerSession({
+      sessionId: 'sess_recovered',
+      connectionId: 'conn_race_1',
+      owner: serverOwner,
+    });
+    const recoveredClaim = await port.claimConnectionField({
+      owner: serverOwner,
+      sessionId: 'sess_recovered',
+      connectionId: 'conn_race_1',
+      field: 'token',
+      destination: 'https://race.example.com',
+    });
+    expect(recoveredClaim).toMatchObject({ ok: true, value: 'race-val-1' });
+
+    // Real withdrawal now commits and refuses subsequent claims while racing with a concurrent claim.
+    port.registerSession({
+      sessionId: 'sess_concurrent',
+      connectionId: 'conn_race_1',
+      owner: serverOwner,
+    });
+    const [concurrentClaim, revokeResult] = await Promise.all([
+      port.claimConnectionField({
+        owner: serverOwner,
+        sessionId: 'sess_concurrent',
+        connectionId: 'conn_race_1',
+        field: 'token',
+        destination: 'https://race.example.com',
+      }),
+      revokeVaultReferenceOffMain(fixture.dataRoot, {
+        owner: serverOwner,
+        actor: ADMIN_ACTOR,
+        referenceId: stored.referenceId,
+      }),
+    ]);
+    expect(revokeResult.status).toBe('revoked');
+    if (concurrentClaim.ok) {
+      // If it claimed before the ending commit, its use record is recorded and the session is now stopped!
+      expect(port.isSessionStopped('sess_concurrent')).toBe(true);
+      const use = await getVaultUseRecordOffMain(
+        fixture.dataRoot,
+        serverOwner,
+        concurrentClaim.useId
+      );
+      expect(use?.holderId).toBe('sess_concurrent');
+    } else {
+      expect(['secret_ended', 'grant_ended', 'session_stopped']).toContain(concurrentClaim.code);
+    }
+
+    // Any claim strictly after the committed withdrawal is refused.
+    port.registerSession({
+      sessionId: 'sess_after',
+      connectionId: 'conn_race_1',
+      owner: serverOwner,
+    });
+    expect(
+      await port.claimConnectionField({
+        owner: serverOwner,
+        sessionId: 'sess_after',
+        connectionId: 'conn_race_1',
+        field: 'token',
+        destination: 'https://race.example.com',
+      })
+    ).toMatchObject({ ok: false, code: 'grant_ended' });
+  });
+
+  it('tracks arrival only after the next valid call (not a second initialize), requires OS exit proof, and closes unarrived records on container restart but not same-place or restored starts', async () => {
+    const { fixture, port, setPlace } = await setup(PLACE_A);
+    const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
+
+    const stored = await port.storeConnectionSecret({
+      owner: wsOwner,
+      connectionId: 'conn_imap_1',
+      displayName: 'Workspace Mail',
+      actor: ADMIN_ACTOR,
+      fields: [
+        { id: 'username', type: 'text', value: 'bot-mailbox' },
+        { id: 'password', type: 'concealed', value: 'imap-pass-1' },
+      ],
+      destinationsByField: {
+        username: 'imap.example.org:993',
+        password: 'imap.example.org:993',
+      },
+    });
+
+    // Session 1 claims both fields during initialize -> delivered_at stays null.
+    port.registerSession({ sessionId: 'sess_init_1', connectionId: 'conn_imap_1', owner: wsOwner });
+    const f1 = await port.claimConnectionField({
+      owner: wsOwner,
+      sessionId: 'sess_init_1',
+      connectionId: 'conn_imap_1',
+      field: 'username',
+      destination: 'imap.example.org:993',
+    });
+    const f2 = await port.claimConnectionField({
+      owner: wsOwner,
+      sessionId: 'sess_init_1',
+      connectionId: 'conn_imap_1',
+      field: 'password',
+      destination: 'imap.example.org:993',
+    });
+    expect(f1.ok && f2.ok).toBe(true);
+    if (!f1.ok || !f2.ok) throw new Error('expected claims to succeed');
+
+    // A second initialize on another session proves NO arrival for session 1.
+    port.registerSession({ sessionId: 'sess_init_2', connectionId: 'conn_imap_1', owner: wsOwner });
+    const f3 = await port.claimConnectionField({
+      owner: wsOwner,
+      sessionId: 'sess_init_2',
+      connectionId: 'conn_imap_1',
+      field: 'username',
+      destination: 'imap.example.org:993',
+    });
+    expect(f3.ok).toBe(true);
+
+    const u1Before = await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, f1.useId);
+    const u2Before = await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, f2.useId);
+    expect(u1Before?.deliveredAt).toBeNull();
+    expect(u2Before?.deliveredAt).toBeNull();
+
+    // Next valid call on sess_init_1 stamps delivered_at on both fields of sess_init_1 (not sess_init_2).
+    await port.markConnectionSecretDelivered({
+      owner: wsOwner,
+      sessionId: 'sess_init_1',
+      connectionId: 'conn_imap_1',
+    });
+    expect(
+      (await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, f1.useId))?.deliveredAt
+    ).not.toBeNull();
+    expect(
+      (await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, f2.useId))?.deliveredAt
+    ).not.toBeNull();
+    if (f3.ok) {
+      expect(
+        (await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, f3.useId))?.deliveredAt
+      ).toBeNull();
+    }
+
+    // Open holders still name sess_init_1 until OS exit is reported.
+    expect(
+      (
+        await listOpenConnectionProgramHoldersOffMain(fixture.dataRoot, {
+          owner: wsOwner,
+          connectionId: 'conn_imap_1',
+        })
+      ).map((h) => h.sessionId)
+    ).toContain('sess_init_1');
+
+    await port.reportConnectionSessionExited({
+      owner: wsOwner,
+      sessionId: 'sess_init_1',
+      connectionId: 'conn_imap_1',
+    });
+    const u1Exited = await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, f1.useId);
+    expect(u1Exited?.holderEndedAt).not.toBeNull();
+    expect(u1Exited?.holderEndProof).toBe('exit');
+
+    // Now test the two-field unarrived withdrawal + restart behavior (Fact 11 final sentence).
+    port.registerSession({
+      sessionId: 'sess_unarrived',
+      connectionId: 'conn_imap_1',
+      owner: wsOwner,
+    });
+    const un1 = await port.claimConnectionField({
+      owner: wsOwner,
+      sessionId: 'sess_unarrived',
+      connectionId: 'conn_imap_1',
+      field: 'username',
+      destination: 'imap.example.org:993',
+    });
+    const un2 = await port.claimConnectionField({
+      owner: wsOwner,
+      sessionId: 'sess_unarrived',
+      connectionId: 'conn_imap_1',
+      field: 'password',
+      destination: 'imap.example.org:993',
+    });
+    expect(un1.ok && un2.ok).toBe(true);
+
+    // Withdrawal stored before program ends (no arrival on either field).
+    await port.removeConnectionSecrets({
+      owner: wsOwner,
+      connectionId: 'conn_imap_1',
+      actor: ADMIN_ACTOR,
+    });
+
+    // Core starts at the SAME place -> records stay open and preview names the connection!
+    const samePlaceClose = await port.closeOpenProgramHoldersOnStartup();
+    expect(samePlaceClose.endedCount).toBe(0);
+    const openSamePlace = await listOpenConnectionProgramHoldersOffMain(fixture.dataRoot, {
+      owner: wsOwner,
+      referenceId: stored.referenceId,
+    });
+    expect(openSamePlace.map((h) => h.sessionId)).toContain('sess_unarrived');
+    expect(openSamePlace.find((h) => h.sessionId === 'sess_unarrived')?.useIds).toHaveLength(2);
+    expect(openSamePlace.find((h) => h.sessionId === 'sess_unarrived')?.arrived).toBe(false);
+
+    // Also verify a restored program record (with restoreId) is NEVER closed by container restart.
+    const restoredUseId = allocateEntityId('vu');
+    fixture.workspace
+      .prepare(
+        `INSERT INTO vault_use_records (
+          use_id, owner_scope, workspace_id, vault_reference_id, material_version,
+          resolving_path, grant_id, outcome, used_at, connection_id,
+          holder_kind, holder_id, holder_place_json
+        ) VALUES (?, 'workspace', ?, ?, 1, 'grant', ?, 'succeeded', '2026-12-26T00:00:00.000Z', 'conn_imap_1', 'program', 'sess_restored', ?)`
+      )
+      .run(
+        restoredUseId,
+        fixture.workspaceId,
+        stored.referenceId,
+        stored.grantIdsByField.username!,
+        JSON.stringify({ ...PLACE_A, restoreId: 'rst_whole_99' })
+      );
+
+    // Container restarts at PLACE_B -> both unarrived records (and sess_init_2) close by 'place',
+    // while the restored record stays open until administrator declares it!
+    setPlace(PLACE_B);
+    const restartClose = await port.closeOpenProgramHoldersOnStartup();
+    expect(restartClose.endedCount).toBe(3); // un1 + un2 + f3 (sess_init_2)
+
+    const usesAfterRestart = await listVaultUseRecordsOffMain(fixture.dataRoot, wsOwner, {
+      connectionId: 'conn_imap_1',
+      holderKind: 'program',
+    });
+    const unarrivedRows = usesAfterRestart.filter((u) => u.holderId === 'sess_unarrived');
+    expect(unarrivedRows).toHaveLength(2);
+    for (const row of unarrivedRows) {
+      expect(row.holderEndedAt).not.toBeNull();
+      expect(row.holderEndProof).toBe('place');
+      expect(row.stopRequestedAt).not.toBeNull();
+    }
+    const restoredRow = await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, restoredUseId);
+    expect(restoredRow?.holderEndedAt).toBeNull();
+
+    // New session after container restart must claim, which is refused because secrets were withdrawn.
+    port.registerSession({
+      sessionId: 'sess_post_restart',
+      connectionId: 'conn_imap_1',
+      owner: wsOwner,
+    });
+    expect(
+      await port.claimConnectionField({
+        owner: wsOwner,
+        sessionId: 'sess_post_restart',
+        connectionId: 'conn_imap_1',
+        field: 'password',
+        destination: 'imap.example.org:993',
+      })
+    ).toMatchObject({ ok: false, code: 'grant_ended' });
+  });
+});

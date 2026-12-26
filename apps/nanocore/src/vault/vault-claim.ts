@@ -474,73 +474,10 @@ export async function recordVaultHolderEndedOffMain(
   return markVaultHolderEndedOffMain(dataRoot, owner, input);
 }
 
-/** Notification payload emitted synchronously/awaited on every Vault ending or unknown ending outcome. */
-export type VaultEndingNotice =
-  | {
-      readonly kind: 'reference-ended' | 'reference-replaced';
-      readonly owner: VaultOwnerScopeTarget;
-      readonly referenceId: string;
-      readonly outcome: 'stored' | 'unknown';
-    }
-  | {
-      readonly kind: 'grant-ended';
-      readonly owner: VaultOwnerScopeTarget;
-      readonly grantId: string;
-      readonly referenceId?: string;
-      readonly connectionId?: string | null;
-      readonly outcome: 'stored' | 'unknown';
-    }
-  | {
-      readonly kind: 'vault-locked';
-    }
-  | {
-      readonly kind: 'owner-disabled';
-      readonly userId: string;
-    }
-  | {
-      readonly kind: 'workspace-closed';
-      readonly workspaceId: string;
-      readonly reason: 'archived' | 'restored' | 'deleted';
-    }
-  | {
-      readonly kind: 'connection-removed';
-      readonly owner: VaultOwnerScopeTarget;
-      readonly connectionId: string;
-      readonly outcome: 'stored' | 'unknown';
-    };
-
-export type VaultEndingListener = (notice: VaultEndingNotice) => void | Promise<void>;
-
-const endingListeners = new Map<string, Set<VaultEndingListener>>();
-
-/** Subscribes to Vault ending notices for one `dataRoot`. Returns an unsubscribe handle. */
-export function registerVaultEndingListener(
-  dataRoot: string,
-  listener: VaultEndingListener
-): () => void {
-  let listeners = endingListeners.get(dataRoot);
-  if (!listeners) {
-    listeners = new Set();
-    endingListeners.set(dataRoot, listeners);
-  }
-  listeners.add(listener);
-  return () => {
-    listeners?.delete(listener);
-    if (listeners && listeners.size === 0) endingListeners.delete(dataRoot);
-  };
-}
-
-/**
- * Awaits every registered Vault ending listener before returning to the caller.
- * Ensures connection runtimes register final session stop BEFORE the ending returns (`A-VLT-10`, Fact 11).
- */
-export async function notifyVaultEnding(
-  dataRoot: string,
-  notice: VaultEndingNotice
-): Promise<void> {
-  const listeners = endingListeners.get(dataRoot);
-  if (!listeners || listeners.size === 0) return;
-  for (const listener of [...listeners]) {
-    await listener(notice);
-  }
-}
+export {
+  notifyVaultEnding,
+  registerVaultEndingListener,
+  type VaultEndingListener,
+  type VaultEndingNotice,
+  type VaultEndingOwnerTarget,
+} from './vault-endings.js';
