@@ -13,7 +13,11 @@ export interface ProgramServices {
   observe?(connection: string, now: number, problem?: string | null): void;
   reconcile?(): Promise<void>;
   /** Polling and the final release check are separate from admission to the poll. */
-  next(connection: string, session: string, signal: AbortSignal): Promise<ChannelSend | null>;
+  next(
+    connection: string,
+    session: string,
+    signal: AbortSignal
+  ): Promise<ChannelSend | null | 'wait'>;
 }
 
 /** Dispatch one parsed request. Only the authenticating transport supplies the connection. */
@@ -22,7 +26,8 @@ export async function programRequest(
   request: ChannelRequest,
   now: number,
   { files, sessions, incoming, next, stopping, observe, reconcile }: ProgramServices,
-  assigned?: string
+  assigned?: string,
+  requestSignal?: AbortSignal
 ): Promise<ChannelResponse> {
   const {
     id,
@@ -91,8 +96,10 @@ export async function programRequest(
   if (request.method === 'next') {
     if (!ready) return { ...response, result: { send: null } };
     const report = current.report;
-    const send = await sessions.waitForOffer(session, (signal) =>
-      next(connection, session, signal)
+    const send = await sessions.waitForOffer(
+      session,
+      (signal) => next(connection, session, signal),
+      requestSignal
     );
     // A stop, takeover or a new account report may have overtaken this poll during the wait.
     const stillCurrent =
@@ -108,5 +115,6 @@ export async function programRequest(
   if (!ready)
     return failure(id, { code: -32004, message: 'later', data: { retryAfterSeconds: 1 } });
   const result = await incoming.receive(connection, request.params, now);
+  sessions.offer(connection);
   return result.code === undefined ? { ...response, result: {} } : failure(id, result);
 }

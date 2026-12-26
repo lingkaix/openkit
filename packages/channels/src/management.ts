@@ -194,6 +194,7 @@ function start(
     confirmations.cancel(channel.id);
     throw error;
   }
+  if (!input) sessions.offer(connection.id);
   return { channel: channel.id, code };
 }
 

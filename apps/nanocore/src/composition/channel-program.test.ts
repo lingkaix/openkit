@@ -113,8 +113,7 @@ for (const check of [1, 2]) {
   });
 }
 
-async function confirmation() {
-  expect((await initialize()).status).toBe(200);
+async function openDestination() {
   const waiting = await manage('open', {
     owner: 'person',
     connection,
@@ -125,8 +124,30 @@ async function confirmation() {
   return waiting.channel;
 }
 
+it('ends the worker wait at the HTTP deadline without taking the next offer', async () => {
+  expect((await initialize()).status).toBe(200);
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+  allowed.mockClear();
+  const pending = next();
+  await vi.waitFor(() => expect(allowed).toHaveBeenCalledTimes(2));
+  expect(timeout).toHaveBeenCalledWith(29_000);
+  timeout.mockRestore();
+  deadline.abort();
+  expect((await pending).status).toBe(503);
+  const replacement = next();
+  await vi.waitFor(() => expect(allowed).toHaveBeenCalledTimes(4));
+  await openDestination();
+  expect(await replacement).toMatchObject({
+    status: 200,
+    answer: { result: { send: { number: 1 } } },
+  });
+  expect(allowed).toHaveBeenCalledTimes(5);
+});
+
 it('releases the same numbered send and text after a rename during the final check of a repeat', async () => {
-  await confirmation();
+  expect((await initialize()).status).toBe(200);
+  await openDestination();
   const first = await next();
   expect(first).toMatchObject({ status: 200, answer: { result: { send: { number: 1 } } } });
   during(3, rename);
@@ -135,7 +156,8 @@ it('releases the same numbered send and text after a rename during the final che
 });
 
 it('withholds a confirmation cancelled during the release check', async () => {
-  const id = await confirmation();
+  expect((await initialize()).status).toBe(200);
+  const id = await openDestination();
   during(3, () => manage('close', { id, owner: 'person' }));
   expect(await next()).toMatchObject({ status: 200, answer: { result: { send: null } } });
 });

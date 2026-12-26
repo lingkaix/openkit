@@ -198,6 +198,49 @@ describe('a person manages the Channels to their own inbox', () => {
     expect(ok(await confirm({ place, sender: 'someone' })).state).toBe('open');
   });
 
+  it.each([false, true])(
+    'holds a ready poll for an offer on the same session (previous HTTP request dropped: %s, A-COM-43)',
+    async (drop) => {
+      const core = await start();
+      const { member } = team;
+      const { id, key, program } = await connect(
+        core,
+        member,
+        { kind: 'user', id: member.userId },
+        false
+      );
+      const lastRequest = async () =>
+        (await list(core, member)).connections.find((c) => c.id === id)?.lastRequestAt;
+      const before = await lastRequest();
+      if (drop) {
+        const abort = new AbortController();
+        const first = core.send('/api/channels/program', {
+          signal: abort.signal,
+          headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'next',
+            params: { session: program.session, after: 0, outcome: null },
+          }),
+        });
+        await expect.poll(lastRequest).not.toBe(before);
+        abort.abort();
+        await expect(first).rejects.toHaveProperty('name', 'AbortError');
+      }
+      const previous = await lastRequest();
+      const started = performance.now();
+      const waiting = program.next();
+      await expect.poll(lastRequest).not.toBe(previous);
+      // The request has reached the worker. An empty immediate answer cannot deliver this offer.
+      ok(await core.call('channel.open', { connection: id, inside: inbox, place }, member.session));
+      const send = await waiting;
+      expect(send?.number).toBe(1);
+      expect(send?.place === place).toBe(true);
+      expect(performance.now() - started).toBeLessThan(30_000);
+    }
+  );
+
   it('refuses an oversized destination before opening or moving a confirmation (A-COM-43)', async () => {
     const core = await start();
     const { member } = team;

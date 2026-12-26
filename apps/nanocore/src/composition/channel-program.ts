@@ -64,7 +64,7 @@ export function createChannelsModule(services: CoreServices): CoreModule {
             const frame = await readFrame(request, signal);
             signal.throwIfAborted();
             // The worker checks the key and holder again after the body read, and before release.
-            const answer = await host.request(key, frame);
+            const answer = await host.request(key, frame, signal);
             if (answer) return c.json(answer);
           }
           // A switch that closed during a wait did not end the key.

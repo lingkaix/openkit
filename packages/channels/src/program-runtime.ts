@@ -101,12 +101,12 @@ export class ProgramRuntime {
   }
 
   /** Recheck after reading the HTTP body. A replacement key can overtake that read. */
-  async request(key: string, frame: Uint8Array) {
+  async request(key: string, frame: Uint8Array, signal?: AbortSignal) {
     const connection = await this.authenticate(key);
-    if (!connection) return null;
+    if (!connection || signal?.aborted) return null;
     const now = Date.now();
     const request = parseProgramRequest(frame, now);
     if ('error' in request) return request;
-    return programRequest(connection, request, now, this.services);
+    return programRequest(connection, request, now, this.services, undefined, signal);
   }
 }

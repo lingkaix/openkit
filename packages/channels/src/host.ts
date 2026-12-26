@@ -68,12 +68,17 @@ export function createChannelHost(dataRoot: string, core: Core) {
       const live = await current();
       return live ? ask<boolean>(live, { op: 'authenticate', key }, 5000) : false;
     },
-    async request(key: string, frame: Uint8Array) {
+    async request(key: string, frame: Uint8Array, signal?: AbortSignal) {
       const live = await current();
       if (!live) return null;
       // A one-byte overflow is enough for the parser to reject an oversized frame.
       const bytes = Uint8Array.from(frame.subarray(0, CHANNEL_FRAME_BYTES + 1));
-      return ask<ChannelResponse | null>(live, { op: 'request', key, frame: bytes }, 30_000);
+      return ask<ChannelResponse | null>(
+        live,
+        { op: 'request', key, frame: bytes },
+        30_000,
+        signal
+      );
     },
     async close() {
       closed = true;

@@ -3,6 +3,7 @@ import {
   CHANNEL_TEXT_LIMIT,
   type ChannelError,
   type ChannelRequest,
+  type ChannelSend,
 } from '@openkit/protocol/channel';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { Confirmations } from './confirmation.js';
@@ -42,7 +43,7 @@ function recordResult(
 export class Sessions {
   readonly confirmations = new Confirmations();
   private readonly seen = new Map<string, number>();
-  private readonly waiting = new Map<string, () => void>();
+  private readonly waiting = new Map<string, { cancel(): void; offer(): void }>();
 
   constructor(
     private readonly files: ChannelFiles,
@@ -74,7 +75,7 @@ export class Sessions {
     this.closeUnreported(current, now);
     const { session } = current.start;
     this.files.append({ session, ended: true, at: timestamp(now) });
-    this.waiting.get(session)?.();
+    this.waiting.get(session)?.cancel();
     this.seen.delete(session);
   }
 
@@ -183,7 +184,7 @@ export class Sessions {
       if (error) return error;
     }
     this.files.append({ session, report, state, digest: proof, at: timestamp(now) });
-    this.waiting.get(session)?.();
+    this.waiting.get(session)?.cancel();
     if (state === 'stopped') this.closeUnreported(current, now);
     return undefined;
   }
@@ -236,20 +237,48 @@ export class Sessions {
     return claim;
   }
 
-  /** A takeover, status change or stop wakes a poll even if a Workspace does not answer. */
-  async waitForOffer<T>(session: string, next: (signal: AbortSignal) => Promise<T>) {
-    if (this.waiting.has(session)) return null;
+  /** A new offer calls for another selection, not an empty response or a new deadline. */
+  offer(connection: string) {
+    const current = this.files.history.last.get(connection);
+    if (current) this.waiting.get(current.start.session)?.offer();
+  }
+
+  /** A takeover, status change, disconnect or stop cancels even a blocked selection. */
+  async waitForOffer(
+    session: string,
+    next: (signal: AbortSignal) => Promise<ChannelSend | null | 'wait'>,
+    request?: AbortSignal
+  ): Promise<ChannelSend | null> {
+    if (request?.aborted || this.waiting.has(session)) return null;
     const wait = new AbortController();
-    const wake = () => wait.abort();
-    this.waiting.set(session, wake);
-    const timeout = setTimeout(wake, 25_000);
+    let wake: () => void;
+    const cancel = () => {
+      wait.abort();
+      wake();
+    };
+    request?.addEventListener('abort', cancel, { once: true });
+    this.waiting.set(session, { cancel, offer: () => wake() });
+    const timeout = setTimeout(cancel, 25_000);
     try {
-      const cancelled = new Promise<null>((resolve) => {
-        wait.signal.addEventListener('abort', () => resolve(null), { once: true });
-      });
-      return await Promise.race([cancelled, next(wait.signal)]);
+      while (!wait.signal.aborted) {
+        // Arm before selection so an offer during a read cannot be lost.
+        const ready = new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+        const result = await new Promise<ChannelSend | null | 'wait'>((resolve, reject) => {
+          const stopped = () => resolve(null);
+          wait.signal.addEventListener('abort', stopped, { once: true });
+          next(wait.signal)
+            .then(resolve, reject)
+            .finally(() => wait.signal.removeEventListener('abort', stopped));
+        });
+        if (result !== 'wait') return result;
+        await ready;
+      }
+      return null;
     } finally {
       clearTimeout(timeout);
+      request?.removeEventListener('abort', cancel);
       this.waiting.delete(session);
     }
   }

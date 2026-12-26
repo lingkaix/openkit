@@ -23,8 +23,8 @@ const incoming = new Incoming(
   async () => 'refused'
 );
 
-function allowed({ keyHash: _, ...connection }: Connection) {
-  return ask<boolean>(core, { op: 'allowed', connection }, 5000);
+function allowed({ keyHash: _, ...connection }: Connection, signal?: AbortSignal) {
+  return ask<boolean>(core, { op: 'allowed', connection }, 5000, signal);
 }
 
 const proofItem = (binding: string) => `confirmation:${binding}`;
@@ -56,7 +56,7 @@ async function next(
   connection: string,
   session: string,
   signal: AbortSignal
-): Promise<ChannelSend | null> {
+): Promise<ChannelSend | null | 'wait'> {
   const now = Date.now();
   incoming.expire(now);
   const outgoing = new Outgoing(connection, files, sessions);
@@ -68,13 +68,15 @@ async function next(
   for (const [item, reply] of incoming.replies) {
     if (reply.connection === connection && !reply.channel) outgoing.offer(item, null);
   }
-  let send: ChannelSend | null = null;
+  let send: ChannelSend | null | 'wait' = 'wait';
   await outgoing.attempt(session, now, async (claim) => {
+    // A refused release answers this poll. Only a genuinely idle session waits for an offer.
+    send = null;
     const source = files.configuration.connections.find((c) => c.id === connection);
     if (!source || !fixedText(connection, claim, Date.now())) return 'refused';
     let permitted: boolean;
     try {
-      permitted = await allowed(source);
+      permitted = await allowed(source, signal);
     } catch {
       return 'undecided';
     }
@@ -115,8 +117,11 @@ core.on('message', (command: Call<Command>) => {
     switch (command.op) {
       case 'authenticate':
         return (await runtime.authenticate(command.key)) !== null;
-      case 'request':
-        return runtime.request(command.key, command.frame);
+      case 'request': {
+        const request = new AbortController();
+        command.reply.once('close', () => request.abort());
+        return runtime.request(command.key, command.frame, request.signal);
+      }
       case 'manage':
         return runtime.manage(command.name, command.input);
     }

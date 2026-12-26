@@ -225,7 +225,18 @@ it('refuses a key replaced during the owner check and never releases a cancelled
   }
 });
 
-it('ends a queued fixed reply across an explicit account change even when neither account is named', async () => {
+/** A real idle worker holds the request for 25 seconds, inside the program's 30-second budget. */
+async function idlePoll(host: ReturnType<typeof createChannelHost>, key: string, session: string) {
+  const started = performance.now();
+  expect(await host.request(key, poll(session))).toMatchObject({ result: { send: null } });
+  const elapsed = performance.now() - started;
+  expect(elapsed).toBeGreaterThanOrEqual(24_000);
+  expect(elapsed).toBeLessThan(30_000);
+}
+
+it('ends a queued fixed reply across an explicit account change even when neither account is named', {
+  timeout: 65_000,
+}, async () => {
   const path = root();
   const core = { reconcile: async () => {}, allowed: async () => true };
   const host = createHost(path, core);
@@ -249,7 +260,7 @@ it('ends a queued fixed reply across an explicit account change even when neithe
     expect(await host.manage('connection-account', { id })).toBe(true);
     await host.manage('connection-go', { id });
     expect(await host.request(key, start(next, true, session))).toHaveProperty('result');
-    expect(await host.request(key, poll(next))).toMatchObject({ result: { send: null } });
+    await idlePoll(host, key, next);
   } finally {
     await host.close();
   }
@@ -261,7 +272,7 @@ it('ends a queued fixed reply across an explicit account change even when neithe
     const input = (id: string) => frame('message', { session: copy, ...message, id });
     expect(await reopened.request(key, start(copy, true, next))).toHaveProperty('result');
     expect(await reopened.request(key, input(message.id))).toHaveProperty('result');
-    expect(await reopened.request(key, poll(copy))).toMatchObject({ result: { send: null } });
+    await idlePoll(reopened, key, copy);
     expect(await reopened.request(key, input('after'))).toHaveProperty('result');
     expect(await reopened.request(key, poll(copy))).toMatchObject({
       result: { send: { number: 1 } },
@@ -271,7 +282,9 @@ it('ends a queued fixed reply across an explicit account change even when neithe
   }
 });
 
-it('checks the current owner before accepting input and again after recording a fixed reply attempt', async () => {
+it('checks the current owner before accepting input and again after recording a fixed reply attempt', {
+  timeout: 35_000,
+}, async () => {
   const allowed = vi.fn(async (_connection: unknown) => true);
   const host = createHost(root(), { reconcile: async () => {}, allowed });
   try {
@@ -308,7 +321,7 @@ it('checks the current owner before accepting input and again after recording a 
     });
     allowed.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
     expect(await host.request(key, poll(session))).toMatchObject({ result: { send: null } });
-    expect(await host.request(key, poll(session))).toMatchObject({ result: { send: null } });
+    await idlePoll(host, key, session);
     expect(allowed).toHaveBeenCalledWith(
       expect.objectContaining({ id: connection, owner: add.owner, by: add.by })
     );

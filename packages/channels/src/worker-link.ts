@@ -16,11 +16,18 @@ export type CoreCall = { op: 'allowed'; connection: ConnectionIdentity } | { op:
 export type Call<T> = T & { reply: MessagePort };
 
 /** A separate reply port lets a management call complete while a program waits for Core. */
-export function ask<T>(target: Worker | MessagePort, message: Command | CoreCall, timeout: number) {
+export function ask<T>(
+  target: Worker | MessagePort,
+  message: Command | CoreCall,
+  timeout: number,
+  signal?: AbortSignal
+) {
   return new Promise<T>((resolve, reject) => {
+    signal?.throwIfAborted();
     const { port1, port2 } = new MessageChannel();
     const finish = (result: { value: T } | null) => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', fail);
       port1.off('close', fail);
       port1.close();
       if (result) resolve(result.value);
@@ -28,6 +35,8 @@ export function ask<T>(target: Worker | MessagePort, message: Command | CoreCall
     };
     const fail = () => finish(null);
     const timer = setTimeout(fail, timeout);
+    // Closing this exchange's reply port also ends its wait in the worker.
+    signal?.addEventListener('abort', fail, { once: true });
     port1.once('close', fail);
     port1.once('message', finish);
     try {
