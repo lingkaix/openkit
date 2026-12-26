@@ -10,6 +10,9 @@ import { workspaceGenerationPath } from './fs-layout.js';
 import {
   MAX_DEFERRED_RUNNING_TURNS,
   MAX_PENDING_TELL_SOURCES,
+  MAX_SKIPPED_SOURCES_PER_RUN,
+  MAX_SKIPPED_TURNS_PER_RUN,
+  MAX_TOLD_SOURCES_PER_RUN,
   type StoredKnowledgeMaintenance,
 } from './retained-work-metadata-v1.js';
 import { CORE_CALLER } from './storage-caller.js';
@@ -114,6 +117,36 @@ it('enforces frontier < admission_order and bounded unique deferred/pending list
     recordTurn(as(CORE_CALLER), maintenanceTurnId, {
       knowledgeMaintenance: {
         pendingTellSourceIds: Array.from({ length: MAX_PENDING_TELL_SOURCES + 1 }, () =>
+          allocateEntityId('ks')
+        ),
+      },
+    })
+  ).rejects.toMatchObject({ code: 'invalid_request' });
+
+  await expect(
+    recordTurn(as(CORE_CALLER), maintenanceTurnId, {
+      knowledgeMaintenance: {
+        skippedTurnIds: Array.from({ length: MAX_SKIPPED_TURNS_PER_RUN + 1 }, () =>
+          allocateEntityId('tu')
+        ),
+      },
+    })
+  ).rejects.toMatchObject({ code: 'invalid_request' });
+
+  await expect(
+    recordTurn(as(CORE_CALLER), maintenanceTurnId, {
+      knowledgeMaintenance: {
+        toldSourceIds: Array.from({ length: MAX_TOLD_SOURCES_PER_RUN + 1 }, () =>
+          allocateEntityId('ks')
+        ),
+      },
+    })
+  ).rejects.toMatchObject({ code: 'invalid_request' });
+
+  await expect(
+    recordTurn(as(CORE_CALLER), maintenanceTurnId, {
+      knowledgeMaintenance: {
+        skippedSourceIds: Array.from({ length: MAX_SKIPPED_SOURCES_PER_RUN + 1 }, () =>
           allocateEntityId('ks')
         ),
       },

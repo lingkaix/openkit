@@ -322,6 +322,12 @@ export type StoredKnowledgeTrace = z.infer<typeof StoredKnowledgeTraceV1Schema>;
 
 /** Upper bound on running conversation Turns carried across the learning frontier. */
 export const MAX_DEFERRED_RUNNING_TURNS = 64;
+/** Upper bound on conversation Turns skipped as poison pills in one completed run. */
+export const MAX_SKIPPED_TURNS_PER_RUN = 64;
+/** Upper bound on tell-channel Sources received as input by one maintenance run. */
+export const MAX_TOLD_SOURCES_PER_RUN = 256;
+/** Upper bound on tell-channel Sources skipped as poison pills in one completed run. */
+export const MAX_SKIPPED_SOURCES_PER_RUN = 256;
 /** Upper bound on waiting tell-channel Sources carried across maintenance runs. */
 export const MAX_PENDING_TELL_SOURCES = 256;
 
@@ -331,51 +337,69 @@ const uniqueIds = (ids: readonly string[]) => new Set(ids).size === ids.length;
  * Core-internal Knowledge maintenance frontier and waiting-tell state stored on `control_turns`.
  * Stripped by `decodeTurnRow` so `turn.read` and `workspace.export` never expose other people's
  * waiting Sources or database-local `admission_order` numbers.
+ *
+ * Reader rule: `learnedThroughAdmissionOrder`, `deferredRunningTurnIds`, `skippedTurnIds`,
+ * `skippedSourceIds`, `settledThroughRevision`, and `pendingTellSourceIds` count ONLY when the
+ * Turn ended in state `Completed` (ignored if the Turn crashed or failed after recording them).
+ * `toldSourceIds` is a fact of that run regardless of how the Turn ended, so failed runs prove
+ * which tell-channel Sources they attempted.
  */
 export const StoredKnowledgeMaintenanceV1Schema = z
   .object({
     /**
-     * Highest `control_turns.admission_order` in the same SQLite database that this completed
-     * maintenance Turn accounted for. Strictly below this Turn's own `admission_order`, only
-     * recorded when the run did not fail; absent means nothing learned yet.
+     * Highest `control_turns.admission_order` in the same SQLite database that this maintenance
+     * Turn accounted for. Strictly below this Turn's own `admission_order`; counts only when the
+     * Turn ended `Completed`; absent means nothing learned yet.
      */
     learnedThroughAdmissionOrder: z.number().int().nonnegative().optional(),
     /**
      * Conversation Turns at or below `learnedThroughAdmissionOrder` that were still running when
-     * the frontier passed them; carried forward until each ends. When full (64), the frontier
-     * stops before the next running Turn instead of dropping one.
+     * the frontier passed them; counts only when the Turn ended `Completed`. When full (64), the
+     * frontier stops before the next running Turn instead of dropping one.
      */
     deferredRunningTurnIds: z
       .array(TurnIdSchema)
       .max(MAX_DEFERRED_RUNNING_TURNS)
       .refine(uniqueIds, 'Deferred running Turn IDs must be unique.')
       .optional(),
-    /** Conversation Turns skipped visibly as poison pills after repeated message failures. */
+    /**
+     * Conversation Turns skipped visibly as poison pills after repeated message failures; counts
+     * only when the Turn ended `Completed`.
+     */
     skippedTurnIds: z
       .array(TurnIdSchema)
+      .max(MAX_SKIPPED_TURNS_PER_RUN)
       .refine(uniqueIds, 'Skipped Turn IDs must be unique.')
       .optional(),
-    /** Tell-channel Sources received as input by this maintenance Turn. */
+    /**
+     * Tell-channel Sources received as input by this maintenance Turn; counts regardless of how
+     * the Turn ended so failed runs record their attempted inputs.
+     */
     toldSourceIds: z
       .array(KnowledgeSourceIdSchema)
+      .max(MAX_TOLD_SOURCES_PER_RUN)
       .refine(uniqueIds, 'Told Source IDs must be unique.')
       .optional(),
-    /** Tell-channel Sources skipped visibly as poison pills after repeated message failures. */
+    /**
+     * Tell-channel Sources skipped visibly as poison pills after repeated message failures; counts
+     * only when the Turn ended `Completed`.
+     */
     skippedSourceIds: z
       .array(KnowledgeSourceIdSchema)
+      .max(MAX_SKIPPED_SOURCES_PER_RUN)
       .refine(uniqueIds, 'Skipped Source IDs must be unique.')
       .optional(),
     /**
-     * Notebook Git revision up to which all tell-channel Sources were accounted for on this
-     * completed run (this run's baseRevision, or an older revision if capped). If absent from the
-     * notebook after restore, conversion, or damage, the next run scans all present tell Sources
-     * once without failing or treating them as done.
+     * Notebook Git revision up to which all tell-channel Sources were accounted for on this run
+     * (this run's baseRevision, or an older revision if capped); counts only when the Turn ended
+     * `Completed`. If absent from the notebook after restore, conversion, or damage, the next run
+     * scans all present tell Sources once without failing or treating them as done.
      */
     settledThroughRevision: RetainedKnowledgeNotebookRevisionSchema.optional(),
     /**
      * Tell-channel Sources at `settledThroughRevision` that still wait (other person, over batch
-     * limit, or deferred during a Proposal revision). Capped at 256; further tells are refused
-     * before storage instead of dropping an entry.
+     * limit, or deferred during a Proposal revision); counts only when the Turn ended `Completed`.
+     * Capped at 256; further tells are refused before storage instead of dropping an entry.
      */
     pendingTellSourceIds: z
       .array(KnowledgeSourceIdSchema)
