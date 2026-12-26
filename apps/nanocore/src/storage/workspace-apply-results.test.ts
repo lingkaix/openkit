@@ -35,6 +35,12 @@ describe('workspace apply results', () => {
     };
     try {
       applyScopedMigrations(db);
+      db.sqlite
+        .prepare(
+          `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
+           VALUES (?, 1, 1, '{"kind":"general"}')`
+        )
+        .run(db.workspaceId);
       recordWorkspaceApplyResult(db, input);
       expect(
         db.sqlite
@@ -113,6 +119,12 @@ describe('workspace apply results', () => {
     const db = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
     try {
       applyScopedMigrations(db);
+      db.sqlite
+        .prepare(
+          `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
+           VALUES (?, 1, 1, '{"kind":"general"}')`
+        )
+        .run(db.workspaceId);
       const input: RecordWorkspaceApplyResultInput = {
         requestId: 'request_apply_version',
         result: {
@@ -165,6 +177,12 @@ describe('workspace apply results', () => {
 
     try {
       applyScopedMigrations(workspaceDb);
+      workspaceDb.sqlite
+        .prepare(
+          `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
+           VALUES (?, 1, 1, '{"kind":"general"}')`
+        )
+        .run(workspaceDb.workspaceId);
 
       recordWorkspaceApplyResult(workspaceDb, {
         actor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
@@ -284,6 +302,12 @@ describe('workspace apply results', () => {
 
     try {
       applyScopedMigrations(workspaceDb);
+      workspaceDb.sqlite
+        .prepare(
+          `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
+           VALUES (?, 1, 1, '{"kind":"general"}')`
+        )
+        .run(workspaceDb.workspaceId);
       recordWorkspaceApplyResult(workspaceDb, baseline);
 
       const conflicts: readonly RecordWorkspaceApplyResultInput[] = [

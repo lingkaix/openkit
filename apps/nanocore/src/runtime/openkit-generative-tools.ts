@@ -41,14 +41,23 @@ const AFTER_THE_EFFECT: ReadonlySet<string> = new Set([
   'recovery_required',
 ]);
 
+/**
+ * Operations that exist for people but offer a Worker zero callable targets today. Light Apps
+ * export writes (`action.call`) only, and external MCP/connector Actions are person-only, so
+ * Workers must not be offered `action_read`.
+ */
+const WORKER_UNOFFERED_OPERATIONS: ReadonlySet<string> = new Set(['action.read']);
 type Tool = (typeof OPENKIT_GENERATIVE_TOOLS)[number];
 
 const operationOf = ({ name }: Pick<Tool, 'name'>) => OPENKIT_GENERATIVE_TOOL_OPERATIONS[name]!;
 
 const tools: ReadonlyMap<string, Tool> = new Map(
-  OPENKIT_GENERATIVE_TOOLS.filter(
-    (tool) => !isIntentionallyUnwiredOperation(operationOf(tool))
-  ).map((tool) => [tool.name, tool])
+  OPENKIT_GENERATIVE_TOOLS.filter((tool) => {
+    const operation = operationOf(tool);
+    return (
+      !isIntentionallyUnwiredOperation(operation) && !WORKER_UNOFFERED_OPERATIONS.has(operation)
+    );
+  }).map((tool) => [tool.name, tool])
 );
 
 /** Opens the Tools for Light Apps and pages for the package of one Worker. */

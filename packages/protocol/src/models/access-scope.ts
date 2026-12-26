@@ -25,6 +25,15 @@ export const InjectionVisibilitySchema = z.enum([
 /** Injection visibility inferred from the shared closed schema. */
 export type InjectionVisibility = z.infer<typeof InjectionVisibilitySchema>;
 
+/**
+ * Closed classification of whether a Vault delivery path hands the secret value itself to a
+ * process outside OpenKit's control. Only paths proven to keep the value inside OpenKit return
+ * false; every other path (including any future unknown path) fails closed and returns true.
+ */
+export function handsOutSecretValue(path: string): boolean {
+  return path !== 'gateway-only' && path !== 'external-handle';
+}
+
 /** Closed classes of authority transferred by a credential delivery. */
 export const VaultCredentialExposureClassSchema = z.enum([
   'mediated-handle',

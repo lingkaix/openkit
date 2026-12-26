@@ -1,5 +1,6 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
+import { GRANT_VALUE_HANDOUT_DISCLOSURE } from './vault-admin.js';
 import {
   ListVaultGrantRequestsResponseSchema,
   RequestVaultGrantSchema,
@@ -76,6 +77,8 @@ const view = {
   grantId: null,
   createdAt: '2026-10-16T00:00:00.000Z',
   effect: { status: 'available', summary: 'Review exact terms', detail: 'Synthetic exact terms' },
+  handsOutSecretValue: false,
+  valueDisclosure: null,
   canApprove: true,
   canIssue: false,
 };
@@ -193,7 +196,12 @@ describe('User Login Workspace share request terms', () => {
   });
 
   it('reads the same exact runtime-token request through the existing descriptive envelope', () => {
-    const shared = { ...view, terms: loginTerms };
+    const shared = {
+      ...view,
+      terms: loginTerms,
+      handsOutSecretValue: true,
+      valueDisclosure: GRANT_VALUE_HANDOUT_DISCLOSURE,
+    };
     expect(VaultGrantRequestViewSchema.parse({ ...shared, displayHint: 'inert' })).toEqual(shared);
     expect(
       ListVaultGrantRequestsResponseSchema.parse({

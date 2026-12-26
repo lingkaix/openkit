@@ -346,12 +346,39 @@ function credentialOf(entry: OwnedEntry): string {
 const takesCredential = (definition: OperationDefinition, entry: OwnedEntry): boolean =>
   (definition.credentials as readonly string[]).includes(credentialOf(entry));
 
+/** Operations that only a signed-in person (or local user) may run, never an access token. */
+function isHumanSessionOnly(definition: OperationDefinition): boolean {
+  const credentials = definition.credentials as readonly string[];
+  return (
+    credentials.includes('user-session') &&
+    !credentials.includes('user-bearer') &&
+    !credentials.includes('deployment-administrator')
+  );
+}
+
+function humanSessionRequired(id: OperationId | null): OperationError {
+  const message =
+    id === 'vault.secret-emergency-revoke'
+      ? 'Only a signed-in person can do this. Sign in to OpenKit in the Web and choose the emergency withdrawal there.'
+      : 'Only a signed-in person can do this. Sign in to OpenKit in the Web and do it there.';
+  return new OperationError('human_session_required', message, 403);
+}
+
 function requireCredential(
   id: OperationId | null,
   definition: OperationDefinition,
   entry: OwnedEntry
 ): void {
   if (takesCredential(definition, entry)) return;
+  // Defer token refusal on human-session-only operations until after scope authorization so a
+  // caller lacking the underlying right still receives the ordinary refusal.
+  if (
+    entry.kind === 'public' &&
+    entry.actor.kind === 'token' &&
+    isHumanSessionOnly(definition) &&
+    definition.scope.kind !== 'actor-quick-chat-workspace'
+  )
+    return;
   if (entry.kind === 'coordinator' && id === 'goal.intent.revise')
     throw new OperationError(
       'coordinator_authority_denied',
@@ -523,16 +550,25 @@ export async function prepareOperation(
     run: (use) =>
       check(async ({ context: admitted }) => {
         const recheckAdmission = () =>
-          check(({ context: { scope, caller, approvalRequirement, mayCallActions } }) => {
-            // Storage read with the rights of then, so an answer can hold more than is open now.
-            if (!definition.mutating && mayReadLess(caller, admitted.caller))
-              throw new OperationError(
-                'access_changed',
-                'Your access changed while Core answered. Send the request again.',
-                409
-              );
-            Object.assign(context, { scope, approvalRequirement, mayCallActions });
-          });
+          check(
+            ({
+              context: { scope, caller, approvalRequirement, mayReadActions, mayCallActions },
+            }) => {
+              // Storage read with the rights of then, so an answer can hold more than is open now.
+              if (!definition.mutating && mayReadLess(caller, admitted.caller))
+                throw new OperationError(
+                  'access_changed',
+                  'Your access changed while Core answered. Send the request again.',
+                  409
+                );
+              Object.assign(context, {
+                scope,
+                approvalRequirement,
+                mayReadActions,
+                mayCallActions,
+              });
+            }
+          );
         const context: AdmittedOperationContext = { ...admitted, recheckAdmission };
         const answer = await use({ input, context });
         if (!definition.mutating && context.scope.kind === 'workspace')
@@ -642,6 +678,12 @@ async function admit(
   const conversation = id === 'conversation.submit';
   if (!conversation) await requireExposure(owner, { ...call, entry });
   const admission = await admitScope(owner, { ...call, entry }, memory);
+  if (
+    entry.kind === 'public' &&
+    entry.actor.kind === 'token' &&
+    !takesCredential(definition, entry)
+  )
+    throw humanSessionRequired(id);
   if (!(await permitsCaller(owner, id, definition, input, caller))) throw denied();
   if (conversation) await requireExposure(owner, { ...call, entry }, admission.scope);
 
@@ -688,6 +730,12 @@ async function admit(
       : {}),
     ...(SHOWS_ACTIONS.has(id) && admission.scope.kind === 'workspace'
       ? {
+          mayReadActions: await mayAlsoCall(
+            owner,
+            call.entry,
+            admission.scope.workspaceId,
+            'action.read'
+          ),
           mayCallActions: await mayAlsoCall(
             owner,
             call.entry,
@@ -954,7 +1002,7 @@ async function admitWorkspace(
     throw denied();
   const permission: WorkspacePermission | null = deletionAccess
     ? { worker: null }
-    : await permitWorkspace(owner, definition, entry, workspaceId);
+    : await permitWorkspace(owner, definition, entry, workspaceId, input);
   if (
     definition.scope.kind === 'actor-quick-chat-workspace' &&
     (entry.kind !== 'public' || registered?.ownerUserId !== entry.actor.userId)
@@ -1037,7 +1085,8 @@ async function permitWorkspace(
   owner: OperationAdmissionOwner,
   definition: OperationDefinition,
   entry: OwnedEntry,
-  workspaceId: string
+  workspaceId: string,
+  input?: Record<string, unknown>
 ): Promise<WorkspacePermission | null> {
   const registered = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId];
   const id = operationIdOf(definition);
@@ -1114,8 +1163,14 @@ async function permitWorkspace(
     !(await permits(policyOperation === 'action.execute' ? 'workspace.write' : 'workspace.read'))
   )
     return null;
-  // What is left asks for an approval.
-  return conditions.length === 0
+  // Shipped default Policy (ENG-POLICY-DEFAULTS-1226, A-POL-102): external MCP writes require
+  // per-call human confirmation by default even when no authored require_approval statement applies.
+  const externalMcpWrite =
+    policyOperation === 'action.execute' &&
+    typeof input?.key === 'object' &&
+    input.key !== null &&
+    (input.key as { readonly origin?: unknown }).origin === 'mcp';
+  return conditions.length === 0 && !externalMcpWrite
     ? permission
     : {
         ...permission,

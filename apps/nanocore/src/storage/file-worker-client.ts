@@ -25,6 +25,7 @@ import type {
   KnowledgePackageContent,
   RemintedKnowledgePackage,
 } from '../knowledge/knowledge-package-remint.js';
+import type { attributeNotebookPages, NotebookPageEdits } from '../knowledge/notebook-edit.js';
 import type {
   NotebookChange,
   NotebookComparison,
@@ -44,7 +45,11 @@ import type {
 import type {} from '../storage-operations/workspace.js';
 import { changesVault, type VaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
 import type { ContentOwner } from './content-body.js';
-import type { SealDataRootBackupInput, VerifiedDataRootBackup } from './data-root-backup.js';
+import type {
+  DataRootBackupPostureSummary,
+  SealDataRootBackupInput,
+  VerifiedDataRootBackup,
+} from './data-root-backup.js';
 import type { CaptureDataRootInput, CapturedDataRoot } from './data-root-capture.js';
 import type {
   FileWorkerBackupDownloadChunkResult,
@@ -92,7 +97,10 @@ import type {
   ServerWorkspaceBackupPurpose,
   ServerWorkspaceBackupRequestBinding,
 } from './workspace-backup-bundle.js';
-import type { listWorkspaceBackups } from './workspace-backup-shelf.js';
+import type {
+  listWorkspaceBackups,
+  WorkspaceBackupPostureSummary,
+} from './workspace-backup-shelf.js';
 
 /** Typed error raised by the shared off-Main file worker. */
 export class FileWorkerError extends Error {
@@ -121,6 +129,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-origins' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'parse-scope-schema' }>, 'id'>
+  | ({ readonly kind: 'attribute-notebook-pages' } & NotebookPageEdits)
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-notebook-candidate' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-memory-candidate' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'compute-suppression-impact' }>, 'id'>
@@ -187,6 +196,16 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'seal-workspace-deletion-closure' }>, 'id'>
   | ({ readonly kind: 'remove-deleted-workspace' } & FileWorkerDeletedWorkspace)
   | { readonly kind: 'read-worker-transcript'; readonly transcript: ReadTranscriptInput }
+  | {
+      readonly kind: 'inspect-data-root-backup-posture';
+      readonly dataRoot: string;
+      readonly deploymentId: string;
+    }
+  | {
+      readonly kind: 'inspect-workspace-backup-posture';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+    }
   | {
       readonly kind: 'remove-secrets-of-workspaces';
       readonly dataRoot: string;
@@ -720,6 +739,13 @@ export function fileWorkerParseScopeSchema(
     { kind: 'parse-scope-schema', scopeSchemaText },
     signal
   );
+}
+
+/** Stamps only the submitted pages and returns their exact bytes and citations. */
+export function fileWorkerAttributeNotebookPages(
+  input: NotebookPageEdits
+): ReturnType<typeof attributeNotebookPages> {
+  return sharedFileWorker.call({ kind: 'attribute-notebook-pages', ...input });
 }
 
 export function fileWorkerValidateNotebookCandidate(
@@ -1461,13 +1487,30 @@ export function fileWorkerReadWorkerTranscript(
 /** Runs one step on the files of the Vault. The secrets of the step move to the worker. */
 export function fileWorkerVault(
   step: VaultStep,
-  secrets: readonly Uint8Array<ArrayBuffer>[] = []
+  secrets: readonly Uint8Array<ArrayBuffer>[] = [],
+  signal?: AbortSignal
 ): Promise<VaultStepAnswer> {
   return sharedFileWorker.call(
     { kind: 'vault', step },
-    undefined,
+    signal,
     secrets.map(({ buffer }) => buffer)
   );
+}
+
+/** Observes deployment data-root backup posture off-Main. */
+export function fileWorkerInspectDataRootBackupPosture(
+  input: { readonly dataRoot: string; readonly deploymentId: string },
+  signal?: AbortSignal
+): Promise<DataRootBackupPostureSummary> {
+  return sharedFileWorker.call({ kind: 'inspect-data-root-backup-posture', ...input }, signal);
+}
+
+/** Observes one Workspace's backup posture off-Main. */
+export function fileWorkerInspectWorkspaceBackupPosture(
+  input: { readonly dataRoot: string; readonly workspaceId: string },
+  signal?: AbortSignal
+): Promise<WorkspaceBackupPostureSummary> {
+  return sharedFileWorker.call({ kind: 'inspect-workspace-backup-posture', ...input }, signal);
 }
 
 /** Runs one step on the files of the subscription accounts. */

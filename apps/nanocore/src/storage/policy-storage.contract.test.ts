@@ -125,6 +125,12 @@ function setupCoreWithUserAndWorkspace(prefix: string) {
   handles.push(wsSqlite);
   configureOwnedSqlite(wsSqlite);
   applyNativeScopeMigrations(wsSqlite, 'workspace');
+  wsSqlite
+    .prepare(
+      `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
+       VALUES (?, 1, 1, '{"kind":"general"}')`
+    )
+    .run(workspaceId);
   for (const uid of [ownerUserId, memberUserId]) {
     wsSqlite
       .prepare(

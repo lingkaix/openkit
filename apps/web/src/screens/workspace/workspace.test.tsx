@@ -3013,7 +3013,6 @@ describe('Needs you (board 07)', () => {
         'sync.review-list': vi.fn().mockResolvedValue({ items: [] }),
         'sync.input-snapshot-list': vi.fn().mockResolvedValue({ items: [] }),
         'sync.materialization-list': vi.fn().mockResolvedValue({ items: [] }),
-        'sync.backend-handle-list': vi.fn().mockResolvedValue({ items: [] }),
         'sync.output-manifest-list': vi.fn().mockResolvedValue({ items: [] }),
         'sync.change-set-list': vi.fn().mockResolvedValue({ items: [] }),
         'sync.staged-review-list': vi.fn().mockResolvedValue({ items: [] }),

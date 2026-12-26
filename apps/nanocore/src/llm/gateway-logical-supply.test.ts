@@ -236,6 +236,7 @@ it('diagnostics.app returns the strategy and both direct target kinds under the 
     }),
     readinessPorts: () => ({
       dataRoot: null,
+      mode: 'server',
       updateState: 'unconfigured',
       isIdle: () => true,
       hasOpenMaintenanceWork: () => false,
@@ -247,6 +248,7 @@ it('diagnostics.app returns the strategy and both direct target kinds under the 
         freshEmpty: null,
       }),
     }),
+    securityPosturePorts: () => ({}) as never,
   });
   const raw = await impl['diagnostics.app']({}, {
     caller: CORE_CALLER,

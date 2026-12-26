@@ -1,6 +1,10 @@
 import type { WorkspaceRestoreKnowledgeSchemaChange } from '@openkit/protocol/retained';
 import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
-import { refuseScope, type ScopeAdmissionFailure } from './bootstrap/readiness.js';
+import {
+  refuseScope,
+  type ScopeAdmissionFailure,
+  settleReplacedWorkspaceDatabaseScope,
+} from './bootstrap/readiness.js';
 import { OperationError } from './operation-error.js';
 import type { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
@@ -277,7 +281,9 @@ export async function openRestored(
   invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
   try {
     await loadConfiguration(dataRoot, workspaceId, input.reloadRecoveredWorkspace);
+    settleReplacedWorkspaceDatabaseScope({ dataRoot, workspaceId });
   } catch (cause) {
+    settleReplacedWorkspaceDatabaseScope({ dataRoot, workspaceId });
     refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'recovery', cause });
     throw new OperationError(
       'recovery_required',
@@ -309,6 +315,15 @@ export async function admitReturned(
   reload: ReloadRestoredWorkspace | undefined
 ): Promise<ScopeAdmissionFailure | null> {
   const closed = { scope: 'workspace', id: workspaceId } as const;
+  try {
+    await getCoreStorageClient(dataRoot).write(
+      coreTarget(dataRoot),
+      workspaceStorageOperations.ops.generationPrepareReturned,
+      { caller: CORE_CALLER, prepare: { dataRoot, workspaceId } }
+    );
+  } catch (cause) {
+    return { ...closed, check: 'database', cause };
+  }
   try {
     const record = await fileWorkerFindUnsupportedWorkspaceRecord({ dataRoot, workspaceId });
     if (record) return { ...closed, check: 'layout', ...record };

@@ -699,6 +699,8 @@ export interface VaultUseRecord {
   readonly auditEventId: string | null;
   /** ISO timestamp when use was attempted. */
   readonly usedAt: string;
+  /** ISO timestamp when emergency withdrawal requested stopping this holder; null when no stop is open. */
+  readonly stopRequestedAt: string | null;
 }
 
 /** Raw SQLite row for one vault use. */
@@ -719,6 +721,7 @@ export interface VaultUseRow {
   readonly failure_code: string | null;
   readonly audit_event_id: string | null;
   readonly used_at: string;
+  readonly stop_requested_at?: string | null;
 }
 
 /** Input used to create one non-secret vault use record. */
@@ -755,6 +758,8 @@ export interface CreateVaultUseRecordInput {
   readonly auditEventId?: string | null;
   /** ISO timestamp when use was attempted. */
   readonly usedAt: string;
+  /** ISO timestamp when emergency withdrawal requested stopping this holder; null when none is open. */
+  readonly stopRequestedAt?: string | null;
 }
 
 /**
@@ -803,7 +808,8 @@ export function vaultUseSelectSql(): string {
     outcome,
     failure_code,
     audit_event_id,
-    used_at
+    used_at,
+    stop_requested_at
     FROM vault_use_records`;
 }
 
@@ -827,6 +833,7 @@ export function mapVaultUseRow(row: VaultUseRow): VaultUseRecord {
     planId: row.plan_id,
     receiptId: row.receipt_id,
     resolvingPath: row.resolving_path,
+    stopRequestedAt: row.stop_requested_at ?? null,
     usedAt: row.used_at,
     useId: row.use_id,
     vaultReferenceId: row.vault_reference_id,
@@ -1259,6 +1266,7 @@ export const useFields = {
   failureCode: optionalString,
   auditEventId: optionalString,
   usedAt: z.string(),
+  stopRequestedAt: optionalString,
 };
 
 /** The original complete reference row, with no material or backend lookup. */
@@ -1329,6 +1337,7 @@ const vaultAuditActions = new Set<string>([
   ...VAULT_OPERATION_IDS,
   ...VAULT_ADMIN_ACTIONS,
   ...VAULT_SERVER_MCP_COMMANDS,
+  'vault.holders-stopped',
   'vault.resolve',
   'administration.mcp-discovery-preview',
   'administration.mcp-discovery-preview.delivery',
