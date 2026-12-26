@@ -3,14 +3,15 @@ import { policyDigest } from '@openkit/protocol/digest';
 import { afterEach, describe, expect, it } from 'vitest';
 import { recordServerAuditEvent } from '../audit-events.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { PolicyInterception } from '../policy/interception.js';
+import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
+  groupWithoutSwitch,
+  retiredSwitchGroup,
+  validatePolicyDocument,
+} from '../policy/statements.js';
 import { switchOf } from '../test-support/conversation-policy.js';
-import { PolicyInterception } from './interception.js';
-import { recordProductPermissionDecision } from './permission-decisions.js';
-import { groupWithoutSwitch, retiredSwitchGroup, validatePolicyDocument } from './statements.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const ADMIN_ID = 'usr_00000000-0000-7000-8000-000000000001';
 const CHANNEL_EXPOSURE = { kind: 'switchable' as const, owner: 'channel', group: 'channel' };

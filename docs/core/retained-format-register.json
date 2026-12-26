@@ -294,32 +294,12 @@
       "gapOrLimit": "Fresh-install v0.2.0 format (`ENG-RC-DATA-1213`; W1 oracle moved desired-object tables to core.sqlite and added NanoHost receipt prune horizon; no prerelease carriage migration applies)."
     },
     {
-      "family": "Notification attention and delivery attempts",
-      "predecessorLocation": "`server/db/core.sqlite`",
-      "predecessorOwner": "docs/core/communication.md; pre-reset pending requests owner",
-      "class": "retained delivery observations; no request-decision authority",
-      "versionMarkerOrIdentity": "J(core) current baseline; source/recipient and attempt identities",
-      "readerBoundary": "C/notifications/attention.ts selects known columns, validates closed states and preserves unknown send results independently of Core outcomes",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
-      "gapOrLimit": "No independent row format marker. The pre-freeze removal retires these observations, not the underlying requests, decisions or Audit. An outstanding request can notify again."
-    },
-    {
-      "family": "Discord bindings, pairing, disclosures and inbound receipts",
-      "predecessorLocation": "`server/db/core.sqlite`: `channel_pairing_challenges`, `channel_account_bindings`, `channel_disclosures`, `idempotency_requests`; inbound events are the `channel.inbound` rows of the last one",
-      "predecessorOwner": "Core physical owner; Discord connector semantic owner; docs/core/communication.md; pre-reset pending requests owner",
-      "class": "deployment-local binding and response observations",
-      "versionMarkerOrIdentity": "J(core) current baseline; challenge/disclosure digests, binding revision and inbound identity",
-      "readerBoundary": "C/channels/discord-storage.ts reads known columns, checks the current actor, binding, exact disclosure and input identity before dispatch, and owns inbound event state and origin",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
-      "gapOrLimit": "No independent row format marker. Pre-freeze retirement drops pairings, open challenges, disclosures and inbound receipts without importing them as Channel authority. Users confirm new ends. Answers, attribution to the person and Audit remain."
-    },
-    {
       "family": "Core command receipts",
       "predecessorLocation": "`server/db/core.sqlite`",
       "predecessorOwner": "docs/core/protocol.md",
       "class": "canonical replay authority",
       "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(core); command/input hash",
-      "readerBoundary": "C/storage/core-write-operation-table.ts writes and replays the receipt of a declared operation in the transaction of its effect, and compares the command, scope and input hash before it answers. Each owner reads only its own commands, for example C/channels/discord-storage.ts for channel.inbound and C/storage-operations/workspace.ts for Workspace recovery and deletion. A receipt without an expiry stays available for recovery. Missing evidence in incomplete history cannot authorize a retry.",
+      "readerBoundary": "C/storage/core-write-operation-table.ts writes and replays the receipt of a declared operation in the transaction of its effect, and compares the command, scope and input hash before it answers. Each owner reads only its own commands, for example C/storage-operations/workspace.ts for Workspace recovery and deletion. A receipt without an expiry stays available for recovery. Missing evidence in incomplete history cannot authorize a retry.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "Historical command/result interpretation has no complete qualified corpus."
     },
@@ -678,7 +658,7 @@
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App/Server Knowledge database",
       "predecessorOwner": "L",
       "class": "canonical setup metadata",
-      "versionMarkerOrIdentity": "J(core): single `0000_baseline`; J(workspace): single `0000_baseline`; J(user): single `0000_baseline`; J(services/server-knowledge): single `0000_baseline`; J(app): `0000_baseline`..`0001_audit_delegated_by`; J(extensions/nanohost): unchanged",
+      "versionMarkerOrIdentity": "J(core): `0000_baseline`..`0001_drop_discord_and_notifications`; J(workspace): single `0000_baseline`; J(user): single `0000_baseline`; J(services/server-knowledge): single `0000_baseline`; J(app): `0000_baseline`..`0001_audit_delegated_by`; J(extensions/nanohost): unchanged",
       "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
       "fixtureSources": "C/storage/layout-report.test.ts",
       "gapOrLimit": "Last baseline reset before v0.2.0 across `core`, `user`, and `workspace` alongside the new `services/server-knowledge` journal; NanoHost and Light App journals stay unchanged. Core refuses older prerelease Data Roots at `core.sqlite` before any write. SQL hashes remain informational; journal identity does not version every JSON payload."

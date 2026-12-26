@@ -712,7 +712,7 @@ export function compilePolicyGraph(
     const target = `object:route-group:${group}`;
     const objects = `oa:route-group:${group}`;
     const policyClass = 'pc:exposure';
-    // Resource availability has no requester (for example a signed Discord PING).
+    // Resource availability has no requester (for example a public route-group switch check).
     // Its unbound UA is an actual-requester join point, never an implicit wildcard.
     // This parameterized class supplies no Actor, access request or allow association.
     return {
