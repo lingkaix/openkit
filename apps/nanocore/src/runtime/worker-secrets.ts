@@ -18,11 +18,18 @@ import {
   WorkerCredentialHelperReplySchema,
 } from '@openkit/worker-protocol';
 import type { ResolvedAgentManifest } from '../agents/setup-resolver.js';
-import type { WorkspaceAuthorityOptions } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
+import { goalTaskOperations } from '../goals/goal-task-operations.js';
+import {
+  evaluateGoalTaskEnvelopeEffect,
+  workspaceContainerResource,
+} from '../goals/goal-task-plan.js';
+import { policyAuthorFacts } from '../history/thread-access.js';
+import { NanoHostEffectNotEnqueuedError } from '../hosts/nanohost-effect-identity.js';
 import { OperationError } from '../operation-error.js';
 import { PolicyInterception } from '../policy/interception.js';
+import type { WorkspaceAuthorityOptions } from '../policy/operation-authorizer.js';
 import {
   currentSchedulerAdmissionWorkspaceAuthority,
   selectorForSchedulerAdmission,
@@ -52,10 +59,6 @@ import {
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import type { SecretFileReplacement } from '../vault/worker-secret-bindings.js';
 import { decideWorkspaceVaultEffect } from '../vault/workspace-vault-policy.js';
-import { goalTaskOperations } from './goal-task-operations.js';
-import { evaluateGoalTaskEnvelopeEffect, workspaceContainerResource } from './goal-task-plan.js';
-import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
-import { policyAuthorFacts } from './thread-access.js';
 
 /*
  * The stored secrets of a Workspace that a Worker gets in its Sandbox: as environment values of its

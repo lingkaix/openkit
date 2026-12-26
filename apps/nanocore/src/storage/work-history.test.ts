@@ -4,13 +4,12 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { findPrivateAssistantTimelineAsync } from '../knowledge/user-memory-service.js';
-import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import {
   SELECT_PRIVATE_CONVERSATION_THREADS,
   SELECT_THREAD_SEGMENT_CHAIN,
-} from '../runtime/history-records.js';
-import { openThread } from '../runtime/thread-commands.js';
+} from '../history/history-records.js';
+import { openThread } from '../history/thread-commands.js';
+import { DEFAULT_THREAD_SEGMENTATION } from '../history/thread-segmentation.js';
 import {
   getActiveTurn,
   getItem,
@@ -21,11 +20,12 @@ import {
   listThreadTurnMetadata,
   serverHistory,
   workspaceHistory,
-} from '../runtime/work-history.js';
+} from '../history/work-history.js';
+import { findPrivateAssistantTimelineAsync } from '../knowledge/user-memory-service.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { type ContentOwner, contentMount, inlineContentBody } from './content-body.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
-import { DEFAULT_THREAD_SEGMENTATION } from './thread-segmentation.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 const MEMBER = user('usr_00000000-0000-7000-8000-000000000001');

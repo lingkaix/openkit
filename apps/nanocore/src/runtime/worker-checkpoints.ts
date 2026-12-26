@@ -2,6 +2,7 @@ import { type RetrievalTraceReference, RetrievalTraceReferenceSchema } from '@op
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import { OperationError } from '../operation-error.js';
 import type { WorkspaceDb } from '../storage/db.js';
+import { deriveWorkerCheckpointStage } from './worker-checkpoint-stage.js';
 import {
   beginWorkerCheckpointOffMain,
   bindWorkerCheckpointOffMain,
@@ -10,8 +11,7 @@ import {
   listExportableWorkerCheckpointsOffMain,
   listThreadWorkerCheckpointsOffMain,
   type WorkerCheckpointRecord,
-} from '../storage/worker-checkpoint-storage-ops.js';
-import { deriveWorkerCheckpointStage } from './worker-checkpoint-stage.js';
+} from './worker-checkpoint-storage-ops.js';
 
 export {
   beginWorkerCheckpointOffMain,

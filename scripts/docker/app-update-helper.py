@@ -139,7 +139,7 @@ import { DataRootBackupIdSchema } from '@openkit/protocol';
 import {
   DATA_ROOT_BACKUP_MANIFEST_FILE,
   verifyDataRootBackupManifest,
-} from './dist/storage/data-root-backup.js';
+} from './dist/workspace/data-root-backup.js';
 
 const root = process.argv[1];
 if (process.argv[2] === 'initialize') mkdirSync(root, { mode: 0o700, recursive: true });

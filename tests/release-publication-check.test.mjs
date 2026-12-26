@@ -236,16 +236,16 @@ test('publication proof binds the production Worker seed checker and its native 
   const compiledHead = r.git('rev-parse', 'HEAD');
   assert.notEqual(publicationInputsAt(r.root, compiledHead).sha256, compiledProof.sha256);
   mkdirSync(path.join(r.root, 'apps/nanohost/deploy'), { recursive: true });
-  mkdirSync(path.join(r.root, 'apps/nanocore/src/auth'), { recursive: true });
+  mkdirSync(path.join(r.root, 'apps/nanocore/src/hosts'), { recursive: true });
   writeFileSync(path.join(r.root, 'apps/nanohost/deploy/host-manifest.json'), '{}\n');
   writeFileSync(
-    path.join(r.root, 'apps/nanocore/src/auth/nanohost-transport-revision.json'),
+    path.join(r.root, 'apps/nanocore/src/hosts/nanohost-transport-revision.json'),
     '{}\n'
   );
   writeFileSync(
     path.join(r.root, 'apps/nanohost/src/embed.rs'),
     'const MANIFEST: &str = include_str!("../deploy/host-manifest.json");\n' +
-      'const REVISION: &str = include_str!("../../nanocore/src/auth/nanohost-transport-revision.json");\n'
+      'const REVISION: &str = include_str!("../../nanocore/src/hosts/nanohost-transport-revision.json");\n'
   );
   writeFileSync(
     path.join(r.root, 'apps/nanohost/src/main.rs'),
@@ -255,7 +255,7 @@ test('publication proof binds the production Worker seed checker and its native 
   r.git('commit', '-m', 'add embedded compile inputs');
   for (const file of [
     'apps/nanohost/deploy/host-manifest.json',
-    'apps/nanocore/src/auth/nanohost-transport-revision.json',
+    'apps/nanocore/src/hosts/nanohost-transport-revision.json',
   ]) {
     const embeddedProof = publicationInputsAt(r.root, r.git('rev-parse', 'HEAD'));
     assert.ok(embeddedProof.files[file], file);

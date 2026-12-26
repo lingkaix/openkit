@@ -3,8 +3,8 @@ import {
   NativeEnvironmentValuesSchema,
 } from '@openkit/worker-protocol';
 import type { AgentManifest } from '../agents/manifest.js';
+import type { ReadWorkerImageEnvironmentResult } from '../hosts/nanohost-desired-objects-storage-ops.js';
 import { OperationError } from '../operation-error.js';
-import type { ReadWorkerImageEnvironmentResult } from '../storage/nanohost-desired-objects-storage-ops.js';
 
 /** The environment of one Worker image as its Host reported it. */
 export type ImageEnvironment = NonNullable<ReadWorkerImageEnvironmentResult['defaults']>;

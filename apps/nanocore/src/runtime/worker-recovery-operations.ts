@@ -8,7 +8,7 @@ import { OperationError } from '../operation-error.js';
 import {
   listWorkspaceWorkerRecoveryOffMain,
   retryInterruptedWorkerCheckpointOffMain,
-} from '../storage/worker-checkpoint-storage-ops.js';
+} from './worker-checkpoint-storage-ops.js';
 import { parseWorkerCheckpointContextAssembly } from './worker-checkpoints.js';
 
 /** Off-Main implementations of `recovery.worker-list` and `recovery.checkpoint-retry`. */

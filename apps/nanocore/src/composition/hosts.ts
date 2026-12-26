@@ -1,64 +1,64 @@
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import { createNanoHostCalls, type NanoHostCalls } from '../auth/nanohost-calls.js';
-import {
-  createNanoHostOperationImplementations,
-  type NanoHostAdministratorEnroll,
-} from '../auth/nanohost-operations.js';
-import { registerNanoHostTransportAdmissionRoutes } from '../auth/nanohost-transport-admission.js';
-import { nanoHostTransportAdminFacts } from '../auth/nanohost-transport-codecs.js';
-import { fenceNanoHostTransportAuthority } from '../auth/nanohost-transport-lifecycle.js';
-import {
-  mutateNanoHostTransportOffMain,
-  recordNanoHostTransportAuditOffMain,
-} from '../auth/nanohost-transport-native.js';
-import {
-  createNanoHostTransportSessionAuthority,
-  hasConsumedNanoHostPhysicalAdmission,
-  type NanoHostTransportSessionAuthority,
-} from '../auth/nanohost-transport-session.js';
-import { prepareNanoHostTransportWriter } from '../auth/nanohost-transport-token-store.js';
 import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
-import { OperationError } from '../operation-error.js';
+import { createNanoHostCalls, type NanoHostCalls } from '../hosts/nanohost-calls.js';
+import {
+  readNanoHostDesiredObjectOffMain,
+  readWorkerImageSettlementOffMain,
+  recordWorkerImageSettlementOffMain,
+} from '../hosts/nanohost-desired-objects-storage-ops.js';
 import {
   NanoHostEffectNotEnqueuedError,
   workerEnvironmentEffectRequestId,
-} from '../runtime/nanohost-effect-identity.js';
+} from '../hosts/nanohost-effect-identity.js';
 import {
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
-} from '../runtime/nanohost-lifecycle.js';
+} from '../hosts/nanohost-lifecycle.js';
 import {
   createNanoHostObjectExchange,
   type NanoHostExchangeReadiness,
   type NanoHostObjectExchange,
   NanoHostObjectExchangeError,
   validatePreparedImageAdmission,
-} from '../runtime/nanohost-object-exchange.js';
-import type { NanoHostRuntimeTargetReadResult } from '../runtime/nanohost-runtime-target-status.js';
+} from '../hosts/nanohost-object-exchange.js';
+import {
+  createNanoHostOperationImplementations,
+  type NanoHostAdministratorEnroll,
+} from '../hosts/nanohost-operations.js';
+import type { NanoHostRuntimeTargetReadResult } from '../hosts/nanohost-runtime-target-status.js';
+import { registerNanoHostTransportAdmissionRoutes } from '../hosts/nanohost-transport-admission.js';
+import { nanoHostTransportAdminFacts } from '../hosts/nanohost-transport-codecs.js';
+import { fenceNanoHostTransportAuthority } from '../hosts/nanohost-transport-lifecycle.js';
+import {
+  mutateNanoHostTransportOffMain,
+  recordNanoHostTransportAuditOffMain,
+} from '../hosts/nanohost-transport-native.js';
 import {
   createNanoHostTransferStagers,
   registerNanoHostTransportObjectRoutes,
-} from '../runtime/nanohost-transport-objects.js';
-import {
-  type NanoHostLiveReadiness,
-  type NanoHostTransportReadinessController,
-  registerNanoHostTransportReadinessRoute,
-} from '../runtime/nanohost-transport-readiness.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { remainingTimeMs } from '../storage/core-write-time.js';
-import {
-  readNanoHostDesiredObjectOffMain,
-  readWorkerImageSettlementOffMain,
-  recordWorkerImageSettlementOffMain,
-} from '../storage/nanohost-desired-objects-storage-ops.js';
+} from '../hosts/nanohost-transport-objects.js';
 import {
   type AdmittedNanoHostTransportStorage,
   createTargetPublicationBarrier,
   registerOwnerPublicationBarrier,
   type TargetPublicationBarrierController,
-} from '../storage/nanohost-transport-owner.js';
+} from '../hosts/nanohost-transport-owner.js';
+import {
+  type NanoHostLiveReadiness,
+  type NanoHostTransportReadinessController,
+  registerNanoHostTransportReadinessRoute,
+} from '../hosts/nanohost-transport-readiness.js';
+import {
+  createNanoHostTransportSessionAuthority,
+  hasConsumedNanoHostPhysicalAdmission,
+  type NanoHostTransportSessionAuthority,
+} from '../hosts/nanohost-transport-session.js';
+import { prepareNanoHostTransportWriter } from '../hosts/nanohost-transport-token-store.js';
+import { OperationError } from '../operation-error.js';
+import { readWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { remainingTimeMs } from '../storage/core-write-time.js';
 import type { StorageResult } from '../storage/storage-owner.js';
-import { readWorkerStorageBindingOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Live Hosts authority exported to later owner modules (for example Execution). */

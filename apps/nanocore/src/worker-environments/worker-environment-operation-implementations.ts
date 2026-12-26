@@ -1,8 +1,8 @@
 import type { WORKER_ENVIRONMENT_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import { DeploymentAdminRequiredError } from '../auth/operation-authorizer.js';
 import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
 import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
+import { DeploymentAdminRequiredError } from '../policy/operation-authorizer.js';
 import {
   WorkerImageSettlementConflict,
   WorkerImageSettlementDeferred,

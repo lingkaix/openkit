@@ -9,6 +9,9 @@ import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import { accessTokenActor } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
+import type { WorkspaceAuthorityActorInput } from '../auth/workspace-membership-context.js';
+import type { WorkspaceMembershipQuerySelector } from '../auth/workspace-membership-worker-read.js';
+import { GOAL_COORDINATOR_AGENT_ID } from '../history/core-run-turns.js';
 import {
   type AuthorityDataRoot,
   assertAuthoritySnapshotLoaded,
@@ -20,10 +23,7 @@ import {
   readTokenFromAuthoritySnapshot,
   type WorkspaceAuthority,
   type WorkspaceAuthorityOptions,
-} from '../auth/operation-authorizer.js';
-import type { WorkspaceAuthorityActorInput } from '../auth/workspace-membership-context.js';
-import type { WorkspaceMembershipQuerySelector } from '../auth/workspace-membership-worker-read.js';
-import { GOAL_COORDINATOR_AGENT_ID } from '../runtime/core-run-turns.js';
+} from './operation-authorizer.js';
 
 /** Pre-loaded off-Main scheduler admission record required to authorize a Worker entry without Main SQLite reads. */
 export interface SchedulerAdmissionAuthorityRecord {

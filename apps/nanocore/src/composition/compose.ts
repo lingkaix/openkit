@@ -1,4 +1,5 @@
 import type { JsonOperationId } from '@openkit/app-api-schemas';
+import type { CommandIntentCheck } from '../history/pending-request-operations.js';
 import { type AdmissionReaders, callableOperations } from '../operation-admission.js';
 import type { OperationImplementations } from '../operation-contract.js';
 import {
@@ -7,7 +8,6 @@ import {
   unavailableOperations,
 } from '../operation-invocation.js';
 import type { FileBodyHandler } from '../operation-json-routes.js';
-import type { CommandIntentCheck } from '../pending-request-operations.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { CoreModule, CoreServices, LiveFacts } from './core-module.js';
 import { createModules } from './modules.js';

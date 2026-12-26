@@ -2,20 +2,20 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { recordServerAuditEvent } from '../audit-events.js';
+import type { FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
-import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerListWorkspaceBackups } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import type { ServerWorkspaceBackupRequestBinding } from '../storage/workspace-backup-bundle.js';
-import type { StoredWorkspaceBackup } from '../storage/workspace-backup-shelf.js';
 import { activeWorkspaceTargets, coreTarget } from '../storage/workspace-target.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { removeOwnWorkspaceBackup } from './backup-removal.js';
+import type { ServerWorkspaceBackupRequestBinding } from './workspace-backup-bundle.js';
+import type { StoredWorkspaceBackup } from './workspace-backup-shelf.js';
 import {
   captureWorkspaceBackupOffMain,
   withWorkspacePublisherGate,
-} from '../workspace-snapshot-service.js';
-import { removeOwnWorkspaceBackup } from './backup-removal.js';
+} from './workspace-snapshot-service.js';
 
 /** The command that the manifest of a daily backup names. No person can send it. */
 const COMMAND = 'workspace.backup-daily';

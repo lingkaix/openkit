@@ -13,16 +13,6 @@ import {
   settleChannelTokens,
 } from '../auth/channel-token-storage.js';
 import type { Actor } from '../auth/identity.js';
-import {
-  authorizedWorkspaceSet,
-  authorizeWorkspace,
-  currentMembershipId,
-  evaluateOwnedUserOperation,
-  evaluateProductAuthorization,
-  isCanonicalUserActive,
-  isCurrentDeploymentAdministrator,
-  isWorkspaceMember,
-} from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import {
@@ -32,6 +22,16 @@ import {
 } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readAdmittedServerPolicy } from '../policy/admitted-document.js';
+import {
+  authorizedWorkspaceSet,
+  authorizeWorkspace,
+  currentMembershipId,
+  evaluateOwnedUserOperation,
+  evaluateProductAuthorization,
+  isCanonicalUserActive,
+  isCurrentDeploymentAdministrator,
+  isWorkspaceMember,
+} from '../policy/operation-authorizer.js';
 import { channelBinding } from './channel-principal.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 

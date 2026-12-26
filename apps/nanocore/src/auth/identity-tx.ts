@@ -14,6 +14,18 @@ import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import {
+  type AuthorityFactReader,
+  evaluateWithClientAuthority,
+  isCredentialUsable,
+  isDeploymentAdministrator,
+  permitsEntry,
+  readAccessTokenActor,
+  readClientAuthorityInputs,
+  readProductAuthInput,
+  readTokenLineage,
+  resolveSessionAdminToken,
+} from '../policy/authority-evaluator.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import {
   type ControlAccessTokenIssuerRef,
@@ -40,18 +52,6 @@ import {
   type VerifiedOpenKitAccessTokenRecord,
 } from './access-token-store.js';
 import { auditAuthenticationFromActor, resolveDelegatedBy } from './audit-attribution.js';
-import {
-  type AuthorityFactReader,
-  evaluateWithClientAuthority,
-  isCredentialUsable,
-  isDeploymentAdministrator,
-  permitsEntry,
-  readAccessTokenActor,
-  readClientAuthorityInputs,
-  readProductAuthInput,
-  readTokenLineage,
-  resolveSessionAdminToken,
-} from './authority-evaluator.js';
 import { isCanonicalUserActiveInTx } from './canonical-user-records.js';
 import type { Actor } from './identity.js';
 

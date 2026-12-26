@@ -7,7 +7,7 @@ import {
 } from '@openkit/config-schema';
 import { OperationError } from '../operation-error-core.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import type { VaultReferenceRecord } from '../storage/vault-native-codecs.js';
+import type { VaultReferenceRecord } from './vault-native-codecs.js';
 
 /** Concrete Vault backend kind supported by NanoCore. */
 export type VaultBackendKind = 'encrypted-file';

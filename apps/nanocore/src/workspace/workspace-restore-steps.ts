@@ -1,0 +1,395 @@
+import type { WorkspaceRestoreKnowledgeSchemaChange } from '@openkit/protocol/retained';
+import { invalidateWorkspaceMembershipSnapshot } from '../auth/identity-port.js';
+import {
+  refuseScope,
+  type ScopeAdmissionFailure,
+  settleReplacedWorkspaceDatabaseScope,
+} from '../bootstrap/readiness.js';
+import type { FileStorageAdmission } from '../files/file-admission.js';
+import { OperationError } from '../operation-error.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  fileWorkerFindUnsupportedWorkspaceRecord,
+  fileWorkerInspectAndReverseWorkspaceRestore,
+  fileWorkerReadWorkspaceConfigFiles,
+  fileWorkerRetireWorkspaceRestoreSlot,
+  fileWorkerStageWorkspaceRestoreTree,
+  fileWorkerSwapWorkspaceRestoreRoots,
+  fileWorkerVerifyPlacedWorkspaceRestore,
+} from '../storage/file-worker-client.js';
+import type {
+  FileWorkerKeptWorkspace,
+  RawWorkspaceConfigFiles,
+} from '../storage/file-worker-protocol.js';
+import { workspaceRestoreSlotDir } from '../storage/fs-layout.js';
+import {
+  CORE_CALLER,
+  type StorageCaller,
+  type UserStorageCaller,
+} from '../storage/storage-caller.js';
+import { coreTarget } from '../storage/workspace-target.js';
+import {
+  type CoreWorkspaceRegistryRecord,
+  workspaceRestoreW7OriginalKey,
+  workspaceStorageOperations,
+} from '../storage-operations/workspace.js';
+
+/**
+ * The steps of a Workspace restore that more than one path takes: the restore itself, the start of
+ * Core after a crash, and a person who finishes or abandons a restore that stopped.
+ */
+
+const DEFAULT_WORKSPACE_RESTORE_BUDGET_MS = 120_000;
+const RESTORABLE_PURPOSES = ['backup', 'preservation'] as const;
+
+/** Loads the configuration of a Workspace whose files a restore moved into the running Core. */
+export type ReloadRestoredWorkspace = (
+  workspaceId: string,
+  configFiles: RawWorkspaceConfigFiles
+) => void | Promise<void>;
+
+/**
+ * One elapsed-time limit for a whole restore. CLOCK_MONOTONIC is shared across Main and the storage
+ * worker, so the deciding write checks the same deadline when it actually runs.
+ */
+export function restoreBudget(
+  budgetMs = DEFAULT_WORKSPACE_RESTORE_BUDGET_MS,
+  signal?: AbortSignal | undefined
+) {
+  const deadlineNs =
+    process.hrtime.bigint() + BigInt(Math.max(1, Math.trunc(budgetMs))) * 1_000_000n;
+  const check = (): number => {
+    const remaining = Number((deadlineNs - process.hrtime.bigint()) / 1_000_000n);
+    if (remaining <= 0)
+      throw new OperationError(
+        'recovery_required',
+        'Workspace restore exceeded its monotonic budget before W1 commit.',
+        409
+      );
+    return remaining;
+  };
+  return {
+    deadlineNs,
+    check,
+    signal: (): AbortSignal => {
+      const timeout = AbortSignal.timeout(check());
+      return signal ? AbortSignal.any([signal, timeout]) : timeout;
+    },
+  };
+}
+
+/**
+ * Builds the restored Workspace beside the live one, puts it in its place and selects it (W1).
+ *
+ * The Workspace is already Restoring and frozen, and its restore slot is empty. A failure leaves the
+ * Workspace Restoring; the caller reads whether W1 was committed, and then goes on or puts it back.
+ */
+export async function placeRestore(
+  dataRoot: string,
+  input: {
+    readonly caller: UserStorageCaller;
+    readonly command: {
+      readonly workspaceId: string;
+      readonly backupId: string;
+      readonly acknowledgeLostSafety: true;
+      readonly acceptDamagedState?: string | undefined;
+    };
+    readonly requestId: string;
+    /** The request that finishes a stopped restore, and who had asked for that restore. */
+    readonly finish?: { readonly requestId: string; readonly requestedBy: string } | undefined;
+    /** The registry row after the restore started (W7). */
+    readonly replaced: CoreWorkspaceRegistryRecord;
+    readonly verified: { readonly manifestDigest: string; readonly totalBytes: number };
+    readonly preservationBackupId: string;
+    readonly preservationManifestDigest: string;
+    readonly failedChecks: readonly string[];
+    /** Reads whether the running Core refuses Channels here. It is asked while the Workspace is frozen. */
+    readonly channelsBlocked: (() => boolean) | undefined;
+    readonly fileAdmission: FileStorageAdmission | undefined;
+    readonly budget: ReturnType<typeof restoreBudget>;
+  }
+): Promise<{
+  readonly currentRevision: number;
+  readonly interruptedTurnIds: readonly string[];
+  readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
+}> {
+  const { command, requestId, replaced, verified, budget } = input;
+  const { workspaceId, backupId } = command;
+  const previousGeneration = replaced.activeDbGeneration;
+  if (previousGeneration === null)
+    throw new OperationError(
+      'recovery_required',
+      'Archived Workspace has no predecessor generation.',
+      500
+    );
+  const w7Revision = replaced.registryRevision;
+  const nextGeneration = previousGeneration + 1;
+  const place = { dataRoot, workspaceId, w7Revision };
+  const restoredFor = input.finish?.requestedBy ?? input.caller.userId;
+
+  // The restore needs room for the backup and for the changes that its owners make.
+  budget.check();
+  const changesReserve = Math.max(4 * 1024 * 1024, verified.totalBytes);
+  const reservation = await input.fileAdmission
+    ?.forPath(workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision))
+    .reserveAsync(
+      {
+        stagingBytes: BigInt(verified.totalBytes),
+        extractionBytes: 0n,
+        derivativeBytes: 0n,
+        publicationBytes: BigInt(verified.totalBytes + changesReserve),
+      },
+      { signal: budget.signal() }
+    );
+  let staged: Awaited<ReturnType<typeof fileWorkerStageWorkspaceRestoreTree>>;
+  try {
+    staged = await fileWorkerStageWorkspaceRestoreTree(
+      {
+        ...place,
+        backupId,
+        previousGeneration,
+        nextGeneration,
+        restoredBy: { userId: restoredFor, requestId },
+        ownerUserId: replaced.ownerUserId,
+        failedChecks: input.failedChecks,
+        expectedPurposes: RESTORABLE_PURPOSES,
+        channelsBlocked: input.channelsBlocked?.() ?? false,
+        ...(reservation ? { maxAllowedBytes: verified.totalBytes + changesReserve } : {}),
+      },
+      budget.signal()
+    );
+    reservation?.recordWritten(staged.totalBytes);
+  } finally {
+    reservation?.release();
+  }
+
+  await fileWorkerSwapWorkspaceRestoreRoots(
+    { ...place, previousGeneration, nextGeneration },
+    budget.signal()
+  );
+  // The restore at its place is the one that was built, and its owners can read it.
+  const placed = await fileWorkerVerifyPlacedWorkspaceRestore(
+    {
+      ...place,
+      backupId,
+      predecessorGeneration: previousGeneration,
+      nextGeneration,
+      expectedManifestDigest: verified.manifestDigest,
+      expectedInventoryDigest: staged.inventoryDigest,
+      expectedPurposes: RESTORABLE_PURPOSES,
+    },
+    budget.signal()
+  );
+  budget.check();
+  const activated = await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.restoreActivateCommit,
+    {
+      caller: input.caller,
+      activate: {
+        ...command,
+        dataRoot,
+        sourceManifestDigest: verified.manifestDigest,
+        preservationBackupId: input.preservationBackupId,
+        preservationManifestDigest: input.preservationManifestDigest,
+        restoreOriginalKey: workspaceRestoreW7OriginalKey(workspaceId, restoredFor, requestId),
+        placedInventoryDigest: placed.placedInventoryDigest,
+        placementProof: placed.placementProof,
+        deadlineMonotonicNs: budget.deadlineNs.toString(),
+        generation: nextGeneration,
+        expectedRegistryRevision: w7Revision,
+        requestId,
+        ...(input.finish ? { finish: input.finish } : {}),
+        interruptedTurnIds: [...staged.interruptedTurnIds],
+        ...(staged.knowledgeSchemaChange !== undefined
+          ? { knowledgeSchemaChange: staged.knowledgeSchemaChange }
+          : {}),
+      },
+    }
+  );
+  return {
+    currentRevision: activated.value.registryRevision,
+    interruptedTurnIds: staged.interruptedTurnIds,
+    ...(staged.knowledgeSchemaChange !== undefined
+      ? { knowledgeSchemaChange: staged.knowledgeSchemaChange }
+      : {}),
+  };
+}
+
+/** The copy that a restore kept of the Workspace that it replaced, as its records name it. */
+export function keptWorkspaceOf({
+  w7,
+  w1,
+}: {
+  readonly w7: {
+    readonly preservationBackupId: string | null;
+    readonly fromGeneration: number;
+  } | null;
+  readonly w1?: { readonly preservationManifestDigest: string | null } | null | undefined;
+}): FileWorkerKeptWorkspace {
+  if (!w7?.preservationBackupId)
+    throw new OperationError(
+      'recovery_required',
+      'The record of this restore names no kept copy of the replaced Workspace.',
+      409
+    );
+  return {
+    backupId: w7.preservationBackupId,
+    sourceGeneration: w7.fromGeneration,
+    ...(w1?.preservationManifestDigest ? { manifestDigest: w1.preservationManifestDigest } : {}),
+  };
+}
+
+/**
+ * Removes the Workspace that a committed restore replaced, once its kept copy is proved to be
+ * complete. When the proof fails, the replaced Workspace stays.
+ */
+export async function removeReplacedWorkspace(
+  dataRoot: string,
+  place: { readonly workspaceId: string; readonly w7Revision: number }
+): Promise<void> {
+  const restore = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.restoreOriginalLookup,
+    { caller: CORE_CALLER, query: place }
+  );
+  if (!restore.w1)
+    throw new OperationError('recovery_required', 'Core recorded no result of this restore.', 409);
+  await fileWorkerRetireWorkspaceRestoreSlot({
+    dataRoot,
+    ...place,
+    victim: 'predecessor',
+    kept: keptWorkspaceOf(restore),
+  });
+}
+
+/**
+ * Lets Core serve a Workspace whose restore is committed.
+ *
+ * A failure to remove the replaced state never undoes the restore; the next start removes it. A
+ * failure to load the configuration closes only this Workspace, so that no stale one stays in use.
+ */
+export async function openRestored(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly w7Revision: number;
+    readonly reloadRecoveredWorkspace: ReloadRestoredWorkspace | undefined;
+  }
+): Promise<void> {
+  const { workspaceId, w7Revision } = input;
+  await removeReplacedWorkspace(dataRoot, { workspaceId, w7Revision }).catch((error: unknown) => {
+    console.warn('The state that a restore replaced could not be removed yet.', error);
+  });
+  invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
+  try {
+    await loadConfiguration(dataRoot, workspaceId, input.reloadRecoveredWorkspace);
+    settleReplacedWorkspaceDatabaseScope({ dataRoot, workspaceId });
+  } catch (cause) {
+    settleReplacedWorkspaceDatabaseScope({ dataRoot, workspaceId });
+    refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'recovery', cause });
+    throw new OperationError(
+      'recovery_required',
+      'Workspace restored, but runtime configuration refresh failed; scope is fenced until recovery.',
+      409,
+      { cause }
+    );
+  }
+}
+
+async function loadConfiguration(
+  dataRoot: string,
+  workspaceId: string,
+  reload: ReloadRestoredWorkspace | undefined
+): Promise<void> {
+  const configFiles = await fileWorkerReadWorkspaceConfigFiles({ dataRoot, workspaceId });
+  await reload?.(workspaceId, configFiles);
+}
+
+/**
+ * Decides about a Workspace that is back at its place like the start of Core does: it loads the
+ * configuration, and finds what this release cannot read.
+ *
+ * @returns Why the Workspace has to stay closed, or null.
+ */
+export async function admitReturned(
+  dataRoot: string,
+  workspaceId: string,
+  reload: ReloadRestoredWorkspace | undefined
+): Promise<ScopeAdmissionFailure | null> {
+  const closed = { scope: 'workspace', id: workspaceId } as const;
+  try {
+    await getCoreStorageClient(dataRoot).write(
+      coreTarget(dataRoot),
+      workspaceStorageOperations.ops.generationPrepareReturned,
+      { caller: CORE_CALLER, prepare: { dataRoot, workspaceId } }
+    );
+  } catch (cause) {
+    return { ...closed, check: 'database', cause };
+  }
+  try {
+    const record = await fileWorkerFindUnsupportedWorkspaceRecord({ dataRoot, workspaceId });
+    if (record) return { ...closed, check: 'layout', ...record };
+    await loadConfiguration(dataRoot, workspaceId, reload);
+    return null;
+  } catch (cause) {
+    return { ...closed, check: 'records', cause };
+  }
+}
+
+/**
+ * Puts back the Workspace as it was before a restore that did not commit: first its files, then its
+ * registry row (W2), and only then it removes the copy that the restore built.
+ *
+ * Core can have started while the copy, or nothing, was at the place of the Workspace. So it decides
+ * again whether the Workspace can be open.
+ *
+ * @returns Why the Workspace stays closed. An earlier reason that is settled later hides this one, so
+ * whoever settles it has to refuse the Workspace again.
+ */
+export async function reverseRestore(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly requestId?: string | undefined;
+    readonly workspaceId: string;
+    readonly w7Revision: number;
+    readonly predecessorGeneration: number;
+    readonly reloadRecoveredWorkspace: ReloadRestoredWorkspace | undefined;
+  }
+): Promise<ScopeAdmissionFailure | null> {
+  const { workspaceId, w7Revision, predecessorGeneration } = input;
+  await fileWorkerInspectAndReverseWorkspaceRestore({
+    dataRoot,
+    workspaceId,
+    w7Revision,
+    predecessorGeneration,
+    candidateGeneration: predecessorGeneration + 1,
+  });
+  await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.lifecycleAbortCreate,
+    {
+      caller: input.caller,
+      abort: {
+        dataRoot,
+        workspaceId,
+        expectedRegistryRevision: w7Revision,
+        ...(input.requestId ? { requestId: input.requestId } : {}),
+      },
+    }
+  );
+  invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
+  const closedBy = await admitReturned(dataRoot, workspaceId, input.reloadRecoveredWorkspace);
+  if (closedBy) refuseScope(dataRoot, closedBy);
+  // The Workspace is back. A copy that stays is removed at the next start.
+  await fileWorkerRetireWorkspaceRestoreSlot({
+    dataRoot,
+    workspaceId,
+    w7Revision,
+    victim: 'candidate',
+  }).catch((error: unknown) => {
+    console.warn('The copy of an abandoned restore could not be removed yet.', error);
+  });
+  return closedBy;
+}

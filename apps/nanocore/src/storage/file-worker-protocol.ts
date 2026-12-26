@@ -9,6 +9,17 @@ import type {
   ConfigSaveInput,
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
+import type {
+  MatchedExcerptMessage,
+  MatchedToolMessage,
+} from '../history/history-message-search.js';
+import type { FileBackedEntry } from '../history/history-records.js';
+import type { WorkSources } from '../history/source-lineage-read.js';
+import type {
+  KnowledgePackageFile,
+  KnowledgePackageLimits,
+  KnowledgePackageMetadata,
+} from '../knowledge/knowledge-package/format.js';
 import type { KnowledgePackageContent } from '../knowledge/knowledge-package-remint.js';
 import type { NotebookCommitMetadata } from '../knowledge/notebook.js';
 import type { NotebookPageEdits } from '../knowledge/notebook-edit.js';
@@ -21,28 +32,17 @@ import type {
 } from '../knowledge/okf.js';
 import type { SubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
-import type {
-  MatchedExcerptMessage,
-  MatchedToolMessage,
-} from '../runtime/history-message-search.js';
-import type { FileBackedEntry } from '../runtime/history-records.js';
-import type { WorkSources } from '../runtime/source-lineage-read.js';
 import type { ReadTranscriptInput } from '../runtime/worker-transcript-reading.js';
 import type { VaultStep } from '../vault/vault-steps.js';
-import type { WorkspaceClosureCoreRecords } from '../workspace-deletion-evidence.js';
-import type { ContentOwner } from './content-body.js';
-import type { SealDataRootBackupInput } from './data-root-backup.js';
-import type { CaptureDataRootInput } from './data-root-capture.js';
-import type {
-  KnowledgePackageFile,
-  KnowledgePackageLimits,
-  KnowledgePackageMetadata,
-} from './knowledge-package/format.js';
+import type { SealDataRootBackupInput } from '../workspace/data-root-backup.js';
+import type { CaptureDataRootInput } from '../workspace/data-root-capture.js';
 import type {
   ServerWorkspaceBackupManifest,
   ServerWorkspaceBackupPurpose,
   ServerWorkspaceBackupRequestBinding,
-} from './workspace-backup-bundle.js';
+} from '../workspace/workspace-backup-bundle.js';
+import type { WorkspaceClosureCoreRecords } from '../workspace/workspace-deletion-evidence.js';
+import type { ContentOwner } from './content-body.js';
 import type { WorkspaceSettingsEdit } from './workspace-settings-file.js';
 
 /** The copy that a restore kept of the Workspace that it replaced, as the restore recorded it. */

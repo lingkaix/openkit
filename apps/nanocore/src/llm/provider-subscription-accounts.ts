@@ -18,11 +18,10 @@ import {
 } from '@openkit/config-schema';
 import type { AuditEvent } from '@openkit/protocol';
 import { allocateEntityId, isEntityId, isRecord } from '@openkit/protocol';
-import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
 import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
+import type { AuthorityDataRoot } from '../policy/operation-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { FileWorkerError } from '../storage/file-worker-client.js';
-import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import { endUsesAfter } from '../vault/ended-credential-uses.js';
 import { recordVaultChange } from '../vault/recorded-vault-change.js';
 import { recordVaultAuditEvent } from '../vault/vault-admin-audit-events.js';
@@ -34,6 +33,7 @@ import {
   type VaultReferenceInventoryEntry,
   VaultUnlockRequiredError,
 } from '../vault/vault-backend.js';
+import { vaultCredentialWriterOf } from '../vault/vault-native-codecs.js';
 import {
   advanceActiveVaultReferenceVersion,
   createVaultReferenceWithInsertEvidence,

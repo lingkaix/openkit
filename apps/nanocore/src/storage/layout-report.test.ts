@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
 import { openCoreDb, openUserDb, openWorkspaceDb } from './db.js';
 import { createStorageLayoutReport } from './layout-report.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';

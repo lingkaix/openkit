@@ -4,11 +4,12 @@ import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
+import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import {
   createStorageOperationRegistry,
@@ -18,7 +19,6 @@ import {
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { runLifecycleTransition } from './lifecycle-commit-p03.js';
 import { applyNativeScopeMigrations, applyServerOwnerJournal } from './migrate.js';
-import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 
 const HOST = 'nh_lost';
 const AT = '2026-12-22T01:05:00.000Z';

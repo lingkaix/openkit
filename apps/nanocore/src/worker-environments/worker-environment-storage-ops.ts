@@ -30,11 +30,16 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { artifactReference, createArtifact } from '../artifact-storage-operations.js';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
-import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
-import type { HistoryReader, HistoryWriter } from '../runtime/history-events.js';
-import { putItems } from '../runtime/history-items.js';
+import { artifactReferenceItemId } from '../history/artifact-reference-id.js';
+import { artifactReference, createArtifact } from '../history/artifact-storage-operations.js';
+import {
+  contentDigestOf,
+  currentArtifactVersion,
+  readArtifactVersion,
+} from '../history/artifact-version-records.js';
+import type { HistoryReader, HistoryWriter } from '../history/history-events.js';
+import { putItems } from '../history/history-items.js';
 import {
   decodeItemBody,
   listTurnItems,
@@ -43,14 +48,9 @@ import {
   readThreadRow,
   readTurnRow,
   type TurnRow,
-} from '../runtime/history-records.js';
-import { createTurn, endTurn, endTurnEffects, isEndedTurn } from '../runtime/history-turns.js';
-import { SchedulerCredentialRefSchema } from '../scheduler-records.js';
-import {
-  contentDigestOf,
-  currentArtifactVersion,
-  readArtifactVersion,
-} from '../storage/artifacts/artifact-version-records.js';
+} from '../history/history-records.js';
+import { createTurn, endTurn, endTurnEffects, isEndedTurn } from '../history/history-turns.js';
+import { SchedulerCredentialRefSchema } from '../runtime/scheduler-records.js';
 import { contentMount } from '../storage/content-body.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';

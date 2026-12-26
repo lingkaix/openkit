@@ -4,8 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import * as executionStorage from '../storage/execution-turn-storage-ops.js';
 import * as vaultStorage from '../vault/vault-storage.js';
+import * as executionStorage from './execution-turn-storage-ops.js';
 import type { WorkerHarnessBroker } from './worker-harness-broker.js';
 import { createWorkerTurnRunner } from './worker-turn-runner.js';
 

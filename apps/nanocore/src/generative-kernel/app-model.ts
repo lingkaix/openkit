@@ -11,8 +11,8 @@ import {
   LightAppDefinitionSourceSchema,
   type LightAppRecord,
 } from '@openkit/protocol/retained';
-import { isSqliteBusy, readVerifiedAppDefinition } from '../storage/app-db.js';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
+import { isSqliteBusy, readVerifiedAppDefinition } from './app-db.js';
 import { KernelCommandError } from './errors.js';
 import { collectionTableName, fieldColumnName, quoteIdent } from './native.js';
 

@@ -17,9 +17,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { ContentReferenceSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import { StoredWorkOwnerV1Schema } from '../history/retained-work-metadata-v1.js';
 import { StorageOperationRefusalError } from './core-write-operation-table.js';
 import { resolveDataRootPath } from './fs-layout.js';
-import { StoredWorkOwnerV1Schema } from './retained-work-metadata-v1.js';
 
 /** Largest body kept in its database row, and largest body kept as one immutable file (A-STO-68). */
 export const CONTENT_BODY_LIMITS = {

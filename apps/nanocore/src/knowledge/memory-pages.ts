@@ -1,8 +1,8 @@
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { getThread, type HistoryScope, workspaceHistory } from '../history/work-history.js';
 import { type AdmittedOperationContext, callingWork } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { getThread, type HistoryScope, workspaceHistory } from '../runtime/work-history.js';
 import { userMemoryRoot } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {

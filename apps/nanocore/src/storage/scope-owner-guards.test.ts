@@ -8,6 +8,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { prepareAuditEvent } from '../audit-events.js';
+import { isNanoHostStorageAvailableOffMain } from '../hosts/nanohost-transport-storage-ops.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { writeLightApp } from '../test-support/workspace-content.js';
@@ -16,7 +17,6 @@ import { prepareDatabases } from './boot-preparation.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
 import { applyNativeScopeMigrations, applyServerOwnerJournal } from './migrate.js';
-import { isNanoHostStorageAvailableOffMain } from './nanohost-transport-storage-ops.js';
 import { recordNanoHostDatabase } from './user-database.js';
 
 const cleanupFns: Array<() => void> = [];

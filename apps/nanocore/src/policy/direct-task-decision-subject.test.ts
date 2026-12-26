@@ -7,7 +7,6 @@ import {
 import { policyDigest } from '@openkit/protocol/digest';
 import { describe, expect, it } from 'vitest';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
-import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import {
   runWithWorkspaceMembershipContext,
   type WorkspaceAuthorityCoreSnapshot,
@@ -17,6 +16,7 @@ import {
   EMPTY_COMPILED_SERVER_POLICY,
   runWithAdmittedPolicySnapshot,
 } from './admitted-document.js';
+import { currentWorkspaceAuthority } from './operation-authorizer.js';
 import {
   type PolicyProposal,
   policyScopeIncludesProposal,

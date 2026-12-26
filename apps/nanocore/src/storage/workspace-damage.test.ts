@@ -3,13 +3,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
-import { KEPT_AS_FOUND_FILE, workspaceBackupDir } from './workspace-backup-bundle.js';
+import { KEPT_AS_FOUND_FILE, workspaceBackupDir } from '../workspace/workspace-backup-bundle.js';
 import {
   findWorkspaceDamage,
   keepWorkspaceAsFound,
   verifyKeptWorkspace,
-} from './workspace-damage.js';
+} from '../workspace/workspace-damage.js';
+import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 
 const place = {
   dataRoot: '',

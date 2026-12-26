@@ -19,7 +19,7 @@ import {
   mapBackupWorkerError,
   requireAdministratorCaller,
   withWorkspacePublisherGate,
-} from '../workspace-snapshot-service.js';
+} from './workspace-snapshot-service.js';
 
 /**
  * Decides whether a backup of a Workspace may go, removes it, and records what is proved. A person

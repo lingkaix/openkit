@@ -5,19 +5,19 @@ import type {
   ArtifactMaterialProposal,
   WorkspaceMaterializationRecord,
 } from '@openkit/protocol/retained';
-import { workspaceFilesRoot } from '../artifacts.js';
+import { workspaceFilesRoot } from '../files/artifacts.js';
+import type { WorkspaceHandoff } from '../files/workspace-handoff-read.js';
+import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerMeasureFiles, fileWorkerReadText } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import {
   findTakenContextOffMain,
   listTakenContextsOffMain,
-} from '../storage/worker-checkpoint-storage-ops.js';
-import type { WorkspaceHandoff } from '../storage/workspace-handoff-read.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
-import type { WorkspaceHistoryScope } from './work-history.js';
+} from './worker-checkpoint-storage-ops.js';
 import {
   contextPathRef,
   digestOf,

@@ -33,8 +33,8 @@ A Token never does more than its person may do now, and every issuer before it m
 ## What a caller may do
 
 - `../policy/default-policy.ts` holds the shipped credential presets, baselines, and entry ceilings for operations.
-- `authority-evaluator.ts` holds the single lineage, administrator, credential, and Policy Kernel evaluator shared by `operation-authorizer.ts` (Main snapshot) and `identity-tx.ts` (off-Main SQLite transactions).
-- `operation-authorizer.ts` decides for each request with the current facts: Token, membership, Policy, and the audience of the Thread. The rules are in `../policy/`.
+- `../policy/authority-evaluator.ts` holds the single lineage, administrator, credential, and Policy Kernel evaluator shared by `../policy/operation-authorizer.ts` (Main snapshot) and `identity-tx.ts` (off-Main SQLite transactions).
+- `../policy/operation-authorizer.ts` decides for each request with the current facts: Token, membership, Policy, and the audience of the Thread. The rules are in `../policy/`.
 - An administrator can work in an active Workspace without a membership. The answer still shows the real membership.
 - A caller who may not see a Workspace or a Thread gets the same answer as for one that does not exist.
 - A live event stream checks access again before each event and ends with it.
@@ -43,7 +43,7 @@ A Token never does more than its person may do now, and every issuer before it m
 
 `identity-storage.ts` and `identity-tx.ts` run the reads and writes of identity in the storage worker. The files with `codecs` in their name describe what crosses to the worker; it never gets a password or a Token, only a hash. Each change is stored in one transaction with its Audit event.
 
-- The exchange in `../mcp-oauth.ts` uses the same Token transaction for a person's own client. It requires current membership in each selected Workspace and gives the client an integration identity.
+- The exchange in `mcp-oauth.ts` uses the same Token transaction for a person's own client. It requires current membership in each selected Workspace and gives the client an integration identity.
 - `credential-operations.ts` lists, issues, rotates and withdraws credentials.
 - `user-lifecycle.ts` disables a person: the sessions and the Tokens end in the same transaction.
 - `bootstrap-*.ts` own the first setup. Core gives out a setup Token only while no person exists, and stores its hash. The Token works once and expires after a day; when it has expired unused, the next start gives out a new one. After the first setup only `admin-recovery.ts` can repair a lost administrator access. The first owner, their password and their first administrator Token are created in one transaction. The file with the setup Token is removed first, because a file and a transaction do not change together. When the answer is lost, Core shows no secret and does not try again.
@@ -53,13 +53,13 @@ A Token never does more than its person may do now, and every issuer before it m
 
 A NanoHost has Tokens of a class of its own (`nanohost-transport`). No App route accepts one, and no other Token opens the Host connection.
 
-- `nanohost-operations.ts` enrolls a Host and issues, rotates and withdraws its Token.
-- `nanohost-transport-sink.ts` writes the Token into one of two credential files, which a rotation uses in turn, with the mode `0600`.
-- `nanohost-place.ts` decides whether a connecting Host gets the place. Core works with one connection of a Host at a time. While that one answers, Core refuses another one (`nanohost_transport_host_connected`); when it gives no sign of life, Core closes it and the new one takes its place.
-- `nanohost-transport-session.ts` knows the connection that has the place. This state lives in the process, so a Host connects again after a restart.
-- `nanohost-transport-admission.ts` checks a Host that connects: its Token, its release, and that it is the Host that the configuration names. A Host with another identity is refused before anything is stored (`nanohost_transport_other_host_configured`), so a machine that was replaced cannot take the place of the new one.
-- `nanohost-calls.ts` knows when this process last heard of each Host, also of one that Core refused. An administrator can fence a Host only after ten minutes without a call (`../runtime/host-fence.ts`).
-- `nanohost-transport-lifecycle.ts` ends a rotation: when the new Token has proved itself, the old one ends, and an aborted rotation brings back only a Token that was not withdrawn.
+- `../hosts/nanohost-operations.ts` enrolls a Host and issues, rotates and withdraws its Token.
+- `../hosts/nanohost-transport-sink.ts` writes the Token into one of two credential files, which a rotation uses in turn, with the mode `0600`.
+- `../hosts/nanohost-place.ts` decides whether a connecting Host gets the place. Core works with one connection of a Host at a time. While that one answers, Core refuses another one (`nanohost_transport_host_connected`); when it gives no sign of life, Core closes it and the new one takes its place.
+- `../hosts/nanohost-transport-session.ts` knows the connection that has the place. This state lives in the process, so a Host connects again after a restart.
+- `../hosts/nanohost-transport-admission.ts` checks a Host that connects: its Token, its release, and that it is the Host that the configuration names. A Host with another identity is refused before anything is stored (`nanohost_transport_other_host_configured`), so a machine that was replaced cannot take the place of the new one.
+- `../hosts/nanohost-calls.ts` knows when this process last heard of each Host, also of one that Core refused. An administrator can fence a Host only after ten minutes without a call (`../hosts/host-fence.ts`).
+- `../hosts/nanohost-transport-lifecycle.ts` ends a rotation: when the new Token has proved itself, the old one ends, and an aborted rotation brings back only a Token that was not withdrawn.
 
 ## Verification
 

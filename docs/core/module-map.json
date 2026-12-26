@@ -5,13 +5,13 @@
     "apps/nanocore/src/auth/access-token-store.ts",
     "apps/nanocore/src/auth/access-token-verification.ts",
     "apps/nanocore/src/auth/access-token.ts",
-    "apps/nanocore/src/auth/nanohost-transport-admission.ts",
-    "apps/nanocore/src/auth/nanohost-transport-codecs.ts",
-    "apps/nanocore/src/auth/nanohost-transport-lifecycle.ts",
-    "apps/nanocore/src/auth/nanohost-transport-native.ts",
-    "apps/nanocore/src/auth/nanohost-transport-session.ts",
-    "apps/nanocore/src/auth/nanohost-transport-sink.ts",
-    "apps/nanocore/src/auth/nanohost-transport-token-store.ts",
-    "apps/nanocore/src/auth/nanohost-transport-token.ts"
+    "apps/nanocore/src/hosts/nanohost-transport-admission.ts",
+    "apps/nanocore/src/hosts/nanohost-transport-codecs.ts",
+    "apps/nanocore/src/hosts/nanohost-transport-lifecycle.ts",
+    "apps/nanocore/src/hosts/nanohost-transport-native.ts",
+    "apps/nanocore/src/hosts/nanohost-transport-session.ts",
+    "apps/nanocore/src/hosts/nanohost-transport-sink.ts",
+    "apps/nanocore/src/hosts/nanohost-transport-token-store.ts",
+    "apps/nanocore/src/hosts/nanohost-transport-token.ts"
   ]
 }

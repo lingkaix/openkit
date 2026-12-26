@@ -10,8 +10,8 @@ import type {
 import { type ActorRef, type AuditEvent, responsibleUserIdForActor } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import type { WorkerMcpGatewayCredentials } from '../capability/worker-mcp-gateway.js';
 import { OperationError } from '../operation-error.js';
-import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { allowsGrantUse } from '../vault/grant-use.js';
 import {
   actionMcpCapability,
@@ -32,7 +32,7 @@ import {
 } from '../vault/vault-storage.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
-import type { WorkerMcpGatewayCredentials } from './worker-mcp-gateway.js';
+import { isTargetIssuedEffectAuthority } from '../workspace/workspace-import-authority.js';
 
 /** What Core does at a tool server. A grant can name one of them. */
 export type ToolServerOperation = 'mcp.list-tools' | 'mcp.call-tool';
