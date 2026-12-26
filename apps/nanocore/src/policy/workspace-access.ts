@@ -50,6 +50,7 @@ export { WORKSPACE_MEMBER_OPERATIONS };
  */
 export const RETIRED_SWITCH_ALIASES: Readonly<Record<string, string>> = {
   discord: 'channel',
+  notification: 'channel',
 };
 
 /** Whether a stored route-group switch closes the given exposure group. */

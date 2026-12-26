@@ -35,7 +35,7 @@ Remove `apps/nanocore/src/channels/`, `apps/nanocore/src/notifications/`, `apps/
 
 ## Effects
 
-- `apps/nanocore/src/policy/workspace-access.ts`, `apps/nanocore/src/policy/statements.ts`, `apps/nanocore/src/policy/configuration.ts`: keep any stored Policy route-group switch with statement id `"discord"` readable and shown, closing the entire `"channel"` group until removed (and keeping `"channel"` closed when both `"discord"` and `"channel"` switches are stored until both are removed), while refusing new or edited `"discord"` switches.
+- `apps/nanocore/src/policy/workspace-access.ts`, `apps/nanocore/src/policy/statements.ts`, `apps/nanocore/src/policy/configuration.ts`: keep any stored Policy route-group switch with statement id `"discord"` or `"notification"` readable and shown, allowing unrelated Policy edits and closing the entire `"channel"` group until removed (and keeping `"channel"` closed when any combination of `"discord"`, `"notification"`, and `"channel"` switches is stored until all are removed), while refusing new or edited `"discord"` or `"notification"` switches.
 - `packages/protocol/src/operations.ts`: remove `channel.discord.status`, `channel.discord.pair`, `notification.list`, `notification.send`, and `POST /api/channels/discord/interactions`.
 - `scripts/operation-stability.json`, `release-notes/v0.2.0-breaking-list.txt`: mark `channel.discord.pair`, `channel.discord.status`, `notification.list`, and `notification.send` retired.
 - `docs/core/module-map.md`: remove the retired `channels` (`channels/`, `notifications/`) module row.
