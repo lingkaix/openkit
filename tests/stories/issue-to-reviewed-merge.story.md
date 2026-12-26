@@ -18,7 +18,9 @@ anchors:
   - A-PRT-65
   - A-PRT-73
   - A-PRT-74
-  - unresolved:docs/core/evidence.md
+  - A-EVD-14
+  - A-EVD-19
+  - A-MED-39
 ---
 
 ## Intent

@@ -9,7 +9,6 @@ import { timelineNotices } from './notices';
  */
 export const RESOLVE_READ_GAPS = [
   'No connection read lists one connection by connectionRef. Shared MCP selects a server id and Vault lists credential references, so the reference stays text.',
-  'The environment has no user surface; it stays in the inspector.',
   'Attention rows do not say whether the viewer sent the latest message.',
 ] as const;
 
@@ -67,7 +66,8 @@ export type ObjectRef =
   | { kind: 'material'; workspaceId: string; threadId: string; materialId: string }
   | { kind: 'connection'; workspaceId: string; connectionRef: string }
   | { kind: 'gateway'; logicalModelId?: string }
-  | { kind: 'environment'; workspaceId: string; turnId: string }
+  | { kind: 'environment'; workspaceId: string; threadId: string; turnId: string }
+  | { kind: 'decision'; workspaceId: string; decisionId: string }
   | { kind: 'goal-card'; workspaceId: string; threadId: string; cardId: string };
 
 export interface ResolvedLink {
@@ -327,12 +327,29 @@ function resolveAttention(
     };
   }
   if (source.type === 'knowledge') {
-    return {
-      path: '/knowledge',
-      search: '',
-      focus: null,
-      notice: timelineNotices.opensKnowledge,
-    };
+    const scope = source.ownerScope as
+      | { readonly kind?: unknown; readonly workspaceId?: unknown; readonly userId?: unknown }
+      | undefined;
+    if (scope?.kind === 'workspace' && scope.workspaceId === source.workspaceId) {
+      return {
+        path: '/knowledge',
+        search: '',
+        focus: null,
+        notice: timelineNotices.opensKnowledge,
+      };
+    }
+    if (
+      (scope?.kind === 'user' && typeof scope.userId === 'string' && scope.userId.length > 0) ||
+      scope?.kind === 'server'
+    ) {
+      return {
+        path: '/',
+        search: '',
+        focus: null,
+        notice: null,
+      };
+    }
+    return { unavailable: timelineNotices.noDestination };
   }
   if (source.type === 'agent_readiness') {
     return { path: '/agents', search: '', focus: null, notice: null };
@@ -412,8 +429,18 @@ function resolveGateway(ref: Extract<ObjectRef, { kind: 'gateway' }>): Resolved 
   };
 }
 
-function resolveEnvironment(): Resolved {
-  return { unavailable: timelineNotices.inspectorOnly };
+function resolveEnvironment(
+  ref: Extract<ObjectRef, { kind: 'environment' }>,
+  facts: ResolveFacts
+): Resolved {
+  const denied = denyThread(facts, ref.threadId);
+  if (denied) return denied;
+  return {
+    path: `${threadPath(ref.workspaceId, ref.threadId)}/runs/${encodeURIComponent(ref.turnId)}/environment`,
+    search: '',
+    focus: null,
+    notice: null,
+  };
 }
 
 function resolveGoalCard(
@@ -443,7 +470,17 @@ const RESOLVERS: Record<ObjectRef['kind'], Resolver> = {
   material: (ref, facts) => (ref.kind === 'material' ? resolveMaterial(ref, facts) : unreachable()),
   connection: () => resolveConnection(),
   gateway: (ref) => (ref.kind === 'gateway' ? resolveGateway(ref) : unreachable()),
-  environment: () => resolveEnvironment(),
+  environment: (ref, facts) =>
+    ref.kind === 'environment' ? resolveEnvironment(ref, facts) : unreachable(),
+  decision: (ref) =>
+    ref.kind === 'decision'
+      ? {
+          path: `/w/${encodeURIComponent(ref.workspaceId)}/decisions/${encodeURIComponent(ref.decisionId)}`,
+          search: '',
+          focus: null,
+          notice: null,
+        }
+      : unreachable(),
   'goal-card': (ref, facts) =>
     ref.kind === 'goal-card' ? resolveGoalCard(ref, facts) : unreachable(),
 };

@@ -5,6 +5,7 @@ import {
   ExecutionAttemptIdSchema,
   ItemIdSchema,
   KnowledgeNotebookRevisionSchema,
+  KnowledgeOwnerScopeSchema,
   KnowledgeReviewIdSchema,
   RequestIdSchema,
   ThreadIdSchema,
@@ -195,10 +196,16 @@ export const WorkspaceRecoveryHumanAttentionSourceSchema = z
 export const KnowledgeHumanAttentionSourceSchema = z
   .object({
     type: z.literal('knowledge'),
+    /** Owning notebook of this Proposal: Workspace Knowledge, User Memory, or Server Knowledge. */
+    ownerScope: KnowledgeOwnerScopeSchema,
     knowledgeProposalId: z.string().min(1),
     versionNumber: z.number().int().min(1).optional(),
     baseRevision: KnowledgeNotebookRevisionSchema.optional(),
     candidateRevision: KnowledgeNotebookRevisionSchema.optional(),
+    /**
+     * Workspace whose attention list was queried; for User Memory and Server Knowledge Proposals
+     * this is the caller's personal Workspace, never a synthetic Workspace for the Server notebook.
+     */
     workspaceId: WorkspaceIdSchema,
     status: z.string().min(1),
   })

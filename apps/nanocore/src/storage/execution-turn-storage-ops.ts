@@ -312,6 +312,25 @@ export interface OpenExecutionSandboxMember {
   readonly requiresCollection: boolean;
 }
 
+/** Co-resident open participant visible to `work.peer.list` / `work.peer.read` in one Sandbox incarnation. */
+export interface SandboxPeerParticipant {
+  readonly participantId: string;
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly launchId: string;
+  readonly agentId: string;
+  readonly runtime: string;
+  readonly state: 'claimed' | 'closing';
+}
+
+/** Open Sandbox peer snapshot for one calling Turn. */
+export interface SandboxPeersForTurn {
+  readonly sandboxRuntimeId: string;
+  readonly callerParticipantId: string;
+  readonly peers: readonly SandboxPeerParticipant[];
+}
+
 /** Post-Stopped Sandbox tail item whose backend session or scheduler attempt still needs settlement. */
 export interface UnsettledStoppedSandboxItem {
   readonly sandboxRuntimeId: string;
@@ -443,6 +462,14 @@ const UpdateAttemptInputSchema = z.discriminatedUnion('kind', [
     queueEntryId: z.string().min(1),
     terminalCause: z.string().min(1).nullable().optional(),
     preserveReservationAsAdmitted: z.boolean().optional(),
+  }),
+  z.strictObject({
+    caller: z.unknown().transform(parseStorageCaller),
+    kind: z.literal('replace-pre-t1'),
+    attemptId: z.string().min(1),
+    nextAttemptId: z.string().min(1),
+    nextLaunchId: z.string().min(1),
+    nextPackageSnapshotId: z.string().min(1),
   }),
 ]);
 type UpdateAttemptInput = z.output<typeof UpdateAttemptInputSchema>;
@@ -758,11 +785,11 @@ export function parseParticipantDisposeIntent(rawJson: string): DecodedParticipa
   refuseExecution('recovery_required', 'participant-dispose-intent-schema', 'load');
 }
 
-function readParticipantCloseDeadlineInTx(
+function readParticipantCloseCommitInTx(
   nanohostTx: StorageReadTx,
   sandboxRuntimeId: string,
   participantId: string
-): string | null {
+): ReturnType<typeof parseParticipantCloseIntent> | null {
   const row = nanohostTx.get<{ readonly intentJson: string }>(
     `SELECT intent_json AS intentJson
      FROM lifecycle_original_commits
@@ -777,8 +804,16 @@ function readParticipantCloseDeadlineInTx(
     `sp-j1-lost:${sandboxRuntimeId}:${participantId}`
   );
   if (!row) return null;
-  const decoded = parseParticipantCloseIntent(row.intentJson);
-  return decoded.kind === 'v1' ? decoded.intent.closeDeadlineAt : null;
+  return parseParticipantCloseIntent(row.intentJson);
+}
+
+function readParticipantCloseDeadlineInTx(
+  nanohostTx: StorageReadTx,
+  sandboxRuntimeId: string,
+  participantId: string
+): string | null {
+  const decoded = readParticipantCloseCommitInTx(nanohostTx, sandboxRuntimeId, participantId);
+  return decoded?.kind === 'v1' ? decoded.intent.closeDeadlineAt : null;
 }
 
 function validateParticipantDisposeIntentInTx(
@@ -853,6 +888,47 @@ interface CoreSharingCredential {
   readonly kind: 'token' | 'session';
   readonly tokenId: string | null;
   readonly serverAdminTokenId: string | null;
+}
+
+function assertIncomingJoinAttemptOpenInTx(
+  coreTx: StorageReadTx | undefined,
+  input: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly attemptId: string;
+    readonly launchId: string;
+  }
+): void {
+  if (!coreTx) {
+    refuseExecution('recovery_required', 'sandbox-join-core-view-unavailable', 'load');
+  }
+  const row = coreTx.get<{
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly launchId: string | null;
+    readonly phase: string;
+  }>(
+    `SELECT workspace_id AS workspaceId,
+            thread_id AS threadId,
+            turn_id AS turnId,
+            launch_id AS launchId,
+            phase
+     FROM scheduler_execution_attempts
+     WHERE attempt_id = ?`,
+    input.attemptId
+  );
+  if (
+    !row ||
+    row.phase !== 'open' ||
+    row.workspaceId !== input.workspaceId ||
+    row.threadId !== input.threadId ||
+    row.turnId !== input.turnId ||
+    row.launchId !== input.launchId
+  ) {
+    refuseExecution('worker_storage_fenced', 'sandbox-join-attempt-not-open', 'execute');
+  }
 }
 
 /**
@@ -1084,6 +1160,8 @@ const SandboxLifecycleInputSchema = z.discriminatedUnion('kind', [
     imageDigest: sha256Schema,
     storageRef: z.string().min(1),
     attachmentGeneration: z.number().int().positive(),
+    /** Optional caller-selected Volume revision checked atomically before any fresh participant claim. */
+    expectedStorageRevision: z.number().int().nonnegative().optional(),
     workSlotRef: z.string().min(1),
     harnessInstanceId: z.string().min(1),
     harnessHandleId: z.string().min(1),
@@ -1281,6 +1359,7 @@ export interface OpenExecutionSandboxSummary {
   readonly attemptPhase: 'open' | 'closing' | 'closed' | null;
   readonly attemptDisposition: 'not_accepted' | 'accepted' | 'unknown' | null;
   readonly desiredWant: 'run' | 'absent' | 'forget' | null;
+  readonly desiredDeleteRequestId: string | null;
   readonly desiredExactStopProved: boolean;
   readonly desiredNeverStarted: boolean;
   /**
@@ -1291,15 +1370,19 @@ export interface OpenExecutionSandboxSummary {
   readonly members: readonly OpenExecutionSandboxMember[];
 }
 
-/** The launches whose Workers ran in a Sandbox, or were about to. */
+/** The launches whose Workers ran in a Sandbox, or were about to (including disposed bringers). */
 export function openSandboxLaunchesOf({
   launchId,
   members,
+  historicalLaunchIds,
 }: OpenExecutionSandboxSummary): string[] {
   const result: string[] = [];
   if (launchId) result.push(launchId);
   for (const member of members) {
     if (!result.includes(member.launchId)) result.push(member.launchId);
+  }
+  for (const historical of historicalLaunchIds) {
+    if (!result.includes(historical)) result.push(historical);
   }
   return result;
 }
@@ -1348,6 +1431,7 @@ interface DesiredSandboxInspection {
   readonly everContacted: number | null;
   readonly originEpochId: string | null;
   readonly specJson: string | null;
+  readonly deleteRequestId: string | null;
   readonly lastStatusJson: string | null;
   readonly settlementMetaJson: string | null;
   readonly exactStopProved: boolean;
@@ -1404,6 +1488,7 @@ function inspectDesiredSandboxInTx(
       everContacted: null,
       originEpochId: null,
       specJson: null,
+      deleteRequestId: null,
       lastStatusJson: null,
       settlementMetaJson: null,
       exactStopProved: false,
@@ -1460,11 +1545,21 @@ function inspectDesiredSandboxInTx(
       // Remain unproved.
     }
   }
+  let deleteRequestId: string | null = null;
+  try {
+    const parsedSpec = JSON.parse(desired.specJson) as { readonly deleteRequestId?: unknown };
+    if (typeof parsedSpec.deleteRequestId === 'string') {
+      deleteRequestId = parsedSpec.deleteRequestId;
+    }
+  } catch {
+    deleteRequestId = null;
+  }
   return {
     want: desired.want,
     everContacted: desired.everContacted,
     originEpochId: desired.originEpochId,
     specJson: desired.specJson,
+    deleteRequestId,
     lastStatusJson: desired.lastStatusJson,
     settlementMetaJson: desired.settlementMetaJson,
     exactStopProved,
@@ -1532,6 +1627,7 @@ interface ParticipantRow {
   readonly exposureDigest: string;
   readonly exposureVersion: string;
   readonly originalLaunchRef: string;
+  readonly launchSpecDigest: string;
   readonly storageRef: string | null;
   readonly attachmentGeneration: number | null;
   readonly workSlotRef: string | null;
@@ -1606,6 +1702,7 @@ function readAllParticipantsForSandbox(
             exposure_digest AS exposureDigest,
             exposure_version AS exposureVersion,
             original_launch_ref AS originalLaunchRef,
+            launch_spec_digest AS launchSpecDigest,
             storage_ref AS storageRef,
             attachment_generation AS attachmentGeneration,
             work_slot_ref AS workSlotRef,
@@ -1627,6 +1724,169 @@ function readOpenParticipantsForSandbox(
   return readAllParticipantsForSandbox(tx, sandboxRuntimeId).filter(
     (row) => row.state !== 'disposed'
   );
+}
+
+type JoinParticipantInput = Extract<SandboxLifecycleInput, { readonly kind: 'join-participant' }>;
+
+/**
+ * Single replay-and-uniqueness check for `join-participant`: a launch joins once.
+ * Identical replays return without writes even when the Sandbox is full or later transitioned;
+ * any conflicting reuse of a launch, participant, Harness instance, or Harness handle fails closed.
+ */
+function inspectExistingJoinInTx(
+  nanohostTx: StorageReadTx,
+  coreTx: StorageReadTx | undefined,
+  sandbox: SandboxRow,
+  input: JoinParticipantInput
+):
+  | { readonly kind: 'fresh' }
+  | { readonly kind: 'exact-replay'; readonly participant: ParticipantRow }
+  | { readonly kind: 'conflict'; readonly check: string } {
+  const matchingParticipants = nanohostTx.all<ParticipantRow>(
+    `SELECT workspace_id AS workspaceId,
+            db_generation AS dbGeneration,
+            sandbox_id AS sandboxId,
+            sandbox_incarnation AS sandboxIncarnation,
+            participant_id AS participantId,
+            agent_id AS agentId,
+            thread_id AS threadId,
+            turn_id AS turnId,
+            attempt_id AS attemptId,
+            principal_id AS principalId,
+            sharing_group AS sharingGroup,
+            exposure_digest AS exposureDigest,
+            exposure_version AS exposureVersion,
+            original_launch_ref AS originalLaunchRef,
+            launch_spec_digest AS launchSpecDigest,
+            storage_ref AS storageRef,
+            attachment_generation AS attachmentGeneration,
+            work_slot_ref AS workSlotRef,
+            harness_handle_id AS harnessHandleId,
+            harness_instance_id AS harnessInstanceId,
+            state,
+            harness_sequence AS harnessSequence
+     FROM sandbox_participants
+     WHERE original_launch_ref = ?
+        OR (sandbox_incarnation = ? AND participant_id = ?)
+        OR harness_instance_id = ?
+        OR harness_handle_id = ?`,
+    input.launchId,
+    input.sandboxRuntimeId,
+    input.participantId,
+    input.harnessInstanceId,
+    input.harnessHandleId
+  );
+  const existingHarness = nanohostTx.get<{
+    readonly sandboxRuntimeId: string;
+    readonly runtimeFamily: string;
+    readonly adapterId: string;
+    readonly adapterVersion: string;
+  }>(
+    `SELECT sandbox_runtime_id AS sandboxRuntimeId,
+            runtime_family AS runtimeFamily,
+            adapter_id AS adapterId,
+            adapter_version AS adapterVersion
+     FROM harness_instance_records
+     WHERE harness_instance_id = ?`,
+    input.harnessInstanceId
+  );
+  const existingHandle = nanohostTx.get<{
+    readonly harnessInstanceId: string;
+    readonly launchId: string;
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly imageDigest: string | null;
+    readonly nativeEnvironmentJson: string | null;
+  }>(
+    `SELECT harness_instance_id AS harnessInstanceId,
+            launch_id AS launchId,
+            workspace_id AS workspaceId,
+            thread_id AS threadId,
+            image_digest AS imageDigest,
+            native_environment_json AS nativeEnvironmentJson
+     FROM harness_handles
+     WHERE harness_handle_id = ?`,
+    input.harnessHandleId
+  );
+
+  if (matchingParticipants.length === 0 && !existingHarness && !existingHandle) {
+    return { kind: 'fresh' };
+  }
+  if (matchingParticipants.length !== 1 || !existingHarness || !existingHandle) {
+    if (existingHarness) return { kind: 'conflict', check: 'harness-instance-conflict' };
+    if (existingHandle) return { kind: 'conflict', check: 'harness-handle-conflict' };
+    return { kind: 'conflict', check: 'sandbox-join-replay-conflict' };
+  }
+
+  const existing = matchingParticipants[0]!;
+  const dbGeneration = readWorkspaceDbGeneration(coreTx, input.workspaceId);
+  const expectedSharingGroup = input.sharing
+    ? input.sharing.sharingGroup
+    : `${input.workspaceId}:${input.threadId}`;
+  const expectedExposureDigest = input.sharing
+    ? input.sharing.exposureDigest
+    : sha256CanonicalJson({ workspaceId: input.workspaceId });
+  const expectedExposureVersion = input.sharing ? input.sharing.exposureVersion : '1';
+  const expectedLaunchSpecDigest = input.sharing
+    ? input.sharing.launchSpecDigest
+    : sha256CanonicalJson({ launchId: input.launchId, turnId: input.turnId });
+  const expectedNativeEnvJson = input.nativeEnvironment
+    ? canonicalJsonText(input.nativeEnvironment)
+    : null;
+
+  const participantMatches =
+    sandbox.sandboxBindingRef === input.sandboxBindingRef &&
+    existing.sandboxIncarnation === input.sandboxRuntimeId &&
+    existing.participantId === input.participantId &&
+    existing.workspaceId === input.workspaceId &&
+    existing.dbGeneration === dbGeneration &&
+    existing.threadId === input.threadId &&
+    existing.turnId === input.turnId &&
+    existing.attemptId === input.attemptId &&
+    existing.originalLaunchRef === input.launchId &&
+    existing.agentId === input.agentId &&
+    existing.principalId === input.principalId &&
+    existing.storageRef === input.storageRef &&
+    existing.attachmentGeneration === input.attachmentGeneration &&
+    existing.workSlotRef === input.workSlotRef &&
+    existing.harnessInstanceId === input.harnessInstanceId &&
+    existing.harnessHandleId === input.harnessHandleId &&
+    existing.sharingGroup === expectedSharingGroup &&
+    existing.exposureDigest === expectedExposureDigest &&
+    existing.exposureVersion === expectedExposureVersion &&
+    existing.launchSpecDigest === expectedLaunchSpecDigest &&
+    (!input.sharing || sandbox.sandboxCompatibilityKey === input.sharing.expectedCompatibilityKey);
+
+  const harnessMatches =
+    existingHarness.sandboxRuntimeId === input.sandboxRuntimeId &&
+    existingHarness.runtimeFamily === input.runtimeFamily &&
+    existingHarness.adapterId === input.adapterId &&
+    existingHarness.adapterVersion === input.adapterVersion;
+
+  const handleMatches =
+    existingHandle.harnessInstanceId === input.harnessInstanceId &&
+    existingHandle.launchId === input.launchId &&
+    existingHandle.workspaceId === input.workspaceId &&
+    existingHandle.threadId === input.threadId &&
+    existingHandle.imageDigest === input.imageDigest &&
+    existingHandle.nativeEnvironmentJson === expectedNativeEnvJson;
+
+  if (participantMatches && harnessMatches && handleMatches) {
+    return { kind: 'exact-replay', participant: existing };
+  }
+  if (
+    existing.harnessInstanceId === input.harnessInstanceId &&
+    existing.originalLaunchRef !== input.launchId
+  ) {
+    return { kind: 'conflict', check: 'harness-instance-conflict' };
+  }
+  if (
+    existing.harnessHandleId === input.harnessHandleId &&
+    existing.originalLaunchRef !== input.launchId
+  ) {
+    return { kind: 'conflict', check: 'harness-handle-conflict' };
+  }
+  return { kind: 'conflict', check: 'sandbox-join-replay-conflict' };
 }
 
 function readBackendSessionsForSandbox(
@@ -2178,7 +2438,7 @@ function deriveOpenSandboxMembersInTx(
       packageSnapshotId: backend.packageSnapshotId,
       storageRef: participant?.storageRef ?? sandbox.storageRef,
       attachmentGeneration: participant?.attachmentGeneration ?? sandbox.attachmentGeneration,
-      // Never borrow another Worker's slot when a participant row is missing (6fea68ab B2).
+      // Never borrow another Worker's slot when a participant row is missing (A-SBX-15, A-SBX-32).
       workSlotRef: participant?.workSlotRef ?? ownContributorSlot(),
       participantState: participant?.state ?? null,
       backendState: backend.state,
@@ -2854,7 +3114,9 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
     op: 'execution.turn.attempt-update',
     families: ['core'],
     readsOwnerOf: (input: UpdateAttemptInput) =>
-      input.kind === 'close-unsubmitted-authority-denied' ? ({ scope: 'nanohost' } as const) : null,
+      input.kind === 'close-unsubmitted-authority-denied' || input.kind === 'replace-pre-t1'
+        ? ({ scope: 'nanohost' } as const)
+        : null,
     validateInput: (payload: unknown): UpdateAttemptInput =>
       parseInput(UpdateAttemptInputSchema, payload, 'execution.turn.attempt-update'),
     bindSubject: () => 'core',
@@ -2866,11 +3128,96 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         input.kind === 'close-cancelled-queued' ||
         input.kind === 'close-unsubmitted-authority-denied'
           ? input.turnId
-          : input.attemptId,
+          : input.kind === 'replace-pre-t1'
+            ? input.nextAttemptId
+            : input.attemptId,
       key: (value: { readonly attemptId: string }) => value.attemptId,
     },
     receipt: { mode: 'none' },
     handler: (ctx, input: UpdateAttemptInput) => {
+      if (input.kind === 'replace-pre-t1') {
+        const existingNext = ctx.readTx.get<{ readonly phase: string }>(
+          `SELECT phase FROM scheduler_execution_attempts WHERE attempt_id = ?`,
+          input.nextAttemptId
+        );
+        if (existingNext) {
+          return { attemptId: input.nextAttemptId, phase: existingNext.phase };
+        }
+        const prior = ctx.readTx.get<{
+          readonly queueEntryId: string;
+          readonly workspaceId: string;
+          readonly threadId: string;
+          readonly turnId: string;
+          readonly phase: string;
+          readonly disposition: string;
+          readonly operationId: string | null;
+        }>(
+          `SELECT queue_entry_id AS queueEntryId,
+                  workspace_id AS workspaceId,
+                  thread_id AS threadId,
+                  turn_id AS turnId,
+                  phase,
+                  disposition,
+                  operation_id AS operationId
+           FROM scheduler_execution_attempts
+           WHERE attempt_id = ?`,
+          input.attemptId
+        );
+        if (!prior) {
+          refuseExecution('not_found', 'attempt-missing', 'load');
+        }
+        if (
+          prior.phase !== 'open' ||
+          prior.disposition !== 'not_accepted' ||
+          prior.operationId !== null
+        ) {
+          refuseExecution('conflict', 'attempt-replace-not-unsubmitted', 'execute');
+        }
+        if (!ctx.ownerTx) {
+          refuseExecution('recovery_required', 'attempt-replace-nanohost-view', 'load');
+        }
+        const existingBackend = ctx.ownerTx.get<{ readonly present: number }>(
+          `SELECT 1 AS present FROM worker_backend_sessions WHERE attempt_id = ? LIMIT 1`,
+          input.attemptId
+        );
+        if (existingBackend?.present === 1) {
+          refuseExecution('conflict', 'attempt-replace-backend-exists', 'execute');
+        }
+        const openParticipant = ctx.ownerTx.get<{ readonly present: number }>(
+          `SELECT 1 AS present
+           FROM sandbox_participants
+           WHERE attempt_id = ? AND state <> 'disposed'
+           LIMIT 1`,
+          input.attemptId
+        );
+        if (openParticipant?.present === 1) {
+          refuseExecution('conflict', 'attempt-replace-participant-open', 'execute');
+        }
+        ctx.tx.run(
+          `UPDATE scheduler_execution_attempts
+           SET phase = 'closed',
+               terminal_cause = 'placement-refused-pre-t1'
+           WHERE attempt_id = ? AND phase = 'open' AND disposition = 'not_accepted'`,
+          input.attemptId
+        );
+        ctx.tx.run(
+          `INSERT INTO scheduler_execution_attempts (
+             schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
+             launch_id, input_ref, binding_ref, phase, disposition, operation_id,
+             deadline, terminal_cause, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'open', 'not_accepted', NULL, NULL, NULL, ?)`,
+          writeRetainedV1({}).schemaVersion,
+          input.nextAttemptId,
+          prior.queueEntryId,
+          prior.workspaceId,
+          prior.threadId,
+          prior.turnId,
+          input.nextLaunchId,
+          input.nextPackageSnapshotId,
+          ctx.now
+        );
+        return { attemptId: input.nextAttemptId, phase: 'open' };
+      }
       if (input.kind === 'close-unsubmitted-authority-denied') {
         const participantCount = ctx.ownerTx
           ? (ctx.ownerTx.get<{ readonly count: number }>(
@@ -3551,6 +3898,17 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         ];
       }
       if (input.kind === 'join-participant') {
+        const existingJoin = inspectExistingJoinInTx(ctx.tx, ctx.coreTx, sandbox, input);
+        if (existingJoin.kind === 'exact-replay') {
+          return [
+            {
+              object: 'SandboxParticipant',
+              subjectKey: participantSubjectKey(existingJoin.participant),
+              endsIn: ['Claimed', 'Closing', 'Disposed'],
+              optional: true,
+            },
+          ];
+        }
         const dbGeneration = readWorkspaceDbGeneration(ctx.coreTx, input.workspaceId);
         const key: SandboxParticipantSubjectKey = {
           workspaceId: input.workspaceId,
@@ -3817,6 +4175,16 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       }
 
       if (input.kind === 'join-participant') {
+        const existingJoin = inspectExistingJoinInTx(ctx.readTx, ctx.coreTx, sandbox, input);
+        if (existingJoin.kind === 'exact-replay') {
+          return;
+        }
+        if (existingJoin.kind === 'conflict') {
+          refuseExecution('recovery_required', existingJoin.check, 'execute');
+        }
+        if (sandbox.sandboxBindingRef !== input.sandboxBindingRef) {
+          refuseExecution('recovery_required', 'sandbox-join-binding-mismatch', 'execute');
+        }
         if (
           sandbox.lifecycleState !== 'open' ||
           sandbox.drainState !== 'accepting' ||
@@ -3839,6 +4207,26 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           )
         ) {
           refuseExecution('worker_storage_fenced', 'sandbox-join-duplicate-thread', 'execute');
+        }
+        if (openParticipants.some((p) => p.workSlotRef === input.workSlotRef)) {
+          refuseExecution('worker_storage_fenced', 'sandbox-join-duplicate-work-slot', 'execute');
+        }
+        if (input.expectedStorageRevision !== undefined) {
+          const attachedVolume = readAttachedVolumeForSandbox(
+            ctx.readTx,
+            sandbox.sandboxBindingRef
+          );
+          if (
+            !attachedVolume ||
+            attachedVolume.storageRef !== input.storageRef ||
+            attachedVolume.revision !== input.expectedStorageRevision
+          ) {
+            refuseExecution(
+              'worker_storage_conflict',
+              'sandbox-join-storage-revision-mismatch',
+              'execute'
+            );
+          }
         }
         const sharing = input.sharing;
         if (allParticipants.length > 0 && !sharing) {
@@ -3877,6 +4265,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             );
           }
         }
+        assertIncomingJoinAttemptOpenInTx(ctx.coreTx, input);
         if (openParticipants.length > 0) {
           assertCoreSharingAuthorityInTx(ctx.coreTx, ctx.now, input, openParticipants);
         }
@@ -3893,92 +4282,42 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           adapterVersion: input.adapterVersion,
           runtimeFamily: input.runtimeFamily,
         });
-        const existingHarness = ctx.readTx.get<{
-          readonly sandboxRuntimeId: string;
-          readonly runtimeFamily: string;
-          readonly adapterId: string;
-          readonly adapterVersion: string;
-        }>(
-          `SELECT sandbox_runtime_id AS sandboxRuntimeId,
-                  runtime_family AS runtimeFamily,
-                  adapter_id AS adapterId,
-                  adapter_version AS adapterVersion
-           FROM harness_instance_records
-           WHERE harness_instance_id = ?`,
-          input.harnessInstanceId
+        ctx.tx.run(
+          `INSERT INTO harness_instance_records (
+             schema_version, harness_instance_id, sandbox_runtime_id, harness_binding_ref,
+             harness_compatibility_key, runtime_family, adapter_id, adapter_version,
+             protocol_version, capabilities_json, max_open_sessions, max_active_turns,
+             open_session_count, active_turn_count, lifecycle_state, drain_state,
+             next_sequence, operation_state, created_at, updated_at
+           ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, 1, '{}', 2, 1, 1, 1, 'ready', 'accepting', 1, 'idle', ?, ?)`,
+          input.harnessInstanceId,
+          input.sandboxRuntimeId,
+          `hbind_${input.harnessInstanceId}`,
+          harnessCompatibilityKey,
+          input.runtimeFamily,
+          input.adapterId,
+          input.adapterVersion,
+          ctx.now,
+          ctx.now
         );
-        if (existingHarness) {
-          if (
-            existingHarness.sandboxRuntimeId !== input.sandboxRuntimeId ||
-            existingHarness.runtimeFamily !== input.runtimeFamily ||
-            existingHarness.adapterId !== input.adapterId ||
-            existingHarness.adapterVersion !== input.adapterVersion
-          ) {
-            refuseExecution('recovery_required', 'harness-instance-conflict', 'execute');
-          }
-        } else {
-          ctx.tx.run(
-            `INSERT INTO harness_instance_records (
-               schema_version, harness_instance_id, sandbox_runtime_id, harness_binding_ref,
-               harness_compatibility_key, runtime_family, adapter_id, adapter_version,
-               protocol_version, capabilities_json, max_open_sessions, max_active_turns,
-               open_session_count, active_turn_count, lifecycle_state, drain_state,
-               next_sequence, operation_state, created_at, updated_at
-             ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, 1, '{}', 2, 1, 1, 1, 'ready', 'accepting', 1, 'idle', ?, ?)`,
-            input.harnessInstanceId,
-            input.sandboxRuntimeId,
-            `hbind_${input.harnessInstanceId}`,
-            harnessCompatibilityKey,
-            input.runtimeFamily,
-            input.adapterId,
-            input.adapterVersion,
-            ctx.now,
-            ctx.now
-          );
-        }
-        const existingHandle = ctx.readTx.get<{
-          readonly harnessInstanceId: string;
-          readonly launchId: string;
-          readonly workspaceId: string;
-          readonly threadId: string;
-        }>(
-          `SELECT harness_instance_id AS harnessInstanceId,
-                  launch_id AS launchId,
-                  workspace_id AS workspaceId,
-                  thread_id AS threadId
-           FROM harness_handles
-           WHERE harness_handle_id = ?`,
-          input.harnessHandleId
+        ctx.tx.run(
+          `INSERT INTO harness_handles (
+             schema_version, harness_handle_id, harness_instance_id, launch_id,
+             workspace_id, thread_id, binding_compatibility_key, effective_setup_generation,
+             native_handle_state, native_handle_digest, next_turn_sequence, cleanup_state,
+             created_at, updated_at, image_digest, native_environment_json
+           ) VALUES (1, ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, 1, 'clean', ?, ?, ?, ?)`,
+          input.harnessHandleId,
+          input.harnessInstanceId,
+          input.launchId,
+          input.workspaceId,
+          input.threadId,
+          harnessCompatibilityKey,
+          ctx.now,
+          ctx.now,
+          input.imageDigest,
+          input.nativeEnvironment ? canonicalJsonText(input.nativeEnvironment) : null
         );
-        if (existingHandle) {
-          if (
-            existingHandle.harnessInstanceId !== input.harnessInstanceId ||
-            existingHandle.launchId !== input.launchId ||
-            existingHandle.workspaceId !== input.workspaceId ||
-            existingHandle.threadId !== input.threadId
-          ) {
-            refuseExecution('recovery_required', 'harness-handle-conflict', 'execute');
-          }
-        } else {
-          ctx.tx.run(
-            `INSERT INTO harness_handles (
-               schema_version, harness_handle_id, harness_instance_id, launch_id,
-               workspace_id, thread_id, binding_compatibility_key, effective_setup_generation,
-               native_handle_state, native_handle_digest, next_turn_sequence, cleanup_state,
-               created_at, updated_at, image_digest, native_environment_json
-             ) VALUES (1, ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, 1, 'clean', ?, ?, ?, ?)`,
-            input.harnessHandleId,
-            input.harnessInstanceId,
-            input.launchId,
-            input.workspaceId,
-            input.threadId,
-            harnessCompatibilityKey,
-            ctx.now,
-            ctx.now,
-            input.imageDigest,
-            input.nativeEnvironment ? canonicalJsonText(input.nativeEnvironment) : null
-          );
-        }
         if (openParticipants.length === 0) {
           runLifecycleTransition(ctx.tx, {
             object: 'Sandbox',
@@ -4109,6 +4448,22 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         if (participant.state === 'disposed') return;
         if (participant.state !== 'closing') {
           refuseExecution('worker_storage_fenced', 'participant-dispose-not-closing', 'execute');
+        }
+        const closeCommit = readParticipantCloseCommitInTx(
+          ctx.readTx,
+          input.sandboxRuntimeId,
+          participant.participantId
+        );
+        if (
+          !closeCommit ||
+          closeCommit.kind !== 'v1' ||
+          closeCommit.intent.closeRef !== input.closeRef
+        ) {
+          refuseExecution(
+            'worker_storage_fenced',
+            'participant-dispose-close-ref-mismatch',
+            'execute'
+          );
         }
         if (!ctx.coreTx) {
           refuseExecution('recovery_required', 'participant-dispose-core-view', 'load');
@@ -4714,7 +5069,15 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       const requiredMembers = new Map<string, RequiredCleanupMember>();
       for (const member of members.values()) {
         if (member.participant) {
-          if (!member.hasBackend) {
+          // A joiner that committed `join-participant` before admitting a contributor or creating
+          // a backend session and was rejected pre-T1 has no backend row, no collection obligation,
+          // and `attemptDisposition === 'not_accepted'`. Every other participant MUST still have
+          // verified backend lineage and a registered Volume contributor slot.
+          const isUnsubmittedPreT1Joiner =
+            !member.hasBackend &&
+            !member.requiresCollection &&
+            member.attemptDisposition === 'not_accepted';
+          if (!member.hasBackend && !isUnsubmittedPreT1Joiner) {
             refuseExecution(
               'recovery_required',
               'sandbox-complete-stop-missing-backend-lineage',
@@ -4727,7 +5090,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
               member.participant.storageRef !== attachedVolume.storageRef) ||
               (member.participant.attachmentGeneration !== null &&
                 member.participant.attachmentGeneration !== attachedVolume.attachmentGeneration) ||
-              (member.participant.workSlotRef !== null &&
+              (!isUnsubmittedPreT1Joiner &&
+                member.participant.workSlotRef !== null &&
                 volumeContributors !== null &&
                 volumeContributors.size > 0 &&
                 !volumeContributors.has(member.participant.workSlotRef)))
@@ -4779,7 +5143,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           const expectedStorageRef = attachedVolume?.storageRef ?? member.storageRef;
           const expectedAttachmentGen =
             attachedVolume?.attachmentGeneration ?? member.attachmentGeneration;
-          const expectedWorkSlot = member.workSlot ?? attachedVolume?.currentWorkSlotRef;
+          const expectedWorkSlot = member.workSlot;
           if (
             handoff.sandboxRuntimeId !== sandbox.sandboxRuntimeId ||
             handoff.sandboxBindingRef !== sandbox.sandboxBindingRef ||
@@ -5358,16 +5722,35 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           row.originPhysicalEpoch,
           row.originPhysicalEpoch
         );
-        const lastMember = latestBackend
-          ? memberMap.get(`${latestBackend.attemptId}:${latestBackend.packageSnapshotId}`)
-          : undefined;
-        const workerDoneAt = lastMember
-          ? (readFinalStatusTime(ownerTx, lastMember) ??
-            readFirstCaptureTime(ctx.tx, row, {
-              ...lastMember,
-              sandboxRuntimeId: row.sandboxRuntimeId,
-            }))
-          : null;
+        const nonDisposedMembers = [...memberMap.values()].filter(
+          (member) => member.participantState !== 'disposed'
+        );
+        let workerDoneAt: string | null = null;
+        if (nonDisposedMembers.length > 0) {
+          let earliestDoneMs = Number.POSITIVE_INFINITY;
+          let earliestDoneIso: string | null = null;
+          let allMembersDone = true;
+          for (const member of nonDisposedMembers) {
+            const memberDoneAt =
+              readFinalStatusTime(ownerTx, member) ??
+              readFirstCaptureTime(ctx.tx, row, {
+                ...member,
+                sandboxRuntimeId: row.sandboxRuntimeId,
+              });
+            if (memberDoneAt === null) {
+              allMembersDone = false;
+              break;
+            }
+            const parsedMs = Date.parse(memberDoneAt);
+            if (Number.isFinite(parsedMs) && parsedMs < earliestDoneMs) {
+              earliestDoneMs = parsedMs;
+              earliestDoneIso = memberDoneAt;
+            } else if (earliestDoneIso === null) {
+              earliestDoneIso = memberDoneAt;
+            }
+          }
+          workerDoneAt = allMembersDone ? earliestDoneIso : null;
+        }
         return {
           ...row,
           drainState:
@@ -5396,6 +5779,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           attemptPhase: latestAttempt?.phase ?? null,
           attemptDisposition: latestAttempt?.disposition ?? null,
           desiredWant: desired.want,
+          desiredDeleteRequestId: desired.deleteRequestId,
           desiredExactStopProved: desired.exactStopProved,
           desiredNeverStarted: desired.neverStarted,
           workerDoneAt,
@@ -5496,6 +5880,91 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           openParticipants,
         };
       }
+    },
+  },
+
+  listSandboxPeersForTurn: {
+    kind: 'read',
+    op: 'execution.sandbox.list-peers-for-turn',
+    families: ['nanohost'],
+    validateInput: (
+      payload: unknown
+    ): {
+      readonly caller: StorageCaller;
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly launchId: string;
+    } =>
+      parseInput(
+        z.strictObject({
+          caller: z.unknown().transform(parseStorageCaller),
+          workspaceId: WorkspaceIdSchema,
+          threadId: ThreadIdSchema,
+          turnId: TurnIdSchema,
+          launchId: z.string().min(1),
+        }),
+        payload,
+        'execution.sandbox.list-peers-for-turn'
+      ),
+    bindSubject: () => 'nanohost',
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown) => value as SandboxPeersForTurn | null,
+    handler: (
+      ctx,
+      input: {
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly launchId: string;
+      }
+    ): SandboxPeersForTurn | null => {
+      const selfRow = ctx.tx.get<{
+        readonly sandboxRuntimeId: string;
+        readonly participantId: string;
+      }>(
+        `SELECT p.sandbox_incarnation AS sandboxRuntimeId,
+                p.participant_id AS participantId
+         FROM sandbox_participants p
+         JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = p.sandbox_incarnation
+         WHERE p.workspace_id = ?
+           AND p.thread_id = ?
+           AND p.turn_id = ?
+           AND p.original_launch_ref = ?
+           AND p.state <> 'disposed'
+           AND s.lifecycle_state <> 'stopped'
+         LIMIT 1`,
+        input.workspaceId,
+        input.threadId,
+        input.turnId,
+        input.launchId
+      );
+      if (!selfRow) return null;
+      const peers = ctx.tx.all<SandboxPeerParticipant>(
+        `SELECT p.participant_id AS participantId,
+                p.workspace_id AS workspaceId,
+                p.thread_id AS threadId,
+                p.turn_id AS turnId,
+                p.original_launch_ref AS launchId,
+                p.agent_id AS agentId,
+                h.runtime_family AS runtime,
+                p.state AS state
+         FROM sandbox_participants p
+         JOIN harness_instance_records h ON h.harness_instance_id = p.harness_instance_id
+         WHERE p.sandbox_incarnation = ?
+           AND p.workspace_id = ?
+           AND p.participant_id <> ?
+           AND p.state IN ('claimed', 'closing')
+         ORDER BY p.participant_id ASC`,
+        selfRow.sandboxRuntimeId,
+        input.workspaceId,
+        selfRow.participantId
+      );
+      return {
+        sandboxRuntimeId: selfRow.sandboxRuntimeId,
+        callerParticipantId: selfRow.participantId,
+        peers,
+      };
     },
   },
 
@@ -5711,6 +6180,13 @@ export async function updateWorkerAttemptOffMain(
         readonly queueEntryId: string;
         readonly terminalCause?: string | null | undefined;
         readonly preserveReservationAsAdmitted?: boolean | undefined;
+      }
+    | {
+        readonly kind: 'replace-pre-t1';
+        readonly attemptId: string;
+        readonly nextAttemptId: string;
+        readonly nextLaunchId: string;
+        readonly nextPackageSnapshotId: string;
       },
   signal?: AbortSignal
 ): Promise<{ readonly attemptId: string; readonly phase: string }> {
@@ -5961,6 +6437,27 @@ export async function readSandboxTokenFenceOffMain(
       nanohostTarget(dataRoot),
       ops.readSandboxTokenFence,
       { caller: CORE_CALLER, sandboxRuntimeId },
+      { signal }
+    )
+  );
+}
+
+/** Lists co-resident open peers in the calling Turn's exact Sandbox incarnation. */
+export async function listSandboxPeersForTurnOffMain(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly launchId: string;
+  },
+  signal?: AbortSignal
+): Promise<SandboxPeersForTurn | null> {
+  return withNanoHostStore(() =>
+    getCoreStorageClient(dataRoot).read(
+      nanohostTarget(dataRoot),
+      ops.listSandboxPeersForTurn,
+      { caller: CORE_CALLER, ...input },
       { signal }
     )
   );

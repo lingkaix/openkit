@@ -118,14 +118,16 @@ describe('a schedule', () => {
     expect(await listed(core, automationId, owner)).toBeUndefined();
   }, 120_000);
 
-  it('of a shared Thread is still paused and deleted by every member', async () => {
+  it('of a shared Thread is paused by every member and deleted by its author', async () => {
     const { workspaceId, owner, member } = seed.team;
     const { core } = await openWorkers(seed);
     const { automationId } = await scheduleWork(core, workspaceId, owner, tomorrow());
     const { revision } = await listed(core, automationId, member);
     ok(await history(core, automationId, member));
     expect(ok(await pause(core, automationId, member, revision)).status).toBe('paused');
-    expect((await remove(core, automationId, member)).status).toBeLessThan(300);
+    expect((await remove(core, automationId, member)).status).toBe(403);
+    expect((await listed(core, automationId, owner))?.status).toBe('paused');
+    expect((await remove(core, automationId, owner)).status).toBeLessThan(300);
     expect(await listed(core, automationId, owner)).toBeUndefined();
   }, 120_000);
 

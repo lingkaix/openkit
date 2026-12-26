@@ -91,6 +91,7 @@ describe('stop-wish watcher backoff and immediate wake', () => {
         workspaceId,
         launchId,
         members: [{ workspaceId, launchId, threadId: 'th_1', turnId: 'tu_1' }],
+        historicalLaunchIds: [],
       },
     ] as never);
     vi.spyOn(executionStorage, 'listOpenWorkerAttemptsOffMain').mockResolvedValue([]);
@@ -172,6 +173,7 @@ describe('stop-wish watcher backoff and immediate wake', () => {
       workspaceId,
       launchId,
       members: [{ workspaceId, launchId, threadId: 'th_1', turnId: 'tu_1' }],
+      historicalLaunchIds: [],
     };
 
     vi.spyOn(vaultStorage, 'listOpenStopRequestedUsesOffMain').mockResolvedValue({
@@ -262,6 +264,7 @@ describe('stop-wish watcher backoff and immediate wake', () => {
       workspaceId,
       launchId,
       members: [{ workspaceId, launchId, threadId: 'th_1', turnId: 'tu_1' }],
+      historicalLaunchIds: [],
     };
 
     let sandboxOpen = true;
@@ -348,6 +351,7 @@ describe('stop-wish watcher backoff and immediate wake', () => {
       workspaceId,
       launchId,
       members: [{ workspaceId, launchId, threadId: 'th_1', turnId: 'tu_1' }],
+      historicalLaunchIds: [],
     };
 
     let workspaceReadable = true;
@@ -455,6 +459,7 @@ describe('stop-wish watcher backoff and immediate wake', () => {
         workspaceId,
         launchId,
         members: [{ workspaceId, launchId, threadId: 'th_1', turnId: 'tu_1' }],
+        historicalLaunchIds: [],
       };
 
       let storageHealthy = false;

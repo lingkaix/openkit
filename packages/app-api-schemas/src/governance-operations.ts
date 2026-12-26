@@ -1,6 +1,7 @@
 import {
   CapabilityCallIdSchema,
   ItemIdSchema,
+  PermissionDecisionIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
@@ -10,6 +11,7 @@ import {
   ListServerPermissionDecisionsResponseSchema,
   ListWorkspaceAuditEventsResponseSchema,
   ListWorkspacePermissionDecisionsResponseSchema,
+  ReadWorkspacePermissionDecisionResponseSchema,
 } from './audit.js';
 import { CapabilityUsageResponseSchema } from './capability-usage.js';
 import { ListWorkspaceEvidenceBundlesResponseSchema } from './evidence-bundles.js';
@@ -140,6 +142,22 @@ export const GOVERNANCE_OPERATION_DEFINITIONS = {
       })
       .strict(),
     outputSchema: ListWorkspacePermissionDecisionsResponseSchema,
+    credentials: publicCredentials,
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    policyOperation: 'audit.read',
+    mutating: false,
+  },
+  'permission.decision-read': {
+    stability: 'release-coupled',
+    description: 'Read one permission decision of a workspace.',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    inputSchema: z
+      .object({ workspaceId: WorkspaceIdSchema, decisionId: PermissionDecisionIdSchema })
+      .strict(),
+    outputSchema: ReadWorkspacePermissionDecisionResponseSchema,
     credentials: publicCredentials,
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },

@@ -234,7 +234,8 @@ describe('createBetterAuth', () => {
         releaseBody.resolve();
         releaseProvider.resolve();
         await Promise.allSettled(pending);
-        authOptions.account = originalAccount;
+        if (originalAccount === undefined) delete authOptions.account;
+        else authOptions.account = originalAccount;
       }
     } finally {
       vi.unstubAllEnvs();

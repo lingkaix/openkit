@@ -99,7 +99,7 @@ async function changePassword(
     headers: {
       'content-type': 'application/json',
       origin: WEB_ORIGIN,
-      cookie: person.session.cookie,
+      ...(person.session.cookie !== undefined ? { cookie: person.session.cookie } : {}),
     },
     body: JSON.stringify({
       currentPassword,

@@ -202,6 +202,14 @@ export async function getTurnKnowledge(
   return { isEnded, isLost: isKnowledgeLost, traces: knowledgeTraces };
 }
 
+/** Reads Core-internal Knowledge maintenance frontier and waiting-tell state on one Turn. */
+export async function getTurnKnowledgeMaintenance(
+  scope: HistoryScope,
+  turnId: string
+): Promise<TurnRead['knowledgeMaintenance']> {
+  return (await readTurn(scope, turnId, false)).knowledgeMaintenance;
+}
+
 async function readTurn(
   scope: HistoryScope,
   turnId: string,

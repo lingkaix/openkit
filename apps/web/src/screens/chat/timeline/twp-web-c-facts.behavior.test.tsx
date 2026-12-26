@@ -4,6 +4,7 @@ import { ProductTurnSchema, ThreadSchema } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CoreClientProvider } from '../../../app/core-client';
 import { RunEnvironment } from './environment';
@@ -87,14 +88,14 @@ function renderFacts(environment: Record<string, unknown> | null) {
   const node: ReactNode = (
     <QueryClientProvider client={queryClient}>
       <CoreClientProvider client={transport.coreClient}>
-        <div>
+        <MemoryRouter>
           <div data-testid="current">
             <RunEnvironment turnId={CURRENT} workspaceId={WS} threadId={THREAD} />
           </div>
           <div data-testid="older">
             <RunEnvironment turnId={OLDER} workspaceId={WS} threadId={THREAD} />
           </div>
-        </div>
+        </MemoryRouter>
       </CoreClientProvider>
     </QueryClientProvider>
   );
@@ -120,38 +121,34 @@ const admitted = {
   model: { id: 'Northwind', source: 'turn-admission' },
 };
 
-describe('current-run observation and model', () => {
-  it('shows the matching run only and does not call the observation running', async () => {
+const startLink = (turnId: string) => `/w/${WS}/t/${THREAD}/runs/${turnId}/environment`;
+
+describe('the environment line of a run', () => {
+  it('opens what each run was started with, and names the model of the current run only', async () => {
     const view = renderFacts(admitted);
     await settled(view.reads);
     const current = within(await screen.findByTestId('current'));
-    expect(await current.findByText('heartbeat 20 s ago · local')).toBeInTheDocument();
-    expect(current.getByText('Northwind')).toBeInTheDocument();
-    expect(current.queryByText(/running/i)).not.toBeInTheDocument();
+    expect(await current.findByText('Northwind')).toBeInTheDocument();
+    expect(current.getByRole('link', { name: 'How this run started' })).toHaveAttribute(
+      'href',
+      startLink(CURRENT)
+    );
 
     const older = within(screen.getByTestId('older'));
-    expect(older.getAllByText('unavailable')).toHaveLength(2);
+    expect(older.getByRole('link', { name: 'How this run started' })).toHaveAttribute(
+      'href',
+      startLink(OLDER)
+    );
     expect(older.queryByText('Northwind')).not.toBeInTheDocument();
-    expect(older.queryByText(/heartbeat/)).not.toBeInTheDocument();
+    expect(older.getByText('unavailable')).toBeInTheDocument();
   });
 
-  it('says unavailable when the matching run has no observation or model', async () => {
-    const view = renderFacts({
-      visibility: 'available',
-      observationAvailability: 'unavailable',
-      observation: null,
-      model: null,
-    });
-    await settled(view.reads);
-    const current = within(await screen.findByTestId('current'));
-    expect(current.getAllByText('unavailable')).toHaveLength(2);
-  });
-
-  it('does not invent facts when the dashboard omits the environment', async () => {
+  it('says that the model is unavailable when the dashboard has none', async () => {
     const view = renderFacts(null);
     await settled(view.reads);
-    const current = within(await screen.findByTestId('current'));
-    expect(current.getAllByText('unavailable')).toHaveLength(2);
-    expect(screen.queryByText('Northwind')).not.toBeInTheDocument();
+    const current = await screen.findByTestId('current');
+    await waitFor(() =>
+      expect(current).toHaveTextContent(/^Model: unavailableHow this run started$/)
+    );
   });
 });

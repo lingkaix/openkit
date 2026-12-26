@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { connect, createServer } from 'node:http2';
+import { workerEnvironmentPurgeConfirmation } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
@@ -36,6 +37,14 @@ import {
   readWorkerStorageBindingOffMain,
   settleExpiredWorkerStoragePurgesOffMain,
 } from './worker-storage-binding-storage-ops.js';
+
+function purgeInput(input: {
+  readonly storageRef: string;
+  readonly expectedRevision: number;
+  readonly requestId: string;
+}) {
+  return { ...input, confirmation: workerEnvironmentPurgeConfirmation(input) };
+}
 
 afterEach(closeWorkerEnvironmentFixtures);
 
@@ -74,11 +83,14 @@ describe('The deletion of a Worker storage', () => {
       layout: SAMPLE_LAYOUT,
     });
     const hostlessReqId = randomUUID();
-    const hostlessResult = await operations.purge(opCtx, {
-      storageRef: hostlessRef,
-      expectedRevision: 1,
-      requestId: hostlessReqId,
-    });
+    const hostlessResult = await operations.purge(
+      opCtx,
+      purgeInput({
+        storageRef: hostlessRef,
+        expectedRevision: 1,
+        requestId: hostlessReqId,
+      })
+    );
     expect(hostlessResult).toEqual({
       environment: null,
       outcome: 'purged',
@@ -126,11 +138,14 @@ describe('The deletion of a Worker storage', () => {
         },
       };
     });
-    const mat1Result = await operations.purge(opCtx, {
-      storageRef: mat1.storageRef,
-      expectedRevision: mat1.revision,
-      requestId: mat1ReqId,
-    });
+    const mat1Result = await operations.purge(
+      opCtx,
+      purgeInput({
+        storageRef: mat1.storageRef,
+        expectedRevision: mat1.revision,
+        requestId: mat1ReqId,
+      })
+    );
     expect(mat1Result).toEqual({
       environment: null,
       outcome: 'purged',
@@ -157,11 +172,14 @@ describe('The deletion of a Worker storage', () => {
       state: 'purged',
       storageRef: matUnproved.storageRef,
     });
-    const unprovedResult = await operations.purge(opCtx, {
-      storageRef: matUnproved.storageRef,
-      expectedRevision: matUnproved.revision,
-      requestId: randomUUID(),
-    });
+    const unprovedResult = await operations.purge(
+      opCtx,
+      purgeInput({
+        storageRef: matUnproved.storageRef,
+        expectedRevision: matUnproved.revision,
+        requestId: randomUUID(),
+      })
+    );
     expect(unprovedResult.outcome).toBe('unknown');
     expect(unprovedResult.environment?.state).toBe('purge-pending');
     expect(
@@ -182,21 +200,27 @@ describe('The deletion of a Worker storage', () => {
     });
     purgeStorage.mockRejectedValueOnce(new Error('Host reply timed out'));
     const lostReqId = randomUUID();
-    const lostFirst = await operations.purge(opCtx, {
-      storageRef: mat2.storageRef,
-      expectedRevision: mat2.revision,
-      requestId: lostReqId,
-    });
+    const lostFirst = await operations.purge(
+      opCtx,
+      purgeInput({
+        storageRef: mat2.storageRef,
+        expectedRevision: mat2.revision,
+        requestId: lostReqId,
+      })
+    );
     expect(lostFirst.outcome).toBe('unknown');
     expect(lostFirst.environment?.state).toBe('purge-pending');
     expect(purgeStorage).toHaveBeenCalledTimes(3);
 
     // Immediate identical repeat MUST stay 'unknown' (NEVER 'retained') and issue ZERO second deletion.
-    const lostRepeat = await operations.purge(opCtx, {
-      storageRef: mat2.storageRef,
-      expectedRevision: mat2.revision,
-      requestId: lostReqId,
-    });
+    const lostRepeat = await operations.purge(
+      opCtx,
+      purgeInput({
+        storageRef: mat2.storageRef,
+        expectedRevision: mat2.revision,
+        requestId: lostReqId,
+      })
+    );
     expect(lostRepeat.outcome).toBe('unknown');
     expect(lostRepeat.environment?.state).toBe('purge-pending');
     expect(purgeStorage).toHaveBeenCalledTimes(3);
@@ -207,22 +231,28 @@ describe('The deletion of a Worker storage', () => {
       .run();
 
     // Exact repeat after expiry STILL returns 'unknown' without revision_conflict or second deletion.
-    const lostExpiredRepeat = await operations.purge(opCtx, {
-      storageRef: mat2.storageRef,
-      expectedRevision: mat2.revision,
-      requestId: lostReqId,
-    });
+    const lostExpiredRepeat = await operations.purge(
+      opCtx,
+      purgeInput({
+        storageRef: mat2.storageRef,
+        expectedRevision: mat2.revision,
+        requestId: lostReqId,
+      })
+    );
     expect(lostExpiredRepeat.outcome).toBe('unknown');
     expect(lostExpiredRepeat.environment?.state).toBe('purge-pending');
     expect(purgeStorage).toHaveBeenCalledTimes(3);
 
     // Changed input with the same expired requestId MUST refuse idempotency_key_conflict!
     await expect(
-      operations.purge(opCtx, {
-        storageRef: mat2.storageRef,
-        expectedRevision: mat2.revision + 1,
-        requestId: lostReqId,
-      })
+      operations.purge(
+        opCtx,
+        purgeInput({
+          storageRef: mat2.storageRef,
+          expectedRevision: mat2.revision + 1,
+          requestId: lostReqId,
+        })
+      )
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
 
     // NEGATIVE V7 check 1: ordinary `missing` with null digests and empty targets proves only absence -> stays purge-pending (`unknown`)!
@@ -246,11 +276,14 @@ describe('The deletion of a Worker storage', () => {
       };
     });
     const bareMissingReqId = randomUUID();
-    const bareMissingResult = await operations.purge(opCtx, {
-      storageRef: mat2.storageRef,
-      expectedRevision: pendingRev,
-      requestId: bareMissingReqId,
-    });
+    const bareMissingResult = await operations.purge(
+      opCtx,
+      purgeInput({
+        storageRef: mat2.storageRef,
+        expectedRevision: pendingRev,
+        requestId: bareMissingReqId,
+      })
+    );
     expect(bareMissingResult.outcome).toBe('unknown');
     expect(bareMissingResult.environment?.state).toBe('purge-pending');
     expect(bareMissingResult.environment?.revision).toBe(pendingRev);
@@ -270,11 +303,14 @@ describe('The deletion of a Worker storage', () => {
       targets: seen!.targets,
     });
     const retainedReqId = randomUUID();
-    const retainedResult = await operations.purge(opCtx, {
-      storageRef: mat2.storageRef,
-      expectedRevision: pendingRev,
-      requestId: retainedReqId,
-    });
+    const retainedResult = await operations.purge(
+      opCtx,
+      purgeInput({
+        storageRef: mat2.storageRef,
+        expectedRevision: pendingRev,
+        requestId: retainedReqId,
+      })
+    );
     expect(retainedResult.outcome).toBe('retained');
 
     // NEGATIVE V7 check 2: tombstone with wrong generation or wrong deleteRequestId refuses V7 and preserves purge-pending!
@@ -296,11 +332,14 @@ describe('The deletion of a Worker storage', () => {
         observedAt: new Date().toISOString(),
       },
     });
-    const wrongGenResult = await operations.purge(opCtx, {
-      storageRef: mat2.storageRef,
-      expectedRevision: pendingRev,
-      requestId: randomUUID(),
-    });
+    const wrongGenResult = await operations.purge(
+      opCtx,
+      purgeInput({
+        storageRef: mat2.storageRef,
+        expectedRevision: pendingRev,
+        requestId: randomUUID(),
+      })
+    );
     expect(wrongGenResult.outcome).toBe('unknown');
     expect(wrongGenResult.environment?.state).toBe('purge-pending');
     expect((await readWorkerStorageBindingOffMain(fixture.dataRoot, mat2.storageRef))?.state).toBe(
@@ -327,11 +366,14 @@ describe('The deletion of a Worker storage', () => {
       },
     });
     const inspectReqId = randomUUID();
-    const inspectedPurge = await operations.purge(opCtx, {
-      storageRef: mat2.storageRef,
-      expectedRevision: pendingRev,
-      requestId: inspectReqId,
-    });
+    const inspectedPurge = await operations.purge(
+      opCtx,
+      purgeInput({
+        storageRef: mat2.storageRef,
+        expectedRevision: pendingRev,
+        requestId: inspectReqId,
+      })
+    );
     expect(inspectedPurge).toEqual({
       environment: null,
       outcome: 'purged',
@@ -346,25 +388,34 @@ describe('The deletion of a Worker storage', () => {
     // A-PRT-105: each earlier request keeps the answer that it got, with a live receipt and after it.
     const repeatEarlier = async () => {
       expect(
-        await operations.purge(opCtx, {
-          storageRef: mat2.storageRef,
-          expectedRevision: mat2.revision,
-          requestId: lostReqId,
-        })
+        await operations.purge(
+          opCtx,
+          purgeInput({
+            storageRef: mat2.storageRef,
+            expectedRevision: mat2.revision,
+            requestId: lostReqId,
+          })
+        )
       ).toEqual(lostFirst);
       expect(
-        await operations.purge(opCtx, {
-          storageRef: mat2.storageRef,
-          expectedRevision: pendingRev,
-          requestId: bareMissingReqId,
-        })
+        await operations.purge(
+          opCtx,
+          purgeInput({
+            storageRef: mat2.storageRef,
+            expectedRevision: pendingRev,
+            requestId: bareMissingReqId,
+          })
+        )
       ).toEqual(bareMissingResult);
       expect(
-        await operations.purge(opCtx, {
-          storageRef: mat2.storageRef,
-          expectedRevision: pendingRev,
-          requestId: retainedReqId,
-        })
+        await operations.purge(
+          opCtx,
+          purgeInput({
+            storageRef: mat2.storageRef,
+            expectedRevision: pendingRev,
+            requestId: retainedReqId,
+          })
+        )
       ).toEqual(retainedResult);
     };
     await repeatEarlier();
@@ -378,11 +429,14 @@ describe('The deletion of a Worker storage', () => {
     // The receipt and the recorded decision commit together, and only the receipt ends, after 7 days.
     // With one of them gone too early, changed, or in a newer format, nothing is decided.
     const repeatRetained = (expectedRevision = pendingRev) =>
-      operations.purge(opCtx, {
-        storageRef: mat2.storageRef,
-        expectedRevision,
-        requestId: retainedReqId,
-      });
+      operations.purge(
+        opCtx,
+        purgeInput({
+          storageRef: mat2.storageRef,
+          expectedRevision,
+          requestId: retainedReqId,
+        })
+      );
     const receipt = `UPDATE idempotency_requests SET`;
     const audit = `UPDATE audit_events SET`;
     const ofRequest = ` WHERE request_id = ?`;
@@ -465,27 +519,36 @@ describe('The deletion of a Worker storage', () => {
 
     // Exact retry MUST return recovery_required (NEVER not_found and NEVER mint a replacement receipt).
     await expect(
-      operations.purge(opCtx, {
-        storageRef: hostlessRef,
-        expectedRevision: 1,
-        requestId: reqV6,
-      })
+      operations.purge(
+        opCtx,
+        purgeInput({
+          storageRef: hostlessRef,
+          expectedRevision: 1,
+          requestId: reqV6,
+        })
+      )
     ).rejects.toMatchObject({ code: 'recovery_required' });
     // Second retry STILL returns recovery_required (no replacement receipt was created).
     await expect(
-      operations.purge(opCtx, {
-        storageRef: hostlessRef,
-        expectedRevision: 1,
-        requestId: reqV6,
-      })
+      operations.purge(
+        opCtx,
+        purgeInput({
+          storageRef: hostlessRef,
+          expectedRevision: 1,
+          requestId: reqV6,
+        })
+      )
     ).rejects.toMatchObject({ code: 'recovery_required' });
     // Unrelated fresh requestId on the already-purged Volume still returns ordinary not_found.
     await expect(
-      operations.purge(opCtx, {
-        storageRef: hostlessRef,
-        expectedRevision: 1,
-        requestId: randomUUID(),
-      })
+      operations.purge(
+        opCtx,
+        purgeInput({
+          storageRef: hostlessRef,
+          expectedRevision: 1,
+          requestId: randomUUID(),
+        })
+      )
     ).rejects.toMatchObject({ code: 'not_found' });
 
     // 2. Simulate crash immediately after V5 (Ready -> Deleting) before Workspace receipt write.
@@ -509,11 +572,14 @@ describe('The deletion of a Worker storage', () => {
     });
     expect(v5Committed.state).toBe('purge-pending');
     await expect(
-      operations.purge(opCtx, {
-        storageRef: matV5.storageRef,
-        expectedRevision: matV5.revision,
-        requestId: reqV5,
-      })
+      operations.purge(
+        opCtx,
+        purgeInput({
+          storageRef: matV5.storageRef,
+          expectedRevision: matV5.revision,
+          requestId: reqV5,
+        })
+      )
     ).rejects.toMatchObject({ code: 'recovery_required' });
     expect(purgeStorage).not.toHaveBeenCalled();
 
@@ -537,11 +603,14 @@ describe('The deletion of a Worker storage', () => {
     });
     expect(v7Committed.state).toBe('purged');
     await expect(
-      operations.purge(opCtx, {
-        storageRef: matV5.storageRef,
-        expectedRevision: v5Committed.revision,
-        requestId: reqV7,
-      })
+      operations.purge(
+        opCtx,
+        purgeInput({
+          storageRef: matV5.storageRef,
+          expectedRevision: v5Committed.revision,
+          requestId: reqV7,
+        })
+      )
     ).rejects.toMatchObject({ code: 'recovery_required' });
     expect(inspectStorage).not.toHaveBeenCalled();
   });
@@ -577,7 +646,7 @@ describe('The deletion of a Worker storage', () => {
       },
     } as never);
     const app = new Hono();
-    hosts.selfAuthenticatedRoutes!(app as never);
+    hosts.selfAuthenticatedRoutes!(app as never, async (_c, next) => next());
 
     let capturePhysical!: (
       incoming: import('node:http2').Http2ServerRequest,
@@ -776,11 +845,14 @@ describe('The deletion of a Worker storage', () => {
       // Case 1: Start purge on vol, deliver authenticated Host storage.purge succeeded over Sync -> V7 commits Deleted!
       const purgeReq1 = randomUUID();
       const purgeObjId1 = workerEnvironmentEffectRequestId(purgeReq1, 'storage.purge');
-      const purgePromise1 = operations.purge(opCtx, {
-        storageRef: vol.storageRef,
-        expectedRevision: vol.revision,
-        requestId: purgeReq1,
-      });
+      const purgePromise1 = operations.purge(
+        opCtx,
+        purgeInput({
+          storageRef: vol.storageRef,
+          expectedRevision: vol.revision,
+          requestId: purgeReq1,
+        })
+      );
       pendingPurges.push(purgePromise1);
       // Poll Sync until Core exposes the storage.purge desired object, then report Host erasure ack.
       let desired1 = await syncHost(0, []);
@@ -831,11 +903,11 @@ describe('The deletion of a Worker storage', () => {
       const lostCallAbort = new AbortController();
       const lostPromise = operations.purge(
         { ...opCtx, signal: lostCallAbort.signal },
-        {
+        purgeInput({
           storageRef: vol2.storageRef,
           expectedRevision: vol2.revision,
           requestId: lostPurgeReq,
-        }
+        })
       );
       pendingPurges.push(lostPromise);
       let desired2 = await syncHost(afterPurge1.revision, []);
@@ -868,11 +940,14 @@ describe('The deletion of a Worker storage', () => {
       // Follow-up inspection where Host reports bare `missing` on storage.inspect MUST preserve purge-pending (no V7)!
       const bareInspectReq = randomUUID();
       const bareInspectObjId = workerEnvironmentEffectRequestId(bareInspectReq, 'storage.inspect');
-      const bareInspectPromise = operations.purge(opCtx, {
-        storageRef: vol2.storageRef,
-        expectedRevision: lostResult.environment!.revision,
-        requestId: bareInspectReq,
-      });
+      const bareInspectPromise = operations.purge(
+        opCtx,
+        purgeInput({
+          storageRef: vol2.storageRef,
+          expectedRevision: lostResult.environment!.revision,
+          requestId: bareInspectReq,
+        })
+      );
       pendingPurges.push(bareInspectPromise);
       let desired3 = await syncHost(afterAttempting.revision, [
         {
@@ -949,11 +1024,14 @@ describe('The deletion of a Worker storage', () => {
         },
       ]);
       const recoveredReq = randomUUID();
-      const recoveredResult = await operations.purge(opCtx, {
-        storageRef: vol2.storageRef,
-        expectedRevision: lostResult.environment!.revision,
-        requestId: recoveredReq,
-      });
+      const recoveredResult = await operations.purge(
+        opCtx,
+        purgeInput({
+          storageRef: vol2.storageRef,
+          expectedRevision: lostResult.environment!.revision,
+          requestId: recoveredReq,
+        })
+      );
       expect(recoveredResult).toEqual({
         environment: null,
         outcome: 'purged',
@@ -979,11 +1057,14 @@ describe('The deletion of a Worker storage', () => {
       });
       const absentReq = randomUUID();
       const absentObjId = workerEnvironmentEffectRequestId(absentReq, 'storage.purge');
-      const absentPromise = operations.purge(opCtx, {
-        storageRef: vol3.storageRef,
-        expectedRevision: vol3.revision,
-        requestId: absentReq,
-      });
+      const absentPromise = operations.purge(
+        opCtx,
+        purgeInput({
+          storageRef: vol3.storageRef,
+          expectedRevision: vol3.revision,
+          requestId: absentReq,
+        })
+      );
       pendingPurges.push(absentPromise);
       let desired4 = await syncHost(afterRecovery.revision, []);
       for (
@@ -1196,11 +1277,14 @@ describe('The deletion of a Worker storage', () => {
       },
     });
     const opCtx = { actor, caller, workspaceId: fixture.workspaceId };
-    const lateFollowUp = await operations.purge(opCtx, {
-      storageRef: vol1.storageRef,
-      expectedRevision: deleting1.revision,
-      requestId: randomUUID(),
-    });
+    const lateFollowUp = await operations.purge(
+      opCtx,
+      purgeInput({
+        storageRef: vol1.storageRef,
+        expectedRevision: deleting1.revision,
+        requestId: randomUUID(),
+      })
+    );
     expect(lookupPurgeReceipt).toHaveBeenCalledTimes(1);
     expect(inspectStorage).not.toHaveBeenCalled();
     expect(lateFollowUp.outcome).toBe('unknown');
@@ -1401,11 +1485,11 @@ describe('The deletion of a Worker storage', () => {
     });
     const followUp = await operations.purge(
       { actor, caller, workspaceId: fixture.workspaceId },
-      {
+      purgeInput({
         storageRef: vol2.storageRef,
         expectedRevision: deleting2.revision,
         requestId: randomUUID(),
-      }
+      })
     );
     expect(followUp.outcome).toBe('purged');
     expect(followUp.environment).toBeNull();

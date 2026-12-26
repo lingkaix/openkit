@@ -1389,6 +1389,7 @@ export function fileWorkerListAepSnapshots(
     readonly workspaceId: string;
     readonly databasePath: string;
     readonly threadIds?: readonly string[] | undefined;
+    readonly turnId?: string | undefined;
   },
   signal?: AbortSignal
 ): Promise<SerializedAepSnapshotRecord[]> {

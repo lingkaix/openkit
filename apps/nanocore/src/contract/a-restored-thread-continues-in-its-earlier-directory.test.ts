@@ -179,7 +179,9 @@ async function earlierDirectoryChoice(core: Core) {
   const { items } = ok(
     await core.call('worker-environment.list', { workspaceId }, administrator.session)
   );
-  const [{ storageRef, revision }] = items as { storageRef: string; revision: number }[];
+  const first = (items as { storageRef: string; revision: number }[])[0];
+  expect(first).toBeDefined();
+  const { storageRef, revision } = first!;
   return {
     workerStorageChoice: {
       kind: 'selected' as const,

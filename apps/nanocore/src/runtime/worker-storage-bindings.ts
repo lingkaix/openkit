@@ -23,6 +23,7 @@ import {
   type WorkerStorageTarget,
   workerStorageCarriage,
   workerStorageLayoutDigest,
+  workerStorageRevisionConflict,
   workerStorageScopeDigest,
 } from './worker-storage-binding-records.js';
 
@@ -343,6 +344,39 @@ export async function reserveWorkerStorageAttachment(
   const allocation = allocationFor(sandboxAllocation, binding, snapshot.layout, onHost);
   return publish(
     { ...admitted.input, sandboxAllocation: allocation, onHost, kind: 'reserve-existing' },
+    binding,
+    admitted.contributors,
+    admitted.proof
+  );
+}
+
+/** Admits a joining Worker as a contributor on an already-attached Volume without altering its reservation. */
+export async function admitWorkerStorageContributor(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  input: Omit<WorkerStorageAudienceSelection, 'expectedRevision'> & {
+    readonly expectedRevision?: number | undefined;
+    readonly now?: string;
+    readonly reuseWorkSlotRef?: string;
+  },
+  owner?: AdmittedWorkerStorageAttachment
+): Promise<WorkerStorageBinding> {
+  const { authorizeContributors, expectedRevision, ...facts } = input;
+  const snapshot = { ...structuredClone(facts), authorizeContributors };
+  const publish = prepareAttachmentPublisher(coreDb, owner);
+  const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
+  const effectiveExpectedRevision = expectedRevision ?? binding.revision;
+  if (binding.revision !== effectiveExpectedRevision) {
+    throw workerStorageRevisionConflict();
+  }
+  const now = snapshot.now ?? new Date().toISOString();
+  const admitted = await admittedSelection(binding, snapshot, now, binding.attachmentGeneration);
+  return publish(
+    {
+      ...admitted.input,
+      storageRef: binding.storageRef,
+      expectedRevision: effectiveExpectedRevision,
+      kind: 'admit-contributor',
+    },
     binding,
     admitted.contributors,
     admitted.proof

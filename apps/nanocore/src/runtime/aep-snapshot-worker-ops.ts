@@ -152,11 +152,13 @@ function validateSnapshotRecord(
   }) as AgentEnvironmentPackageSnapshotReadRecord;
 }
 
-/** The Thread that a stored record names, or null when its text does not name one Thread. */
-function threadOfStoredRecord(raw: string): string | null {
+/** The Thread and the Turns that a stored record names, or null when its text does not name one Thread. */
+function runOfStoredRecord(raw: string): { threadId: string; turnIds: unknown[] } | null {
   try {
-    const { threadId, snapshot } = JSON.parse(raw);
-    return typeof threadId === 'string' && snapshot.scope.threadId === threadId ? threadId : null;
+    const { threadId, turnId, snapshot } = JSON.parse(raw);
+    return typeof threadId === 'string' && snapshot.scope.threadId === threadId
+      ? { threadId, turnIds: [turnId, snapshot.scope.turnId] }
+      : null;
   } catch {
     return null;
   }
@@ -331,13 +333,15 @@ export async function findAgentEnvironmentPackageSnapshotInWorker(
  * Lists redacted AEP snapshots inside the shared off-Main file worker in stable order.
  *
  * `threadIds` limits the list to the records of these Threads. A record outside them, or one that
- * names no Thread, is left out before it is checked, so it cannot fail the list.
+ * names no Thread, is left out before it is checked, so it cannot fail the list. `turnId` limits
+ * them further to one Turn, in the same way.
  */
 export async function listExportableAgentEnvironmentPackageSnapshotsInWorker(
   scope: {
     readonly workspaceId: string;
     readonly databasePath: string;
     readonly threadIds?: readonly string[] | undefined;
+    readonly turnId?: string | undefined;
   },
   signal?: AbortSignal
 ): Promise<AgentEnvironmentPackageSnapshotReadRecord[]> {
@@ -375,11 +379,12 @@ export async function listExportableAgentEnvironmentPackageSnapshotsInWorker(
       }
       if (!snapshotEntry.isFile() || !snapshotEntry.name.endsWith('.json')) continue;
       const path = join(snapshotsRoot, snapshotEntry.name);
-      if (threads) {
+      if (threads || scope.turnId) {
         const raw = await readCanonicalTextFileAsync(path, signal).catch(() => '');
         signal?.throwIfAborted();
-        const threadId = threadOfStoredRecord(raw);
-        if (!threadId || !threads.has(threadId)) continue;
+        const run = runOfStoredRecord(raw);
+        if (!run || (threads && !threads.has(run.threadId))) continue;
+        if (scope.turnId && !run.turnIds.includes(scope.turnId)) continue;
       }
       const snapshotId = snapshotEntry.name.slice(0, -'.json'.length);
       records.push(

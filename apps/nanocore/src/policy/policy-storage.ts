@@ -266,6 +266,20 @@ type PermissionDecisionPageInput = Omit<
   readonly caller: StorageCaller;
 };
 
+const PermissionDecisionReadInputSchema = z.strictObject({
+  dbKey: z.string().min(1),
+  workspaceId: WorkspaceIdSchema,
+  decisionId: PermissionDecisionIdSchema,
+  caller: z.unknown(),
+});
+
+type PermissionDecisionReadInput = Omit<
+  z.output<typeof PermissionDecisionReadInputSchema>,
+  'caller'
+> & {
+  readonly caller: StorageCaller;
+};
+
 const ConfigApplyScopeSchema = z.strictObject({
   actorId: UserIdSchema,
   workspaceId: WorkspaceIdSchema,
@@ -319,24 +333,64 @@ const ConfigApplyFinishResultSchema = z.strictObject({
   outcomeArtifactId: ArtifactIdSchema,
 });
 
-function readPermissionDecisionThreadId(decision: StoredPermissionDecisionRecord): string | null {
-  const fromContext = optionalStringField(decision.contextSummary, 'threadId');
-  if (fromContext) return fromContext;
-  if (decision.contextSummary && typeof decision.contextSummary === 'object') {
-    const nested = optionalStringField(
-      (decision.contextSummary as Record<string, unknown>).process,
-      'threadId'
-    );
-    if (nested) return nested;
+function threadIdOfSubject(subject: unknown): string | null {
+  if (!subject || typeof subject !== 'object') return null;
+  return optionalStringField((subject as Record<string, unknown>).process, 'threadId') || null;
+}
+
+function threadIdOfContext(context: unknown): string | null {
+  return optionalStringField(context, 'threadId') || threadIdOfSubject(context);
+}
+
+/**
+ * Whether the caller may read a Workspace decision. It is judged on the stored row before the record
+ * is decoded, so a damaged record says nothing about a Thread that the caller may not open.
+ */
+function readerOfPermissionDecisions(
+  tx: StorageReadTx,
+  workspaceId: string,
+  caller: StorageCaller
+): (row: PermissionDecisionRow) => boolean {
+  const visibleThreads = new Map<string, boolean>();
+  return (row) => {
+    const threadId =
+      threadIdOfContext(JSON.parse(row.context_summary_json)) ??
+      threadIdOfSubject(
+        row.mediation_json === null
+          ? JSON.parse(row.subject_summary_json)
+          : JSON.parse(row.mediation_json)?.subject
+      );
+    if (!threadId) return true;
+    let answer = visibleThreads.get(threadId);
+    if (answer === undefined) {
+      const thread = readThreadRow(tx, { kind: 'workspace', workspaceId }, threadId);
+      answer = thread !== null && mayReadThreadRecord(thread.thread, caller);
+      visibleThreads.set(threadId, answer);
+    }
+    return answer;
+  };
+}
+
+/** One Workspace decision that the caller may read, or null for every other reason. */
+function readPermissionDecisionInTx(
+  tx: StorageReadTx,
+  { workspaceId, decisionId, caller }: PermissionDecisionReadInput
+): StoredPermissionDecisionRecord | null {
+  const row = tx.get<PermissionDecisionRow>(
+    `SELECT ${PERMISSION_DECISION_COLUMNS} FROM permission_decisions
+     WHERE decision_id = ? AND owner_scope = 'workspace' AND workspace_id = ?`,
+    decisionId,
+    workspaceId
+  );
+  if (!row) return null;
+  try {
+    if (!readerOfPermissionDecisions(tx, workspaceId, caller)(row)) return null;
+  } catch (error) {
+    // A row that does not even name its Thread is not shown to anybody.
+    if (error instanceof SyntaxError) return null;
+    throw error;
   }
-  if (decision.subjectSummary && typeof decision.subjectSummary === 'object') {
-    const nested = optionalStringField(
-      (decision.subjectSummary as Record<string, unknown>).process,
-      'threadId'
-    );
-    if (nested) return nested;
-  }
-  return null;
+  return readPermissionDecisionRowV1(row);
 }
 
 function readPermissionDecisionPageInTx(
@@ -345,18 +399,8 @@ function readPermissionDecisionPageInTx(
 ): PermissionDecisionPage {
   const { ownerScope, workspaceId, caller, limit = Number.POSITIVE_INFINITY } = payload;
   const decisions: StoredPermissionDecisionRecord[] = [];
-  const visibleThreads = new Map<string, boolean>();
-  const mayReadThread = (threadId: string): boolean => {
-    let answer = visibleThreads.get(threadId);
-    if (answer === undefined) {
-      const row = workspaceId
-        ? readThreadRow(tx, { kind: 'workspace', workspaceId }, threadId)
-        : null;
-      answer = row !== null && mayReadThreadRecord(row.thread, caller);
-      visibleThreads.set(threadId, answer);
-    }
-    return answer;
-  };
+  const mayRead =
+    ownerScope === 'workspace' ? readerOfPermissionDecisions(tx, workspaceId!, caller) : null;
   let after = payload.after;
   for (;;) {
     const baseConditions =
@@ -377,11 +421,8 @@ function readPermissionDecisionPageInTx(
       ...(after ? [after.createdAt, after.decisionId] : [])
     );
     for (const row of rows) {
+      if (mayRead && !mayRead(row)) continue;
       const decision = readPermissionDecisionRowV1(row);
-      if (ownerScope === 'workspace') {
-        const threadId = readPermissionDecisionThreadId(decision);
-        if (threadId && !mayReadThread(threadId)) continue;
-      }
       if (decisions.length === limit) return { decisions, more: true };
       decisions.push(decision);
     }
@@ -1184,6 +1225,31 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
     ): PermissionDecisionPage => readPermissionDecisionPageInTx(ctx.tx, payload),
   },
 
+  permissionDecisionRead: {
+    kind: 'read',
+    op: 'policy.permission-decision.read',
+    families: ['workspace'],
+    validateInput: (payload: unknown): PermissionDecisionReadInput => {
+      const parsed = PermissionDecisionReadInputSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError(
+          'invalid_request',
+          { owner: 'Policy', check: 'permission-read-input', stage: 'validate' },
+          { cause: parsed.error }
+        );
+      }
+      return { ...parsed.data, caller: parseStorageCaller(parsed.data.caller) };
+    },
+    bindSubject: (payload: PermissionDecisionReadInput) => payload.dbKey,
+    authorize: (ctx: StorageReadContext, payload: PermissionDecisionReadInput) =>
+      authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
+    validateOutput: (value: unknown) => value as StoredPermissionDecisionRecord | null,
+    handler: (
+      ctx: StorageReadContext,
+      payload: PermissionDecisionReadInput
+    ): StoredPermissionDecisionRecord | null => readPermissionDecisionInTx(ctx.tx, payload),
+  },
+
   configApplyStart: {
     kind: 'write',
     op: 'policy.config-apply.start',
@@ -1524,6 +1590,22 @@ export async function readWorkspacePermissionDecisionsPageOffMain(
     caller,
     ...(options.after ? { after: options.after } : {}),
     ...(options.limit !== undefined ? { limit: options.limit } : {}),
+  });
+}
+
+/** Reads one Workspace permission decision under the same rule for hidden Threads as its page. */
+export async function readWorkspacePermissionDecisionOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  decisionId: string,
+  caller: StorageCaller
+): Promise<StoredPermissionDecisionRecord | null> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  return getCoreStorageClient(dataRoot).read(target, ops.permissionDecisionRead, {
+    dbKey: target.dbKey,
+    workspaceId,
+    decisionId,
+    caller,
   });
 }
 
