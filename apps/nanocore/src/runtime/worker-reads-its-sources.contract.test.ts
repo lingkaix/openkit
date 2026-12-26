@@ -1,10 +1,16 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
 import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  resolveSystemPrlimitExecutable,
+  resolveWeavonExecutable,
+} from '../context/weavon-document-text.js';
+import { retrievalExecutable } from '../knowledge/retrieval-service.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
@@ -33,6 +39,20 @@ import { page } from '../test-support/workspace-content.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
+
+/** Stops before Core starts when a tool this file needs is absent. */
+async function requireNamedSourceTools(): Promise<void> {
+  if (!(await resolveWeavonExecutable())) throw new Error('Missing tool: weavon.');
+  if (!(await resolveSystemPrlimitExecutable())) throw new Error('Missing tool: prlimit.');
+  const kernel = await retrievalExecutable();
+  try {
+    await access(kernel, constants.X_OK);
+  } catch {
+    throw new Error('Missing tool: retrieval-kernel.');
+  }
+}
+
+await requireNamedSourceTools();
 
 beforeAll(async () => {
   provider = await startModelProvider();
