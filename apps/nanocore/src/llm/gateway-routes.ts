@@ -1383,7 +1383,7 @@ function asWorkerInferenceError(error: unknown): Response {
           error: {
             code: 'worker_inference_unavailable',
             message:
-              'Worker inference authorization is temporarily unavailable. Retry the request.',
+              'OpenKit could not check the access of this Worker right now. Try the request again.',
             type: 'service_unavailable',
           },
         },

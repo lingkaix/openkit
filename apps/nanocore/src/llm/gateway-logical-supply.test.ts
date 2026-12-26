@@ -890,7 +890,7 @@ it('preserves 503 service_unavailable from WorkerControlGatewayError while keepi
   };
   expect(unavailableBody.error).toEqual({
     code: 'worker_inference_unavailable',
-    message: 'Worker inference authorization is temporarily unavailable. Retry the request.',
+    message: 'OpenKit could not check the access of this Worker right now. Try the request again.',
     type: 'service_unavailable',
   });
   expect(JSON.stringify(unavailableBody)).not.toContain('shared_sandbox_drain_pending');

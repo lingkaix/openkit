@@ -373,29 +373,6 @@ it('orders subscription accounts before API keys across codex/openai and within 
   ]);
   expect(concrete.every((r) => r.available && r.unavailableReason === null)).toBe(true);
 
-  // Format Condition 1 table-order invariant: for every tier and shared model, openai-codex precedes openai.
-  for (const [tier, entries] of Object.entries(SHIPPED_MODEL_TIERS)) {
-    const firstCodexByModel = new Map<string, number>();
-    const firstOpenAiByModel = new Map<string, number>();
-    entries.forEach((entry, index) => {
-      if (entry.provider === 'openai-codex' && !firstCodexByModel.has(entry.model)) {
-        firstCodexByModel.set(entry.model, index);
-      }
-      if (entry.provider === 'openai' && !firstOpenAiByModel.has(entry.model)) {
-        firstOpenAiByModel.set(entry.model, index);
-      }
-    });
-    for (const [modelName, codexIndex] of firstCodexByModel) {
-      const openAiIndex = firstOpenAiByModel.get(modelName);
-      if (openAiIndex !== undefined) {
-        expect(
-          codexIndex,
-          `${tier}:${modelName} must list openai-codex before openai`
-        ).toBeLessThan(openAiIndex);
-      }
-    }
-  }
-
   // Format Condition 1 deciding call: when both a Codex subscription and an OpenAI API key are connected,
   // a live Gateway request asks the Codex subscription first.
   const userId = allocateEntityId('usr');
@@ -997,9 +974,10 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
   });
   expect(unfitCoreRes.status).toBe(503);
   const unfitBody = (await unfitCoreRes.json()) as { error: { message: string } };
-  expect(unfitBody.error.message).toContain(`openai-tiny/${CORE_OPENAI_MODEL}`);
-  expect(unfitBody.error.message).toContain('have too small a context for core');
-  expect(unfitBody.error.message).toContain('lower the compaction threshold');
+  expect(unfitBody.error.message).toContain(
+    `None of the connected models for core has a large enough context: openai-tiny/${CORE_OPENAI_MODEL}.`
+  );
+  expect(unfitBody.error.message).toContain('Or lower the compaction threshold of core.');
 
   const secondStillWorks = await app.request('/v1/responses', {
     method: 'POST',

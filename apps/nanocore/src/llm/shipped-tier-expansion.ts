@@ -200,7 +200,7 @@ export function expandShippedTierRoutes(input: {
     members.length > 0
       ? undefined
       : skippedForContextLimits.length > 0
-        ? `The connected models (${skippedForContextLimits.join(', ')}) have too small a context for ${input.tierId}. Connect another provider among ${lookedForProviders.join(', ')}, or lower the compaction threshold of this model.`
+        ? `None of the connected models for ${input.tierId} has a large enough context: ${skippedForContextLimits.join(', ')}. Connect one of these providers: ${lookedForProviders.join(', ')}. Or lower the compaction threshold of ${input.tierId}.`
         : lookedForProviders.length > 0
           ? `No connected official provider among ${lookedForProviders.join(', ')} lists a shipped ${input.tierId} model.`
           : `No shipped tier entries are defined for ${input.tierId}.`;
