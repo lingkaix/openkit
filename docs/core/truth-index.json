@@ -57,11 +57,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": [],
+        "traces": ["A-KNW-6"],
         "premises": [],
         "status": "active"
       },
-      "anchors": ["unresolved:docs/core/knowledge.md"],
+      "anchors": ["A-KNW-6"],
       "source": "tests/stories/capture-knowledge-and-cite-it.story.md"
     },
     {
@@ -99,11 +99,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": ["A-PRT-57", "A-PRT-81", "A-POL-105"],
+        "traces": ["A-PRT-57", "A-PRT-81", "A-POL-105", "A-WRK-9", "A-WRK-10", "A-WRK-24"],
         "premises": [],
         "status": "active"
       },
-      "anchors": ["A-PRT-57", "A-PRT-81", "A-POL-105", "unresolved:docs/core/work-model.md"],
+      "anchors": ["A-PRT-57", "A-PRT-81", "A-POL-105", "A-WRK-9", "A-WRK-10", "A-WRK-24"],
       "source": "tests/stories/goal-completion-with-plan-approval.story.md"
     },
     {
@@ -127,7 +127,15 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": ["A-PRT-58", "A-PRT-65", "A-PRT-73", "A-PRT-74"],
+        "traces": [
+          "A-PRT-58",
+          "A-PRT-65",
+          "A-PRT-73",
+          "A-PRT-74",
+          "A-EVD-14",
+          "A-EVD-19",
+          "A-MED-39"
+        ],
         "premises": [],
         "status": "active"
       },
@@ -136,7 +144,9 @@
         "A-PRT-65",
         "A-PRT-73",
         "A-PRT-74",
-        "unresolved:docs/core/evidence.md"
+        "A-EVD-14",
+        "A-EVD-19",
+        "A-MED-39"
       ],
       "source": "tests/stories/issue-to-reviewed-merge.story.md"
     },
@@ -161,11 +171,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": ["A-VLT-2", "A-VLT-7"],
+        "traces": ["A-VLT-2", "A-VLT-7", "A-MED-38", "A-MED-39", "A-WRK-26"],
         "premises": [],
         "status": "active"
       },
-      "anchors": ["A-VLT-2", "A-VLT-7", "unresolved:docs/core/mediation.md"],
+      "anchors": ["A-VLT-2", "A-VLT-7", "A-MED-38", "A-MED-39", "A-WRK-26"],
       "source": "tests/stories/provider-credential-subscription-reply.story.md"
     },
     {
@@ -175,11 +185,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": ["A-FLT-4", "A-FLT-20", "A-FLT-87"],
+        "traces": ["A-FLT-4", "A-FLT-20", "A-FLT-87", "A-RUN-21", "A-RUN-23"],
         "premises": [],
         "status": "pending"
       },
-      "anchors": ["A-FLT-4", "A-FLT-20", "A-FLT-87", "unresolved:docs/core/runtime-model.md"],
+      "anchors": ["A-FLT-4", "A-FLT-20", "A-FLT-87", "A-RUN-21", "A-RUN-23"],
       "source": "tests/stories/recover-interrupted-turn-at-capacity-one.story.md"
     },
     {
@@ -189,11 +199,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": ["A-DOC-15"],
+        "traces": ["A-DOC-15", "A-WRK-29"],
         "premises": [],
         "status": "active"
       },
-      "anchors": ["A-DOC-15", "unresolved:docs/core/evidence.md"],
+      "anchors": ["A-DOC-15", "A-WRK-29", "unresolved:docs/core/evidence.md"],
       "source": "tests/stories/review-diagnostics-and-health.story.md"
     },
     {
@@ -203,11 +213,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": [],
+        "traces": ["A-SUP-13", "A-SUP-14", "A-SUP-16", "A-SUP-21"],
         "premises": [],
         "status": "pending"
       },
-      "anchors": ["unresolved:docs/core/agent-supply.md"],
+      "anchors": ["A-SUP-13", "A-SUP-14", "A-SUP-16", "A-SUP-21"],
       "source": "tests/stories/supply-a-workspace-repository.story.md"
     }
   ],
@@ -216,6 +226,18 @@
       "id": "A-DOC-15",
       "kind": "promise",
       "source": "docs/core/doctrine.md",
+      "projection": true
+    },
+    {
+      "id": "A-EVD-14",
+      "kind": "promise",
+      "source": "docs/core/evidence.md",
+      "projection": true
+    },
+    {
+      "id": "A-EVD-19",
+      "kind": "promise",
+      "source": "docs/core/evidence.md",
       "projection": true
     },
     {
@@ -285,6 +307,24 @@
       "projection": true
     },
     {
+      "id": "A-KNW-6",
+      "kind": "promise",
+      "source": "docs/core/knowledge.md",
+      "projection": true
+    },
+    {
+      "id": "A-MED-38",
+      "kind": "promise",
+      "source": "docs/core/mediation.md",
+      "projection": true
+    },
+    {
+      "id": "A-MED-39",
+      "kind": "promise",
+      "source": "docs/core/mediation.md",
+      "projection": true
+    },
+    {
       "id": "A-POL-105",
       "kind": "promise",
       "source": "docs/core/policy.md",
@@ -345,6 +385,18 @@
       "projection": true
     },
     {
+      "id": "A-RUN-21",
+      "kind": "promise",
+      "source": "docs/core/runtime-model.md",
+      "projection": true
+    },
+    {
+      "id": "A-RUN-23",
+      "kind": "promise",
+      "source": "docs/core/runtime-model.md",
+      "projection": true
+    },
+    {
       "id": "A-STO-30",
       "kind": "promise",
       "source": "docs/core/storage.md",
@@ -363,6 +415,30 @@
       "projection": true
     },
     {
+      "id": "A-SUP-13",
+      "kind": "promise",
+      "source": "docs/core/agent-supply.md",
+      "projection": true
+    },
+    {
+      "id": "A-SUP-14",
+      "kind": "promise",
+      "source": "docs/core/agent-supply.md",
+      "projection": true
+    },
+    {
+      "id": "A-SUP-16",
+      "kind": "promise",
+      "source": "docs/core/agent-supply.md",
+      "projection": true
+    },
+    {
+      "id": "A-SUP-21",
+      "kind": "promise",
+      "source": "docs/core/agent-supply.md",
+      "projection": true
+    },
+    {
       "id": "A-VLT-2",
       "kind": "promise",
       "source": "docs/core/vault.md",
@@ -372,6 +448,36 @@
       "id": "A-VLT-7",
       "kind": "promise",
       "source": "docs/core/vault.md",
+      "projection": true
+    },
+    {
+      "id": "A-WRK-10",
+      "kind": "promise",
+      "source": "docs/core/work-model.md",
+      "projection": true
+    },
+    {
+      "id": "A-WRK-24",
+      "kind": "promise",
+      "source": "docs/core/work-model.md",
+      "projection": true
+    },
+    {
+      "id": "A-WRK-26",
+      "kind": "promise",
+      "source": "docs/core/work-model.md",
+      "projection": true
+    },
+    {
+      "id": "A-WRK-29",
+      "kind": "promise",
+      "source": "docs/core/work-model.md",
+      "projection": true
+    },
+    {
+      "id": "A-WRK-9",
+      "kind": "promise",
+      "source": "docs/core/work-model.md",
       "projection": true
     },
     {
@@ -5148,12 +5254,6 @@
     },
     {
       "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/agent-supply.md",
-      "story": "supply-a-workspace-repository",
-      "source": "tests/stories/supply-a-workspace-repository.story.md"
-    },
-    {
-      "kind": "unresolved-citation",
       "id": "unresolved:docs/core/architecture.md",
       "story": "first-install-from-release-assets",
       "source": "tests/stories/first-install-from-release-assets.story.md"
@@ -5161,55 +5261,15 @@
     {
       "kind": "unresolved-citation",
       "id": "unresolved:docs/core/evidence.md",
-      "story": "issue-to-reviewed-merge",
-      "source": "tests/stories/issue-to-reviewed-merge.story.md"
-    },
-    {
-      "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/evidence.md",
       "story": "review-diagnostics-and-health",
       "source": "tests/stories/review-diagnostics-and-health.story.md"
-    },
-    {
-      "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/knowledge.md",
-      "story": "capture-knowledge-and-cite-it",
-      "source": "tests/stories/capture-knowledge-and-cite-it.story.md"
-    },
-    {
-      "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/mediation.md",
-      "story": "provider-credential-subscription-reply",
-      "source": "tests/stories/provider-credential-subscription-reply.story.md"
-    },
-    {
-      "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/runtime-model.md",
-      "story": "recover-interrupted-turn-at-capacity-one",
-      "source": "tests/stories/recover-interrupted-turn-at-capacity-one.story.md"
-    },
-    {
-      "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/work-model.md",
-      "story": "goal-completion-with-plan-approval",
-      "source": "tests/stories/goal-completion-with-plan-approval.story.md"
     }
   ],
   "orphans": [
     {
       "kind": "story-without-anchor",
-      "id": "capture-knowledge-and-cite-it",
-      "source": "tests/stories/capture-knowledge-and-cite-it.story.md"
-    },
-    {
-      "kind": "story-without-anchor",
       "id": "first-install-from-release-assets",
       "source": "tests/stories/first-install-from-release-assets.story.md"
-    },
-    {
-      "kind": "story-without-anchor",
-      "id": "supply-a-workspace-repository",
-      "source": "tests/stories/supply-a-workspace-repository.story.md"
     }
   ]
 }
