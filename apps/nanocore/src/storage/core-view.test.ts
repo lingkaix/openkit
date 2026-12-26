@@ -11,6 +11,7 @@ import {
 } from './core-write-operation-table.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
+import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 import { type StorageWorkerReply, wireStorageWorker } from './storage-worker.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
@@ -113,6 +114,79 @@ const registry = createStorageOperationRegistry([
       handler: ({ ownerTx }) =>
         ownerTx!.get('UPDATE control_workspaces SET revision = revision + 1 RETURNING 1'),
     },
+    slowRequiredNanoHost: {
+      ...probe,
+      kind: 'write',
+      op: 'probe.slow-required-nanohost',
+      readsCore: true,
+      readsNanoHost: true,
+      receipt: { mode: 'none' },
+      answer: ANSWERS_NO_RECORD,
+      handler: ({ tx, coreTx, nanohostTx }, { workspaceId }) => {
+        expect(coreTx).toBeDefined();
+        expect(nanohostTx).toBeDefined();
+        const until = performance.now() + 270;
+        while (performance.now() < until) {
+          // Exceed ControlStore's 250 ms read budget inside the committed write.
+        }
+        tx.run('UPDATE control_workspaces SET revision = revision + 1 WHERE id = ?', workspaceId);
+        return 'committed';
+      },
+    },
+    failingRequiredNanoHost: {
+      ...probe,
+      kind: 'write',
+      op: 'probe.failing-required-nanohost',
+      readsCore: true,
+      readsNanoHost: true,
+      receipt: { mode: 'none' },
+      answer: ANSWERS_NO_RECORD,
+      handler: ({ tx }, { workspaceId }): string => {
+        tx.run('UPDATE control_workspaces SET revision = revision + 1 WHERE id = ?', workspaceId);
+        const until = performance.now() + 270;
+        while (performance.now() < until) {
+          // Exceed ControlStore's 250 ms read budget before throwing the operation error.
+        }
+        throw new StorageOperationRefusalError('invalid_request');
+      },
+    },
+    slowCoreReadOnly: {
+      ...probe,
+      kind: 'write',
+      op: 'probe.slow-core-view',
+      readsCore: true,
+      receipt: { mode: 'none' },
+      answer: ANSWERS_NO_RECORD,
+      handler: ({ tx }, { workspaceId }) => {
+        const until = performance.now() + 270;
+        while (performance.now() < until) {
+          // Exceed ControlStore's 250 ms read budget inside the committed write.
+        }
+        tx.run('UPDATE control_workspaces SET revision = revision + 1 WHERE id = ?', workspaceId);
+        return 'committed-core';
+      },
+    },
+    slowOwnerView: {
+      ...probe,
+      kind: 'write',
+      op: 'probe.slow-owner-view',
+      families: ['core'],
+      bindSubject: () => 'core',
+      readsOwnerOf: ({ workspaceId }) => ({ scope: 'workspace', workspaceId }),
+      receipt: { mode: 'none' },
+      answer: ANSWERS_NO_RECORD,
+      handler: ({ tx, ownerTx }) => {
+        const rev = ownerTx?.get<{ revision: number }>(
+          'SELECT revision FROM control_workspaces'
+        )?.revision;
+        const until = performance.now() + 270;
+        while (performance.now() < until) {
+          // Exceed ControlStore's 250 ms read budget inside the committed write.
+        }
+        tx.run(`UPDATE users SET display_name = ?`, `slow-${rev}`);
+        return `committed-owner-${rev}`;
+      },
+    },
   }),
 ]);
 
@@ -137,7 +211,11 @@ type Probe =
   | 'grant'
   | 'owner-change'
   | 'host-fact'
-  | 'host-reads-core';
+  | 'host-reads-core'
+  | 'slow-required-nanohost'
+  | 'failing-required-nanohost'
+  | 'slow-core-view'
+  | 'slow-owner-view';
 
 const reads: readonly Probe[] = ['without', 'host-fact', 'host-reads-core'];
 
@@ -145,17 +223,17 @@ async function targetOf(op: Probe) {
   const { dataRoot, workspaceId } = fixture;
   if (op === 'host-reads-core')
     return { dbKey: 'nanohost', dbPath: nanoHostPath(), scope: 'nanohost' };
-  return op === 'grant' || op === 'owner-change' || op === 'host-fact'
+  return op === 'grant' || op === 'owner-change' || op === 'host-fact' || op === 'slow-owner-view'
     ? { dbKey: 'core', dbPath: coreDbPath(dataRoot), scope: 'core' }
     : await workspaceTarget(dataRoot, workspaceId);
 }
 
 const nanoHostPath = () => serverStoragePath(fixture.dataRoot, 'nanohost');
 
-async function run(op: Probe): Promise<unknown> {
+async function runReply(op: Probe): Promise<StorageWorkerReply> {
   const { workspaceId } = fixture;
   const target = await targetOf(op);
-  const reply = await new Promise<StorageWorkerReply>((resolve) => {
+  return await new Promise<StorageWorkerReply>((resolve) => {
     channel.port1.once('message', resolve);
     channel.port1.postMessage({
       id: 1,
@@ -165,6 +243,10 @@ async function run(op: Probe): Promise<unknown> {
       payload: { workspaceId },
     });
   });
+}
+
+async function run(op: Probe): Promise<unknown> {
+  const reply = await runReply(op);
   return reply.ok ? reply.value : { refused: true };
 }
 
@@ -245,4 +327,44 @@ it('refuses, and reports no missing fact, when the NanoHost store was emptied', 
   mkdirSync(dirname(nanoHostPath()), { recursive: true });
   writeFileSync(nanoHostPath(), '');
   expect(await run('host-fact')).toEqual({ refused: true });
+});
+
+it('keeps a committed write answer when a required NanoHost, Core, or owner read view ends over budget, while still surfacing pre-run and operation errors', async () => {
+  mkdirSync(dirname(nanoHostPath()), { recursive: true });
+  const store = new Database(nanoHostPath());
+  store.pragma('journal_mode = WAL');
+  applyServerOwnerJournal(store, 'nanohost', () => new Database(':memory:'));
+  store.close();
+  fixture.core
+    .prepare(`INSERT INTO users (id, display_name, email) VALUES (?, 'Ada', 'ada@example.com')`)
+    .run(fixture.memberIds[0]);
+
+  const revision = () =>
+    Number(fixture.workspace.prepare('SELECT revision FROM control_workspaces').pluck().get());
+
+  // 1. Committed write inside required NanoHost + Core read views > 250 ms still returns its answer.
+  const before = revision();
+  expect(await run('slow-required-nanohost')).toBe('committed');
+  expect(revision()).toBe(before + 1);
+
+  // 2. Operation's own error inside the required NanoHost view (even > 250 ms) still surfaces and commits nothing.
+  expect(await runReply('failing-required-nanohost')).toMatchObject({
+    ok: false,
+    error: { kind: 'OperationRefusal', code: 'invalid_request' },
+  });
+  expect(revision()).toBe(before + 1);
+
+  // 3. Committed write inside Core view and owner view > 250 ms also returns its answer.
+  expect(await run('slow-core-view')).toBe('committed-core');
+  expect(revision()).toBe(before + 2);
+  expect(await run('slow-owner-view')).toBe(`committed-owner-${before + 2}`);
+
+  // 4. Pre-run failure of the required NanoHost view still fails without running the write.
+  channel.port1.close();
+  await new Promise((resolve) => channel.port2.once('close', resolve));
+  writeFileSync(nanoHostPath(), '');
+  channel = new MessageChannel();
+  wireStorageWorker(channel.port2, registry, { dataRoot: fixture.dataRoot });
+  expect(await run('slow-required-nanohost')).toEqual({ refused: true });
+  expect(revision()).toBe(before + 2);
 });

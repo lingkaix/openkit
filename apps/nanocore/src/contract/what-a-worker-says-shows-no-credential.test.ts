@@ -1,9 +1,8 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import { disposeCores, ok, walkLiveTree } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
 import {
@@ -121,10 +120,9 @@ it('reaches people, outside agents and an export without the credentials that th
     await core.call('workspace.export', { workspaceId }, administrator.session)
   );
   const exported = new Map<string, string>();
-  for (const entry of await readdir(core.dataRoot, { recursive: true, withFileTypes: true })) {
-    const path = join(entry.parentPath, entry.name);
-    if (entry.isFile() && path.includes(exportId))
-      exported.set(entry.name, await readFile(path, 'utf8'));
+  for (const entry of await walkLiveTree(core.dataRoot)) {
+    if (entry.kind === 'file' && entry.path.includes(exportId))
+      exported.set(entry.name, await readFile(entry.path, 'utf8'));
   }
   const observed = exported
     .get('turn-observations.jsonl')!

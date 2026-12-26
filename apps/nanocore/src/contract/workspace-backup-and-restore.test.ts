@@ -17,6 +17,7 @@ import {
   type Reply,
   seedTeam,
   startCore,
+  walkLiveTree,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
@@ -491,10 +492,9 @@ describe('a Workspace backup', () => {
 /** The largest file that this backup keeps on disk. */
 async function largestFile(dataRoot: string, backupId: string): Promise<string> {
   const files: { readonly path: string; readonly size: number }[] = [];
-  for (const entry of await readdir(dataRoot, { recursive: true, withFileTypes: true })) {
-    const path = join(entry.parentPath, entry.name);
-    if (entry.isFile() && path.includes(backupId))
-      files.push({ path, size: (await stat(path)).size });
+  for (const entry of await walkLiveTree(dataRoot)) {
+    if (entry.kind === 'file' && entry.path.includes(backupId))
+      files.push({ path: entry.path, size: (await stat(entry.path)).size });
   }
   const largest = files.sort((left, right) => right.size - left.size)[0];
   if (!largest) throw new Error('The Data Root names no file of this backup.');

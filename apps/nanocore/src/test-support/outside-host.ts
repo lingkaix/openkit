@@ -408,10 +408,25 @@ async function configureHost(
 export async function enrollHost(
   core: Core,
   administrator: Person,
-  lifetimeMs = 86_400_000
+  lifetimeMs = 86_400_000,
+  hostId?: string
 ): Promise<void> {
+  const configuredHostId =
+    hostId ??
+    (
+      JSON.parse(await readFile(join(core.dataRoot, 'config', 'server.jsonc'), 'utf8')) as {
+        nanohost?: { identityId?: string };
+      }
+    ).nanohost?.identityId ??
+    'stand-in-host';
   const expiresAt = new Date(Date.now() + lifetimeMs).toISOString();
-  ok(await core.call('nanohost.enroll', { targetSlot: 'A', expiresAt }, administrator.session));
+  ok(
+    await core.call(
+      'nanohost.enroll',
+      { hostId: configuredHostId, targetSlot: 'A', expiresAt },
+      administrator.session
+    )
+  );
 }
 
 /**

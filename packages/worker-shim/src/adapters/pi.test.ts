@@ -246,17 +246,67 @@ afterEach(async () => {
     await session.exited;
   }
   for (const child of spawnControl.children.splice(0)) {
-    if (child.exitCode !== null || child.signalCode !== null || typeof child.pid !== 'number') {
-      continue;
-    }
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, 2_000);
-      child.once('exit', () => {
-        clearTimeout(timer);
-        resolve();
+    const reportedPid = /^([1-9]\d*)\n/u.exec(child.custodyReport)?.[1];
+    const hostPid = reportedPid ? Number(reportedPid) : null;
+    if (child.exitCode === null && child.signalCode === null && typeof child.pid === 'number') {
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          clearTimeout(escalateTimer);
+          clearTimeout(hardTimer);
+          resolve();
+        };
+        const escalateTimer = setTimeout(() => {
+          // A synthetic exit event can detach the custody reader; close fd 4 and kill the host directly before SIGKILLing the reaper.
+          const custody = child.stdio[4] as Duplex | null | undefined;
+          custody?.destroy();
+          if (hostPid !== null) {
+            try {
+              process.kill(-hostPid, 'SIGKILL');
+            } catch {
+              // Process group already exited.
+            }
+            try {
+              process.kill(hostPid, 'SIGKILL');
+            } catch {
+              // Host already exited.
+            }
+          }
+          child.kill('SIGKILL');
+        }, 500);
+        const hardTimer = setTimeout(finish, 2_000);
+        child.once('exit', finish);
+        // Ask the binding subreaper to SIGKILL and reap its supervised host before exiting.
+        child.kill(hostPid !== null ? 'SIGUSR2' : 'SIGKILL');
       });
-      child.kill('SIGKILL');
-    });
+    }
+    if (hostPid !== null) {
+      const isGone = () => {
+        try {
+          process.kill(hostPid, 0);
+          return false;
+        } catch (error) {
+          if (error instanceof Error && 'code' in error && error.code === 'ESRCH') return true;
+          throw error;
+        }
+      };
+      const deadline = Date.now() + 2_000;
+      while (!isGone() && Date.now() < deadline) {
+        try {
+          process.kill(-hostPid, 'SIGKILL');
+        } catch {
+          // Already exited.
+        }
+        try {
+          process.kill(hostPid, 'SIGKILL');
+        } catch {
+          // Already exited.
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      if (!isGone()) {
+        throw new Error(`Supervised Pi host process ${hostPid} remained alive after test cleanup.`);
+      }
+    }
   }
   for (const stop of stops.splice(0).reverse()) await stop();
   spawnCalls.length = 0;

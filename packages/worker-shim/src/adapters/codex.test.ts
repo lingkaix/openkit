@@ -2827,8 +2827,8 @@ Authorization = "Bearer retained-capability-auth"
     expect(countRollouts(await walk(roots.state))).toBe(0);
   });
 
-  it.each(['[::1]', 'localhost'])(
-    'honors an idle then active independent IPv6 local MCP via %s',
+  it.each(['[::1]', 'localhost'] as const)(
+    'honors an idle then active independent local MCP via %s',
     async (hostname) => {
       const temporary = await tempRoots();
       const roots = { ...temporary, work: await realpath(temporary.work) };
@@ -2836,8 +2836,8 @@ Authorization = "Bearer retained-capability-auth"
       const inference = await responsesServer();
       const gateway = await mcpServer();
       const local = await mcpServer({
-        port: gateway.port,
-        host: '::1',
+        port: hostname === '[::1]' ? gateway.port : 0,
+        host: hostname === '[::1]' ? '::1' : 'localhost',
         credential: 'local-mcp-auth',
       });
       const seed = await testAdapter.openSession(
@@ -2852,7 +2852,7 @@ Authorization = "Bearer retained-capability-auth"
       await expect(seed.close()).resolves.toBeUndefined();
       // The effective project layer replaces a stale home Gateway identity with an ordinary local MCP.
       const authored = `[projects.${JSON.stringify(roots.work)}]\ntrust_level = "trusted"\n[mcp_servers.alpha]\nurl = "http://127.0.0.1:${gateway.port}/capabilities/mcp/alpha"\n`;
-      const project = `[mcp_servers.alpha]\nurl = "http://${hostname}:${gateway.port}/capabilities/mcp/alpha"\n[mcp_servers.alpha.http_headers]\nAuthorization = "Bearer local-mcp-auth"\n`;
+      const project = `[mcp_servers.alpha]\nurl = "http://${hostname}:${local.port}/capabilities/mcp/alpha"\n[mcp_servers.alpha.http_headers]\nAuthorization = "Bearer local-mcp-auth"\n`;
       const homeConfig = hostname === 'localhost' ? project : authored;
       await writeFile(join(roots.state, 'config.toml'), homeConfig);
       if (hostname !== 'localhost') {

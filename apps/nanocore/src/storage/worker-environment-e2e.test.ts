@@ -71,7 +71,13 @@ async function configureTestHost(dataRoot: string): Promise<{ port: number; slot
 
 async function enrollTestHost(core: Core, administrator: Person): Promise<void> {
   const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
-  ok(await core.call('nanohost.enroll', { targetSlot: 'A', expiresAt }, administrator.session));
+  ok(
+    await core.call(
+      'nanohost.enroll',
+      { hostId: 'stand-in-host', targetSlot: 'A', expiresAt },
+      administrator.session
+    )
+  );
 }
 
 describe('off-Main worker-environment operations', () => {

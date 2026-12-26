@@ -581,7 +581,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       readinessController = registerNanoHostTransportReadinessRoute({
         app,
         dataRoot,
-        nativeStorage,
+        nativeStorage: nativeStorage.value,
         ...(nanoHostConfig ? { nanoHostConfig } : {}),
         sessionAuthority,
       });

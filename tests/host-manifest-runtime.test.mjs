@@ -280,7 +280,7 @@ for (const [label, rendezvousUrl] of [
     assert.match(sshLog, /systemctl stop openkit-nanohost\.service/u);
     assert.match(curlLog, /\/api\/app\/operations\/nanohost\.decommission/u);
     assert.match(curlLog, /--request POST/u);
-    assert.match(curlLog, /--data \{\}/u);
+    assert.match(curlLog, /--data \{"hostId":"identity-test"\}/u);
     assert.doesNotMatch(`${result.stdout}${result.stderr}`, new RegExp(testAdminToken, 'u'));
   });
 }

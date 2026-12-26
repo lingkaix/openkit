@@ -261,23 +261,91 @@ test('the format of the Workspace repository supply has its family', () => {
   );
 });
 
-test('each file and heading that a family names as owner or reader exists', () => {
+const FILE_REFERENCE = /((?:[\w.-]+\/)+[\w.-]+\.(?:tsx?|rs|md|mjs|json|sql))(?:#([\w-]+))?/gu;
+
+/**
+ * Checks every file path (and optional Markdown heading) cited in one register field.
+ * Rejects brace-group shorthand and, when `requireAtLeastOne` is set, text that names no file.
+ */
+function findMissingFileReferences(
+  label,
+  text,
+  { exists = (path) => existsSync(new URL(path, root)), requireAtLeastOne = false } = {}
+) {
   const wrong = [];
+  let matched = 0;
+  for (const [reference, named, heading] of text.matchAll(FILE_REFERENCE)) {
+    matched += 1;
+    const path = named
+      .replace(/^C\//u, 'apps/nanocore/src/')
+      .replace(/^API\//u, 'packages/app-api-schemas/src/')
+      .replace(/^P\//u, 'packages/protocol/')
+      .replace(/^\.\.\//u, 'docs/');
+    if (!exists(path) || (heading && !anchorsOf(path).includes(heading)))
+      wrong.push(`${label}: ${reference}`);
+  }
+  const remainder = text.replace(FILE_REFERENCE, '');
+  // A short path or brace group must not pass unchecked.
+  for (const [rest] of remainder.matchAll(
+    /\b(?:C|API|P)\/\S*|\b(?:apps|packages|tests|docs)\/\S*\{[^\s}]*\}\S*/gu
+  ))
+    wrong.push(`${label}: write ${rest} as one path for each file`);
+  if (requireAtLeastOne && matched === 0 && wrong.length === 0)
+    wrong.push(`${label}: names no file path (${text})`);
+  return wrong;
+}
+
+test('each file and heading that a family names as owner or reader exists', () => {
+  const wrong = [
+    ...findMissingFileReferences('register.owner', register.owner, { requireAtLeastOne: true }),
+    ...findMissingFileReferences(
+      'nanoHostPhysicalAddress.owner',
+      register.nanoHostPhysicalAddress.owner,
+      { requireAtLeastOne: true }
+    ),
+  ];
   for (const { family, predecessorOwner, readerBoundary } of families) {
-    const text = `${predecessorOwner}\n${readerBoundary}`;
-    const file = /((?:[\w.-]+\/)+[\w.-]+\.(?:tsx?|rs|md|mjs|json|sql))(?:#([\w-]+))?/gu;
-    for (const [reference, named, heading] of text.matchAll(file)) {
-      const path = named
-        .replace(/^C\//u, 'apps/nanocore/src/')
-        .replace(/^API\//u, 'packages/app-api-schemas/src/')
-        .replace(/^P\//u, 'packages/protocol/')
-        .replace(/^\.\.\//u, 'docs/');
-      if (!existsSync(new URL(path, root)) || (heading && !anchorsOf(path).includes(heading)))
-        wrong.push(`${family}: ${reference}`);
-    }
-    // A short path in another form, such as a group in braces, must not pass unchecked.
-    for (const [rest] of text.replace(file, '').matchAll(/\b(?:C|API|P)\/\S*/gu))
-      wrong.push(`${family}: write ${rest} as one path for each file`);
+    wrong.push(...findMissingFileReferences(family, `${predecessorOwner}\n${readerBoundary}`));
   }
   assert.deepEqual(wrong, []);
+});
+
+test('each fixture or test file that the register names exists', () => {
+  const wrong = [
+    ...findMissingFileReferences(
+      'nanoHostPhysicalAddress',
+      register.nanoHostPhysicalAddress.fixtureSources,
+      { requireAtLeastOne: true }
+    ),
+  ];
+  for (const { family, fixtureSources } of families) {
+    wrong.push(
+      ...findMissingFileReferences(family, fixtureSources, {
+        requireAtLeastOne: !fixtureSources.startsWith('no current fixture file'),
+      })
+    );
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test('the file-reference check refuses missing files, brace shorthand, and unparsed fixture entries', () => {
+  const missing = findMissingFileReferences('Example', 'C/storage/does-not-exist.test.ts', {
+    exists: () => false,
+    requireAtLeastOne: true,
+  });
+  assert.deepEqual(missing, ['Example: C/storage/does-not-exist.test.ts']);
+
+  const grouped = findMissingFileReferences('Example', 'P/conformance/{item,event-envelope}.json', {
+    exists: () => true,
+    requireAtLeastOne: true,
+  });
+  assert.deepEqual(grouped, [
+    'Example: write P/conformance/{item,event-envelope}.json as one path for each file',
+  ]);
+
+  const unparsed = findMissingFileReferences('Example', 'apps/nanocore/src/foo.test.tx', {
+    exists: () => true,
+    requireAtLeastOne: true,
+  });
+  assert.deepEqual(unparsed, ['Example: names no file path (apps/nanocore/src/foo.test.tx)']);
 });

@@ -13,12 +13,14 @@ fixture_teardown() {
 
 # Requests authenticated NanoHost decommission without exposing its credential.
 admin_decommission() {
-  local url=$1 token=$2
+  local url=$1 token=$2 host_id=$3
   local http2_arg=
+  local payload
+  payload=$(OPENKIT_HOST_ID="$host_id" node -e 'process.stdout.write(JSON.stringify({ hostId: process.env.OPENKIT_HOST_ID }))')
   [[ "$url" == http://* ]] && http2_arg=--http2-prior-knowledge
   printf 'header = "authorization: Bearer %s"\nheader = "content-type: application/json"\n' "$token" |
     curl --config - ${http2_arg} --fail --silent --show-error --request POST \
-      --url "${url%/}/api/app/operations/nanohost.decommission" --data '{}'
+      --url "${url%/}/api/app/operations/nanohost.decommission" --data "$payload"
 }
 
 if [[ $# -eq 1 && $1 == fixture && -n ${OPENKIT_HOST_FIXTURE_ROOT:-} ]]; then
@@ -39,12 +41,13 @@ validatedOrigin=$(OPENKIT_HOST_ORIGIN="$nanoCoreUrl" node -e '
   } catch { process.exit(1); }
 ') || { printf 'NanoCore URL must be an exact HTTPS or loopback HTTP origin.\n' >&2; exit 65; }
 adminToken=${OPENKIT_HOST_SERVER_ADMIN_TOKEN:?server-admin token is required}
+identityId=${OPENKIT_HOST_NANOHOST_IDENTITY_ID:?NanoHost identity is required}
 
 stop_status=0
 decommission_status=0
 active_status=1
 ssh "$ssh_alias" /usr/bin/sudo -n /usr/bin/systemctl stop openkit-nanohost.service || stop_status=$?
-admin_decommission "$validatedOrigin" "$adminToken" >/dev/null || decommission_status=$?
+admin_decommission "$validatedOrigin" "$adminToken" "$identityId" >/dev/null || decommission_status=$?
 ssh "$ssh_alias" /usr/bin/sudo -n /usr/bin/systemctl is-active --quiet openkit-nanohost.service
 active_status=$?
 

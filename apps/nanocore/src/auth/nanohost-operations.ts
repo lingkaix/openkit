@@ -28,6 +28,7 @@ import { DeploymentAdminRequiredError } from './access-token-store.js';
 import type { Actor } from './identity.js';
 import {
   type ControlNanoHostTransportResult,
+  NANOHOST_HOST_MISMATCH_REFUSAL,
   NANOHOST_TRANSPORT_ADMIN_REFUSAL,
   nanoHostTransportAdminFacts,
 } from './nanohost-transport-codecs.js';
@@ -281,6 +282,17 @@ export function createNanoHostOperationImplementations({
     return nanoHostConfig as OpenKitNanoHostConfig & { deploymentId: string };
   }
 
+  /** Refuses before any Host storage read or write when the request names another Host. */
+  function requireConfiguredHostMatch(
+    config: Pick<OpenKitNanoHostConfig, 'identityId'>,
+    hostId: string
+  ): void {
+    if (hostId !== config.identityId) {
+      const refusal = NANOHOST_HOST_MISMATCH_REFUSAL;
+      throw new OperationError(refusal.code, refusal.message, refusal.status);
+    }
+  }
+
   /** Returns the configured sink for one named slot. */
   function configuredSink(config: OpenKitNanoHostConfig, slot: 'A' | 'B') {
     return config.credentialSlots[slot];
@@ -389,11 +401,12 @@ export function createNanoHostOperationImplementations({
   return {
     'nanohost.enroll': async (input, context) => {
       requireNanoHostServerMode();
+      const config = requireNanoHostConfig();
+      requireConfiguredHostMatch(config, input.hostId);
       if (!coreDb || !nanoHostEnrollment || nanoHostEnrollment.storage.state !== 'ready')
         return unavailableNanoHostTransportStorage();
 
       const { storage, commitEnroll } = nanoHostEnrollment;
-      const config = requireNanoHostConfig();
       const deploymentId = readDataRootDeploymentId(coreDb.dataRoot);
       if (config.deploymentId !== deploymentId)
         return failure(
@@ -543,10 +556,11 @@ export function createNanoHostOperationImplementations({
     },
 
     'nanohost.token-issue': async (input, context) => {
+      requireNanoHostServerMode();
+      const config = requireNanoHostConfig();
+      requireConfiguredHostMatch(config, input.hostId);
       const actor = context.actorRef;
       const { storage, writer } = await requireNanoHostEnvironment();
-
-      const config = requireNanoHostConfig();
 
       try {
         const actorUserId = actor.id;
@@ -732,10 +746,12 @@ export function createNanoHostOperationImplementations({
       return AbortNanoHostTransportRotationResponseSchema.parse(aborted);
     },
 
-    'nanohost.decommission': async (_input, context) => {
+    'nanohost.decommission': async (input, context) => {
+      requireNanoHostServerMode();
+      const config = requireNanoHostConfig();
+      requireConfiguredHostMatch(config, input.hostId);
       const actor = context.actorRef;
       const { storage, writer } = await requireNanoHostEnvironment();
-      const config = requireNanoHostConfig();
       if (!sessionAuthority) {
         return failure(
           'NanoHost session authority is unavailable.',
@@ -747,9 +763,9 @@ export function createNanoHostOperationImplementations({
       const admin = { ...publicOperationActor(context) };
       const beforeSubmit = context.recheckAdmission;
       await beforeSubmit?.();
-      let records: NanoHostTransportTokenRecord[];
+      let decommissioned: Awaited<ReturnType<typeof submitNanoHostTransportDecommission>>;
       try {
-        records = await submitNanoHostTransportDecommission(writer, snapshot, admin);
+        decommissioned = await submitNanoHostTransportDecommission(writer, snapshot, admin);
       } catch (error) {
         if (nanoHostTransportCommitState(error) === 'unknown') {
           try {
@@ -793,14 +809,15 @@ export function createNanoHostOperationImplementations({
         kind: 'decommission-audit',
         identityId: config.identityId,
         deploymentId: config.deploymentId,
+        decommissionedAt: decommissioned.decommissionedAt,
         actorUserId: actor.id,
-        newlyRevokedCount: records.length,
+        newlyRevokedCount: decommissioned.records.length,
         retainedTokenCount: retainedRecords.length,
         tokenLineage,
       });
       return DecommissionNanoHostResponseSchema.parse({
         identityId: config.identityId,
-        revokedTokenCount: records.length,
+        revokedTokenCount: decommissioned.records.length,
         status: 'decommissioned',
       });
     },

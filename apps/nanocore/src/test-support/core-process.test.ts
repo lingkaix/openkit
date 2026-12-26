@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -12,7 +12,9 @@ import {
   endsWhenItsCaseEnds,
   fixtureRoot,
   freePort,
+  readLiveFile,
   startCore,
+  walkLiveTree,
 } from './core-process.js';
 
 const APP_ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -520,6 +522,64 @@ it('keeps the shared OutsideHost connected and serving the next case', async () 
       const realDistinct = await freePort(new Set([realExcluded]));
       expect(realDistinct).not.toBe(realExcluded);
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('walkLiveTree and readLiveFile tolerate vanished entries (ENOENT) while failing on unreadable ones (EACCES) and missing roots', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'openkit-live-tree-'));
+    const lockedDir = join(dir, 'locked-dir');
+    const lockedFile = join(dir, 'locked.txt');
+    try {
+      const keptFile = join(dir, 'kept', 'note.txt');
+      const staging = join(dir, '.staging');
+      const vanishing = join(staging, 'backup-job');
+      await mkdir(join(dir, 'kept'), { recursive: true });
+      await writeFile(keptFile, 'present');
+      await mkdir(vanishing, { recursive: true });
+      await writeFile(join(vanishing, 'tmp.bin'), 'staging');
+
+      // Deterministically delete the staging subfolder right after its parent is listed,
+      // forcing a real OS ENOENT when descending into it.
+      let sawVanishingEnoent = false;
+      const entries = await walkLiveTree(dir, async (directory) => {
+        try {
+          const listed = await readdir(directory, { withFileTypes: true });
+          if (directory === staging) {
+            await rm(vanishing, { recursive: true, force: true });
+          }
+          return listed;
+        } catch (error) {
+          if (directory === vanishing && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+            sawVanishingEnoent = true;
+          }
+          throw error;
+        }
+      });
+      expect(sawVanishingEnoent).toBe(true);
+      expect(entries.some((entry) => entry.kind === 'file' && entry.path === keptFile)).toBe(true);
+
+      // Missing root still fails closed (ENOENT).
+      await expect(walkLiveTree(join(dir, 'does-not-exist'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+
+      // Vanished file returns null from readLiveFile; present file returns its bytes/text.
+      expect(await readLiveFile(join(dir, 'vanished.txt'))).toBeNull();
+      expect(await readLiveFile(keptFile, 'utf8')).toBe('present');
+
+      // Unreadable directory and unreadable file still fail closed (EACCES, never swallowed).
+      if (process.getuid?.() !== 0) {
+        await mkdir(lockedDir);
+        await writeFile(lockedFile, 'secret');
+        await chmod(lockedDir, 0o000);
+        await chmod(lockedFile, 0o000);
+        await expect(walkLiveTree(dir)).rejects.toMatchObject({ code: 'EACCES' });
+        await expect(readLiveFile(lockedFile)).rejects.toMatchObject({ code: 'EACCES' });
+      }
+    } finally {
+      await chmod(lockedDir, 0o700).catch(() => undefined);
+      await chmod(lockedFile, 0o600).catch(() => undefined);
       await rm(dir, { recursive: true, force: true });
     }
   });

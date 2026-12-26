@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { cp, readdir, readFile } from 'node:fs/promises';
+import { cp, readFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
@@ -8,8 +8,10 @@ import {
   copyRoot,
   disposeCores,
   ok,
+  readLiveFile,
   seedTeam,
   startCore,
+  walkLiveTree,
 } from '../../test-support/core-process.js';
 import { contentDigest } from '../../test-support/workspace-content.js';
 
@@ -24,21 +26,22 @@ async function filesWith(root: string, words: string): Promise<string[]> {
   const found: string[] = [];
   // Core also backs the server up while it runs, and moves those files.
   const workspaces = join(root, 'workspaces');
-  for (const entry of await readdir(workspaces, { recursive: true, withFileTypes: true })) {
-    const path = join(entry.parentPath, entry.name);
-    if (!entry.isFile() || /\.db(?:-|$)|\.sqlite/.test(entry.name)) continue;
-    if ((await readFile(path)).includes(words)) found.push(relative(root, path));
+  for (const entry of await walkLiveTree(workspaces)) {
+    if (entry.kind !== 'file' || /\.db(?:-|$)|\.sqlite/.test(entry.name)) continue;
+    if ((await readLiveFile(entry.path))?.includes(words)) found.push(relative(root, entry.path));
   }
   return found.sort();
 }
 
 /** The Workspace database, found by its table. */
 async function workspaceDatabase(root: string): Promise<Database.Database> {
-  for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
-    const path = join(entry.parentPath, entry.name);
-    if (!entry.isFile() || (await readFile(path)).subarray(0, 15).toString() !== 'SQLite format 3')
+  for (const entry of await walkLiveTree(root)) {
+    if (
+      entry.kind !== 'file' ||
+      (await readFile(entry.path)).subarray(0, 15).toString() !== 'SQLite format 3'
+    )
       continue;
-    const database = new Database(path);
+    const database = new Database(entry.path);
     const table = "SELECT 1 FROM sqlite_master WHERE name = 'artifact_version_heads'";
     if (database.prepare(table).get()) return database;
     database.close();

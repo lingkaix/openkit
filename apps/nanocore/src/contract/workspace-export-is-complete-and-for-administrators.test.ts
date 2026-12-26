@@ -1,7 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
@@ -10,6 +9,7 @@ import {
   type Person,
   partOfSetup,
   startCore,
+  walkLiveTree,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -62,10 +62,9 @@ const exportFor = ({ session }: Person) => core.call('workspace.export', { works
 /** Every line of every file that one export wrote, except its own description. */
 async function linesOf({ exportId }: { readonly exportId: string }): Promise<Set<string>> {
   const lines = new Set<string>();
-  for (const entry of await readdir(core.dataRoot, { recursive: true, withFileTypes: true })) {
-    const path = join(entry.parentPath, entry.name);
-    if (!entry.isFile() || !path.includes(exportId)) continue;
-    const text = await readFile(path, 'utf8');
+  for (const entry of await walkLiveTree(core.dataRoot)) {
+    if (entry.kind !== 'file' || !entry.path.includes(exportId)) continue;
+    const text = await readFile(entry.path, 'utf8');
     if (!text.includes(exportId)) for (const line of text.split('\n')) lines.add(line);
   }
   return lines;

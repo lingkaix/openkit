@@ -74,6 +74,9 @@ import * as controlClient from './control-client.js';
 import { WorkerControlClient, type WorkerControlFetch } from './control-client.js';
 import {
   createWorkerHarnessWithClock,
+  createWorkerHarnessWithControls,
+  createWorkerShimWithControls,
+  type ResidentRuntimeControls,
   runWorkerHarness,
   WorkerHarness,
   WorkerShim,
@@ -483,6 +486,7 @@ function harnessFixture(
   options: {
     adapter?: ReturnType<typeof fakeAdapter>;
     clock?: WorkerClock;
+    removeInputSlot?: ResidentRuntimeControls['removeInputSlot'];
     /** Declares generated outputs for the output materialization regression. */
     outputSlot?: boolean;
     adapterId?: string;
@@ -509,8 +513,14 @@ function harnessFixture(
     rootDirectory: privateRoot,
     sandboxRoot,
   };
-  const harness = options.clock
-    ? createWorkerHarnessWithClock(harnessOptions, options.clock)
+  const runtimeControls: ResidentRuntimeControls | undefined =
+    options.clock || options.removeInputSlot
+      ? { clock: options.clock, removeInputSlot: options.removeInputSlot }
+      : undefined;
+  const harness = runtimeControls
+    ? options.removeInputSlot
+      ? createWorkerHarnessWithControls(harnessOptions, runtimeControls)
+      : createWorkerHarnessWithClock(harnessOptions, options.clock!)
     : new WorkerHarness(harnessOptions);
   let sequence = 0;
   const send = (operation: string, body: Readonly<Record<string, unknown>>) =>
@@ -743,6 +753,7 @@ function harnessFixture(
     privateRoot,
     referencePath,
     root,
+    runtimeControls,
     sandboxRoot,
     selector,
     send,
@@ -776,15 +787,26 @@ function workerLifetimeFixture(fixture = harnessFixture(), incarnationId = 'fixt
     sandboxIncarnationId: incarnationId,
     connectionGeneration: 1,
   };
-  const shim = new WorkerShim(
-    fixture.harnessOptions,
-    incarnationId,
-    (workerId) => authorizations.get(workerId),
-    {
-      input: (id) => inputs.get(id),
-      steer: (id) => steers.get(id),
-    }
-  );
+  const shim = fixture.runtimeControls
+    ? createWorkerShimWithControls(
+        fixture.harnessOptions,
+        incarnationId,
+        (workerId) => authorizations.get(workerId),
+        {
+          input: (id) => inputs.get(id),
+          steer: (id) => steers.get(id),
+        },
+        fixture.runtimeControls
+      )
+    : new WorkerShim(
+        fixture.harnessOptions,
+        incarnationId,
+        (workerId) => authorizations.get(workerId),
+        {
+          input: (id) => inputs.get(id),
+          steer: (id) => steers.get(id),
+        }
+      );
   let revision = 0;
   const pollWork = async (
     work: Partial<Omit<WorkerShimDesiredSet, 'session' | 'revision'>>,
@@ -966,8 +988,7 @@ describe('Worker Shim keyed work', () => {
       native.finish();
       await vi.waitFor(() => expect(f.integration.finalStatuses).toHaveLength(1));
     }
-    await vi.waitFor(() => expect(existsSync(f.packagePath(worker.launchId))).toBe(false));
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(existsSync(f.packagePath(worker.launchId))).toBe(false);
     const next = f.admitInput(worker, 'first-ack-next-input');
     expect(await f.shim.keyedTurnInput(next)).toBe('accepted');
     expect(contacts).toHaveBeenCalledTimes(2);
@@ -8396,6 +8417,215 @@ describe('N4c local input cleanup proof', () => {
       });
     }
   );
+});
+
+describe('Turn handoff and input cleanup ordering', () => {
+  it('finishes Turn input cleanup before final status so an immediate next Turn is accepted and keeps its files', async () => {
+    const cleanupEntered = observation();
+    const releaseCleanup = observation();
+    let holdCleanup = true;
+    const removedPaths: string[] = [];
+    const fake = fakeAdapter({ acknowledgeInput: true, readyAtOpen: true });
+    const f = workerLifetimeFixture(
+      harnessFixture({
+        adapter: fake,
+        removeInputSlot: async (path) => {
+          removedPaths.push(path);
+          if (holdCleanup) {
+            cleanupEntered.resolve();
+            await releaseCleanup.promise;
+          }
+          await files.rm(path, { force: true, recursive: true });
+        },
+      })
+    );
+    const worker = f.admit('held-cleanup-worker');
+    await f.shim.start(worker);
+    fake.script.push({ kind: 'hold' });
+    const first = f.admitInput(worker, 'held-cleanup-first');
+    expect(await f.shim.keyedTurnInput(first)).toBe('accepted');
+    const native = f.fake.residents[0]!;
+    try {
+      native.finish();
+      await cleanupEntered.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      // Final status must wait for disposable input cleanup so Core never materializes Turn 2 into an active rm.
+      expect(f.integration.finalStatuses).toHaveLength(0);
+      holdCleanup = false;
+      releaseCleanup.resolve();
+      await vi.waitFor(() => expect(f.integration.finalStatuses).toHaveLength(1));
+      expect(existsSync(f.packagePath(worker.launchId))).toBe(false);
+      const removedBeforeNext = removedPaths.length;
+
+      // Immediately after final status is accepted, Turn 2 is materialized and sent without any extra wait.
+      const next = f.admitInput(worker, 'held-cleanup-second');
+      expect(existsSync(f.packagePath(worker.launchId))).toBe(true);
+      expect(await f.shim.keyedTurnInput(next)).toBe('accepted');
+      await vi.waitFor(() => expect(f.integration.finalStatuses).toHaveLength(2));
+      expect(removedPaths.length).toBeGreaterThan(removedBeforeNext);
+      expect(native.turns.map((turn) => turn.turnId)).toEqual([first.turnId, next.turnId]);
+      expect(native.closed).toBe(false);
+      expect(f.integration.finalStatuses.map((entry) => entry.body.status)).toEqual([
+        'completed',
+        'completed',
+      ]);
+    } finally {
+      releaseCleanup.resolve();
+      await f.shim.stop(worker.workerId);
+    }
+  });
+
+  it('accepts a next Turn arriving while post-final-status teardown finishes, and orders route clear before next bind', async () => {
+    const clearEntered = observation();
+    const releaseClear = observation();
+    let holdClear = true;
+    const fake = fakeAdapter({ acknowledgeInput: true, readyAtOpen: true });
+    const base = harnessFixture({ adapter: fake });
+    const originalClear = base.integration.client.clearTurnRouteTokens.bind(
+      base.integration.client
+    );
+    vi.spyOn(base.integration.client, 'clearTurnRouteTokens').mockImplementation(
+      async (launchId) => {
+        if (holdClear) {
+          holdClear = false;
+          clearEntered.resolve();
+          await releaseClear.promise;
+        }
+        return originalClear(launchId);
+      }
+    );
+    const f = workerLifetimeFixture(base);
+    const worker = f.admit('teardown-handoff-worker');
+    await f.shim.start(worker);
+    fake.script.push({ kind: 'hold' });
+    const first = f.admitInput(worker, 'teardown-handoff-first');
+    expect(await f.shim.keyedTurnInput(first)).toBe('accepted');
+    const native = f.fake.residents[0]!;
+    try {
+      native.finish();
+      await vi.waitFor(() => expect(f.integration.finalStatuses).toHaveLength(1));
+      await clearEntered.promise;
+      expect(existsSync(f.packagePath(worker.launchId))).toBe(false);
+
+      const next = f.admitInput(worker, 'teardown-handoff-second');
+      const nextDisposition = f.shim.keyedTurnInput(next);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      // Turn 2 must wait until Turn 1 has cleared its route tokens before binding its own.
+      expect(f.integration.boundTokens).toHaveLength(1);
+      releaseClear.resolve();
+
+      expect(await nextDisposition).toBe('accepted');
+      await vi.waitFor(() => expect(f.integration.finalStatuses).toHaveLength(2));
+      const relevant = f.integration.calls.filter(
+        (call) => call === `bind:${worker.launchId}` || call === `clear:${worker.launchId}`
+      );
+      expect(relevant).toEqual([
+        `bind:${worker.launchId}`,
+        `clear:${worker.launchId}`,
+        `bind:${worker.launchId}`,
+        `clear:${worker.launchId}`,
+      ]);
+      expect(native.turns.map((turn) => turn.turnId)).toEqual([first.turnId, next.turnId]);
+    } finally {
+      releaseClear.resolve();
+      await f.shim.stop(worker.workerId);
+    }
+  });
+
+  it('bounds a hung input cleanup, fences the session, and still sends final status', async () => {
+    const clock = controlSchedulingTime();
+    const cleanupEntered = observation();
+    const releaseHungCleanup = observation();
+    const launchId = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
+    const turnId = 'tu_00000000-0000-7284-ad4a-925c8b639663';
+    try {
+      const f = harnessFixture({
+        adapter: fakeAdapter({ readyAtOpen: true }),
+        removeInputSlot: async () => {
+          cleanupEntered.resolve();
+          await releaseHungCleanup.promise;
+        },
+      });
+      await f.open(launchId);
+      f.fake.script.push({ kind: 'hold' });
+      expect(await f.start(launchId, turnId)).toMatchObject({ disposition: 'succeeded' });
+      f.fake.residents[0]!.finish();
+      await cleanupEntered.promise;
+      expect(f.integration.finalStatuses).toHaveLength(0);
+
+      await clock.advance(LIFECYCLE_DEFAULTS.nativeStopMs);
+      expect(f.integration.finalStatuses).toMatchObject([
+        { lineage: { turnId }, body: { status: 'completed' } },
+      ]);
+      expect(await f.send('session.inspect', f.selector(launchId))).toMatchObject({
+        body: { cleanupState: 'unknown', state: 'failed' },
+      });
+      expect(await f.start(launchId, 'tu_00000000-0000-7844-bcf4-193003261f58')).toMatchObject({
+        disposition: 'refused',
+        body: { reasonCode: 'conflict' },
+      });
+      expect(
+        await f.open('launch_00000000-0000-7f6a-bdd8-7ee572509572', {
+          threadId: 'th_00000000-0000-7aec-9e8c-32361ee0a8f2',
+        })
+      ).toMatchObject({ disposition: 'refused', body: { reasonCode: 'busy' } });
+      expect(await f.send('session.close', f.selector(launchId))).toMatchObject({
+        disposition: 'refused',
+        body: { reasonCode: 'cleanup_required' },
+      });
+
+      // Late completion of the hung rm must never clear the fence.
+      releaseHungCleanup.resolve();
+      await clock.advance(0);
+      expect(await f.send('session.inspect', f.selector(launchId))).toMatchObject({
+        body: { cleanupState: 'unknown', state: 'failed' },
+      });
+    } finally {
+      releaseHungCleanup.resolve();
+      clock.restore();
+    }
+  });
+
+  it('bounds waiting on hung post-final-status teardown and still refuses a Turn beside a running one', async () => {
+    const clock = controlSchedulingTime();
+    const clearEntered = observation();
+    const releaseHungClear = observation();
+    const launchId = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
+    try {
+      const f = harnessFixture({ adapter: fakeAdapter({ readyAtOpen: true }) });
+      const originalClear = f.integration.client.clearTurnRouteTokens.bind(f.integration.client);
+      vi.spyOn(f.integration.client, 'clearTurnRouteTokens').mockImplementation(async (id) => {
+        clearEntered.resolve();
+        await releaseHungClear.promise;
+        return originalClear(id);
+      });
+      await f.open(launchId);
+      f.fake.script.push({ kind: 'hold' });
+      expect(await f.start(launchId, 'tu_00000000-0000-7e49-8268-e35715b55d0c')).toMatchObject({
+        disposition: 'succeeded',
+      });
+
+      // While Turn 1 is still running native work, a second Turn is immediately refused without waiting.
+      expect(await f.start(launchId, 'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4')).toMatchObject({
+        disposition: 'refused',
+        body: { reasonCode: 'busy', exhaustedBound: 'harnessHandle.activeTurn' },
+      });
+
+      f.fake.residents[0]!.finish();
+      await clearEntered.promise;
+      expect(f.integration.finalStatuses).toHaveLength(1);
+
+      const second = f.start(launchId, 'tu_00000000-0000-701a-ab45-3210b32e0cff');
+      await clock.advance(LIFECYCLE_DEFAULTS.nativeRequestMs);
+      expect(await second).toMatchObject({
+        disposition: 'refused',
+        body: { reasonCode: 'busy', exhaustedBound: 'harnessHandle.activeTurn' },
+      });
+    } finally {
+      releaseHungClear.resolve();
+      clock.restore();
+    }
+  });
 });
 
 describe('shared lifecycle evidence and deadlines', () => {

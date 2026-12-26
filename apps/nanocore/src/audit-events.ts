@@ -279,6 +279,13 @@ export function hasAppUpdateStartHandoff(tx: StorageReadTx, requestId: string): 
 interface AuditRecordPayload {
   readonly dbKey: string;
   readonly event: PreparedAuditEvent;
+  readonly deduplicate?:
+    | {
+        readonly action: string;
+        readonly resource: string;
+        readonly since: string;
+      }
+    | undefined;
 }
 
 /** Which audit events a page takes, newest first. */
@@ -383,6 +390,15 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
       return {
         dbKey: String(payload.dbKey),
         event: KernelAuditEventSchema.parse(payload.event) as PreparedAuditEvent,
+        ...(payload.deduplicate === undefined
+          ? {}
+          : {
+              deduplicate: {
+                action: String(payload.deduplicate.action),
+                resource: String(payload.deduplicate.resource),
+                since: String(payload.deduplicate.since),
+              },
+            }),
       };
     },
     bindSubject: (payload: AuditRecordPayload) => payload.dbKey,
@@ -392,6 +408,22 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
     answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (ctx, payload: AuditRecordPayload) => {
+      if (payload.deduplicate) {
+        // An event with a derived id (UUIDv5) stands for its own occurrence only. Earlier releases gave
+        // the event an allocated id (UUIDv7), so only such a one is found by its action and time.
+        const existing = ctx.tx.get(
+          `SELECT 1 FROM audit_events
+           WHERE audit_event_id = ?
+              OR (substr(audit_event_id, 19, 1) = '7'
+                  AND action = ? AND resource = ? AND outcome = 'succeeded' AND created_at >= ?)
+           LIMIT 1`,
+          payload.event.id,
+          payload.deduplicate.action,
+          payload.deduplicate.resource,
+          payload.deduplicate.since
+        );
+        if (existing) return null;
+      }
       appendAuditEvent(ctx.tx, payload.event);
       return null;
     },
@@ -492,11 +524,13 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
 async function recordStandalone(
   dataRoot: string,
   target: StorageDbTarget,
-  event: PreparedAuditEvent
+  event: PreparedAuditEvent,
+  deduplicate?: AuditRecordPayload['deduplicate']
 ): Promise<AuditEvent> {
   await getCoreStorageClient(dataRoot).write(target, auditStorageOperations.ops.record, {
     dbKey: target.dbKey,
     event,
+    ...(deduplicate === undefined ? {} : { deduplicate }),
   });
   return event;
 }
@@ -508,6 +542,27 @@ export async function recordServerAuditEvent(
 ): Promise<AuditEvent> {
   assertNotebookAuditScope(input.notebookAdmission, { kind: 'server' });
   return await recordStandalone(dataRoot, coreTarget(dataRoot), prepareAuditEvent(input));
+}
+
+/**
+ * Records one standalone server audit event at most once for an idempotent sign-out or retry.
+ *
+ * Skips insertion atomically inside the Core write transaction when an event with the same
+ * deterministic id exists, or a succeeded event with an allocated id of an earlier release for the
+ * same action and resource since `since`.
+ */
+export async function recordServerAuditEventOnce(
+  dataRoot: string,
+  input: AuditEventInput,
+  deduplicate: { readonly action: string; readonly resource: string; readonly since: string }
+): Promise<AuditEvent> {
+  assertNotebookAuditScope(input.notebookAdmission, { kind: 'server' });
+  return await recordStandalone(
+    dataRoot,
+    coreTarget(dataRoot),
+    prepareAuditEvent(input),
+    deduplicate
+  );
 }
 
 /** Records one standalone audit event in its Workspace database. */

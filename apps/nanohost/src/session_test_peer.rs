@@ -115,7 +115,7 @@ impl CoreProcess {
         core.start(certificates).await;
         core.call(
             "nanohost.enroll",
-            json!({"targetSlot": "A", "expiresAt": EXPIRES_AT}),
+            json!({"hostId": IDENTITY, "targetSlot": "A", "expiresAt": EXPIRES_AT}),
         )
         .await;
         core

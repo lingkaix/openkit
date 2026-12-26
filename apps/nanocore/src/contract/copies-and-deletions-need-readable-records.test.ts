@@ -10,7 +10,9 @@ import {
   disposeCores,
   ok,
   type Reply,
+  readLiveFile,
   startCore,
+  walkLiveTree,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -109,10 +111,10 @@ const remove = (core: Core, revision: number, requestId?: string) =>
 
 /** The directory that holds the files of the Workspace, found by its name. */
 async function placeOf({ dataRoot }: Core): Promise<string> {
-  const entries = await readdir(dataRoot, { recursive: true, withFileTypes: true });
+  const entries = await walkLiveTree(dataRoot);
   const places = entries
-    .filter((entry) => entry.isDirectory() && entry.name === team.workspaceId)
-    .map(({ parentPath, name }) => join(parentPath, name));
+    .filter((entry) => entry.kind === 'directory' && entry.name === team.workspaceId)
+    .map(({ path }) => path);
   const holdsContent = async (place: string) => (await filesIn(place)).length > 0;
   for (const place of places) if (await holdsContent(place)) return place;
   throw new Error('The Data Root has no directory of the Workspace.');
@@ -121,10 +123,11 @@ async function placeOf({ dataRoot }: Core): Promise<string> {
 /** The files of a directory, without the databases, which SQLite checks by itself. */
 async function filesIn(place: string): Promise<string[]> {
   const found: string[] = [];
-  for (const entry of await readdir(place, { recursive: true, withFileTypes: true })) {
-    const path = join(entry.parentPath, entry.name);
-    if (!entry.isFile() || /-(?:wal|shm|journal)$/.test(path)) continue;
-    if ((await readFile(path)).subarray(0, 15).toString() !== 'SQLite format 3') found.push(path);
+  for (const entry of await walkLiveTree(place)) {
+    const { path } = entry;
+    if (entry.kind !== 'file' || /-(?:wal|shm|journal)$/.test(path)) continue;
+    const bytes = await readLiveFile(path);
+    if (bytes && bytes.subarray(0, 15).toString() !== 'SQLite format 3') found.push(path);
   }
   return found.sort();
 }
@@ -376,9 +379,9 @@ describe('a backup of a Workspace that Core calls good', () => {
 /** Every line of every file that one export wrote, except its own description. */
 async function linesOf(core: Core, { exportId }: { readonly exportId: string }): Promise<string[]> {
   const lines = new Set<string>();
-  for (const entry of await readdir(core.dataRoot, { recursive: true, withFileTypes: true })) {
-    const path = join(entry.parentPath, entry.name);
-    if (!entry.isFile() || !path.includes(exportId)) continue;
+  for (const entry of await walkLiveTree(core.dataRoot)) {
+    const { path } = entry;
+    if (entry.kind !== 'file' || !path.includes(exportId)) continue;
     const text = await readFile(path, 'utf8');
     if (!text.includes(exportId)) for (const line of text.split('\n')) lines.add(line);
   }
@@ -485,7 +488,7 @@ async function timedExport(core: Core): Promise<{ exportId: string; took: number
 
 /** The exports that the Data Root has a directory of, whether or not somebody got them. */
 async function exportsIn({ dataRoot }: Core): Promise<string[]> {
-  const names = (await readdir(dataRoot, { recursive: true })).map((path) => basename(path));
+  const names = (await walkLiveTree(dataRoot)).map((entry) => basename(entry.path));
   return [...new Set(names.filter((name) => name.startsWith('wsexp_')))].sort();
 }
 
@@ -560,9 +563,9 @@ const DAMAGE = 'What a failing disk left behind';
 /** The files of the Data Root that hold the damage. */
 async function filesWithDamage({ dataRoot }: Core): Promise<string[]> {
   const found: string[] = [];
-  for (const entry of await readdir(dataRoot, { recursive: true, withFileTypes: true })) {
-    const path = join(entry.parentPath, entry.name);
-    if (entry.isFile() && (await readFile(path)).includes(DAMAGE)) found.push(path);
+  for (const entry of await walkLiveTree(dataRoot)) {
+    const { path } = entry;
+    if (entry.kind === 'file' && (await readLiveFile(path))?.includes(DAMAGE)) found.push(path);
   }
   return found;
 }

@@ -20,7 +20,7 @@
     "X": "pre-reset durable execution and control store owner"
   },
   "nanoHostPhysicalAddress": {
-    "owner": "apps/nanohost/src/openshell_address.rs",
+    "owner": "apps/nanohost/src/contract/openshell_address.rs",
     "scope": "One private gateway and its default provider workspace per physical Epoch. The Core-issued canonical lowercase sbxi_ UUIDv7 is the only Sandbox identity.",
     "sandboxNameV1": "nh- plus unpadded lowercase RFC 4648 base32 of the first 10 SHA-256 bytes over ASCII openkit/openshell-sandbox-name/v1, one NUL byte and all 41 ASCII bytes of the incarnation.",
     "labels": {
@@ -40,7 +40,7 @@
       "collision": "Force sbxi_019af584-1234-7abc-8123-456789abcdee to the same name as v1. Refuse both orders in overlapping scope, including a stopped predecessor. Issue zero provider calls.",
       "upgrade": "Install v0.2.0 on a fresh root. Reject prerelease locator and package-binding identities. Read the frozen v1 vector unchanged. Reject mappingVersion 2 even on another actionable row in scope. Refuse a missing label or either label from a successor. Never fall back to name lookup."
     },
-    "fixtureSources": "apps/nanohost/src/openshell_address.rs tests"
+    "fixtureSources": "apps/nanohost/src/contract/openshell_address.rs tests"
   },
   "sqliteAuthorityFamilies": [
     {
@@ -49,7 +49,7 @@
       "predecessorOwner": "L; X",
       "class": "canonical product record",
       "versionMarkerOrIdentity": "SQL schema_version 1 and record schemaVersion 1; J(workspace)",
-      "readerBoundary": "C/storage-operations/workspace.ts checks markers and exact Workspace identity before payload decoding; descriptive additions remain readable",
+      "readerBoundary": "C/storage-operations/workspace.ts checks markers and exact Workspace identity before payload decoding; descriptive additions remain readable. The separate authored `workspace.jsonc` setting `workspace.channels` allows omission or `off`. Refusal survives restore under docs/core/storage.md#backup-restore-migration-and-move.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "W/workspace-record.json is not current authority; no release-pair fixture is qualified."
     },
@@ -70,7 +70,7 @@
       "class": "canonical ordered product history",
       "versionMarkerOrIdentity": "Descriptor schema_version 1; Item/event body schemaVersion 1; closed representation tag; J(scope)",
       "readerBoundary": "C/runtime/history-records.ts checks the marker before C/storage/retained-work-items-v1.ts and C/storage/retained-work-events-v1.ts decode the body. The Item of an instruction (user-message) may keep three private members beside its public content: steerDelivery, the command that carried it, whose digest covers the text with the mark of its submission as the Worker gets it; steerDisposition, the one answer to the person; and steerReport, what the Worker reported, with the SHA-256 of the report and with isLate when it came after that answer. An Item without steerReport proves no report. A stored Knowledge maintenance outcome on a Status Item may carry optional `versionNumber`; absent means the result predates Proposal versions, never version 1.",
-      "fixtureSources": "P/conformance/{item,event-envelope}.json",
+      "fixtureSources": "P/conformance/item.json; P/conformance/event-envelope.json",
       "gapOrLimit": "JSONL logs are not current authority. Wire examples do not replace stored-body or cross-release fixtures."
     },
     {
@@ -139,7 +139,7 @@
       "predecessorOwner": "I; pre-reset multi-user Workspace owner; pre-reset remote auth credential bootstrap owner",
       "class": "canonical authority, including externally encoded authentication values",
       "versionMarkerOrIdentity": "J(core) and J(workspace) baseline for scalar/library encodings (`workspace_invitations` adds nullable unique `code_digest` and nullable `invitee_user_id` for unredeemed or revoked link rows); OpenKit access-token JSON rows require schema_version 1; current default Better Auth and Drizzle adapter dependency pins are 1.7.21 in pnpm-lock.yaml",
-      "readerBoundary": "C/auth/better-auth.ts delegates library interpretation through C/storage/schema/better-auth/index.ts. C/auth/access-token-store.ts checks the retained marker before decoding OpenKit token data; C/storage-operations/workspace.ts validates `workspace_invitations` target, code digest, and lifecycle invariants; SQL identity/scope/lifecycle validators remain closed",
+      "readerBoundary": "C/auth/better-auth.ts delegates library interpretation through C/storage/schema/better-auth/index.ts. C/auth/access-token-store.ts checks the retained marker before decoding OpenKit token data. The optional `channel` on an integration principal in `principal_ref_json` binds that Token to a Channel ID and the digest of its owner, both ends and unique binding. An absent binding gives no Channel authority; an unknown or invalid binding fails closed. C/storage-operations/workspace.ts validates `workspace_invitations` target, code digest, and lifecycle invariants; SQL identity/scope/lifecycle validators remain closed",
       "fixtureSources": "C/auth/identity.test.ts",
       "gapOrLimit": "No per-row original library writer version. Library replacement requires qualified decoding or an accepted one-way migration when continuity applies; current revocation/journal checks do not prove carry-forward."
     },
@@ -170,7 +170,7 @@
       "class": "retained evidence",
       "versionMarkerOrIdentity": "Ordinary Audit requires schema_version 1 in J(core) single `0000_baseline` (including nullable `supply_publication_json` with version 1 and nullable `delegated_by_json`); boot and Vault Audit retain their separate marker boundaries",
       "readerBoundary": "C/policy/retained-records-v1.ts checks ordinary Audit before decoding; notebook, mediated, and Supply publication v1 semantics stay closed. Containment Audit records use system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}` and action `security.containment`",
-      "fixtureSources": "C/bootstrap/audit.test.ts; C/knowledge/notebook-audit.test.ts; C/storage/supply-storage.contract.test.ts",
+      "fixtureSources": "C/bootstrap/audit.test.ts; C/policy/retained-records-v1.test.ts; C/storage/supply-storage.contract.test.ts",
       "gapOrLimit": "Ordinary Audit markers do not qualify the separate boot/Vault Audit families or a release pair."
     },
     {
@@ -301,7 +301,7 @@
       "versionMarkerOrIdentity": "J(core) current baseline; source/recipient and attempt identities",
       "readerBoundary": "C/notifications/attention.ts selects known columns, validates closed states and preserves unknown send results independently of Core outcomes",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
-      "gapOrLimit": "No independent row format marker; current restart tests do not qualify release continuity or a real send."
+      "gapOrLimit": "No independent row format marker. The pre-freeze removal retires these observations, not the underlying requests, decisions or Audit. An outstanding request can notify again."
     },
     {
       "family": "Discord bindings, pairing, disclosures and inbound receipts",
@@ -311,7 +311,7 @@
       "versionMarkerOrIdentity": "J(core) current baseline; challenge/disclosure digests, binding revision and inbound identity",
       "readerBoundary": "C/channels/discord-storage.ts reads known columns, checks the current actor, binding, exact disclosure and input identity before dispatch, and owns inbound event state and origin",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
-      "gapOrLimit": "No independent row format marker; pairing retains no credential privilege and an unknown response is not a Core decision."
+      "gapOrLimit": "No independent row format marker. Pre-freeze retirement drops pairings, open challenges, disclosures and inbound receipts without importing them as Channel authority. Users confirm new ends. Answers, attribution to the person and Audit remain."
     },
     {
       "family": "Core command receipts",
@@ -400,7 +400,7 @@
       "class": "retained attributable evidence",
       "versionMarkerOrIdentity": "J(user) single `0000_baseline` (including nullable `delegated_by_json`); required schema_version 1",
       "readerBoundary": "C/audit-events.ts and C/policy/retained-records-v1.ts check the frozen Audit marker before decoding, then User scope, optional delegatedBy (read by column name; damaged values fail closed; absent never backfilled), and notebook semantics",
-      "fixtureSources": "C/knowledge/notebook-audit.test.ts",
+      "fixtureSources": "C/policy/retained-records-v1.test.ts; C/storage/user-memory-service.test.ts; C/storage/user-memory-decision.contract.test.ts",
       "gapOrLimit": "Actual User-store reopen checks do not qualify a release pair."
     },
     {
@@ -420,7 +420,7 @@
       "class": "canonical decisions and evidence",
       "versionMarkerOrIdentity": "J(workspace) single `0000_baseline` (including nullable `supply_publication_json` with version 1 and nullable `delegated_by_json`); Audit and PermissionDecision require schema_version 1 (including atomic artifact.publish events with category artifact, resource artifact:<artifactId>, and resourceRevision equal to accepted_version_id written in acceptArtifactVersion); Vault use retains its own boundary",
       "readerBoundary": "C/policy/retained-records-v1.ts checks frozen Audit/decision records before decoding (reading delegated_by_json by column name and failing closed on damaged values without backfilling); C/audit-events.ts omits delegated_by_json when absent; C/storage/artifacts/artifact-version-records.ts writes artifact.publish in the same transaction as artifact_version_heads; C/storage/vault-native-codecs.ts retains its own validator",
-      "fixtureSources": "C/knowledge/notebook-audit.test.ts; C/storage/supply-storage.contract.test.ts; C/storage/artifact-publish-audit.contract.test.ts; C/storage/delegation-chain-pre-update.contract.test.ts",
+      "fixtureSources": "C/policy/retained-records-v1.test.ts; C/storage/retained-notebook-revisions-readback.contract.test.ts; C/storage/supply-storage.contract.test.ts; C/storage/artifact-publish-audit.contract.test.ts; C/storage/delegation-chain-pre-update.contract.test.ts",
       "gapOrLimit": "Same-format scope and coherence checks have no qualified historical reader pair. Artifact versions accepted before artifact.publish landed have no back-filled event and remain readable without one. Workspace Sync Review backing records in staged_workspace_reviews emit workspace.review.stage rather than artifact.publish (A-EVD-6)."
     },
     {
@@ -490,7 +490,7 @@
       "class": "canonical content graph",
       "versionMarkerOrIdentity": "J(workspace); revision identity and content digest",
       "readerBoundary": "C/workspace-materials.ts validates SQL-owned immutable text, graph and lineage; no common envelope",
-      "fixtureSources": "C/workspace-materials.test.ts",
+      "fixtureSources": "C/storage/workspace-materials-storage.test.ts",
       "gapOrLimit": "Revision identity is not a family format version."
     },
     {
@@ -510,7 +510,7 @@
       "class": "canonical attributable judgement on an exact target",
       "versionMarkerOrIdentity": "schemaVersion 1 per judgement",
       "readerBoundary": "packages/app-api-schemas/src/evaluation-judgement-operations.ts defines the closed kinds, targets and choices; C/evaluation/evaluation-storage.ts validates them. Owner-local readers ignore descriptive additions and writers retain existing raw history",
-      "fixtureSources": "API/evaluation.test.ts; C/material-range-corrections.test.ts",
+      "fixtureSources": "API/evaluation.test.ts; C/storage/evaluation.contract.test.ts",
       "gapOrLimit": "No independent generic judgement store or qualified release-pair fixture."
     },
     {
@@ -682,6 +682,28 @@
       "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
       "fixtureSources": "C/storage/layout-report.test.ts",
       "gapOrLimit": "Last baseline reset before v0.2.0 across `core`, `user`, and `workspace` alongside the new `services/server-knowledge` journal; NanoHost and Light App journals stay unchanged. Core refuses older prerelease Data Roots at `core.sqlite` before any write. SQL hashes remain informational; journal identity does not version every JSON payload."
+    }
+  ],
+  "channelExtension": [
+    {
+      "family": "Channel connections and bindings",
+      "predecessorLocation": "`server/extensions/channels/channels.json`",
+      "predecessorOwner": "docs/core/storage.md#server-storage-owners; docs/core/identity.md#inbound-credentials",
+      "class": "deployment-local authority retained across upgrades, excluded from backups",
+      "versionMarkerOrIdentity": "`version` 1; `set` identifies the pair of files; a fresh binding distinguishes each change of ends",
+      "readerBoundary": "The Channel extension reads connections, their owners and accounts, program key hashes, confirmed ends, state and the time since which the binding is open. An unreadable or unsupported configuration stops Channels and cannot authorize revocation. Core requires a matching integration Token.",
+      "fixtureSources": "no current fixture file: the Channel extension has no reader yet",
+      "gapOrLimit": "No reader before the extension ships. A later reader carries version 1 forward. A restore of the deployment brings back no Channels."
+    },
+    {
+      "family": "Channel sessions, inbound receipts and send outcomes",
+      "predecessorLocation": "`server/extensions/channels/messages.jsonl`",
+      "predecessorOwner": "docs/core/communication.md#common-channel-contract; docs/core/communication.md#notification-boundary",
+      "class": "retained replay and delivery evidence, excluded from backups",
+      "versionMarkerOrIdentity": "Header `version` 1 and matching `set`; connection and digest of message ID for input; session and attempt number for output",
+      "readerBoundary": "The Channel extension retains sessions and work receipts for the life of the connection. For the current session it always keeps the open send, the last status report and the last reported send number with the evidence needed to compare its outcome. It keeps other entries for seven days after their last change and while the item waits. An incomplete final line has no effect. Missing, mismatched or damaged history pauses delivery and work. Recovery preserves a lower bound on message time and does not resend waiting notices.",
+      "fixtureSources": "no current fixture file: the Channel extension has no reader yet",
+      "gapOrLimit": "No reader before the extension ships. A later reader carries version 1 forward. No raw message ID, account ID or text in this file. An uncertain send is not proof of delivery or permission to retry."
     }
   ],
   "workspaceRepositorySupply": [
