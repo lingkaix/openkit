@@ -932,6 +932,22 @@ describe('the key of a provider', () => {
   /** A Core that runs: its configuration, its Gateway and what it tells an administrator. */
   const runningCore = () => {
     const { dataRoot } = fixture;
+    writeFileSync(
+      join(dataRoot, 'config', 'gateway.jsonc'),
+      JSON.stringify({
+        schemaVersion: 1,
+        enabled: true,
+        defaultLogicalModelId: 'core',
+        logicalModels: [
+          {
+            id: 'core',
+            displayName: 'Core',
+            contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+            routes: [{ id: 'primary', providerProfileId: 'openai', providerModel: 'gpt-6-luna' }],
+          },
+        ],
+      })
+    );
     const services = {
       dataRoot,
       mode: 'server',

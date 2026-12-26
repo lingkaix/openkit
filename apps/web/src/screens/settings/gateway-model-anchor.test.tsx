@@ -101,7 +101,8 @@ describe('Gateway model anchor', () => {
 
   it('says the model is not listed and does not focus another model', async () => {
     renderGateway('/settings/gateway?model=missing');
-    expect(await screen.findByRole('status')).toHaveTextContent('That model is not listed.');
+    const message = await screen.findByText('That model is not listed.');
+    expect(screen.getAllByRole('status')).toContain(message);
     expect(document.activeElement).not.toBe(screen.getByRole('region', { name: 'Near model' }));
     expect(document.activeElement).not.toBe(screen.getByRole('region', { name: 'Far model' }));
   });
