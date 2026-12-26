@@ -268,6 +268,12 @@ const COLLECT_MS = 300_000;
 const STORAGE_ANSWER_MS = 60_000;
 /** How long the next Turn of a Thread waits for the end of the one before it. */
 const THREAD_RELEASE_MS = 20_000;
+/** Post-boot window during which a held Thread waits for the Host to finish reconnecting. */
+const POST_BOOT_HOST_GRACE_MS = 15_000;
+/** Post-disconnect window during which a held Thread waits for a brief Host reconnect. */
+const FRESH_DISCONNECT_HOST_GRACE_MS = 10_000;
+/** Maximum bounded wait for Host reconnection while claiming a held Thread. */
+const THREAD_RELEASE_HOST_RECONNECT_WAIT_MS = 10_000;
 /** How long an instruction waits for a Worker that asks for its next command about once a second. */
 const STEER_SEND_MS = 20_000;
 /** How long the whole delivery may take. The Worker itself gives its Agent runtime eight seconds. */
@@ -718,10 +724,13 @@ function nativeOutcome({ status }: BrokerWorkerFinalStatus): LifecycleOutcome {
 }
 
 /** Refuses a Turn whose Thread still holds what an earlier Worker left. */
-const threadHeld = {
-  code: 'recovery_required',
-  message: 'The Worker of an earlier Turn of this Thread did not end yet. Try again when it ended.',
-} as const;
+const THREAD_HELD_CODE = 'recovery_required' as const;
+const THREAD_HELD_HOST_DISCONNECTED_MESSAGE =
+  'The execution Host is not connected, so Core cannot confirm that the earlier Worker of this Thread ended. Wait for the Host to reconnect, or start a new Task.';
+const THREAD_HELD_STOP_UNCONFIRMED_MESSAGE =
+  'Core could not confirm that the earlier Worker of this Thread ended on the Host. Start a new Task, or ask an administrator to finish cleanup.';
+const THREAD_HELD_CLEANUP_IN_PROGRESS_MESSAGE =
+  'The earlier Worker of this Thread is still finishing cleanup. Try again in a moment, or start a new Task.';
 
 /** Marks a proved launch-permission refusal so a concurrent Core stop still records it. */
 class LaunchPermissionRefusedError extends OperationError {
@@ -1306,10 +1315,38 @@ export function createWorkerTurnRunner(deps: {
     reportedTurns.has(turnId) ||
     [...threadHolds, ...queue.map(({ turn }) => turn)].some((turn) => turn.turnId === turnId);
 
+  let runnerStartedAtMs = performance.now();
+  let lastHostReadyAtMs: number | null = hosts.readCurrentReadiness() ? performance.now() : null;
+  const unconfirmedStopSandboxes = new Set<string>();
+  function observeHostReadiness() {
+    const readiness = hosts.readCurrentReadiness();
+    if (readiness) lastHostReadyAtMs = performance.now();
+    return readiness;
+  }
+  function sandboxHoldsThread(sandbox: OpenExecutionSandboxSummary, threadId: string): boolean {
+    return (
+      sandbox.threadId === threadId ||
+      sandbox.participants.some((p) => p.threadId === threadId) ||
+      sandbox.members.some((m) => m.threadId === threadId)
+    );
+  }
+  function isSandboxUnconfirmedOnReadiness(
+    sandbox: OpenExecutionSandboxSummary,
+    readiness: NonNullable<ReturnType<typeof hosts.readCurrentReadiness>>
+  ): boolean {
+    if (sandbox.recoveryRequired || unconfirmedStopSandboxes.has(sandbox.sandboxRuntimeId)) {
+      return true;
+    }
+    return (
+      sandbox.lifecycleState === 'lost' && sandbox.originPhysicalEpoch === readiness.physicalEpoch
+    );
+  }
+
   /**
    * Claims a Turn when the one before it in its Thread gave everything back. A Turn ends for its reader
    * before that, and what is left then ends without a person: the job is still at it, or the next look at
-   * the unreleased Sandboxes. Nothing ends while the Host is away, so nobody waits for that.
+   * the unreleased Sandboxes. Right after a Core restart or fresh disconnect, wait briefly for the Host to
+   * reconnect so recovery can release the Thread automatically; when the Host stayed away longer, refuse at once.
    */
   async function claimFreeThread(
     { threadId, turnId }: AdmittedTurn,
@@ -1318,6 +1355,8 @@ export function createWorkerTurnRunner(deps: {
     const deadline = deadlineFromTimeoutMs(THREAD_RELEASE_MS);
     const othersWaiting = waitingTurns();
     turnsBeforeClaim += 1;
+    let reconnectDeadline: ReturnType<typeof deadlineFromTimeoutMs> | null = null;
+    let reconciledOnlineOnce = false;
     try {
       for (;;) {
         const before = [...threadHolds]
@@ -1329,15 +1368,63 @@ export function createWorkerTurnRunner(deps: {
         }
         const claimed = await claim(othersWaiting);
         if (claimed.status !== 'thread-held') return claimed;
-        if (!hosts.readCurrentReadiness() || remainingTimeMs(deadline) <= 0) return claimed;
+        if (remainingTimeMs(deadline) <= 0) return claimed;
+
+        const readiness = observeHostReadiness();
+        if (!readiness) {
+          const nowMs = performance.now();
+          const withinReconnectGrace =
+            nowMs - runnerStartedAtMs < POST_BOOT_HOST_GRACE_MS ||
+            (lastHostReadyAtMs !== null &&
+              nowMs - lastHostReadyAtMs < FRESH_DISCONNECT_HOST_GRACE_MS);
+          if (!withinReconnectGrace) return claimed;
+          reconnectDeadline ??= deadlineFromTimeoutMs(
+            Math.min(THREAD_RELEASE_HOST_RECONNECT_WAIT_MS, remainingTimeMs(deadline))
+          );
+          while (!observeHostReadiness()) {
+            const waitMs = Math.min(
+              SLOT_POLL_INTERVAL_MS,
+              remainingTimeMs(reconnectDeadline),
+              remainingTimeMs(deadline)
+            );
+            if (waitMs <= 0) return claimed;
+            noteStartWait(turnId, 'no_host_connected');
+            await delay(waitMs, shutdown);
+          }
+          clearActiveWaitReason(turnId, 'no_host_connected');
+          noteStartWait(turnId, 'earlier_worker_ending');
+          void triggerReconcileUnreleasedSandboxes();
+          continue;
+        }
+
+        const hasInProcessHold = [...threadHolds].some(
+          (hold) => hold.threadId === threadId && hold.turnId !== turnId
+        );
+        if (!hasInProcessHold && reconciledOnlineOnce) {
+          const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown).catch(
+            () => null
+          );
+          if (
+            openSandboxes?.some(
+              (sandbox) =>
+                sandboxHoldsThread(sandbox, threadId) &&
+                !isSandboxOwnedByActiveRun(sandbox.sandboxRuntimeId) &&
+                isSandboxUnconfirmedOnReadiness(sandbox, readiness)
+            )
+          ) {
+            return claimed;
+          }
+        }
         noteStartWait(turnId, 'earlier_worker_ending');
         void triggerReconcileUnreleasedSandboxes();
-        await delay(SLOT_POLL_INTERVAL_MS, shutdown);
+        reconciledOnlineOnce = true;
+        await delay(Math.min(SLOT_POLL_INTERVAL_MS, remainingTimeMs(deadline)), shutdown);
       }
     } catch (error) {
       clearStartWait(turnId);
       throw error;
     } finally {
+      clearActiveWaitReason(turnId, 'no_host_connected');
       clearActiveWaitReason(turnId, 'earlier_worker_ending');
       turnsBeforeClaim -= 1;
     }
@@ -1348,7 +1435,35 @@ export function createWorkerTurnRunner(deps: {
    * a Turn that stays open would hold the Thread for everybody.
    */
   async function endHeldTurn(turn: AdmittedTurn, requestId: string): Promise<OperationError> {
-    const { code, message } = threadHeld;
+    const code = THREAD_HELD_CODE;
+    let message: string;
+    const readiness = observeHostReadiness();
+    if (!readiness) {
+      message = THREAD_HELD_HOST_DISCONNECTED_MESSAGE;
+    } else {
+      const hasInProcessHold = [...threadHolds].some(
+        (hold) => hold.threadId === turn.threadId && hold.turnId !== turn.turnId
+      );
+      const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown).catch(
+        () => null
+      );
+      const matching = openSandboxes?.filter((sandbox) =>
+        sandboxHoldsThread(sandbox, turn.threadId)
+      );
+      const stopUnconfirmed = Boolean(
+        matching?.some(
+          (sandbox) =>
+            isSandboxUnconfirmedOnReadiness(sandbox, readiness) ||
+            (sandbox.lifecycleState === 'closing' &&
+              !hasInProcessHold &&
+              !isSandboxOwnedByActiveRun(sandbox.sandboxRuntimeId) &&
+              !isHeldForItsFiles(sandbox))
+        )
+      );
+      message = stopUnconfirmed
+        ? THREAD_HELD_STOP_UNCONFIRMED_MESSAGE
+        : THREAD_HELD_CLEANUP_IN_PROGRESS_MESSAGE;
+    }
     await updateWorkerAttemptOffMain(
       dataRoot,
       { kind: 'close-cancelled-queued', ...turn, terminalCause: code },
@@ -2469,8 +2584,14 @@ export function createWorkerTurnRunner(deps: {
             sandbox.sandboxRuntimeId,
             stopRequestId
           );
+          if (!stopProof && isHostReady()) {
+            unconfirmedStopSandboxes.add(sandbox.sandboxRuntimeId);
+          }
         } catch (error) {
           if (signal.aborted) throw error;
+          if (isHostReady()) {
+            unconfirmedStopSandboxes.add(sandbox.sandboxRuntimeId);
+          }
           problem ??= error;
         }
       }
@@ -2579,6 +2700,7 @@ export function createWorkerTurnRunner(deps: {
       }
     }
     loggedProblems.delete(sandboxRuntimeId);
+    unconfirmedStopSandboxes.delete(sandboxRuntimeId);
     removeLiveSandbox(sandboxRuntimeId);
     notifyPump();
     return false;
@@ -5977,6 +6099,9 @@ export function createWorkerTurnRunner(deps: {
           );
           stopProof = proofOf(deleteResult);
           if (!stopProof) {
+            if (observeHostReadiness()) {
+              unconfirmedStopSandboxes.add(incarnationId);
+            }
             throw new OperationError(
               'recovery_required',
               'Host did not return exact same-Epoch stop proof for Sandbox deletion.',
@@ -6597,6 +6722,7 @@ export function createWorkerTurnRunner(deps: {
     },
 
     releaseSandboxes() {
+      observeHostReadiness();
       // A pass that runs now can have read the Sandboxes before the change.
       void Promise.resolve(reconcileAllInFlight).then(triggerReconcileUnreleasedSandboxes);
       if (hasPendingStopWishes()) wakeStopWishWatcher(true);
@@ -6904,6 +7030,8 @@ export function createWorkerTurnRunner(deps: {
     },
 
     start() {
+      runnerStartedAtMs = performance.now();
+      observeHostReadiness();
       isRecovered = true;
       if (queue.length > 0) notifyPump();
       void triggerReconcileUnreleasedSandboxes();
