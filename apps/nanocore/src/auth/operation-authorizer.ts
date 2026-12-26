@@ -962,3 +962,13 @@ export function permitsRemoteMcp(scope: OpenKitAccessTokenScope | undefined) {
 export function currentAccessTokenActor(owner: AuthorityDataRoot, actor: Actor) {
   return readAccessTokenActor(snapshotAuthorityReader(owner), actor);
 }
+
+/** Whether a person is a present, active member of a Workspace, strictly from the loaded authority snapshot. */
+export function isWorkspaceMember(
+  owner: AuthorityDataRoot,
+  workspaceId: string,
+  userId: string
+): boolean {
+  const authority = requireAuthoritySnapshot(owner);
+  return resolveMembershipRelationFromAuthority(owner, authority, workspaceId, userId) !== null;
+}

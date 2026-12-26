@@ -302,6 +302,18 @@ export interface RuntimeConfigManager {
   ): RuntimeConfigReloadPlan;
   /** Publishes a committed Workspace creation or name edit without activating other saved inputs. */
   publishWorkspaceConfiguration(workspaceId: string, name: string): Promise<void>;
+  /**
+   * Whether no Channel may act in this Workspace now. That is also so while its settings are not
+   * loaded, and after a refusal whose storage or publication failed.
+   */
+  refusesChannels(workspaceId: string): boolean;
+  /**
+   * Refuses Channels at once, before the settings are stored. It holds until the stored choice of the
+   * Workspace is published, by an update or by a reload.
+   */
+  blockChannels(workspaceId: string): void;
+  /** Publishes the stored choice of a Workspace about Channels and no other saved edit. */
+  publishWorkspaceChannels(workspaceId: string, channels: 'on' | 'off'): Promise<void>;
   /** Installs one exact saved Workspace source catalog without applying any other authored changes. */
   publishWorkspaceSourceCatalog(
     workspaceId: string,
@@ -809,36 +821,64 @@ export function createRuntimeConfigManager(
     if (isPaused(previous) && !isPaused(next)) for (const resumed of resumeListeners) resumed();
   }
 
+  type AuthoredWorkspace = RuntimeConfigSnapshot['workspaceConfigs'][number]['config']['workspace'];
+
+  /** Installs one edited field. Saved Policy and preference edits still require an explicit reload. */
+  function publishWorkspaceField(
+    workspaceId: string,
+    isPublished: (workspace: AuthoredWorkspace) => boolean,
+    edit: Partial<Record<keyof AuthoredWorkspace, unknown>>
+  ): void {
+    WorkspaceIdSchema.parse(workspaceId);
+    const previous = findWorkspaceConfig(current, workspaceId);
+    if (previous && isPublished(previous.config.workspace)) return;
+    const diagnostics: RuntimeConfigDiagnostic[] = [];
+    const loaded =
+      previous ??
+      loadWorkspaceConfigs(requireDataRoot(options.dataRoot), diagnostics, workspaceId)[0];
+    if (!loaded) throw new Error('Committed Workspace configuration is unavailable.');
+    const config = WorkspaceConfigSchema.parse({
+      ...loaded.config,
+      workspace: { ...loaded.config.workspace, ...edit },
+    });
+    installSnapshot(
+      createRuntimeConfigSnapshot({
+        ...current,
+        dataRoot: requireDataRoot(options.dataRoot),
+        version: current.version + 1,
+        loadedAt: new Date().toISOString(),
+        workspaceConfigs: replaceWorkspaceConfigEntries(
+          current.workspaceConfigs,
+          [{ ...loaded, config }],
+          workspaceId
+        ),
+        diagnostics: [...current.diagnostics, ...diagnostics],
+      })
+    );
+  }
+
+  /** Workspaces that refuse Channels although their loaded settings do not say so yet. */
+  const channelsBlocked = new Set<string>();
+
   return {
     current: () => current,
-    publishWorkspaceConfiguration: async (workspaceId, name) => {
-      WorkspaceIdSchema.parse(workspaceId);
-      const previous = findWorkspaceConfig(current, workspaceId);
-      if (previous?.config.workspace.name === name) return;
-      const diagnostics: RuntimeConfigDiagnostic[] = [];
-      const loaded =
-        previous ??
-        loadWorkspaceConfigs(requireDataRoot(options.dataRoot), diagnostics, workspaceId)[0];
-      if (!loaded) throw new Error('Committed Workspace configuration is unavailable.');
-      // A name edit owns only that field. Saved Policy and preference edits still require explicit reload.
-      const config = WorkspaceConfigSchema.parse({
-        ...loaded.config,
-        workspace: { ...loaded.config.workspace, name },
-      });
-      installSnapshot(
-        createRuntimeConfigSnapshot({
-          ...current,
-          dataRoot: requireDataRoot(options.dataRoot),
-          version: current.version + 1,
-          loadedAt: new Date().toISOString(),
-          workspaceConfigs: replaceWorkspaceConfigEntries(
-            current.workspaceConfigs,
-            [{ ...loaded, config }],
-            workspaceId
-          ),
-          diagnostics: [...current.diagnostics, ...diagnostics],
-        })
+    publishWorkspaceConfiguration: async (workspaceId, name) =>
+      publishWorkspaceField(workspaceId, (workspace) => workspace.name === name, { name }),
+    refusesChannels: (workspaceId) => {
+      const loaded = findWorkspaceConfig(current, workspaceId);
+      return (
+        !loaded || loaded.config.workspace.channels === 'off' || channelsBlocked.has(workspaceId)
       );
+    },
+    blockChannels: (workspaceId) => {
+      channelsBlocked.add(workspaceId);
+    },
+    publishWorkspaceChannels: async (workspaceId, choice) => {
+      const channels = choice === 'off' ? choice : undefined;
+      publishWorkspaceField(workspaceId, (workspace) => workspace.channels === channels, {
+        channels,
+      });
+      channelsBlocked.delete(workspaceId);
     },
     publishWorkspaceSourceCatalog: async (workspaceId, catalog, validate) => {
       WorkspaceIdSchema.parse(workspaceId);
@@ -1107,6 +1147,7 @@ export function createRuntimeConfigManager(
         const dataRoot = requireDataRoot(options.dataRoot);
         for (;;) {
           const installedBeforeRead = current;
+          const blockedBeforeRead = [...channelsBlocked];
           const [tree, tls] = await Promise.all([
             fileWorkerReadConfigTree({ dataRoot, scope: 'all' }),
             options.checkListenerTlsChange ? stageListenerTls() : Promise.resolve(undefined),
@@ -1115,7 +1156,11 @@ export function createRuntimeConfigManager(
           // The files are read again when anything was installed while they were read; the new
           // read carries it. Every installation is one synchronous step, so an installation that
           // answers is never replaced by a tree that ended before it.
-          if (outcome !== READ_AGAIN) return outcome;
+          if (outcome === READ_AGAIN) continue;
+          // From here the files that were just read decide about these Workspaces.
+          if (outcome.status === 'applied')
+            for (const workspaceId of blockedBeforeRead) channelsBlocked.delete(workspaceId);
+          return outcome;
         }
       } catch (error) {
         return await failed(error);

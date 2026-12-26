@@ -75,6 +75,17 @@ import {
   precheckBootstrapTokenInTx,
 } from './bootstrap-ensure-native.js';
 import { isCanonicalUserActiveInTx, lookupCanonicalUserInTx } from './canonical-user-records.js';
+import {
+  type ChannelTokenGrant,
+  ChannelTokenGrantSchema,
+  type ChannelTokenSettlement,
+  ChannelTokenSettlementSchema,
+  type ChannelTokensQuery,
+  ChannelTokensQuerySchema,
+  grantChannelTokenInTx,
+  listChannelTokensInTx,
+  settleChannelTokensInTx,
+} from './channel-token-tx.js';
 import type { Actor } from './identity.js';
 import {
   applyControlAccessTokenLifecycleInTx,
@@ -1176,6 +1187,62 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
         verifiedOwnerWorkspaceIds: payload.verifiedOwnerWorkspaceIds,
         serverPolicy: payload.serverPolicy,
       }),
+  },
+
+  channelTokensRead: {
+    kind: 'read',
+    op: 'identity.channel-token.list',
+    families: ['core'],
+    validateInput: (payload: unknown): ChannelTokensQuery =>
+      ChannelTokensQuerySchema.parse(payload),
+    bindSubject: (_payload: ChannelTokensQuery) => 'core',
+    authorize: (_ctx: StorageReadContext, _payload: ChannelTokensQuery) => ({
+      allowed: true as const,
+      grant: undefined,
+    }),
+    validateOutput: (value: unknown) => value as OpenKitAccessTokenRecord[],
+    handler: (ctx: StorageReadContext, payload: ChannelTokensQuery): OpenKitAccessTokenRecord[] =>
+      listChannelTokensInTx(ctx.tx, payload),
+  },
+
+  channelTokenGrant: {
+    kind: 'write',
+    op: 'identity.channel-token.grant',
+    families: ['core'],
+    validateInput: (payload: unknown): ChannelTokenGrant => ChannelTokenGrantSchema.parse(payload),
+    bindSubject: (_payload: ChannelTokenGrant) => 'core',
+    authorize: (_ctx: StorageReadContext, _payload: ChannelTokenGrant) => ({
+      allowed: true as const,
+      grant: undefined,
+    }),
+    validateOutput: (value: unknown) => value as OpenKitAccessTokenRecord | null,
+    answer: {
+      requested: (_ctx: StorageReadContext, { token }: ChannelTokenGrant) => token.tokenId,
+      key: (record: OpenKitAccessTokenRecord | null) => record?.tokenId ?? null,
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx: StorageWriteContext,
+      payload: ChannelTokenGrant
+    ): OpenKitAccessTokenRecord | null => grantChannelTokenInTx(ctx.tx, payload, new Date(ctx.now)),
+  },
+
+  channelTokensSettle: {
+    kind: 'write',
+    op: 'identity.channel-token.settle',
+    families: ['core'],
+    validateInput: (payload: unknown): ChannelTokenSettlement =>
+      ChannelTokenSettlementSchema.parse(payload),
+    bindSubject: (_payload: ChannelTokenSettlement) => 'core',
+    authorize: (_ctx: StorageReadContext, _payload: ChannelTokenSettlement) => ({
+      allowed: true as const,
+      grant: undefined,
+    }),
+    validateOutput: (value: unknown) => z.array(z.string()).parse(value),
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: ChannelTokenSettlement): string[] =>
+      settleChannelTokensInTx(ctx.tx, payload, new Date(ctx.now)),
   },
 
   tokenDefaultAdminSet: {

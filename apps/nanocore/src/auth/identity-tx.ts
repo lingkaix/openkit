@@ -696,12 +696,22 @@ function accessTokenLifecycleActorSuffix(actor: Actor | undefined): string {
   return ` Requested by ${actor.userId}.`;
 }
 
-function recordTokenLifecycleAuditInTx(
+/** Records who issued, ended or rotated a Token, in the transaction that does it. */
+export function recordTokenLifecycleAuditInTx(
   tx: StorageWriteTx,
-  action: 'auth.token.issue' | 'auth.token.revoke' | 'auth.token.rotate',
-  record: OpenKitAccessTokenRecord,
-  actor: Actor,
-  now: Date
+  ...[action, record, actor, now]:
+    | [
+        action: 'auth.token.issue' | 'auth.token.rotate',
+        record: OpenKitAccessTokenRecord,
+        actor: Actor,
+        now: Date,
+      ]
+    | [
+        action: 'auth.token.revoke',
+        record: Pick<OpenKitAccessTokenRecord, 'tokenId'>,
+        actor: Actor,
+        now: Date,
+      ]
 ): void {
   const actorSuffix = accessTokenLifecycleActorSuffix(actor);
   let summary: string;

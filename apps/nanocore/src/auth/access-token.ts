@@ -34,6 +34,12 @@ export type ControlAccessTokenIssuerRef = z.infer<typeof ControlAccessTokenIssue
 
 const integration = { kind: z.literal('integration'), id: z.string().min(1) };
 
+/** A Channel and the digest over both of its confirmed ends. */
+export const ChannelEndsSchema = z.strictObject({
+  id: z.string().min(1),
+  ends: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
+});
+
 /** A bound Channel and an operations delegation are mutually exclusive integration principals. */
 export const ControlAccessTokenPrincipalRefSchema = z.union([
   z.strictObject({
@@ -43,10 +49,7 @@ export const ControlAccessTokenPrincipalRefSchema = z.union([
   }),
   z.strictObject({
     ...integration,
-    channel: z.strictObject({
-      id: z.string().min(1),
-      ends: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
-    }),
+    channel: ChannelEndsSchema,
     delegation: z.never().optional(),
   }),
 ]);
