@@ -34,6 +34,8 @@ The [module map](../../docs/core/module-map.md) lists the modules, their respons
 | `/v1/models`, `/v1/chat/completions`, `/v1/responses` | The OpenAI-compatible [model Gateway](src/llm/README.md), also used by Workers, internal Agents and Thread titles |
 | `/api/meta`, `/health` | Protocol version and process health, without authentication |
 
+For a Worker, `turn.read` includes [child activity](src/history/turn-child-activity.ts) from the stored observations. The storage worker counts each helper once and sends only states and observation times to the reader. The list puts running and failed helpers first. A helper whose last known state was running becomes unknown when the Worker Turn ends.
+
 People and tools use one HTTP/1.1 listener. A configured NanoHost gets a separate HTTP/2 listener at `nanohost.bind`, and only that listener serves `/api/nanohost/transport/*` and the private routes of Workers. A reverse proxy must expose only the first one.
 
 Every App response carries the policy `script-src 'self'; object-src 'none'; base-uri 'self'`, so the built Web app must not need inline scripts.

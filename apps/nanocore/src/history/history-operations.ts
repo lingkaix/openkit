@@ -108,7 +108,7 @@ function readVisibleThread(
   return row && mayReadThreadRecord(row.thread, request.caller) ? row.thread : null;
 }
 
-function readVisibleTurn(
+export function readVisibleTurn(
   tx: StorageReadTx,
   request: HistoryRequest,
   turnId: string

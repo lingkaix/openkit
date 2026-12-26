@@ -12,21 +12,17 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
-import { mayReadThreadRecord } from '../storage/storage-caller.js';
 import { type HistoryReader, readBody } from './history-events.js';
 import {
   authorizeHistoryCaller,
   type HistoryRequest,
   historyDbKey,
   parseHistoryRequest,
+  readVisibleTurn,
 } from './history-operations.js';
-import {
-  historyIntegrityError,
-  readThreadRow,
-  readTurnRow,
-  type TurnRow,
-} from './history-records.js';
+import { historyIntegrityError, readTurnRow, type TurnRow } from './history-records.js';
 import { closeTurnIntake, isEndedTurn } from './history-turns.js';
+import { type ChildActivity, readChildActivity } from './turn-child-activity.js';
 import {
   announcedContent,
   CONTENT_PART_BYTES,
@@ -322,6 +318,28 @@ export const turnObservationOperations = defineOwnerStorageOperations('History',
     validateOutput: (value: unknown) => value as ObservationIntake,
     handler: appendContent,
   },
+  childActivity: {
+    kind: 'read',
+    op: 'history.turn-observation.child-activity',
+    families: ['workspace', 'core'],
+    validateInput: (payload: unknown) => ({
+      ...parseHistoryRequest(payload),
+      turnId: parseTurnId(payload),
+    }),
+    bindSubject: ({ owner }: HistoryRequest) => historyDbKey(owner),
+    authorize: authorizeHistoryCaller,
+    validateOutput: (value: unknown) => value as ChildActivity | null,
+    handler: ({ tx }: StorageReadContext, input: HistoryRequest & { turnId: string }) => {
+      const turn = readVisibleTurn(tx, input, input.turnId);
+      if (!turn) return null;
+      return readChildActivity(
+        tx,
+        input.turnId,
+        isEndedTurn(turn.state),
+        readObservationCutoff(turn) !== null
+      );
+    },
+  },
   list: {
     kind: 'read',
     op: 'history.turn-observation.list',
@@ -335,9 +353,8 @@ export const turnObservationOperations = defineOwnerStorageOperations('History',
     authorize: authorizeHistoryCaller,
     validateOutput: (value: unknown) => value as (ObservationList & { next: number | null }) | null,
     handler: ({ tx }: StorageReadContext, { owner, caller, turnId, after }: ListInput) => {
-      const turn = readTurnRow(tx, owner, turnId);
-      const thread = turn && readThreadRow(tx, owner, turn.turn.threadId);
-      if (!thread || !mayReadThreadRecord(thread.thread, caller)) return null;
+      const turn = readVisibleTurn(tx, { owner, caller }, turnId);
+      if (!turn) return null;
       const truncation = readObservationCutoff(turn)?.summary ?? null;
       const observations: StoredTurnObservation[] = [];
       let bytes = 0;
@@ -428,4 +445,17 @@ export async function listTurnObservations(
     if (page.next === null) return { observations, truncation: page.truncation };
     after = page.next;
   }
+}
+
+/** Returns only the summary to Main, after the same visibility check as the Turn read. */
+export async function getChildActivity(
+  scope: HistoryScope,
+  turnId: string
+): Promise<ChildActivity | null> {
+  return getCoreStorageClient(scope.dataRoot).read(
+    await historyTarget(scope, 'read'),
+    turnObservationOperations.ops.childActivity,
+    { owner: scope.owner, caller: scope.caller, turnId },
+    { signal: scope.signal }
+  );
 }

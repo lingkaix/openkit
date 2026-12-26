@@ -11,6 +11,7 @@ import { OperationError } from '../operation-error.js';
 import { projectProductTurn } from '../turns/turn-error-presentation.js';
 import { listEvidenceBundles, listRuntimeEvidence } from './evidence-bundle-reads.js';
 import { submitTurnFeedback } from './feedback.js';
+import { getChildActivity } from './turn-observations.js';
 import { getTurn, type WorkspaceHistoryScope, workspaceHistory } from './work-history.js';
 
 /** What Execution knows about a Turn that History does not store. */
@@ -62,7 +63,8 @@ export function createTurnOperations(
   });
   return {
     'turn.read': async (input, context) => {
-      const found = await foundRecord(getTurn(historyOf(input.workspaceId, context), input.turnId));
+      const scope = historyOf(input.workspaceId, context);
+      const found = await foundRecord(getTurn(scope, input.turnId));
       if (found.threadId !== input.threadId)
         throw new OperationError('not_found', `Turn not found: ${input.turnId}`, 404);
       const { contextPackageDigest, prepared, startWait, resultStorage } = await readExecutionFacts(
@@ -71,8 +73,11 @@ export function createTurnOperations(
       );
       // The Turn can end after the first read. The one that belongs to the preparation is the answer.
       const turn = prepared?.turn ?? found;
+      const childActivity =
+        turn.agentId && !turn.internalExecution ? await getChildActivity(scope, turn.id) : null;
       return {
         ...projectProductTurn(turn),
+        ...(childActivity ? { childActivity } : {}),
         contextPackageDigest,
         ...(prepared ? { preparation: prepared.preparation } : {}),
         ...(startWait && !turn.completedAt && turn.status === 'pending' ? { startWait } : {}),

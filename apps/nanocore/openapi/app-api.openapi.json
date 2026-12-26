@@ -100000,6 +100000,108 @@
               }
             ]
           },
+          "childActivity": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "reporting": {
+                    "type": "string",
+                    "enum": [
+                      "unsupported",
+                      "unknown"
+                    ]
+                  }
+                },
+                "required": [
+                  "reporting"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "reporting": {
+                    "type": "string",
+                    "enum": [
+                      "complete",
+                      "partial"
+                    ]
+                  },
+                  "counts": {
+                    "type": "object",
+                    "properties": {
+                      "running": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "ended": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "failed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "unknown": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      }
+                    },
+                    "required": [
+                      "running",
+                      "ended",
+                      "failed",
+                      "unknown"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "children": {
+                    "maxItems": 32,
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "running",
+                            "ended",
+                            "failed",
+                            "unknown"
+                          ]
+                        },
+                        "firstObservedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                        },
+                        "lastObservedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                        }
+                      },
+                      "required": [
+                        "state"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "required": [
+                  "reporting",
+                  "counts",
+                  "children"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
           "startWait": {
             "type": "object",
             "properties": {
@@ -201021,5 +201123,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:28da9ad4d44894fb65676610be85cabeba0095874066e014f35230f3f09b9dd1"
+  "x-openkit-source-digest": "sha256:3408c1df1c8cf5a316143cad1d0ad54bf539b0b3167137abf7cc52ebe9078d98"
 }
