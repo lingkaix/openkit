@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import type { Channel } from './records.js';
+import { type Channel, ChannelSchema } from './records.js';
 
 type Outside = NonNullable<Channel['outside']>;
 
@@ -56,7 +56,10 @@ export class Confirmations {
         proof.code !== text
       )
         continue;
-      proof.outside = outside;
+      // Only a pair that can become the stored end may occupy the first sender's place.
+      const candidate = ChannelSchema.shape.outside.unwrap().safeParse(outside);
+      if (!candidate.success) return false;
+      proof.outside = candidate.data;
       return true;
     }
     return false;

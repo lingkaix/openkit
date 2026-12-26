@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { channelList } from './channel-list.js';
 import { Confirmations } from './confirmation.js';
 import { ChannelFiles } from './files.js';
 import { Incoming } from './incoming.js';
@@ -234,6 +235,36 @@ it('keeps a fixed decision fixed, recovering it before a send but never after on
   copy.expire(now + 300001);
   expect(copy.replies.size).toBe(0);
 });
+
+it.each(['place', 'sender'])(
+  'keeps a challenge usable after an empty %s and lists only the valid reply',
+  async (field) => {
+    const { files, incoming, confirmations, submit } = setup();
+    const waiting: Channel = { ...channel, state: 'waiting', outside: null };
+    files.configure({ ...files.configuration, channels: [waiting] });
+    const list = () =>
+      channelList(
+        files.configuration,
+        confirmations,
+        {
+          userId: waiting.owner,
+          channelStatus: () => ({ expiresAt: null, problem: null }),
+          connectionAccess: () => ({ kind: 'use' }),
+        },
+        now
+      );
+    const code = confirmations.issue(waiting, now);
+    if (!code) throw new Error('Expected incoming confirmation');
+    await incoming.receive('bot', { ...message, text: code, [field]: '' }, now);
+    expect(list().channels.map((row) => row.outside)).toEqual([null]);
+    await incoming.receive('bot', { ...message, id: 'valid-reply', text: code }, now);
+    const outside = list().channels[0]?.outside;
+    expect(outside).toEqual(channel.outside);
+    if (!outside) throw new Error('Missing valid candidate');
+    expect(confirmations.confirm(waiting, waiting.owner, outside, now)).toEqual(channel.outside);
+    expect(submit).not.toHaveBeenCalled();
+  }
+);
 
 it('does not submit a link code to an agent, even if a repeat comes after confirmation', async () => {
   const { incoming, confirmations, submit } = setup();

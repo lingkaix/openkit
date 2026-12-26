@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHANNEL_PROTOCOL_VERSION, type ChannelRequest } from '@openkit/protocol/channel';
 import { expect, it, vi } from 'vitest';
+import { channelList } from './channel-list.js';
 import { Confirmations } from './confirmation.js';
 import { ChannelFiles } from './files.js';
 import { Incoming } from './incoming.js';
@@ -118,6 +119,38 @@ it('blocks input and polling in each new session until ready for the same accoun
   await call({ method: 'next', params: poll(session) });
   expect(submit).toHaveBeenCalledOnce();
   expect(next).toHaveBeenCalledOnce();
+});
+
+it('does not count an empty account as ready or replace the account shown to the manager', async () => {
+  const { call, files, proofs, submit, next } = setup();
+  const session = randomUUID();
+  await call({ method: 'initialize', params: start(session) });
+  expect(await call({ method: 'status', params: ready(session, '') })).toMatchObject({
+    error: { code: -32602, data: { field: 'account.id' } },
+  });
+  expect(files.history.last.get('bot')?.report).toBeUndefined();
+  const list = channelList(
+    files.configuration,
+    proofs,
+    {
+      userId: initial.owner,
+      channelStatus: () => ({ expiresAt: null, problem: null }),
+      connectionAccess: () => ({ kind: 'manage', problem: null, lastRequestAt: null }),
+    },
+    now
+  );
+  expect(list.connections[0]?.account).toBe('first');
+  expect(await call({ method: 'message', params: message(session) })).toMatchObject({
+    error: { code: -32004 },
+  });
+  expect(await call({ method: 'next', params: poll(session) })).toMatchObject({
+    result: { send: null },
+  });
+  expect(submit).not.toHaveBeenCalled();
+  expect(next).not.toHaveBeenCalled();
+  expect(await call({ method: 'status', params: ready(session, 'first') })).toMatchObject({
+    result: {},
+  });
 });
 
 it('changes every binding of that connection before acknowledging a new account and survives restart', async () => {
