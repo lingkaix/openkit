@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import type { OperationInput } from '@openkit/app-api-schemas';
+import type { McpBindingMutationResponse, OperationInput } from '@openkit/app-api-schemas';
 import {
   type AgentEnvironmentPackage,
   AgentEnvironmentPackageSchema,
@@ -25,9 +25,13 @@ import {
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import {
+  MCP_PERSON_ACTION_MAX_TOOLS,
   McpHttpEndpointSchema,
+  McpPersonActionEffectSchema,
+  McpPersonActionsSchema,
   WorkspaceMcpCredentialBindingSchema,
   WorkspaceMcpHttpCredentialSinkSchema,
+  WorkspaceMcpSlotIdSchema,
   WorkspaceMcpToolNameSchema,
 } from '@openkit/config-schema/mcp-credentials';
 import {
@@ -117,6 +121,7 @@ import {
   materializeCatalogTree,
   mcpEntries,
   pluginEntries,
+  projectMcpPersonActionsSummary,
   publicSkillCandidate,
   publicSkillVersion,
   purgeWorkspaceSkillVersionSync,
@@ -376,6 +381,7 @@ const SupplyMcpBindingInputSchema = z.strictObject({
     )
     .optional(),
   enabled: z.boolean(),
+  personActions: McpPersonActionsSchema.nullable().optional(),
   schemaPolicy: z.enum(['pinned', 'tracking']),
   timeoutMs: z.number().int().positive().max(2_147_483_647),
 });
@@ -492,6 +498,7 @@ const SupplyServerMcpUpdateBindingInputSchema = z.strictObject({
   bindingRevision: revisionSchema,
   credentialBindings: z.array(ServerMcpCredentialBindingInputSchema).optional(),
   enabled: z.boolean(),
+  personActions: McpPersonActionsSchema.nullable().optional(),
   pinnedSchemaSnapshotId: z.string().min(1).nullable().optional(),
   schemaPolicy: z.enum(['pinned', 'tracking']),
   timeoutMs: z.number().int().positive().max(2_147_483_647),
@@ -683,6 +690,25 @@ const ConnectorStageResultSchema = z.strictObject({
 
 const RevisionResultSchema = z.strictObject({
   revision: revisionSchema,
+});
+
+const ServerMcpBindingResultSchema = z.strictObject({
+  revision: revisionSchema,
+  personActions: z
+    .strictObject({
+      preserved: z.boolean(),
+      tools: z
+        .array(
+          z.strictObject({
+            name: WorkspaceMcpToolNameSchema,
+            effect: McpPersonActionEffectSchema,
+          })
+        )
+        .min(1)
+        .max(MCP_PERSON_ACTION_MAX_TOOLS),
+      credentialSlots: z.array(WorkspaceMcpSlotIdSchema).max(16),
+    })
+    .optional(),
 });
 
 type PublicSkillVersion = ReturnType<typeof publicSkillVersion>;
@@ -1845,6 +1871,9 @@ function inspectSupplyAdmission(
             credentialBindings:
               payload.input.credentialBindings ?? existingBinding?.credentialBindings ?? [],
             enabled: payload.input.enabled,
+            ...(payload.input.personActions === undefined
+              ? {}
+              : { personActions: payload.input.personActions }),
             pinnedSchemaSnapshotId: existingBinding?.pinnedSchemaSnapshotId ?? null,
             revision: payload.input.bindingRevision,
             schemaPolicy: payload.input.schemaPolicy,
@@ -2076,6 +2105,9 @@ function inspectServerSupplyAdmission(
             credentialBindings:
               payload.input.credentialBindings ?? existingBinding?.credentialBindings ?? [],
             enabled: payload.input.enabled,
+            ...(payload.input.personActions === undefined
+              ? {}
+              : { personActions: payload.input.personActions }),
             pinnedSchemaSnapshotId:
               payload.input.pinnedSchemaSnapshotId !== undefined
                 ? payload.input.pinnedSchemaSnapshotId
@@ -4522,26 +4554,35 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         targets,
         check: 'mcp-binding-prewrite',
       });
-      const catalog = runSupplyCatalog('catalog.mcp-binding', () => {
+      const { catalog, downgradedWriteTools } = runSupplyCatalog('catalog.mcp-binding', () => {
         const current = loadWorkspaceResourceCatalog(dataRoot, input.workspaceId);
         const existingBinding = current.mcp.bindings.find((item) => item.entryId === input.mcpId);
-        return updateMcpBinding({
-          binding: {
-            allowedTools: input.allowedTools,
-            credentialBindings:
-              input.credentialBindings ?? existingBinding?.credentialBindings ?? [],
-            enabled: input.enabled,
-            pinnedSchemaSnapshotId: existingBinding?.pinnedSchemaSnapshotId ?? null,
-            revision: input.bindingRevision,
-            schemaPolicy: input.schemaPolicy,
-            timeoutMs: input.timeoutMs,
-          },
+        const bindingInput = {
+          allowedTools: input.allowedTools,
+          credentialBindings: input.credentialBindings ?? existingBinding?.credentialBindings ?? [],
+          enabled: input.enabled,
+          ...(input.personActions === undefined ? {} : { personActions: input.personActions }),
+          pinnedSchemaSnapshotId: existingBinding?.pinnedSchemaSnapshotId ?? null,
+          revision: input.bindingRevision,
+          schemaPolicy: input.schemaPolicy,
+          timeoutMs: input.timeoutMs,
+        };
+        const inspected = inspectMcpBindingUpdate({
+          binding: bindingInput,
+          dataRoot,
+          entryId: input.mcpId,
+          expectedRevision: input.expectedRevision,
+          owner,
+        });
+        const published = updateMcpBinding({
+          binding: bindingInput,
           dataRoot,
           entryId: input.mcpId,
           expectedRevision: input.expectedRevision,
           owner,
           publicationAuditAdmissionId: admissionAuditId,
         });
+        return { catalog: published, downgradedWriteTools: inspected.downgradedWriteTools };
       });
       const supplyPublication = buildSupplyPublicationEvidence({
         owner,
@@ -4553,6 +4594,23 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         previousCompletionByTargetKey: prepared.previousCompletionByTargetKey,
         check: 'mcp-binding-evidence',
       });
+      for (const toolName of downgradedWriteTools) {
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            ...supplyAuditFields(sender),
+            workspaceId: input.workspaceId,
+            requestId: input.requestId,
+            category: 'command',
+            action: 'mcp.person-action.effect-changed',
+            resource: `mcp:${input.mcpId}`,
+            resourceRevision: catalog.revision,
+            outcome: 'succeeded',
+            summary: `Person Action tool ${toolName} on Workspace MCP server ${input.mcpId} changed from write to read.`,
+            now: new Date(ctx.now),
+          })
+        );
+      }
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({
@@ -6480,7 +6538,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     bindSubject: () => 'core',
     authorize: (ctx: StorageReadContext, payload: ServerMcpUpdateBindingPayload) =>
       authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
-    validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
+    validateOutput: (value: unknown): McpBindingMutationResponse =>
+      ServerMcpBindingResultSchema.parse(value),
     receipt: {
       mode: 'required',
       commandName: 'administration.server-mcp-update-binding',
@@ -6514,12 +6573,10 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     answer: {
       requested: (_ctx: StorageReadContext, payload: ServerMcpUpdateBindingPayload) =>
         payload.input.mcpId,
-      key: (
-        _result: z.output<typeof RevisionResultSchema>,
-        payload: ServerMcpUpdateBindingPayload
-      ) => payload.input.mcpId,
+      key: (_result: McpBindingMutationResponse, payload: ServerMcpUpdateBindingPayload) =>
+        payload.input.mcpId,
       project: (tx: StorageReadTx, payload: ServerMcpUpdateBindingPayload) => {
-        const { revision } = projectSupplyRevisionAudit(tx, {
+        const { revision, catalog } = projectSupplyRevisionAudit(tx, {
           dataRoot: payload.dataRoot,
           owner: { kind: 'server' },
           actor: payload.sender.actor,
@@ -6533,7 +6590,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           target: { targetKind: 'mcp', targetId: payload.input.mcpId },
           check: 'server-mcp-update-binding-project',
         });
-        return { revision };
+        const binding = catalog.mcp.bindings.find((item) => item.entryId === payload.input.mcpId);
+        const personActions = projectMcpPersonActionsSummary(
+          binding?.personActions,
+          payload.input.personActions === undefined
+        );
+        return { revision, ...(personActions ? { personActions } : {}) };
       },
     },
     handler: (ctx: StorageWriteContext, payload: ServerMcpUpdateBindingPayload) => {
@@ -6556,29 +6618,38 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         targets,
         check: 'server-mcp-update-binding-prewrite',
       });
-      const result = runSupplyCatalog('server-mcp-update-binding', () => {
+      const { result, downgradedWriteTools } = runSupplyCatalog('server-mcp-update-binding', () => {
         const current = loadResourceCatalog(dataRoot, owner);
         const existingBinding = current.mcp.bindings.find((item) => item.entryId === input.mcpId);
-        return updateMcpBinding({
+        const bindingInput = {
+          allowedTools: input.allowedTools,
+          credentialBindings: input.credentialBindings ?? existingBinding?.credentialBindings ?? [],
+          enabled: input.enabled,
+          ...(input.personActions === undefined ? {} : { personActions: input.personActions }),
+          pinnedSchemaSnapshotId:
+            input.pinnedSchemaSnapshotId !== undefined
+              ? input.pinnedSchemaSnapshotId
+              : (existingBinding?.pinnedSchemaSnapshotId ?? null),
+          revision: input.bindingRevision,
+          schemaPolicy: input.schemaPolicy,
+          timeoutMs: input.timeoutMs,
+        };
+        const inspected = inspectMcpBindingUpdate({
+          binding: bindingInput,
+          dataRoot,
+          entryId: input.mcpId,
+          expectedRevision: input.expectedRevision,
+          owner,
+        });
+        const published = updateMcpBinding({
           dataRoot,
           owner,
           entryId: input.mcpId,
           expectedRevision: input.expectedRevision,
           publicationAuditAdmissionId: admissionAuditId,
-          binding: {
-            allowedTools: input.allowedTools,
-            credentialBindings:
-              input.credentialBindings ?? existingBinding?.credentialBindings ?? [],
-            enabled: input.enabled,
-            pinnedSchemaSnapshotId:
-              input.pinnedSchemaSnapshotId !== undefined
-                ? input.pinnedSchemaSnapshotId
-                : (existingBinding?.pinnedSchemaSnapshotId ?? null),
-            revision: input.bindingRevision,
-            schemaPolicy: input.schemaPolicy,
-            timeoutMs: input.timeoutMs,
-          },
+          binding: bindingInput,
         });
+        return { result: published, downgradedWriteTools: inspected.downgradedWriteTools };
       });
       const supplyPublication = buildSupplyPublicationEvidence({
         owner,
@@ -6590,6 +6661,23 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         previousCompletionByTargetKey: prepared.previousCompletionByTargetKey,
         check: 'server-mcp-update-binding-evidence',
       });
+      for (const toolName of downgradedWriteTools) {
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            ...supplyAuditFields(sender),
+            workspaceId: null,
+            requestId: input.requestId,
+            category: 'command',
+            action: 'mcp.person-action.effect-changed',
+            resource: `catalog_mcp:${input.mcpId}`,
+            resourceRevision: result.revision,
+            outcome: 'succeeded',
+            summary: `Person Action tool ${toolName} on Server MCP server ${input.mcpId} changed from write to read.`,
+            now: new Date(ctx.now),
+          })
+        );
+      }
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({

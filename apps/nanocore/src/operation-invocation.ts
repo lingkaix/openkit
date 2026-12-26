@@ -29,9 +29,7 @@ export type EntryPort = OperationInvoker;
  * Every other JSON operation in `OPERATION_DEFINITIONS` must have an owner implementation.
  */
 export const INTENTIONALLY_UNWIRED_OPERATIONS: Readonly<Partial<Record<JsonOperationId, string>>> =
-  {
-    'action.read': 'An App exports changes only, so no Action reads.',
-  };
+  {};
 
 /** Returns whether a JSON operation is on the named list of intentional omissions. */
 export function isIntentionallyUnwiredOperation(id: JsonOperationId): boolean {

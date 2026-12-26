@@ -1,3 +1,4 @@
+import { ActionMcpGrantTargetSchema } from '@openkit/config-schema/mcp-credentials';
 import { WorkerCredentialReceiptSchema } from '@openkit/config-schema/worker-credentials';
 import { VaultGrantIdSchema, VaultReferenceIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
@@ -439,7 +440,18 @@ export const VAULT_OPERATION_DEFINITIONS = {
     successStatus: 200,
     inputSchema: CreateWorkspaceVaultGrantRequestSchema.safeExtend({
       workspaceId: WorkspaceIdSchema,
-    }).strict(),
+      actionMcpTarget: ActionMcpGrantTargetSchema.optional(),
+    })
+      .strict()
+      .refine(
+        (input) =>
+          !input.actionMcpTarget ||
+          (!input.targetCapabilityId &&
+            !input.targetAgentId &&
+            !input.targetLaunchId &&
+            (input.injectionPath === undefined || input.injectionPath === 'gateway-only')),
+        'A person Action MCP grant requires gateway-only injection and cannot include Worker or legacy MCP targets.'
+      ),
     outputSchema: WorkspaceVaultGrantSchema,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
