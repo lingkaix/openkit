@@ -1,8 +1,8 @@
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { canonicalJsonText, UserInputQuestionSchema } from '@openkit/protocol';
 import { z } from 'zod';
+import type { GateRecord } from '../history/gate.js';
 import { OperationError } from '../operation-error.js';
-import type { GateRecord } from '../runtime/gate.js';
 
 /** Discord inline response. Protected replies are private and disable mentions. */
 export type DiscordReply =

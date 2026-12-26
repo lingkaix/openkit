@@ -23,6 +23,25 @@ import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
+import { contextIsExternallyInfluenced } from '../history/context-influence.js';
+import {
+  conversationAnswerId,
+  GOAL_COORDINATOR_AGENT_ID,
+  KNOWLEDGE_MANAGER_AGENT_ID,
+} from '../history/core-run-turns.js';
+import { historyDbKey } from '../history/history-operations.js';
+import type { TurnMetadata } from '../history/history-records.js';
+import type { StoredKnowledgeMaintenance } from '../history/retained-work-metadata-v1.js';
+import { MAX_PENDING_TELL_SOURCES } from '../history/retained-work-metadata-v1.js';
+import { readOpenSources, readSourcesOpenToEveryMember } from '../history/source-lineage-read.js';
+import {
+  getTurn,
+  getTurnMetadata,
+  type HistoryScope,
+  historyTarget,
+  workspaceHistory,
+} from '../history/work-history.js';
+import { recordTurn } from '../history/work-history-writes.js';
 import {
   type AssistantRefusal,
   answerWithModel,
@@ -45,42 +64,10 @@ import {
   type OperationImplementations,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import {
-  conversationAnswerId,
-  GOAL_COORDINATOR_AGENT_ID,
-  KNOWLEDGE_MANAGER_AGENT_ID,
-} from '../runtime/core-run-turns.js';
-import { historyDbKey } from '../runtime/history-operations.js';
-import type { TurnMetadata } from '../runtime/history-records.js';
-import {
-  type LearningBatchResult,
-  type LearningTurnBatchItem,
-  readConversationLearningBatch,
-  readMaintenancePriorState,
-  retryInputs,
-} from '../runtime/knowledge-learning-read.js';
-import {
-  KNOWLEDGE_MAINTENANCE,
-  knowledgeWorkOperations,
-  type MaintenanceCommand,
-  maintenanceEffectRequestId,
-} from '../runtime/knowledge-work-operations.js';
-import { readOpenSources, readSourcesOpenToEveryMember } from '../runtime/source-lineage-read.js';
-import {
-  getTurn,
-  getTurnMetadata,
-  type HistoryScope,
-  historyTarget,
-  workspaceHistory,
-} from '../runtime/work-history.js';
-import { recordTurn } from '../runtime/work-history-writes.js';
-import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
-import { contextIsExternallyInfluenced } from '../security/context-influence.js';
+import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
 import { type ContentOwner, contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
-import type { StoredKnowledgeMaintenance } from '../storage/retained-work-metadata-v1.js';
-import { MAX_PENDING_TELL_SOURCES } from '../storage/retained-work-metadata-v1.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
@@ -88,6 +75,13 @@ import {
   userNotebookStorageOperations,
   workspaceNotebookStorageOperations,
 } from '../storage-operations/knowledge.js';
+import {
+  type LearningBatchResult,
+  type LearningTurnBatchItem,
+  readConversationLearningBatch,
+  readMaintenancePriorState,
+  retryInputs,
+} from './knowledge-learning-read.js';
 import {
   agentTool,
   guidance,
@@ -103,6 +97,12 @@ import {
   pageTitle,
   receiveNotebookInfluence,
 } from './knowledge-retrieval.js';
+import {
+  KNOWLEDGE_MAINTENANCE,
+  knowledgeWorkOperations,
+  type MaintenanceCommand,
+  maintenanceEffectRequestId,
+} from './knowledge-work-operations.js';
 import { NotebookError } from './notebook.js';
 import { notebookAuthoringGuidance } from './notebook-authoring-guidance.js';
 import { withNotebookGate } from './notebook-gate.js';

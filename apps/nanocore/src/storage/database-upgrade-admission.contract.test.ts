@@ -15,11 +15,11 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { isScopeAdmitted, scopeAuthorityFailure } from '../bootstrap/readiness.js';
+import { sealDataRootBackup, verifyDataRootBackup } from '../workspace/data-root-backup.js';
+import { captureDataRoot } from '../workspace/data-root-capture.js';
+import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { sealDataRootBackup, verifyDataRootBackup } from './data-root-backup.js';
-import { captureDataRoot } from './data-root-capture.js';
-import { restoreDataRootBackup } from './data-root-restore.js';
 import { admitDataRootForBoot, verifyCoreRestoreCopy, verifyServerOwnerRestoreCopy } from './db.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import {

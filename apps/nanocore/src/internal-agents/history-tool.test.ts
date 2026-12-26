@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { knowledgeWorkItemId } from '../history/core-run-turns.js';
+import { historySearchOperations } from '../history/history-message-search.js';
+import { appendThreadMessage, openThread } from '../history/thread-commands.js';
+import { connectHistory, workspaceHistory } from '../history/work-history.js';
+import { createTurn, endTurn } from '../history/work-history-writes.js';
 import type { GivenPage, PageChange } from '../knowledge/knowledge-given.js';
-import { knowledgeWorkItemId } from '../runtime/core-run-turns.js';
-import { historySearchOperations } from '../runtime/history-message-search.js';
-import { appendThreadMessage, openThread } from '../runtime/thread-commands.js';
-import { connectHistory, workspaceHistory } from '../runtime/work-history.js';
-import { createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import {
   createWorkspaceFixture,

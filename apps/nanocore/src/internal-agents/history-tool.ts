@@ -1,6 +1,22 @@
 import type { Item, Turn } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
+import { contextIsExternallyInfluenced } from '../history/context-influence.js';
+import { knowledgeWorkItemId } from '../history/core-run-turns.js';
+import {
+  historySearchOperations,
+  type MatchedToolMessage,
+  type MessagePage,
+  redactedItemText,
+} from '../history/history-message-search.js';
+import type { FileBackedEntry } from '../history/history-records.js';
+import { readOpenSources } from '../history/source-lineage-read.js';
+import {
+  connectHistory,
+  getTurnMetadata,
+  type WorkspaceHistoryScope,
+} from '../history/work-history.js';
+import { recordTurn } from '../history/work-history-writes.js';
 import {
   eachOnce,
   type GivenKnowledge,
@@ -9,27 +25,11 @@ import {
 } from '../knowledge/knowledge-given.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
-import { knowledgeWorkItemId } from '../runtime/core-run-turns.js';
-import {
-  historySearchOperations,
-  type MatchedToolMessage,
-  type MessagePage,
-  redactedItemText,
-} from '../runtime/history-message-search.js';
-import type { FileBackedEntry } from '../runtime/history-records.js';
-import { readOpenSources } from '../runtime/source-lineage-read.js';
-import {
-  connectHistory,
-  getTurnMetadata,
-  type WorkspaceHistoryScope,
-} from '../runtime/work-history.js';
-import { recordTurn } from '../runtime/work-history-writes.js';
 import {
   MAX_SEARCH_QUERY_LENGTH,
   type ParsedSearchQuery,
   parseSearchQuery,
 } from '../search-text.js';
-import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { fileWorkerMatchHistoryItems } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';

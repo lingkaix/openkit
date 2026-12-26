@@ -1,7 +1,7 @@
 import { createAdministrationConversation } from '../administration/administration-conversation.js';
+import { workspaceHistory } from '../history/work-history.js';
 import { type AssistantTurns, createAssistantTurns } from '../internal-agents/assistant-turn.js';
 import { publicOperationActor } from '../operation-contract.js';
-import { workspaceHistory } from '../runtime/work-history.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
 

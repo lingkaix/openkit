@@ -1,17 +1,17 @@
 import type { CoreServices } from '../composition/core-module.js';
 import { authorityOf } from '../composition/history.js';
-import { admitRequest } from '../operation-admission.js';
-import {
-  createCommandIntentCheck,
-  passesCommandIntentCheck,
-} from '../pending-request-operations.js';
 import {
   type GateReadCaller,
   gateDecisionRecorded,
   getGate,
   listGates,
   workspaceIdFromTarget,
-} from '../runtime/gate.js';
+} from '../history/gate.js';
+import {
+  createCommandIntentCheck,
+  passesCommandIntentCheck,
+} from '../history/pending-request-operations.js';
+import { admitRequest } from '../operation-admission.js';
 import type { StorageDbTarget } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { type DiscordPendingView, discordView } from './discord-interaction.js';

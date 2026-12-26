@@ -7,10 +7,10 @@ import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { type AuthVariables, createAuthMiddleware } from '../auth/middleware.js';
 import { listUsageRecordsOffMain } from '../capability/gateway-storage.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn, endTurn } from '../history/work-history-writes.js';
 import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-provider.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   gateway,

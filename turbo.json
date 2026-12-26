@@ -31,7 +31,7 @@
         "$TURBO_DEFAULT$",
         "Cargo.toml",
         "Cargo.lock",
-        "$TURBO_ROOT$/apps/nanocore/src/auth/nanohost-transport-revision.json"
+        "$TURBO_ROOT$/apps/nanocore/src/hosts/nanohost-transport-revision.json"
       ],
       "outputs": ["target/debug/nanohost", "target/debug/nanohost.d"]
     },
@@ -39,7 +39,7 @@
       "dependsOn": [],
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/apps/nanocore/src/auth/nanohost-transport-revision.json"
+        "$TURBO_ROOT$/apps/nanocore/src/hosts/nanohost-transport-revision.json"
       ],
       "outputs": []
     },

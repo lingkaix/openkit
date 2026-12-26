@@ -6,9 +6,9 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
-import { readMaintenancePriorState } from '../runtime/knowledge-learning-read.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
+import { readMaintenancePriorState } from '../knowledge/knowledge-learning-read.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,

@@ -14,11 +14,6 @@ import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { recordUserAuditEvent, recordWorkspaceAuditEvent } from '../audit-events.js';
 import { resolveDelegatedBy } from '../auth/audit-attribution.js';
-import {
-  type AuthorityDataRoot,
-  evaluateProductAuthorization,
-  isCurrentServerPolicyAuthor,
-} from '../auth/operation-authorizer.js';
 import { OperationError } from '../operation-error-core.js';
 import type { UserScope, WorkspaceDb } from '../storage/db.js';
 import {
@@ -26,6 +21,11 @@ import {
   shippedPolicyApplies,
   withAdmittedPolicySnapshot,
 } from './admitted-document.js';
+import {
+  type AuthorityDataRoot,
+  evaluateProductAuthorization,
+  isCurrentServerPolicyAuthor,
+} from './operation-authorizer.js';
 import {
   type RecordProductPermissionDecisionInput,
   readPolicyStatementUseCountOffMain,

@@ -1,7 +1,4 @@
 import { sha256Hex } from '@openkit/protocol/digest';
-import type { StorageReadTx } from '../storage/core-write-operation-table.js';
-import type { GateFactPatch, StoredGateRow } from '../storage/lifecycle-bindings-history.js';
-import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
 import {
   decidedGateEffect,
   type OutcomeForAgent,
@@ -9,17 +6,20 @@ import {
   outcomeItems,
   type ShownOutcome,
   unshownParts,
-} from './gate-outcomes.js';
-import { SELECT_GATE_COLUMNS } from './gate-records.js';
-import type { HistoryReader, HistoryWriter } from './history-events.js';
-import { putItems } from './history-items.js';
+} from '../history/gate-outcomes.js';
+import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
+import type { HistoryReader, HistoryWriter } from '../history/history-events.js';
+import { putItems } from '../history/history-items.js';
 import {
   historyIntegrityError,
   readItemEntry,
   readTurnRow,
   type TurnRow,
-} from './history-records.js';
-import { isEndedTurn, itemEffects } from './history-turns.js';
+} from '../history/history-records.js';
+import { isEndedTurn, itemEffects } from '../history/history-turns.js';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
+import type { GateFactPatch, StoredGateRow } from '../storage/lifecycle-bindings-history.js';
+import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
 
 /*
  * How a Worker gets the outcome of what it asked (`A-PRT-65`, `A-PRT-67`).

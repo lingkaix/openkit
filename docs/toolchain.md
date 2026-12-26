@@ -119,7 +119,7 @@ Release K/C clearance is an engineer-owned prerequisite. For every release candi
 | Canonical JSON encoding | `packages/protocol/src/common/canonical-json.ts` | Canonicalizing serializers by name or sorted-key body |
 | Digest framing | `packages/protocol/src/digest.ts` | `createHash` fed JSON text; raw-byte hashing is not a finding |
 | Workspace access denial | `WORKSPACE_ACCESS_DENIED` in `apps/nanocore/src/operation-error.ts` | The `workspace_access_denied` literal thrown or returned |
-| Sandbox delete effect | `apps/nanocore/src/runtime/nanohost-effect-identity.ts` | `'sandbox.delete'` string literals in production TypeScript |
+| Sandbox delete effect | `apps/nanocore/src/hosts/nanohost-effect-identity.ts` | `'sandbox.delete'` string literals in production TypeScript |
 | Multi-module bridge unit | Files not listed in `bridgeFiles` of `docs/core/module-map.json` | Top-level functions, classes, methods, or factory direct-inner functions in files listed in `bridgeFiles` of `docs/core/module-map.json` |
 | Worker target codec | Review only | None |
 

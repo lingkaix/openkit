@@ -2,7 +2,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { recordUnavailableWorkerFiles } from '../runtime/workspace-snapshot-chain.js';
+import { recordWorkspaceApplyPlanInDb } from '../files/workspace-apply-plan-records.js';
+import { recordWorkspaceApplyResult } from '../files/workspace-apply-result-records.js';
+import {
+  recordWorkspaceInputSnapshot,
+  recordWorkspaceMaterializationRecord,
+} from '../files/workspace-materialization-records.js';
+import { recordWorkspaceReconciliationRecord } from '../files/workspace-reconciliation-records.js';
+import { recordUnavailableWorkerFiles } from '../files/workspace-snapshot-chain.js';
+import { recordWorkspaceSyncReview } from '../files/workspace-stage-review-records.js';
+import { executionCaptureKey } from '../runtime/execution-turn-storage-ops.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -15,20 +24,11 @@ import {
 } from '../test-support/outside-host.js';
 import { PATIENCE, released } from '../test-support/worker-files.js';
 import { getCoreStorageClient } from './core-write-entry.js';
-import { executionCaptureKey } from './execution-turn-storage-ops.js';
 import { CORE_CALLER } from './storage-caller.js';
 import {
   openCoreDbBesideCore,
   openWorkspaceDbBesideCore,
 } from './test-support/databases-beside-core.js';
-import { recordWorkspaceApplyPlanInDb } from './workspace-apply-plan-records.js';
-import { recordWorkspaceApplyResult } from './workspace-apply-result-records.js';
-import {
-  recordWorkspaceInputSnapshot,
-  recordWorkspaceMaterializationRecord,
-} from './workspace-materialization-records.js';
-import { recordWorkspaceReconciliationRecord } from './workspace-reconciliation-records.js';
-import { recordWorkspaceSyncReview } from './workspace-stage-review-records.js';
 import { workspaceTarget } from './workspace-target.js';
 
 /*

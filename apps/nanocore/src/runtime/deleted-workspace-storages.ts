@@ -1,15 +1,15 @@
 import { once } from 'node:events';
 import { setTimeout as pause } from 'node:timers/promises';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { readNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import { type CoreStorageClient, getCoreStorageClient } from '../storage/core-write-entry.js';
+import type { WorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
+import type { WorkerStorageBinding } from './worker-storage-binding-records.js';
 import {
   listStoragesOfDeletedWorkspacesOffMain,
   mutateWorkerStorageBindingOffMain,
   readWorkerStorageBindingOffMain,
-} from '../storage/worker-storage-binding-storage-ops.js';
-import { readNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
-import type { WorkerEnvironmentRuntimeEffects } from './worker-environment-runtime-effects.js';
-import type { WorkerStorageBinding } from './worker-storage-binding-records.js';
+} from './worker-storage-binding-storage-ops.js';
 
 const FIRST_PAUSE_MS = 1_000;
 const LONGEST_PAUSE_MS = 5 * 60_000;

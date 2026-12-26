@@ -5,23 +5,13 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterAll, beforeEach, expect, it } from 'vitest';
-import {
-  closeRetrievalServices,
-  RetrievalService,
-  RetrievalServiceError,
-} from '../retrieval-service.js';
-import { getTurnKnowledge, workspaceHistory } from '../runtime/work-history.js';
-import { endTurn } from '../runtime/work-history-writes.js';
+import { getTurnKnowledge, workspaceHistory } from '../history/work-history.js';
+import { endTurn } from '../history/work-history-writes.js';
 import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
 } from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import {
-  readTurnRetrievalTraces,
-  retrievalTraceRelativePath,
-  writeRetrievalTrace,
-} from '../storage/retrieval-traces.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { startPrivateTurn } from '../test-support/running-turn.js';
 import { page } from '../test-support/workspace-content.js';
@@ -33,6 +23,16 @@ import { type KnowledgeAsker, retrieveKnowledge } from './knowledge-retrieval.js
 import { searchedRanges } from './notebook-page-read.js';
 import type { NotebookPage, NotebookPages } from './notebook-pages.js';
 import { parseOkfDocument } from './okf.js';
+import {
+  closeRetrievalServices,
+  RetrievalService,
+  RetrievalServiceError,
+} from './retrieval-service.js';
+import {
+  readTurnRetrievalTraces,
+  retrievalTraceRelativePath,
+  writeRetrievalTrace,
+} from './retrieval-traces.js';
 
 /* What one retrieval promises about its answer and its record, with the real Retrieval Kernel. */
 

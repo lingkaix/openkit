@@ -3,24 +3,25 @@ import type { Item } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { workerTurnCapturePaths } from '@openkit/worker-protocol';
 import type { HostsCoreModule } from '../composition/hosts.js';
+import { collectionBound, FILES_GONE } from '../files/workspace-collection.js';
+import type { TurnEnding } from '../history/history-turns.js';
 import { type AbsoluteMonotonicDeadline, remainingTimeMs } from '../storage/core-write-time.js';
-import {
-  type CollectedWorker,
-  readSandboxCaptureStateOffMain,
-} from '../storage/execution-turn-storage-ops.js';
-import {
-  type RetainedWorkerFinalStatusReceipt,
-  readAcceptedEventDigestsOffMain,
-  readAcceptedWorkerFinalStatusOffMain,
-  readRouteCredentialDigestsOffMain,
-} from '../storage/worker-control-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   admittedPolicyDigest,
   findAgentEnvironmentPackageSnapshotOffMain,
 } from './aep-snapshot-store.js';
-import type { TurnEnding } from './history-turns.js';
+import {
+  type CollectedWorker,
+  readSandboxCaptureStateOffMain,
+} from './execution-turn-storage-ops.js';
 import type { createWorkerCheckValueReader, WorkerCheckValues } from './worker-check-values.js';
+import {
+  type RetainedWorkerFinalStatusReceipt,
+  readAcceptedEventDigestsOffMain,
+  readAcceptedWorkerFinalStatusOffMain,
+  readRouteCredentialDigestsOffMain,
+} from './worker-control-storage-ops.js';
 import {
   collectTranscript,
   discardTranscript,
@@ -39,7 +40,6 @@ import {
   lacksGatewayFeature,
   type TurnProblem,
 } from './worker-turn-end.js';
-import { collectionBound, FILES_GONE } from './workspace-collection.js';
 
 /*
  * The Turns whose Worker reported its end to an earlier Core, which was lost before it ended them.

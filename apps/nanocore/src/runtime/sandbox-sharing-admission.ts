@@ -9,17 +9,27 @@ import {
 import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
 import { resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
 import {
-  isCurrentDeploymentAdministrator,
-  readTokenFromAuthoritySnapshot,
-} from '../auth/operation-authorizer.js';
-import {
   type WorkspaceMembershipQuerySelector,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { goalTaskOperations } from '../goals/goal-task-operations.js';
+import type { ThreadAudience } from '../history/history-operations.js';
+import {
+  closedThreadsOf,
+  mayUseThread,
+  policyAuthorFacts,
+  type ThreadAccessEntry,
+  workspaceResourcePolicy,
+} from '../history/thread-access.js';
+import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
 import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
+import {
+  isCurrentDeploymentAdministrator,
+  readTokenFromAuthoritySnapshot,
+} from '../policy/operation-authorizer.js';
 import { selectHumanToolConditions, selectPolicyBindings } from '../policy/statements.js';
 import {
   currentSchedulerAdmissionWorkspaceAuthority,
@@ -29,11 +39,6 @@ import {
   turnDecisionSubject,
 } from '../policy/worker-lineage-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import {
-  type OpenExecutionSandboxSummary,
-  readSandboxTokenFenceOffMain,
-  type SandboxParticipantSummary,
-} from '../storage/execution-turn-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { allowsGrantUse } from '../vault/grant-use.js';
@@ -41,21 +46,16 @@ import type { VaultGrantRecord } from '../vault/vault-grants.js';
 import type { VaultReferenceRecord } from '../vault/vault-references.js';
 import { listVaultGrantsOffMain, listVaultReferencesOffMain } from '../vault/vault-storage.js';
 import { OPENKIT_GENERATIVE_MCP_ID, OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
-import { goalTaskOperations } from './goal-task-operations.js';
-import type { ThreadAudience } from './history-operations.js';
+import {
+  type OpenExecutionSandboxSummary,
+  readSandboxTokenFenceOffMain,
+  type SandboxParticipantSummary,
+} from './execution-turn-storage-ops.js';
 import { OPENKIT_WORK_TOOLS } from './openkit-work-supply.js';
 import {
   mayUseToolServerCredentialGrant,
   type ToolServerOperation,
 } from './team-tool-credentials.js';
-import {
-  closedThreadsOf,
-  mayUseThread,
-  policyAuthorFacts,
-  type ThreadAccessEntry,
-  workspaceResourcePolicy,
-} from './thread-access.js';
-import { getThreadAudience, workspaceHistory } from './work-history.js';
 import type { WorkerStorageTarget } from './worker-storage-binding-records.js';
 import { DISCOVERY_MCP_ID, DISCOVERY_TOOLS } from './worker-tool-discovery.js';
 

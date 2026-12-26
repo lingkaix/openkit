@@ -1,6 +1,6 @@
 import { allocateEntityId } from '@openkit/protocol';
-import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
-import { createThread, createTurn, type NewTurn } from '../runtime/work-history-writes.js';
+import type { WorkspaceHistoryScope } from '../history/work-history.js';
+import { createThread, createTurn, type NewTurn } from '../history/work-history-writes.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 

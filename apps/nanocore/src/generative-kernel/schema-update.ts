@@ -26,13 +26,13 @@ function launch(request: SnapshotRequest) {
   const options = { workerData: request };
   if (import.meta.url.endsWith('.ts')) {
     const loader = pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api')).href;
-    const entry = new URL('../storage/app-snapshot-worker.ts', import.meta.url).href;
+    const entry = new URL('./app-snapshot-worker.ts', import.meta.url).href;
     return new Worker(
       `import(${JSON.stringify(loader)}).then(({register})=>{register();return import(${JSON.stringify(entry)})})`,
       { ...options, eval: true }
     );
   }
-  return new Worker(new URL('../storage/app-snapshot-worker.js', import.meta.url), options);
+  return new Worker(new URL('./app-snapshot-worker.js', import.meta.url), options);
 }
 
 /** A busy app cannot keep a backup, or the shared database worker, busy indefinitely. */

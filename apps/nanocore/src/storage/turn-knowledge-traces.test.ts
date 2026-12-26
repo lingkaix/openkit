@@ -1,7 +1,7 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { getTurn, getTurnKnowledge, workspaceHistory } from '../runtime/work-history.js';
-import { endTurn, recordTurn } from '../runtime/work-history-writes.js';
+import { getTurn, getTurnKnowledge, workspaceHistory } from '../history/work-history.js';
+import { endTurn, recordTurn } from '../history/work-history-writes.js';
 import { startPrivateTurn } from '../test-support/running-turn.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';

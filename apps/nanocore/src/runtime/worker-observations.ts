@@ -3,8 +3,8 @@ import {
   type ObservationIntake,
   recordObservationContent,
   recordTurnObservation,
-} from './turn-observations.js';
-import type { HistoryScope } from './work-history.js';
+} from '../history/turn-observations.js';
+import type { HistoryScope } from '../history/work-history.js';
 import { createSecretCheck } from './worker-file-secrets.js';
 
 type WorkerEvent = WorkerCanonicalEventRecord['event'];
