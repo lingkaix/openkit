@@ -1,8 +1,8 @@
 //! Machine-size Sandbox capacity calculation and off-loop full-machine pressure monitoring
 //! (sprint-host Standards 3 and 5).
 //!
-//! All provisional per-Sandbox resource budgets live in one block below so the post-measurement
-//! default from `a2` updates a single owner.
+//! Per-Sandbox machine resource budgets live in one block below so capacity defaults stay
+//! anchored in a single owner.
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -13,13 +13,13 @@ use std::time::Duration;
 
 use crate::exec_core::{AttemptRuntime, EpochCancelToken, HostResourcePressure};
 
-// Provisional machine-size Sandbox budgets (sprint-host Standard 3). Update these values in one
-// place once the a2 measurement window records the measured curve.
-pub(crate) const PROVISIONAL_HOST_RESERVE_MIB: u64 = 2_048;
-pub(crate) const PROVISIONAL_SANDBOX_RAM_MIB: u64 = 1_536;
-pub(crate) const PROVISIONAL_DISK_RESERVE_MIB: u64 = 4_096;
-pub(crate) const PROVISIONAL_SANDBOX_DISK_MIB: u64 = 2_048;
-pub(crate) const PROVISIONAL_DEFAULT_SLOT_CEILING: usize = 8;
+// Measured machine-size Sandbox budgets (sprint-host Standard 3): ~310 MiB separate working
+// Sandbox RSS with ~1.65x headroom yields 512 MiB per Sandbox.
+pub(crate) const HOST_RESERVE_MIB: u64 = 2_048;
+pub(crate) const SANDBOX_RAM_MIB: u64 = 512;
+pub(crate) const DISK_RESERVE_MIB: u64 = 4_096;
+pub(crate) const SANDBOX_DISK_MIB: u64 = 2_048;
+pub(crate) const DEFAULT_SLOT_CEILING: usize = 8;
 
 /// Machine-full admission gates with hysteresis so running Sandboxes keep working while new starts
 /// wait with an explicit `host:memory` or `host:disk` reason (sprint-host Standard 5).
@@ -78,14 +78,12 @@ pub(crate) fn compute_machine_sandbox_capacity(
     free_disk_mib: u64,
 ) -> MachineSandboxCapacity {
     let object_ceiling = crate::contract::Contract::MAX_SANDBOX_SLOTS.max(1);
-    let ram_slots =
-        total_ram_mib.saturating_sub(PROVISIONAL_HOST_RESERVE_MIB) / PROVISIONAL_SANDBOX_RAM_MIB;
-    let disk_slots =
-        free_disk_mib.saturating_sub(PROVISIONAL_DISK_RESERVE_MIB) / PROVISIONAL_SANDBOX_DISK_MIB;
+    let ram_slots = total_ram_mib.saturating_sub(HOST_RESERVE_MIB) / SANDBOX_RAM_MIB;
+    let disk_slots = free_disk_mib.saturating_sub(DISK_RESERVE_MIB) / SANDBOX_DISK_MIB;
     let max_slots = usize::try_from(ram_slots.min(disk_slots))
         .unwrap_or(object_ceiling)
         .clamp(1, object_ceiling);
-    let default_slots = max_slots.clamp(1, PROVISIONAL_DEFAULT_SLOT_CEILING);
+    let default_slots = max_slots.clamp(1, DEFAULT_SLOT_CEILING);
     MachineSandboxCapacity {
         total_ram_mib,
         free_disk_mib,
@@ -270,14 +268,18 @@ mod tests {
         assert_eq!(resolve_effective_slots(None, tiny), 1);
         assert_eq!(resolve_effective_slots(Some(8), tiny), 1);
 
-        let a2_like = compute_machine_sandbox_capacity(23_552, 80_000);
-        assert_eq!(a2_like.max_slots, 14);
-        assert_eq!(a2_like.default_slots, 8);
-        assert_eq!(resolve_effective_slots(None, a2_like), 8);
-        assert_eq!(resolve_effective_slots(Some(1), a2_like), 1);
-        assert_eq!(resolve_effective_slots(Some(5), a2_like), 5);
-        assert_eq!(resolve_effective_slots(Some(12), a2_like), 12);
-        assert_eq!(resolve_effective_slots(Some(100), a2_like), 14);
+        let medium_host = compute_machine_sandbox_capacity(23_552, 80_000);
+        assert_eq!(medium_host.max_slots, 37);
+        assert_eq!(medium_host.default_slots, 8);
+        assert_eq!(resolve_effective_slots(None, medium_host), 8);
+        assert_eq!(resolve_effective_slots(Some(1), medium_host), 1);
+        assert_eq!(resolve_effective_slots(Some(5), medium_host), 5);
+        assert_eq!(resolve_effective_slots(Some(12), medium_host), 12);
+        assert_eq!(resolve_effective_slots(Some(100), medium_host), 37);
+
+        let ram_bound = compute_machine_sandbox_capacity(4_096, 80_000);
+        assert_eq!(ram_bound.max_slots, 4);
+        assert_eq!(ram_bound.default_slots, 4);
 
         let disk_bound = compute_machine_sandbox_capacity(65_536, 10_240);
         assert_eq!(disk_bound.max_slots, 3);
