@@ -418,6 +418,7 @@ it('keeps tells through a Proposal revision and gives the next person separate r
     owner.session
   );
   const held = tell('knowledge.tell', scope, 'Unclear timetable.', owner.session);
+  const correction = tell('knowledge.tell', scope, 'Revised timetable.', owner.session);
   const morning = tell(
     'knowledge.tell',
     scope,
@@ -431,15 +432,22 @@ it('keeps tells through a Proposal revision and gives the next person separate r
     member.session
   );
   try {
-    for (const send of [held, morning, evening]) expect(ok(await send()).keptReason).toBe('busy');
+    for (const send of [held, correction, morning, evening])
+      expect(ok(await send()).keptReason).toBe('busy');
     const received: string[][] = [];
+    let unavailable = true;
     provider.answer = (request) => {
       const input = JSON.stringify(request.body.messages);
-      const names = ['Unclear', 'Morning', 'Evening'].filter((name) =>
+      const names = ['Unclear', 'Revised', 'Morning', 'Evening'].filter((name) =>
         input.includes(`${name} timetable.`)
       );
       received.push(names);
-      return names.includes('Unclear') ? { text: '' } : finish;
+      if (unavailable && names.includes('Unclear')) {
+        if (names.includes('Revised')) return { text: '' };
+        unavailable = false;
+        return { status: 400, message: 'Model setting refused.' };
+      }
+      return finish;
     };
     expect(ok((await end())!).outcome).toBe('no-change');
     await expect
@@ -447,7 +455,8 @@ it('keeps tells through a Proposal revision and gives the next person separate r
       .toBe('no-change');
     expect(ok(await morning()).outcome).toBe('no-change');
     expect(ok(await held()).keptReason).toBe('busy');
-    expect(received).toEqual([['Unclear'], ['Morning'], ['Evening']]);
+    expect(ok(await correction()).keptReason).toBe('busy');
+    expect(received).toEqual([['Unclear', 'Revised'], ['Unclear'], ['Morning'], ['Evening']]);
   } finally {
     await end();
   }

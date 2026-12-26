@@ -381,7 +381,14 @@ export async function followTells(
         if (!follow.denied) {
           const latest = await readMaintenancePriorState(scope, thread.id);
           const retry = retryInputs(latest.recentFailures, 'toldSourceIds');
-          if (same.length > 1 && !skip && (retry.alone.length || retry.suspect)) continue;
+          // Retry now only if the input will change. A failed single retry can leave an
+          // earlier batch failure in the history, even during a general outage.
+          if (
+            !skip &&
+            same.length > 1 &&
+            (retry.suspect === first.id || (sources.length > 1 && retry.alone.includes(first.id)))
+          )
+            continue;
           // Leave this person's messages for a later pass without holding up the next person.
           for (const source of same) tried.add(source.id);
           continue;
