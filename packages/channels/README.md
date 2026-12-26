@@ -6,4 +6,6 @@ The two files in the deployment's Channel directory form one set. The configurat
 
 `src/channel-list.ts` projects only the caller's Channels and the connections Core permits. A waiting Channel shows only the current confirmation candidate, never a previous end. For a send-only program, the destination is the sole identity in both `place` and `sender`; only the code delivered there confirms it. A member who can use but not manage a connection sees no account, diagnostic or request time.
 
+`examples/` contains the standalone Telegram program for the four public HTTP methods and its tests against imitations of Telegram and OpenKit.
+
 Run `pnpm --filter @openkit/channels typecheck`, `pnpm --filter @openkit/channels lint`, `pnpm --filter @openkit/channels build` and `pnpm --filter @openkit/channels test` from the repository root. The shared test setup gives each test run its own temporary directory.

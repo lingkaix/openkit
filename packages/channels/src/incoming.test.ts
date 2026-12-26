@@ -155,6 +155,35 @@ it('keeps the recovery cutoff after two restarts for an input four minutes ahead
   expect([...reopened.replies.values()][0]?.text).toContain(iso(now + 300001));
 });
 
+it('answers a picture without words once per message, without starting work or losing a caption', async () => {
+  const { incoming, generation, submit, files } = setup();
+  for (const [id, text] of [
+    ['picture', ''],
+    ['blank', ' \n\t'],
+  ] as const) {
+    const image = { ...message, id, text };
+    expect(await incoming.receive('bot', image, now)).toEqual({});
+    expect(await incoming.receive('bot', { ...image, session: randomUUID() }, now)).toEqual({});
+  }
+  expect(submit).not.toHaveBeenCalled();
+  expect(generation).not.toHaveBeenCalled();
+  expect([...files.history.inputs.values()].map((input) => input.receipt.do)).toEqual([
+    'fixed',
+    'fixed',
+  ]);
+  expect([...incoming.replies.values()].map((reply) => reply.text)).toEqual([
+    'OpenKit reads only text. Send a message with words.',
+    'OpenKit reads only text. Send a message with words.',
+  ]);
+  expect(
+    await incoming.receive('bot', { ...message, id: 'picture', text: 'changed' }, now)
+  ).toMatchObject({ code: -32005 });
+  expect(
+    await incoming.receive('bot', { ...message, id: 'with-caption', text: 'Under a picture' }, now)
+  ).toEqual({});
+  expect(submit).toHaveBeenCalledOnce();
+});
+
 it('answers every oversized message from a confirmed sender, but limits strangers by place', async () => {
   const { incoming, submit } = setup();
   for (const sender of ['sender', 'stranger'])
