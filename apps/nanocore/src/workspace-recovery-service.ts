@@ -306,6 +306,7 @@ export async function finishWorkspaceRecovery(
     readonly requestId: string;
     readonly fileAdmission?: FileStorageAdmission | undefined;
     readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
+    readonly channelsBlocked?: (() => boolean) | undefined;
   }
 ): Promise<WorkspaceRecoveryReport> {
   requireAdministratorCaller(input.caller);
@@ -358,6 +359,7 @@ export async function finishWorkspaceRecovery(
                 finish: { requestId, requestedBy: known.requestedBy },
                 replaced: restore.record,
                 failedChecks: damage?.failedChecks ?? [],
+                channelsBlocked: input.channelsBlocked,
                 fileAdmission: input.fileAdmission,
                 budget,
               }));

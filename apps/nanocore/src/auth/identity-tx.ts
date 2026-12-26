@@ -383,6 +383,16 @@ export function insertOpenKitAccessTokenRecordInTx(
   return record;
 }
 
+/** Ends one active Token by its ID alone, so that a damaged row ends too. */
+export function endAccessTokenRowInTx(tx: StorageWriteTx, tokenId: string, now: Date): void {
+  tx.run(
+    `UPDATE openkit_access_tokens SET status = 'revoked', revoked_at = ?
+     WHERE token_id = ? AND status = 'active'`,
+    now.toISOString(),
+    tokenId
+  );
+}
+
 /** Revokes one OpenKit access-token rotation family immediately inside an off-Main write tx. */
 export function revokeOpenKitAccessTokenRecordInTx(
   tx: StorageWriteTx,

@@ -123,7 +123,7 @@ import type {
   FileWorkerRequest,
   FileWorkerStoredNotebook,
   FileWorkerStoredNotebookPage,
-  FileWorkerSyncWorkspaceConfigNameResult,
+  FileWorkerSyncWorkspaceConfigResult,
   RawWorkspaceConfigFiles,
 } from './file-worker-protocol.js';
 import { findUnsupportedWorkspaceRecord, workspaceLiveDir } from './fs-layout.js';
@@ -177,6 +177,11 @@ import {
   swapWorkspaceRestoreRootsSync,
   verifyPlacedWorkspaceRestore,
 } from './workspace-restore-files.js';
+import {
+  editWorkspaceSettings,
+  readWorkspaceSettings,
+  type WorkspaceSettingsEdit,
+} from './workspace-settings-file.js';
 
 const WORKER_STORAGE_ERRNO_CODES = new Set([
   'EACCES',
@@ -609,46 +614,24 @@ function readWorkspaceConfigFilesSync(input: {
 }
 
 /**
- * Projects a committed `workspace.update` rename into `config/workspace.jsonc` strictly AFTER
+ * Projects the settings that a committed `workspace.update` changed into `config/workspace.jsonc` strictly AFTER
  * SQLite commits the Workspace row and receipt (review2-primary-509540216 A1, S-5). Uses a
  * compare-and-swap check on `expectedBaseDigest` so a stale caller can never overwrite a later
- * rename or direct authored configuration edit.
+ * update or direct authored configuration edit.
  */
-function syncWorkspaceConfigNameSync(input: {
+function syncWorkspaceConfigSync(input: {
   readonly dataRoot: string;
   readonly workspaceId: string;
-  readonly name: string;
+  readonly edit: WorkspaceSettingsEdit;
   readonly expectedBaseDigest: string;
-}): FileWorkerSyncWorkspaceConfigNameResult {
+}): FileWorkerSyncWorkspaceConfigResult {
   const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
   const wsRoot = workspaceLiveDir(input.dataRoot, workspaceId);
   assertCanonicalDirectory(wsRoot);
-  const configDir = join(wsRoot, 'config');
-  assertCanonicalDirectory(configDir);
-  const configPath = join(configDir, 'workspace.jsonc');
-  const currentText = readCanonicalTextFile(configPath);
-  const currentConfig = WorkspaceConfigSchema.parse(parseJsoncObject(currentText, configPath));
-  if (sha256Hex(currentText) !== input.expectedBaseDigest) {
+  const { text } = readWorkspaceSettings(wsRoot);
+  if (sha256Hex(text) !== input.expectedBaseDigest)
     return { synced: false, reason: 'base-changed' };
-  }
-  if (currentConfig.workspace.name === input.name) {
-    return { synced: true, changed: false };
-  }
-  const updated = WorkspaceConfigSchema.parse({
-    ...currentConfig,
-    workspace: { ...currentConfig.workspace, name: input.name },
-  });
-  const nextText = `${JSON.stringify(updated, null, 2)}\n`;
-  writeCanonicalFileAtomic(
-    configPath,
-    nextText,
-    Buffer.byteLength(nextText),
-    undefined,
-    undefined,
-    'replace'
-  );
-  syncCanonicalDirectory(configDir);
-  return { synced: true, changed: true };
+  return { synced: true, changed: editWorkspaceSettings(wsRoot, input.edit) };
 }
 
 /** Makes a directory, and makes each new entry on the way to it durable. */
@@ -1858,8 +1841,8 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       }
     }
 
-    case 'sync-workspace-config-name': {
-      return syncWorkspaceConfigNameSync(request);
+    case 'sync-workspace-config': {
+      return syncWorkspaceConfigSync(request);
     }
 
     case 'remove-unused-deletion-copies': {

@@ -1,0 +1,500 @@
+// openkit-test-platform: posix
+import { chmod, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { OperationOutput } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { arrangePersonRestriction } from '../test-support/conversation-policy.js';
+import {
+  type Caller,
+  type Core,
+  copyRoot,
+  disposeCores,
+  joinWorkspace,
+  ok,
+  type Person,
+  type Reply,
+  removeMember,
+  seedTeam,
+  startCore,
+  walkLiveTree,
+} from '../test-support/core-process.js';
+import { issueToken } from '../test-support/outside-agent.js';
+import { dailyBackupIsMade } from '../test-support/outside-host.js';
+import { type OutsideProgram, startProgram } from '../test-support/outside-program.js';
+
+type Listed = OperationOutput<'channel.list'>;
+type Owner = Listed['connectionOwners'][number];
+
+const inbox = { kind: 'inbox', workspaces: null } as const;
+const place = 'room-one';
+const YEAR = 365 * 24 * 60 * 60_000;
+
+let team: Awaited<ReturnType<typeof seedTeam>>;
+beforeAll(async () => {
+  team = await seedTeam();
+}, 60_000);
+afterAll(disposeCores);
+
+/** Each case works on its own copy of the same deployment. */
+const start = async () => startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+/** The member may use the Workspace but not configure it, which a member may otherwise do. */
+const startRestricted = async () => {
+  const dataRoot = await copyRoot(team.dataRoot);
+  await arrangePersonRestriction(dataRoot, team.administrator.userId, team.member.userId, [
+    'workspace.configure',
+    'workspace.lifecycle',
+  ]);
+  return startCore({ dataRoot, mode: 'server' });
+};
+const restart = async (core: Core, between: () => Promise<void> = async () => undefined) => {
+  await core.stop();
+  await between();
+  return startCore({ dataRoot: core.dataRoot, mode: 'server' });
+};
+const list = async (core: Core, { session }: Person): Promise<Listed> =>
+  ok(await core.call('channel.list', {}, session));
+const channelOf = async (core: Core, person: Person, id: string) =>
+  (await list(core, person)).channels.find((channel) => channel.id === id);
+const refused = (reply: Reply) => [reply.status, reply.body.message];
+
+/** A person adds a connection for their own program, and the program starts with its key. */
+async function connect(core: Core, person: Person, owner: Owner, input = true) {
+  const added = ok(
+    await core.call(
+      'channel.connection-add',
+      { name: 'Bridge', owner, program: 'own', settings: {} },
+      person.session
+    )
+  ) as OperationOutput<'channel.connection-add'>;
+  if (!added.key) throw new Error('A program of a person needs its key.');
+  return {
+    id: added.connection.id,
+    key: added.key,
+    program: await startProgram(core, added.key, { input }),
+  };
+}
+
+/** Opens a Channel: the person sends the code from the outside place and confirms this place. */
+async function openChannel(
+  core: Core,
+  person: Person,
+  { id: connection, program }: { id: string; program: OutsideProgram },
+  inside: object = inbox
+): Promise<string> {
+  const { channel, code } = ok(
+    await core.call('channel.open', { connection, inside }, person.session)
+  );
+  await program.message(place, person.userId, code);
+  const answer = { place, sender: person.userId };
+  const opened = ok(await core.call('channel.confirm', { id: channel.id, answer }, person.session));
+  expect(opened).toMatchObject({ id: channel.id, state: 'open', outside: answer, problem: null });
+  return channel.id;
+}
+
+const update = (core: Core, { session }: Person, id: string, change: object) =>
+  core.call('channel.update', { id, change }, session);
+const refuseChannels = async (core: Core, channels: 'on' | 'off') =>
+  ok(
+    await core.call(
+      'workspace.update',
+      { workspaceId: team.workspaceId, channels },
+      team.owner.session
+    )
+  );
+
+/** The statuses of the Tokens of a person's Channels, the last one first. */
+async function channelTokens(core: Core, { session }: Person): Promise<string[]> {
+  const { items } = ok(await core.call('credential.list', {}, session));
+  return items
+    .filter((item: { kind: string }) => item.kind === 'access-token')
+    .map(({ record }: { record: { status: string } }) => record.status);
+}
+
+describe('a person manages the Channels to their own inbox', () => {
+  it('opens, pauses, resumes, renews and closes one, and its Token lives no longer than it', async () => {
+    const core = await start();
+    const { member } = team;
+    const before = (await channelTokens(core, member)).length;
+    const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const id = await openChannel(core, member, own);
+    const { expiresAt } = (await channelOf(core, member, id))!;
+    expect(Date.parse(expiresAt!)).toBeGreaterThan(Date.now() + YEAR - 60_000);
+    expect(await channelTokens(core, member)).toHaveLength(before + 1);
+
+    const change = (kind: string) => update(core, member, id, { kind });
+    expect(ok(await change('pause')).channel.state).toBe('paused');
+    expect(ok(await change('resume')).channel).toMatchObject({ state: 'open', problem: null });
+    const renewed = ok(await change('renew')).channel;
+    expect(renewed.state).toBe('open');
+    expect(renewed.expiresAt > expiresAt!).toBe(true);
+    const active = (await channelTokens(core, member)).filter((status) => status === 'active');
+    expect(active).toHaveLength(before + 1);
+
+    ok(await core.call('channel.close', { id }, member.session));
+    expect((await list(core, member)).channels).toEqual([]);
+    const left = (await channelTokens(core, member)).filter((status) => status === 'active');
+    expect(left).toHaveLength(before);
+  });
+
+  it('needs the confirmation of the exact place and sender that the code came from', async () => {
+    const core = await start();
+    const { member } = team;
+    const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const { channel, code } = ok(
+      await core.call('channel.open', { connection: own.id, inside: inbox }, member.session)
+    );
+    const confirm = (answer: object | string, person = member) =>
+      core.call('channel.confirm', { id: channel.id, answer }, person.session);
+    expect((await confirm({ place, sender: 'someone' })).status).toBe(400);
+    await own.program.message(place, 'someone', code);
+    expect((await channelOf(core, member, channel.id))?.outside).toEqual({
+      place,
+      sender: 'someone',
+    });
+    expect((await confirm({ place, sender: member.userId })).status).toBe(400);
+    expect((await confirm({ place, sender: 'someone' }, team.owner)).status).toBe(404);
+    expect(ok(await confirm({ place, sender: 'someone' })).state).toBe('open');
+  });
+
+  it('leads to no agent in this version, and says so in one sentence', async () => {
+    const core = await start();
+    const { member, workspaceId } = team;
+    const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const thread = ok(
+      await core.call('thread.create', { workspaceId, name: 'Work' }, member.session)
+    ).id;
+    const inside = { kind: 'agent', workspace: workspaceId, thread, target: 'assistant' };
+    const says = [400, 'A Channel can lead to your inbox. It cannot lead to an agent yet.'];
+    const open = { connection: own.id, inside };
+    expect(refused(await core.call('channel.open', open, member.session))).toEqual(says);
+    const id = await openChannel(core, member, own);
+    expect(refused(await update(core, member, id, { kind: 'inside', inside }))).toEqual(says);
+    expect((await channelOf(core, member, id))?.inside).toEqual(inbox);
+  });
+});
+
+describe('every person sees and changes only what they may', () => {
+  it('offers each person the owners for which they can add a connection', async () => {
+    const core = await startRestricted();
+    const { owner, member, administrator, workspaceId } = team;
+    const own = ({ userId: id }: Person) => ({ kind: 'user', id });
+    const shared = { kind: 'workspace', id: workspaceId };
+    const offered = async (person: Person) => (await list(core, person)).connectionOwners;
+    expect(await offered(member)).toEqual([own(member)]);
+    expect(await offered(owner)).toEqual(expect.arrayContaining([own(owner), shared]));
+    expect(await offered(owner)).not.toContainEqual({ kind: 'server' });
+    expect(await offered(administrator)).toContainEqual({ kind: 'server' });
+
+    for (const [person, target] of [
+      [member, shared],
+      [member, { kind: 'server' }],
+      [member, own(owner)],
+      [owner, { kind: 'server' }],
+      [team.outsider, shared],
+    ] as const) {
+      const input = { name: 'Bridge', owner: target, program: 'own', settings: {} };
+      const reply = await core.call('channel.connection-add', input, person.session);
+      expect(reply.status, reply.raw).toBe(403);
+    }
+  });
+
+  it('shows the outside account and the changes of a shared connection only to who manages it', async () => {
+    const core = await startRestricted();
+    const { owner, member, outsider, workspaceId } = team;
+    const shared = await connect(core, owner, { kind: 'workspace', id: workspaceId });
+    const seen = async (person: Person) =>
+      (await list(core, person)).connections.find(({ id }) => id === shared.id);
+    expect(await seen(owner)).toMatchObject({ canManage: true, account: 'account-one' });
+    expect(await seen(member)).toMatchObject({
+      ...{ canManage: false, account: null, problem: null, lastRequestAt: null },
+      ready: true,
+    });
+    expect(await seen(outsider)).toBeUndefined();
+
+    const settings = { kind: 'settings', name: 'Taken over', settings: {}, enabled: false };
+    for (const [person, status] of [
+      [member, 403],
+      [outsider, 404],
+    ] as const) {
+      const call = async (operation: string, input: object) =>
+        (await core.call(operation, { id: shared.id, ...input }, person.session)).status;
+      for (const change of [settings, { kind: 'account' }, { kind: 'key' }])
+        expect(await call('channel.connection-update', { change })).toBe(status);
+      expect(await call('channel.connection-retry', {})).toBe(status);
+      expect(await call('channel.connection-remove', {})).toBe(status);
+    }
+    expect(await seen(owner)).toMatchObject({ name: 'Bridge', enabled: true });
+
+    // The connection of a Workspace leads only into this Workspace, for each of its members.
+    const inside = { kind: 'inbox', workspaces: [workspaceId] };
+    const open = (person: Person, end: object) =>
+      core.call('channel.open', { connection: shared.id, inside: end }, person.session);
+    expect((await open(member, inbox)).status).toBe(400);
+    expect((await open(outsider, inside)).status).toBe(404);
+    const id = await openChannel(core, member, shared, inside);
+    // Who manages the connection learns nothing about the Channel of another person.
+    expect((await list(core, owner)).channels).toEqual([]);
+    for (const reply of [
+      await update(core, owner, id, { kind: 'pause' }),
+      await core.call('channel.close', { id }, owner.session),
+    ])
+      expect(reply.status).toBe(404);
+    expect((await channelOf(core, member, id))?.state).toBe('open');
+  });
+
+  it('lets the Token of an administrator read and end, but not give new access', async () => {
+    const core = await start();
+    const { member, administrator } = team;
+    const own = await connect(core, administrator, { kind: 'user', id: administrator.userId });
+    const id = await openChannel(core, administrator, own);
+    const callerOf = async (person: Person, scope: 'user' | 'server-admin'): Promise<Caller> => {
+      const { token } = await issueToken(core, administrator, person, { scope });
+      return { authorization: `Bearer ${token}` };
+    };
+    const caller = await callerOf(administrator, 'server-admin');
+    const listed: Listed = ok(await core.call('channel.list', {}, caller));
+    expect(listed).toMatchObject({ connectionOwners: [], channels: [{ id }] });
+    const giving = [
+      ['channel.open', { connection: own.id, inside: inbox }],
+      ['channel.update', { id, change: { kind: 'renew' } }],
+      ['channel.connection-update', { id: own.id, change: { kind: 'key' } }],
+    ] as const;
+    for (const [operation, input] of giving)
+      expect((await core.call(operation, input, caller)).status, operation).toBe(403);
+
+    // The Token that a person gives to an outside agent does not reach their Channels at all.
+    const agents = [await callerOf(member, 'user'), await callerOf(administrator, 'user')];
+    for (const agent of agents)
+      for (const [operation, input] of [
+        ...giving,
+        ['channel.list', {}],
+        ['channel.close', { id }],
+        ['channel.connection-remove', { id: own.id }],
+      ] as const)
+        expect((await core.call(operation, input, agent)).status, operation).toBe(403);
+
+    ok(await core.call('channel.close', { id }, caller));
+    expect((await list(core, administrator)).channels).toEqual([]);
+  });
+});
+
+describe('a management change ends what it replaces before it answers', () => {
+  it('shows a key once, and a new key ends the program with the old one', async () => {
+    const core = await start();
+    const { member } = team;
+    // `startProgram` lets every later answer of this case fail if it shows the key.
+    const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const id = await openChannel(core, member, own);
+    const change = { kind: 'key' };
+    const { key } = ok(
+      await core.call('channel.connection-update', { id: own.id, change }, member.session)
+    );
+    const next = { after: 0, outcome: null } as const;
+    expect((await own.program.ask('next', next)).status).toBe(401);
+    const successor = await startProgram(core, key, { replaces: own.program.session });
+    expect(await successor.ask('next', next)).toMatchObject({ status: 200 });
+    expect(await channelOf(core, member, id)).toMatchObject({ state: 'open', problem: null });
+  });
+
+  it('another outside account makes the Channel wait for a new confirmation, without a Token', async () => {
+    const core = await start();
+    const { member } = team;
+    const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const id = await openChannel(core, member, own);
+    const before = (await channelTokens(core, member)).filter((status) => status === 'active');
+    const change = { kind: 'account' };
+    ok(await core.call('channel.connection-update', { id: own.id, change }, member.session));
+    expect(await channelOf(core, member, id)).toMatchObject({ state: 'waiting', outside: null });
+    const after = (await channelTokens(core, member)).filter((status) => status === 'active');
+    expect(after).toHaveLength(before.length - 1);
+  });
+
+  it('refuses settings for the program of a person instead of dropping them', async () => {
+    const core = await start();
+    const { member } = team;
+    const input = {
+      ...{ name: 'Bridge', owner: { kind: 'user', id: member.userId }, program: 'own' },
+      settings: { botToken: 'outside-secret-value' },
+    };
+    const reply = await core.call('channel.connection-add', input, member.session);
+    expect(reply.status).toBe(400);
+    expect(reply.raw).toContain('settings: Unknown field.');
+    expect(reply.raw).not.toContain('outside-secret-value');
+    expect((await list(core, member)).connections).toEqual([]);
+  });
+});
+
+describe('a person who has left', () => {
+  it('cannot use a Channel into the Workspace, and the shared key needs a present member', async () => {
+    const core = await start();
+    const { owner, member, administrator, workspaceId } = team;
+    const inside = { kind: 'inbox', workspaces: [workspaceId] };
+    const shared = await connect(core, owner, { kind: 'workspace', id: workspaceId });
+    const id = await openChannel(core, member, shared, inside);
+
+    // The owner who received the key hands the Workspace over and leaves it.
+    const { items } = ok(await core.call('workspace.list', {}, administrator.session));
+    const { registryRevision } = items.find(
+      (item: { workspace: { id: string } }) => item.workspace.id === workspaceId
+    );
+    ok(
+      await core.call(
+        'workspace.ownership-transfer',
+        {
+          workspaceId,
+          targetUserId: member.userId,
+          expectedRegistryRevision: registryRevision,
+        },
+        owner.session
+      )
+    );
+    await removeMember(core, workspaceId, member, owner);
+    const held =
+      'The person who received the key of this connection has left the Workspace. A present member must make a new key.';
+    expect((await channelOf(core, member, id))?.problem).toBe(held);
+    expect((await list(core, owner)).connections).toEqual([]);
+    expect(refused(await update(core, member, id, { kind: 'renew' }))).toEqual([400, held]);
+
+    const change = { kind: 'key' };
+    const { key } = ok(
+      await core.call('channel.connection-update', { id: shared.id, change }, member.session)
+    );
+    const successor = await startProgram(core, key, { replaces: shared.program.session });
+    expect(await channelOf(core, member, id)).toMatchObject({ state: 'open', problem: null });
+
+    // A member who has left keeps the record, so that they can close it, and no access.
+    await joinWorkspace(core, workspaceId, member, owner);
+    const other = await openChannel(core, owner, { id: shared.id, program: successor }, inside);
+    await removeMember(core, workspaceId, member, owner);
+    expect(await channelOf(core, owner, other)).toMatchObject({
+      problem: 'You have no access to the Workspace of this Channel now.',
+    });
+    expect((await update(core, owner, other, { kind: 'renew' })).status).toBe(404);
+    ok(await core.call('channel.close', { id: other }, owner.session));
+  });
+});
+
+describe('a change that was not finished', () => {
+  const files = (core: Core) => join(core.dataRoot, 'server', 'extensions', 'channels');
+
+  it('leaves no Token, and the App offers to repeat it', async () => {
+    let core = await start();
+    const { member } = team;
+    const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const id = await openChannel(core, member, own);
+    // The new Token is stored, and then the record cannot be written.
+    await chmod(files(core), 0o500);
+    try {
+      const inside = { kind: 'inbox', workspaces: [team.workspaceId] };
+      const reply = await update(core, member, id, { kind: 'inside', inside });
+      expect(reply.status).toBe(503);
+      expect(reply.raw).not.toContain(place);
+    } finally {
+      await chmod(files(core), 0o700);
+    }
+    expect(await channelTokens(core, member)).not.toContain('active');
+    core = await restart(core);
+    expect(await channelOf(core, member, id)).toMatchObject({
+      ...{ state: 'paused', inside: inbox, expiresAt: null },
+      problem: 'The last change was not finished. Resume the Channel, or make the change again.',
+    });
+    expect(ok(await update(core, member, id, { kind: 'resume' })).channel).toMatchObject({
+      state: 'open',
+      problem: null,
+    });
+  });
+
+  it('ends nothing while the records cannot be read, and the rest of OpenKit goes on', async () => {
+    let core = await start();
+    const { member, workspaceId } = team;
+    const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const id = await openChannel(core, member, own);
+    const path = join(files(core), 'channels.json');
+    const good = await readFile(path, 'utf8');
+    const newer = good.replace('"version":1', '"version":2');
+    expect(newer).not.toBe(good);
+    for (const damaged of ['', good.slice(0, -20), newer]) {
+      core = await restart(core, () => writeFile(path, damaged));
+      const reply = await core.call('channel.list', {}, member.session);
+      expect(reply.status).toBe(503);
+      expect(reply.body.message).toContain('Channels are not available');
+      ok(await core.call('thread.create', { workspaceId, name: 'Work' }, member.session));
+      expect(core.output()).not.toContain(place);
+    }
+    core = await restart(core, () => writeFile(path, good));
+    expect(await channelOf(core, member, id)).toMatchObject({ state: 'open', problem: null });
+  });
+});
+
+describe('a Workspace that refuses Channels', () => {
+  const REFUSED = 'This Workspace does not allow Channels.';
+
+  it('refuses each of them at once and after a restart, until its manager allows them again', async () => {
+    let core = await startRestricted();
+    const { owner, member, workspaceId } = team;
+    const inside = { kind: 'inbox', workspaces: [workspaceId] };
+    const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const id = await openChannel(core, member, own, inside);
+    // Who may not configure the Workspace may still refuse, and nothing more.
+    const change = (input: object) =>
+      core.call('workspace.update', { workspaceId, ...input }, member.session);
+    expect((await change({ channels: 'off', name: 'Taken over' })).status).toBe(403);
+    expect(ok(await change({ channels: 'off' }))).toMatchObject({ channels: 'off' });
+    expect((await change({ channels: 'on' })).status).toBe(403);
+
+    const open = { connection: own.id, inside };
+    expect(refused(await core.call('channel.open', open, member.session))).toEqual([400, REFUSED]);
+    expect((await channelOf(core, member, id))?.problem).toBe(REFUSED);
+    // Another change of the settings keeps the refusal.
+    ok(await core.call('workspace.update', { workspaceId, name: 'Renamed' }, owner.session));
+    core = await restart(core);
+    expect((await channelOf(core, member, id))?.problem).toBe(REFUSED);
+    expect(ok(await core.call('workspace.read', { workspaceId }, member.session))).toMatchObject({
+      ...{ name: 'Renamed', channels: 'off' },
+    });
+
+    expect(await refuseChannels(core, 'on')).not.toHaveProperty('channels');
+    expect((await channelOf(core, member, id))?.problem).toBeNull();
+  });
+
+  it.each([false, true])(
+    'refuses them also after the restore of a backup that allowed them (damaged database: %s)',
+    async (isDamaged) => {
+      let core = await start();
+      const { owner, administrator, workspaceId } = team;
+      await dailyBackupIsMade(core, team);
+      const backupId = allocateEntityId('wsbak');
+      ok(
+        await core.call(
+          'workspace.backup-capture',
+          { workspaceId, backupId, purpose: 'backup' },
+          administrator.session
+        )
+      );
+      ok(await core.call('workspace.update', { workspaceId, channels: 'off' }, owner.session));
+      ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+      const restore = (acceptance: object = {}) =>
+        core.call(
+          'workspace.backup-restore',
+          { workspaceId, backupId, acknowledgeLostSafety: true, ...acceptance },
+          administrator.session
+        );
+      if (isDamaged) {
+        // The records are lost, and only the settings file still says that Channels are refused.
+        core = await restart(core, async () => {
+          const files = (await walkLiveTree(core.dataRoot)).filter(
+            ({ kind, path }) => kind === 'file' && path.includes(`/${workspaceId}/db/`)
+          );
+          expect(files.length).toBeGreaterThan(0);
+          for (const { path } of files) await writeFile(path, 'not a database');
+        });
+        const { damageDigest } = (await restore()).body.details;
+        ok(await restore({ acceptDamagedState: damageDigest }));
+      } else ok(await restore());
+      expect(ok(await core.call('workspace.read', { workspaceId }, owner.session))).toMatchObject({
+        channels: 'off',
+      });
+    }
+  );
+});

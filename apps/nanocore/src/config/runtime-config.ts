@@ -312,6 +312,8 @@ export interface RuntimeConfigManager {
    * Workspace is published, by an update or by a reload.
    */
   blockChannels(workspaceId: string): void;
+  /** Whether such a refusal stands now. A restore keeps it, because the present file may lack it. */
+  isBlockingChannels(workspaceId: string): boolean;
   /** Publishes the stored choice of a Workspace about Channels and no other saved edit. */
   publishWorkspaceChannels(workspaceId: string, channels: 'on' | 'off'): Promise<void>;
   /** Installs one exact saved Workspace source catalog without applying any other authored changes. */
@@ -873,6 +875,7 @@ export function createRuntimeConfigManager(
     blockChannels: (workspaceId) => {
       channelsBlocked.add(workspaceId);
     },
+    isBlockingChannels: (workspaceId) => channelsBlocked.has(workspaceId),
     publishWorkspaceChannels: async (workspaceId, choice) => {
       const channels = choice === 'off' ? choice : undefined;
       publishWorkspaceField(workspaceId, (workspace) => workspace.channels === channels, {

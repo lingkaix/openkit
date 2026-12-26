@@ -325,6 +325,8 @@ The Workspace file owns shared editable composition.
 
 Authored Workspace roots are relative `host-dir` declarations with `read-only` or `read-write` access and remain loadable. Configuration operations refuse their work-slot materialization in this release; only credential-free remote Git sources can be materialized, and work without a source input still runs. `createIfMissing` is valid only for a read-write root. `workspace.assistant.repositoryInspection` remains loadable as inert authored configuration after removal of the host reader. The Assistant's repository inspection target is a selected Gateway vendor MCP read or a Task handoff.
 
+`workspace.channels` is optional and accepts only `"off"`. The Workspace then refuses every Channel of every member at once. Any active member can set it in the App. Allowing Channels again needs the right to configure the Workspace. An edit of the file takes effect after a reload. A restore keeps a present refusal, also when the backup allowed Channels or the present file cannot be read.
+
 ### Named Thread Access
 
 `workspace.policy.mediation` stores the common version-one Policy document for shared-Thread privacy boundaries and exact human or Agent-process permissions. Use the reviewed request and confirmation commands to change it. Generic configuration writes cannot create, replace or remove this subtree. Membership, credentials and private-Thread audiences remain separate requirements. A managed Thread with no permission statements remains closed; explicit boundary removal is a separate reviewed change.

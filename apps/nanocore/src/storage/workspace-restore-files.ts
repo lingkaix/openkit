@@ -68,6 +68,7 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
   readonly failedChecks: readonly string[];
   readonly restoredBy: { readonly userId: string; readonly requestId: string };
   readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
+  readonly channelsBlocked: boolean;
   readonly maxAllowedBytes?: number | undefined;
 }): Promise<FileWorkerStageWorkspaceRestoreResult> {
   const marker = readDataRootLayoutMarker(input.dataRoot);
@@ -160,6 +161,7 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
     knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
   } = {};
   const failed = new Set(input.failedChecks);
+  const liveDir = workspaceLiveDir(input.dataRoot, input.workspaceId);
   const restore = (replaced: ReplacedWorkspace | null) =>
     finishRestoredWorkspaceGeneration(databasePath, (write) => {
       const params = {
@@ -167,6 +169,8 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
         root: stageDir,
         files: new Set(copied.keys()),
         replaced,
+        liveRoot: liveDir,
+        channelsBlocked: input.channelsBlocked,
         ownerUserId: input.ownerUserId,
         now: new Date().toISOString(),
         restoredBy: input.restoredBy,
@@ -177,7 +181,6 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
       restoreState.knowledgeSchemaChange = params.knowledgeSchemaChange;
     });
   if (!failed.has(DATABASE_CHECK)) {
-    const liveDir = workspaceLiveDir(input.dataRoot, input.workspaceId);
     withReadOnlyTxInWorker(
       workspaceGenerationPath(liveDir, input.workspaceId, input.previousGeneration),
       (tx) =>

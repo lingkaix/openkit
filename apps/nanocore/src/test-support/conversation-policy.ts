@@ -108,6 +108,28 @@ export function arrangeToolRestriction(
   ]);
 }
 
+/** Takes rights from one person in the whole server. */
+export function arrangePersonRestriction(
+  dataRoot: string,
+  administratorId: string,
+  userId: string,
+  actions: Written<Permission>['scope']['actions']
+): Promise<void> {
+  const server = { owner: { kind: 'server' as const }, kind: 'server' as const, id: 'server' };
+  return arrangePolicy(dataRoot, administratorId, [
+    {
+      id: 'restricted-person',
+      effect: 'prohibit',
+      scope: {
+        subjects: [personOf(userId)],
+        actions,
+        resources: [{ kind: 'container', container: server }],
+      },
+      lifetime: { anchor: server },
+    },
+  ]);
+}
+
 /** A rule about the Actions of one Workspace for the calls of one person. */
 export interface ActionRule {
   readonly workspaceId: string;

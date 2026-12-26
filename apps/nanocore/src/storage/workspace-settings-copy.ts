@@ -4,9 +4,11 @@ import {
   WorkspaceConfigSchema,
 } from '@openkit/config-schema';
 import { readRetainedV1 } from '@openkit/protocol';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { StoredWorkspaceV1Schema } from './retained-work-metadata-v1.js';
-import type { WorkspaceCopy, WorkspaceRecords } from './workspace-copy.js';
+import type { WorkspaceCopy, WorkspaceRecords, WorkspaceRestore } from './workspace-copy.js';
+import { editWorkspaceSettings, refusesChannels } from './workspace-settings-file.js';
 
 const SETTINGS = 'config/workspace.jsonc';
 const DATA_SOURCES = 'config/data-sources.jsonc';
@@ -15,6 +17,37 @@ const readSettings = (copy: WorkspaceCopy) =>
   readRetainedV1(parseJsoncObject(copy.readText(SETTINGS), SETTINGS), (value) =>
     WorkspaceConfigSchema.parse(value)
   );
+
+/**
+ * A Workspace that refuses Channels now refuses them after the restore too, whatever the backup says.
+ * The present file is read here, because `replaced` is also missing when only the database is damaged.
+ */
+function keepChannelRefusal({
+  copy,
+  liveRoot,
+  channelsBlocked,
+  now,
+  restoredBy,
+}: WorkspaceRestore): void {
+  if (!channelsBlocked && !refusesChannels(liveRoot)) return;
+  if (!editWorkspaceSettings(copy.root, { channels: 'off' })) return;
+  appendAuditEvent(
+    copy.tx,
+    prepareAuditEvent({
+      workspaceId: copy.workspaceId,
+      action: 'workspace.channels.keep-refusal',
+      category: 'command',
+      actor: { kind: 'user', id: restoredBy.userId },
+      requestId: restoredBy.requestId,
+      outcome: 'succeeded',
+      resource: `workspace:${copy.workspaceId}`,
+      severity: 'info',
+      now: new Date(now),
+      summary:
+        'The backup allowed Channels. The restored Workspace refuses them, because the replaced one refused them or its settings could not be read.',
+    })
+  );
+}
 
 /** The Workspace itself: its record, its name and its settings. */
 const settings: WorkspaceRecords = {
@@ -36,6 +69,7 @@ const settings: WorkspaceRecords = {
     if (copy.files.has(DATA_SOURCES))
       parseWorkspaceDataSourceCatalog(parseJsoncObject(copy.readText(DATA_SOURCES), DATA_SOURCES));
   },
+  restore: keepChannelRefusal,
   exports: {
     written: ['control_workspaces', 'config'],
     write: async (copy, out) => {

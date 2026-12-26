@@ -1,5 +1,6 @@
-import { OPERATION_DEFINITIONS, type OperationOutput } from '@openkit/app-api-schemas';
+import type { OperationOutput } from '@openkit/app-api-schemas';
 import type { Channel, Connection, Manage, ManagementCalls } from '@openkit/channels';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
 import {
   DeploymentAdminRequiredError,
@@ -16,6 +17,7 @@ import {
   authorizeWorkspace,
   evaluateOwnedUserOperation,
   evaluateProductAuthorization,
+  isCurrentDeploymentAdministrator,
   isWorkspaceMember,
 } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -27,7 +29,6 @@ import {
 } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readAdmittedServerPolicy } from '../policy/admitted-document.js';
-import { closedThreadsOf, requireThreadAccess } from '../runtime/thread-access.js';
 import { channelBinding } from './channel-principal.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
@@ -45,6 +46,7 @@ const UNFINISHED =
   'The last change was not finished. Resume the Channel, or make the change again.';
 const EXPIRED = 'Your approval of this Channel has expired. Renew it to use the Channel again.';
 const ENDED = 'The access of this Channel was ended. Resume the Channel to use it again.';
+const ONLY_INBOX = 'A Channel can lead to your inbox. It cannot lead to an agent yet.';
 const REFUSED = 'This Workspace does not allow Channels.';
 const NO_ACCESS = 'You have no access to the Workspace of this Channel now.';
 const HOLDER_LEFT =
@@ -130,7 +132,7 @@ function authorityOf(
  * record has exactly its ends, so a stop between the two leaves nothing that can act.
  */
 export function createChannelManagementModule(
-  { admission, dataRoot, invoke, runtimeConfig }: CoreServices,
+  { admission, dataRoot, runtimeConfig }: CoreServices,
   manage: Manage
 ): CoreModule & { reconcile(): Promise<void> } {
   let last: Promise<unknown> = Promise.resolve();
@@ -143,18 +145,19 @@ export function createChannelManagementModule(
     return result;
   }
 
-  /** The cause can quote an outside account, so neither the answer nor the log shows it. */
+  /** The cause can quote an outside account. The answer leaves it out, and the log redacts its text. */
   async function ask<K extends keyof ManagementCalls>(
     op: K,
     input: ManagementCalls[K]['input']
   ): Promise<ManagementCalls[K]['output']> {
     try {
       return await manage(op, input);
-    } catch {
+    } catch (cause) {
       throw new OperationError(
         'channels_unavailable',
         'Channels are not available, because their records cannot be used now. Everything else in OpenKit goes on.',
-        503
+        503,
+        { cause }
       );
     }
   }
@@ -205,13 +208,14 @@ export function createChannelManagementModule(
         ...authority,
         mode: 'all',
         memberUserIds: [...new Set([...(authority.memberUserIds ?? []), ...holders])],
+        extraUserIds: [...new Set(holders)],
       },
-      () => use(rightsOf(context, actor, records))
+      () => use(rightsOf(actor, records))
     );
   }
 
   /** Every answer comes from the ordinary evaluation, on the facts of this moment. */
-  function rightsOf(context: AdmittedOperationContext, actor: Actor, records: Records) {
+  function rightsOf(actor: Actor, records: Records) {
     const { userId } = actor;
     const readable = new Set(
       authorizedWorkspaceSet(admission, actor, {
@@ -221,6 +225,7 @@ export function createChannelManagementModule(
     );
 
     function isAdministrator(): boolean {
+      if (!isCurrentDeploymentAdministrator(admission, actor)) return false;
       try {
         const server = { kind: 'server' } as const;
         return (
@@ -306,47 +311,19 @@ export function createChannelManagementModule(
       },
 
       /** Both ends of a Channel must be open to its owner now. */
-      async requireRoute(connectionId: string, inside: Inside): Promise<void> {
+      requireRoute(connectionId: string, inside: Inside): void {
+        if (inside.kind === 'agent') throw invalid(ONLY_INBOX);
         const connection = connectionOf(connectionId);
         if (!connection || !accessTo(connection)) throw refusal('not-found');
         if (!isHolderPresent(connection)) throw invalid(HOLDER_LEFT);
         const { owner } = connection;
-        const ids = workspacesOf(inside);
+        const ids = inside.workspaces;
         if (owner.kind === 'workspace' && (ids?.length !== 1 || ids[0] !== owner.id))
           throw invalid('A connection of a Workspace can only lead into this Workspace.');
         if (ids?.some((id) => !readable.has(id))) throw denied();
         if (ids?.some(runtimeConfig.refusesChannels)) throw invalid(REFUSED);
-        if (inside.kind === 'agent') await requireAgent(owner, inside);
       },
     };
-
-    /** The person may write to this agent, and nobody reads the Thread through a shared connection. */
-    async function requireAgent(owner: Owner, inside: Extract<Inside, { kind: 'agent' }>) {
-      const { workspace: workspaceId, thread: threadId, target } = inside;
-      const { policyOperation, mutating } = OPERATION_DEFINITIONS['conversation.submit'];
-      if (!authorizeWorkspace(admission, actor, workspaceId, { policyOperation, mutating }))
-        throw denied();
-      const entry = {
-        kind: 'public',
-        actor,
-        ...(context.signal ? { signal: context.signal } : {}),
-      } as const;
-      const { thread } = await requireThreadAccess(admission, entry, workspaceId, threadId);
-      if (owner.kind !== 'user') {
-        const closed = await closedThreadsOf(admission, entry, [workspaceId]);
-        const isRestricted =
-          closed?.workspaceIds.includes(workspaceId) ||
-          closed?.restrictedThreadIds.includes(threadId);
-        if (isRestricted || (owner.kind === 'workspace' && thread.visibility !== 'workspace'))
-          throw invalid(
-            'Only a Thread that every member can read can use a connection of the Workspace or the server.'
-          );
-      }
-      const { targets } = await invoke('conversation.targets', { workspaceId, threadId }, entry);
-      // A new Task answers in a Thread of its own, which the Channel does not read.
-      if (!targets.some((t) => t.targetRef === target && t.kind !== 'new-task-worker'))
-        throw invalid('This agent does not answer in this Thread. Choose another one.');
-    }
   }
 
   /** Lists for one person. `isUnfinished` can also mean that another change runs at this moment. */
@@ -437,7 +414,7 @@ export function createChannelManagementModule(
     const actor = publicOperationActor(context);
     await context.recheckAdmission?.();
     const isGranted = await withRights(context, async (rights) => {
-      await rights.requireRoute(next.connection, next.inside);
+      rights.requireRoute(next.connection, next.inside);
       if (keepsToken || next.state === 'waiting') return false;
       const token = await grantChannelToken(dataRoot, {
         actor,
@@ -453,7 +430,10 @@ export function createChannelManagementModule(
       accepted(await ask('commit', { current, next, account: connection.account }));
     } catch (error) {
       // The earlier Token has ended already, and the new one stands for ends that are not stored.
-      if (isGranted) await settle(actor, [current.id], []).catch(() => undefined);
+      if (isGranted)
+        await settle(actor, [current.id], []).catch((cause) =>
+          logRedactedErrorCause('channel_token_not_ended', cause)
+        );
       throw error;
     }
   }
@@ -600,7 +580,8 @@ export function createChannelManagementModule(
     operations,
     reconcile,
     // Sign-in and work go on without Channels. Every later call tries again and tells the reason.
-    recover: () => reconcile().catch(() => console.error('channels_reconcile_failed')),
+    recover: () =>
+      reconcile().catch((error) => logRedactedErrorCause('channels_reconcile_failed', error)),
   };
 }
 

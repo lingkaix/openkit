@@ -47,15 +47,14 @@ export async function grantChannelToken(
   return value;
 }
 
-/** Ends the Channel Tokens that fit none of the live records, and returns how many ended. */
+/** Ends the Channel Tokens that fit none of the live records. */
 export async function settleChannelTokens(
   dataRoot: string,
   input: Omit<ChannelTokenSettlement, 'actor'> & { readonly actor: Actor | null }
-): Promise<number> {
-  const { value } = await getCoreStorageClient(dataRoot).write(
+): Promise<void> {
+  await getCoreStorageClient(dataRoot).write(
     coreTarget(dataRoot),
     identityStorageOps.channelTokensSettle,
     { ...input, actor: input.actor && presentControlFacts(input.actor) }
   );
-  return value.length;
 }

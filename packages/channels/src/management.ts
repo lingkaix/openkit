@@ -374,7 +374,8 @@ const commands: Commands = {
           return { ...c, binding: randomUUID(), outside: null, state: 'waiting', since };
         }),
       },
-      now()
+      now(),
+      id
     );
     return true;
   },

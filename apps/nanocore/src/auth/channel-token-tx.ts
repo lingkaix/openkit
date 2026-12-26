@@ -9,6 +9,7 @@ import type { OpenKitAccessTokenRecord } from './access-token-store.js';
 import { isCanonicalUserActiveInTx } from './canonical-user-records.js';
 import type { Actor } from './identity.js';
 import {
+  endAccessTokenRowInTx,
   evaluateCoreAuthorizationInTx,
   getOpenKitAccessTokenRecordInTx,
   insertOpenKitAccessTokenRecordInTx,
@@ -79,7 +80,7 @@ function endChannelTokensInTx(
   actor: Actor | null,
   now: Date,
   isLive: (named: { readonly id: string; readonly ends: string }) => boolean
-): string[] {
+): number {
   const ended = tx
     .all<{ readonly tokenId: string; readonly id: string; readonly ends: string }>(
       `SELECT token_id AS tokenId, ${NAMED('id')} AS id, ${NAMED('ends')} AS ends
@@ -88,12 +89,7 @@ function endChannelTokensInTx(
     )
     .filter((named) => !isLive(named));
   for (const { tokenId } of ended) {
-    tx.run(
-      `UPDATE openkit_access_tokens SET status = 'revoked', revoked_at = ?
-       WHERE token_id = ? AND status = 'active'`,
-      now.toISOString(),
-      tokenId
-    );
+    endAccessTokenRowInTx(tx, tokenId, now);
     if (actor) recordTokenLifecycleAuditInTx(tx, 'auth.token.revoke', { tokenId }, actor, now);
     else
       appendAuditEvent(
@@ -111,15 +107,15 @@ function endChannelTokensInTx(
         })
       );
   }
-  return ended.map(({ tokenId }) => tokenId);
+  return ended.length;
 }
 
-/** Ends what the present records do not carry any more, and returns the ended Tokens. */
+/** Ends what the present records do not carry any more, and returns the number of ended Tokens. */
 export function settleChannelTokensInTx(
   tx: StorageWriteTx,
   { actor, channels, live }: ChannelTokenSettlement,
   now: Date
-): string[] {
+): number {
   const touched = channels && new Set(channels);
   const present = new Map(live.map(({ id, ends }) => [id, ends]));
   return endChannelTokensInTx(

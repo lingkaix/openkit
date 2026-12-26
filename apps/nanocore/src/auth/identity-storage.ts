@@ -1386,10 +1386,10 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       allowed: true as const,
       grant: undefined,
     }),
-    validateOutput: (value: unknown) => z.array(z.string()).parse(value),
+    validateOutput: (value: unknown) => z.number().parse(value),
     answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, payload: ChannelTokenSettlement): string[] =>
+    handler: (ctx: StorageWriteContext, payload: ChannelTokenSettlement): number =>
       settleChannelTokensInTx(ctx.tx, payload, new Date(ctx.now)),
   },
 

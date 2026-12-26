@@ -18,7 +18,7 @@ import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { storageIdempotencyKey } from './core-write-operation-table.js';
 import { openCoreDb } from './db.js';
-import { fileWorkerSyncWorkspaceConfigName, shutdownFileWorker } from './file-worker-client.js';
+import { fileWorkerSyncWorkspaceConfig, shutdownFileWorker } from './file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import type { UserStorageCaller } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
@@ -446,16 +446,16 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     // 1. Direct file worker CAS rejects base-changed even when target name equals current name.
     const newlineAppended = `${originalConfigText}\n`;
     writeFileSync(configPath, newlineAppended, 'utf8');
-    const sameNameChangedBytes = await fileWorkerSyncWorkspaceConfigName({
+    const sameNameChangedBytes = await fileWorkerSyncWorkspaceConfig({
       dataRoot,
       workspaceId: ws.id,
-      name: 'Original Name',
+      edit: { name: 'Original Name' },
       expectedBaseDigest: originalDigest,
     });
     expect(sameNameChangedBytes).toEqual({ synced: false, reason: 'base-changed' });
     writeFileSync(configPath, originalConfigText, 'utf8');
 
-    // 2. Append one newline to workspace.jsonc between recordUpdate commit and fileWorkerSyncWorkspaceConfigName.
+    // 2. Append one newline to workspace.jsonc between recordUpdate commit and fileWorkerSyncWorkspaceConfig.
     let signalCommitted!: () => void;
     const committed = new Promise<void>((resolve) => {
       signalCommitted = resolve;
