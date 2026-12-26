@@ -121,8 +121,24 @@ function parseWorkspaceIdsV1(value: string): string[] {
     : [];
 }
 
+/** A-IDN-32: only the owner can establish a fresh, non-administrative Channel principal. */
+function checkChannelPrincipal(
+  record: InsertOpenKitAccessTokenRecordInput | OpenKitAccessTokenRecord
+) {
+  if (!record.principalRef?.channel) return;
+  if (
+    record.principalRef.id !== record.tokenId ||
+    record.issuerRef?.kind !== 'user' ||
+    record.issuerRef.id !== record.ownerUserId ||
+    record.scope === 'server-admin' ||
+    record.runSubject ||
+    record.predecessorTokenId != null
+  )
+    throw new Error('Invalid Channel Token principal.');
+}
+
 function readOpenKitAccessTokenRow(row: OpenKitAccessTokenRow): OpenKitAccessTokenRecord {
-  return readRetainedV1(row, () => ({
+  const record = readRetainedV1(row, () => ({
     expiresAt: row.expires_at,
     issuedAt: row.issued_at,
     lastUsedAt: row.last_used_at,
@@ -146,6 +162,8 @@ function readOpenKitAccessTokenRow(row: OpenKitAccessTokenRow): OpenKitAccessTok
     tokenId: row.token_id,
     workspaceIds: parseWorkspaceIdsV1(row.workspace_ids_json),
   }));
+  checkChannelPrincipal(record);
+  return record;
 }
 
 /** Reads one redacted OpenKit access-token record inside an off-Main storage transaction. */
@@ -280,6 +298,7 @@ export function insertOpenKitAccessTokenRecordInTx(
     input.principalRef == null
       ? null
       : ControlAccessTokenPrincipalRefSchema.parse(input.principalRef);
+  checkChannelPrincipal(input);
   if (principalRef && binding.scope === 'server-admin') {
     throw new Error('MCP clients cannot administer the Server.');
   }
@@ -369,6 +388,7 @@ export function rotateOpenKitAccessTokenRecordInTx(
   input: PreparedOpenKitAccessTokenRotationInput
 ): PreparedOpenKitAccessTokenRotationResult | null {
   const predecessor = getOpenKitAccessTokenRecordInTx(tx, tokenId);
+  if (predecessor?.principalRef?.channel) return null;
   const current = predecessor?.principalRef?.delegation
     ? { ...predecessor, principalRef: null }
     : predecessor;
@@ -506,7 +526,9 @@ export function verifyAndRecordOpenKitAccessTokenUseInTx(
       );
       return null;
     }
-    if (!isCanonicalUserActiveInTx(tx, row.owner_user_id)) return null;
+    // A-IDN-13: only the Channel port authenticates this principal, never the bearer route.
+    if (record.principalRef?.channel || !isCanonicalUserActiveInTx(tx, row.owner_user_id))
+      return null;
     if (record.runSubject) {
       revokeOpenKitAccessTokenRecordInTx(tx, record.tokenId, now);
       return null;

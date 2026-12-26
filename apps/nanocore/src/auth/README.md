@@ -24,6 +24,8 @@ This directory finds out who calls, and whether that caller may do what they ask
 | `workspace` | the listed ones | yes | yes |
 | `workspace-readonly` | the listed ones | no | yes |
 
+A [Channel Token](../../../../docs/core/identity.md#inbound-credentials) belongs to one integration and one confirmed pair of ends. The Channel port uses its identity, not a bearer credential. Neither bearer authentication nor `token.rotate` accepts it. Ordinary integration Tokens have no Channel binding.
+
 A Token never does more than its person may do now, and every issuer before it must still be valid. An administrator Token counts as an agent, also when a person owns it: it cannot answer an approval, and it can manage supply only after the server owner allowed that with `token.set-delegation`. A session of a person can manage people and Tokens, and cannot install supply.
 
 ## What a caller may do

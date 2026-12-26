@@ -32,14 +32,24 @@ export const ControlAccessTokenIssuerRefSchema = z
   .strict();
 export type ControlAccessTokenIssuerRef = z.infer<typeof ControlAccessTokenIssuerRefSchema>;
 
-/** Actual native client selection; NULL alone retains an ordinary User credential. */
-export const ControlAccessTokenPrincipalRefSchema = z
-  .object({
-    kind: z.literal('integration'),
+const integration = { kind: z.literal('integration'), id: z.string().min(1) };
+
+/** A bound Channel and an operations delegation are mutually exclusive integration principals. */
+export const ControlAccessTokenPrincipalRefSchema = z.union([
+  z.strictObject({
+    ...integration,
     delegation: z.literal('operations').optional(),
-    id: z.string().min(1),
-  })
-  .strict();
+    channel: z.never().optional(),
+  }),
+  z.strictObject({
+    ...integration,
+    channel: z.strictObject({
+      id: z.string().min(1),
+      ends: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
+    }),
+    delegation: z.never().optional(),
+  }),
+]);
 export type ControlAccessTokenPrincipalRef = z.infer<typeof ControlAccessTokenPrincipalRefSchema>;
 
 /** Exact token identity/hash proof; no bearer or authorization decision crosses the wire. */

@@ -10,6 +10,7 @@ NanoCore is the Core server of OpenKit. It keeps every durable record, decides w
 - The public schemas belong to [`@openkit/protocol`](../../packages/protocol/README.md) and [`@openkit/app-api-schemas`](../../packages/app-api-schemas/README.md), and the messages between Core and Workers to [`@openkit/worker-protocol`](../../packages/worker-protocol/README.md). NanoCore implements them and defines no shape of its own.
 - NanoCore starts no container. [NanoHost](../nanohost/README.md) runs the Sandboxes, and the [Worker Shim](../../packages/worker-shim/README.md) runs inside them.
 - The records of the Data Root are the source of truth. An index, a dashboard or a log is not.
+- [Identity](src/auth/README.md) checks Token ownership and scope. A Channel binding does not let an outside program authenticate to the App API.
 
 ## How The Process Is Built
 

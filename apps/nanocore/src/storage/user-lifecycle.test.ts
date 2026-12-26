@@ -9,10 +9,12 @@ import {
 } from '../auth/access-token.js';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import {
+  getOpenKitAccessTokenRecordInTx,
   insertOpenKitAccessTokenRecordInTx,
   resolveSessionDeploymentAdminTokenIdInTx,
   revokeOpenKitAccessTokenRecordInTx,
   rotateOpenKitAccessTokenRecordInTx,
+  verifyAndRecordOpenKitAccessTokenUseInTx,
 } from '../auth/identity-tx.js';
 import { disableCanonicalUserInTx } from '../auth/user-lifecycle.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
@@ -103,6 +105,76 @@ describe('canonical user lifecycle', () => {
         .run(`auth.default_server_admin_token.${userId}`, '{}', '2026-07-19T00:00:00.000Z');
 
       expect(resolveSessionDeploymentAdminTokenIdInTx(txAdapter(coreDb), userId)).toBeNull();
+    } finally {
+      coreDb.sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a Channel binding private and refuses bearer use and rotation without mutating it', () => {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-channel-principal-'));
+    const coreDb = openCoreDb(root);
+    const tx = txAdapter(coreDb);
+    try {
+      applyMigrations(coreDb);
+      insertUser(coreDb);
+      const ownerUserId = 'usr_00000000-0000-745a-abae-746e1401d9c4';
+      const tokenId = allocateEntityId('tok');
+      const now = new Date('2026-07-19T00:01:00.000Z');
+      const tokenHash = hashOpenKitAccessTokenSecret(createOpenKitAccessTokenSecret());
+      const channel = { id: 'channel', ends: `sha256:${'a'.repeat(64)}` };
+      const input = {
+        tokenId,
+        tokenHash,
+        ownerUserId,
+        scope: 'user' as const,
+        workspaceIds: [],
+        issuerRef: { kind: 'user' as const, id: ownerUserId },
+        principalRef: { kind: 'integration' as const, id: tokenId, channel },
+        issuedAt: '2026-07-19T00:00:00.000Z',
+        expiresAt: '2026-07-20T00:00:00.000Z',
+      };
+      expect(() =>
+        insertOpenKitAccessTokenRecordInTx(tx, { ...input, scope: 'server-admin' })
+      ).toThrow();
+      expect(() =>
+        insertOpenKitAccessTokenRecordInTx(tx, {
+          ...input,
+          principalRef: { ...input.principalRef, id: 'another' },
+        })
+      ).toThrow();
+      expect(() =>
+        insertOpenKitAccessTokenRecordInTx(tx, {
+          ...input,
+          issuerRef: { kind: 'token', id: 'another' },
+        })
+      ).toThrow();
+      const stored = insertOpenKitAccessTokenRecordInTx(tx, input);
+      expect(stored.principalRef).toEqual(input.principalRef);
+      expect(
+        verifyAndRecordOpenKitAccessTokenUseInTx(tx, {
+          expectedHash: tokenHash,
+          now: now.toISOString(),
+        })
+      ).toBeNull();
+      const successor = {
+        tokenId: allocateEntityId('tok'),
+        tokenHash: hashOpenKitAccessTokenSecret(createOpenKitAccessTokenSecret()),
+      };
+      expect(
+        rotateOpenKitAccessTokenRecordInTx(tx, tokenId, { graceSeconds: 60, now, successor })
+      ).toBeNull();
+      expect(getOpenKitAccessTokenRecordInTx(tx, successor.tokenId)).toBeNull();
+      expect(getOpenKitAccessTokenRecordInTx(tx, tokenId)).toEqual(stored);
+      expect(revokeOpenKitAccessTokenRecordInTx(tx, tokenId, now)?.status).toBe('revoked');
+      // A reader must also check the association when a restored row did not pass through insert.
+      const replace = coreDb.sqlite.prepare(
+        'UPDATE openkit_access_tokens SET principal_ref_json = ? WHERE token_id = ?'
+      );
+      replace.run(JSON.stringify({ ...input.principalRef, id: 'another' }), tokenId);
+      expect(() => getOpenKitAccessTokenRecordInTx(tx, tokenId)).toThrow('Invalid Channel Token');
+      replace.run(JSON.stringify({ ...input.principalRef, channel: { id: channel.id } }), tokenId);
+      expect(() => getOpenKitAccessTokenRecordInTx(tx, tokenId)).toThrow();
     } finally {
       coreDb.sqlite.close();
       rmSync(root, { recursive: true, force: true });
