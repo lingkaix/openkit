@@ -47,8 +47,12 @@ function fixture() {
       changes.push(`remember:${digest}`);
       selections.add(digest);
     }),
-    sources: vi.fn(async () => [`${repository}@${old}`]),
-    audit: vi.fn(async () => 'aud_00000000-0000-7000-8000-000000000001'),
+    sources: vi
+      .fn<MaintenanceInput['history']['sources']>()
+      .mockResolvedValue([`${repository}@${old}`]),
+    audit: vi
+      .fn<MaintenanceInput['history']['audit']>()
+      .mockResolvedValue('aud_00000000-0000-7000-8000-000000000001'),
   };
   const write = vi.fn(async () => {
     current = next;
