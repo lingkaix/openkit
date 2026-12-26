@@ -31,7 +31,6 @@ afterAll(disposeCores);
 describe('Core composition and unwired operation startup check', () => {
   it('pins every unwired JSON operation to a named, reasoned list and flags any unexpected omission', () => {
     const expectedIds = Object.keys(INTENTIONALLY_UNWIRED_OPERATIONS) as JsonOperationId[];
-    expect(expectedIds.length).toBeGreaterThan(0);
     for (const id of expectedIds) {
       expect(OPERATION_DEFINITIONS[id]?.binding).toBe('json');
       expect(INTENTIONALLY_UNWIRED_OPERATIONS[id]?.trim().length ?? 0).toBeGreaterThan(0);
@@ -80,9 +79,7 @@ describe('Core composition and unwired operation startup check', () => {
         'caller.read',
       ]);
       expect(unexpectedUnavailableOperations(unavailableOperations({}))).toContain('caller.read');
-      expect(unexpectedUnavailableOperations(unavailableOperations({}))).not.toContain(
-        'action.read'
-      );
+      expect(unexpectedUnavailableOperations(unavailableOperations({}))).toContain('action.read');
     } finally {
       vault.lock();
     }

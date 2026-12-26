@@ -57,6 +57,8 @@ export interface CoreServices {
   readonly readInFlightCommandCount: () => number;
   /** The checks that the modules supply. It is complete after composition, like `invoke`. */
   readonly commandIntentChecks: CommandIntentChecks;
+  /** Optional HTTP transport override for connector reads (defaults to `globalThis.fetch`). */
+  readonly connectorExchange?: ((request: Request) => Promise<Response>) | undefined;
 }
 
 /**

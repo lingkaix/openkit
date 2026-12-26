@@ -96,6 +96,8 @@ export type AdmittedOperationContext = Exclude<
    * It is absent when nothing asks for an approval.
    */
   readonly approvalRequirement?: ApprovalRequirement | undefined;
+  /** For a read that shows Actions: whether the caller may read them, as of the last check. */
+  readonly mayReadActions?: boolean | undefined;
   /** For a read that shows Actions: whether the caller may call them, as of the last check. */
   readonly mayCallActions?: boolean | undefined;
   /** Trusted invocation rechecks the same bound entry after awaited Policy work, never model input. */

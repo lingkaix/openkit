@@ -66,7 +66,7 @@ import {
   VaultChangeUnrecordedError,
   VaultFailureUnrecordedError,
 } from './recorded-vault-change.js';
-import { isServerMcpReference } from './server-mcp-authority.js';
+import { actionMcpCapability, isServerMcpReference } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
 import {
   prepareVaultAdminAudit,
@@ -1231,6 +1231,7 @@ export function createVaultOperationImplementations(dependencies: {
       targetAgentId?: string | undefined;
       targetLaunchId?: string | undefined;
       targetCapabilityId?: string | undefined;
+      actionMcpTarget?: OperationInput<'vault.grant-create'>['actionMcpTarget'];
     },
     c: AdmittedOperationContext,
     action: 'create' | 'rotate' | 'revoke' | 'grant' | 'revoke-grant'
@@ -1342,6 +1343,7 @@ export function createVaultOperationImplementations(dependencies: {
             'invalid_request',
             400
           );
+        const actionTarget = input.actionMcpTarget;
         const grant = await publicMutation(
           'grant-create',
           {
@@ -1349,13 +1351,18 @@ export function createVaultOperationImplementations(dependencies: {
             vaultReferenceId: referenceId,
             ownerScope: 'workspace',
             workspaceId,
-            allowedInjectionPaths: [input.injectionPath ?? 'gateway-only'],
-            targetAgentId: input.targetAgentId ?? null,
-            targetLaunchId: input.targetLaunchId ?? null,
-            targetCapabilityId: input.targetCapabilityId ?? null,
+            allowedInjectionPaths: [
+              actionTarget ? 'gateway-only' : (input.injectionPath ?? 'gateway-only'),
+            ],
+            targetAgentId: actionTarget ? null : (input.targetAgentId ?? null),
+            targetLaunchId: actionTarget ? null : (input.targetLaunchId ?? null),
+            targetCapabilityId: actionTarget
+              ? actionMcpCapability({ scope: { kind: 'workspace', workspaceId }, ...actionTarget })
+              : (input.targetCapabilityId ?? null),
             lifetime: 'workspace',
-            subjectSummary:
-              input.injectionPath === 'runtime-file'
+            subjectSummary: actionTarget
+              ? 'Workspace MCP person Action Gateway-only credential'
+              : input.injectionPath === 'runtime-file'
                 ? 'High-risk static Worker file'
                 : workerVisible
                   ? 'Worker GitHub CLI'

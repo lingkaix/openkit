@@ -5,33 +5,45 @@ import {
   ConnectorDigestSchema,
   ConnectorIdSchema,
 } from '@openkit/config-schema/action-declaration';
+import {
+  WorkspaceMcpServerIdSchema,
+  WorkspaceMcpToolNameSchema,
+} from '@openkit/config-schema/mcp-credentials';
 import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
 
-const key = z.discriminatedUnion('origin', [
-  z.strictObject({
-    origin: z.literal('connector'),
-    scope: CatalogScopeSchema,
-    entryId: ConnectorIdSchema,
-    actionId: ActionIdSchema,
-  }),
-  z.strictObject({
-    origin: z.literal('app'),
-    appId: z.string().min(1).max(128),
-    actionId: ActionIdSchema,
-  }),
-]);
+const connectorKey = z.strictObject({
+  origin: z.literal('connector'),
+  scope: CatalogScopeSchema,
+  entryId: ConnectorIdSchema,
+  actionId: ActionIdSchema,
+});
+const appKey = z.strictObject({
+  origin: z.literal('app'),
+  appId: z.string().min(1).max(128),
+  actionId: ActionIdSchema,
+});
+const mcpKey = z.strictObject({
+  origin: z.literal('mcp'),
+  scope: CatalogScopeSchema,
+  serverId: WorkspaceMcpServerIdSchema,
+  toolName: WorkspaceMcpToolNameSchema,
+});
+const key = z.discriminatedUnion('origin', [connectorKey, appKey, mcpKey]);
 const pin = z.strictObject({
   key,
   version: ConnectorDigestSchema,
-  bindingRevision: z.int().positive(),
+  bindingRevision: z.int().nonnegative(),
 });
 const summary = pin.extend({
   purpose: z.string().max(512),
   effect: z.enum(['read', 'write']),
   inputSummary: z.array(z.string().max(128)).max(128),
+  externallyInfluenced: z.literal(true).optional(),
 });
+const mcpDescribeInputSchema = z.record(z.string(), z.json());
+const mcpDescribeOutputSchema = z.strictObject({ kind: z.literal('mcp-content') });
 const target = pin.extend({ workspaceId: WorkspaceIdSchema });
 const invocation = target.extend({ arguments: z.record(z.string(), z.json()) });
 const read = {
@@ -66,27 +78,84 @@ export const ACTION_OPERATION_DEFINITIONS = {
   'action.describe': {
     ...read,
     policyOperation: 'action.discover',
-    description: 'Describe one exact visible Action.',
+    description:
+      'Describe one exact visible Action. External MCP write Actions require human approval in OpenKit by default.',
     inputSchema: target,
-    outputSchema: summary.extend({
-      input: ActionObjectSchema,
-      output: ActionObjectSchema,
-    }),
+    outputSchema: z.union([
+      summary.extend({
+        key: z.discriminatedUnion('origin', [connectorKey, appKey]),
+        input: ActionObjectSchema,
+        output: ActionObjectSchema,
+      }),
+      summary.extend({
+        key: mcpKey,
+        effect: z.literal('read'),
+        input: mcpDescribeInputSchema,
+        output: mcpDescribeOutputSchema,
+        externallyInfluenced: z.literal(true),
+      }),
+      summary.extend({
+        key: mcpKey,
+        effect: z.literal('write'),
+        input: mcpDescribeInputSchema,
+        output: mcpDescribeOutputSchema,
+        externallyInfluenced: z.literal(true),
+        requiresApproval: z
+          .literal(true)
+          .describe(
+            'True for external MCP write Actions, which require a separate human confirmation in OpenKit by default under the shipped Policy. Its absence on an App or Connector Action does not promise that no approval is needed.'
+          ),
+      }),
+    ]),
   },
   'action.read': {
     ...read,
     policyOperation: 'action.read',
-    description:
-      'Reserved for pinned read-only Actions; this release has no read-only Action implementation.',
+    description: 'Run one pinned read-only Action.',
     inputSchema: invocation,
-    outputSchema: z.strictObject({ result: z.json() }),
+    outputSchema: z.strictObject({
+      result: z.json(),
+      externallyInfluenced: z.literal(true).optional(),
+    }),
   },
   'action.call': {
     ...read,
     policyOperation: 'action.execute',
-    description: 'Request one exact mutating Action.',
+    description:
+      'Request one exact mutating Action. External MCP writes require human approval in OpenKit by default.',
     mutating: true,
     inputSchema: invocation.extend({ requestId: RequestIdSchema }),
-    outputSchema: z.strictObject({ result: z.json() }),
+    outputSchema: z
+      .strictObject({
+        /** Action output, or `null` when `resultOmitted` is true. */
+        result: z.json(),
+        externallyInfluenced: z.literal(true).optional(),
+        resultOmitted: z.literal(true).optional(),
+        resultOmittedReason: z.literal('result_too_large').optional(),
+      })
+      .superRefine((output, context) => {
+        if (output.resultOmitted === true) {
+          if (output.result !== null) {
+            context.addIssue({
+              code: 'custom',
+              path: ['result'],
+              message: 'result must be null when resultOmitted is true.',
+            });
+          }
+          if (output.resultOmittedReason !== 'result_too_large') {
+            context.addIssue({
+              code: 'custom',
+              path: ['resultOmittedReason'],
+              message: 'resultOmitted requires resultOmittedReason.',
+            });
+          }
+        } else if (output.resultOmittedReason !== undefined) {
+          context.addIssue({
+            code: 'custom',
+            path: ['resultOmittedReason'],
+            message: 'resultOmittedReason requires resultOmitted.',
+          });
+        }
+      }),
   },
 } as const satisfies Record<string, OperationDefinition>;

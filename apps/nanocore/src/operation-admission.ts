@@ -523,16 +523,25 @@ export async function prepareOperation(
     run: (use) =>
       check(async ({ context: admitted }) => {
         const recheckAdmission = () =>
-          check(({ context: { scope, caller, approvalRequirement, mayCallActions } }) => {
-            // Storage read with the rights of then, so an answer can hold more than is open now.
-            if (!definition.mutating && mayReadLess(caller, admitted.caller))
-              throw new OperationError(
-                'access_changed',
-                'Your access changed while Core answered. Send the request again.',
-                409
-              );
-            Object.assign(context, { scope, approvalRequirement, mayCallActions });
-          });
+          check(
+            ({
+              context: { scope, caller, approvalRequirement, mayReadActions, mayCallActions },
+            }) => {
+              // Storage read with the rights of then, so an answer can hold more than is open now.
+              if (!definition.mutating && mayReadLess(caller, admitted.caller))
+                throw new OperationError(
+                  'access_changed',
+                  'Your access changed while Core answered. Send the request again.',
+                  409
+                );
+              Object.assign(context, {
+                scope,
+                approvalRequirement,
+                mayReadActions,
+                mayCallActions,
+              });
+            }
+          );
         const context: AdmittedOperationContext = { ...admitted, recheckAdmission };
         const answer = await use({ input, context });
         if (!definition.mutating && context.scope.kind === 'workspace')
@@ -688,6 +697,12 @@ async function admit(
       : {}),
     ...(SHOWS_ACTIONS.has(id) && admission.scope.kind === 'workspace'
       ? {
+          mayReadActions: await mayAlsoCall(
+            owner,
+            call.entry,
+            admission.scope.workspaceId,
+            'action.read'
+          ),
           mayCallActions: await mayAlsoCall(
             owner,
             call.entry,
@@ -954,7 +969,7 @@ async function admitWorkspace(
     throw denied();
   const permission: WorkspacePermission | null = deletionAccess
     ? { worker: null }
-    : await permitWorkspace(owner, definition, entry, workspaceId);
+    : await permitWorkspace(owner, definition, entry, workspaceId, input);
   if (
     definition.scope.kind === 'actor-quick-chat-workspace' &&
     (entry.kind !== 'public' || registered?.ownerUserId !== entry.actor.userId)
@@ -1037,7 +1052,8 @@ async function permitWorkspace(
   owner: OperationAdmissionOwner,
   definition: OperationDefinition,
   entry: OwnedEntry,
-  workspaceId: string
+  workspaceId: string,
+  input?: Record<string, unknown>
 ): Promise<WorkspacePermission | null> {
   const registered = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId];
   const id = operationIdOf(definition);
@@ -1114,8 +1130,14 @@ async function permitWorkspace(
     !(await permits(policyOperation === 'action.execute' ? 'workspace.write' : 'workspace.read'))
   )
     return null;
-  // What is left asks for an approval.
-  return conditions.length === 0
+  // Shipped default Policy (ENG-POLICY-DEFAULTS-1226, A-POL-102): external MCP writes require
+  // per-call human confirmation by default even when no authored require_approval statement applies.
+  const externalMcpWrite =
+    policyOperation === 'action.execute' &&
+    typeof input?.key === 'object' &&
+    input.key !== null &&
+    (input.key as { readonly origin?: unknown }).origin === 'mcp';
+  return conditions.length === 0 && !externalMcpWrite
     ? permission
     : {
         ...permission,
