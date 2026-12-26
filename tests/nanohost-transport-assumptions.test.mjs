@@ -235,6 +235,17 @@ test('OpenShell network endpoint source evidence detects stale, corrupt, or chan
       () => verifyNetworkEndpointAssumptions(missingClause, release, readSource),
       /expected clause missing/u
     );
+    const missingLinkLocalClause = structuredClone(evidence);
+    const linkLocalIndex = missingLinkLocalClause.assumptions[0].requiredClauses.findIndex(
+      (clause) => clause.contains === '|| v4.is_link_local()'
+    );
+    assert.ok(linkLocalIndex >= 0, 'link-local refusal clause must be pinned');
+    missingLinkLocalClause.assumptions[0].requiredClauses[linkLocalIndex].contains =
+      '|| v4.is_link_local_removed()';
+    assert.throws(
+      () => verifyNetworkEndpointAssumptions(missingLinkLocalClause, release, readSource),
+      /expected clause missing/u
+    );
   } finally {
     rmSync(gitDir, { recursive: true, force: true });
   }
