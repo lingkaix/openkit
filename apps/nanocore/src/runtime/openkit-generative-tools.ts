@@ -13,7 +13,7 @@ import { presentationResource } from '../generative-ui/commands.js';
 import { parseOperationInput } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
 import { isIntentionallyUnwiredOperation } from '../operation-invocation.js';
-import { OPENKIT_GENERATIVE_MCP_ID } from './built-in-tool-servers.js';
+import { OPENKIT_GENERATIVE_MCP_ID, toolCallNeedsRunningTurn } from './built-in-tool-servers.js';
 import {
   OPENKIT_GENERATIVE_CATALOG_DIGEST,
   OPENKIT_GENERATIVE_TOOL_OPERATIONS,
@@ -40,12 +40,6 @@ const AFTER_THE_EFFECT: ReadonlySet<string> = new Set([
   'invalid_operation_output',
   'recovery_required',
 ]);
-
-/**
- * The operations whose approved call also runs when its Turn is over. An Action adds an entry to its
- * App, and nothing to the Turn that asked for it.
- */
-const WORKS_AFTER_ITS_TURN: ReadonlySet<string> = new Set(['action.call']);
 
 type Tool = (typeof OPENKIT_GENERATIVE_TOOLS)[number];
 
@@ -78,10 +72,8 @@ export function createOpenkitGenerativeTools(
       id: OPENKIT_GENERATIVE_MCP_ID,
       catalogRevision: OPENKIT_GENERATIVE_CATALOG_DIGEST,
       needsRunningTurn: true,
-      worksAfterTurn: (toolName) => {
-        const tool = tools.get(toolName);
-        return tool !== undefined && WORKS_AFTER_ITS_TURN.has(operationOf(tool));
-      },
+      worksAfterTurn: (toolName) =>
+        tools.has(toolName) && !toolCallNeedsRunningTurn(OPENKIT_GENERATIVE_MCP_ID, toolName),
       givesMcpResults: true,
       supplies,
       describe: async () => ({

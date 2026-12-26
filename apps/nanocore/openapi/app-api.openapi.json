@@ -86077,6 +86077,17 @@
                     }
                   ]
                 },
+                "invalidatingEvent": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "disposition": {
                   "anyOf": [
                     {
@@ -196846,5 +196857,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:5726dea781117038019e3b0df5666096b1985f94cb7397cb1336a025540cd7fa"
+  "x-openkit-source-digest": "sha256:9f3538235cfcbec5302618d61f00c1a25b5e13759fcec245f8e2852c58b9515d"
 }

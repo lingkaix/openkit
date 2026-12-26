@@ -31,6 +31,7 @@ import {
   READY_FOR_WORKER,
   recordDelivery,
   settleDelivery,
+  WAKES_WORKER,
 } from './worker-outcomes.js';
 
 /*
@@ -100,7 +101,7 @@ type WaitingWorkerRequest = HistoryRequest & { readonly threadId: string };
 const waitingGate = (tx: StorageReadTx, threadId: string): StoredGateRow | undefined =>
   tx.get<StoredGateRow>(
     `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-     WHERE thread_id = ? AND agent_id IS NOT NULL AND ${READY_FOR_WORKER}
+     WHERE thread_id = ? AND agent_id IS NOT NULL AND ${WAKES_WORKER}
      ORDER BY coalesce(decided_at, ended_at), request_id LIMIT 1`,
     threadId
   );
@@ -240,7 +241,7 @@ export const gateDeliveryOperations = defineOwnerStorageOperations('History', {
       ctx.tx
         .all<{ readonly thread_id: string }>(
           `SELECT DISTINCT thread_id FROM pending_requests
-           WHERE ${CANDIDATE} OR ${CONFIRMED_HANDOFF} OR ${READY_FOR_WORKER}
+           WHERE ${CANDIDATE} OR ${CONFIRMED_HANDOFF} OR ${WAKES_WORKER}
              OR delivery = 'frozen'`
         )
         .map((row) => row.thread_id),
