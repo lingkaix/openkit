@@ -17,7 +17,9 @@ anchors:
   - A-PRT-57
   - A-PRT-81
   - A-POL-105
-  - unresolved:docs/core/work-model.md
+  - A-WRK-9
+  - A-WRK-10
+  - A-WRK-24
 ---
 
 ## Intent
