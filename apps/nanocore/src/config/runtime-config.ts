@@ -596,6 +596,7 @@ function gatewayCompositionDiagnostics(
 ): RuntimeConfigDiagnostic[] {
   const gatewayDiagnostics: RuntimeConfigDiagnostic[] = [];
   for (const model of gatewayConfig.logicalModels) {
+    if (!Array.isArray(model.routes)) continue;
     for (const route of model.routes) {
       if (!isGatewayConcreteRouteMember(route)) continue;
       const profile = providerRegistry.get(route.providerProfileId);

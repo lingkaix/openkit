@@ -12,23 +12,30 @@ import { OperationError } from '../operation-error.js';
 import { knowledgeWorkItemId } from '../runtime/core-run-turns.js';
 import {
   historySearchOperations,
-  isMatchingMessage,
+  type MatchedToolMessage,
   type MessagePage,
+  redactedItemText,
 } from '../runtime/history-message-search.js';
+import type { FileBackedEntry } from '../runtime/history-records.js';
 import { readOpenSources } from '../runtime/source-lineage-read.js';
 import {
   connectHistory,
   getTurnMetadata,
-  loadItem,
   type WorkspaceHistoryScope,
 } from '../runtime/work-history.js';
 import { recordTurn } from '../runtime/work-history-writes.js';
+import {
+  MAX_SEARCH_QUERY_LENGTH,
+  type ParsedSearchQuery,
+  parseSearchQuery,
+} from '../search-text.js';
 import { contextIsExternallyInfluenced } from '../security/context-influence.js';
+import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
+import { fileWorkerMatchHistoryItems } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { decodeCursor, encodeCursor, takeBounded } from './bounded-text.js';
 import type { AgentTool, AgentToolResult } from './internal-agent-loop.js';
 import { failed } from './operation-tool.js';
-import { redactInternalAgentText } from './redaction.js';
 import {
   internalContextItems,
   isFromPerson,
@@ -44,15 +51,20 @@ const MAX_FOUND = 20;
 const FOUND_BYTES = Math.floor(PAGE_BYTES / MAX_FOUND);
 /** Most pages of the stored search that one call looks at, so that a call stays short. */
 const SEARCH_PAGES = 8;
+/** Total visible rows and bytes one Tool search inspects; hidden rows never count against either. */
+const SEARCH_MAX_READABLE_ROWS = SEARCH_PAGES * 512;
+const SEARCH_MAX_READABLE_BYTES = SEARCH_PAGES * 1024 * 1024;
 
 const input = z
   .object({
     query: z
       .string()
       .min(1)
-      .max(4096)
+      .max(MAX_SEARCH_QUERY_LENGTH)
       .optional()
-      .describe('Words to find in earlier messages. Give this or range.'),
+      .describe(
+        'Words to find in earlier messages (case-insensitive, any order; wrap in double quotes for whole words in order). Give this or range.'
+      ),
     range: z
       .object({
         threadId: z.string().min(1),
@@ -119,13 +131,6 @@ interface ShownItem {
   /** What became of the Knowledge that an answer rests on, when it is not the same any more. */
   readonly knowledge?: ReturnType<typeof toldChanges>;
 }
-
-const textOf = (item: Item): string =>
-  redactInternalAgentText(
-    item.type === 'user-message' || item.type === 'assistant-message'
-      ? item.text
-      : JSON.stringify(item)
-  );
 
 const shown = (item: Item, text: string, truncated: boolean): ShownItem => ({
   threadId: item.threadId,
@@ -216,33 +221,100 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
   async function search(
     history: WorkspaceHistoryScope,
     query: string,
-    after: number,
+    parsedQuery: ParsedSearchQuery,
+    before: number | null,
     limit: number
   ): Promise<AgentToolResult> {
+    if (parsedQuery.terms.length === 0) {
+      return show([], new Map(), query, null, false);
+    }
     const { client, target, request, options } = await connectHistory(history);
     const found: ShownItem[] = [];
-    const sources: Item[] = [];
+    const turnIds = new Set<string>();
     const behind = new Map<string, TurnKnowledge>();
     const conversations = new Map<string, ReturnType<typeof knowledgeBehind>>();
-    let next: number | null = after;
-    for (let pages = 0; pages < SEARCH_PAGES && next !== null && found.length < limit; pages++) {
+    let next: number | null = before;
+    let firstPage = true;
+    let totalReadableRows = 0;
+    let totalReadableBytes = 0;
+    let hasMoreMatch = false;
+    let hitTotalByteLimit = false;
+    while (
+      !hasMoreMatch &&
+      !hitTotalByteLimit &&
+      totalReadableRows < SEARCH_MAX_READABLE_ROWS &&
+      totalReadableBytes < SEARCH_MAX_READABLE_BYTES &&
+      (firstPage || next !== null)
+    ) {
+      firstPage = false;
+      history.signal?.throwIfAborted();
+      const remainingRows = SEARCH_MAX_READABLE_ROWS - totalReadableRows;
+      const remainingBytes = SEARCH_MAX_READABLE_BYTES - totalReadableBytes;
       const page: MessagePage = await client.read(
         target,
         historySearchOperations.ops.messages,
-        { ...request, query, after: next, limit: limit - found.length },
+        {
+          ...request,
+          query,
+          before: next,
+          excludeTurnId: turnId,
+          outputThreadId,
+          limit: limit - found.length + 1,
+          maxReadableRows: remainingRows,
+          maxTotalBytes: remainingBytes,
+          allowFirstOversize: totalReadableRows === 0,
+          projection: 'tool',
+          maxTextBytes: FOUND_BYTES,
+        },
         options
       );
-      const matching: Item[] = [];
-      for (const entry of page.found) {
-        const item = await loadItem(history, entry);
-        if (item.turnId !== turnId && isMatchingMessage(item, query)) matching.push(item);
+      totalReadableRows += page.readableRows;
+      totalReadableBytes += page.readableBytes;
+      const fileEntries: FileBackedEntry[] = [];
+      for (const hit of page.found) {
+        if (hit.kind === 'file') fileEntries.push(hit.file);
+      }
+      const fileMatches = new Map<number, MatchedToolMessage>();
+      if (fileEntries.length > 0) {
+        const { matches } = await fileWorkerMatchHistoryItems(
+          {
+            dataRoot: history.dataRoot,
+            owner: history.owner,
+            query,
+            entries: fileEntries,
+            excludeTurnId: turnId,
+            projection: 'tool',
+            maxTextBytes: FOUND_BYTES,
+          },
+          history.signal
+        );
+        for (const entry of matches) {
+          if (entry.kind === 'tool') fileMatches.set(entry.index, entry.match);
+        }
+      }
+      const matching: { readonly position: number; readonly item: MatchedToolMessage }[] = [];
+      let fileIndex = 0;
+      for (const hit of page.found) {
+        if (hit.kind === 'tool') {
+          matching.push({ position: hit.position, item: hit.match });
+        } else if (hit.kind === 'file') {
+          const matched = fileMatches.get(fileIndex);
+          fileIndex += 1;
+          if (matched) matching.push({ position: hit.position, item: matched });
+        }
       }
       const open = await openItems(
         history,
-        matching.map(({ id }) => id)
+        matching.map(({ item }) => item.id)
       );
-      for (const item of matching) {
+      let stoppedMidPage: number | null = null;
+      for (const { position, item } of matching) {
         if (!open.has(item.id)) continue;
+        if (found.length >= limit) {
+          hasMoreMatch = true;
+          stoppedMidPage = position + 1;
+          break;
+        }
         if (!isFromPerson(item)) {
           const { threadId } = item;
           const behindOf =
@@ -251,18 +323,32 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
           conversations.set(threadId, behindOf);
           behind.set(item.turnId, await behindOf(item.turnId));
         }
-        const { part, next: rest } = takeBounded(textOf(item), 0, FOUND_BYTES);
-        found.push(shown(item, part, rest !== null));
-        sources.push(item);
+        found.push({
+          threadId: item.threadId,
+          turnId: item.turnId,
+          itemId: item.id,
+          type: item.type,
+          createdAt: item.createdAt,
+          text: item.text,
+          ...(item.truncated ? { truncated: true } : {}),
+        });
+        turnIds.add(item.turnId);
       }
-      next = page.next;
+      next = stoppedMidPage !== null ? stoppedMidPage : page.next;
+      if (page.hitTotalByteLimit && !hasMoreMatch) hitTotalByteLimit = true;
     }
-    const turnIds = new Set(sources.map((item) => item.turnId));
     await passOnInfluence(
       history,
       await Promise.all([...turnIds].map((id) => getTurnMetadata(history, id)))
     );
-    return show(found, behind, query, next === null ? null : encodeCursor({ after: next }));
+    const stoppedAtBound = next !== null && found.length < limit;
+    return show(
+      found,
+      behind,
+      query,
+      next === null ? null : encodeCursor({ before: next }),
+      stoppedAtBound
+    );
   }
 
   async function range(
@@ -307,7 +393,7 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
     while (index < part.length && shownItems.length < limit) {
       const item = part[index] as Item;
       if (!isFromPerson(item)) behind.set(item.turnId, await behindOf(item.turnId));
-      const taken = takeBounded(textOf(item), offset, budget);
+      const taken = takeBounded(redactedItemText(item), offset, budget);
       // Each page shows something, so that a reader always moves on.
       if (taken.part === '' && shownItems.length > 0) break;
       shownItems.push(shown(item, taken.part, taken.next !== null || offset > 0));
@@ -327,7 +413,8 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
     items: readonly ShownItem[],
     behind: ReadonlyMap<string, TurnKnowledge>,
     query: string,
-    next: string | null
+    next: string | null,
+    stoppedAtBound = false
   ): Promise<AgentToolResult> => {
     const pages = new Map<string, GivenPage>();
     for (const item of items) {
@@ -347,14 +434,23 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
     };
     return {
       isError: false,
-      content: [{ type: 'text', text: JSON.stringify({ items: items.map(withKnowledge), next }) }],
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            items: items.map(withKnowledge),
+            next,
+            ...(stoppedAtBound ? { stoppedAtBound: true } : {}),
+          }),
+        },
+      ],
     };
   };
 
   const tool: AgentTool = {
     name: 'thread.history.read',
     description:
-      'Read earlier messages of the conversations in this Workspace that the person may read now. Give query to find messages with these words, or range to read the original Items of the part that a context summary covers, in order. knowledge beside an answer names the pages behind it that were changed or withdrawn since, or says that its sources cannot be checked; ask Knowledge or Memory for what is current. A result with next has more: call again with the same input and cursor set to next.',
+      'Read earlier messages of the conversations in this Workspace that the person may read now. Give query to find messages containing all given words in any order (use double quotes for whole words in order), or range to read the original Items of the part that a context summary covers, in order. knowledge beside an answer names the pages behind it that were changed or withdrawn since, or says that its sources cannot be checked; ask Knowledge or Memory for what is current. A result with next has more: call again with the same input and cursor set to next. When stoppedAtBound is true, not everything was looked at yet; go on with cursor set to next instead of treating the result as absent.',
     input,
     async execute(value, { signal }) {
       signal.throwIfAborted();
@@ -366,7 +462,12 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
           code: 'invalid_tool_input',
           message: 'Set only one of "query" or "range".',
         });
-      const searchFrom = cursor === undefined ? { after: 0 } : decodeCursor(cursor, ['after']);
+      const parsedQuery = query !== undefined ? parseSearchQuery(query) : null;
+      if (parsedQuery && !parsedQuery.ok) {
+        return failed({ code: 'invalid_tool_input', message: parsedQuery.message });
+      }
+      const compiledQuery = parsedQuery?.ok ? parsedQuery.query : null;
+      const searchFrom = cursor === undefined ? { before: null } : decodeCursor(cursor, ['before']);
       const rangeFrom =
         cursor === undefined ? { index: 0, offset: 0 } : decodeCursor(cursor, ['index', 'offset']);
       if (query !== undefined ? !searchFrom : !rangeFrom)
@@ -377,14 +478,18 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
       try {
         return await readAs(
           (history) =>
-            query !== undefined
-              ? search(history, query, searchFrom!.after, limit)
+            query !== undefined && compiledQuery !== null
+              ? search(history, query, compiledQuery, searchFrom!.before, limit)
               : range(history, askedRange!, rangeFrom!, limit),
           signal
         );
       } catch (error) {
         signal.throwIfAborted();
-        if (error instanceof StoreRecordNotFoundError) return unavailable();
+        if (
+          error instanceof StoreRecordNotFoundError ||
+          (error instanceof StorageOperationRefusalError && error.code === 'not_found')
+        )
+          return unavailable();
         logRedactedErrorCause('assistant_history_not_read', error);
         return error instanceof OperationError
           ? failed({ code: error.code, message: error.message })

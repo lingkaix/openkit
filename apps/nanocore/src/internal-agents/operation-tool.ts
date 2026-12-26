@@ -11,6 +11,27 @@ import type { AgentTool, AgentToolResult } from './internal-agent-loop.js';
 import { redactInternalAgentText } from './redaction.js';
 
 const MAX_RESULT_BYTES = 64 * 1024;
+const operationToolSchemas = new Map<string, z.ZodObject>();
+
+function operationToolSchema(
+  id: JsonOperationId,
+  bound: readonly string[],
+  namesThread: boolean
+): z.ZodObject {
+  const key = `${id}\0${namesThread ? '1' : '0'}\0${[...bound].sort().join(',')}`;
+  const cached = operationToolSchemas.get(key);
+  if (cached) return cached;
+  const definition = OPERATION_DEFINITIONS[id];
+  const fields = definition.inputSchema.shape;
+  const base = operationModelInput(definition.inputSchema, [...bound]);
+  const schema = (
+    namesThread && 'threadId' in fields
+      ? base.safeExtend({ targetThreadId: fields.threadId as z.ZodType })
+      : base
+  ).strict();
+  operationToolSchemas.set(key, schema);
+  return schema;
+}
 
 export interface OperationToolBinding {
   /** Input that Core supplies. A Tool never shows it to the model, and refuses it from the model. */
@@ -29,12 +50,7 @@ export function createOperationTool(
 ): AgentTool {
   const definition = OPERATION_DEFINITIONS[id];
   const fields = definition.inputSchema.shape;
-  const base = operationModelInput(definition.inputSchema, [...bound]);
-  const schema = (
-    namesThread && 'threadId' in fields
-      ? base.safeExtend({ targetThreadId: fields.threadId as z.ZodType })
-      : base
-  ).strict();
+  const schema = operationToolSchema(id, bound, namesThread);
   return {
     name: id,
     description: definition.description,

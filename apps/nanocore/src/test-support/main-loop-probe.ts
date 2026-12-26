@@ -9,6 +9,7 @@ export interface MainLoopProbeReport {
   readonly latenessP99Ms: number;
   readonly latenessP999Ms: number;
   readonly latenessMaxMs: number;
+  readonly longestHoldMs: number;
   readonly over1Ms: number;
   readonly causes: readonly { readonly durationMs: number; readonly kind: string }[];
 }

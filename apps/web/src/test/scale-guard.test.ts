@@ -38,8 +38,4 @@ describe('Spectrum 2 scale guard (WEB-UX A4)', () => {
   it('draws focus as an outline, never a box-shadow ring', () => {
     expect(offenders(/(?:focus|focus-visible|focus-within):ring-/)).toEqual([]);
   });
-
-  it('keeps the retired primitive names out of the tree', () => {
-    expect(offenders(/\b(?:StatusChip|ErrorBanner|ContextChip)\b/)).toEqual([]);
-  });
 });

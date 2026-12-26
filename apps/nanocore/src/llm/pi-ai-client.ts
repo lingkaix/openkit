@@ -6,7 +6,6 @@ import {
   type AssistantMessageEvent,
   type Context,
   calculateCost,
-  createModels,
   createProvider,
   type ImageContent,
   type JsonObject,
@@ -27,17 +26,12 @@ import {
 } from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
-import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
-import { deepseekProvider } from '@earendil-works/pi-ai/providers/deepseek';
-import { googleProvider } from '@earendil-works/pi-ai/providers/google';
-import { groqProvider } from '@earendil-works/pi-ai/providers/groq';
-import { moonshotaiProvider } from '@earendil-works/pi-ai/providers/moonshotai';
-import { openaiProvider } from '@earendil-works/pi-ai/providers/openai';
-import { openrouterProvider } from '@earendil-works/pi-ai/providers/openrouter';
-import { xaiProvider } from '@earendil-works/pi-ai/providers/xai';
-import { zaiProvider } from '@earendil-works/pi-ai/providers/zai';
 import type { ProviderProfile } from '@openkit/config-schema';
 import { ReasoningEffortSchema } from '@openkit/protocol';
+import {
+  modelOutputReserveTokens,
+  UNSTATED_MODEL_OUTPUT_TOKENS,
+} from '../context/model-request-admission.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
 import { publicGatewayUsage } from './gateway-usage.js';
@@ -68,6 +62,7 @@ import {
   type ReasoningAttribution,
   type ReasoningMember,
 } from './reasoning-attribution.js';
+import { createDefaultPiAiGatewayModels, PI_AI_PROVIDER_ALIASES } from './stock-providers.js';
 import {
   isWorkerAdditionalToolsItem,
   isWorkerInferenceToolList,
@@ -189,11 +184,6 @@ const ZERO_USAGE = {
   cacheWrite: 0,
   totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
-const PI_AI_PROVIDER_ALIASES: Record<string, readonly string[]> = {
-  moonshot: ['moonshotai'],
-  zhipu: ['zai'],
 };
 
 /**
@@ -565,25 +555,6 @@ export interface PiAiGatewayClientOptions {
   readonly models?: MutableModels;
   /** Process-local attribution owner; injectable to prove restart and eviction behavior. */
   readonly reasoningAttribution?: ReasoningAttribution;
-}
-
-/**
- * Creates the default pi-ai model collection used by NanoCore provider routing.
- *
- * @returns pi-ai model collection with supported provider families registered.
- */
-export function createDefaultPiAiGatewayModels(): MutableModels {
-  const models = createModels();
-  models.setProvider(anthropicProvider());
-  models.setProvider(deepseekProvider());
-  models.setProvider(googleProvider());
-  models.setProvider(groqProvider());
-  models.setProvider(moonshotaiProvider());
-  models.setProvider(openaiProvider());
-  models.setProvider(openrouterProvider());
-  models.setProvider(xaiProvider());
-  models.setProvider(zaiProvider());
-  return models;
 }
 
 /**
@@ -997,7 +968,7 @@ export class PiAiGatewayClient {
               cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
               id: nativeId,
               input: ['text'],
-              maxTokens: 32000,
+              maxTokens: UNSTATED_MODEL_OUTPUT_TOKENS,
               name: nativeId,
               provider: providerId,
               reasoning: false,
@@ -1097,7 +1068,7 @@ export class PiAiGatewayClient {
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
           id: modelId,
           input: ['text'],
-          maxTokens: 32000,
+          maxTokens: UNSTATED_MODEL_OUTPUT_TOKENS,
           name: modelId,
           provider: provider.id,
           reasoning: false,
@@ -1264,7 +1235,7 @@ export class PiAiGatewayClient {
   ): StreamOptions & Record<string, unknown> {
     const options: StreamOptions & Record<string, unknown> = { env: {} };
     const cacheRetention = this.cacheRetention(request.prompt_cache_retention);
-    const maxTokens = this.maxTokens(request);
+    const maxTokens = this.maxTokens(request) ?? contractOutputLimit(model, transport);
     const metadata = readRecord(request.metadata);
     const temperature = readNumber(request.temperature);
 
@@ -1362,7 +1333,10 @@ export class PiAiGatewayClient {
     const cacheRetention = this.cacheRetention(request.prompt_cache_retention);
     const reasoning = readRecord(request.reasoning);
     const text = readRecord(request.text);
-    const maxTokens = request.max_output_tokens;
+    const maxTokens =
+      request.max_output_tokens === undefined
+        ? contractOutputLimit(selectedModel, transport)
+        : request.max_output_tokens;
     if (maxTokens !== undefined && (!Number.isInteger(maxTokens) || (maxTokens as number) <= 0))
       throw new GatewayUnsupportedFeatureError('pi-ai max_output_tokens');
     if (
@@ -1505,6 +1479,7 @@ export class PiAiGatewayClient {
         (value): value is number =>
           typeof value === 'number' && Number.isSafeInteger(value) && value > 0
       );
+      const explicitOutput = outputCaps.length > 0 ? Math.max(...outputCaps) : options.maxTokens;
       await raceProviderWithSignal(
         () =>
           Promise.resolve(
@@ -1513,9 +1488,9 @@ export class PiAiGatewayClient {
                 payload: finalPayload,
                 contextWindowTokens: model.contextWindow,
                 outputReserveTokens:
-                  outputCaps.length > 0
-                    ? Math.max(...outputCaps)
-                    : (options.maxTokens ?? model.maxTokens),
+                  explicitOutput ??
+                  modelOutputReserveTokens(model.contextWindow, model.maxTokens) ??
+                  model.maxTokens,
                 codexTurnState: options.headers?.['x-codex-turn-state'] ?? undefined,
               },
               options.signal
@@ -2513,6 +2488,39 @@ function toPiResponsesContext(
       ? [{ role: 'user', content: request.input }]
       : request.input);
 
+  // pi-ai closes outstanding calls at the next assistant message.
+  // Start at the first call because preceding text or reasoning may belong to an earlier answer.
+  const pending: AssistantMessage[] = [];
+  let callCount = 0;
+  function appendAssistant(block: AssistantMessage['content'][number], timestamp: number) {
+    const message: AssistantMessage = {
+      role: 'assistant',
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      content: [block],
+      stopReason: block.type === 'toolCall' ? 'toolUse' : 'stop',
+      timestamp,
+      usage: ZERO_USAGE,
+    };
+    // A native input overlay already supplies the exact history.
+    if (!nativeInput && block.type === 'toolCall') callCount++;
+    if (callCount) pending.push(message);
+    else messages.push(message);
+  }
+
+  // Admission guarantees a result for every call. The first result ends the group.
+  function finishCalls() {
+    if (callCount > 1) {
+      messages.push({ ...pending[0]!, content: pending.flatMap((message) => message.content) });
+    } else {
+      // Preserve the stock message boundaries and prompt cache prefix for a single call.
+      for (const message of pending) messages.push(message);
+    }
+    pending.length = 0;
+    callCount = 0;
+  }
+
   const handedOffInput = !nativeInput
     ? handoffResponsesInput(input, member, attribution, native)
     : input;
@@ -2559,30 +2567,23 @@ function toPiResponsesContext(
       const calls = toolCalls.get(record.call_id) ?? [];
       calls.push({ carrierId, kind, name: providerName });
       toolCalls.set(record.call_id, calls);
-      messages.push({
-        role: 'assistant',
-        api: model.api,
-        provider: model.provider,
-        model: model.id,
-        content: [
-          {
-            type: 'toolCall',
-            id: carrierId,
-            name: providerName,
-            arguments: argumentsValue,
-            ...(!bridgeNames && typeof record.namespace === 'string'
-              ? { namespace: record.namespace }
-              : {}),
-          },
-        ],
-        stopReason: 'toolUse',
-        timestamp,
-        usage: ZERO_USAGE,
-      });
+      appendAssistant(
+        {
+          type: 'toolCall',
+          id: carrierId,
+          name: providerName,
+          arguments: argumentsValue,
+          ...(!bridgeNames && typeof record.namespace === 'string'
+            ? { namespace: record.namespace }
+            : {}),
+        },
+        timestamp
+      );
       continue;
     }
 
     if (record.type === 'function_call_output' || record.type === 'custom_tool_call_output') {
+      finishCalls();
       if (typeof record.call_id !== 'string' || !record.call_id) {
         throw new GatewayUnsupportedFeatureError(`pi-ai Responses ${record.type}`);
       }
@@ -2615,25 +2616,18 @@ function toPiResponsesContext(
       ) {
         throw new GatewayUnsupportedFeatureError('pi-ai Responses reasoning item');
       }
-      messages.push({
-        role: 'assistant',
-        api: model.api,
-        provider: model.provider,
-        model: model.id,
-        content: [
-          {
-            type: 'thinking',
-            thinking: readResponsesReasoningText(record),
-            thinkingSignature: JSON.stringify(record),
-          },
-        ],
-        stopReason: 'stop',
-        timestamp,
-        usage: ZERO_USAGE,
-      });
+      appendAssistant(
+        {
+          type: 'thinking',
+          thinking: readResponsesReasoningText(record),
+          thinkingSignature: JSON.stringify(record),
+        },
+        timestamp
+      );
       continue;
     }
 
+    if (record.role !== 'assistant') finishCalls();
     if (record.role === 'system' || record.role === 'developer') {
       // Native input preserves the exact instruction position; do not also flatten it into stock instructions.
       if (!nativeInput) instructions.push(readResponsesTextContent(record.content));
@@ -2648,30 +2642,22 @@ function toPiResponsesContext(
       continue;
     }
     if (record.role === 'assistant') {
-      messages.push({
-        role: 'assistant',
-        api: model.api,
-        provider: model.provider,
-        model: model.id,
-        content: [
-          {
-            type: 'text',
-            text: readResponsesTextContent(record.content),
-            ...(native && typeof record.id === 'string'
-              ? {
-                  textSignature: JSON.stringify({
-                    v: 1,
-                    id: record.id,
-                    ...(record.phase !== undefined ? { phase: record.phase } : {}),
-                  }),
-                }
-              : {}),
-          },
-        ],
-        stopReason: 'stop',
-        timestamp,
-        usage: ZERO_USAGE,
-      });
+      appendAssistant(
+        {
+          type: 'text',
+          text: readResponsesTextContent(record.content),
+          ...(native && typeof record.id === 'string'
+            ? {
+                textSignature: JSON.stringify({
+                  v: 1,
+                  id: record.id,
+                  ...(record.phase !== undefined ? { phase: record.phase } : {}),
+                }),
+              }
+            : {}),
+        },
+        timestamp
+      );
       continue;
     }
 
@@ -4935,6 +4921,16 @@ function chatStreamEvent(input: {
     ],
     ...(input.usage ? { usage: input.usage } : {}),
   })}\n\n`;
+}
+
+/** The contract's output limit, when the selected model could otherwise write more than it. */
+function contractOutputLimit(
+  model: Model<string>,
+  { contractOutputTokens }: LLMGatewayTransportContext
+): number | undefined {
+  return contractOutputTokens !== undefined && contractOutputTokens < model.maxTokens
+    ? contractOutputTokens
+    : undefined;
 }
 
 /**

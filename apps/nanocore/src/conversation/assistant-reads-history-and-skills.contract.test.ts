@@ -12,6 +12,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -80,12 +81,6 @@ beforeAll(async () => {
   // A later version is the current one, and the pin still chooses the first.
   await importSkill(operator, SKILL, { 'SKILL.md': skillFile(SKILL, 'No rules.') });
   await importSkill(operator, 'other-skill', { 'SKILL.md': skillFile('other-skill', 'Other.') });
-  await core.stop();
-  const path = join(team.dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.workspace.assistant = { resources: { skillIds: [SKILL, 'skill-that-is-gone'] } };
-  await writeFile(path, JSON.stringify(config));
-  core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
 });
 
 afterAll(async () => {
@@ -211,9 +206,214 @@ describe('thread.history.read', () => {
     const [refused] = await ask(team.owner, calls('thread_history_read', {}));
     expect(refused).toMatchObject({ code: 'invalid_tool_input' });
   });
+
+  it('finds mixed-case separated words and exact quoted words while refusing oversized queries', async () => {
+    provider.answer = () => ({ text: 'Noted.' });
+    await earlier.say("Let's deploy PostgreSQL 17 on Friday with max_retries=5 and ENG-4821.");
+    await earlier.say('Shipping and spinning checks are green.');
+    await earlier.say('Please pin this release version.');
+
+    const [mixed, quoted, unclosed, emptyQuotes, tooLong, tooMany] = await ask(
+      team.owner,
+      calls(
+        'thread_history_read',
+        { query: 'PostgreSQL friday' },
+        { query: '"pin"' },
+        { query: '"blue do' },
+        { query: '""' },
+        { query: 'a'.repeat(257) },
+        { query: Array.from({ length: 33 }, (_, i) => `k${i}`).join(' ') }
+      )
+    );
+    expect(texts(mixed)).toEqual([
+      "Let's deploy PostgreSQL 17 on Friday with max_retries=5 and ENG-4821.",
+    ]);
+    expect(texts(quoted)).toEqual(['Please pin this release version.']);
+    expect(texts(unclosed).sort()).toEqual([
+      'The first code word is blue door.',
+      'The second code word is blue door again.',
+    ]);
+    expect(emptyQuotes).toEqual({ items: [], next: null });
+    expect(tooLong).toMatchObject({ code: 'invalid_tool_input' });
+    expect(tooMany).toMatchObject({ code: 'invalid_tool_input' });
+  });
+
+  it('keeps private and restricted file-backed messages hidden from unauthorized callers', async () => {
+    const { workspaceId } = team;
+    // > 65,536 bytes once JSON-wrapped so both Items spill out of SQLite into immutable files.
+    const filler = 'Background notes. '.repeat(3_630);
+    provider.answer = () => ({ text: `Private obsidian beacon. ${filler}` });
+    await others.say('Store private file note.');
+
+    const restricted = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Restricted log', visibility: 'workspace' },
+        team.owner.session
+      )
+    );
+    ok(
+      await core.call(
+        'thread.message-append',
+        {
+          workspaceId,
+          threadId: restricted.id,
+          text: `Restricted obsidian beacon. ${filler}`,
+        },
+        team.owner.session
+      )
+    );
+    await restrictThread(core, workspaceId, team.owner, {
+      target: restricted.id,
+      readers: [team.owner],
+    });
+
+    const threadIds = (result: unknown) =>
+      ((result as { items: { threadId: string }[] }).items ?? []).map(({ threadId }) => threadId);
+
+    // Owner sees only their restricted Thread, never member's private file-backed message.
+    const [ownerFound] = await ask(
+      team.owner,
+      calls('thread_history_read', { query: 'obsidian beacon' })
+    );
+    expect(threadIds(ownerFound)).toEqual([restricted.id]);
+    expect(JSON.stringify(ownerFound)).toContain('Restricted obsidian beacon.');
+    expect(JSON.stringify(ownerFound)).not.toContain('Private obsidian beacon.');
+
+    // Member sees only their own private file-backed message, never owner's restricted Thread.
+    const [memberFound] = await ask(
+      team.member,
+      calls('thread_history_read', { query: 'obsidian beacon' })
+    );
+    expect(threadIds(memberFound)).toEqual([others.threadId]);
+    expect(JSON.stringify(memberFound)).toContain('Private obsidian beacon.');
+    expect(JSON.stringify(memberFound)).not.toContain('Restricted obsidian beacon.');
+  });
+
+  it('searches newest-first, reports stoppedAtBound on older file-backed history without leaking unreadable restricted pages, and finds older matches with cursor', async () => {
+    const { workspaceId } = team;
+    // Place an older shared match before 136 restricted file-backed messages (owner-only), then
+    // verify: (1) member skips owner's unreadable restricted pages and finds the older shared
+    // match on page 1 without stoppedAtBound; (2) owner's newest-first scan hits SEARCH_PAGES on
+    // their own 136 readable file-backed messages and reaches the older match via cursor; (3) a
+    // newest match appended after the 136 messages is found immediately on page 1.
+    const sharedOld = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Older shared archive', visibility: 'workspace' },
+        team.owner.session
+      )
+    );
+    ok(
+      await core.call(
+        'thread.message-append',
+        {
+          workspaceId,
+          threadId: sharedOld.id,
+          text: 'Lantern lighthouse found beyond the scan bound.',
+        },
+        team.owner.session
+      )
+    );
+
+    const ownerRestrictedBulk = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Owner restricted bulk archive', visibility: 'workspace' },
+        team.owner.session
+      )
+    );
+    // 136 messages of ~65.5 KiB each (~8.9 MiB total, fewer than PAGE.rows=512) spill to immutable
+    // files and exceed SEARCH_PAGES (8) * PAGE.bytes (1 MiB) only for callers who may read them.
+    const padding = 'Archive padding without target words. '.repeat(1_720);
+    for (let i = 0; i < 136; i += 1) {
+      ok(
+        await core.call(
+          'thread.message-append',
+          {
+            workspaceId,
+            threadId: ownerRestrictedBulk.id,
+            text: `Bulk ${i}: ${padding}`,
+          },
+          team.owner.session
+        )
+      );
+    }
+    await restrictThread(core, workspaceId, team.owner, {
+      target: ownerRestrictedBulk.id,
+      readers: [team.owner],
+    });
+
+    // Member cannot read owner's restricted bulk messages, so they never burn SEARCH_PAGES or leak via stoppedAtBound.
+    const [memberResult] = await ask(
+      team.member,
+      calls('thread_history_read', { query: 'Lantern lighthouse', limit: 20 })
+    );
+    expect(texts(memberResult)).toEqual(['Lantern lighthouse found beyond the scan bound.']);
+    expect((memberResult as { stoppedAtBound?: boolean }).stoppedAtBound).toBeUndefined();
+
+    // Owner reads newest-first through their own 136 readable file-backed messages -> stoppedAtBound on page 1,
+    // then following the cursor finds the older shared message.
+    const results = await ask(team.owner, (before) => {
+      if (before.length >= 4) return null;
+      const previous = before.at(-1) as { next?: string | null } | undefined;
+      if (before.length > 0 && !previous?.next) return null;
+      return {
+        name: 'thread_history_read',
+        arguments: {
+          query: 'Lantern lighthouse',
+          limit: 20,
+          ...(previous?.next ? { cursor: previous.next } : {}),
+        },
+      };
+    });
+
+    expect(results.length).toBeGreaterThanOrEqual(2);
+    expect(results[0]).toMatchObject({
+      items: [],
+      next: expect.any(String),
+      stoppedAtBound: true,
+    });
+    const last = results.at(-1) as {
+      items: { text: string }[];
+      next: string | null;
+      stoppedAtBound?: boolean;
+    };
+    expect(texts(last)).toEqual(['Lantern lighthouse found beyond the scan bound.']);
+    expect(last.next).toBeNull();
+    expect(last.stoppedAtBound).toBeUndefined();
+
+    // A newest match appended AFTER the 136 bulk files is found immediately on page 1.
+    ok(
+      await core.call(
+        'thread.message-append',
+        {
+          workspaceId,
+          threadId: sharedOld.id,
+          text: 'Lantern lighthouse newest entry on page one.',
+        },
+        team.owner.session
+      )
+    );
+    const [newestFirst] = await ask(
+      team.owner,
+      calls('thread_history_read', { query: 'Lantern lighthouse', limit: 1 })
+    );
+    expect(texts(newestFirst)).toEqual(['Lantern lighthouse newest entry on page one.']);
+    expect((newestFirst as { stoppedAtBound?: boolean }).stoppedAtBound).toBeUndefined();
+  });
 });
 
 describe('skill.read', () => {
+  beforeAll(async () => {
+    await core.stop();
+    const path = join(team.dataRoot, 'workspaces', team.workspaceId, 'config', 'workspace.jsonc');
+    const config = JSON.parse(await readFile(path, 'utf8'));
+    config.workspace.assistant = { resources: { skillIds: [SKILL, 'skill-that-is-gone'] } };
+    await writeFile(path, JSON.stringify(config));
+    core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  });
+
   it('lists only the Skills that the Workspace selected for its Assistant', async () => {
     const [listed] = await ask(team.owner, calls('skill_read', {}));
     expect(listed).toMatchObject({ skills: [{ skillId: SKILL, name: SKILL, available: true }] });

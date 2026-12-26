@@ -28,28 +28,18 @@ import { makeVaultHistoryInert } from './vault-portable.js';
 export type StorageMigrationScope = 'core' | 'user' | 'workspace' | 'app';
 
 /** Server files with independent service or extension journals. */
-export type SplitStorageOwner = Exclude<StorageOwner, 'control-kernel'> | 'discord';
+export type SplitStorageOwner = Exclude<StorageOwner, 'control-kernel'>;
 
 /** The deployed journal and Data Root directory use the same flat owner path. */
 export const SPLIT_STORAGE_JOURNALS = {
-  'server-work': 'services/server-work',
   'server-knowledge': 'services/server-knowledge',
-  communication: 'services/communication',
-  'security-trigger': 'services/security-trigger',
   nanohost: 'extensions/nanohost',
-  'openai-agents': 'extensions/openai-agents',
-  discord: 'extensions/discord',
 } as const satisfies Record<SplitStorageOwner, string>;
 
 /** Relative path under `dataRoot` for each split Server owner's SQLite database. */
 export const SPLIT_STORAGE_DB_PATHS = {
-  'server-work': 'server/services/server-work/state.sqlite',
   'server-knowledge': 'server/knowledge/knowledge.sqlite',
-  communication: 'server/services/communication/state.sqlite',
-  'security-trigger': 'server/services/security-trigger/state.sqlite',
   nanohost: 'server/extensions/nanohost/state.sqlite',
-  'openai-agents': 'server/extensions/openai-agents/state.sqlite',
-  discord: 'server/extensions/discord/state.sqlite',
 } as const satisfies Record<SplitStorageOwner, string>;
 
 type NativeMigrationScope =
@@ -555,13 +545,21 @@ export function assertCurrentCoreSchema(
   }
 }
 
+/** Returns whether one scoped database still has unapplied entries in its shipped native journal. */
+export function hasPendingScopedMigrations(
+  sqlite: SetupDb['sqlite'],
+  scope: StorageMigrationScope,
+  migrationsFolder = findMigrationsFolder(scope)
+): boolean {
+  assertSupportedNativeLedger(sqlite, scope, migrationsFolder);
+  const journal = readJournal(migrationsFolder);
+  const applied = listAppliedNativeMigrationIds(sqlite, scope, migrationsFolder);
+  return journal.entries.some((entry) => !applied.includes(`${scope}_${entry.tag}`));
+}
+
 /** Reads the existing App journal before its recovery copy and native DDL are prepared. */
 export function hasPendingAppMigrations(sqlite: SetupDb['sqlite']): boolean {
-  const migrationsFolder = findMigrationsFolder('app');
-  assertSupportedNativeLedger(sqlite, 'app', migrationsFolder);
-  const journal = readJournal(migrationsFolder);
-  const applied = listAppliedNativeMigrationIds(sqlite, 'app', migrationsFolder);
-  return journal.entries.some((entry) => !applied.includes(`app_${entry.tag}`));
+  return hasPendingScopedMigrations(sqlite, 'app');
 }
 
 /**
@@ -1105,6 +1103,52 @@ export function verifyExistingWorkspaceGeneration(
   verifyExisting: (tx: StorageReadTx) => void
 ): boolean {
   return inspectExistingWorkspaceGeneration(targetPath, verifyExisting).status === 'verified';
+}
+
+/**
+ * Migrates an existing Workspace generation database to the current Workspace journal if pending
+ * migrations remain, and closes it clean at rest when requested.
+ *
+ * Checks integrity and native journal admission read-only before opening a writable handle so a
+ * corrupt, empty, or unsupported database is never modified.
+ */
+export function migrateWorkspaceGenerationFile(
+  targetPath: string,
+  options?: { readonly requireCleanAtRest?: boolean | undefined }
+): void {
+  if (!existsSync(targetPath) || statSync(targetPath).size === 0) {
+    throw new Error('Workspace generation database is missing or empty.');
+  }
+  let pending = false;
+  const inspect = new Database(targetPath, { fileMustExist: true, readonly: true, timeout: 5 });
+  try {
+    inspect.pragma('query_only = ON');
+    if (inspect.pragma('quick_check', { simple: true }) !== 'ok') {
+      throw new Error('Workspace generation database failed integrity check.');
+    }
+    assertSupportedNativeLedger(inspect, 'workspace');
+    assertNativeBaseline(inspect, 'workspace');
+    pending = hasPendingScopedMigrations(inspect, 'workspace');
+  } finally {
+    inspect.close();
+  }
+  const requireCleanAtRest = options?.requireCleanAtRest === true;
+  if (
+    !pending &&
+    (!requireCleanAtRest || (!existsSync(`${targetPath}-wal`) && !existsSync(`${targetPath}-shm`)))
+  ) {
+    return;
+  }
+  const sqlite = new Database(targetPath, { fileMustExist: true, timeout: 5 });
+  try {
+    configureOwnedSqlite(sqlite);
+    if (pending) {
+      applyNativeScopeMigrations(sqlite, 'workspace');
+    }
+    controlStoreFor(sqlite).closeClean({ requireCleanAtRest });
+  } finally {
+    if (sqlite.open) sqlite.close();
+  }
 }
 
 /** Idempotently unlinks an unpublished staged Workspace generation after W3/W2 abort. */

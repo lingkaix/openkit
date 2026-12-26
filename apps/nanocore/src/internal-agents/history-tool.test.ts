@@ -3,8 +3,9 @@ import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { GivenPage, PageChange } from '../knowledge/knowledge-given.js';
 import { knowledgeWorkItemId } from '../runtime/core-run-turns.js';
+import { historySearchOperations } from '../runtime/history-message-search.js';
 import { appendThreadMessage, openThread } from '../runtime/thread-commands.js';
-import { workspaceHistory } from '../runtime/work-history.js';
+import { connectHistory, workspaceHistory } from '../runtime/work-history.js';
 import { createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import {
@@ -254,7 +255,7 @@ describe('A-POL-59: the Knowledge behind an answer of another conversation', () 
       ['Who opened the blue door?', undefined],
     ];
     const known = ({ text, knowledge }: Record<string, unknown>) => [text, knowledge];
-    expect(items.map(known)).toEqual(told);
+    expect(items.map(known)).toEqual([...told].reverse());
     const range = { threadId: other, firstItemId: first, lastItemId: last };
     expect((await read({ range, limit: 20 })).items.map(known)).toEqual(told);
   });
@@ -271,3 +272,460 @@ describe('A-POL-59: the Knowledge behind an answer of another conversation', () 
     ]);
   });
 });
+
+it('keeps shared history search hits and continuation invariant to private, restricted, and file-backed messages hidden from the conversation', async () => {
+  const sharedConversation = await addThread('workspace');
+  const sharedHistory = await addThread('workspace');
+  const privateThread = await addThread('private');
+  const restrictedThread = await addThread('workspace');
+
+  const olderMatch = await say(sharedHistory, 'Shared harbor lantern schedule alpha.');
+  const newerMatch = await say(sharedHistory, 'Shared harbor lantern schedule beta.');
+
+  // Capture exact baseline before adding any private or restricted messages.
+  const baselineAll = await reader(sharedConversation, [restrictedThread]).read({
+    query: 'harbor lantern',
+    limit: 20,
+  });
+  expect(baselineAll.items.map(({ itemId }: { itemId: string }) => itemId)).toEqual([
+    newerMatch,
+    olderMatch,
+  ]);
+  expect(baselineAll.next).toBeNull();
+  expect(baselineAll.stoppedAtBound).toBeUndefined();
+
+  const baselinePage1 = await reader(sharedConversation, [restrictedThread]).read({
+    query: 'harbor lantern',
+    limit: 1,
+  });
+  expect(baselinePage1.items.map(({ itemId }: { itemId: string }) => itemId)).toEqual([newerMatch]);
+  expect(baselinePage1.next).toEqual(expect.any(String));
+  expect(baselinePage1.stoppedAtBound).toBeUndefined();
+
+  const baselinePage2 = await reader(sharedConversation, [restrictedThread]).read({
+    query: 'harbor lantern',
+    limit: 1,
+    cursor: baselinePage1.next,
+  });
+  expect(baselinePage2.items.map(({ itemId }: { itemId: string }) => itemId)).toEqual([olderMatch]);
+  expect(baselinePage2.next).toBeNull();
+  expect(baselinePage2.stoppedAtBound).toBeUndefined();
+
+  // Add >4,096 newer private inline messages, >9 MiB of file-backed private messages (above the
+  // 8 MiB visible byte budget), restricted inline and file-backed messages, and interleaved blocks
+  // that cross the raw-row per-read cap among hidden rows.
+  const { owner } = historyOf();
+  const appendBulkMessages = async (threadId: string, texts: readonly string[]): Promise<void> => {
+    const chunkSize = 1000;
+    for (let offset = 0; offset < texts.length; offset += chunkSize) {
+      const slice = texts.slice(offset, offset + chunkSize);
+      const turnId = await startTurn(threadId);
+      const at = new Date().toISOString();
+      const items: Item[] = slice.map(
+        (text) =>
+          ({
+            id: allocateEntityId('it'),
+            owner,
+            threadId,
+            turnId,
+            status: 'completed',
+            type: 'user-message',
+            actor: { kind: 'user', id: MEMBER },
+            text,
+            createdAt: at,
+            completedAt: at,
+          }) as Item
+      );
+      await endTurn({ ...historyOf(), caller: CORE_CALLER }, turnId, {
+        outcome: 'completed',
+        items,
+      });
+    }
+  };
+
+  // Interleave 9 blocks of (1 visible non-matching shared message + 470 private messages = 4,230
+  // private messages > 4,096 and > 2 x MAX_RAW_ROWS_PER_CALL) so a raw batch ending among hidden
+  // rows would exhaust SEARCH_PAGES if it charged a full visible page.
+  for (let block = 0; block < 9; block += 1) {
+    await say(sharedHistory, `Shared unrelated note block ${block}.`);
+    await appendBulkMessages(
+      privateThread,
+      Array.from({ length: 470 }, (_, i) => `Private filler block ${block} message ${i}.`)
+    );
+  }
+
+  // Add >8.5 MiB of file-backed (>64 KiB each) private and restricted messages (exceeding the
+  // 8 MiB visible byte budget), including matches.
+  const largePadding = 'filler '.repeat(300_000); // ~2.1 MiB -> spills to content file
+  const matchPadding = 'filler '.repeat(12_000); // ~84 KiB -> spills to content file
+  const privateFileMatchText = `Private file harbor lantern secret ${matchPadding}`;
+  const restrictedFileMatchText = `Restricted file harbor lantern secret ${matchPadding}`;
+  await appendBulkMessages(privateThread, [
+    ...Array.from({ length: 4 }, (_, i) => `Private large filler ${i} ${largePadding}`),
+    privateFileMatchText,
+  ]);
+  const privateInlineMatch = await say(privateThread, 'Private inline harbor lantern secret.');
+  await appendBulkMessages(restrictedThread, [
+    `Restricted large filler ${matchPadding}`,
+    restrictedFileMatchText,
+  ]);
+  const restrictedInlineMatch = await say(
+    restrictedThread,
+    'Restricted inline harbor lantern secret.'
+  );
+
+  // Shared conversation MUST get identical hits, identical null/non-null continuation, and no stop sign.
+  const sharedAfterAll = await reader(sharedConversation, [restrictedThread]).read({
+    query: 'harbor lantern',
+    limit: 20,
+  });
+  expect(sharedAfterAll.items.map(({ itemId }: { itemId: string }) => itemId)).toEqual(
+    baselineAll.items.map(({ itemId }: { itemId: string }) => itemId)
+  );
+  expect(sharedAfterAll.next).toBeNull();
+  expect(sharedAfterAll.stoppedAtBound).toBeUndefined();
+
+  const sharedAfterPage1 = await reader(sharedConversation, [restrictedThread]).read({
+    query: 'harbor lantern',
+    limit: 1,
+  });
+  expect(sharedAfterPage1.items.map(({ itemId }: { itemId: string }) => itemId)).toEqual([
+    newerMatch,
+  ]);
+  expect(sharedAfterPage1.next).toEqual(expect.any(String));
+  expect(sharedAfterPage1.stoppedAtBound).toBeUndefined();
+
+  const sharedAfterPage2 = await reader(sharedConversation, [restrictedThread]).read({
+    query: 'harbor lantern',
+    limit: 1,
+    cursor: sharedAfterPage1.next,
+  });
+  expect(sharedAfterPage2.items.map(({ itemId }: { itemId: string }) => itemId)).toEqual([
+    olderMatch,
+  ]);
+  expect(sharedAfterPage2.next).toBeNull();
+  expect(sharedAfterPage2.stoppedAtBound).toBeUndefined();
+
+  // Control: a private conversation of the same person finds the private and restricted inline and
+  // file-backed matches.
+  const privateConversation = await addThread('private');
+  const privateTurnId = await startTurn(privateConversation);
+  const privateResult = await reader(
+    privateConversation,
+    [restrictedThread],
+    noKnowledge(),
+    privateTurnId
+  ).read({
+    query: 'harbor lantern',
+    limit: 20,
+  });
+  expect(privateResult.items, JSON.stringify(privateResult)).toBeDefined();
+  const privateFoundIds = privateResult.items.map(({ itemId }: { itemId: string }) => itemId);
+  const privateFoundTexts = privateResult.items.map(({ text }: { text: string }) => text);
+  expect(privateFoundIds).toContain(privateInlineMatch);
+  expect(privateFoundIds).toContain(restrictedInlineMatch);
+  expect(
+    privateFoundTexts.some((text: string) => text.includes('Private file harbor lantern'))
+  ).toBe(true);
+  expect(
+    privateFoundTexts.some((text: string) => text.includes('Restricted file harbor lantern'))
+  ).toBe(true);
+}, 60_000);
+
+async function appendBulkMessagesIn(
+  hist: ReturnType<typeof workspaceHistory>,
+  threadId: string,
+  texts: readonly string[]
+): Promise<void> {
+  for (let offset = 0; offset < texts.length; offset += 1000) {
+    const turnId = allocateEntityId('tu');
+    await createTurn(hist, {
+      turn: {
+        id: turnId,
+        owner: hist.owner,
+        threadId,
+        triggerActor: { kind: 'user', id: MEMBER },
+        error: null,
+        configVersion: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'batch',
+      start: true,
+    });
+    const at = new Date().toISOString();
+    const items: Item[] = texts.slice(offset, offset + 1000).map(
+      (text) =>
+        ({
+          id: allocateEntityId('it'),
+          owner: hist.owner,
+          threadId,
+          turnId,
+          status: 'completed',
+          type: 'user-message',
+          actor: { kind: 'user', id: MEMBER },
+          text,
+          createdAt: at,
+          completedAt: at,
+        }) as Item
+    );
+    await endTurn({ ...hist, caller: CORE_CALLER }, turnId, {
+      outcome: 'completed',
+      items,
+    });
+  }
+}
+
+it('keeps Tool continuation and stoppedAtBound identical across hidden-row counts at the exact 8 MiB byte cap', async () => {
+  // Measure inline row framing bytes once through the storage owner so 256 rows equal exactly 8 MiB.
+  const probeBody = 'q'.repeat(31 * 1024);
+  const probeThread = await addThread('workspace');
+  await appendBulkMessagesIn(historyOf(), probeThread, [probeBody]);
+  const { client, target, request } = await connectHistory(historyOf());
+  const probePage = await client.read(target, historySearchOperations.ops.messages, {
+    ...request,
+    query: 'unmatched-needle',
+    before: null,
+    projection: 'tool',
+  });
+  const framingBytes = probePage.readableBytes - probeBody.length;
+  const exactRowTextLen = 32 * 1024 - framingBytes;
+  expect(exactRowTextLen).toBeGreaterThan(30 * 1024);
+  const exactBody = 'q'.repeat(exactRowTextLen);
+  const visibleRows = Array.from({ length: 256 }, () => exactBody);
+
+  const runCase = async (hiddenCount: number) => {
+    const local = await createWorkspaceFixture([MEMBER]);
+    try {
+      const caller: StorageCaller = {
+        kind: 'user',
+        userId: MEMBER,
+        isDeploymentAdministrator: false,
+        closed: { threadIds: [], restrictedThreadIds: [], workspaceIds: [] },
+      };
+      const hist = workspaceHistory(local.dataRoot, local.workspaceId, caller);
+      const mkCmd = () => ({
+        actor: { kind: 'user' as const, id: MEMBER },
+        authentication: null,
+        requestId: randomUUID(),
+      });
+      const sharedConv = (
+        await openThread(hist, {
+          ...mkCmd(),
+          userId: MEMBER,
+          visibility: 'workspace',
+          name: 'Conv',
+        })
+      ).id;
+      const sharedHist = (
+        await openThread(hist, {
+          ...mkCmd(),
+          userId: MEMBER,
+          visibility: 'workspace',
+          name: 'Hist',
+        })
+      ).id;
+      const priv = (
+        await openThread(hist, { ...mkCmd(), userId: MEMBER, visibility: 'private', name: 'Priv' })
+      ).id;
+
+      if (hiddenCount > 0) {
+        await appendBulkMessagesIn(
+          hist,
+          priv,
+          Array.from({ length: hiddenCount }, (_, i) => `Older hidden private row ${i}.`)
+        );
+      }
+      await appendBulkMessagesIn(hist, sharedHist, visibleRows);
+
+      const turnId = allocateEntityId('tu');
+      await createTurn(hist, {
+        turn: {
+          id: turnId,
+          owner: hist.owner,
+          threadId: sharedConv,
+          triggerActor: { kind: 'user', id: MEMBER },
+          error: null,
+          configVersion: null,
+          startedAt: null,
+          completedAt: null,
+          durationMs: null,
+        },
+        preview: 'ask',
+        start: true,
+      });
+
+      const { tool } = createHistoryReader({
+        turnId,
+        outputThreadId: sharedConv,
+        readAs: (use) => use(hist),
+        openGiven: () => ({ knowledgeOf: async () => new Map() }),
+        recordGiven: async () => undefined,
+      });
+      const read = async (value: object) => {
+        const res = await tool.execute(value, {
+          signal: new AbortController().signal,
+          toolOccurrence: 1,
+        } as Parameters<typeof tool.execute>[1]);
+        return JSON.parse(res.content[0]?.type === 'text' ? res.content[0].text : '{}');
+      };
+
+      const page1 = await read({ query: 'unmatched-needle', limit: 20 });
+      const page2 =
+        page1.next !== null
+          ? await read({ query: 'unmatched-needle', limit: 20, cursor: page1.next })
+          : null;
+      return {
+        page1Items: page1.items.length,
+        page1HasNext: page1.next !== null,
+        page1Stopped: page1.stoppedAtBound === true,
+        page2Items: page2 ? page2.items.length : null,
+        page2HasNext: page2 ? page2.next !== null : null,
+        page2Stopped: page2 ? page2.stoppedAtBound === true : null,
+      };
+    } finally {
+      await local.close();
+    }
+  };
+
+  const n0 = await runCase(0);
+  const nUnder = await runCase(2040);
+  const nOver = await runCase(2050);
+
+  expect(nUnder).toEqual(n0);
+  expect(nOver).toEqual(n0);
+  expect(n0).toEqual({
+    page1Items: 0,
+    page1HasNext: true,
+    page1Stopped: true,
+    page2Items: 0,
+    page2HasNext: false,
+    page2Stopped: false,
+  });
+}, 60_000);
+
+it('keeps Tool continuation and stoppedAtBound identical across hidden-row counts for an oversized 9 MiB file and progresses past it', async () => {
+  const oversizedBody = `Oversized shared payload ${'z'.repeat(9 * 1024 * 1024)}`;
+
+  const runCase = async (hiddenCount: number) => {
+    const local = await createWorkspaceFixture([MEMBER]);
+    try {
+      const caller: StorageCaller = {
+        kind: 'user',
+        userId: MEMBER,
+        isDeploymentAdministrator: false,
+        closed: { threadIds: [], restrictedThreadIds: [], workspaceIds: [] },
+      };
+      const hist = workspaceHistory(local.dataRoot, local.workspaceId, caller);
+      const mkCmd = () => ({
+        actor: { kind: 'user' as const, id: MEMBER },
+        authentication: null,
+        requestId: randomUUID(),
+      });
+      const sharedConv = (
+        await openThread(hist, {
+          ...mkCmd(),
+          userId: MEMBER,
+          visibility: 'workspace',
+          name: 'Conv',
+        })
+      ).id;
+      const sharedHist = (
+        await openThread(hist, {
+          ...mkCmd(),
+          userId: MEMBER,
+          visibility: 'workspace',
+          name: 'Hist',
+        })
+      ).id;
+      const priv = (
+        await openThread(hist, { ...mkCmd(), userId: MEMBER, visibility: 'private', name: 'Priv' })
+      ).id;
+
+      // Oldest row: one shared match proving Page 2 progresses past the oversized 9 MiB file.
+      const olderMatch = (
+        await appendThreadMessage(hist, {
+          ...mkCmd(),
+          threadId: sharedHist,
+          text: 'Shared lighthouse signal after oversized file.',
+        })
+      ).itemId;
+
+      if (hiddenCount > 0) {
+        await appendBulkMessagesIn(
+          hist,
+          priv,
+          Array.from({ length: hiddenCount }, (_, i) => `Older hidden private row ${i}.`)
+        );
+      }
+
+      // Newest row: one 9 MiB visible non-matching file (exceeds the 8 MiB search byte cap alone).
+      await appendBulkMessagesIn(hist, sharedHist, [oversizedBody]);
+
+      const turnId = allocateEntityId('tu');
+      await createTurn(hist, {
+        turn: {
+          id: turnId,
+          owner: hist.owner,
+          threadId: sharedConv,
+          triggerActor: { kind: 'user', id: MEMBER },
+          error: null,
+          configVersion: null,
+          startedAt: null,
+          completedAt: null,
+          durationMs: null,
+        },
+        preview: 'ask',
+        start: true,
+      });
+
+      const { tool } = createHistoryReader({
+        turnId,
+        outputThreadId: sharedConv,
+        readAs: (use) => use(hist),
+        openGiven: () => ({ knowledgeOf: async () => new Map() }),
+        recordGiven: async () => undefined,
+      });
+      const read = async (value: object) => {
+        const res = await tool.execute(value, {
+          signal: new AbortController().signal,
+          toolOccurrence: 1,
+        } as Parameters<typeof tool.execute>[1]);
+        return JSON.parse(res.content[0]?.type === 'text' ? res.content[0].text : '{}');
+      };
+
+      const page1 = await read({ query: 'lighthouse signal', limit: 20 });
+      const page2 =
+        page1.next !== null
+          ? await read({ query: 'lighthouse signal', limit: 20, cursor: page1.next })
+          : null;
+      return {
+        page1Items: page1.items.length,
+        page1HasNext: page1.next !== null,
+        page1Stopped: page1.stoppedAtBound === true,
+        page2Matched:
+          page2 !== null && page2.items.length === 1 && page2.items[0]?.itemId === olderMatch,
+        page2HasNext: page2 ? page2.next !== null : null,
+        page2Stopped: page2 ? page2.stoppedAtBound === true : null,
+      };
+    } finally {
+      await local.close();
+    }
+  };
+
+  const n0 = await runCase(0);
+  const nUnder = await runCase(2040);
+  const nOver = await runCase(2050);
+
+  expect(nUnder).toEqual(n0);
+  expect(nOver).toEqual(n0);
+  expect(n0).toEqual({
+    page1Items: 0,
+    page1HasNext: true,
+    page1Stopped: true,
+    page2Matched: true,
+    page2HasNext: false,
+    page2Stopped: false,
+  });
+}, 60_000);

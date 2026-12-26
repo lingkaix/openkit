@@ -23,7 +23,6 @@ import { readAdmittedServerPolicy } from '../policy/admitted-document.js';
 import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
 import type { CoreDb } from '../storage/db.js';
 import { findSchedulerAdmissionForTurnOffMain } from '../storage/scheduler-storage-ops.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 import {
   AccessTokenScopeError,
   createOpenKitAccessTokenSecret,
@@ -101,13 +100,8 @@ async function publicOwnedAdminTokens(coreDb: Pick<CoreDb, 'dataRoot'>, userId: 
 export interface CommunicationCredentials {
   readBinding(
     userId: string
-  ): Promise<
-    StorageResult<'communication', { readonly revision: string; readonly pairedAt: number } | null>
-  >;
-  unbind(input: {
-    readonly actor: Actor;
-    readonly bindingRevision: string;
-  }): Promise<StorageResult<'communication', void>>;
+  ): Promise<{ readonly revision: string; readonly pairedAt: number } | null>;
+  unbind(input: { readonly actor: Actor; readonly bindingRevision: string }): Promise<void>;
 }
 
 /** Minimal turn lookup/interrupt seam for worker-run credential observation & revocation. */
@@ -140,16 +134,10 @@ export interface InboundCredentialOwners {
   readonly nanoHostSessionAuthority?: NanoHostTransportSessionAuthority | undefined;
 }
 
-const unavailableCommunication = {
-  state: 'unavailable',
-  owner: 'communication',
-  reason: 'missing',
-} as const;
-
 /** Joins the human credential family to independently admitted storage owners. */
 export function createCommunicationCredentialOperationImplementations(
   owners: InboundCredentialOwners & {
-    readonly communicationCredentials?: CommunicationCredentials;
+    readonly communicationCredentials: CommunicationCredentials;
     // A rejected read reaches the caller as a typed storage failure, never as an empty list.
     readonly listNanoHostTransportTokens?: (
       signal?: AbortSignal
@@ -160,8 +148,6 @@ export function createCommunicationCredentialOperationImplementations(
     ) => Promise<void>;
   }
 ) {
-  const readBinding = (userId: string) =>
-    owners.communicationCredentials?.readBinding(userId) ?? unavailableCommunication;
   const { coreDb, mode } = owners;
   const storage = () => {
     if (!coreDb) {
@@ -184,8 +170,6 @@ export function createCommunicationCredentialOperationImplementations(
     return storage();
   };
   const missing = () => new OperationError('credential_not_found', 'Credential not found.', 404);
-  const communicationUnavailable = () =>
-    new OperationError('channel_storage_unavailable', 'Communication storage is unavailable.', 503);
   const runs = async (userId: string) => {
     const owned: ReturnType<WorkerControlGateway['listCredentialRuns']> = [];
     for (const run of owners.workerControlGateway?.listCredentialRuns() ?? []) {
@@ -273,12 +257,12 @@ export function createCommunicationCredentialOperationImplementations(
           current: actor.kind === 'session' && actor.sessionId === session.id,
         });
       }
-      const binding = await readBinding(actor.userId);
-      if (binding.state === 'ready' && binding.value) {
+      const binding = await owners.communicationCredentials.readBinding(actor.userId);
+      if (binding) {
         items.push({
           kind: 'discord-pairing',
-          id: binding.value.revision,
-          issuedAt: new Date(binding.value.pairedAt).toISOString(),
+          id: binding.revision,
+          issuedAt: new Date(binding.pairedAt).toISOString(),
         });
       }
       for (const run of await runs(actor.userId)) {
@@ -354,14 +338,12 @@ export function createCommunicationCredentialOperationImplementations(
           return { status: 'revoked' as const };
         }
         case 'discord-pairing': {
-          const binding = await readBinding(actor.userId);
-          if (binding.state !== 'ready') throw communicationUnavailable();
-          if (binding.value?.revision !== input.id) throw missing();
-          const result = await owners.communicationCredentials?.unbind({
+          const binding = await owners.communicationCredentials.readBinding(actor.userId);
+          if (binding?.revision !== input.id) throw missing();
+          await owners.communicationCredentials.unbind({
             actor,
             bindingRevision: input.id,
           });
-          if (result?.state !== 'ready') throw communicationUnavailable();
           return { status: 'revoked' as const };
         }
         case 'nanohost-transport': {

@@ -551,5 +551,205 @@ export type ReleaseBuildIdentity = z.infer<typeof ReleaseBuildIdentitySchema>;
 /** App-facing diagnostics response. */
 export type AppDiagnosticsResponse = z.infer<typeof AppDiagnosticsResponseSchema>;
 
+/** Closed security-posture area identifiers. */
+export const SecurityPostureAreaSchema = z.enum([
+  'listener',
+  'signup',
+  'token-lifetime',
+  'vault-file-mode',
+  'backup-age',
+  'version',
+]);
+
+/** Closed code-assigned security-posture finding identifiers (`A-SEC-4`). */
+export const SecurityPostureFindingCodeSchema = z.enum([
+  'listener_app_certificate_expired',
+  'listener_app_certificate_expiring',
+  'listener_nanohost_certificate_expired',
+  'listener_nanohost_certificate_expiring',
+  'listener_certificate_unknown',
+  'listener_server_plaintext_public_url',
+  'listener_insecure_cors_origin',
+  'listener_restart_pending',
+  'signup_open',
+  'bootstrap_incomplete',
+  'signup_state_unknown',
+  'token_long_lived_admin',
+  'token_long_lived',
+  'token_nanohost_long_lived',
+  'token_nanohost_expiring_soon',
+  'token_state_unknown',
+  'vault_key_file_unsafe',
+  'vault_mode_unknown',
+  'backup_data_root_missing',
+  'backup_data_root_stale',
+  'backup_data_root_unreadable',
+  'backup_workspace_missing',
+  'backup_workspace_stale',
+  'backup_workspace_unreadable',
+  'backup_state_unknown',
+  'version_unidentified_build',
+  'version_non_release_build',
+  'version_config_restart_pending',
+  'version_config_reload_failed',
+]);
+
+const SecurityPostureFindingSchema = z
+  .object({
+    code: SecurityPostureFindingCodeSchema,
+    area: SecurityPostureAreaSchema,
+    severity: z.enum(['action-required', 'warning', 'unknown']),
+    summary: z.string().min(1),
+  })
+  .strict();
+
+const SecurityPostureListenerEndpointSchema = z
+  .object({
+    bindHost: z.string().min(1),
+    bindScope: z.enum(['loopback', 'network']),
+    port: z.number().int().min(1).max(65_535),
+    tlsEnabled: z.boolean(),
+    certificateNotAfter: TimestampSchema.nullable(),
+    certificateState: z.enum(['valid', 'warning', 'expired', 'not-applicable', 'unknown']),
+  })
+  .strict();
+
+const OctalFileModeSchema = z.string().regex(/^0[0-7]{3}$/);
+
+/** Live redacted security-posture report returned by `diagnostics.security-posture`. */
+export const SecurityPostureResponseSchema = z
+  .object({
+    service: z.literal('nanocore'),
+    observedAt: TimestampSchema,
+    overall: z.enum(['ok', 'attention', 'unknown']),
+    unknownAreas: z.array(SecurityPostureAreaSchema),
+    lastDailyReportAt: TimestampSchema.nullable(),
+    listener: z
+      .object({
+        mode: z.enum(['local', 'server']),
+        app: SecurityPostureListenerEndpointSchema,
+        nanoHost: SecurityPostureListenerEndpointSchema.nullable(),
+        publicBaseUrlScheme: z.enum(['https', 'http', 'unset']),
+        nonLoopbackHttpCorsOriginCount: z.number().int().nonnegative(),
+        trustedProxyHops: z.number().int().nonnegative(),
+        restartPending: z.boolean(),
+      })
+      .strict(),
+    signup: z
+      .object({
+        selfSignUpEnabled: z.boolean(),
+        bootstrapState: z.enum([
+          'not-applicable',
+          'complete',
+          'pending',
+          'expired',
+          'missing',
+          'unknown',
+        ]),
+        bootstrapExpiresAt: TimestampSchema.nullable(),
+        pendingRegistrationInviteCount: z.number().int().nonnegative().nullable(),
+        activeUserCount: z.number().int().nonnegative().nullable(),
+      })
+      .strict(),
+    tokenLifetime: z
+      .object({
+        accessTokens: z
+          .object({
+            usableCount: z.number().int().nonnegative(),
+            usableAdminCount: z.number().int().nonnegative(),
+            longLivedCount: z.number().int().nonnegative(),
+            longLivedAdminCount: z.number().int().nonnegative(),
+            expiringSoonCount: z.number().int().nonnegative(),
+            longestLifetimeDays: z.number().int().nonnegative().nullable(),
+          })
+          .strict()
+          .nullable(),
+        nanoHostTokens: z
+          .object({
+            configured: z.boolean(),
+            usableCount: z.number().int().nonnegative(),
+            longLivedCount: z.number().int().nonnegative(),
+            expiringSoonCount: z.number().int().nonnegative(),
+            longestLifetimeDays: z.number().int().nonnegative().nullable(),
+          })
+          .strict()
+          .nullable(),
+        activeSessionCount: z.number().int().nonnegative().nullable(),
+      })
+      .strict(),
+    vaultFileMode: z
+      .object({
+        vaultHealth: z.enum(['available', 'locked', 'unavailable']),
+        keyFileConfigured: z.boolean(),
+        keyFile: z
+          .object({
+            state: z.enum([
+              'not-configured',
+              'ok',
+              'invalid-mode',
+              'wrong-owner',
+              'inside-data-root',
+              'symlink',
+              'not-regular-file',
+              'missing',
+              'unreadable',
+              'unsupported-platform',
+            ]),
+            observedMode: OctalFileModeSchema.nullable(),
+          })
+          .strict(),
+      })
+      .strict(),
+    backupAge: z
+      .object({
+        dataRoot: z
+          .object({
+            state: z.enum(['ok', 'stale', 'none', 'unknown']),
+            latestBackupAt: TimestampSchema.nullable(),
+            ageSeconds: z.number().int().nonnegative().nullable(),
+            unreadableNewerCount: z.number().int().nonnegative().nullable(),
+          })
+          .strict(),
+        workspaces: z
+          .object({
+            state: z.enum(['ok', 'stale', 'missing', 'no-active-workspaces', 'unknown']),
+            activeWorkspaceCount: z.number().int().nonnegative().nullable(),
+            missingBackupWorkspaceCount: z.number().int().nonnegative().nullable(),
+            staleWorkspaceCount: z.number().int().nonnegative().nullable(),
+            unreadableNewerBackupCount: z.number().int().nonnegative().nullable(),
+            oldestLatestBackupAt: TimestampSchema.nullable(),
+            oldestLatestBackupAgeSeconds: z.number().int().nonnegative().nullable(),
+          })
+          .strict(),
+      })
+      .strict(),
+    version: z
+      .object({
+        releaseTag: z.string().min(1).nullable(),
+        sourceCommit: z.string().min(1).nullable(),
+        buildKind: z.enum(['release', 'source', 'unknown']),
+        nodeVersion: z.string().min(1),
+        appUpdateConfigured: z.boolean(),
+        pendingRestartCount: z.number().int().nonnegative(),
+        lastConfigReloadFailed: z.boolean(),
+        agentWorkPaused: z.boolean(),
+      })
+      .strict(),
+    findings: z.array(SecurityPostureFindingSchema),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    addRawSecretIssues(value, ctx, []);
+  });
+
+/** Closed security-posture area identifier. */
+export type SecurityPostureArea = z.infer<typeof SecurityPostureAreaSchema>;
+/** Closed security-posture finding code. */
+export type SecurityPostureFindingCode = z.infer<typeof SecurityPostureFindingCodeSchema>;
+/** One deterministic security-posture finding. */
+export type SecurityPostureFinding = z.infer<typeof SecurityPostureFindingSchema>;
+/** Live redacted security-posture report returned by `diagnostics.security-posture`. */
+export type SecurityPostureResponse = z.infer<typeof SecurityPostureResponseSchema>;
+
 /** Effective native model diagnostics with source-per-leaf values. */
 export type ProviderModelDiagnostic = z.infer<typeof ProviderModelDiagnosticSchema>;

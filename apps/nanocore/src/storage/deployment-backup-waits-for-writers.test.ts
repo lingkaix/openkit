@@ -1,13 +1,18 @@
 // openkit-test-platform: posix
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { afterAll, expect, it } from 'vitest';
+import { afterAll, expect, it, vi } from 'vitest';
+import * as auditEvents from '../audit-events.js';
 import { withNotebookGate } from '../knowledge/notebook-gate.js';
 import { copyRoot, disposeCores, seedTeam } from '../test-support/core-process.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { createDataRootAdminOperationImplementations } from './data-root-admin-operations.js';
+
+vi.mock('../audit-events.js', async (original) => ({
+  ...(await original<typeof auditEvents>()),
+}));
 
 afterAll(disposeCores);
 
@@ -53,4 +58,28 @@ it('A-STO-34: a deployment backup holds the whole change of a notebook that bega
         `${directory}/${step}`
       ).toBe('written');
   await getCoreStorageClient(dataRoot).shutdown();
+});
+
+it('preserves a sealed deployment backup when writing its Server Audit event fails', async () => {
+  const { dataRoot } = await seedTeam().then(async (team) => ({
+    ...team,
+    dataRoot: await copyRoot(team.dataRoot),
+  }));
+  const operations = createDataRootAdminOperationImplementations(
+    dataRoot,
+    new FileStorageAdmission(dataRoot, () => 0n)
+  );
+  const spy = vi
+    .spyOn(auditEvents, 'recordServerAuditEvent')
+    .mockRejectedValueOnce(new Error('Audit write failed.'));
+  try {
+    await expect(operations['backup.create']()).rejects.toThrow('Audit write failed.');
+    const backups = await readdir(`${dataRoot}.backups`);
+    expect(backups).toHaveLength(1);
+    const verified = await operations['backup.verify']({ backupId: backups[0]! });
+    expect(verified.backupId).toBe(backups[0]);
+  } finally {
+    spy.mockRestore();
+    await getCoreStorageClient(dataRoot).shutdown();
+  }
 });

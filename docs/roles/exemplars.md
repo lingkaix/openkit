@@ -13,7 +13,7 @@ Copy this:
 
 - Declare the request, the response and the operation once in `packages/app-api-schemas`. NanoCore imports them and defines no second shape.
 - Keep the implementation thin: it checks what only the entry knows, passes the caller on, calls the storage function, and turns the known refusals of the owner into the public error.
-- Put the decision into the registered storage operation. It checks the caller again, writes the change and the receipt in one transaction, and says how a repeated request is answered. This example needs no audit event. When [Evidence](../core/evidence.md#audit-producers) asks for one, write it in the same transaction with `appendAuditEvent`, as `apps/nanocore/src/agents/agent-storage.ts` does.
+- Put the decision into the registered storage operation. It checks the caller again, writes the change and the receipt in one transaction, and says how a repeated request is answered. This example needs no audit event. When [Evidence](../core/evidence.md#audit-producers) asks for one, write it in the same transaction with `appendAuditEvent`, as `apps/nanocore/src/runtime/agent-storage.ts` does.
 - Give the module one small composition file. It holds no logic.
 
 Do not copy:

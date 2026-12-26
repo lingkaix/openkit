@@ -41,6 +41,7 @@ export interface AskForActionInput extends ThreadCommandRequest {
   readonly serverId: string;
   readonly canonicalArgumentsJson: string;
   readonly argumentsDigest: string;
+  readonly externallyInfluenced?: boolean | undefined;
   readonly intent: Readonly<Record<string, unknown>>;
 }
 
@@ -97,7 +98,7 @@ export const actionApprovalOperations = defineOwnerStorageOperations('History', 
       const userId = text(payload, 'userId');
       if (request.caller.kind !== 'user' || request.caller.userId !== userId)
         refuse('invalid_request', 'user');
-      const { intent } = payload as Partial<AskForActionInput>;
+      const { intent, externallyInfluenced } = payload as Partial<AskForActionInput>;
       if (typeof intent !== 'object') return refuse('invalid_request', 'intent');
       return {
         ...request,
@@ -108,6 +109,7 @@ export const actionApprovalOperations = defineOwnerStorageOperations('History', 
         serverId: text(payload, 'serverId'),
         canonicalArgumentsJson: text(payload, 'canonicalArgumentsJson'),
         argumentsDigest: text(payload, 'argumentsDigest'),
+        ...(externallyInfluenced === true ? { externallyInfluenced: true } : {}),
         intent,
       };
     },
@@ -150,7 +152,8 @@ export const actionApprovalOperations = defineOwnerStorageOperations('History', 
           triggerActor: input.actor,
           error: null,
           configVersion: null,
-          externallyInfluenced: input.ingress === 'remote-mcp',
+          externallyInfluenced:
+            input.externallyInfluenced === true || input.ingress === 'remote-mcp',
           startedAt: now,
           completedAt: null,
           durationMs: null,

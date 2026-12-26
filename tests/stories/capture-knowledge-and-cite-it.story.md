@@ -14,7 +14,7 @@ timeout_seconds: 900
 requires_real_provider: true
 requires_real_codex: false
 anchors:
-  - unresolved:docs/core/knowledge.md
+  - A-KNW-6
 ---
 
 ## Intent

@@ -1856,8 +1856,12 @@ export function usePendingRequestDecision(
       if (state.state !== 'pending')
         return state.state === 'inspect-only'
           ? 'This request requires inspection.'
-          : (settledRequestText(state.resolution, state.disposition) ??
-              `This request is ${state.state}.`);
+          : (settledRequestText(
+              state.resolution,
+              state.disposition,
+              state.ending,
+              state.invalidatingEvent
+            ) ?? `This request is ${state.state}.`);
       if (refused)
         return action === 'withdraw'
           ? 'Withdrawal was refused.'

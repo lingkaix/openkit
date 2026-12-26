@@ -132,6 +132,44 @@ class TurnCancelledError extends Error {
   }
 }
 
+/** One supplied Skill path could not be loaded by Pi or collided with another supplied Skill. */
+class PiManagedSkillLoadError extends Error {
+  public readonly skillIndex: number;
+
+  public constructor(skillIndex: number) {
+    super(`Managed Skill could not be loaded (index ${skillIndex}).`);
+    this.name = 'PiManagedSkillLoadError';
+    this.skillIndex = skillIndex;
+  }
+}
+
+/** Loads each supplied Skill path and fails closed when any requested Skill does not load. */
+function loadManagedSkills(
+  agentDir: string,
+  cwd: string,
+  skillTargetPaths: readonly string[]
+): ReturnType<typeof loadSkills> {
+  const skills: ReturnType<typeof loadSkills>['skills'] = [];
+  const diagnostics: ReturnType<typeof loadSkills>['diagnostics'] = [];
+  const seenNames = new Set<string>();
+  for (const [index, targetPath] of skillTargetPaths.entries()) {
+    const result = loadSkills({
+      agentDir,
+      cwd,
+      includeDefaults: false,
+      skillPaths: [targetPath],
+    });
+    if (result.skills.length === 0) throw new PiManagedSkillLoadError(index);
+    for (const skill of result.skills) {
+      if (seenNames.has(skill.name)) throw new PiManagedSkillLoadError(index);
+      seenNames.add(skill.name);
+      skills.push(skill);
+    }
+    diagnostics.push(...result.diagnostics);
+  }
+  return { skills, diagnostics };
+}
+
 /**
  * One dedicated Pi SDK host: exactly one native conversation, prompted once per Turn.
  *
@@ -267,6 +305,7 @@ export class PiRuntimeHost {
       }
       // Ambient SDK defaults that do not take an explicit directory resolve to the admitted one.
       process.env.PI_CODING_AGENT_DIR = request.agentDir;
+      loadManagedSkills(request.agentDir, request.workingDirectory, request.skillTargetPaths);
       const runtime = await ModelRuntime.create({
         allowModelNetwork: false,
         credentials: new InMemoryCredentialStore(),
@@ -298,7 +337,10 @@ export class PiRuntimeHost {
       this.#fail(
         request.id,
         error instanceof PiSessionIdentityError ? 'identity_failed' : 'setup_failed',
-        error instanceof PiSessionIdentityError ? error.message : 'Pi host setup failed.'
+        error instanceof PiSessionIdentityError || error instanceof PiManagedSkillLoadError
+          ? error.message
+          : 'Pi host setup failed.',
+        error instanceof PiManagedSkillLoadError ? { skillIndex: error.skillIndex } : undefined
       );
     }
   }
@@ -819,12 +861,11 @@ export class PiRuntimeHost {
       settingsManager,
       // Selected supply is a separate native load, so local precedence cannot shadow it.
       skillsOverride: (native) => {
-        const managed = loadSkills({
-          agentDir: request.agentDir,
-          cwd: request.workingDirectory,
-          includeDefaults: false,
-          skillPaths: request.skillTargetPaths,
-        });
+        const managed = loadManagedSkills(
+          request.agentDir,
+          request.workingDirectory,
+          request.skillTargetPaths
+        );
         const managedNames = new Set(managed.skills.map((skill) => skill.name));
         if (native.skills.some((skill) => managedNames.has(skill.name))) {
           console.warn('OpenKit overlay: selected Skills replace colliding native Skills.');
@@ -1069,8 +1110,21 @@ export class PiRuntimeHost {
     this.#io.send({ id, ok: true, result });
   }
 
-  #fail(id: number | null, code: HostErrorCode, message: string): void {
-    this.#io.send({ error: { code, message }, id, ok: false });
+  #fail(
+    id: number | null,
+    code: HostErrorCode,
+    message: string,
+    extra?: { readonly skillIndex?: number }
+  ): void {
+    this.#io.send({
+      error: {
+        code,
+        message,
+        ...(extra?.skillIndex === undefined ? {} : { skillIndex: extra.skillIndex }),
+      },
+      id,
+      ok: false,
+    });
   }
 }
 

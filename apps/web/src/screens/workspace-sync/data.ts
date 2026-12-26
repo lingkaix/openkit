@@ -30,7 +30,6 @@ export type WorkspaceSyncProjection = {
   materializations: Awaited<
     ReturnType<CoreClient['operations']['sync.materialization-list']>
   >['items'];
-  handles: Awaited<ReturnType<CoreClient['operations']['sync.backend-handle-list']>>['items'];
   manifests: Awaited<ReturnType<CoreClient['operations']['sync.output-manifest-list']>>['items'];
   changeSets: Awaited<ReturnType<CoreClient['operations']['sync.change-set-list']>>['items'];
   staged: Awaited<ReturnType<CoreClient['operations']['sync.staged-review-list']>>['items'];
@@ -181,7 +180,6 @@ async function loadWorkspaceSyncProjection(
     reviews,
     snapshots,
     materializations,
-    handles,
     manifests,
     changeSets,
     staged,
@@ -193,7 +191,6 @@ async function loadWorkspaceSyncProjection(
     client.operations['sync.review-list']({ workspaceId: workspaceId }),
     client.operations['sync.input-snapshot-list']({ workspaceId: workspaceId }),
     client.operations['sync.materialization-list']({ workspaceId: workspaceId }),
-    client.operations['sync.backend-handle-list']({ workspaceId: workspaceId }),
     client.operations['sync.output-manifest-list']({ workspaceId: workspaceId }),
     client.operations['sync.change-set-list']({ workspaceId: workspaceId }),
     client.operations['sync.staged-review-list']({ workspaceId: workspaceId }),
@@ -228,7 +225,6 @@ async function loadWorkspaceSyncProjection(
     reviews: reviews.items.map((item) => pendingById.get(item.review.id) ?? item),
     snapshots: snapshots.items,
     materializations: materializations.items,
-    handles: handles.items,
     manifests: manifests.items,
     changeSets: changeSets.items,
     staged: staged.items,

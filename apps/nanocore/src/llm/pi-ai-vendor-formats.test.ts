@@ -8,7 +8,8 @@ import {
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
-import { createDefaultPiAiGatewayModels, PiAiGatewayClient } from './pi-ai-client.js';
+import { PiAiGatewayClient } from './pi-ai-client.js';
+import { createDefaultPiAiGatewayModels } from './stock-providers.js';
 
 afterEach(() => {
   vi.restoreAllMocks();

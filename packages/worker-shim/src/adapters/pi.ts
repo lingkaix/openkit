@@ -4,7 +4,10 @@ import { lstat, open } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { type Duplex, PassThrough } from 'node:stream';
 import { isRecord, type ReasoningEffort, ReasoningEffortSchema } from '@openkit/protocol';
-import { HARNESS_STEER_INPUT_MAX_BYTES } from '@openkit/worker-protocol';
+import {
+  HARNESS_STEER_INPUT_MAX_BYTES,
+  HarnessSkillSupplyRefusalSchema,
+} from '@openkit/worker-protocol';
 import type {
   WorkerAdapterLlmRoute,
   WorkerAdapterResult,
@@ -163,6 +166,7 @@ interface ActiveTurn {
 interface PreparedTurn {
   readonly routes: readonly string[];
   readonly mcpServerIds: readonly string[];
+  readonly skills: readonly { readonly id: string; readonly targetPath: string }[];
   readonly skillTargetPaths: readonly string[];
   readonly model: PiModel;
   readonly prompt: string;
@@ -1029,6 +1033,20 @@ export class PiResidentBinding implements WorkerResidentSession {
     );
     if (!response.ok) {
       this.#fenced = true;
+      const skillIndex = response.error.skillIndex;
+      if (
+        response.error.code === 'setup_failed' &&
+        skillIndex !== undefined &&
+        skillIndex < prepared.skills.length
+      ) {
+        const failed = prepared.skills[skillIndex]!;
+        const parsedEntry = HarnessSkillSupplyRefusalSchema.shape.entry.safeParse(failed.id);
+        const entry = parsedEntry.success ? parsedEntry.data : null;
+        throw Object.assign(
+          new PiAdapterError(`Pi host could not load Skill ${entry ?? `#${skillIndex + 1}`}.`),
+          { skillSupply: { entry, problem: 'runtime_load_failed' as const } }
+        );
+      }
       throw new PiAdapterError(`Pi host open failed (${response.error.code}).`);
     }
     const handle = readReadyText(response.result.nativeHandle, this.#resume?.text ?? null);
@@ -1842,6 +1860,7 @@ function prepareTurn(
   return {
     routes,
     mcpServerIds: input.mcpServerIds,
+    skills: input.skillTargetPaths,
     skillTargetPaths: input.skillTargetPaths.map((skill) => skill.targetPath),
     model: modelFromRoute(route),
     prompt: input.turnInput,

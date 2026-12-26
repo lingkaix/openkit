@@ -10,6 +10,7 @@ import {
   StorageLayoutReportResponseSchema,
 } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
+import { recordServerAuditEvent } from '../audit-events.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { FileAdmissionError, type FileStorageAdmission } from './artifacts/file-admission.js';
@@ -53,11 +54,14 @@ function dataRootBackupResponse(verified: VerifiedDataRootBackup): unknown {
   };
 }
 
+type DataRootOperationContext = Pick<AdmittedOperationContext, 'signal'> &
+  Partial<Pick<AdmittedOperationContext, 'actorRef' | 'delegatedBy' | 'authentication'>>;
+
 /** Exact native data-root joins; backup coverage and filesystem effects remain with the storage owners. */
 type DataRootImplementations = {
   [K in keyof typeof DATA_ROOT_ADMIN_OPERATION_DEFINITIONS]: (
     input: OperationInput<K>,
-    context: Pick<AdmittedOperationContext, 'signal'>
+    context?: DataRootOperationContext
   ) => OperationOutput<K> | Promise<OperationOutput<K>>;
 };
 
@@ -175,7 +179,7 @@ export function createDataRootAdminOperationImplementations(
       }
     },
 
-    'backup.create': async () => {
+    'backup.create': async (_input?: Record<string, never>, context?: DataRootOperationContext) => {
       if (!dataRoot) {
         return failure('Data-root backup is unavailable.', 'data_root_backup_unavailable', 503);
       }
@@ -184,6 +188,12 @@ export function createDataRootAdminOperationImplementations(
       const backupRoot = dataRootBackupRoot(dataRoot, backupId);
       const startedAt = new Date().toISOString();
       const places = { dataRoot, backupRoot };
+      const attribution = {
+        actor: context?.actorRef ?? null,
+        ...(context?.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+        ...(context?.authentication ? { authentication: context.authentication } : {}),
+      };
+      let sealed: VerifiedDataRootBackup;
       try {
         // Most of the copy is made while people work, so that the databases stay closed only shortly.
         const earlier = await fileWorkerCaptureDataRoot({
@@ -191,14 +201,24 @@ export function createDataRootAdminOperationImplementations(
           earlier: null,
           isHeld: false,
         });
-        const sealed = await withDataRootStorageHold(dataRoot, async () => {
+        sealed = await withDataRootStorageHold(dataRoot, async () => {
           const captured = await fileWorkerCaptureDataRoot({ ...places, earlier, isHeld: true });
           return fileWorkerSealDataRootBackup({ backupRoot, backupId, startedAt, captured });
         });
-        return DataRootBackupCreateResponseSchema.parse(dataRootBackupResponse(sealed));
       } catch (error) {
         // Without a manifest nobody can restore this copy, also when it cannot be removed now.
         await fileWorkerRemoveDerivedTree(backupRoot).catch(() => undefined);
+        await recordServerAuditEvent(dataRoot, {
+          ...attribution,
+          workspaceId: null,
+          category: 'system',
+          action: 'backup.create',
+          resource: `data-root-backup:${backupId}`,
+          outcome: 'failed',
+          severity: 'warning',
+          errorCode: 'data_root_backup_failed',
+          summary: 'Data-root backup failed.',
+        }).catch(() => undefined);
         const isReplaced = error instanceof ControlStoreWorkerError && error.code === 'replaced';
         const isExplained =
           error instanceof WorkspaceNotHeldError ||
@@ -215,9 +235,23 @@ export function createDataRootAdminOperationImplementations(
           error
         );
       }
+      // Record after sealing and outside backup removal so an Audit failure never deletes a created backup.
+      await recordServerAuditEvent(dataRoot, {
+        ...attribution,
+        workspaceId: null,
+        category: 'system',
+        action: 'backup.create',
+        resource: `data-root-backup:${backupId}`,
+        outcome: 'succeeded',
+        severity: 'info',
+        errorCode: null,
+        summary: 'Data-root backup created.',
+      });
+      return DataRootBackupCreateResponseSchema.parse(dataRootBackupResponse(sealed));
     },
 
-    'backup.verify': async (input, { signal }) => {
+    'backup.verify': async (input, context) => {
+      const signal = context?.signal;
       if (!dataRoot) {
         return failure(
           'Data-root backup verification is unavailable.',

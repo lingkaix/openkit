@@ -11,6 +11,7 @@ if (isMainThread && socketPath) {
   const histogram = monitorEventLoopDelay({ resolution: INTERVAL_MS });
   histogram.enable();
   const causes = [];
+  let longestHoldMs = 0;
   let over1Ms = 0;
   const starts = new Map();
   const hook = createHook({
@@ -25,6 +26,7 @@ if (isMainThread && socketPath) {
       const record = starts.get(id);
       if (!record?.start) return;
       const durationMs = performance.now() - record.start;
+      if (durationMs > longestHoldMs) longestHoldMs = durationMs;
       if (durationMs <= INTERVAL_MS) return;
       over1Ms += 1;
       causes.push({ durationMs, kind: record.type });
@@ -51,6 +53,7 @@ if (isMainThread && socketPath) {
       latenessP99Ms: p99Ms - INTERVAL_MS,
       latenessP999Ms: p999Ms - INTERVAL_MS,
       latenessMaxMs: maxMs - INTERVAL_MS,
+      longestHoldMs,
       over1Ms,
       causes: causes.map((cause) => ({
         durationMs: Number(cause.durationMs.toFixed(3)),
@@ -73,6 +76,7 @@ if (isMainThread && socketPath) {
       if (command === 'reset') {
         histogram.reset();
         causes.length = 0;
+        longestHoldMs = 0;
         over1Ms = 0;
         socket.end(`${JSON.stringify(report())}\n`);
         return;

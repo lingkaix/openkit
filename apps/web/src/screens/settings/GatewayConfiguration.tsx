@@ -738,6 +738,12 @@ function tryParseRoutes(draft: string): Array<Record<string, unknown>> | null {
   return value as Array<Record<string, unknown>>;
 }
 
+function isShippedRoutesDraft(draft: string): boolean {
+  const errors: ParseError[] = [];
+  const value: unknown = parse(draft, errors, { allowTrailingComma: true });
+  return !errors.length && value === 'shipped';
+}
+
 /** Ordered member chain. Move controls rewrite the same routes draft the JSONC save writes. */
 function RouteChainEditor({
   draft,
@@ -749,6 +755,14 @@ function RouteChainEditor({
   disabled: boolean;
 }) {
   const rowKeys = useRef<string[]>([]);
+  if (isShippedRoutesDraft(draft)) {
+    return (
+      <p className="text-sm text-fg-muted">
+        OpenKit chooses the models for this name from the providers you connected. To choose them
+        yourself, replace the route source with a list.
+      </p>
+    );
+  }
   const routes = tryParseRoutes(draft);
   if (!routes) {
     return (
@@ -925,7 +939,7 @@ function GatewayEditor({
         const model = (
           source.logicalModels as {
             id: string;
-            routes: unknown[];
+            routes: 'shipped' | unknown[];
             routing?: { strategy?: GatewayRoutingStrategy; pick?: string };
           }[]
         ).find((model) => model.id === target.id);
@@ -986,7 +1000,8 @@ function GatewayEditor({
           modify(content, ['providers', target.key, 'models', target.model], value, options)
         );
       } else if (target.type === 'routing') {
-        if (!Array.isArray(value)) throw new Error('Routes must be an ordered array.');
+        if (value !== 'shipped' && !Array.isArray(value))
+          throw new Error('Routes must be "shipped" or a list of route members.');
         const index = (source.logicalModels as { id: string }[]).findIndex(
           (model) => model.id === target.id
         );
@@ -1010,7 +1025,7 @@ function GatewayEditor({
           modify(
             content,
             ['logicalModels', index, 'routing', 'pick'],
-            strategy === 'manual' && trimmedPick ? trimmedPick : undefined,
+            value !== 'shipped' && strategy === 'manual' && trimmedPick ? trimmedPick : undefined,
             options
           )
         );
@@ -1139,7 +1154,7 @@ function GatewayEditor({
                 }}
                 isDisabled={disconnected || save.isPending}
               />
-              {strategy === 'manual' ? (
+              {strategy === 'manual' && !isShippedRoutesDraft(draft) ? (
                 <TextField
                   label="Pinned direct member id (optional)"
                   value={pick}

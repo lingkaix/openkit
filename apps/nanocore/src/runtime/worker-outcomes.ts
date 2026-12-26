@@ -47,6 +47,15 @@ export const READY_FOR_WORKER = `(
        OR (server_id IS NOT NULL AND resolution = 'granted'))
 )`;
 
+/**
+ * Outcomes that start a new Worker Turn on their own.
+ *
+ * A request that ended only because its own Turn ended (`turn_ended`) never starts another Turn by
+ * itself, so finishing, stopping or restarting a Turn never relaunches the Worker. A later Turn
+ * admitted for another cause still carries the ended outcome.
+ */
+export const WAKES_WORKER = `(${READY_FOR_WORKER} AND coalesce(invalidating_event, '') <> 'turn_ended')`;
+
 /** Why a Turn exists that nobody asked for. */
 export const outcomeTrigger = (approvals: number, questions: number) => ({
   kind: approvals > 0 ? ('approval-resolution' as const) : ('user-input' as const),
@@ -78,10 +87,10 @@ export function readyForWorker(
     .map((gate) => ({ gate, ...unshownParts(tx, gate), unusedBecause: null }));
 }
 
-/** Whether an idle Worker of this Thread can take an outcome now. */
+/** Whether an idle Worker of this Thread has an outcome that wakes it now. */
 export const hasOutcomeForWorker = (tx: StorageReadTx, threadId: string): boolean =>
   !!tx.get(
-    `SELECT 1 FROM pending_requests WHERE thread_id = ? AND ${READY_FOR_WORKER} LIMIT 1`,
+    `SELECT 1 FROM pending_requests WHERE thread_id = ? AND ${WAKES_WORKER} LIMIT 1`,
     threadId
   );
 

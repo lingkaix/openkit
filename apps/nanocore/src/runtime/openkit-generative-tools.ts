@@ -13,7 +13,7 @@ import { presentationResource } from '../generative-ui/commands.js';
 import { parseOperationInput } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
 import { isIntentionallyUnwiredOperation } from '../operation-invocation.js';
-import { OPENKIT_GENERATIVE_MCP_ID } from './built-in-tool-servers.js';
+import { OPENKIT_GENERATIVE_MCP_ID, toolCallNeedsRunningTurn } from './built-in-tool-servers.js';
 import {
   OPENKIT_GENERATIVE_CATALOG_DIGEST,
   OPENKIT_GENERATIVE_TOOL_OPERATIONS,
@@ -42,19 +42,22 @@ const AFTER_THE_EFFECT: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The operations whose approved call also runs when its Turn is over. An Action adds an entry to its
- * App, and nothing to the Turn that asked for it.
+ * Operations that exist for people but offer a Worker zero callable targets today. Light Apps
+ * export writes (`action.call`) only, and external MCP/connector Actions are person-only, so
+ * Workers must not be offered `action_read`.
  */
-const WORKS_AFTER_ITS_TURN: ReadonlySet<string> = new Set(['action.call']);
-
+const WORKER_UNOFFERED_OPERATIONS: ReadonlySet<string> = new Set(['action.read']);
 type Tool = (typeof OPENKIT_GENERATIVE_TOOLS)[number];
 
 const operationOf = ({ name }: Pick<Tool, 'name'>) => OPENKIT_GENERATIVE_TOOL_OPERATIONS[name]!;
 
 const tools: ReadonlyMap<string, Tool> = new Map(
-  OPENKIT_GENERATIVE_TOOLS.filter(
-    (tool) => !isIntentionallyUnwiredOperation(operationOf(tool))
-  ).map((tool) => [tool.name, tool])
+  OPENKIT_GENERATIVE_TOOLS.filter((tool) => {
+    const operation = operationOf(tool);
+    return (
+      !isIntentionallyUnwiredOperation(operation) && !WORKER_UNOFFERED_OPERATIONS.has(operation)
+    );
+  }).map((tool) => [tool.name, tool])
 );
 
 /** Opens the Tools for Light Apps and pages for the package of one Worker. */
@@ -78,10 +81,8 @@ export function createOpenkitGenerativeTools(
       id: OPENKIT_GENERATIVE_MCP_ID,
       catalogRevision: OPENKIT_GENERATIVE_CATALOG_DIGEST,
       needsRunningTurn: true,
-      worksAfterTurn: (toolName) => {
-        const tool = tools.get(toolName);
-        return tool !== undefined && WORKS_AFTER_ITS_TURN.has(operationOf(tool));
-      },
+      worksAfterTurn: (toolName) =>
+        tools.has(toolName) && !toolCallNeedsRunningTurn(OPENKIT_GENERATIVE_MCP_ID, toolName),
       givesMcpResults: true,
       supplies,
       describe: async () => ({

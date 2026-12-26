@@ -149,7 +149,7 @@ export function SearchPalette({ onClose }: { onClose: () => void }) {
         workspaceId: workspaceId ?? undefined,
       }));
     if (!trimmed) return groupResults(localThreads);
-    const named = (currentRead ? (search.data ?? []) : [])
+    const named = (currentRead ? (search.data?.items ?? []) : [])
       .filter((hit) => hit.kind === 'thread' || hit.kind === 'artifact' || hit.kind === 'workspace')
       .map((hit) => resultForHit(hit, pathForSearchHit(hit)))
       .filter((result): result is SearchResult => result !== null);
@@ -298,6 +298,11 @@ export function SearchPalette({ onClose }: { onClose: () => void }) {
           ) : null}
         </Menu>
       </Autocomplete>
+      {currentRead && search.data.truncated && trimmed ? (
+        <p role="status" className="border-t border-separator px-4 py-2 text-xs text-fg-muted">
+          Not all matches are shown. Narrow your search to see the others.
+        </p>
+      ) : null}
       {search.isError && trimmed ? (
         <div className="border-t border-separator p-3">
           <InlineAlert message="Couldn't search." onRetry={() => void search.refetch()} />

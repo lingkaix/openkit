@@ -4,15 +4,21 @@ import { createModels } from '@earendil-works/pi-ai';
 import { deepseekProvider } from '@earendil-works/pi-ai/providers/deepseek';
 import { openaiProvider } from '@earendil-works/pi-ai/providers/openai';
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { admitModelRequest } from '../context/model-request-admission.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
+import * as observations from '../runtime/turn-observations.js';
+import * as history from '../runtime/work-history.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';
-import type { LLMGatewayTransportContext } from './provider-dispatcher.js';
+import {
+  LLMGatewayProviderDispatcher,
+  type LLMGatewayTransportContext,
+} from './provider-dispatcher.js';
 
 type FinalRequest = Parameters<NonNullable<LLMGatewayTransportContext['finalRequestAdmission']>>[0];
 const servers: Server[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(
     servers.splice(0).map(async (server) => {
       server.closeAllConnections();
@@ -238,3 +244,76 @@ describe('final serialized text request admission', () => {
     expect(f.requests).toEqual([]);
   });
 });
+
+const capture = {
+  owner: { scope: 'core' as const, dataRoot: 'unused' },
+  threadId: 'thread',
+  turnId: 'turn',
+  corr: 'call',
+};
+
+it.each(['small', 'large'] as const)(
+  'sends the same %s texts it recorded before the caller changed them',
+  async (size) => {
+    const f = await fixture('responses');
+    const dispatcher = new LLMGatewayProviderDispatcher({ piAiClient: f.client });
+    const text = `Original ${'x'.repeat(size === 'small' ? 512 : 70_000)}`;
+    const part = { type: 'input_text', text };
+    const input = { model: f.model.id, input: [{ role: 'user', content: [part] }] };
+    vi.spyOn(history, 'getTurnCaptureCoverage').mockResolvedValue({ scope: 'server', value: 'on' });
+    const writes = vi.spyOn(observations, 'recordTurnObservation').mockResolvedValue('open');
+    const pending = dispatcher.createResponses(f.provider, input, { capture });
+    part.text = 'Replacement';
+    await pending;
+    expect(writes.mock.calls[0]?.[2].body?.includes(text)).toBe(true);
+    expect(f.requests).toHaveLength(1);
+    expect(JSON.stringify(f.requests[0]?.payload).includes(text)).toBe(true);
+  }
+);
+
+it.each(['stop', 'authority'] as const)(
+  'honors a changed %s during capture before HTTP',
+  async (change) => {
+    const f = await fixture('responses');
+    const dispatcher = new LLMGatewayProviderDispatcher({ piAiClient: f.client });
+    const control = new AbortController();
+    let permitted = true;
+    let recorded = false;
+    vi.spyOn(history, 'getTurnCaptureCoverage').mockImplementation(async () => {
+      setImmediate(() => {
+        if (change === 'stop') control.abort();
+        else permitted = false;
+      });
+      return { scope: 'server', value: 'on' };
+    });
+    vi.spyOn(observations, 'recordTurnObservation').mockImplementation(async () => {
+      recorded = control.signal.aborted || !permitted;
+      return 'open';
+    });
+    const finalRequestAdmission = vi.fn(() => {
+      control.signal.throwIfAborted();
+      if (!permitted) throw new Error('Access ended.');
+    });
+    // Many distinct messages force an event-loop turn even when no single message needs the worker.
+    const input =
+      change === 'stop'
+        ? Array.from({ length: 32 }, (_, i) => ({
+            role: 'user',
+            content: `Review ${i} ${'a'.repeat(16_384)}`,
+          }))
+        : 'a'.repeat(70_000);
+    await expect(
+      dispatcher.createResponses(
+        f.provider,
+        { model: f.model.id, input },
+        {
+          capture,
+          transport: { signal: control.signal, finalRequestAdmission },
+        }
+      )
+    ).rejects.toThrow();
+    expect(recorded).toBe(true);
+    if (change === 'authority') expect(finalRequestAdmission).toHaveBeenCalled();
+    expect(f.requests).toHaveLength(0);
+  }
+);

@@ -17,7 +17,8 @@ anchors:
   - A-FLT-4
   - A-FLT-20
   - A-FLT-87
-  - unresolved:docs/core/runtime-model.md
+  - A-RUN-21
+  - A-RUN-23
 ---
 
 ## Intent

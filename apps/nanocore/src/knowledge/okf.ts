@@ -1666,6 +1666,17 @@ export function attributedNotebookPageBytes(
   reviewState: 'user-authored' | 'delegated' | 'accepted',
   edit?: NotebookEditAttribution
 ): string {
+  return attributeNotebookPage(path, content, ownerScope, reviewState, edit).content;
+}
+
+/** Returns the parsed document only when it describes the exact bytes being kept. */
+export function attributeNotebookPage(
+  path: string,
+  content: string,
+  ownerScope: KnowledgeOwnerScope,
+  reviewState: 'user-authored' | 'delegated' | 'accepted',
+  edit?: NotebookEditAttribution
+): { readonly content: string; readonly document?: OkfDocument } {
   const parsed = parseOkfDocument({ path, content });
   if (!parsed.ok)
     throw new NotebookError(
@@ -1673,7 +1684,7 @@ export function attributedNotebookPageBytes(
       undefined,
       parsed.errors.map(({ code }) => code)
     );
-  if (parsed.document.reserved) return content;
+  if (parsed.document.reserved) return { content, document: parsed.document };
 
   if (edit !== undefined) {
     if (
@@ -1681,7 +1692,7 @@ export function attributedNotebookPageBytes(
       edit.previousContent !== null &&
       content === edit.previousContent
     ) {
-      return edit.previousContent;
+      return { content, document: parsed.document };
     }
     const previousParsed =
       edit.previousContent !== undefined && edit.previousContent !== null
@@ -1696,7 +1707,7 @@ export function attributedNotebookPageBytes(
         withoutCoreOwnedAttribution(parsed.document)
       )
     ) {
-      return edit.previousContent;
+      return { content: edit.previousContent, document: previousParsed.document };
     }
     assertNoAgentHumanVerifiedChange(
       previousParsed?.ok ? previousParsed.document : null,
@@ -1732,7 +1743,7 @@ export function attributedNotebookPageBytes(
         undefined,
         profile.errors.map(({ code }) => code)
       );
-    return stamped;
+    return { content: stamped, document: stampedParsed.document };
   }
 
   const profile = validateOpenKitKnowledgeProfile(parsed.document, ownerScope);
@@ -1742,11 +1753,13 @@ export function attributedNotebookPageBytes(
       undefined,
       profile.errors.map(({ code }) => code)
     );
-  return parsed.document.frontmatter[OKF_PROFILE_KEYS.reviewState] === reviewState
-    ? content
-    : updateOkfFrontmatter({
-        path,
-        content,
-        updates: { [OKF_PROFILE_KEYS.reviewState]: reviewState },
-      });
+  if (parsed.document.frontmatter[OKF_PROFILE_KEYS.reviewState] === reviewState)
+    return { content, document: parsed.document };
+  return {
+    content: updateOkfFrontmatter({
+      path,
+      content,
+      updates: { [OKF_PROFILE_KEYS.reviewState]: reviewState },
+    }),
+  };
 }

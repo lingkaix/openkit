@@ -326,6 +326,16 @@ function composeUnavailableOperations(): readonly JsonOperationId[] {
         vault,
         fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
         readiness: () => computeBootReadinessSnapshot({ bootId }),
+        listenerPosture: () => ({
+          app: {
+            bindHost: '127.0.0.1',
+            port: 0,
+            loopback: true,
+            tlsEnabled: false,
+            certificateNotAfter: null,
+          },
+          nanoHost: null,
+        }),
         shutdown: stopping.signal,
       },
       {}
@@ -339,11 +349,14 @@ function composeUnavailableOperations(): readonly JsonOperationId[] {
 }
 
 it('unwired JSON operations mark themselves unavailable in OPERATION_DEFINITIONS instead of claiming live execution (catches OD1)', () => {
-  // Fault caught: OD1 — action.read had no implementation yet its published description claimed
-  // "Run one pinned read without side effects."
+  // Fault caught: OD1 — an unwired operation must not claim live execution in OPERATION_DEFINITIONS,
+  // and now that action.read is wired its description must describe live read execution.
   const unavailable = composeUnavailableOperations();
   expect([...unavailable].sort()).toEqual(Object.keys(INTENTIONALLY_UNWIRED_OPERATIONS).sort());
-  expect(unavailable.length).toBeGreaterThan(0);
+  expect(unavailable).not.toContain('action.read');
+  expect(OPERATION_DEFINITIONS['action.read'].description).not.toMatch(
+    /\b(?:reserved|no .* implementation|unavailable|not implemented)\b/i
+  );
   for (const id of unavailable) {
     const description = OPERATION_DEFINITIONS[id].description;
     expect(description, `${id} has no implementation but its description claims live use`).toMatch(
