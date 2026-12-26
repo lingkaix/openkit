@@ -1,7 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -15,6 +14,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { reserveHostPort } from '../test-support/host-port.js';
 import { startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   activateImage,
@@ -38,10 +38,7 @@ afterAll(async () => {
 
 async function configureTestHost(dataRoot: string): Promise<{ port: number; slots: string }> {
   const slots = join(dirname(dataRoot), 'host-credentials');
-  const reservation = createServer();
-  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
-  const { port } = reservation.address() as { port: number };
-  await new Promise((resolve) => reservation.close(resolve));
+  const port = await reserveHostPort();
   await mkdir(slots, { recursive: true });
   const slot = (name: string) => ({
     secretPath: join(slots, `${name}.token`),
