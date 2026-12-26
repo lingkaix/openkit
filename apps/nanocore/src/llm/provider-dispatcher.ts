@@ -129,6 +129,29 @@ function openKitOriginatedDispatch(context: LLMGatewayDispatchContext): boolean 
   return context.openkitGatewayDispatch !== undefined;
 }
 
+/** Keep one private request and its search values from entry through final admission. */
+function beginRequest<T>(
+  input: T,
+  provider: ResolvedLLMProviderConfig,
+  context: ModelCaptureContext | undefined
+) {
+  if (!context) return { request: input, capture: undefined };
+  const key = provider.apiKey;
+  return {
+    request: copyRequest(input),
+    capture: new ModelCapture(context, key ? [key] : [], provider.id),
+  };
+}
+
+/** Copy the JSON containers only. Cloning or serializing the immutable strings can block Main. */
+function copyRequest<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(copyRequest) as T;
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, child]) => [key, copyRequest(child)])
+  ) as T;
+}
+
 /**
  * Capability-aware dispatcher for agent-facing LLM Gateway requests.
  */
@@ -156,14 +179,15 @@ export class LLMGatewayProviderDispatcher {
    * Creates a non-streaming Chat Completions response.
    *
    * @param provider Resolved provider config.
-   * @param request Chat Completions request.
+   * @param input Chat Completions request.
    * @returns Chat Completions response.
    */
   public async createChatCompletion(
     provider: ResolvedLLMProviderConfig,
-    request: OpenAICompatibleChatCompletionRequest,
+    input: OpenAICompatibleChatCompletionRequest,
     context: LLMGatewayDispatchContext = {}
   ): Promise<OpenAICompatibleChatCompletionResponse> {
+    const { request, capture } = beginRequest(input, provider, context.capture);
     this.assertConfiguredModel(provider, request.model);
     assertChatRequestAdmission(request, false);
     const capability = provider.gatewayCapabilities.chatCompletions;
@@ -173,8 +197,8 @@ export class LLMGatewayProviderDispatcher {
     ) {
       throw new GatewayUnsupportedFeatureError('chat completions');
     }
-    const transport = context.capture
-      ? await this.captureTransport(provider, request, context)
+    const transport = capture
+      ? await this.captureTransport(capture, request, context)
       : context.transport;
     const models = await resolveGatewaySubscriptionModels(
       provider,
@@ -211,14 +235,15 @@ export class LLMGatewayProviderDispatcher {
    * Creates a streaming Chat Completions response.
    *
    * @param provider Resolved provider config.
-   * @param request Chat Completions request.
+   * @param input Chat Completions request.
    * @returns Chat Completions SSE stream.
    */
   public async createChatCompletionStream(
     provider: ResolvedLLMProviderConfig,
-    request: OpenAICompatibleChatCompletionRequest,
+    input: OpenAICompatibleChatCompletionRequest,
     context: LLMGatewayDispatchContext = {}
   ): Promise<ReadableStream<Uint8Array>> {
+    const { request, capture } = beginRequest(input, provider, context.capture);
     this.assertConfiguredModel(provider, request.model);
     assertChatRequestAdmission(request, true);
     const capability = provider.gatewayCapabilities.chatCompletions;
@@ -228,8 +253,8 @@ export class LLMGatewayProviderDispatcher {
     ) {
       throw new GatewayUnsupportedFeatureError('chat completions stream');
     }
-    const transport = context.capture
-      ? await this.captureTransport(provider, request, context)
+    const transport = capture
+      ? await this.captureTransport(capture, request, context)
       : context.transport;
     const models = await resolveGatewaySubscriptionModels(
       provider,
@@ -266,14 +291,15 @@ export class LLMGatewayProviderDispatcher {
    * Creates a non-streaming Responses response.
    *
    * @param provider Resolved provider config.
-   * @param request Responses request.
+   * @param input Responses request.
    * @returns Responses response.
    */
   public async createResponses(
     provider: ResolvedLLMProviderConfig,
-    request: OpenAICompatibleResponsesRequest,
+    input: OpenAICompatibleResponsesRequest,
     context: LLMGatewayDispatchContext = {}
   ): Promise<OpenAICompatibleResponsesResponse> {
+    const { request, capture } = beginRequest(input, provider, context.capture);
     assertResponsesRequestAdmission(request, false);
     this.assertConfiguredModel(provider, request.model);
     const models = await resolveGatewaySubscriptionModels(
@@ -287,8 +313,8 @@ export class LLMGatewayProviderDispatcher {
       openKitOriginatedDispatch(context),
       models
     );
-    const transport = context.capture
-      ? await this.captureTransport(provider, admittedRequest, context)
+    const transport = capture
+      ? await this.captureTransport(capture, admittedRequest, context)
       : context.transport;
     const capability = provider.gatewayCapabilities.responses;
     const endpoint = context.usageEndpoint ?? 'responses';
@@ -332,14 +358,15 @@ export class LLMGatewayProviderDispatcher {
    * Creates a streaming Responses response.
    *
    * @param provider Resolved provider config.
-   * @param request Responses request.
+   * @param input Responses request.
    * @returns Responses SSE stream.
    */
   public async createResponsesStream(
     provider: ResolvedLLMProviderConfig,
-    request: OpenAICompatibleResponsesRequest,
+    input: OpenAICompatibleResponsesRequest,
     context: LLMGatewayDispatchContext = {}
   ): Promise<ReadableStream<Uint8Array>> {
+    const { request, capture } = beginRequest(input, provider, context.capture);
     assertResponsesRequestAdmission(request, true);
     this.assertConfiguredModel(provider, request.model);
     const models = await resolveGatewaySubscriptionModels(
@@ -353,8 +380,8 @@ export class LLMGatewayProviderDispatcher {
       openKitOriginatedDispatch(context),
       models
     );
-    const transport = context.capture
-      ? await this.captureTransport(provider, admittedRequest, context)
+    const transport = capture
+      ? await this.captureTransport(capture, admittedRequest, context)
       : context.transport;
     const capability = provider.gatewayCapabilities.responses;
     const endpoint = context.usageEndpoint ?? 'responses';
@@ -412,16 +439,10 @@ export class LLMGatewayProviderDispatcher {
 
   /** Captures the admitted semantic request before cache-key injection, Pi adaptation or provider access. */
   private captureTransport(
-    provider: ResolvedLLMProviderConfig,
+    capture: ModelCapture,
     request: OpenAICompatibleChatCompletionRequest | OpenAICompatibleResponsesRequest,
     context: LLMGatewayDispatchContext
-  ): LLMGatewayTransportContext | undefined | Promise<LLMGatewayTransportContext> {
-    if (!context.capture) return context.transport;
-    const capture = new ModelCapture(
-      context.capture,
-      provider.apiKey ? [provider.apiKey] : [],
-      provider.id
-    );
+  ): Promise<LLMGatewayTransportContext> {
     return capture.request(request).then(() => ({
       ...context.transport,
       onModelEvent: async (event) => {
