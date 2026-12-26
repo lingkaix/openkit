@@ -46,7 +46,12 @@ const channel = z.strictObject({
   outside: outside.nullable(),
   state: z.enum(['waiting', 'open', 'paused']),
   since: z.iso.datetime(),
-  expiresAt: z.iso.datetime().nullable(),
+  expiresAt: z.iso
+    .datetime()
+    .nullable()
+    .describe(
+      'While waiting, the expiry of the live confirmation code, or null if no code is live. While open or paused, the expiry of the Channel Token, or null if unavailable.'
+    ),
   problem: z.string().nullable(),
 });
 const program = z.strictObject({

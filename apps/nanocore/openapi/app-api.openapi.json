@@ -22591,7 +22591,8 @@
                     {
                       "type": "null"
                     }
-                  ]
+                  ],
+                  "description": "While waiting, the expiry of the live confirmation code, or null if no code is live. While open or paused, the expiry of the Channel Token, or null if unavailable."
                 },
                 "problem": {
                   "type": [
@@ -23064,7 +23065,8 @@
                   {
                     "type": "null"
                   }
-                ]
+                ],
+                "description": "While waiting, the expiry of the live confirmation code, or null if no code is live. While open or paused, the expiry of the Channel Token, or null if unavailable."
               },
               "problem": {
                 "type": [
@@ -23265,7 +23267,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "While waiting, the expiry of the live confirmation code, or null if no code is live. While open or paused, the expiry of the Channel Token, or null if unavailable."
           },
           "problem": {
             "type": [
@@ -23565,7 +23568,8 @@
                   {
                     "type": "null"
                   }
-                ]
+                ],
+                "description": "While waiting, the expiry of the live confirmation code, or null if no code is live. While open or paused, the expiry of the Channel Token, or null if unavailable."
               },
               "problem": {
                 "type": [
@@ -45050,10 +45054,6 @@
             ],
             "additionalProperties": false
           },
-          "channels": {
-            "type": "string",
-            "const": "off"
-          },
           "createdAt": {
             "type": "string",
             "minLength": 1
@@ -45206,10 +45206,6 @@
             ],
             "additionalProperties": false
           },
-          "channels": {
-            "type": "string",
-            "const": "off"
-          },
           "createdAt": {
             "type": "string",
             "minLength": 1
@@ -45324,13 +45320,6 @@
               "personal"
             ]
           },
-          "channels": {
-            "type": "string",
-            "enum": [
-              "on",
-              "off"
-            ]
-          },
           "workspaceId": {
             "type": "string",
             "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
@@ -45433,10 +45422,6 @@
               "manifestDigest"
             ],
             "additionalProperties": false
-          },
-          "channels": {
-            "type": "string",
-            "const": "off"
           },
           "createdAt": {
             "type": "string",
@@ -45941,10 +45926,6 @@
                   "manifestDigest"
                 ],
                 "additionalProperties": false
-              },
-              "channels": {
-                "type": "string",
-                "const": "off"
               },
               "createdAt": {
                 "type": "string",
@@ -46511,10 +46492,6 @@
                         "manifestDigest"
                       ],
                       "additionalProperties": false
-                    },
-                    "channels": {
-                      "type": "string",
-                      "const": "off"
                     },
                     "createdAt": {
                       "type": "string",
@@ -56520,10 +56497,6 @@
                       "manifestDigest"
                     ],
                     "additionalProperties": false
-                  },
-                  "channels": {
-                    "type": "string",
-                    "const": "off"
                   },
                   "createdAt": {
                     "type": "string",
@@ -199810,10 +199783,6 @@
                     ],
                     "additionalProperties": false
                   },
-                  "channels": {
-                    "type": "string",
-                    "const": "off"
-                  },
                   "createdAt": {
                     "type": "string",
                     "minLength": 1
@@ -200909,5 +200878,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:0ff85b7b339bf2a4146d88af7c1d2bfc02b38adb71524fa204a950f1a8eb7070"
+  "x-openkit-source-digest": "sha256:43d75ede77b44a3f96df1e7fb0252328948991e91a8371e8128789b52fea4ec9"
 }
