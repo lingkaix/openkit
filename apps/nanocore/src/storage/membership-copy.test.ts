@@ -67,6 +67,8 @@ function restore(backup: People, now: People | null, unreadableFamilies: readonl
           isReadable: (familyName) => !unreadable.has(familyName),
         }
       : null,
+    liveRoot: '/nowhere-live',
+    channelsBlocked: false,
     ownerUserId: 'owner',
     now: '2026-12-22T00:00:00.000Z',
     restoredBy: { userId: 'administrator', requestId: 'request' },

@@ -1885,6 +1885,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         nextGeneration: 2,
         restoredBy: { userId: adminId, requestId: reqId },
         ownerUserId: adminId,
+        channelsBlocked: false,
         failedChecks: [],
         expectedPurposes: ['backup', 'preservation'],
       });

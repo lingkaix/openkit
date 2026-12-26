@@ -2,9 +2,9 @@
 status: Accepted
 id: a_workspace_can_refuse_channels
 date: "2026-12-26"
-level: L1
-decider: sprint-connect owner under the approved Channel design
-ruling: "Channel design, tenth version, section 12.2 and section 10, answer 10; SUP-CHANNEL-REFUSE-ASYM-1225"
+level: L2
+decider: engineer, through the format grant for v0.2.0; the format reviewer of sprint-quality for the stored key; the design by the sprint-connect owner
+ruling: "ENG-FORMAT-GRANT-020-1224, with the format review of 2026-12-26 for the stored key; Channel design, tenth version, section 12.2 and section 10, answer 10; SUP-CHANNEL-REFUSE-ASYM-1225"
 discussion: "sprint-connect, section 4.5, Channel management"
 supersedes: none
 ---
