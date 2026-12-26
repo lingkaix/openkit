@@ -2,7 +2,12 @@ import type { ReactNode } from 'react';
 import { useLayoutEffect } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { EmptyState, Page, PageHeader } from '../primitives';
-import { AccountBoundary, AccountScreen, WorkspaceInvitationRoute } from '../screens/account';
+import {
+  AccountBoundary,
+  AccountScreen,
+  McpAuthorizationRoute,
+  WorkspaceInvitationRoute,
+} from '../screens/account';
 import { ArtifactsScreen } from '../screens/artifacts';
 import { AutomationsScreen } from '../screens/automations';
 import { ChatStarter } from '../screens/chat';
@@ -186,6 +191,7 @@ function elementFor(surface: Surface) {
 export function AppRoutes() {
   useDocumentTheme();
   const { pathname, search } = useLocation();
+  if (pathname === '/oauth/authorize') return <McpAuthorizationRoute />;
   if (pathname === '/invite/workspace') return <WorkspaceInvitationRoute />;
   const registration = pathname === '/' && new URLSearchParams(search).get('register') === '1';
   return (

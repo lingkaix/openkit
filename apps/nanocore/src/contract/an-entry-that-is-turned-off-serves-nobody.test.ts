@@ -12,6 +12,7 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { DiscordSender } from '../test-support/discord-sender.js';
+import { connection, registerClient } from '../test-support/mcp-sign-in.js';
 import {
   type ModelProvider,
   proposePolicy,
@@ -146,6 +147,57 @@ const ENTRIES = {
   ],
   'GET /api/workspaces/:workspaceId/turn-outcomes': [
     (deployment) => ask(`/api/workspaces/${deployment.task.workspaceId}/turn-outcomes`)(deployment),
+    'route_group_unavailable',
+  ],
+  'GET /.well-known/oauth-protected-resource': [
+    ask('/.well-known/oauth-protected-resource'),
+    'route_group_unavailable',
+  ],
+  'GET /.well-known/oauth-protected-resource/mcp': [
+    ask('/.well-known/oauth-protected-resource/mcp'),
+    'route_group_unavailable',
+  ],
+  'GET /.well-known/oauth-authorization-server': [
+    ask('/.well-known/oauth-authorization-server'),
+    'route_group_unavailable',
+  ],
+  'POST /api/oauth/register': [
+    async ({ core }) => {
+      const reply = await registerClient(core);
+      // Registration succeeds with Created. Report the same successful use as the other entries.
+      if (reply.status === 201) return { status: 200, refusal: '' };
+      return { status: reply.status, refusal: reply.body.code };
+    },
+    'route_group_unavailable',
+  ],
+  'POST /api/oauth/token': [
+    async ({ core, owner }) => {
+      // An off entry cannot give out a code. Ask it to redeem one made while the entry is on.
+      const from = core === closed.core ? open : { core, owner };
+      const { issuer } = ok(
+        await from.core.request('/.well-known/oauth-authorization-server', { method: 'GET' })
+      );
+      const caller = { ...from.owner.session, origin: issuer };
+      const { offer, exchange } = await connection(from.core, caller);
+      const { redirectTo } = ok(
+        await from.core.call(
+          'mcp.oauth-approve',
+          {
+            consentToken: offer.consentToken,
+            resource: offer.resource,
+            choice: {
+              decision: 'approve',
+              workspaceIds: [seed.team.workspaceId],
+              access: 'read',
+              expiresAt: offer.expiresAt,
+            },
+          },
+          caller
+        )
+      );
+      const reply = await exchange(core, redirectTo);
+      return { status: reply.status, refusal: reply.status === 200 ? '' : reply.body.code };
+    },
     'route_group_unavailable',
   ],
   'POST /mcp': [

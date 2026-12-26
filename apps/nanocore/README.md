@@ -28,6 +28,8 @@ The [module map](../../docs/core/module-map.md) lists the modules, their respons
 | `GET /api/openapi.json` | The generated description of the App API; [openapi](openapi/README.md) keeps a reviewed copy. The operations and their schemas are declared in [`packages/app-api-schemas`](../../packages/app-api-schemas/README.md). |
 | `/api/auth/*` | Browser sign-in and sign-out in server mode |
 | `GET /api/workspaces/<id>/threads/<id>/events` | The past and live events of one Turn (`turnId` is required) as server-sent events |
+| `/.well-known/oauth-protected-resource`, its `/mcp` variant and `/.well-known/oauth-authorization-server` | Discovery for browser sign-in |
+| `POST /api/oauth/register` and `POST /api/oauth/token` | Register a desktop client and exchange its authorization code |
 | `POST /mcp` | Outside agents that a person connected with a Token |
 | `/v1/models`, `/v1/chat/completions`, `/v1/responses` | The OpenAI-compatible [model Gateway](src/llm/README.md) |
 | `/api/meta`, `/health` | Protocol version and process health, without authentication |

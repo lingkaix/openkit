@@ -5832,6 +5832,22 @@ export const OPERATION_METADATA = deepFreeze({
       owner: 'credential',
     },
   },
+  'mcp.oauth-preview': {
+    binding: 'json',
+    scope: { kind: 'user' },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
+  'mcp.oauth-approve': {
+    binding: 'json',
+    scope: { kind: 'user' },
+    mutating: true,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
   'policy.write': {
     binding: 'native',
     policyOperation: 'workspace.configure',
@@ -5932,6 +5948,21 @@ export const NON_API_EXPOSURE_METADATA = deepFreeze({
     exposure: { kind: 'switchable', owner: 'thread', group: 'thread' },
   },
   // The agents that people connect. Every other method of the entry is refused by itself.
+  'GET /.well-known/oauth-protected-resource': {
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
+  'GET /.well-known/oauth-protected-resource/mcp': {
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
+  'GET /.well-known/oauth-authorization-server': {
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
+  'POST /api/oauth/register': {
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
+  'POST /api/oauth/token': {
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
   'POST /mcp': {
     exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
   },

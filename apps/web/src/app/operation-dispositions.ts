@@ -281,6 +281,8 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'workspace.export', disposition: { kind: 'live', surface: 'portability' } },
   { key: 'workspace.invitation-create', disposition: { kind: 'live', surface: 'account' } },
   { key: 'workspace.invitation-list', disposition: { kind: 'live', surface: 'account' } },
+  { key: 'mcp.oauth-preview', disposition: { kind: 'live', surface: 'account' } },
+  { key: 'mcp.oauth-approve', disposition: { kind: 'live', surface: 'account' } },
   { key: 'workspace.invitation-preview', disposition: { kind: 'live', surface: 'account' } },
   { key: 'workspace.invitation-redeem', disposition: { kind: 'live', surface: 'account' } },
   { key: 'workspace.invitation-revoke', disposition: { kind: 'live', surface: 'account' } },

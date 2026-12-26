@@ -35,6 +35,7 @@ focused-growth/       one Playwright check of timeline scrolling, with its own c
 
 ## Add or change something
 
+- The standalone `/oauth/authorize` page in `src/screens/account/McpAuthorization.tsx` keeps the request across sign-in. The signed approval and return code stay outside the query cache.
 - A screen: add it to `src/app/surfaces.ts`, which drives the routes and the sidebar. Only tier `A` surfaces are published.
 - An App API operation for ordinary users: add its entry to `src/app/operation-dispositions.ts`. The test beside it fails when an operation has no entry.
 - A component: extend `src/primitives/`. The gallery in Settings, Appearance shows every primitive and reads no server data, so it is the place to check a design change.
@@ -47,7 +48,7 @@ focused-growth/       one Playwright check of timeline scrolling, with its own c
 
 ## Commands
 
-- `pnpm --filter @openkit/web dev` starts Vite and sends `/api` to `VITE_CORE_BASE_URL`, or to `http://localhost:3000` when it is not set. Start NanoCore first with `pnpm --filter @openkit/nanocore dev`.
+- `pnpm --filter @openkit/web dev` starts Vite and sends `/api`, `/mcp` and OAuth discovery to `VITE_CORE_BASE_URL`, or to `http://localhost:3000` when it is not set. Start NanoCore first with `pnpm --filter @openkit/nanocore dev`.
 - `pnpm --filter @openkit/web build`
 - `pnpm --filter @openkit/web typecheck`
 - `pnpm --filter @openkit/web lint`

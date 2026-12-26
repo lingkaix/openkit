@@ -877,6 +877,14 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "mcp.oauth-approve": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "mcp.oauth-preview": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "memory.ask": {
       "stability": "release-coupled",
       "state": "active"
