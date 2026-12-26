@@ -692,7 +692,7 @@
       "class": "deployment-local authority retained across upgrades, excluded from backups",
       "versionMarkerOrIdentity": "`version` 1; `set` identifies the pair of files; a fresh binding distinguishes each change of ends",
       "readerBoundary": "The Channel extension reads connections, their owners and accounts, program key hashes, confirmed ends, state and the time since which the binding is open. An unreadable or unsupported configuration stops Channels and cannot authorize revocation. Core requires a matching integration Token.",
-      "fixtureSources": "No qualified release-pair fixture.",
+      "fixtureSources": "no current fixture file: the Channel extension has no reader yet",
       "gapOrLimit": "No reader before the extension ships. A later reader carries version 1 forward. A restore of the deployment brings back no Channels."
     },
     {
@@ -702,7 +702,7 @@
       "class": "retained replay and delivery evidence, excluded from backups",
       "versionMarkerOrIdentity": "Header `version` 1 and matching `set`; connection and digest of message ID for input; session and attempt number for output",
       "readerBoundary": "The Channel extension retains sessions and work receipts for the life of the connection. For the current session it always keeps the open send, the last status report and the last reported send number with the evidence needed to compare its outcome. It keeps other entries for seven days after their last change and while the item waits. An incomplete final line has no effect. Missing, mismatched or damaged history pauses delivery and work. Recovery preserves a lower bound on message time and does not resend waiting notices.",
-      "fixtureSources": "No qualified release-pair fixture.",
+      "fixtureSources": "no current fixture file: the Channel extension has no reader yet",
       "gapOrLimit": "No reader before the extension ships. A later reader carries version 1 forward. No raw message ID, account ID or text in this file. An uncertain send is not proof of delivery or permission to retry."
     }
   ],
