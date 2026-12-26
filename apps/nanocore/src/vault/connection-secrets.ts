@@ -63,12 +63,24 @@ export interface StoreConnectionSecretInput {
   readonly destinationsByField: Readonly<Record<string, string>>;
   /** Optional item expiry (ISO-8601 UTC). */
   readonly expiresAt?: string | null | undefined;
+  /**
+   * Optional optimistic binding to the exact item and version being edited. When set, the owner
+   * transaction verifies `(referenceId, version)` still matches the connection's active secret
+   * before rotating in place or replacing shape/destinations, so a concurrent removal or newer
+   * edit always wins over a stale save.
+   */
+  readonly expected?: {
+    readonly referenceId: string;
+    readonly version: number;
+  };
 }
 
 export interface StoreConnectionSecretResult {
   readonly referenceId: string;
   readonly version: number;
   readonly grantIdsByField: Readonly<Record<string, string>>;
+  /** Actor who originally created the active secret item (`created_by_json`), preserved across rotations. */
+  readonly createdBy: ActorRef | null;
 }
 
 /** Input to claim one secret field for one registered channel-program session right before answering `initialize`. */
@@ -80,8 +92,23 @@ export interface ClaimConnectionFieldInput {
   readonly field: string;
   /** Live destination from the connection's current settings; must match the grant's approved destination exactly. */
   readonly destination: string;
+  /** Optional version binding when claiming multiple fields for one session. */
+  readonly expectedVersion?: number | undefined;
 }
 
+/** Input to claim all secret fields for one registered channel-program session atomically before `initialize`. */
+export interface ClaimConnectionFieldsInput {
+  readonly owner: VaultConnectionOwner;
+  readonly sessionId: string;
+  readonly connectionId: string;
+  /** Map of field ID -> live destination from the connection's current settings. */
+  readonly destinationsByField: Readonly<Record<string, string>>;
+}
+
+/**
+ * Refusal codes returned ONLY to Core and the connection manager.
+ * Outside channel programs MUST only learn that startup was refused and never receive these codes.
+ */
 export type ConnectionSecretRefusalCode =
   | 'vault_locked'
   | 'secret_not_found'
@@ -99,9 +126,27 @@ export type ClaimConnectionFieldResult =
       readonly ok: true;
       readonly useId: string;
       readonly referenceId: string;
+      readonly version: number;
       readonly grantId: string;
       readonly value: string;
       /** Earliest expiry across item and grant (ISO-8601 UTC), or null if none. Extension stops the session at this time. */
+      readonly expiresAt: string | null;
+    }
+  | {
+      readonly ok: false;
+      readonly code: ConnectionSecretRefusalCode;
+      readonly message: string;
+    };
+
+export type ClaimConnectionFieldsResult =
+  | {
+      readonly ok: true;
+      readonly referenceId: string;
+      readonly version: number;
+      readonly useIdsByField: Readonly<Record<string, string>>;
+      readonly grantIdsByField: Readonly<Record<string, string>>;
+      readonly valuesByField: Readonly<Record<string, string>>;
+      /** Earliest non-null expiry across all claimed fields, or null if none expires. */
       readonly expiresAt: string | null;
     }
   | {
@@ -159,6 +204,23 @@ export interface VaultConnectionSecretsPort {
    * boot/namespace/init-start place, and only then decrypts and returns the field value.
    */
   claimConnectionField(input: ClaimConnectionFieldInput): Promise<ClaimConnectionFieldResult>;
+
+  /**
+   * Claims all requested fields for a registered session bound to one `(referenceId, version)`.
+   * Hands off no partial values if any field fails or if an ending stops the session before the
+   * final check after the last awaited claim; returns the earliest expiry across all fields.
+   */
+  claimConnectionFields(input: ClaimConnectionFieldsInput): Promise<ClaimConnectionFieldsResult>;
+
+  /** Reads who stored the active secret for a connection (`created_by_json`) without opening values. */
+  readConnectionSecretCreator(input: {
+    readonly owner: VaultConnectionOwner;
+    readonly connectionId: string;
+  }): Promise<{
+    readonly referenceId: string;
+    readonly version: number;
+    readonly createdBy: ActorRef | null;
+  } | null>;
 
   /**
    * History-only arrival proof: call once when the NEXT valid JSON-RPC call after `initialize`
@@ -409,11 +471,13 @@ export function createVaultConnectionSecretsPort(
     };
 
     const pending: Promise<unknown>[] = [];
+    let listenerError: unknown;
     for (const listener of [...endingListeners]) {
       try {
         const res = listener(payload);
         if (res) pending.push(Promise.resolve(res));
       } catch (error) {
+        listenerError ??= error;
         logRedactedErrorCause('vault.connection_ending_listener_failed', error, { reason });
       }
     }
@@ -421,9 +485,13 @@ export function createVaultConnectionSecretsPort(
       const settled = await Promise.allSettled(pending);
       for (const item of settled) {
         if (item.status === 'rejected') {
+          listenerError ??= item.reason;
           logRedactedErrorCause('vault.connection_ending_listener_failed', item.reason, { reason });
         }
       }
+    }
+    if (listenerError !== undefined) {
+      throw listenerError;
     }
   };
 
@@ -492,27 +560,39 @@ export function createVaultConnectionSecretsPort(
           g.allowedInjectionPaths[0] === 'core-connection'
       );
       const uniqueRefIds = [...new Set(existingActiveGrants.map((g) => g.vaultReferenceId))];
+      const timestamp = getNow();
+      const nowMs = Date.parse(timestamp);
       let canReplaceInPlace: Awaited<ReturnType<typeof getVaultReferenceOffMain>> = null;
       if (uniqueRefIds.length === 1 && existingActiveGrants.length === storeInput.fields.length) {
-        const ref = await getVaultReferenceOffMain(dataRoot, storeInput.owner, uniqueRefIds[0]!);
-        if (
-          ref &&
-          ref.status === 'active' &&
-          ref.fields &&
-          isDeepStrictEqual(ref.fields, declarations) &&
-          storeInput.fields.every((f) => {
-            const g = existingActiveGrants.find((candidate) => candidate.field === f.id);
-            return (
-              g?.destination != null &&
-              normalizeDestination(g.destination) === normalizedDestinations[f.id]
-            );
-          })
-        ) {
-          canReplaceInPlace = ref;
+        const candidateRefId = uniqueRefIds[0]!;
+        const matchesExpected =
+          !storeInput.expected || storeInput.expected.referenceId === candidateRefId;
+        if (matchesExpected) {
+          const ref = await getVaultReferenceOffMain(dataRoot, storeInput.owner, candidateRefId);
+          const isExpired =
+            ref?.expiresAt != null &&
+            Number.isFinite(Date.parse(ref.expiresAt)) &&
+            Date.parse(ref.expiresAt) <= nowMs;
+          if (
+            ref &&
+            ref.status === 'active' &&
+            !isExpired &&
+            (!storeInput.expected || ref.currentVersion === storeInput.expected.version) &&
+            ref.fields &&
+            isDeepStrictEqual(ref.fields, declarations) &&
+            storeInput.fields.every((f) => {
+              const g = existingActiveGrants.find((candidate) => candidate.field === f.id);
+              return (
+                g?.destination != null &&
+                normalizeDestination(g.destination) === normalizedDestinations[f.id]
+              );
+            })
+          ) {
+            canReplaceInPlace = ref;
+          }
         }
       }
 
-      const timestamp = getNow();
       if (canReplaceInPlace) {
         let captured: StoreConnectionSecretResult | null = null;
         await backend.rotateFields(
@@ -534,7 +614,7 @@ export function createVaultConnectionSecretsPort(
               connectionId: storeInput.connectionId,
               displayName: storeInput.displayName,
               referenceId: canReplaceInPlace.referenceId,
-              expectedVersion: canReplaceInPlace.currentVersion,
+              expectedVersion: storeInput.expected?.version ?? canReplaceInPlace.currentVersion,
               fields: declarations,
               destinationsByField: normalizedDestinations,
               expiresAt: storeInput.expiresAt ?? null,
@@ -545,6 +625,7 @@ export function createVaultConnectionSecretsPort(
               referenceId: stored.reference.referenceId,
               version: stored.version,
               grantIdsByField: stored.grantIdsByField,
+              createdBy: stored.reference.createdBy ?? null,
             };
             return stored.reference;
           }
@@ -577,6 +658,12 @@ export function createVaultConnectionSecretsPort(
             connectionId: storeInput.connectionId,
             displayName: storeInput.displayName,
             referenceId,
+            ...(storeInput.expected
+              ? {
+                  expectedReferenceId: storeInput.expected.referenceId,
+                  expectedVersion: storeInput.expected.version,
+                }
+              : {}),
             fields: declarations,
             destinationsByField: normalizedDestinations,
             grantIdsByField,
@@ -588,6 +675,7 @@ export function createVaultConnectionSecretsPort(
             referenceId: stored.reference.referenceId,
             version: stored.version,
             grantIdsByField: stored.grantIdsByField,
+            createdBy: stored.reference.createdBy ?? null,
           };
           return stored.reference;
         }
@@ -664,6 +752,9 @@ export function createVaultConnectionSecretsPort(
           backend,
           owner: claimInput.owner,
           referenceId: activeGrant.vaultReferenceId,
+          ...(claimInput.expectedVersion !== undefined
+            ? { expectedVersion: claimInput.expectedVersion }
+            : {}),
           resolvingPath: 'grant',
           grantId: activeGrant.grantId,
           field: claimInput.field,
@@ -709,9 +800,219 @@ export function createVaultConnectionSecretsPort(
         ok: true,
         useId: claimed.use.useId,
         referenceId: activeGrant.vaultReferenceId,
+        version: claimed.reference.currentVersion,
         grantId: activeGrant.grantId,
         value,
         expiresAt: claimed.use.valueExpiresAt ?? null,
+      };
+    },
+
+    async claimConnectionFields(claimInput) {
+      const fieldNames = Object.keys(claimInput.destinationsByField);
+      if (fieldNames.length === 0) {
+        return {
+          ok: false,
+          code: 'secret_not_found',
+          message: 'At least one connection secret field must be claimed.',
+        };
+      }
+      const session = sessions.get(claimInput.sessionId);
+      if (
+        !session ||
+        session.stopped ||
+        session.connectionId !== claimInput.connectionId ||
+        ownerKey(session.owner) !== ownerKey(claimInput.owner)
+      ) {
+        return {
+          ok: false,
+          code: 'session_stopped',
+          message: 'Connection session is not active or has already been stopped.',
+        };
+      }
+      const backend = vaultBackend();
+      if (backend.health().state !== 'available') {
+        return { ok: false, code: 'vault_locked', message: 'Vault is locked.' };
+      }
+
+      let grants: Awaited<ReturnType<typeof listVaultGrantsOffMain>>;
+      try {
+        grants = await listVaultGrantsOffMain(dataRoot, claimInput.owner);
+      } catch {
+        return {
+          ok: false,
+          code: 'vault_unavailable',
+          message: 'Connection Vault storage could not be read.',
+        };
+      }
+      const selectedGrants: Array<{
+        readonly field: string;
+        readonly grant: (typeof grants)[number];
+      }> = [];
+      let boundReferenceId: string | null = null;
+      for (const field of fieldNames) {
+        const matching = grants.filter(
+          (g) => g.connectionId === claimInput.connectionId && g.field === field
+        );
+        const activeGrant = matching.find((g) => g.status === 'active');
+        if (!activeGrant) {
+          const hadEnded = matching.length > 0;
+          return {
+            ok: false,
+            code: hadEnded ? 'grant_ended' : 'secret_not_found',
+            message: hadEnded
+              ? 'Connection secret grant has ended.'
+              : `No secret grant exists for connection field "${field}".`,
+          };
+        }
+        if (boundReferenceId === null) {
+          boundReferenceId = activeGrant.vaultReferenceId;
+        } else if (boundReferenceId !== activeGrant.vaultReferenceId) {
+          return {
+            ok: false,
+            code: 'secret_ended',
+            message: 'Connection fields do not belong to one single secret item.',
+          };
+        }
+        selectedGrants.push({ field, grant: activeGrant });
+      }
+      if (!boundReferenceId) {
+        return { ok: false, code: 'secret_not_found', message: 'Connection secret was not found.' };
+      }
+      const ref = await getVaultReferenceOffMain(dataRoot, claimInput.owner, boundReferenceId);
+      if (!ref) {
+        return { ok: false, code: 'secret_not_found', message: 'Connection secret was not found.' };
+      }
+      if (ref.status !== 'active') {
+        return { ok: false, code: 'secret_ended', message: 'Connection secret has ended.' };
+      }
+      const boundVersion = ref.currentVersion;
+
+      // Bind the session to the single item and all grants BEFORE the first claim so concurrent endings find it.
+      session.referenceIds.add(boundReferenceId);
+      for (const { grant } of selectedGrants) session.grantIds.add(grant.grantId);
+      if (session.stopped) {
+        return {
+          ok: false,
+          code: 'session_stopped',
+          message: 'Connection session was stopped before claim.',
+        };
+      }
+
+      const claimedBuffers: Array<{
+        readonly field: string;
+        readonly grantId: string;
+        readonly claimed: ClaimVaultValueResult;
+      }> = [];
+      const wipeAll = () => {
+        for (const entry of claimedBuffers) entry.claimed.value.fill(0);
+        claimedBuffers.length = 0;
+      };
+
+      for (const { field, grant } of selectedGrants) {
+        if (session.stopped) {
+          wipeAll();
+          return {
+            ok: false,
+            code: 'session_stopped',
+            message: 'Connection session was stopped during multi-field claim.',
+          };
+        }
+        let claimed: ClaimVaultValueResult;
+        try {
+          claimed = await claimVaultValue({
+            dataRoot,
+            backend,
+            owner: claimInput.owner,
+            referenceId: boundReferenceId,
+            expectedVersion: boundVersion,
+            resolvingPath: 'grant',
+            grantId: grant.grantId,
+            field,
+            injectionPath: 'core-connection',
+            connectionId: claimInput.connectionId,
+            destination: claimInput.destinationsByField[field]!,
+            holderKind: 'program',
+            holderId: claimInput.sessionId,
+            holderPlace: getPlace(),
+            now: getNow,
+          });
+        } catch (error) {
+          wipeAll();
+          if (error instanceof VaultClaimError) {
+            return {
+              ok: false,
+              code: mapClaimRefusalToConnectionCode(error.refusalCode),
+              message: error.message,
+            };
+          }
+          return {
+            ok: false,
+            code: 'vault_unavailable',
+            message: 'Connection secret claim failed.',
+          };
+        }
+        session.useIds.add(claimed.use.useId);
+        claimedBuffers.push({ field, grantId: grant.grantId, claimed });
+      }
+
+      // Final stop recheck AFTER the last awaited claim and BEFORE materializing strings for `initialize`.
+      if (session.stopped) {
+        wipeAll();
+        return {
+          ok: false,
+          code: 'session_stopped',
+          message: 'Connection session was stopped before secret handoff.',
+        };
+      }
+
+      const useIdsByField: Record<string, string> = {};
+      const grantIdsByField: Record<string, string> = {};
+      const valuesByField: Record<string, string> = {};
+      let earliestExpiry: string | null = null;
+      let earliestExpiryMs = Number.POSITIVE_INFINITY;
+
+      for (const { field, grantId, claimed } of claimedBuffers) {
+        useIdsByField[field] = claimed.use.useId;
+        grantIdsByField[field] = grantId;
+        valuesByField[field] = claimed.value.toString('utf8');
+        claimed.value.fill(0);
+        const exp = claimed.use.valueExpiresAt ?? null;
+        if (exp !== null) {
+          const ms = Date.parse(exp);
+          if (Number.isFinite(ms) && ms < earliestExpiryMs) {
+            earliestExpiryMs = ms;
+            earliestExpiry = exp;
+          }
+        }
+      }
+      claimedBuffers.length = 0;
+
+      return {
+        ok: true,
+        referenceId: boundReferenceId,
+        version: boundVersion,
+        useIdsByField,
+        grantIdsByField,
+        valuesByField,
+        expiresAt: earliestExpiry,
+      };
+    },
+
+    async readConnectionSecretCreator({ owner, connectionId }) {
+      const grants = (await listVaultGrantsOffMain(dataRoot, owner, { status: 'active' })).filter(
+        (g) =>
+          g.connectionId === connectionId &&
+          g.allowedInjectionPaths.length === 1 &&
+          g.allowedInjectionPaths[0] === 'core-connection'
+      );
+      const uniqueRefIds = [...new Set(grants.map((g) => g.vaultReferenceId))];
+      if (uniqueRefIds.length !== 1) return null;
+      const ref = await getVaultReferenceOffMain(dataRoot, owner, uniqueRefIds[0]!);
+      if (!ref || ref.status !== 'active') return null;
+      return {
+        referenceId: ref.referenceId,
+        version: ref.currentVersion,
+        createdBy: ref.createdBy ?? null,
       };
     },
 

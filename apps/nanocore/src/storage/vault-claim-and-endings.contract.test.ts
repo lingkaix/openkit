@@ -3,6 +3,12 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { OpenAICompatibleProviderError } from '../llm/openai-compatible-client.js';
 import { createVaultProviderCredentialResolver } from '../providers/vault-credential-resolver.js';
+import { connectorOriginForRegion } from '../runtime/action-http.js';
+import {
+  type CredentialHoldersInspection,
+  reconcileEmergencyHolders,
+} from '../vault/credential-holders.js';
+import { validateGrantFieldAndDestination } from '../vault/destination.js';
 import {
   encodeHolderEndProof,
   isHolderEndProofKnown,
@@ -22,7 +28,13 @@ import {
   VaultClaimError,
 } from '../vault/vault-claim.js';
 import {
+  notifyVaultEnding,
+  registerVaultEndingListener,
+  setVaultEndingWaitMs,
+} from '../vault/vault-endings.js';
+import {
   advanceVaultReferenceOffMain,
+  carryOverOpenStopWishesInTx,
   clearStopRequestedUsesOffMain,
   createVaultGrantOffMain,
   createVaultReferenceOffMain,
@@ -959,5 +971,231 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
       (err: unknown) =>
         err instanceof OpenAICompatibleProviderError && err.code === 'reference-revoked'
     );
+  });
+
+  it('bounds onEnding listener wait, keeps stored end intact, and marks program holders unproved on listener timeout or failure (A-VLT-10)', async () => {
+    const { fixture } = await setupFixture();
+    setVaultEndingWaitMs(fixture.dataRoot, 30);
+    const unsubSlow = registerVaultEndingListener(fixture.dataRoot, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    const unsubThrow = registerVaultEndingListener(fixture.dataRoot, () => {
+      throw new Error('listener boom');
+    });
+    try {
+      const dispatch = await notifyVaultEnding(fixture.dataRoot, {
+        kind: 'reference-ended',
+        owner: { ownerScope: 'workspace', workspaceId: fixture.workspaceId },
+        referenceId: allocateEntityId('vault'),
+        outcome: 'stored',
+      });
+      expect(dispatch).toEqual({ allConfirmed: false, failedOrTimedOut: true });
+    } finally {
+      unsubSlow();
+      unsubThrow();
+      setVaultEndingWaitMs(fixture.dataRoot, null);
+    }
+
+    const program = { connectionId: 'conn_1', sessionId: 'sess_1' };
+    const before = {
+      grantIds: new Set<string>(),
+      withValueLaunchIds: new Set<string>(),
+      openWithValueLaunchIds: new Set<string>(),
+      openSandboxesReadable: true,
+      openSandboxWorkspaceIds: new Set<string>(),
+      mediatedLaunchIds: new Set<string>(),
+      withValuePrograms: new Map([['conn_1\0sess_1', program]]),
+      withValue: { turns: [], hiddenCount: 0, complete: true, programs: [program] },
+      mediated: { turns: [], hiddenCount: 0, complete: true },
+      withValueTurnLaunches: new Map(),
+      hiddenWithValueLaunches: new Map(),
+      hiddenWithValueKeys: new Set<string>(),
+      gatewayExposure: false,
+      missingSession: false,
+      unread: [],
+    } satisfies CredentialHoldersInspection;
+    const after = {
+      ...before,
+      withValuePrograms: new Map(),
+      withValue: { turns: [], hiddenCount: 0, complete: true },
+    } satisfies CredentialHoldersInspection;
+
+    const reconciled = reconcileEmergencyHolders(before, after, new Map(), {
+      stopUnavailable: false,
+      stopWishMarkIncomplete: false,
+      endingDispatchUnproved: true,
+    });
+    expect(reconciled.stoppedTurns.programs ?? []).toEqual([]);
+    expect(reconciled.stoppedTurns.complete).toBe(false);
+    expect(reconciled.stillMayHave.programs).toEqual([program]);
+    expect(reconciled.stillMayHave.complete).toBe(false);
+  });
+
+  it('carryOverOpenStopWishesInTx preserves proved holder ends and carries open stop requests without falsely ending open wishes (A-VLT-5)', async () => {
+    const { fixture } = await setupFixture();
+    const { default: Database } = await import('better-sqlite3');
+    const copy = new Database(':memory:');
+    const replaced = new Database(':memory:');
+    try {
+      const ddl = fixture.workspace
+        .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='vault_use_records'")
+        .get() as { readonly sql: string };
+      copy.exec(ddl.sql);
+      replaced.exec(ddl.sql);
+
+      const refId = allocateEntityId('vault');
+      const useOpenThenEnded = allocateEntityId('vu');
+      const useStillOpenStop = allocateEntityId('vu');
+      const launch1 = allocateEntityId('launch');
+      const launch2 = allocateEntityId('launch');
+      const insertSql = `INSERT INTO vault_use_records (
+        use_id, owner_scope, workspace_id, vault_reference_id, material_version,
+        resolving_path, launch_id, outcome, audit_event_id, used_at, stop_requested_at,
+        holder_kind, holder_id, holder_ended_at, holder_end_proof
+      ) VALUES (?, 'workspace', ?, ?, 1, 'grant', ?, 'succeeded', ?, ?, ?, 'worker', ?, ?, ?)`;
+
+      // Backup has useOpenThenEnded still open (no holder_ended_at).
+      copy
+        .prepare(insertSql)
+        .run(
+          useOpenThenEnded,
+          fixture.workspaceId,
+          refId,
+          launch1,
+          allocateEntityId('aud'),
+          '2026-12-26T00:00:00.000Z',
+          '2026-12-26T00:01:00.000Z',
+          launch1,
+          null,
+          null
+        );
+      // Replaced live DB proved useOpenThenEnded ended, and added an open stop wish on useStillOpenStop.
+      replaced
+        .prepare(insertSql)
+        .run(
+          useOpenThenEnded,
+          fixture.workspaceId,
+          refId,
+          launch1,
+          allocateEntityId('aud'),
+          '2026-12-26T00:00:00.000Z',
+          '2026-12-26T00:01:00.000Z',
+          launch1,
+          '2026-12-26T00:02:00.000Z',
+          'release'
+        );
+      replaced
+        .prepare(insertSql)
+        .run(
+          useStillOpenStop,
+          fixture.workspaceId,
+          refId,
+          launch2,
+          allocateEntityId('aud'),
+          '2026-12-26T00:03:00.000Z',
+          '2026-12-26T00:04:00.000Z',
+          launch2,
+          null,
+          null
+        );
+
+      const copyTx = {
+        run: (sql: string, ...params: unknown[]) => copy.prepare(sql).run(...params),
+        all: <T>(sql: string, ...params: unknown[]) => copy.prepare(sql).all(...params) as T[],
+        get: <T>(sql: string, ...params: unknown[]) =>
+          copy.prepare(sql).get(...params) as T | undefined,
+      };
+      const replacedTx = {
+        all: <T>(sql: string, ...params: unknown[]) => replaced.prepare(sql).all(...params) as T[],
+        get: <T>(sql: string, ...params: unknown[]) =>
+          replaced.prepare(sql).get(...params) as T | undefined,
+      };
+      carryOverOpenStopWishesInTx(copyTx as never, replacedTx as never);
+
+      const endedRow = copy
+        .prepare(
+          'SELECT stop_requested_at, holder_ended_at, holder_end_proof FROM vault_use_records WHERE use_id = ?'
+        )
+        .get(useOpenThenEnded) as {
+        readonly stop_requested_at: string | null;
+        readonly holder_ended_at: string | null;
+        readonly holder_end_proof: string | null;
+      };
+      expect(endedRow).toEqual({
+        stop_requested_at: '2026-12-26T00:01:00.000Z',
+        holder_ended_at: '2026-12-26T00:02:00.000Z',
+        holder_end_proof: 'release',
+      });
+
+      const openRow = copy
+        .prepare(
+          'SELECT stop_requested_at, holder_ended_at, holder_end_proof FROM vault_use_records WHERE use_id = ?'
+        )
+        .get(useStillOpenStop) as {
+        readonly stop_requested_at: string | null;
+        readonly holder_ended_at: string | null;
+        readonly holder_end_proof: string | null;
+      };
+      expect(openRow).toEqual({
+        stop_requested_at: '2026-12-26T00:04:00.000Z',
+        holder_ended_at: null,
+        holder_end_proof: null,
+      });
+    } finally {
+      copy.close();
+      replaced.close();
+    }
+  });
+
+  it('enforces item destination list on digest-verified connector grants while still forbidding a separate grant destination (A-VLT-33)', async () => {
+    const { fixture, backend } = await setupFixture();
+    const serverOwner = { ownerScope: 'server' as const };
+    const refId = allocateEntityId('vault');
+    const created = await backend.store(
+      { referenceId: refId, material: 'connector-secret-val', metadata: serverOwner },
+      async (_v, sealed) =>
+        (
+          await createVaultReferenceOffMain(fixture.dataRoot, {
+            ...serverOwner,
+            actor: ADMIN_ACTOR,
+            referenceId: refId,
+            displayName: 'EU Connector Key',
+            secretKind: 'mcp-credential',
+            destinations: [connectorOriginForRegion('EU')],
+            sealed,
+          })
+        ).reference
+    );
+
+    // Matching connector region passes without requiring a separate grant destination.
+    expect(
+      validateGrantFieldAndDestination({
+        reference: created,
+        injectionPath: 'gateway-only',
+        connectorDigestVerified: true,
+        resolvedConnectorEndpoint: connectorOriginForRegion('EU'),
+      })
+    ).toEqual({ field: null, destination: null });
+
+    // Mismatched connector region is refused by the item's destination list.
+    expect(() =>
+      validateGrantFieldAndDestination({
+        reference: created,
+        injectionPath: 'gateway-only',
+        connectorDigestVerified: true,
+        resolvedConnectorEndpoint: connectorOriginForRegion('US'),
+      })
+    ).toThrow(/allowed destinations/i);
+
+    // Separate destination input stays refused for digest-verified connectors.
+    expect(() =>
+      validateGrantFieldAndDestination({
+        reference: created,
+        injectionPath: 'gateway-only',
+        destination: connectorOriginForRegion('EU'),
+        connectorDigestVerified: true,
+        resolvedConnectorEndpoint: connectorOriginForRegion('EU'),
+      })
+    ).toThrow(/separate destination/i);
   });
 });

@@ -906,6 +906,21 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'vault',
     },
   },
+  'vault.secret-edit': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'vault.admin',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
   'vault.secret-revoke': {
     binding: 'json',
     scope: {
@@ -5954,6 +5969,7 @@ export const VAULT_OPERATION_IDS = Object.freeze([
   'vault.provider-api-key-set',
   'vault.secret-create',
   'vault.secret-rotate',
+  'vault.secret-edit',
   'vault.secret-revoke',
   'vault.secret-emergency-revoke',
   'vault.withdrawal-preview',

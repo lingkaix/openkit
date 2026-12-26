@@ -35,6 +35,19 @@ type ServerConnectorTarget = NonNullable<
   OperationInput<'vault.server-mcp-grant-create'>['connectorTarget']
 >;
 
+/** Capability ID prefix reserved exclusively for digest-verified Server connector grants. */
+export const SERVER_CONNECTOR_CAPABILITY_PREFIX = 'server-connector:' as const;
+
+/** Tells whether a Vault grant capability ID belongs to a digest-verified Server connector. */
+export function isServerConnectorCapabilityId(
+  targetCapabilityId: string | null | undefined
+): boolean {
+  return (
+    typeof targetCapabilityId === 'string' &&
+    targetCapabilityId.startsWith(SERVER_CONNECTOR_CAPABILITY_PREFIX)
+  );
+}
+
 /**
  * Single owner of the Server connector grant capability target.
  * `workspaceIds` and optional `shopIds` are sorted by code unit before hashing; when `shopIds` is
@@ -42,7 +55,7 @@ type ServerConnectorTarget = NonNullable<
  */
 export function serverConnectorCapability(target: ServerConnectorTarget): string {
   const { entryId, versionDigest, connection, slot } = target;
-  return `server-connector:${sha256CanonicalJson({
+  return `${SERVER_CONNECTOR_CAPABILITY_PREFIX}${sha256CanonicalJson({
     entryId,
     versionDigest,
     connection: {

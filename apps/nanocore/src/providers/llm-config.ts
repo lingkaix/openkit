@@ -3,6 +3,7 @@ import {
   type SubscriptionProviderId,
 } from '@openkit/config-schema';
 import type { ProviderProfile } from '../config/providers-loader.js';
+import { officialProviderBaseUrl } from '../llm/stock-providers.js';
 import { probeLocalSupply } from '../local-ai/supply.js';
 import { originOfEndpoint } from '../vault/destination.js';
 import {
@@ -64,6 +65,17 @@ function safeOriginOfEndpoint(endpoint: string | null): string | undefined {
   }
 }
 
+function resolveStockProviderOrigin(profile: ProviderProfile): string | undefined {
+  const candidates = [readProviderAdapterId(profile), profile.vendor, profile.id].filter(
+    (value): value is string => typeof value === 'string' && value.length > 0
+  );
+  for (const candidate of candidates) {
+    const origin = safeOriginOfEndpoint(officialProviderBaseUrl(candidate));
+    if (origin) return origin;
+  }
+  return undefined;
+}
+
 /** Resolves non-secret provider metadata and capabilities without claiming any Vault value. */
 export function resolveProviderProfileMetadataToLLMConfig(
   profile: ProviderProfile,
@@ -115,7 +127,7 @@ export async function resolveProviderProfileToLLMConfig(
   modelId?: string
 ): Promise<ResolvedLLMProviderConfig> {
   const metadata = resolveProviderProfileMetadataToLLMConfig(profile, modelId);
-  const destination = safeOriginOfEndpoint(metadata.baseUrl);
+  const destination = safeOriginOfEndpoint(metadata.baseUrl) ?? resolveStockProviderOrigin(profile);
   const apiKey = await resolveProviderSecretRef(
     profile,
     credentialResolver

@@ -521,6 +521,7 @@ export function reconcileEmergencyHolders(
   options: {
     readonly stopUnavailable: boolean;
     readonly stopWishMarkIncomplete: boolean;
+    readonly endingDispatchUnproved?: boolean | undefined;
   }
 ): { readonly stoppedTurns: CredentialHolders; readonly stillMayHave: CredentialHolders } {
   // Compare against the union of visible and hidden post-wait holders so a change in Thread read
@@ -564,7 +565,7 @@ export function reconcileEmergencyHolders(
   const remainingPrograms = new Map<string, CredentialHolderProgram>(after.withValuePrograms);
   for (const [key, program] of before.withValuePrograms) {
     if (remainingPrograms.has(key)) continue;
-    if (after.withValue.complete) {
+    if (after.withValue.complete && !options.endingDispatchUnproved) {
       stoppedPrograms.push(program);
     } else {
       remainingPrograms.set(key, program);
@@ -579,13 +580,18 @@ export function reconcileEmergencyHolders(
     after.withValue.complete &&
     !options.stopUnavailable &&
     !options.stopWishMarkIncomplete &&
+    !options.endingDispatchUnproved &&
     (!hasUnproved || stillMayHaveTurns.length > 0 || remainingHidden.size > 0);
 
   return {
     stoppedTurns: {
       turns: sortTurns(stoppedVisible),
       hiddenCount: stoppedHiddenCount,
-      complete: before.withValue.complete && after.withValue.complete && !options.stopUnavailable,
+      complete:
+        before.withValue.complete &&
+        after.withValue.complete &&
+        !options.stopUnavailable &&
+        !options.endingDispatchUnproved,
       ...(sortedStoppedPrograms.length > 0 ? { programs: sortedStoppedPrograms } : {}),
     },
     stillMayHave: {

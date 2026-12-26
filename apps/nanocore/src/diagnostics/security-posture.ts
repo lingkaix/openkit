@@ -27,8 +27,10 @@ import {
 import type { WorkspaceBackupPostureSummary } from '../storage/workspace-backup-shelf.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import {
+  inspectLegacyToolGrantDestinationsOffMain,
   inspectVaultKeyFilePostureOffMain,
   type VaultKeyFilePostureObservation,
+  type VaultToolGrantDestinationPostureObservation,
 } from '../vault/vault-posture.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 
@@ -77,6 +79,8 @@ const FINDING_TEXT: Record<SecurityPostureFindingCode, string> = {
     'The configured Vault key file fails the owner-only 0600 external-file check. Fix its permissions, ownership, or location outside the Data Root.',
   vault_mode_unknown:
     'Core could not verify Vault file permissions. Check the Core log and read this report again.',
+  vault_tool_grant_destination_missing:
+    'At least one active tool-server Vault grant has no approved destination origin and will be refused at use time. Re-approve each affected grant for its current tool-server endpoint.',
   backup_data_root_missing:
     'No deployment data-root backup was found in the backup folder of this server. Create and verify a backup before granting access or making major changes.',
   backup_data_root_stale:
@@ -139,6 +143,7 @@ export interface SecurityPostureEvaluationInput {
   readonly nanoHostTokens: NanoHostTokenPostureSummary | null;
   readonly vaultHealth: 'available' | 'locked' | 'unavailable';
   readonly vaultKeyFile: VaultKeyFilePostureObservation | null;
+  readonly vaultLegacyToolGrants?: VaultToolGrantDestinationPostureObservation | null | undefined;
   readonly dataRootBackups: DataRootBackupPostureSummary | null;
   readonly workspaceBackups: readonly WorkspaceBackupPostureSummary[] | null;
   readonly lastDailyReportAt: string | null;
@@ -429,6 +434,13 @@ export function evaluateSecurityPosture(
   ) {
     addFinding('vault_mode_unknown', 'vault-file-mode', 'unknown');
   }
+  if (input.vaultLegacyToolGrants) {
+    if (input.vaultLegacyToolGrants.state === 'unknown') {
+      addFinding('vault_mode_unknown', 'vault-file-mode', 'unknown');
+    } else if (input.vaultLegacyToolGrants.missingDestinationCount > 0) {
+      addFinding('vault_tool_grant_destination_missing', 'vault-file-mode', 'action-required');
+    }
+  }
 
   // 5. Backup age
   const dataRootBackup = evaluateDataRootBackup(input.dataRootBackups, nowMs, addFinding);
@@ -550,7 +562,14 @@ export async function observeSecurityPosture(
     if (signal?.aborted) throw signal.reason ?? new Error('Security posture observation aborted.');
   };
 
-  const [auth, nanoHostTokens, vaultKeyFile, workspaceIds, lastDailyReportAt] = await Promise.all([
+  const [
+    auth,
+    nanoHostTokens,
+    vaultKeyFile,
+    vaultLegacyToolGrants,
+    workspaceIds,
+    lastDailyReportAt,
+  ] = await Promise.all([
     observe(
       'security_posture_auth_read_failed',
       readAuthSecurityPostureOffMain(ports.dataRoot, {
@@ -576,6 +595,10 @@ export async function observeSecurityPosture(
       })
     ),
     observe(
+      'security_posture_vault_tool_grants_read_failed',
+      inspectLegacyToolGrantDestinationsOffMain(ports.dataRoot)
+    ),
+    observe(
       'security_posture_active_workspaces_read_failed',
       activeWorkspaceTargets(ports.dataRoot).then((targets) =>
         targets.map(({ dbKey }) => dbKey.slice('workspace:'.length))
@@ -583,7 +606,9 @@ export async function observeSecurityPosture(
     ),
     observe(
       'security_posture_last_audit_read_failed',
-      readLastServerAuditTimestampOffMain(ports.dataRoot, SECURITY_POSTURE_AUDIT_ACTION, { signal })
+      readLastServerAuditTimestampOffMain(ports.dataRoot, SECURITY_POSTURE_AUDIT_ACTION, {
+        signal,
+      })
     ),
   ]);
   throwIfAborted();
@@ -627,6 +652,7 @@ export async function observeSecurityPosture(
     nanoHostTokens,
     vaultHealth: ports.vault.backend().health().state,
     vaultKeyFile,
+    vaultLegacyToolGrants,
     dataRootBackups,
     workspaceBackups,
     lastDailyReportAt,

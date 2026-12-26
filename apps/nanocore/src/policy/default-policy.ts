@@ -387,6 +387,7 @@ const ENTRY_CLASS_RULES = [
       'vault.server-mcp-grant-revoke',
       'vault.secret-create',
       'vault.secret-rotate',
+      'vault.secret-edit',
       'vault.secret-revoke',
       'vault.withdrawal-preview',
       'vault.grant-create',

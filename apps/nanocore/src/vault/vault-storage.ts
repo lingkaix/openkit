@@ -99,7 +99,7 @@ import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-autho
 import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   isDestinationAllowedByItem,
-  isDestinationListNarrowingOrEqual,
+  isDestinationListStrictlyNarrower,
   isHelperHostAllowedByItem,
   normalizeDestination,
   normalizeExactOrigin,
@@ -669,6 +669,8 @@ const ConnectionStoreInputSchema = z.discriminatedUnion('mode', [
     connectionId: z.string().min(1),
     displayName: z.string().min(1),
     referenceId: z.string().min(1),
+    expectedReferenceId: z.string().min(1).optional(),
+    expectedVersion: z.number().int().positive().optional(),
     fields: VaultFieldDeclarationsSchema,
     destinationsByField: z.record(z.string().min(1), z.string().min(1)),
     grantIdsByField: z.record(z.string().min(1), z.string().min(1)),
@@ -1022,9 +1024,7 @@ export function carryOverOpenStopWishesInTx(tx: StorageWriteTx, replaced: Storag
         value_expires_at, holder_ended_at, holder_end_proof
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(use_id) DO UPDATE SET
-        stop_requested_at = COALESCE(vault_use_records.stop_requested_at, excluded.stop_requested_at),
-        holder_ended_at = COALESCE(vault_use_records.holder_ended_at, excluded.holder_ended_at),
-        holder_end_proof = COALESCE(vault_use_records.holder_end_proof, excluded.holder_end_proof)`,
+        stop_requested_at = COALESCE(vault_use_records.stop_requested_at, excluded.stop_requested_at)`,
       row.use_id,
       row.owner_scope,
       row.workspace_id,
@@ -1055,6 +1055,30 @@ export function carryOverOpenStopWishesInTx(tx: StorageWriteTx, replaced: Storag
       row.value_expires_at ?? null,
       row.holder_ended_at ?? null,
       row.holder_end_proof ?? null
+    );
+  }
+  // Never lose a proved holder end recorded after the backup; only copy proved ends (`holder_ended_at` + `holder_end_proof`).
+  const provedEnds = replaced.all<{
+    readonly use_id: string;
+    readonly stop_requested_at: string | null;
+    readonly holder_ended_at: string;
+    readonly holder_end_proof: string;
+  }>(
+    `SELECT use_id, stop_requested_at, holder_ended_at, holder_end_proof
+     FROM vault_use_records
+     WHERE holder_ended_at IS NOT NULL AND holder_end_proof IS NOT NULL`
+  );
+  for (const ended of provedEnds) {
+    tx.run(
+      `UPDATE vault_use_records
+       SET stop_requested_at = COALESCE(stop_requested_at, ?),
+           holder_ended_at = COALESCE(holder_ended_at, ?),
+           holder_end_proof = COALESCE(holder_end_proof, ?)
+       WHERE use_id = ? AND holder_ended_at IS NULL`,
+      ended.stop_requested_at ?? null,
+      ended.holder_ended_at,
+      ended.holder_end_proof,
+      ended.use_id
     );
   }
 }
@@ -3457,48 +3481,65 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       const currentDestinations = reference.destinations ?? null;
       const currentExpiresAt = reference.expiresAt ?? null;
 
-      // Narrowing without a new value is always allowed; widening requires full replacement (`A-VLT-32`).
-      if (payload.workersMayHold !== undefined && payload.workersMayHold && !currentWorkers) {
-        refuse('invalid_request', 'cannot-widen-workers-may-hold', 'validate');
+      // Strict narrowing without a new value; equal or wider values require full replacement (`A-VLT-32`).
+      if (
+        payload.displayName === undefined &&
+        payload.workersMayHold === undefined &&
+        payload.peopleMaySee === undefined &&
+        payload.destinations === undefined &&
+        payload.expiresAt === undefined
+      ) {
+        refuse('invalid_request', 'edit-empty', 'validate');
       }
-      if (payload.peopleMaySee !== undefined && payload.peopleMaySee && !currentPeople) {
-        refuse('invalid_request', 'cannot-widen-people-may-see', 'validate');
+      if (payload.workersMayHold !== undefined && (payload.workersMayHold || !currentWorkers)) {
+        refuse(
+          'vault_reference_edit_widening_forbidden',
+          'cannot-widen-workers-may-hold',
+          'validate'
+        );
+      }
+      if (payload.peopleMaySee !== undefined && (payload.peopleMaySee || !currentPeople)) {
+        refuse(
+          'vault_reference_edit_widening_forbidden',
+          'cannot-widen-people-may-see',
+          'validate'
+        );
       }
       let nextDestinations: readonly string[] | null = currentDestinations;
       if (payload.destinations !== undefined) {
         if (payload.destinations === null) {
-          if (currentDestinations !== null) {
-            refuse('invalid_request', 'cannot-widen-destinations', 'validate');
-          }
-          nextDestinations = null;
-        } else {
-          let normalized: readonly string[] | null;
-          try {
-            normalized = normalizeItemDestinations(payload.destinations);
-          } catch (cause) {
-            refuse('invalid_request', 'reference-destinations-invalid', 'validate', cause);
-          }
-          if (!isDestinationListNarrowingOrEqual(currentDestinations, normalized)) {
-            refuse('invalid_request', 'cannot-widen-destinations', 'validate');
-          }
-          nextDestinations = normalized;
+          refuse(
+            'vault_reference_edit_widening_forbidden',
+            'cannot-widen-destinations',
+            'validate'
+          );
         }
+        let normalized: readonly string[] | null;
+        try {
+          normalized = normalizeItemDestinations(payload.destinations);
+        } catch (cause) {
+          refuse('invalid_request', 'reference-destinations-invalid', 'validate', cause);
+        }
+        if (!isDestinationListStrictlyNarrower(currentDestinations, normalized)) {
+          refuse(
+            'vault_reference_edit_widening_forbidden',
+            'cannot-widen-destinations',
+            'validate'
+          );
+        }
+        nextDestinations = normalized;
       }
       let nextExpiresAt: string | null = currentExpiresAt;
       if (payload.expiresAt !== undefined) {
         if (payload.expiresAt === null) {
-          if (currentExpiresAt !== null) {
-            refuse('invalid_request', 'cannot-widen-expiry', 'validate');
-          }
-          nextExpiresAt = null;
-        } else {
-          const nextIso = canonicalIsoOrNull(payload.expiresAt);
-          if (!nextIso) refuse('invalid_request', 'reference-expiry-invalid', 'validate');
-          if (currentExpiresAt !== null && Date.parse(nextIso) > Date.parse(currentExpiresAt)) {
-            refuse('invalid_request', 'cannot-widen-expiry', 'validate');
-          }
-          nextExpiresAt = nextIso;
+          refuse('vault_reference_edit_widening_forbidden', 'cannot-widen-expiry', 'validate');
         }
+        const nextIso = canonicalIsoOrNull(payload.expiresAt);
+        if (!nextIso) refuse('invalid_request', 'reference-expiry-invalid', 'validate');
+        if (currentExpiresAt !== null && Date.parse(nextIso) >= Date.parse(currentExpiresAt)) {
+          refuse('vault_reference_edit_widening_forbidden', 'cannot-widen-expiry', 'validate');
+        }
+        nextExpiresAt = nextIso;
       }
 
       ctx.tx.run(
@@ -4992,6 +5033,13 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         if (existing.currentVersion !== payload.expectedVersion) {
           refuse('vault_reference_conflict', 'connection-replace-version');
         }
+        if (
+          existing.expiresAt != null &&
+          Number.isFinite(Date.parse(existing.expiresAt)) &&
+          Date.parse(existing.expiresAt) <= Date.parse(timestamp)
+        ) {
+          refuse('vault_reference_inactive', 'connection-replace-expired');
+        }
         const activeGrants = ctx.tx.all<{
           readonly grant_id: string;
           readonly field: string | null;
@@ -5055,6 +5103,25 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         payload.connectionId
       );
       const priorRefIds = [...new Set(priorGrants.map((g) => g.vault_reference_id))];
+      if (payload.expectedReferenceId !== undefined || payload.expectedVersion !== undefined) {
+        if (!payload.expectedReferenceId || payload.expectedVersion === undefined) {
+          refuse('invalid_request', 'connection-expected-incomplete', 'validate');
+        }
+        if (priorRefIds.length !== 1 || priorRefIds[0] !== payload.expectedReferenceId) {
+          refuse('vault_reference_conflict', 'connection-expected-reference');
+        }
+        const expectedExisting = readVaultReferenceInTx(
+          ctx.tx,
+          payload,
+          payload.expectedReferenceId
+        );
+        if (!expectedExisting || expectedExisting.status !== 'active') {
+          refuse('vault_reference_inactive', 'connection-expected-inactive');
+        }
+        if (expectedExisting.currentVersion !== payload.expectedVersion) {
+          refuse('vault_reference_conflict', 'connection-expected-version');
+        }
+      }
       if (priorGrants.length > 0) {
         ctx.tx.run(
           `UPDATE vault_grants
@@ -6045,6 +6112,7 @@ export async function advanceVaultReferenceOffMain(
     readonly destinations?: readonly string[] | null | undefined;
     readonly expiresAt?: string | null | undefined;
     readonly audit?: PreparedAuditEvent | undefined;
+    readonly onEndingDispatchFailed?: (() => void) | undefined;
   }
 ): Promise<VaultReferenceRecord> {
   const owner =
@@ -6087,21 +6155,23 @@ export async function advanceVaultReferenceOffMain(
     ));
   } catch (error) {
     if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
-      await notifyVaultEnding(dataRoot, {
+      const dispatch = await notifyVaultEnding(dataRoot, {
         kind: 'reference-replaced',
         owner,
         referenceId: input.referenceId,
         outcome: 'unknown',
       });
+      if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
     }
     throw error;
   }
-  await notifyVaultEnding(dataRoot, {
+  const dispatch = await notifyVaultEnding(dataRoot, {
     kind: 'reference-replaced',
     owner,
     referenceId: input.referenceId,
     outcome: 'stored',
   });
+  if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
   return value;
 }
 
@@ -6118,6 +6188,7 @@ export async function editVaultReferenceOffMain(
     readonly expiresAt?: string | null | undefined;
     readonly now?: string | undefined;
     readonly audit?: PreparedAuditEvent | undefined;
+    readonly onEndingDispatchFailed?: (() => void) | undefined;
   }
 ): Promise<VaultReferenceRecord> {
   const target = await resolveVaultTarget(dataRoot, input.owner, 'write');
@@ -6146,22 +6217,24 @@ export async function editVaultReferenceOffMain(
     }));
   } catch (error) {
     if (narrowsLimits && error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
-      await notifyVaultEnding(dataRoot, {
+      const dispatch = await notifyVaultEnding(dataRoot, {
         kind: 'reference-narrowed',
         owner: input.owner,
         referenceId: input.referenceId,
         outcome: 'unknown',
       });
+      if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
     }
     throw error;
   }
   if (narrowsLimits) {
-    await notifyVaultEnding(dataRoot, {
+    const dispatch = await notifyVaultEnding(dataRoot, {
       kind: 'reference-narrowed',
       owner: input.owner,
       referenceId: input.referenceId,
       outcome: 'stored',
     });
+    if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
   }
   return value;
 }
@@ -6260,6 +6333,7 @@ export async function revokeVaultReferenceOffMain(
     readonly openLaunchIds?: readonly string[] | undefined;
     readonly markUsedAtOrAfter?: string | undefined;
     readonly onStopWishMarkFailed?: ((error: unknown) => void) | undefined;
+    readonly onEndingDispatchFailed?: (() => void) | undefined;
     readonly audit?: PreparedAuditEvent | undefined;
   }
 ): Promise<VaultReferenceRecord> {
@@ -6352,21 +6426,23 @@ export async function revokeVaultReferenceOffMain(
     ));
   } catch (error) {
     if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
-      await notifyVaultEnding(dataRoot, {
+      const dispatch = await notifyVaultEnding(dataRoot, {
         kind: 'reference-ended',
         owner,
         referenceId: input.referenceId,
         outcome: 'unknown',
       });
+      if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
     }
     throw error;
   }
-  await notifyVaultEnding(dataRoot, {
+  const dispatch = await notifyVaultEnding(dataRoot, {
     kind: 'reference-ended',
     owner,
     referenceId: input.referenceId,
     outcome: 'stored',
   });
+  if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
   // The server database holds its grants, plans and receipts together, so that write did everything.
   if (owner.ownerScope === 'server') return value.reference;
   return finishWithdrawal(value.reference, async (attempt) => {
@@ -6648,6 +6724,7 @@ export async function revokeVaultGrantOffMain(
     readonly reason?: 'unbound';
     readonly owner?: VaultOwnerScopeTarget | undefined;
     readonly now?: (() => string) | string | undefined;
+    readonly onEndingDispatchFailed?: (() => void) | undefined;
     readonly audit?: PreparedAuditEvent | undefined;
   }
 ): Promise<VaultGrantRecord> {
@@ -6685,16 +6762,17 @@ export async function revokeVaultGrantOffMain(
     ));
   } catch (error) {
     if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
-      await notifyVaultEnding(dataRoot, {
+      const dispatch = await notifyVaultEnding(dataRoot, {
         kind: 'grant-ended',
         owner,
         grantId: input.grantId,
         outcome: 'unknown',
       });
+      if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
     }
     throw error;
   }
-  await notifyVaultEnding(dataRoot, {
+  const dispatch = await notifyVaultEnding(dataRoot, {
     kind: 'grant-ended',
     owner,
     grantId: input.grantId,
@@ -6702,6 +6780,7 @@ export async function revokeVaultGrantOffMain(
     connectionId: value.grant.connectionId ?? null,
     outcome: 'stored',
   });
+  if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
   if (owner.ownerScope === 'server') return value.grant;
   return finishWithdrawal(value.grant, (attempt) =>
     attempt(() => cascadeGrantRevocationOffMain(dataRoot, input.grantId, value.origin, nowStr))
@@ -6726,6 +6805,7 @@ export async function narrowVaultGrantOffMain(
     readonly constraints: NarrowVaultGrantConstraints;
     readonly owner?: VaultOwnerScopeTarget | undefined;
     readonly now?: (() => string) | string | undefined;
+    readonly onEndingDispatchFailed?: (() => void) | undefined;
     readonly audit?: PreparedAuditEvent | undefined;
   }
 ): Promise<{ revokedGrant: VaultGrantRecord; grant: VaultGrantRecord }> {
@@ -6801,7 +6881,7 @@ export async function narrowVaultGrantOffMain(
       ));
     } catch (error) {
       if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
-        await notifyVaultEnding(dataRoot, {
+        const dispatch = await notifyVaultEnding(dataRoot, {
           kind: 'grant-ended',
           owner: sourceGrant,
           grantId: input.grantId,
@@ -6809,10 +6889,11 @@ export async function narrowVaultGrantOffMain(
           connectionId: sourceGrant.connectionId ?? null,
           outcome: 'unknown',
         });
+        if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
       }
       throw error;
     }
-    await notifyVaultEnding(dataRoot, {
+    const dispatch = await notifyVaultEnding(dataRoot, {
       kind: 'grant-ended',
       owner: sourceGrant,
       grantId: input.grantId,
@@ -6820,6 +6901,7 @@ export async function narrowVaultGrantOffMain(
       connectionId: sourceGrant.connectionId ?? null,
       outcome: 'stored',
     });
+    if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
     const narrowed = { revokedGrant: value.revokedGrant, grant: value.grant };
     if (sourceGrant.ownerScope === 'server') return narrowed;
     return await finishWithdrawal(narrowed, (attempt) =>
@@ -6921,6 +7003,7 @@ export async function narrowVaultGrantCommandOffMain(
     readonly constraints: NarrowVaultGrantConstraints;
     readonly owner?: VaultOwnerScopeTarget | undefined;
     readonly now?: (() => string) | string | undefined;
+    readonly onEndingDispatchFailed?: (() => void) | undefined;
     readonly audit?: PreparedAuditEvent | undefined;
   }
 ): Promise<{ revokedGrant: VaultGrantRecord; grant: VaultGrantRecord }> {
@@ -6999,7 +7082,7 @@ export async function narrowVaultGrantCommandOffMain(
       ));
     } catch (error) {
       if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
-        await notifyVaultEnding(dataRoot, {
+        const dispatch = await notifyVaultEnding(dataRoot, {
           kind: 'grant-ended',
           owner: sourceGrant,
           grantId: input.grantId,
@@ -7007,10 +7090,13 @@ export async function narrowVaultGrantCommandOffMain(
           connectionId: sourceGrant.connectionId ?? null,
           outcome: 'unknown',
         });
+        if (!dispatch.allConfirmed) {
+          input.onEndingDispatchFailed?.();
+        }
       }
       throw error;
     }
-    await notifyVaultEnding(dataRoot, {
+    const dispatch = await notifyVaultEnding(dataRoot, {
       kind: 'grant-ended',
       owner: sourceGrant,
       grantId: input.grantId,
@@ -7018,6 +7104,9 @@ export async function narrowVaultGrantCommandOffMain(
       connectionId: sourceGrant.connectionId ?? null,
       outcome: 'stored',
     });
+    if (!dispatch.allConfirmed) {
+      input.onEndingDispatchFailed?.();
+    }
     if (!replayed && sourceGrant.ownerScope !== 'server') {
       await cascadeGrantRevocationOffMain(
         dataRoot,
@@ -7814,7 +7903,10 @@ export async function storeConnectionSecretOffMain(
       await notifyVaultEnding(dataRoot, {
         kind: 'reference-replaced',
         owner,
-        referenceId: input.referenceId,
+        referenceId:
+          input.mode === 'create' && input.expectedReferenceId
+            ? input.expectedReferenceId
+            : input.referenceId,
         outcome: 'unknown',
       });
     }

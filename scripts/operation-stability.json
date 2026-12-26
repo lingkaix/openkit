@@ -1452,6 +1452,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "vault.secret-edit": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "vault.secret-emergency-revoke": {
       "stability": "release-coupled",
       "state": "active"

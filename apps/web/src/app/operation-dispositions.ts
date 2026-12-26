@@ -261,6 +261,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'vault.reference-list', disposition: { kind: 'live', surface: 'vault' } },
   { key: 'vault.reference-rebind', disposition: { kind: 'live', surface: 'portability' } },
   { key: 'vault.secret-create', disposition: { kind: 'live', surface: 'vault' } },
+  { key: 'vault.secret-edit', disposition: { kind: 'live', surface: 'vault' } },
   { key: 'vault.secret-emergency-revoke', disposition: { kind: 'live', surface: 'vault' } },
   { key: 'vault.secret-revoke', disposition: { kind: 'live', surface: 'vault' } },
   { key: 'vault.secret-rotate', disposition: { kind: 'live', surface: 'vault' } },

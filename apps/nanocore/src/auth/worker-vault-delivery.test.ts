@@ -19,6 +19,7 @@ it('allows a Worker to deliver a binding without taking control of the binding o
     'vault.binding-revoke',
     'vault.grant-create',
     'vault.grant-revoke',
+    'vault.secret-edit',
     'vault.secret-revoke',
     'vault.secret-emergency-revoke',
     'vault.withdrawal-preview',

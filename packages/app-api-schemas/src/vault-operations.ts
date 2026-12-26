@@ -10,6 +10,8 @@ import type { OperationDefinition } from './operation-contract.js';
 import {
   CreateWorkspaceVaultGrantRequestSchema,
   CreateWorkspaceVaultSecretRequestShape,
+  EditWorkspaceVaultSecretRequestSchema,
+  EditWorkspaceVaultSecretRequestShape,
   EmergencyRevokeWorkspaceVaultSecretResponseSchema,
   ListVaultLoginsResponseSchema,
   NarrowWorkspaceVaultGrantRequestSchema,
@@ -391,6 +393,45 @@ export const VAULT_OPERATION_DEFINITIONS = {
     policyOperation: 'vault.admin',
     mutating: true,
     inputSensitivity: 'secret stdin',
+  },
+  'vault.secret-edit': {
+    stability: 'release-coupled',
+    description:
+      'Edit the display name or strictly narrow limits of an active Workspace secret without replacing its values. Equal or wider limits require full replacement through vault.secret-rotate.',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    inputSchema: z
+      .object({
+        ...EditWorkspaceVaultSecretRequestShape,
+        workspaceId: WorkspaceIdSchema,
+        referenceId: VaultReferenceIdSchema,
+      })
+      .strict()
+      .superRefine((value, ctx) => {
+        const parsed = EditWorkspaceVaultSecretRequestSchema.safeParse({
+          ...(value.displayName !== undefined ? { displayName: value.displayName } : {}),
+          ...(value.workersMayHold !== undefined ? { workersMayHold: value.workersMayHold } : {}),
+          ...(value.peopleMaySee !== undefined ? { peopleMaySee: value.peopleMaySee } : {}),
+          ...(value.destinations !== undefined ? { destinations: value.destinations } : {}),
+          ...(value.expiresAt !== undefined ? { expiresAt: value.expiresAt } : {}),
+        });
+        if (!parsed.success) {
+          for (const issue of parsed.error.issues) {
+            ctx.addIssue({
+              code: 'custom',
+              path: issue.path,
+              message: issue.message,
+            });
+          }
+        }
+      }),
+    outputSchema: VaultAdminWorkspaceReferenceSchema,
+    credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    policyOperation: 'vault.admin',
+    mutating: true,
   },
   'vault.secret-revoke': {
     stability: 'release-coupled',

@@ -29,6 +29,7 @@ import {
   hasOpenStopRequestForLaunchOffMain,
 } from '../vault/vault-storage.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
+import { connectorOriginForRegion } from './action-http.js';
 import type { WorkerMcpGatewayCredentials } from './worker-mcp-gateway.js';
 
 /** What Core does at a tool server. A grant can name one of them. */
@@ -587,6 +588,7 @@ export async function openConnectorActionCredentials(
     ...(use.delegatedBy === undefined ? {} : { delegatedBy: use.delegatedBy }),
     agentId: null,
     launchId: null,
+    destination: connectorOriginForRegion(use.pin.connection.region),
     connectorDigestVerified: true,
     requireDistinctReferences: true,
     requireCurrent: async (slot) => {

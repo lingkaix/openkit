@@ -338,4 +338,96 @@ describe('Workspace export excludes retired injection files and Host places (A-V
       expect(row).not.toHaveProperty('stop_requested_at');
     }
   });
+
+  it('allows vault.secret-edit to strictly narrow limits or rename without replacing values and refuses equal or wider limits naming vault.secret-rotate (A-VLT-32)', async () => {
+    const { workspaceId, administrator } = team;
+    const created = ok(
+      await core.call(
+        'vault.secret-create',
+        {
+          workspaceId,
+          secretKind: 'api-key',
+          displayName: 'Editable Key',
+          material: 'edit-secret-material-value',
+          workersMayHold: true,
+          peopleMaySee: true,
+          destinations: ['https://a.example.com', 'https://b.example.com'],
+          expiresAt: '2099-06-01T00:00:00.000Z',
+        },
+        administrator.session
+      )
+    );
+
+    // Strictly narrowing limits + renaming succeeds without advancing material version.
+    const narrowed = ok(
+      await core.call(
+        'vault.secret-edit',
+        {
+          workspaceId,
+          referenceId: created.referenceId,
+          displayName: 'Narrowed Key',
+          workersMayHold: false,
+          peopleMaySee: false,
+          destinations: ['https://a.example.com'],
+          expiresAt: '2099-03-01T00:00:00.000Z',
+        },
+        administrator.session
+      )
+    );
+    expect(narrowed.currentVersion).toBe(1);
+    expect(narrowed.displayName).toBe('Narrowed Key');
+    expect(narrowed.workersMayHold).toBe(false);
+    expect(narrowed.peopleMaySee).toBe(false);
+    expect(narrowed.destinations).toEqual(['https://a.example.com']);
+    expect(narrowed.expiresAt).toBe('2099-03-01T00:00:00.000Z');
+
+    // Equal or wider values are refused with a clear sentence naming full replacement (`vault.secret-rotate`).
+    for (const badEdit of [
+      { workersMayHold: false },
+      { workersMayHold: true },
+      { peopleMaySee: true },
+      { destinations: ['https://a.example.com'] },
+      { destinations: ['https://a.example.com', 'https://b.example.com'] },
+      { destinations: null },
+      { expiresAt: '2099-03-01T00:00:00.000Z' },
+      { expiresAt: '2099-09-01T00:00:00.000Z' },
+      { expiresAt: null },
+    ]) {
+      const refused = await core.call(
+        'vault.secret-edit',
+        {
+          workspaceId,
+          referenceId: created.referenceId,
+          ...badEdit,
+        },
+        administrator.session
+      );
+      expect(refused.status).toBe(400);
+      expect(JSON.stringify(refused.body)).toMatch(/vault\.secret-rotate/i);
+    }
+
+    // Plain administrator Token without operations delegation is refused.
+    const plainAdminToken = ok(
+      await core.call(
+        'token.create',
+        {
+          scope: 'server-admin',
+          ownerUserId: administrator.userId,
+          workspaceIds: [],
+          expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+        },
+        administrator.session
+      )
+    );
+    const tokenRefused = await core.call(
+      'vault.secret-edit',
+      {
+        workspaceId,
+        referenceId: created.referenceId,
+        displayName: 'Token Blocked',
+      },
+      { authorization: `Bearer ${plainAdminToken.token}` }
+    );
+    expect(tokenRefused.status).toBe(403);
+  });
 });

@@ -163,6 +163,25 @@ export function isDestinationListNarrowingOrEqual(
   return next.every((entry) => allowed.has(normalizeDestination(entry)));
 }
 
+/**
+ * Whether `next` strictly narrows `previous` (introduces a list where unrestricted, or drops at
+ * least one destination without adding any).
+ */
+export function isDestinationListStrictlyNarrower(
+  previous: readonly string[] | null,
+  next: readonly string[] | null
+): boolean {
+  if (next === null) return false;
+  if (previous === null) return true;
+  const allowed = new Set(previous.map(normalizeDestination));
+  const nextSet = new Set(next.map(normalizeDestination));
+  if (nextSet.size >= allowed.size) return false;
+  for (const entry of nextSet) {
+    if (!allowed.has(entry)) return false;
+  }
+  return true;
+}
+
 /** Checks whether one concrete destination is allowed by an item's `destinations_json` list. */
 export function isDestinationAllowedByItem(
   itemDestinations: readonly string[] | null,
@@ -256,6 +275,7 @@ export function validateGrantFieldAndDestination(input: {
   readonly destination?: string | null | undefined;
   readonly actionMcpEndpoint?: string | undefined;
   readonly connectorDigestVerified?: boolean | undefined;
+  readonly resolvedConnectorEndpoint?: string | null | undefined;
   readonly missingDestinationHintEndpoint?: string | undefined;
   readonly missingDestinationStatus?: 400 | 409 | undefined;
   readonly nowMs?: number | undefined;
@@ -302,6 +322,33 @@ export function validateGrantFieldAndDestination(input: {
         'A connector grant fixes its connection by digest and does not accept a separate destination.',
         400
       );
+    }
+    if (itemDestinations !== null) {
+      if (!input.resolvedConnectorEndpoint) {
+        throw new VaultGrantLimitError(
+          'invalid_request',
+          'Connector destination could not be verified against this Vault item’s allowed destinations.',
+          400
+        );
+      }
+      let connectorOrigin: string;
+      try {
+        connectorOrigin = originOfEndpoint(input.resolvedConnectorEndpoint);
+      } catch (cause) {
+        throw new VaultGrantLimitError(
+          'invalid_request',
+          'Connector endpoint origin is invalid.',
+          400,
+          { cause }
+        );
+      }
+      if (!isDestinationAllowedByItem(itemDestinations, connectorOrigin)) {
+        throw new VaultGrantLimitError(
+          'invalid_request',
+          'Connector destination is not in this Vault item’s allowed destinations.',
+          400
+        );
+      }
     }
     return { field: effectiveField, destination: null };
   }

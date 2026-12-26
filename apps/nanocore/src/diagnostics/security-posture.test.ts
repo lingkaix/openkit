@@ -17,6 +17,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { evaluateSecurityPosture } from './security-posture.js';
 
 afterAll(async () => {
   await disposeCores();
@@ -98,5 +99,50 @@ describe('security posture backup environment classification and SQL filtering',
     for (const code of ['SQLITE_CORRUPT', 'SQLITE_NOTADB', 'ENOENT']) {
       expect(isBackupInspectionEnvironmentError({ code }), code).toBe(false);
     }
+  });
+
+  it('surfaces legacy tool-server grants missing an approved destination as an action-required Vault posture finding (A-VLT-33)', () => {
+    const report = evaluateSecurityPosture({
+      now: new Date('2026-12-26T12:00:00.000Z'),
+      mode: 'local',
+      openKitConfig: {} as never,
+      releaseIdentity: { releaseTag: 'v0.2.0', sourceCommit: 'abc1234', builtAt: null } as never,
+      runtimeConfigStatus: { pendingRestart: [], lastReloadError: null } as never,
+      appUpdateConfigured: false,
+      listener: {
+        app: { bindHost: '127.0.0.1', port: 3000, tlsEnabled: false, certificateNotAfter: null },
+        nanoHost: null,
+      } as never,
+      auth: {
+        bootstrapState: 'not-applicable',
+        bootstrapExpiresAt: null,
+        pendingRegistrationInviteCount: 0,
+        activeUserCount: 1,
+        activeSessionCount: 1,
+        accessTokens: {
+          usableCount: 0,
+          usableAdminCount: 0,
+          longLivedCount: 0,
+          longLivedAdminCount: 0,
+          expiringSoonCount: 0,
+          longestLifetimeDays: null,
+        },
+      },
+      nanoHostTokens: null,
+      vaultHealth: 'available',
+      vaultKeyFile: { state: 'not-configured', observedMode: null },
+      vaultLegacyToolGrants: { state: 'ok', missingDestinationCount: 2 },
+      dataRootBackups: { latestBackupAt: '2026-12-26T10:00:00.000Z', unreadableNewerCount: 0 },
+      workspaceBackups: [],
+      lastDailyReportAt: null,
+    });
+    expect(report.overall).toBe('attention');
+    expect(report.findings).toContainEqual(
+      expect.objectContaining({
+        code: 'vault_tool_grant_destination_missing',
+        area: 'vault-file-mode',
+        severity: 'action-required',
+      })
+    );
   });
 });

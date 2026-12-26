@@ -413,6 +413,11 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Vault reference state conflict.',
   },
+  vault_reference_edit_widening_forbidden: {
+    status: 400,
+    message:
+      'Vault item limits can only be strictly narrowed without replacing the secret value; use full replacement (vault.secret-rotate) to keep or widen limits.',
+  },
   vault_grant_not_found: {
     status: 404,
     message: 'Vault grant not found.',

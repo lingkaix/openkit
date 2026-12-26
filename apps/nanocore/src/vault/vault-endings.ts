@@ -50,7 +50,26 @@ export type VaultEndingNotice =
 
 export type VaultEndingListener = (notice: VaultEndingNotice) => void | Promise<void>;
 
+/** Default bounded wait for Vault ending listeners before returning the stored outcome. */
+export const DEFAULT_VAULT_ENDING_WAIT_MS = 2_000;
+
+/** Outcome of awaiting registered Vault ending listeners within the bounded wait window. */
+export interface VaultEndingDispatchResult {
+  readonly allConfirmed: boolean;
+  readonly failedOrTimedOut: boolean;
+}
+
 const endingListeners = new Map<string, Set<VaultEndingListener>>();
+const endingWaitOverrides = new Map<string, number>();
+
+/** Overrides the bounded ending listener wait for tests targeting one `dataRoot`. */
+export function setVaultEndingWaitMs(dataRoot: string, waitMs: number | null): void {
+  if (waitMs === null) {
+    endingWaitOverrides.delete(dataRoot);
+  } else {
+    endingWaitOverrides.set(dataRoot, waitMs);
+  }
+}
 
 /** Subscribes to Vault ending notices for one `dataRoot`. Returns an unsubscribe handle. */
 export function registerVaultEndingListener(
@@ -71,28 +90,62 @@ export function registerVaultEndingListener(
 
 /**
  * Invokes every registered Vault ending listener synchronously and awaits all resulting promises
- * before returning to the ending caller. Listener errors are logged and never mask the storage outcome.
+ * up to a bounded wait before returning to the ending caller. Listener errors or timeouts are
+ * logged, never mask the stored outcome, and report `failedOrTimedOut: true` so callers mark
+ * affected program holders as not proved stopped.
  */
 export async function notifyVaultEnding(
   dataRoot: string,
-  notice: VaultEndingNotice
-): Promise<void> {
+  notice: VaultEndingNotice,
+  options?: { readonly waitMs?: number | undefined }
+): Promise<VaultEndingDispatchResult> {
   const listeners = endingListeners.get(dataRoot);
-  if (!listeners || listeners.size === 0) return;
+  if (!listeners || listeners.size === 0) {
+    return { allConfirmed: true, failedOrTimedOut: false };
+  }
   const tasks: Promise<unknown>[] = [];
+  let failedOrTimedOut = false;
   for (const listener of [...listeners]) {
     try {
       const pending = listener(notice);
       if (pending) tasks.push(Promise.resolve(pending));
     } catch (error) {
+      failedOrTimedOut = true;
       logRedactedErrorCause('vault.ending_listener_failed', error, { kind: notice.kind });
     }
   }
-  if (tasks.length === 0) return;
-  const settled = await Promise.allSettled(tasks);
-  for (const item of settled) {
-    if (item.status === 'rejected') {
-      logRedactedErrorCause('vault.ending_listener_failed', item.reason, { kind: notice.kind });
-    }
+  if (tasks.length === 0) {
+    return { allConfirmed: !failedOrTimedOut, failedOrTimedOut };
   }
+  const waitMs =
+    options?.waitMs ?? endingWaitOverrides.get(dataRoot) ?? DEFAULT_VAULT_ENDING_WAIT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutMarker = Symbol('vault-ending-timeout');
+  try {
+    const settled = await Promise.race([
+      Promise.allSettled(tasks),
+      new Promise<typeof timeoutMarker>((resolve) => {
+        timer = setTimeout(() => resolve(timeoutMarker), waitMs);
+        timer.unref?.();
+      }),
+    ]);
+    if (settled === timeoutMarker) {
+      failedOrTimedOut = true;
+      logRedactedErrorCause(
+        'vault.ending_listener_timeout',
+        new Error(`Vault ending listener did not finish within ${waitMs} ms.`),
+        { kind: notice.kind }
+      );
+      return { allConfirmed: false, failedOrTimedOut: true };
+    }
+    for (const item of settled) {
+      if (item.status === 'rejected') {
+        failedOrTimedOut = true;
+        logRedactedErrorCause('vault.ending_listener_failed', item.reason, { kind: notice.kind });
+      }
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+  return { allConfirmed: !failedOrTimedOut, failedOrTimedOut };
 }

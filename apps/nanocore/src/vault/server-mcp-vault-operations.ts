@@ -9,6 +9,7 @@ import {
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { connectorOriginForRegion } from '../runtime/action-http.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import {
@@ -549,6 +550,9 @@ export function createServerMcpVaultOperationImplementations(
           { ownerScope: 'server' },
           input.referenceId
         );
+        const resolvedConnectorEndpoint = target
+          ? connectorOriginForRegion(target.connection.region)
+          : undefined;
         const validatedDestinationAndField = initialRef
           ? validateGrantFieldAndDestination({
               reference: initialRef,
@@ -557,6 +561,7 @@ export function createServerMcpVaultOperationImplementations(
               destination: input.destination,
               actionMcpEndpoint: actionTarget?.endpoint,
               connectorDigestVerified: Boolean(target),
+              resolvedConnectorEndpoint,
             })
           : {
               field: input.field ?? null,
@@ -604,6 +609,7 @@ export function createServerMcpVaultOperationImplementations(
           destination: input.destination,
           actionMcpEndpoint: actionTarget?.endpoint,
           connectorDigestVerified: Boolean(target),
+          resolvedConnectorEndpoint,
         });
         commandInput.field = verifiedLimits.field;
         commandInput.destination = verifiedLimits.destination;

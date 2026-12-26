@@ -574,6 +574,7 @@ export const SecurityPostureFindingCodeSchema = z.enum([
   'token_state_unknown',
   'vault_key_file_unsafe',
   'vault_mode_unknown',
+  'vault_tool_grant_destination_missing',
   'backup_data_root_missing',
   'backup_data_root_stale',
   'backup_data_root_unreadable',

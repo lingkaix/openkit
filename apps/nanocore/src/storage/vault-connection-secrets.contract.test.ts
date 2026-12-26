@@ -949,4 +949,286 @@ describe('Vault core-connection secrets port and program-holder endings (Fact 11
     expect(afterRestart.withValue.complete).toBe(true);
     expect(afterRestart.withValue.programs ?? []).toEqual([]);
   });
+
+  it('binds expected item/version on rotation vs destination/shape change, preserves createdBy, and ends expired grants (A-VLT-32)', async () => {
+    const { fixture, port } = await setup();
+    const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
+    const secondActor = { kind: 'user' as const, id: SECOND_USER_ID };
+
+    const first = await port.storeConnectionSecret({
+      owner: wsOwner,
+      connectionId: 'conn_bound_1',
+      displayName: 'Bound Bot',
+      actor: ADMIN_ACTOR,
+      fields: [
+        { id: 'botToken', type: 'concealed', value: 'tok-v1' },
+        { id: 'signingKey', type: 'concealed', value: 'sig-v1' },
+      ],
+      destinationsByField: {
+        botToken: 'https://bot.example.org',
+        signingKey: 'https://bot.example.org',
+      },
+    });
+    expect(first.createdBy).toEqual(ADMIN_ACTOR);
+    expect(
+      await port.readConnectionSecretCreator({ owner: wsOwner, connectionId: 'conn_bound_1' })
+    ).toEqual({ referenceId: first.referenceId, version: 1, createdBy: ADMIN_ACTOR });
+
+    // Rotation with matching expected (referenceId, version) keeps ID, grants, and original createdBy.
+    const rotated = await port.storeConnectionSecret({
+      owner: wsOwner,
+      connectionId: 'conn_bound_1',
+      displayName: 'Bound Bot',
+      actor: secondActor,
+      expected: { referenceId: first.referenceId, version: 1 },
+      fields: [
+        { id: 'botToken', type: 'concealed', value: 'tok-v2' },
+        { id: 'signingKey', type: 'concealed', value: 'sig-v2' },
+      ],
+      destinationsByField: {
+        botToken: 'https://bot.example.org',
+        signingKey: 'https://bot.example.org',
+      },
+    });
+    expect(rotated.referenceId).toBe(first.referenceId);
+    expect(rotated.version).toBe(2);
+    expect(rotated.grantIdsByField).toEqual(first.grantIdsByField);
+    expect(rotated.createdBy).toEqual(ADMIN_ACTOR);
+
+    // Stale delayed write with old version=1 is refused so newer edit wins.
+    await expect(
+      port.storeConnectionSecret({
+        owner: wsOwner,
+        connectionId: 'conn_bound_1',
+        displayName: 'Stale Save',
+        actor: ADMIN_ACTOR,
+        expected: { referenceId: first.referenceId, version: 1 },
+        fields: [
+          { id: 'botToken', type: 'concealed', value: 'tok-stale' },
+          { id: 'signingKey', type: 'concealed', value: 'sig-stale' },
+        ],
+        destinationsByField: {
+          botToken: 'https://bot.example.org',
+          signingKey: 'https://bot.example.org',
+        },
+      })
+    ).rejects.toThrow();
+
+    // Changed destination with matching expected (version=2) issues new grants on a new item.
+    const movedDest = await port.storeConnectionSecret({
+      owner: wsOwner,
+      connectionId: 'conn_bound_1',
+      displayName: 'Moved Bot',
+      actor: secondActor,
+      expected: { referenceId: first.referenceId, version: 2 },
+      fields: [
+        { id: 'botToken', type: 'concealed', value: 'tok-v3' },
+        { id: 'signingKey', type: 'concealed', value: 'sig-v3' },
+      ],
+      destinationsByField: {
+        botToken: 'https://bot2.example.org',
+        signingKey: 'https://bot2.example.org',
+      },
+    });
+    expect(movedDest.referenceId).not.toBe(first.referenceId);
+    expect(movedDest.grantIdsByField.botToken).not.toBe(first.grantIdsByField.botToken);
+    expect(movedDest.createdBy).toEqual(secondActor);
+
+    // Removal wins over a stale delayed save bound to the removed reference.
+    await port.removeConnectionSecrets({
+      owner: wsOwner,
+      connectionId: 'conn_bound_1',
+      actor: ADMIN_ACTOR,
+    });
+    await expect(
+      port.storeConnectionSecret({
+        owner: wsOwner,
+        connectionId: 'conn_bound_1',
+        displayName: 'Post-Removal Stale Save',
+        actor: secondActor,
+        expected: { referenceId: movedDest.referenceId, version: 1 },
+        fields: [
+          { id: 'botToken', type: 'concealed', value: 'tok-ghost' },
+          { id: 'signingKey', type: 'concealed', value: 'sig-ghost' },
+        ],
+        destinationsByField: {
+          botToken: 'https://bot2.example.org',
+          signingKey: 'https://bot2.example.org',
+        },
+      })
+    ).rejects.toThrow();
+  });
+
+  it('claims multiple connection fields atomically against one version, returns earliest expiry, and hands off nothing on partial failure or stop (A-VLT-9, A-VLT-33)', async () => {
+    const { fixture, port, unlock } = await setup();
+    const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
+
+    const stored = await port.storeConnectionSecret({
+      owner: wsOwner,
+      connectionId: 'conn_multi_1',
+      displayName: 'Multi-field Bot',
+      actor: ADMIN_ACTOR,
+      fields: [
+        { id: 'appToken', type: 'concealed', value: 'app-tok-1' },
+        { id: 'signingSecret', type: 'concealed', value: 'sign-sec-1' },
+      ],
+      destinationsByField: {
+        appToken: 'https://multi.example.org',
+        signingSecret: 'https://multi.example.org',
+      },
+      expiresAt: '2099-06-01T00:00:00.000Z',
+    });
+
+    // 1. Atomic multi-field claim succeeds with one version and earliest expiry.
+    port.registerSession({ sessionId: 'sess_m1', connectionId: 'conn_multi_1', owner: wsOwner });
+    const okClaim = await port.claimConnectionFields({
+      owner: wsOwner,
+      sessionId: 'sess_m1',
+      connectionId: 'conn_multi_1',
+      destinationsByField: {
+        appToken: 'https://multi.example.org',
+        signingSecret: 'https://multi.example.org',
+      },
+    });
+    expect(okClaim).toMatchObject({
+      ok: true,
+      referenceId: stored.referenceId,
+      version: 1,
+      valuesByField: { appToken: 'app-tok-1', signingSecret: 'sign-sec-1' },
+      expiresAt: '2099-06-01T00:00:00.000Z',
+    });
+
+    // 2. Failure on the second field returns NO partial values.
+    port.registerSession({ sessionId: 'sess_m2', connectionId: 'conn_multi_1', owner: wsOwner });
+    const badSecond = await port.claimConnectionFields({
+      owner: wsOwner,
+      sessionId: 'sess_m2',
+      connectionId: 'conn_multi_1',
+      destinationsByField: {
+        appToken: 'https://multi.example.org',
+        signingSecret: 'https://wrong.example.org',
+      },
+    });
+    expect(badSecond).toMatchObject({ ok: false, code: 'destination_mismatch' });
+    expect('valuesByField' in badSecond).toBe(false);
+
+    // 3. Ordinary ending leaves Worker holders untouched (stop_requested_at = null) while stopping
+    // Core programs stop immediately even on an unknown commit outcome.
+    const workerRefId = allocateEntityId('vault');
+    const workerGrantId = allocateEntityId('grant');
+    await unlock.backend().store(
+      { referenceId: workerRefId, material: 'ordinary-worker-val', metadata: wsOwner },
+      async (_v, sealed) =>
+        (
+          await createVaultReferenceOffMain(fixture.dataRoot, {
+            ...wsOwner,
+            actor: ADMIN_ACTOR,
+            referenceId: workerRefId,
+            displayName: 'Ordinary Dual Holder Secret',
+            secretKind: 'api-key',
+            workersMayHold: true,
+            sealed,
+          })
+        ).reference
+    );
+    await createVaultGrantOffMain(fixture.dataRoot, {
+      ...wsOwner,
+      grantId: workerGrantId,
+      vaultReferenceId: workerRefId,
+      allowedInjectionPaths: ['runtime-file'],
+      lifetime: 'workspace',
+    });
+    const ordinaryLaunchId = allocateEntityId('launch');
+    const workerClaim = await claimVaultValue({
+      dataRoot: fixture.dataRoot,
+      backend: unlock.backend(),
+      owner: wsOwner,
+      referenceId: workerRefId,
+      resolvingPath: 'grant',
+      grantId: workerGrantId,
+      injectionPath: 'runtime-file',
+      target: '/run/secrets/ord',
+      launchId: ordinaryLaunchId,
+      holderKind: 'worker',
+      holderId: ordinaryLaunchId,
+      holderPlace: {
+        kind: 'worker',
+        hostId: 'host_1',
+        receiptStoreId: 'rstore_1',
+        physicalEpoch: 'hepoch_1',
+        sandboxIncarnationId: 'sbxi_1',
+      },
+    });
+    workerClaim.value.fill(0);
+
+    // Ordinary revocation leaves Worker stop_requested_at null.
+    await revokeVaultReferenceOffMain(fixture.dataRoot, {
+      owner: wsOwner,
+      actor: ADMIN_ACTOR,
+      referenceId: workerRefId,
+    });
+    const workerUseAfterOrdinary = await getVaultUseRecordOffMain(
+      fixture.dataRoot,
+      wsOwner,
+      workerClaim.use.useId
+    );
+    expect(workerUseAfterOrdinary?.stopRequestedAt).toBeNull();
+    expect(workerUseAfterOrdinary?.holderEndedAt).toBeNull();
+
+    // Unknown outcome on an ending (lost write answer + failed follow-up read) stops running Core
+    // programs immediately without needing DB commit proof.
+    const unknownNotices: ConnectionSecretEndingNotice[] = [];
+    const unsub = port.onEnding((notice) => {
+      unknownNotices.push(notice);
+    });
+    try {
+      const client = getCoreStorageClient(fixture.dataRoot);
+      const origWrite = client.write.bind(client);
+      const origRead = client.read.bind(client);
+      let intercepted = false;
+      client.write = (async (target, op, payload, options) => {
+        if (op.op === 'vault.reference.revoke' && !intercepted) {
+          intercepted = true;
+          throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+        }
+        return origWrite(target, op, payload, options);
+      }) as typeof client.write;
+      client.read = (async (target, op, payload, options) => {
+        if (intercepted) {
+          throw new ControlStoreWorkerError('unavailable', 'not-committed');
+        }
+        return origRead(target, op, payload, options);
+      }) as typeof client.read;
+      try {
+        await expect(
+          revokeVaultReferenceOffMain(fixture.dataRoot, {
+            owner: wsOwner,
+            actor: ADMIN_ACTOR,
+            referenceId: stored.referenceId,
+          })
+        ).rejects.toThrow();
+      } finally {
+        client.write = origWrite;
+        client.read = origRead;
+      }
+      expect(port.isSessionStopped('sess_m1')).toBe(true);
+      expect(unknownNotices.some((n) => n.outcomeUnknown && n.sessionIds.includes('sess_m1'))).toBe(
+        true
+      );
+      // Since the revocation never committed, a fresh session can still claim the active secret.
+      port.registerSession({ sessionId: 'sess_m3', connectionId: 'conn_multi_1', owner: wsOwner });
+      const freshClaim = await port.claimConnectionFields({
+        owner: wsOwner,
+        sessionId: 'sess_m3',
+        connectionId: 'conn_multi_1',
+        destinationsByField: {
+          appToken: 'https://multi.example.org',
+          signingSecret: 'https://multi.example.org',
+        },
+      });
+      expect(freshClaim).toMatchObject({ ok: true, referenceId: stored.referenceId, version: 1 });
+    } finally {
+      unsub();
+    }
+  });
 });

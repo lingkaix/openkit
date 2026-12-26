@@ -17,7 +17,7 @@ import {
   type VaultStoreInput,
   vaultOwnerOf,
 } from './vault-backend.js';
-import { notifyVaultEnding } from './vault-endings.js';
+import { notifyVaultEnding, type VaultEndingDispatchResult } from './vault-endings.js';
 import {
   openMaterial,
   openMaterialField,
@@ -61,6 +61,11 @@ export interface VaultUnlockState {
   unlock(input: VaultUnlockInput): Promise<VaultBackend>;
   /** Locks the Vault at once and forgets the key. */
   lock(): VaultBackend;
+  /** Locks the Vault and awaits bounded ending notifications to registered Core programs. */
+  lockAndNotify?(): Promise<{
+    readonly backend: VaultBackend;
+    readonly endingDispatch: VaultEndingDispatchResult;
+  }>;
 }
 
 /** Creates process-local vault unlock state. */
@@ -180,11 +185,25 @@ class ProcessVaultUnlockState implements VaultUnlockState {
   }
 
   lock(): VaultBackend {
+    const backend = this.#lockSync();
+    void notifyVaultEnding(this.#input.dataRoot, { kind: 'vault-locked' });
+    return backend;
+  }
+
+  async lockAndNotify(): Promise<{
+    readonly backend: VaultBackend;
+    readonly endingDispatch: VaultEndingDispatchResult;
+  }> {
+    const backend = this.#lockSync();
+    const endingDispatch = await notifyVaultEnding(this.#input.dataRoot, { kind: 'vault-locked' });
+    return { backend, endingDispatch };
+  }
+
+  #lockSync(): VaultBackend {
     this.#locks += 1;
     this.#key?.wipe();
     this.#key = null;
     this.#current = new Vault(this.#input.dataRoot, new VaultKey(null), this.#betweenChanges);
-    void notifyVaultEnding(this.#input.dataRoot, { kind: 'vault-locked' });
     return this.#current;
   }
 }
