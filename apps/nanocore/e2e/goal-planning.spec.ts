@@ -96,8 +96,14 @@ describe('Goal atomic cutover e2e', () => {
      * when work runs. The Coordinator can begin or end a Turn in between; Core then changes nothing, and
      * the person confirms what stops now.
      */
+    async function expectGoalNotStopping(goal: Record<string, unknown>): Promise<void> {
+      const current = (await operation('goal.read', goal)).goal;
+      expect(current?.disposition).toBeNull();
+      expect(current?.stopping ?? null).toBeNull();
+    }
     async function cancelGoal(input: Record<string, unknown>): Promise<GoalView> {
       const { expectedRevision, reason, ...goal } = input;
+      await expectGoalNotStopping(goal);
       for (let attempt = 1; ; attempt += 1) {
         const preview = await operation<CascadePreviewResponse>('work.cascade-preview', {
           ...goal,
@@ -115,9 +121,7 @@ describe('Goal atomic cutover e2e', () => {
         const refusal = (await response.json()) as { code?: string };
         expect(refusal.code, message).toBe('cascade_confirmation_required');
         expect(attempt, message).toBeLessThan(5);
-        const current = (await operation('goal.read', goal)).goal;
-        expect(current?.disposition).toBeNull();
-        expect(current?.stopping ?? null).toBeNull();
+        await expectGoalNotStopping(goal);
       }
     }
     const created = await operation('goal.create', {

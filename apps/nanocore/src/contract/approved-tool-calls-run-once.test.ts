@@ -16,8 +16,10 @@ import {
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import {
+  confirmCascade,
   dispatchFor,
   ended,
+  expectGoalNotCancelling,
   type OpenGoal,
   openGoal,
   planFirst,
@@ -642,10 +644,17 @@ describe('a call that adds an entry to an App and is approved after its Turn', (
       0,
       async (goal) => {
         const { changeRevision: expectedRevision } = (await goal.read()).goal;
-        const cancel = { ...goal.address, reason: 'Not needed.', expectedRevision };
-        const preview = { ...goal.address, action: 'goal.cancel' };
-        const { confirmationDigest } = ok(await goal.call('work.cascade-preview', preview));
-        ok(await goal.call('goal.cancel', { ...cancel, confirmCascadeDigest: confirmationDigest }));
+        ok(
+          await confirmCascade({
+            call: goal.call,
+            operation: 'goal.cancel',
+            address: goal.address,
+            input: { reason: 'Not needed.', expectedRevision },
+            unchanged: async () => {
+              expectGoalNotCancelling((await goal.read()).goal);
+            },
+          })
+        );
       },
     ],
     [

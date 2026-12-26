@@ -16,6 +16,7 @@ import {
 } from '../test-support/core-process.js';
 import {
   type CoordinatorView,
+  confirmCascade,
   dispatchFor,
   openGoal,
   patient,
@@ -667,25 +668,20 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
     // Cancel the Card while Turn 2 is running: live Tool, secret replacement, steering, and continuations refuse.
     const { cards } = await goal.read();
     const [card] = cards;
-    const preview = ok(
-      await goal.call('work.cascade-preview', {
-        ...goal.address,
-        action: 'goal.card.cancel',
-        cardId: card.cardId,
-      })
-    );
     ok(
-      await whenIdle(() =>
-        goal.call('goal.card.cancel', {
-          ...goal.address,
-          cardId: card.cardId,
-          expectedRevision: card.revision,
-          reason: 'Card no longer needed.',
-          ...(preview.confirmationRequired
-            ? { confirmCascadeDigest: preview.confirmationDigest }
-            : {}),
-        })
-      )
+      await confirmCascade({
+        call: (name, input) => whenIdle(() => goal.call(name, input)),
+        operation: 'goal.card.cancel',
+        address: { ...goal.address, cardId: card.cardId },
+        input: { expectedRevision: card.revision, reason: 'Card no longer needed.' },
+        unchanged: async () => {
+          const selected = (await goal.read()).cards.find(
+            (candidate: Record<string, unknown>) => candidate.cardId === card.cardId
+          );
+          expect(selected).toMatchObject({ cancelled: false });
+          expect(selected?.stopping ?? null).toBeNull();
+        },
+      })
     );
     goal.host.exported = (path, turn) =>
       path.endsWith('report.md') ? Buffer.from('Blocked.') : turn.transcript(path);

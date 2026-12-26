@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { expect } from 'vitest';
-import { ok, type Person, startCore } from './core-process.js';
+import { ok, type Person, type Reply, startCore } from './core-process.js';
 import { recordOf } from './goals.js';
 import type { ModelProvider, ModelReply, ModelRequest } from './model-provider-stub.js';
 import {
@@ -253,3 +253,54 @@ export const ended = (goal: OpenGoal, { lineage: { threadId, turnId } }: WorkerT
     .poll(async () => (await goal.turn(threadId, turnId)).completedAt, patient)
     .not.toBeNull()
     .then(() => goal.turn(threadId, turnId));
+
+/**
+ * Confirms a cascade operation as the client of a person does: it reads what stops with the work,
+ * and confirms that while the work runs. The Goal Coordinator can begin or end a Turn between the
+ * preview and the confirmed call; Core then refuses with `cascade_confirmation_required` and changes
+ * nothing, so the client proves that nothing changed and asks again, at most five times. Every other
+ * refusal fails at once, and no assertion about the result is weaker: the caller still `ok(...)`s the
+ * answer and tests its content.
+ */
+export async function confirmCascade(args: {
+  /** The operation call of the harness, for example `goal.call`. */
+  call: (name: string, input: object) => Promise<Reply>;
+  /** The cascade operation to confirm. */
+  operation: 'goal.cancel' | 'goal.card.cancel';
+  /** The Goal address, with `cardId` for a Card. */
+  address: Record<string, unknown>;
+  /** What the operation itself takes: expectedRevision and reason. */
+  input: Record<string, unknown>;
+  /** Proves that the refusal changed nothing; throws when it did. */
+  unchanged: () => Promise<void>;
+}): Promise<Reply> {
+  const { call, operation, address, input, unchanged } = args;
+  for (let attempt = 1; ; attempt += 1) {
+    const preview = ok(await call('work.cascade-preview', { ...address, action: operation })) as {
+      confirmationRequired?: boolean;
+      confirmationDigest?: string;
+    };
+    const reply = await call(operation, {
+      ...address,
+      ...input,
+      ...(preview.confirmationRequired ? { confirmCascadeDigest: preview.confirmationDigest } : {}),
+    });
+    if (reply.status === 200) return reply;
+    expect(
+      reply.body?.code,
+      `refusal of ${operation} that is not the staleness of one preview`
+    ).toBe('cascade_confirmation_required');
+    expect(attempt, `${operation} stayed stale through five previews`).toBeLessThan(5);
+    await unchanged();
+  }
+}
+
+/**
+ * Asserts that a Goal view shows no sign of a cancel: no disposition, and not stopping.
+ * `stopping` is optional on the wire and absent while unset, so a match on `null` would
+ * demand a key that Core never sends.
+ */
+export function expectGoalNotCancelling(goal: { disposition: unknown; stopping?: unknown }): void {
+  expect(goal.disposition).toBeNull();
+  expect(goal.stopping ?? null).toBeNull();
+}

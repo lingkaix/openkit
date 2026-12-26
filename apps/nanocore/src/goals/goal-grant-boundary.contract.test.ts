@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { afterAll, describe, expect, it } from 'vitest';
 import { ok } from '../test-support/core-process.js';
+import { confirmCascade, expectGoalNotCancelling } from '../test-support/goal-work.js';
 import { arrangeGoalResult, disposeGoals } from '../test-support/goals.js';
 
 /*
@@ -68,20 +69,15 @@ describe.each(intents)('A-PRT-59: the grant of $operation', (intent) => {
     const goal = await arrangeGoalResult();
     const request = await intent.raise(goal);
     const before = await goal.read();
-    const preview = ok(
-      await goal.call('work.cascade-preview', {
-        ...goal.address,
-        action: 'goal.cancel',
-      })
-    );
     ok(
-      await goal.call('goal.cancel', {
-        ...goal.address,
-        expectedRevision: before.goal.changeRevision,
-        reason: 'Abandoned',
-        ...(preview.confirmationRequired
-          ? { confirmCascadeDigest: preview.confirmationDigest }
-          : {}),
+      await confirmCascade({
+        call: goal.call,
+        operation: 'goal.cancel',
+        address: goal.address,
+        input: { expectedRevision: before.goal.changeRevision, reason: 'Abandoned' },
+        unchanged: async () => {
+          expectGoalNotCancelling((await goal.read()).goal);
+        },
       })
     );
     expect((await goal.decide(intent.operation, request.requestId)).status).toBe(409);

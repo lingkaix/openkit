@@ -4,8 +4,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { disposeCores, ok, removeMember } from '../test-support/core-process.js';
 import {
   type CoordinatorView,
+  confirmCascade,
   dispatchFor,
   ended,
+  expectGoalNotCancelling,
   handIn,
   type OpenGoal,
   openGoal,
@@ -516,20 +518,18 @@ describe('a Goal that a person cancels while a Worker works', () => {
       .poll(async () => (await goal.items(goal.address.threadId)).at(-1)?.text, patient)
       .toBe('Given.');
     const { goal: before } = await goal.read();
-    const cancelPreview = ok(
-      await goal.call('work.cascade-preview', {
-        ...goal.address,
-        action: 'goal.cancel',
-      })
-    );
     const { goal: stopping } = ok(
-      await goal.call('goal.cancel', {
-        ...goal.address,
-        reason: 'It is not needed any more.',
-        expectedRevision: before.changeRevision,
-        ...(cancelPreview.confirmationRequired
-          ? { confirmCascadeDigest: cancelPreview.confirmationDigest }
-          : {}),
+      await confirmCascade({
+        call: goal.call,
+        operation: 'goal.cancel',
+        address: goal.address,
+        input: {
+          reason: 'It is not needed any more.',
+          expectedRevision: before.changeRevision,
+        },
+        unchanged: async () => {
+          expectGoalNotCancelling((await goal.read()).goal);
+        },
       })
     );
     expect(stopping).toMatchObject({ disposition: null, stopping: { reason: expect.any(String) } });

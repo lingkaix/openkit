@@ -5,7 +5,7 @@ import { deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { whenIdle } from '../test-support/goal-work.js';
+import { confirmCascade, expectGoalNotCancelling, whenIdle } from '../test-support/goal-work.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 
 afterAll(disposeCores);
@@ -120,26 +120,30 @@ it('A-FLT-57/A-STO-12: goal.create and goal.read retain shared intent and cards 
     })
   );
   expect(closed.cards[0]).toMatchObject({ cancelled: true, revision: 2 });
-  const cancelPreview = ok(
-    await call('work.cascade-preview', {
-      ...address,
-      action: 'goal.cancel',
+  // The winning attempt decides which input and request the idempotent replay repeats.
+  let winning: { input: object; requestId: ReturnType<typeof randomUUID> } | undefined;
+  const capture = async (name: string, input: object, requestId = randomUUID()) => {
+    const reply = await call(name, input, requestId);
+    if (name === 'goal.cancel' && reply.status === 200) winning = { input, requestId };
+    return reply;
+  };
+  const stopped = ok(
+    await confirmCascade({
+      call: capture,
+      operation: 'goal.cancel',
+      address,
+      input: { expectedRevision: closed.goal.changeRevision, reason: 'Abandoned' },
+      unchanged: async () => {
+        expectGoalNotCancelling(ok(await call('goal.read', address)).goal);
+      },
     })
   );
-  const cancel = {
-    ...address,
-    expectedRevision: closed.goal.changeRevision,
-    reason: 'Abandoned',
-    ...(cancelPreview.confirmationRequired
-      ? { confirmCascadeDigest: cancelPreview.confirmationDigest }
-      : {}),
-  };
-  const stopRequest = randomUUID();
-  const stopped = ok(await call('goal.cancel', cancel, stopRequest));
+  if (!winning) throw new Error('the confirmed cancel was not captured');
+  const { input: cancel, requestId: stopRequest } = winning;
   expect(stopped.goal.disposition).toMatchObject({
     kind: 'cancelled',
     actorId: owner.userId,
-    reason: cancel.reason,
+    reason: 'Abandoned',
   });
   expect(stopped.affected).toMatchObject({
     goals: [expect.objectContaining({ goalId: address.goalId })],
@@ -291,20 +295,15 @@ it('A-FLT-57: approval.respond activates a Plan like goal.plan.approve does; goa
   expect((await read()).goal.activePlanVersionId).toBe(proposed.versions[0].planVersionId);
 
   const open = await propose('Day walks only');
-  const openCancelPreview = ok(
-    await call('work.cascade-preview', {
-      ...address,
-      action: 'goal.cancel',
-    })
-  );
   const cancelled = ok(
-    await call('goal.cancel', {
-      ...address,
-      expectedRevision: open.goal.changeRevision,
-      reason: 'Abandoned',
-      ...(openCancelPreview.confirmationRequired
-        ? { confirmCascadeDigest: openCancelPreview.confirmationDigest }
-        : {}),
+    await confirmCascade({
+      call,
+      operation: 'goal.cancel',
+      address,
+      input: { expectedRevision: open.goal.changeRevision, reason: 'Abandoned' },
+      unchanged: async () => {
+        expectGoalNotCancelling((await read()).goal);
+      },
     })
   );
   expect(cancelled.goal.disposition).toMatchObject({ kind: 'cancelled', reason: 'Abandoned' });
