@@ -82,12 +82,6 @@ function request(path: string, body?: object): Promise<Response> {
   });
 }
 
-/** Reports the reason and ends. OpenKit starts no new login before a person changes something. */
-async function giveUp(text: string): Promise<never> {
-  await openkit.problem(text);
-  process.exit();
-}
-
 /** Pauses between attempts, longer after each one that failed. */
 function pauses() {
   let seconds = 1;
@@ -105,7 +99,7 @@ function pauses() {
 async function read<Body>(path: string): Promise<Body> {
   for (const pause = pauses(); ; await pause.next()) {
     const response = await request(path).catch(() => null);
-    if (response?.status === 401) await giveUp('login refused');
+    if (response?.status === 401) await openkit.end('login refused');
     if (response?.ok) return (await response.json()) as Body;
     await openkit.problem(NO_CONNECTION);
     const seconds = Number(response?.headers.get('retry-after'));
@@ -143,7 +137,7 @@ async function send({ number, place, text, link }: ChannelSend): Promise<Channel
   }
   const { status } = response;
   if (response.ok) return { result: 'sent', text: null };
-  // The token has ended. The Gateway closes too, and reports it.
+  if (status === 401) void openkit.end('login refused');
   if (status === 401 || status === 429) return { result: 'not-sent', text: null };
   if (status >= 400 && status < 500)
     return { result: 'refused', text: `Discord refused the message with status ${status}` };
@@ -248,10 +242,12 @@ void openkit.sendMessages(send);
 for (const pause = pauses(); ; ) {
   if (!state.resumable) state.sequence = null;
   const address = state.resumable?.url ?? (await mayLogIn(account.id));
-  if (!isGateway(address)) await giveUp('Discord gave an unknown address');
+  if (!isGateway(address)) await openkit.end('Discord gave an unknown address');
   const { code, worked } = await holdGateway(address);
   if (FINAL_CODES.includes(code))
-    await giveUp(code === 4004 ? 'login refused' : `Discord closed for good with code ${code}`);
+    await openkit.end(
+      code === 4004 ? 'login refused' : `Discord closed for good with code ${code}`
+    );
   if (worked) pause.reset();
   else {
     await openkit.problem(NO_CONNECTION);

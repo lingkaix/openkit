@@ -21,6 +21,12 @@ async function start(discord: Discord, gateway = new URL(discord.gateway).origin
   return runProgram(file, { token: 'invented-token' });
 }
 
+/** The last reports of a program that waits for a person: the reason, and then its orderly end. */
+const endedFor = (text: string, after = 0, outcome: object | null = null) => [
+  { method: 'status', params: { state: 'problem', text } },
+  { method: 'status', params: { state: 'stopped', after, outcome } },
+];
+
 /** Discord accepts a new login. */
 async function accept(
   discord: Discord,
@@ -133,6 +139,40 @@ it('reports what Discord did with each message and never repeats one', async () 
   for (const nonce of nonces) expect(nonce).toMatch(/^.{1,25}$/);
 });
 
+it('sends a number at most once, also when OpenKit names it again', async () => {
+  await using discord = await imitateDiscord();
+  await using run = await start(discord);
+  await accept(discord);
+  const message = { place: '700', text: 'Done', link: null };
+  discord.answer = () => ({ status: 502 });
+  const unknown = { result: 'unknown', text: null };
+  expect(await run.send(message)).toEqual(unknown);
+  await run.send(message, 1);
+  discord.answer = () => ({ status: 200 });
+  // The next question says again how the first one went, and a higher number goes out.
+  expect(await run.send(message, 3)).toEqual({ result: 'sent', text: null });
+  const reports = run.requests.filter(({ method }) => method === 'next').map((r) => r.params);
+  expect(reports.slice(1, 3)).toMatchObject([
+    { after: 1, outcome: unknown },
+    { after: 1, outcome: unknown },
+  ]);
+  expect(discord.posts).toHaveLength(2);
+});
+
+it('reports a send whose login was refused, names the problem once, and ends', async () => {
+  await using discord = await imitateDiscord();
+  await using run = await start(discord);
+  await accept(discord);
+  discord.answer = () => ({ status: 401 });
+  const notSent = { result: 'not-sent', text: null };
+  // The Gateway stays open, so only the answer to the send can end the program.
+  expect(await run.send({ place: '700', text: 'Done', link: null })).toEqual(notSent);
+  expect(await run.exit).toBe('exited');
+  expect(run.requests.slice(-2)).toMatchObject(endedFor('login refused', 1, notSent));
+  expect(run.requests.filter(({ params }) => params.state === 'problem')).toHaveLength(1);
+  expect(discord.posts).toHaveLength(1);
+});
+
 it('reports a message as not sent when there was no connection to Discord', async () => {
   const discord = await imitateDiscord();
   await using run = await start(discord);
@@ -216,10 +256,7 @@ it.each(['the Gateway', 'the API'])('ends after %s refused the token', async (pa
     gateway.close(4004);
   }
   expect(await run.exit).toBe('exited');
-  expect(run.requests.at(-1)).toMatchObject({
-    method: 'status',
-    params: { state: 'problem', text: 'login refused' },
-  });
+  expect(run.requests.slice(-2)).toMatchObject(endedFor('login refused'));
   expect(run.output()).not.toContain('invented-token');
 });
 
@@ -236,9 +273,7 @@ it('ends for good when Discord wants no other attempt', async () => {
   await using run = await start(discord);
   (await accept(discord)).close(4014);
   expect(await run.exit).toBe('exited');
-  expect(run.requests.at(-1)).toMatchObject({
-    params: { state: 'problem', text: 'Discord closed for good with code 4014' },
-  });
+  expect(run.requests.slice(-2)).toMatchObject(endedFor('Discord closed for good with code 4014'));
 });
 
 it.each(['a new login', 'a resume'])('gives no token to a foreign address for %s', async (use) => {
@@ -250,9 +285,7 @@ it.each(['a new login', 'a resume'])('gives no token to a foreign address for %s
   if (use === 'a resume') (await accept(discord, foreign.gateway)).say({ op: 7 });
   expect(await run.exit).toBe('exited');
   expect(foreign.opened()).toBe(0);
-  expect(run.requests.at(-1)).toMatchObject({
-    params: { state: 'problem', text: 'Discord gave an unknown address' },
-  });
+  expect(run.requests.slice(-2)).toMatchObject(endedFor('Discord gave an unknown address'));
 });
 
 it('hands in a message that holds only a picture with an empty text, so that OpenKit can answer it', async () => {

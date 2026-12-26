@@ -56,14 +56,22 @@ export function runProgram(file: string, secrets: Readonly<Record<string, string
       }
     },
     /** Hands out one message and returns the result that the program reports. */
-    async send(message: Omit<ChannelSend, 'number'>): Promise<ChannelOutcome> {
+    async send(
+      message: Omit<ChannelSend, 'number'>,
+      number = highest + 1
+    ): Promise<ChannelOutcome> {
       while (!poll) await changed.promise;
       const waiting = poll;
       poll = undefined;
-      highest += 1;
-      const number = highest;
+      highest = Math.max(highest, number);
       reply(waiting, { result: { send: { number, ...message } } });
-      return (await run.request('next', ({ after }) => after === number)).outcome;
+      const isResult = ({ after }: { after?: number }) => after === number;
+      // The last result can come with the orderly end.
+      const report = await Promise.race([
+        run.request('next', isResult),
+        run.request('status', isResult),
+      ]);
+      return report.outcome;
     },
     async [Symbol.asyncDispose]() {
       program.stopNow();
