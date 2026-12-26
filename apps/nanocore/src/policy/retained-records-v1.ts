@@ -26,6 +26,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { storedRecord } from '../storage/data-root-restore-record.js';
 
 // Historical descriptions accept harmless annotations; authority admission remains strict.
 const historicalSubject = PolicyDecisionV1Schema.shape.subject
@@ -210,10 +211,13 @@ export const PermissionDecisionRetainedV1Schema = z
   });
 
 /** Validates an Audit SQLite row's version before decoding its frozen version-one core. */
-export function readAuditEventRowV1(input: unknown): z.infer<typeof AuditEventRetainedV1Schema> {
+export function readAuditEventRowV1(
+  input: unknown,
+  fields = storedRecord
+): z.infer<typeof AuditEventRetainedV1Schema> {
   const row = input as Record<string, unknown>;
   return readRetainedV1({ schemaVersion: row?.schema_version }, () => {
-    return AuditEventRetainedV1Schema.parse({
+    return fields.parse(AuditEventRetainedV1Schema, {
       id: row.audit_event_id,
       workspaceId: row.workspace_id,
       protocolVersion: row.protocol_version ?? undefined,
@@ -224,14 +228,14 @@ export function readAuditEventRowV1(input: unknown): z.infer<typeof AuditEventRe
       permissionDecisionId: row.permission_decision_id,
       vaultGrantId: row.vault_grant_id,
       requestId: row.request_id,
-      actor: row.actor_json ? JSON.parse(String(row.actor_json)) : null,
+      actor: row.actor_json ? fields.json(String(row.actor_json)) : null,
       ...(row.delegated_by_json != null
-        ? { delegatedBy: JSON.parse(String(row.delegated_by_json)) }
+        ? { delegatedBy: fields.json(String(row.delegated_by_json)) }
         : {}),
       ...(row.authentication_json
-        ? { authentication: JSON.parse(String(row.authentication_json)) }
+        ? { authentication: fields.json(String(row.authentication_json)) }
         : {}),
-      subject: row.subject_json ? JSON.parse(String(row.subject_json)) : null,
+      subject: row.subject_json ? fields.json(String(row.subject_json)) : null,
       agentId: row.agent_id,
       launchId: row.launch_id,
       category: row.category,
@@ -239,19 +243,19 @@ export function readAuditEventRowV1(input: unknown): z.infer<typeof AuditEventRe
       resource: row.resource,
       resourceRevision: row.resource_revision ?? null,
       ...(row.notebook_admission_json
-        ? { notebookAdmission: JSON.parse(String(row.notebook_admission_json)) }
+        ? { notebookAdmission: fields.json(String(row.notebook_admission_json)) }
         : {}),
       ...(row.policy_invocation_json != null
-        ? { policyInvocation: JSON.parse(String(row.policy_invocation_json)) }
+        ? { policyInvocation: fields.json(String(row.policy_invocation_json)) }
         : {}),
       ...(row.policy_write_outcome_json != null
-        ? { policyWriteOutcome: JSON.parse(String(row.policy_write_outcome_json)) }
+        ? { policyWriteOutcome: fields.json(String(row.policy_write_outcome_json)) }
         : {}),
       ...(row.kernel_evidence_json != null
-        ? { kernelEvidence: JSON.parse(String(row.kernel_evidence_json)) }
+        ? { kernelEvidence: fields.json(String(row.kernel_evidence_json)) }
         : {}),
       ...(row.supply_publication_json != null
-        ? { supplyPublication: JSON.parse(String(row.supply_publication_json)) }
+        ? { supplyPublication: fields.json(String(row.supply_publication_json)) }
         : {}),
       outcome: row.outcome,
       severity: row.severity,
@@ -267,13 +271,20 @@ export function readAuditEventRowV1(input: unknown): z.infer<typeof AuditEventRe
 export function readPermissionDecisionRowV1(
   input: unknown
 ): z.infer<typeof PermissionDecisionRetainedV1Schema> {
+  return decodePermissionDecisionRowV1(input, storedRecord);
+}
+
+export function decodePermissionDecisionRowV1(
+  input: unknown,
+  fields: typeof storedRecord
+): z.infer<typeof PermissionDecisionRetainedV1Schema> {
   const row = input as Record<string, unknown>;
   return readRetainedV1({ schemaVersion: row?.schema_version }, () => {
     const mediation =
       row.mediation_json != null
-        ? historicalDecision.parse(JSON.parse(String(row.mediation_json)))
+        ? fields.parse(historicalDecision, fields.json(String(row.mediation_json)))
         : undefined;
-    return PermissionDecisionRetainedV1Schema.parse({
+    return fields.parse(PermissionDecisionRetainedV1Schema, {
       decisionId: row.decision_id,
       ownerScope: row.owner_scope,
       workspaceId: row.workspace_id,
@@ -281,10 +292,10 @@ export function readPermissionDecisionRowV1(
       policySnapshotId: row.policy_snapshot_id,
       subjectSummary: mediation
         ? projectPolicySubject(mediation)
-        : JSON.parse(String(row.subject_summary_json)),
+        : fields.json(String(row.subject_summary_json)),
       action: row.action,
-      resourceSummary: JSON.parse(String(row.resource_summary_json)),
-      contextSummary: JSON.parse(String(row.context_summary_json)),
+      resourceSummary: fields.json(String(row.resource_summary_json)),
+      contextSummary: fields.json(String(row.context_summary_json)),
       result: row.result,
       reasonCode: row.reason_code,
       enforcementPoint: mediation

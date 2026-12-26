@@ -29,6 +29,8 @@ A person decides whether the collected files of a Worker are accepted, and Core 
 
 The Host compares the files of a Worker with the accepted ones, and `workspace-candidate-parser.ts` reads its difference. A Host that no longer has the accepted files compares with an empty directory, so it lists every file as new and cannot name what is gone. `readCollectedFiles` in `accepted-workspace-files.ts` then finds the accepted files in the accepted reviews of that directory and compares with them. Read what a collection changed only through this function. The difference of the real Host is kept in `../test-support/host-workspace-candidates.json`: the Host test `candidates_match_the_ones_that_core_is_tested_with` in `apps/nanohost/src/workers/workspace_collect.rs` fails when the Host sends something else, and prints the new text of the file.
 
+For a whole deployment, `data-root-restore-endings.ts` compares the replaced owners before publishing the staged tree. It asks the operator to accept backup access only for owners whose required files or records are demonstrably missing or invalid. A failed inspection stops the command even when the operator supplied acceptance in advance.
+
 ## Rules for files
 
 - Store a path relative to the Data Root. The text of a person can mention an absolute path; no check looks for that.

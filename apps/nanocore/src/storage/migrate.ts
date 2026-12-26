@@ -1,7 +1,6 @@
 import {
   chmodSync,
   closeSync,
-  type Dirent,
   existsSync,
   constants as fsConstants,
   fsyncSync,
@@ -12,9 +11,10 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  type Stats,
   statSync,
 } from 'node:fs';
-import { access, lstat } from 'node:fs/promises';
+import { access, lstat, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +32,7 @@ import {
   type SyncValue,
 } from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
+import { RestoreSourceUnreadableError } from './data-root-restore-record.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import type { StorageOwner, StorageUnavailable } from './storage-owner.js';
 import { makeVaultHistoryInert } from './vault-portable.js';
@@ -1381,83 +1382,36 @@ export function readWorkspaceMemberStatusInGenerationReadOnly(
   }
 }
 
-/**
- * Source-side readability or validity error encountered while inspecting a replaced deployment
- * during whole-deployment restore. Local command/environment errors (such as ENOSPC, unwritable
- * staging directories, or programming faults) must NOT be wrapped in this class.
- */
-export class RestoreSourceUnreadableError extends Error {
-  constructor(
-    readonly reason: string,
-    options?: ErrorOptions
-  ) {
-    super(reason, options);
-    this.name = 'RestoreSourceUnreadableError';
+// A missing entry is a fact about the directory. A failed lookup alone proves nothing.
+export async function restoreFileStat(path: string): Promise<Stats | undefined> {
+  try {
+    return await lstat(path);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException)?.code !== 'ENOENT') throw cause;
+    const parent = dirname(path);
+    if (parent === path) throw cause;
+    const directory = await restoreFileStat(parent);
+    if (directory && (await readdir(parent)).includes(basename(path))) throw cause;
+    return undefined;
   }
 }
 
-const SOURCE_FILE_ERRNO_REASONS: Readonly<Record<string, string>> = {
-  ENOENT: 'file is missing',
-  EACCES: 'permission denied reading source file',
-  EPERM: 'permission denied reading source file',
-  ENOTDIR: 'path component is not a directory',
-  EISDIR: 'path is a directory instead of a file',
-  ELOOP: 'too many symbolic links on source path',
-  EIO: 'I/O error reading source file',
-};
-
-/** Returns a plain reason when a filesystem error came from reading a source file, or null otherwise. */
-export function sourceFileUnreadableReason(error: unknown, subject: string): string | null {
-  const code =
-    error && typeof error === 'object' && 'code' in error
-      ? (error as NodeJS.ErrnoException).code
-      : undefined;
-  if (typeof code === 'string' && code in SOURCE_FILE_ERRNO_REASONS) {
-    return `${subject}: ${SOURCE_FILE_ERRNO_REASONS[code]!}`;
+function checkRestoreIntegrity(sqlite: Database.Database): void {
+  let result: unknown;
+  try {
+    result = sqlite.pragma('integrity_check', { simple: true });
+  } catch (cause) {
+    if (
+      cause instanceof Database.SqliteError &&
+      (cause.code === 'SQLITE_NOTADB' || cause.code === 'SQLITE_CORRUPT')
+    ) {
+      throw new RestoreSourceUnreadableError(`SQLite error (${cause.code})`, { cause });
+    }
+    throw cause;
   }
-  return null;
-}
-
-const SOURCE_SQLITE_CODES = new Set([
-  'SQLITE_NOTADB',
-  'SQLITE_CORRUPT',
-  'SQLITE_CORRUPT_VTAB',
-  'SQLITE_CORRUPT_SEQUENCE',
-  'SQLITE_CORRUPT_INDEX',
-  'SQLITE_FORMAT',
-  'SQLITE_CANTOPEN',
-  'SQLITE_AUTH',
-  'SQLITE_PROTOCOL',
-  'SQLITE_SCHEMA',
-  'SQLITE_ERROR',
-  'SQLITE_IOERR',
-]);
-
-/** Returns a plain reason when an error came from a corrupt/unreadable source SQLite DB, or null otherwise. */
-export function sqliteSourceUnreadableReason(error: unknown): string | null {
-  if (error instanceof BootConfigError) {
-    return `unsupported migration ledger (${error.code})`;
-  }
-  if (error instanceof Error && error.name === 'StorageOperationRefusalError') {
-    const code =
-      'code' in error && typeof (error as { code?: unknown }).code === 'string'
-        ? (error as { code: string }).code
-        : 'unreadable';
-    return `stored record is unreadable (${code})`;
-  }
-  if (error instanceof SyntaxError || (error instanceof Error && error.name === 'ZodError')) {
-    return 'stored record could not be parsed';
-  }
-  const sqliteCode = migrationSqliteCode(error);
-  if (
-    sqliteCode !== 'unavailable' &&
-    (SOURCE_SQLITE_CODES.has(sqliteCode) ||
-      sqliteCode.startsWith('SQLITE_CORRUPT') ||
-      sqliteCode.startsWith('SQLITE_IOERR'))
-  ) {
-    return `SQLite error (${sqliteCode})`;
-  }
-  return null;
+  if (typeof result !== 'string' || !result.trim())
+    throw new Error('SQLite returned no integrity result.');
+  if (result !== 'ok') throw new RestoreSourceUnreadableError('SQLite integrity check failed');
 }
 
 /**
@@ -1470,23 +1424,13 @@ export function measurePeakSqliteFamilyBytes(root: string | null): bigint {
   const familyBytes = (sqlitePath: string): bigint => {
     let total = 0n;
     for (const candidate of [sqlitePath, `${sqlitePath}-wal`, `${sqlitePath}-journal`]) {
-      try {
-        const stat = lstatSync(candidate);
-        if (stat.isFile()) total += BigInt(stat.size);
-      } catch {
-        // Missing or unreadable sidecar/database is handled during reconciliation.
-      }
+      const stat = lstatSync(candidate, { throwIfNoEntry: false });
+      if (stat?.isFile()) total += BigInt(stat.size);
     }
     return total;
   };
   const scan = (dir: string): void => {
-    let entries: Dirent[];
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const fullPath = join(dir, entry.name);
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
@@ -1498,7 +1442,8 @@ export function measurePeakSqliteFamilyBytes(root: string | null): bigint {
     }
   };
   for (const sub of ['server', 'workspaces']) {
-    scan(join(root, sub));
+    const path = join(root, sub);
+    if (lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) scan(path);
   }
   return peak;
 }
@@ -1508,64 +1453,30 @@ export function measurePeakSqliteFamilyBytes(root: string | null): bigint {
  * directory, verifies SQLite integrity without ever writing to the source directory (so read-only
  * disks are accepted), and runs `read` inside a `query_only = ON` read view.
  *
- * Source-side states (missing/empty/unreadable file, non-regular file, SQLite corruption, bad
- * schema/records) throw `RestoreSourceUnreadableError`. Local copy/environment failures (such as
- * `ENOSPC`, unwritable `scratchParentDir`, or code defects) propagate unchanged.
+ * Only a verified missing or invalid file, a failed integrity check, or explicit record
+ * rejection establishes damage. Access, copy and query failures stop the inspection.
  */
 export async function withPrivateReadOnlyDatabase<T>(
   sourceDbPath: string,
   read: (tx: StorageReadTx) => T | Promise<T>,
   scratchParentDir: string = tmpdir()
 ): Promise<T> {
-  let baseStat: Awaited<ReturnType<typeof lstat>>;
-  try {
-    baseStat = await lstat(sourceDbPath);
-  } catch (error) {
-    const reason = sourceFileUnreadableReason(error, 'database');
-    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
-    throw error;
-  }
-  if (baseStat.isSymbolicLink() || !baseStat.isFile()) {
-    throw new RestoreSourceUnreadableError('database path is not a regular file');
-  }
-  if (baseStat.size === 0) {
-    throw new RestoreSourceUnreadableError('database file is empty');
-  }
-  try {
-    await access(sourceDbPath, fsConstants.R_OK);
-  } catch (error) {
-    const reason = sourceFileUnreadableReason(error, 'database');
-    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
-    throw error;
-  }
-
-  const sidecars: Array<{
-    readonly suffix: '-wal' | '-journal';
-    readonly sourcePath: string;
-    readonly size: number;
-  }> = [];
-  for (const suffix of ['-wal', '-journal'] as const) {
-    const sidecarPath = `${sourceDbPath}${suffix}`;
-    let sidecarStat: Awaited<ReturnType<typeof lstat>> | undefined;
-    try {
-      sidecarStat = await lstat(sidecarPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      const reason = sourceFileUnreadableReason(error, `database ${suffix} sidecar`);
-      if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
-      throw error;
+  const files: { path: string; suffix: string; size: number }[] = [];
+  for (const suffix of ['', '-wal', '-journal']) {
+    const path = sourceDbPath + suffix;
+    const stat = await restoreFileStat(path);
+    if (!stat) {
+      if (suffix) continue;
+      throw new RestoreSourceUnreadableError('database: file is missing');
     }
-    if (sidecarStat.isSymbolicLink() || !sidecarStat.isFile()) {
-      throw new RestoreSourceUnreadableError(`database ${suffix} sidecar is not a regular file`);
+    if (!stat.isFile()) {
+      const subject = suffix ? `database ${suffix} sidecar` : 'database path';
+      throw new RestoreSourceUnreadableError(`${subject} is not a regular file`);
     }
-    try {
-      await access(sidecarPath, fsConstants.R_OK);
-    } catch (error) {
-      const reason = sourceFileUnreadableReason(error, `database ${suffix} sidecar`);
-      if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
-      throw error;
-    }
-    sidecars.push({ suffix, sourcePath: sidecarPath, size: sidecarStat.size });
+    if (!suffix && stat.size === 0)
+      throw new RestoreSourceUnreadableError('database file is empty');
+    await access(path, fsConstants.R_OK);
+    files.push({ path, suffix, size: stat.size });
   }
 
   // Creating the private copy tree and copying bytes into it are local staging operations:
@@ -1574,48 +1485,24 @@ export async function withPrivateReadOnlyDatabase<T>(
   const copiedPath = join(inspectionRoot, basename(sourceDbPath));
   let sqlite: Database.Database | undefined;
   try {
-    await copyFileForCut({
-      sourcePath: sourceDbPath,
-      destinationPath: copiedPath,
-      maxBytes: baseStat.size,
-    });
-    for (const sidecar of sidecars) {
+    for (const file of files) {
       await copyFileForCut({
-        sourcePath: sidecar.sourcePath,
-        destinationPath: `${copiedPath}${sidecar.suffix}`,
-        maxBytes: sidecar.size,
+        sourcePath: file.path,
+        destinationPath: copiedPath + file.suffix,
+        maxBytes: file.size,
       });
     }
 
-    const hasSidecar = sidecars.length > 0;
-    // Open read-write on the private copy when a WAL/journal sidecar exists so SQLite recovers
-    // committed frames before switching to query_only; otherwise open strictly readonly.
-    try {
-      sqlite = new Database(copiedPath, { fileMustExist: true, readonly: !hasSidecar });
-      if (sqlite.pragma('integrity_check', { simple: true }) !== 'ok') {
-        throw new RestoreSourceUnreadableError('SQLite integrity check failed');
-      }
-      sqlite.pragma('query_only = ON');
-    } catch (error) {
-      if (error instanceof RestoreSourceUnreadableError) throw error;
-      const reason = sqliteSourceUnreadableReason(error);
-      if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
-      throw error;
-    }
-
-    try {
-      return await read(createStagingReadTx(sqlite));
-    } catch (error) {
-      if (error instanceof RestoreSourceUnreadableError) throw error;
-      const reason = sqliteSourceUnreadableReason(error);
-      if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
-      throw error;
-    }
+    // Only SQLite recovery of a private WAL or journal needs a writable copy.
+    sqlite = new Database(copiedPath, { fileMustExist: true, readonly: files.length === 1 });
+    checkRestoreIntegrity(sqlite);
+    sqlite.pragma('query_only = ON');
+    return await read(createStagingReadTx(sqlite));
   } finally {
     try {
       sqlite?.close();
     } finally {
-      await removePrivateTree(inspectionRoot).catch(() => undefined);
+      await removePrivateTree(inspectionRoot);
     }
   }
 }

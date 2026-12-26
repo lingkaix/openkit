@@ -1,16 +1,20 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fsSync from 'node:fs';
 import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allocateEntityId } from '@openkit/protocol';
+import { WorkspacePolicyDocumentSchema } from '@openkit/config-schema';
+import { allocateEntityId, PolicyDocumentV1Schema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
+import { copyFileForCut, readCanonicalTextFileAsync, removePrivateTree } from '@openkit/storage';
 import Database from 'better-sqlite3';
 import { applyEdits, modify, parse as parseJsonc } from 'jsonc-parser';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import ts from 'typescript6';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { recordServerAuditEvent } from '../audit-events.js';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
+import { BootConfigError } from '../config/mode.js';
 import { readAdmittedPolicyRevisionsOffMain } from '../policy/admitted-document.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import {
@@ -35,9 +39,11 @@ import { restrictThread } from '../test-support/governed-change.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { restoreDataRootBackup } from './data-root-restore.js';
+import { runDataRootRestoreCli } from './data-root-restore-cli.js';
 import { reconcileStagedRestoreEndings } from './data-root-restore-endings.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { withPrivateReadOnlyDatabase } from './migrate.js';
+import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 
 const SRC_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const DEFAULT_PASSWORD = PASSWORD;
@@ -646,6 +652,13 @@ describe('whole-deployment restore preserves access endings', () => {
       join(SRC_ROOT, 'storage', 'data-root-restore-endings.ts'),
       'utf8'
     );
+    const workspaceCalls = workspaceRestoreCalls(endingsSource);
+    const withoutCatalog = endingsSource.replace(
+      'const disabledWsTargets = disableCatalogToolsOnRestore(',
+      'const disabledWsTargets = omitted('
+    );
+    expect(withoutCatalog).toContain('const disabledServerTargets = disableCatalogToolsOnRestore(');
+    expect(workspaceRestoreCalls(withoutCatalog).has('disableCatalogToolsOnRestore')).toBe(false);
     const missingWorkspaceFamilies: string[] = [];
     for (const family of WORKSPACE_RECORDS) {
       if (!family.restore) continue;
@@ -656,7 +669,7 @@ describe('whole-deployment restore preserves access endings', () => {
       }
       if (entry.status === 'invoked') {
         expect(
-          endingsSource.includes(entry.ownerSymbol),
+          workspaceCalls.has(entry.ownerSymbol),
           `Expected data-root-restore-endings.ts to invoke ${entry.ownerSymbol} for Workspace family "${family.name}"`
         ).toBe(true);
       }
@@ -1679,6 +1692,362 @@ describe('whole-deployment restore preserves access endings', () => {
       ).toBe(200);
     } finally {
       await core.stop();
+    }
+  });
+});
+
+// A-FLT-98. Only a failure proved by the replaced data can be accepted.
+vi.mock(import('@openkit/storage'), async (load) => {
+  const storage = await load();
+  return {
+    ...storage,
+    copyFileForCut: vi.fn(storage.copyFileForCut),
+    readCanonicalTextFileAsync: vi.fn(storage.readCanonicalTextFileAsync),
+    removePrivateTree: vi.fn(storage.removePrivateTree),
+  };
+});
+
+function workspaceRestoreCalls(text: string) {
+  const calls = new Set<string>();
+  const source = ts.createSourceFile('endings.ts', text, ts.ScriptTarget.Latest);
+  function visit(node: ts.Node, inWorkspace: boolean) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      if (inWorkspace) calls.add(node.expression.text);
+      const scope = node.arguments[1];
+      if (
+        node.expression.text === 'withStagedDatabaseWrite' &&
+        scope &&
+        ts.isStringLiteral(scope) &&
+        scope.text === 'workspace'
+      ) {
+        visit(node.arguments[2]!, true);
+        return;
+      }
+    }
+    ts.forEachChild(node, (child) => visit(child, inWorkspace));
+  }
+  visit(source, false);
+  return calls;
+}
+
+function restoreArgs(root: string, accepted?: string) {
+  const args = ['--backup-root', seeded.backupRoot, '--data-root', root];
+  if (accepted) args.push('--allow-backup-access-for', accepted);
+  return args;
+}
+
+function restoreTargetDigest(root: string) {
+  const hash = createHash('sha256');
+  for (const name of fsSync.readdirSync(root, { recursive: true, encoding: 'utf8' }).sort()) {
+    const path = join(root, name);
+    if (fsSync.lstatSync(path).isFile()) hash.update(name).update(fsSync.readFileSync(path));
+  }
+  return hash.digest('hex');
+}
+
+async function setWorkspaceMediation(root: string, document: unknown) {
+  const path = join(root, 'workspaces', seeded.team.workspaceId, 'config', 'workspace.jsonc');
+  const before = await readFile(path, 'utf8');
+  await writeFile(
+    path,
+    applyEdits(before, modify(before, ['workspace', 'policy', 'mediation'], document, {}))
+  );
+}
+
+async function setServerControls(root: string, kind: string, ids: string[]) {
+  const path = join(root, 'config', 'server.jsonc');
+  const before = await readFile(path, 'utf8');
+  const author = seeded.team.administrator.userId;
+  const statements = ids.map((id, index) => {
+    const control = serverProhibitUserStatement(`control-${index}`, author, author, [
+      'workspace.configure',
+    ]);
+    if (kind === 'context-preset') control.effect = 'allow';
+    control.scope.resources[0]!.container = { owner: { kind: 'server' }, kind, id };
+    return control;
+  });
+  const document = PolicyDocumentV1Schema.parse({ schemaVersion: 1, statements });
+  await writeFile(path, applyEdits(before, modify(before, ['policy', 'mediation'], document, {})));
+}
+
+describe('restore inspection at the command boundary', () => {
+  it.each([
+    ['denied', 'EACCES'],
+    ['permission', 'EPERM'],
+    ['vanished', 'ENOENT'],
+    ['source', 'EIO'],
+    ['copy', 'ENOSPC'],
+    ['open', 'SQLITE_CANTOPEN'],
+    ['integrity', 'SQLITE_IOERR_READ'],
+    ['query-only', 'SQLITE_AUTH'],
+    ['query', 'SQLITE_IOERR_WRITE'],
+    ['sql', 'no such column'],
+    ['nested', 'reader stopped'],
+    ['unexpected', 'statement unavailable'],
+    ['syntax', 'record reader stopped'],
+    ['refusal', 'Operation conflict.'],
+    ['ledger', 'migration unavailable'],
+    ['close', 'close failed'],
+    ['cleanup', 'cleanup failed'],
+    ['server', 'Duplicate route-group switch control.'],
+    ['workspace', 'Workspace Policy belongs to a different owner.'],
+    ['mixed', 'Workspace parser stopped'],
+  ])(
+    'reports %s failure before publication with or without prior acceptance',
+    async (site, reason) => {
+      const root = await copyRoot(seeded.afterBackupRoot);
+      await setWorkspaceMediation(root, { schemaVersion: 1, statements: [] });
+      const core = coreDbPath(root);
+      if (site === 'mixed') await writeFile(core, 'not a database');
+      const before = restoreTargetDigest(root);
+      const owners = ['core', 'server-policy', 'nanohost'];
+      for (const id of await readdir(join(seeded.backupRoot, 'workspaces'))) {
+        owners.push(`workspace:${id}`, `workspace-policy:${id}`);
+      }
+      const storage = await vi.importActual<typeof import('@openkit/storage')>('@openkit/storage');
+      let privateFile = '';
+      const fail = vi.fn((): never => {
+        if (site === 'syntax') throw new SyntaxError(reason);
+        if (site === 'ledger') throw new BootConfigError('migration_missing', reason);
+        if (site === 'refusal') throw new StorageOperationRefusalError('conflict');
+        if (site === 'nested')
+          throw new Error(reason, { cause: new Database.SqliteError('inner', 'SQLITE_CORRUPT') });
+        if (reason.startsWith('SQLITE_')) throw new Database.SqliteError(reason, reason);
+        if (['copy', 'source', 'denied', 'permission', 'vanished'].includes(site))
+          throw Object.assign(new Error(reason), { code: reason });
+        throw new TypeError(reason);
+      });
+      const { pragma, prepare, close } = Database.prototype;
+      try {
+        vi.mocked(readCanonicalTextFileAsync).mockImplementation((path, ...args) => {
+          if (
+            ['source', 'denied', 'permission', 'vanished'].includes(site) &&
+            path === join(root, 'config', 'server.jsonc')
+          )
+            fail();
+          return storage.readCanonicalTextFileAsync(path, ...args);
+        });
+        vi.mocked(copyFileForCut).mockImplementation(async (input) => {
+          if (input.sourcePath !== core) return storage.copyFileForCut(input);
+          if (site === 'copy') fail();
+          privateFile = input.destinationPath;
+          const result = await storage.copyFileForCut(input);
+          if (site === 'open') await rm(privateFile);
+          return result;
+        });
+        vi.mocked(removePrivateTree).mockImplementation(async (path) => {
+          if (site === 'cleanup' && privateFile && path === dirname(privateFile)) fail();
+          return storage.removePrivateTree(path);
+        });
+        vi.spyOn(Database.prototype, 'pragma').mockImplementation(function (
+          this: Database.Database,
+          sql,
+          options
+        ) {
+          if (this.name === privateFile && sql === 'integrity_check' && site === 'integrity')
+            fail();
+          if (this.name === privateFile && sql === 'query_only = ON' && site === 'query-only')
+            fail();
+          return pragma.call(this, sql, options);
+        });
+        vi.spyOn(Database.prototype, 'prepare').mockImplementation(function (
+          this: Database.Database,
+          sql
+        ) {
+          if (this.name === privateFile) {
+            if (['query', 'nested', 'unexpected', 'syntax', 'refusal', 'ledger'].includes(site))
+              fail();
+            if (site === 'sql') return prepare.call(this, 'SELECT absent_column FROM users');
+          }
+          return prepare.call(this, sql);
+        });
+        vi.spyOn(Database.prototype, 'close').mockImplementation(function (
+          this: Database.Database
+        ) {
+          const result = close.call(this);
+          if (this.name === privateFile && site === 'close') fail();
+          return result;
+        });
+        if (site === 'server')
+          vi.spyOn(PolicyDocumentV1Schema, 'safeParse').mockImplementation(fail);
+        if (site === 'workspace' || site === 'mixed')
+          vi.spyOn(WorkspacePolicyDocumentSchema, 'safeParse').mockImplementation(fail);
+        for (const accepted of [undefined, owners.join(',')]) {
+          const write = vi.fn();
+          const message = await runDataRootRestoreCli(restoreArgs(root, accepted), write).then(
+            () => '',
+            (error: Error) => error.message
+          );
+          expect(message).toContain(reason);
+          expect(message).toMatch(/database|Policy/i);
+          expect(message).not.toMatch(/--allow-backup-access-for|unreadable owner/);
+          expect(write).not.toHaveBeenCalled();
+          expect(restoreTargetDigest(root)).toBe(before);
+        }
+        if (site !== 'sql' && site !== 'open') expect(fail).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.restoreAllMocks();
+        vi.mocked(copyFileForCut).mockReset();
+        vi.mocked(readCanonicalTextFileAsync).mockReset();
+        vi.mocked(removePrivateTree).mockReset();
+      }
+      if (site === 'open') {
+        const result = await runDataRootRestoreCli(restoreArgs(root), () => {});
+        expect(result.reconciliation.acceptedBackupAccessOwners).toEqual([]);
+      }
+    },
+    60000
+  );
+
+  it.each([
+    ['route-group-switch', 'Route-group switch group is unavailable.'],
+    ['context-preset', 'Context preset is unavailable.'],
+  ])('refuses an unavailable %s even with prior acceptance', async (kind, reason) => {
+    const root = await copyRoot(seeded.afterBackupRoot);
+    await setServerControls(root, kind, ['unshipped-example']);
+    const before = restoreTargetDigest(root);
+    for (const accepted of [undefined, 'server-policy']) {
+      const write = vi.fn();
+      const message = await runDataRootRestoreCli(restoreArgs(root, accepted), write).then(
+        () => '',
+        (error: Error) => error.message
+      );
+      expect(message).toContain(reason);
+      expect(message).not.toMatch(/--allow-backup-access-for|unreadable owner/);
+      expect(write).not.toHaveBeenCalled();
+      expect(restoreTargetDigest(root)).toBe(before);
+    }
+  });
+
+  it('refuses a damaged backup even with prior acceptance', async () => {
+    const backup = await copyRoot(seeded.backupRoot);
+    const root = await copyRoot(seeded.afterBackupRoot);
+    const before = restoreTargetDigest(root);
+    await writeFile(coreDbPath(backup), 'invalid backup');
+    const message = await runDataRootRestoreCli(
+      [
+        '--backup-root',
+        backup,
+        '--data-root',
+        root,
+        '--allow-backup-access-for',
+        'core,server-policy',
+      ],
+      () => {}
+    ).then(
+      () => '',
+      (error: Error) => error.message
+    );
+    expect(message).toMatch(/backup|inventory|digest/i);
+    expect(message).not.toContain('--allow-backup-access-for');
+    expect(restoreTargetDigest(root)).toBe(before);
+  });
+
+  it.each([
+    'server',
+    'workspace',
+    'server-shape',
+    'server-duplicate',
+    'workspace-syntax',
+    'workspace-owner',
+    'empty',
+    'missing',
+    'directory',
+    'sidecar',
+    'record',
+    'version',
+    'table',
+    'decision',
+  ])('requires explicit acceptance for damaged %s input', async (kind) => {
+    const root = await copyRoot(seeded.afterBackupRoot);
+    if (kind === 'empty') await writeFile(coreDbPath(root), '');
+    else if (kind === 'missing' || kind === 'directory') {
+      await rm(coreDbPath(root));
+      if (kind === 'directory') await mkdir(coreDbPath(root));
+    } else if (kind === 'sidecar') await mkdir(`${coreDbPath(root)}-journal`);
+    else if (kind === 'workspace-owner') {
+      const path = join(
+        seeded.backupRoot,
+        'workspaces',
+        seeded.deletedWorkspaceId,
+        'config',
+        'workspace.jsonc'
+      );
+      const config = await readFile(path, 'utf8');
+      const document = WorkspacePolicyDocumentSchema.parse(
+        parseJsonc(config).workspace.policy.mediation
+      );
+      expect(document.statements.length).toBeGreaterThan(0);
+      await writeFile(
+        join(root, 'workspaces', seeded.team.workspaceId, 'config', 'workspace.jsonc'),
+        config
+      );
+    } else if (kind === 'workspace-syntax')
+      await writeFile(
+        join(root, 'workspaces', seeded.team.workspaceId, 'config', 'workspace.jsonc'),
+        '{'
+      );
+    else if (kind === 'server-duplicate')
+      await setServerControls(root, 'context-preset', ['owner-direct', 'owner-direct']);
+    else if (kind === 'server-shape')
+      await writeFile(join(root, 'config', 'server.jsonc'), '{"policy":false}');
+    else if (kind === 'workspace')
+      await setWorkspaceMediation(root, { schemaVersion: 1, statements: [{}] });
+    else if (kind === 'server') await writeFile(join(root, 'config', 'server.jsonc'), '{');
+    else {
+      const db = new Database(coreDbPath(root));
+      try {
+        if (kind === 'table') db.prepare('ALTER TABLE users RENAME TO missing_users').run();
+        else if (kind === 'version')
+          db.prepare('UPDATE openkit_access_tokens SET schema_version=42').run();
+        else if (kind === 'decision')
+          db.prepare(
+            "UPDATE permission_decisions SET resource_summary_json='{' WHERE action='workspace.configure' AND json_extract(context_summary_json,'$.operation')='policy.write'"
+          ).run();
+        else db.prepare("UPDATE openkit_access_tokens SET workspace_ids_json = '{'").run();
+      } finally {
+        db.close();
+      }
+    }
+    const before = restoreTargetDigest(root);
+    const message = await runDataRootRestoreCli(restoreArgs(root), () => {}).then(
+      () => '',
+      (error: Error) => error.message
+    );
+    const list = /--allow-backup-access-for\s+([^\s.]+)/.exec(message)?.[1];
+    if (kind === 'server-duplicate') expect(message).toContain('Server Policy is invalid');
+    if (kind === 'table') expect(message).toContain('required table users is missing');
+    if (kind === 'workspace-owner') expect(message).toContain('Policy is invalid');
+    expect(message).toContain(
+      'only access Tokens proved usable in both Core databases may survive'
+    );
+    const coreDamage = [
+      'record',
+      'version',
+      'decision',
+      'table',
+      'missing',
+      'empty',
+      'directory',
+      'sidecar',
+    ].includes(kind);
+    if (coreDamage) expect(list?.split(',')).toContain('core');
+    else
+      expect(list).toBe(
+        kind.startsWith('server') ? 'server-policy' : `workspace-policy:${seeded.team.workspaceId}`
+      );
+    expect(restoreTargetDigest(root)).toBe(before);
+    const result = await runDataRootRestoreCli(restoreArgs(root, list), () => {});
+    expect(result.reconciliation.acceptedBackupAccessOwners).toEqual(list?.split(','));
+    const db = new Database(coreDbPath(root), { readonly: true });
+    try {
+      expect(db.prepare('SELECT 1 FROM session LIMIT 1').get()).toBeUndefined();
+      if (coreDamage)
+        expect(
+          db.prepare("SELECT 1 FROM openkit_access_tokens WHERE status='active' LIMIT 1").get()
+        ).toBeUndefined();
+    } finally {
+      db.close();
     }
   });
 });

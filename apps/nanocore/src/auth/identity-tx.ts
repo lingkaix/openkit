@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
+import { restoreRecord, storedRecord } from '../storage/data-root-restore-record.js';
 import {
   type ControlAccessTokenIssuerRef,
   ControlAccessTokenIssuerRefSchema,
@@ -114,14 +115,20 @@ function parseIssuerRef(value: string | null | undefined): ControlAccessTokenIss
   }
 }
 
-function parseWorkspaceIdsV1(value: string): string[] {
-  const parsed = JSON.parse(value) as unknown;
+function parseWorkspaceIdsV1(parsed: unknown): string[] {
   return Array.isArray(parsed)
     ? parsed.filter((item): item is string => typeof item === 'string')
     : [];
 }
 
 function readOpenKitAccessTokenRow(row: OpenKitAccessTokenRow): OpenKitAccessTokenRecord {
+  return decodeAccessTokenRow(row, storedRecord);
+}
+
+function decodeAccessTokenRow(
+  row: OpenKitAccessTokenRow,
+  fields: typeof storedRecord
+): OpenKitAccessTokenRecord {
   return readRetainedV1(row, () => ({
     expiresAt: row.expires_at,
     issuedAt: row.issued_at,
@@ -133,18 +140,18 @@ function readOpenKitAccessTokenRow(row: OpenKitAccessTokenRow): OpenKitAccessTok
     runSubject:
       row.run_subject_json == null
         ? null
-        : ControlAccessTokenRunSubjectSchema.parse(JSON.parse(row.run_subject_json)),
+        : fields.parse(ControlAccessTokenRunSubjectSchema, fields.json(row.run_subject_json)),
     principalRef:
       row.principal_ref_json === null
         ? null
-        : ControlAccessTokenPrincipalRefSchema.parse(JSON.parse(row.principal_ref_json)),
+        : fields.parse(ControlAccessTokenPrincipalRefSchema, fields.json(row.principal_ref_json)),
     predecessorTokenId: row.predecessor_token_id,
     revokedAt: row.revoked_at,
     rotatedGraceExpiresAt: row.rotated_grace_expires_at,
     scope: row.scope,
     status: row.status,
     tokenId: row.token_id,
-    workspaceIds: parseWorkspaceIdsV1(row.workspace_ids_json),
+    workspaceIds: parseWorkspaceIdsV1(fields.json(row.workspace_ids_json)),
   }));
 }
 
@@ -850,7 +857,8 @@ export interface ReconcileAccessTokensOnRestoreResult {
 /** Reads all OpenKit access tokens and computes which ones are currently in force inside `tx`. */
 export function readAccessTokenSnapshotForRestoreInTx(
   tx: StorageReadTx,
-  now: Date
+  now: Date,
+  source: 'replaced' | 'staged'
 ): RestoreAccessTokenSnapshot {
   const tokens = tx.all<OpenKitAccessTokenRow>(
     'SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens ORDER BY token_id'
@@ -858,7 +866,10 @@ export function readAccessTokenSnapshotForRestoreInTx(
   const reader = txAuthorityReader(tx);
   const usableTokenIds = new Set<string>();
   for (const row of tokens) {
-    const record = readOpenKitAccessTokenRow(row);
+    const record = decodeAccessTokenRow(
+      row,
+      source === 'replaced' ? restoreRecord('access Token', row.schemaVersion) : storedRecord
+    );
     if (
       !record.runSubject &&
       evaluateOpenKitAccessTokenUsability(record, now).usable &&
@@ -907,7 +918,7 @@ export function reconcileAccessTokensOnRestoreInTx(
     return { endedAccessTokens, narrowedAccessTokens: 0 };
   }
 
-  const stagedSnapshot = readAccessTokenSnapshotForRestoreInTx(stagedTx, now);
+  const stagedSnapshot = readAccessTokenSnapshotForRestoreInTx(stagedTx, now, 'staged');
   const replacedById = new Map(replaced.tokens.map((row) => [row.token_id, row]));
   let endedAccessTokens = 0;
   let narrowedAccessTokens = 0;
@@ -1000,7 +1011,7 @@ export function reconcileAccessTokensOnRestoreInTx(
     if (newlyRevoked === 0) break;
   }
 
-  const finalSnapshot = readAccessTokenSnapshotForRestoreInTx(stagedTx, now);
+  const finalSnapshot = readAccessTokenSnapshotForRestoreInTx(stagedTx, now, 'staged');
   for (const setting of replaced.defaultAdminSettings) {
     try {
       const parsed = DefaultServerAdminTokenV1Schema.safeParse(JSON.parse(setting.value));

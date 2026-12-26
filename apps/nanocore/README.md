@@ -112,6 +112,8 @@ A stopped-server command takes the lock of the Data Root, so it refuses while Na
 | Restore a backup of the whole Data Root | `pnpm --filter @openkit/nanocore run data-root:restore -- --backup-root <backup> --data-root <target>` | `openkit-restore` |
 | Give a locked-out administrator access again | `pnpm --filter @openkit/nanocore run operator -- admin recovery-users --data-root <root>`, then `admin recover-access` | `openkit-operator` |
 
+During whole-deployment restore, `openkit-restore` compares access with the deployment being replaced. A refusal names the affected owners when a required file is missing or its contents are invalid. If a read, copy or check fails, correct the reported problem and run the command again.
+
 Telemetry is written to files below the server logs of the Data Root, bounded in size and age. `OTEL_EXPORTER_OTLP_ENDPOINT` adds an export, and `OTEL_SDK_DISABLED=true` turns both off. It never decides work, and a failure of it stops none.
 
 ## Change NanoCore

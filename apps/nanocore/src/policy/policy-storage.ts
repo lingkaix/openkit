@@ -38,6 +38,10 @@ import {
   type StorageWriteContext,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
+import {
+  RestoreSourceUnreadableError,
+  restoreRecord,
+} from '../storage/data-root-restore-record.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
   assertActorIsCaller,
@@ -49,6 +53,7 @@ import {
 } from '../storage/storage-caller.js';
 import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
+  decodePermissionDecisionRowV1,
   PermissionDecisionRetainedV1Schema,
   readAuditEventRowV1,
   readPermissionDecisionRowV1,
@@ -1625,6 +1630,12 @@ export interface RestoreServerPolicyAdmissionsSnapshot {
 export function inspectServerPolicyAdmissionsInTx(
   tx: StorageReadTx
 ): RestoreServerPolicyAdmissionsSnapshot {
+  if (
+    tx.get(`SELECT 1 FROM permission_decisions
+      WHERE owner_scope = 'server' AND action = 'workspace.configure' AND result = 'allow'
+        AND NOT json_valid(context_summary_json) LIMIT 1`)
+  )
+    throw new RestoreSourceUnreadableError('Server Policy decision: invalid context JSON');
   const decisionRows = tx.all<PermissionDecisionRow>(
     `SELECT ${PERMISSION_DECISION_COLUMNS}
      FROM permission_decisions
@@ -1638,7 +1649,10 @@ export function inspectServerPolicyAdmissionsInTx(
   const auditRowsById = new Map<string, ReturnType<typeof readAuditEventRowV1>>();
 
   for (const row of decisionRows) {
-    const decision = readPermissionDecisionRowV1(row);
+    const decision = decodePermissionDecisionRowV1(
+      row,
+      restoreRecord('Server Policy decision', row.schema_version)
+    );
     const summary = decision.resourceSummary;
     const revision =
       summary && typeof summary === 'object' && 'policyRevision' in summary
@@ -1653,7 +1667,10 @@ export function inspectServerPolicyAdmissionsInTx(
         row.audit_event_id
       );
       if (linked) {
-        const event = readAuditEventRowV1(linked);
+        const event = readAuditEventRowV1(
+          linked,
+          restoreRecord('Server Policy audit', linked.schema_version)
+        );
         auditRowsById.set(event.id, event);
       }
     }
@@ -1663,7 +1680,10 @@ export function inspectServerPolicyAdmissionsInTx(
       row.decision_id
     );
     for (const auditRow of finishRows) {
-      const event = readAuditEventRowV1(auditRow);
+      const event = readAuditEventRowV1(
+        auditRow,
+        restoreRecord('Server Policy audit', auditRow.schema_version)
+      );
       auditRowsById.set(event.id, event);
     }
     const { requestId } = decision.contextSummary as { readonly requestId?: unknown };
@@ -1675,7 +1695,10 @@ export function inspectServerPolicyAdmissionsInTx(
         requestId
       );
       for (const auditRow of startRows) {
-        const event = readAuditEventRowV1(auditRow);
+        const event = readAuditEventRowV1(
+          auditRow,
+          restoreRecord('Server Policy audit', auditRow.schema_version)
+        );
         auditRowsById.set(event.id, event);
       }
     }

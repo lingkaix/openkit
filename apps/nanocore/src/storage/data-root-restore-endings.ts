@@ -1,7 +1,8 @@
-import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   type CatalogTargetKey,
+  checkWorkspacePolicyDocument,
   OpenKitConfigSchema,
   parseWorkspacePolicyDocument,
   type ResourceCatalogDocument,
@@ -45,17 +46,24 @@ import {
   readChannelBindingsForRestoreInTx,
   reconcileChannelsOnRestoreInTx,
 } from '../channels/discord-storage.js';
+import { BootConfigError } from '../config/mode.js';
 import { isPolicyRestriction } from '../policy/default-policy.js';
 import {
   inspectServerPolicyAdmissionsInTx,
   type RestoreServerPolicyAdmissionsSnapshot,
   reconcileServerPolicyAdmissionsOnRestoreInTx,
 } from '../policy/policy-storage.js';
-import { validatePolicyDocument } from '../policy/statements.js';
+import {
+  checkPolicyDocument,
+  UnavailablePolicyFeature,
+  validatePolicyDocument,
+} from '../policy/statements.js';
 import { settleRestoredWork } from '../runtime/workspace-drain.js';
 import { writeFileAtomic } from './atomic-file-write.js';
 import { pauseRestoredAutomations } from './automation-storage-ops.js';
+import type { StorageReadTx } from './control-store.js';
 import { DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
+import { RestoreSourceUnreadableError } from './data-root-restore-record.js';
 import { settleRestoredSchedulerClaimsInTx } from './execution-turn-storage-ops.js';
 import {
   coreDbPath,
@@ -67,8 +75,7 @@ import {
 } from './fs-layout.js';
 import { runObjectFactWrite } from './lifecycle-commit-p03.js';
 import {
-  RestoreSourceUnreadableError,
-  sourceFileUnreadableReason,
+  restoreFileStat,
   withPrivateReadOnlyDatabase,
   withStagedDatabaseWrite,
 } from './migrate.js';
@@ -184,12 +191,7 @@ function parseKeptRootName(fullPath: string): ParsedKeptRoot | null {
   const resolved = resolve(fullPath);
   const name = basename(resolved);
   const dir = dirname(resolved);
-  let realPath = resolved;
-  try {
-    realPath = realpathSync(resolved);
-  } catch {
-    // Caller checks existence separately when needed.
-  }
+  const realPath = realpathSync(resolved);
   if (name.endsWith(RESTORE_PREVIOUS_SUFFIX) && name.length > RESTORE_PREVIOUS_SUFFIX.length) {
     return {
       path: resolved,
@@ -214,14 +216,40 @@ function parseKeptRootName(fullPath: string): ParsedKeptRoot | null {
   return null;
 }
 
-/** Best-effort read of `server/layout.json` deployment ID; returns null if absent or unreadable. */
+// These tables carry the access records read for each owner. An SQL failure
+// cannot establish that a table is missing.
+function requireRestoreTables(tx: StorageReadTx, names: readonly string[]) {
+  const tables = new Set(
+    tx
+      .all<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table'")
+      .map((row) => row.name)
+  );
+  for (const name of names) {
+    if (!tables.has(name))
+      throw new RestoreSourceUnreadableError(`required table ${name} is missing`);
+  }
+}
+
+function inspectionMessage(site: string, cause: unknown): string {
+  const code =
+    cause instanceof Error && 'code' in cause && typeof cause.code === 'string'
+      ? `${cause.code} `
+      : '';
+  const message = cause instanceof Error ? cause.message : String(cause);
+  return `Restore failed inspecting ${site}: ${code}${message}`;
+}
+
+/** A missing or unrecognized layout does not identify a deployment. An inspection failure stops discovery. */
 function readDeploymentIdIfReadable(root: string): string | null {
   try {
-    const stat = lstatSync(root, { throwIfNoEntry: false });
-    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return null;
+    if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return null;
+    const marker = lstatSync(join(root, 'server', 'layout.json'), { throwIfNoEntry: false });
+    if (!marker?.isFile()) return null;
     return readDataRootLayoutMarker(root).deploymentId;
-  } catch {
-    return null;
+  } catch (cause) {
+    if (cause instanceof BootConfigError && cause.code === 'data_root_layout_unsupported')
+      return null;
+    throw new Error(inspectionMessage('deployment layout', cause), { cause: cause });
   }
 }
 
@@ -276,14 +304,10 @@ function findAnySiblingOfDeployment(
     .sort(compareCodeUnits);
   for (const name of entries) {
     const candidatePath = join(directory, name);
-    let realCandidate = resolve(candidatePath);
-    try {
-      realCandidate = realpathSync(candidatePath);
-    } catch {
-      continue;
-    }
+    const realCandidate = realpathSync(candidatePath);
     if (excludeRealPaths.has(realCandidate)) continue;
-    if (existsSync(join(candidatePath, DATA_ROOT_BACKUP_MANIFEST_FILE))) continue;
+    if (lstatSync(join(candidatePath, DATA_ROOT_BACKUP_MANIFEST_FILE), { throwIfNoEntry: false }))
+      continue;
     if (readDeploymentIdIfReadable(candidatePath) === deploymentId) {
       return resolve(candidatePath);
     }
@@ -339,11 +363,7 @@ export function resolveReplacesSource(input: {
     const exclude = new Set<string>();
     for (const p of [resolvedTarget, resolve(input.stagingRoot), resolve(input.backupRoot)]) {
       exclude.add(p);
-      try {
-        exclude.add(realpathSync(p));
-      } catch {
-        // Missing path needs no realpath exclusion.
-      }
+      if (lstatSync(p, { throwIfNoEntry: false })) exclude.add(realpathSync(p));
     }
     const sibling = findAnySiblingOfDeployment(targetParent, input.sourceDeploymentId, exclude);
     if (sibling) {
@@ -379,12 +399,8 @@ export function resolveReplacesSource(input: {
   }
 
   let sameAsTarget = namedResolved === resolvedTarget;
-  if (!sameAsTarget && existsSync(resolvedTarget)) {
-    try {
-      sameAsTarget = realpathSync(namedResolved) === realpathSync(resolvedTarget);
-    } catch {
-      sameAsTarget = false;
-    }
+  if (!sameAsTarget && lstatSync(resolvedTarget, { throwIfNoEntry: false })) {
+    sameAsTarget = realpathSync(namedResolved) === realpathSync(resolvedTarget);
   }
   if (sameAsTarget) {
     return {
@@ -452,27 +468,11 @@ function parseStrictJsonc(text: string): unknown {
   return parsed;
 }
 
-/** Reads a canonical text file from a replaced deployment, classifying only source-side failures. */
-async function readReplacedTextFile(path: string, subject: string): Promise<string> {
-  try {
-    return await readCanonicalTextFileAsync(path);
-  } catch (error) {
-    if (error instanceof RestoreSourceUnreadableError) throw error;
-    const reason = sourceFileUnreadableReason(error, subject);
-    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
-    if (error instanceof Error && /symlink|symbolic link|regular file/i.test(error.message)) {
-      throw new RestoreSourceUnreadableError(`${subject}: ${error.message}`, { cause: error });
-    }
-    throw error;
-  }
-}
-
-/** Returns a plain reason when an error came from invalid source config/policy schema, or null otherwise. */
-function sourceConfigValidationReason(error: unknown, subject: string): string | null {
-  if (error instanceof SyntaxError || (error instanceof Error && error.name === 'ZodError')) {
-    return `${subject}: invalid configuration or policy schema`;
-  }
-  return null;
+async function readReplacedConfig(path: string, subject: string) {
+  const stat = await restoreFileStat(path);
+  if (!stat) throw new RestoreSourceUnreadableError(`${subject}: file is missing`);
+  if (!stat.isFile()) throw new RestoreSourceUnreadableError(`${subject}: expected a regular file`);
+  return parseStrictJsonc(await readCanonicalTextFileAsync(path));
 }
 
 /** Reads and validates the replaced Server Policy together with its Core admission records. */
@@ -481,38 +481,22 @@ async function inspectReplacedServerPolicy(
   admissions: RestoreServerPolicyAdmissionsSnapshot
 ): Promise<ValidatedServerPolicy> {
   const configPath = resolveDataRootPath(replacedPath, 'config', 'server.jsonc');
-  const text = await readReplacedTextFile(configPath, 'config/server.jsonc');
-  let raw: { readonly policy?: { readonly mediation?: unknown } };
-  try {
-    raw = parseStrictJsonc(text) as { readonly policy?: { readonly mediation?: unknown } };
-    OpenKitConfigSchema.parse(raw);
-  } catch (error) {
-    if (error instanceof RestoreSourceUnreadableError) throw error;
-    const reason = sourceConfigValidationReason(error, 'config/server.jsonc');
-    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
-    throw error;
-  }
-  const rawMediation = raw.policy?.mediation;
+  const raw = await readReplacedConfig(configPath, 'config/server.jsonc');
+  if (!OpenKitConfigSchema.safeParse(raw).success)
+    throw new RestoreSourceUnreadableError(
+      'config/server.jsonc: invalid configuration or policy schema'
+    );
+  const rawMediation = (raw as { policy?: { mediation?: unknown } }).policy?.mediation;
   if (rawMediation === undefined) {
     if (admissions.policyWriteEffect === 'unknown') {
       throw new RestoreSourceUnreadableError('last Server Policy write outcome is unknown');
     }
     return { rawMediation: undefined, hasActiveStatements: false, admissions };
   }
-  let document: PolicyDocumentV1;
-  try {
-    document = validatePolicyDocument(rawMediation);
-  } catch (error) {
-    if (error instanceof RestoreSourceUnreadableError) throw error;
-    const reason = sourceConfigValidationReason(error, 'Server Policy');
-    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
-    if (error instanceof Error) {
-      throw new RestoreSourceUnreadableError(`Server Policy is invalid (${error.message})`, {
-        cause: error,
-      });
-    }
-    throw error;
-  }
+  const document = checkPolicyDocument(rawMediation);
+  if (document instanceof UnavailablePolicyFeature) throw document;
+  if (document instanceof Error)
+    throw new RestoreSourceUnreadableError('Server Policy is invalid', { cause: document });
   const hasActiveStatements = document.statements.some(
     (statement) => statement.state !== 'inactive'
   );
@@ -541,41 +525,24 @@ async function inspectReplacedWorkspacePolicy(
     'config',
     'workspace.jsonc'
   );
-  const text = await readReplacedTextFile(
+  const raw = await readReplacedConfig(
     configPath,
     `Workspace ${workspaceId} config/workspace.jsonc`
   );
-  let raw: { readonly workspace?: { readonly policy?: { readonly mediation?: unknown } } };
-  try {
-    raw = parseStrictJsonc(text) as {
-      readonly workspace?: { readonly policy?: { readonly mediation?: unknown } };
-    };
-    WorkspaceConfigSchema.parse(raw);
-  } catch (error) {
-    if (error instanceof RestoreSourceUnreadableError) throw error;
-    const reason = sourceConfigValidationReason(error, `Workspace ${workspaceId} config`);
-    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
-    throw error;
-  }
-  const rawMediation = raw.workspace?.policy?.mediation;
+  if (!WorkspaceConfigSchema.safeParse(raw).success)
+    throw new RestoreSourceUnreadableError(
+      `Workspace ${workspaceId} config: invalid configuration or policy schema`
+    );
+  const rawMediation = (raw as { workspace?: { policy?: { mediation?: unknown } } }).workspace
+    ?.policy?.mediation;
   if (rawMediation === undefined) {
     return { rawMediation: undefined, hasStatements: false };
   }
-  let document: PolicyDocumentV1;
-  try {
-    document = parseWorkspacePolicyDocument(workspaceId, rawMediation);
-  } catch (error) {
-    if (error instanceof RestoreSourceUnreadableError) throw error;
-    const reason = sourceConfigValidationReason(error, `Workspace ${workspaceId} Policy`);
-    if (reason) throw new RestoreSourceUnreadableError(reason, { cause: error });
-    if (error instanceof Error) {
-      throw new RestoreSourceUnreadableError(
-        `Workspace ${workspaceId} Policy is invalid (${error.message})`,
-        { cause: error }
-      );
-    }
-    throw error;
-  }
+  const document = checkWorkspacePolicyDocument(workspaceId, rawMediation);
+  if (document instanceof Error)
+    throw new RestoreSourceUnreadableError(`Workspace ${workspaceId} Policy is invalid`, {
+      cause: document,
+    });
   return { rawMediation, hasStatements: document.statements.length > 0 };
 }
 
@@ -768,7 +735,7 @@ export async function reconcileStagedRestoreEndings(input: {
       scratchParentDir
     );
     const stagedNanoHostPath = serverStoragePath(input.stagingRoot, 'nanohost');
-    const stagedHasNanoHost = existsSync(stagedNanoHostPath);
+    const stagedHasNanoHost = await restoreFileStat(stagedNanoHostPath);
 
     const unreadableOwners = new Map<string, string>();
     let replacedCore: ReplacedCoreInspection | null = null;
@@ -787,8 +754,18 @@ export async function reconcileStagedRestoreEndings(input: {
         replacedCore = await withPrivateReadOnlyDatabase(
           coreDbPath(replacedPath),
           (tx) => {
+            requireRestoreTables(tx, [
+              'users',
+              'account',
+              'openkit_access_tokens',
+              'server_settings',
+              'channel_account_bindings',
+              'workspace_registry',
+              'permission_decisions',
+              'audit_events',
+            ]);
             const betterAuth = readBetterAuthSnapshotForRestoreInTx(tx);
-            const accessTokens = readAccessTokenSnapshotForRestoreInTx(tx, now);
+            const accessTokens = readAccessTokenSnapshotForRestoreInTx(tx, now, 'replaced');
             const channelBindings = readChannelBindingsForRestoreInTx(tx);
             const registryRows = tx.all<WorkspaceRegistryRestoreRow>(
               `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision
@@ -816,7 +793,8 @@ export async function reconcileStagedRestoreEndings(input: {
           scratchParentDir
         );
       } catch (error) {
-        if (!(error instanceof RestoreSourceUnreadableError)) throw error;
+        if (!(error instanceof RestoreSourceUnreadableError))
+          throw new Error(inspectionMessage('replaced Core database', error), { cause: error });
         unreadableOwners.set(
           'core',
           `Core database (users, passwords, Tokens, channel pairings, Workspace ownership) could not be read (${error.reason}); backup time is ${input.backupCreatedAt}.`
@@ -830,27 +808,36 @@ export async function reconcileStagedRestoreEndings(input: {
       // 2. NanoHost database owner (when the backup has a NanoHost store)
       if (stagedHasNanoHost) {
         const replacedNanoHostPath = serverStoragePath(replacedPath, 'nanohost');
-        if (existsSync(replacedNanoHostPath)) {
-          try {
+        try {
+          if (await restoreFileStat(replacedNanoHostPath)) {
             replacedNanoHost = await withPrivateReadOnlyDatabase(
               replacedNanoHostPath,
-              (tx) => readNanoHostCredentialsForRestoreInTx(tx, now),
+              (tx) => {
+                requireRestoreTables(tx, [
+                  'nanohost_integration_identities',
+                  'nanohost_transport_tokens',
+                ]);
+                return readNanoHostCredentialsForRestoreInTx(tx, now);
+              },
               scratchParentDir
             );
-          } catch (error) {
-            if (!(error instanceof RestoreSourceUnreadableError)) throw error;
+          } else if (replacedCore && !replacedCore.hasRecordedNanoHostOwner) {
+            // Replaced deployment never enrolled a Host: empty snapshot ends all staged Host credentials.
+            replacedNanoHost = { identities: [], tokens: [], usableTokenIds: new Set() };
+          } else {
             unreadableOwners.set(
               'nanohost',
-              `NanoHost database (Host enrolments and transport Tokens) could not be read (${error.reason}); backup time is ${input.backupCreatedAt}.`
+              `NanoHost database is missing in the replaced deployment; backup time is ${input.backupCreatedAt}.`
             );
           }
-        } else if (replacedCore && !replacedCore.hasRecordedNanoHostOwner) {
-          // Replaced deployment never enrolled a Host: empty snapshot ends all staged Host credentials.
-          replacedNanoHost = { identities: [], tokens: [], usableTokenIds: new Set() };
-        } else {
+        } catch (error) {
+          if (!(error instanceof RestoreSourceUnreadableError))
+            throw new Error(inspectionMessage('replaced NanoHost database', error), {
+              cause: error,
+            });
           unreadableOwners.set(
             'nanohost',
-            `NanoHost database is missing in the replaced deployment; backup time is ${input.backupCreatedAt}.`
+            `NanoHost database (Host enrolments and transport Tokens) could not be read (${error.reason}); backup time is ${input.backupCreatedAt}.`
           );
         }
       }
@@ -863,7 +850,8 @@ export async function reconcileStagedRestoreEndings(input: {
             replacedCore.serverPolicyAdmissions
           );
         } catch (error) {
-          if (!(error instanceof RestoreSourceUnreadableError)) throw error;
+          if (!(error instanceof RestoreSourceUnreadableError))
+            throw new Error(inspectionMessage('Server Policy', error), { cause: error });
           unreadableOwners.set(
             'server-policy',
             `Server Policy (config/server.jsonc and its admitted write) could not be read or verified (${error.reason}); restrictions made after ${input.backupCreatedAt} would be lost.`
@@ -891,7 +879,8 @@ export async function reconcileStagedRestoreEndings(input: {
           const wsPolicy = await inspectReplacedWorkspacePolicy(replacedPath, wsId);
           workspacePolicies.set(wsId, wsPolicy);
         } catch (error) {
-          if (!(error instanceof RestoreSourceUnreadableError)) throw error;
+          if (!(error instanceof RestoreSourceUnreadableError))
+            throw new Error(inspectionMessage(`Workspace ${wsId} Policy`, error), { cause: error });
           unreadableOwners.set(
             `workspace-policy:${wsId}`,
             `Workspace Policy for ${wsId} (config/workspace.jsonc) could not be read (${error.reason}); restrictions made after ${input.backupCreatedAt} would be lost.`
@@ -916,23 +905,29 @@ export async function reconcileStagedRestoreEndings(input: {
           try {
             const inspectedWs = await withPrivateReadOnlyDatabase(
               replacedWsDbPath,
-              (tx) => ({
-                membership: readWorkspaceMembershipForRestoreInTx(tx, wsId),
-                confirmedSupplyDigests: inspectConfirmedEnabledSupplyDigestsInTx(
-                  tx,
-                  resourceCatalogDocumentPath(replacedPath, {
-                    kind: 'workspace',
-                    workspaceId: wsId,
-                  }),
-                  { kind: 'workspace', workspaceId: wsId }
-                ),
-              }),
+              (tx) => {
+                requireRestoreTables(tx, ['workspace_members', 'workspace_invitations']);
+                return {
+                  membership: readWorkspaceMembershipForRestoreInTx(tx, wsId),
+                  confirmedSupplyDigests: inspectConfirmedEnabledSupplyDigestsInTx(
+                    tx,
+                    resourceCatalogDocumentPath(replacedPath, {
+                      kind: 'workspace',
+                      workspaceId: wsId,
+                    }),
+                    { kind: 'workspace', workspaceId: wsId }
+                  ),
+                };
+              },
               scratchParentDir
             );
             workspaceMemberships.set(wsId, inspectedWs.membership);
             workspaceSupplyDigests.set(wsId, inspectedWs.confirmedSupplyDigests);
           } catch (error) {
-            if (!(error instanceof RestoreSourceUnreadableError)) throw error;
+            if (!(error instanceof RestoreSourceUnreadableError))
+              throw new Error(inspectionMessage(`Workspace ${wsId} database`, error), {
+                cause: error,
+              });
             unreadableOwners.set(
               `workspace:${wsId}`,
               `Workspace ${wsId} database (memberships and invitations) could not be read (${error.reason}); backup time is ${input.backupCreatedAt}.`
@@ -951,7 +946,7 @@ export async function reconcileStagedRestoreEndings(input: {
           .join('\n');
         const allSorted = [...unreadableOwners.keys()].sort(compareCodeUnits).join(',');
         throw new Error(
-          `Cannot compare access endings for ${unaccepted.length} unreadable owner(s) (backup from ${input.backupCreatedAt}):\n${details}\nTo proceed using backup access for the unreadable owner(s) (sessions and Tokens still end), re-run with --allow-backup-access-for ${allSorted}.`
+          `Cannot compare access endings for ${unaccepted.length} unreadable owner(s) (backup from ${input.backupCreatedAt}):\n${details}\nTo proceed using backup access for the unreadable owner(s) (sessions and open verification codes end, and only access Tokens proved usable in both Core databases may survive), re-run with --allow-backup-access-for ${allSorted}.`
         );
       }
     }
@@ -1129,7 +1124,7 @@ export async function reconcileStagedRestoreEndings(input: {
           wsId,
           stagedWs.active_db_generation
         );
-        if (existsSync(stagedWsDbPath)) {
+        if (await restoreFileStat(stagedWsDbPath)) {
           const wsResult = withStagedDatabaseWrite(stagedWsDbPath, 'workspace', (tx) => {
             const paused = pauseRestoredAutomations(tx, nowIso);
             const disabledWsTargets = disableCatalogToolsOnRestore({

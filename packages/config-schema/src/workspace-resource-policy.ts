@@ -82,11 +82,23 @@ export function parseWorkspacePolicyDocument(
   workspaceId: string,
   value: unknown
 ): PolicyDocumentV1 {
-  const document = WorkspacePolicyDocumentSchema.parse(value);
+  const document = checkWorkspacePolicyDocument(workspaceId, value);
+  if (document instanceof Error) throw document;
+  return document;
+}
+
+/** Returns an explicit rejection for invalid input. Unexpected validator failures propagate. */
+export function checkWorkspacePolicyDocument(
+  workspaceId: string,
+  value: unknown
+): PolicyDocumentV1 | Error {
+  const parsed = WorkspacePolicyDocumentSchema.safeParse(value);
+  if (!parsed.success) return parsed.error;
+  const document = parsed.data;
   for (const statement of document.statements) {
     const anchor = statement.lifetime.anchor;
     if (anchor.owner.kind !== 'workspace' || anchor.owner.workspaceId !== workspaceId)
-      throw new Error('Workspace Policy belongs to a different owner.');
+      return new Error('Workspace Policy belongs to a different owner.');
   }
   return document;
 }
