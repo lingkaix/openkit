@@ -5,6 +5,7 @@ Each directory here is one package of the workspace, with its own `README.md`. A
 | Package | Purpose |
 | --- | --- |
 | [`protocol`](protocol/README.md) | The records and events that Core and its clients share. |
+| [`channels`](channels/README.md) | Connections to outside programs, Channel bindings and message delivery. |
 | [`app-api-schemas`](app-api-schemas/README.md) | The requests and answers of the App API and its table of operations. |
 | [`core-client`](core-client/README.md) | The typed client of the App API, for the Web app and tests. |
 | [`config-schema`](config-schema/README.md) | The configuration files, the catalog, the package of a Worker and the Workspace export. |

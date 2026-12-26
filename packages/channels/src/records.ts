@@ -1,0 +1,167 @@
+import { z } from 'zod';
+
+const id = z.string().min(1);
+const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/u);
+const instant = z.iso.datetime();
+const owner = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('server') }),
+  z.strictObject({ kind: z.literal('workspace'), id }),
+  z.strictObject({ kind: z.literal('user'), id }),
+]);
+
+export const ConnectionSchema = z.strictObject({
+  id,
+  program: id,
+  name: id,
+  owner,
+  settings: z.record(z.string(), z.json()),
+  account: id.nullable(),
+  keyHash: digest.optional(),
+  by: id,
+  enabled: z.boolean(),
+  held: z.string().nullable(),
+});
+
+export const ChannelSchema = z.strictObject({
+  id,
+  binding: id,
+  owner: id,
+  connection: id,
+  outside: z.strictObject({ place: id, sender: id }).nullable(),
+  inside: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('inbox'), workspaces: z.array(id).min(1).nullable() }),
+    z.strictObject({ kind: z.literal('agent'), workspace: id, thread: id, target: id }),
+  ]),
+  state: z.enum(['waiting', 'open', 'paused']),
+  since: instant,
+});
+
+export const ConfigurationSchema = z
+  .strictObject({
+    version: z.literal(1),
+    set: id,
+    connections: z.array(ConnectionSchema),
+    channels: z.array(ChannelSchema),
+  })
+  .superRefine(({ connections, channels }, ctx) => {
+    const owners = new Map(connections.map((c) => [c.id, c.owner]));
+    if (
+      owners.size !== connections.length ||
+      new Set(channels.map((c) => c.id)).size !== channels.length
+    ) {
+      ctx.addIssue({ code: 'custom', message: 'Duplicate Channel or connection identity' });
+    }
+    const places = new Set<string>();
+    for (const channel of channels) {
+      const { connection, inside, outside, state } = channel;
+      const source = owners.get(connection);
+      if (
+        !source ||
+        (source.kind === 'user' && channel.owner !== source.id) ||
+        (source.kind === 'workspace' &&
+          (inside.kind === 'agent'
+            ? inside.workspace !== source.id
+            : inside.workspaces?.length !== 1 || inside.workspaces[0] !== source.id))
+      ) {
+        ctx.addIssue({ code: 'custom', message: 'Channel outside connection ownership' });
+      }
+      if (state !== 'waiting' && !outside) {
+        ctx.addIssue({ code: 'custom', message: 'Channel has no confirmed outside end' });
+      }
+      if (state !== 'open' || inside.kind !== 'agent' || !outside) continue;
+      const place = JSON.stringify([connection, outside.place]);
+      if (places.has(place))
+        ctx.addIssue({ code: 'custom', message: 'Ambiguous Channel destination' });
+      places.add(place);
+    }
+  });
+
+export type Configuration = z.infer<typeof ConfigurationSchema>;
+export type Connection = z.infer<typeof ConnectionSchema>;
+export type Channel = z.infer<typeof ChannelSchema>;
+
+export const HistoryHeaderSchema = z.strictObject({
+  version: z.literal(1),
+  set: id,
+  workAfter: instant.nullable(),
+});
+
+const session = z.uuid();
+const number = z.int().positive();
+const at = instant;
+const incoming = z.string().regex(/^[^/]+\/sha256:[a-f0-9]{64}$/u);
+const out = z.string().refine((value) => {
+  const [origin, attempt, extra] = value.split('/');
+  return (
+    extra === undefined &&
+    session.safeParse(origin).success &&
+    number.safeParse(Number(attempt)).success &&
+    String(Number(attempt)) === attempt
+  );
+});
+const channel = id;
+const binding = id;
+
+// No request text, platform message ID, raw account, key or display diagnostic belongs here.
+export const HistoryEntrySchema = z.union([
+  z.strictObject({
+    session,
+    connection: id,
+    replaces: session.nullable(),
+    digest,
+    agreed: z.strictObject({
+      protocolVersion: z.literal(1),
+      input: z.boolean(),
+      textLimit: z.int().min(160).max(4000),
+    }),
+    at,
+  }),
+  z.strictObject({
+    session,
+    report: number,
+    digest,
+    state: z.enum(['ready', 'problem', 'stopped']),
+    at,
+  }),
+  z.strictObject({ session, ended: z.literal(true), at }),
+  z.strictObject({
+    in: incoming,
+    digest,
+    do: z.literal('work'),
+    channel,
+    binding,
+    generation: z.int().nonnegative(),
+    request: id,
+    state: z.literal('arrived'),
+    at,
+  }),
+  z.strictObject({
+    in: incoming,
+    digest,
+    do: z.enum(['link', 'fixed']),
+    state: z.literal('arrived'),
+    at,
+  }),
+  z.strictObject({
+    in: incoming,
+    digest,
+    do: z.literal('work'),
+    state: z.enum(['started', 'refused', 'unknown']),
+    at,
+  }),
+  z.strictObject({ in: incoming, state: z.literal('started'), answer: id, at }),
+  z.strictObject({ in: incoming, state: z.enum(['refused', 'unknown']), at }),
+  z.strictObject({
+    out,
+    for: id,
+    channel: channel.nullable(),
+    binding: binding.nullable(),
+    state: z.literal('sending'),
+    at,
+  }),
+  z.strictObject({ out, state: z.enum(['sent', 'not-sent', 'refused', 'unknown']), digest, at }),
+  z.strictObject({ out, state: z.enum(['withheld', 'unknown', 'not-sent']), at }),
+]);
+
+export type HistoryEntry = z.infer<typeof HistoryEntrySchema>;
+export type HistoryHeader = z.infer<typeof HistoryHeaderSchema>;
