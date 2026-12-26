@@ -61,7 +61,11 @@ it('bounds readiness write under one 15 s deadline and returns 503 with lost pub
   const nativeStorage: AdmittedNanoHostTransportStorage = {
     publicationBarrier,
     v2: {
-      readNanoHostSnapshot: async (_query, _params, deadline) => {
+      readNanoHostSnapshot: async (
+        _query: unknown,
+        _params: unknown,
+        deadline: AbsoluteMonotonicDeadline
+      ) => {
         observedDeadlines.push(deadline);
         return { state: 'value', value: { kind: 'ready' } };
       },

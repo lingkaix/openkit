@@ -97,7 +97,7 @@ describe('the storage of a Worker', () => {
     const work = people.map((name) => everybody[name]);
     const opened = await storageOf(work);
     const { core, host } = opened;
-    await planInVain(opened, work[0], planned);
+    await planInVain(opened, work[0]!, planned);
 
     const [storage, ...others] = await seenBy(core, administrator);
     expect(others).toEqual([]);

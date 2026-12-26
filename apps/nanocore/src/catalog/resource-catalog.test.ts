@@ -308,7 +308,7 @@ describe('workspace resource catalog', () => {
         dataRoot,
         expectedRevision: loadWorkspaceResourceCatalog(dataRoot, targetWorkspaceId).revision,
         install: true,
-        memberIds,
+        ...(memberIds !== undefined ? { memberIds } : {}),
         pluginId,
         producer,
         treeRoot,

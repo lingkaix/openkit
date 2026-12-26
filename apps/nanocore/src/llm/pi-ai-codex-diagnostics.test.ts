@@ -29,7 +29,6 @@ function providerConfig(model: string): ResolvedLLMProviderConfig {
   return {
     adapterId: 'openai-codex',
     apiKey: syntheticAuth,
-    backend: 'pi-ai',
     baseUrl: null,
     displayName: 'Fixture',
     gatewayCapabilities: { chatCompletions: 'bridged', responses: 'native' },
@@ -47,7 +46,7 @@ function stockFixture() {
   const model = models
     .getModels()
     .find(
-      (entry) =>
+      (entry): entry is Model<'openai-codex-responses'> =>
         entry.api === 'openai-codex-responses' && entry.contextWindow - entry.maxTokens > 8192
     );
   if (!model) throw new Error('The stock Codex fixture requires an admitted model.');
@@ -185,6 +184,7 @@ describe('stock Codex HTTP rejection diagnostics', () => {
         id: 'fixture-logical',
         displayName: 'Fixture',
         capabilities: [],
+        contextManagement: { type: 'compaction', compactThreshold: 120_000 },
         modelFamilyId: null,
         routing: { strategy: 'order' },
         routes: ['primary', 'backup'].map((id) => ({
@@ -311,6 +311,7 @@ describe('stock xAI HTTP rejection diagnostics', () => {
         id: 'fixture-logical',
         displayName: 'Fixture',
         capabilities: [],
+        contextManagement: { type: 'compaction', compactThreshold: 120_000 },
         modelFamilyId: null,
         routing: { strategy: 'order' },
         routes: ['primary', 'backup'].map((id) => ({

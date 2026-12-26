@@ -302,7 +302,7 @@ describe('authored configuration tolerance', () => {
         'futureRoleHint',
         'internalRoles',
       ],
-    ]) {
+    ] as const) {
       const warning = snapshot.diagnostics.find(
         (diagnostic) => diagnostic.source === source && diagnostic.message.includes(key)
       );
@@ -341,7 +341,7 @@ describe('authored configuration tolerance', () => {
     for (const [key, location] of [
       ['reviewBatch', '$'],
       ['reviewNote', 'sources'],
-    ]) {
+    ] as const) {
       const warning = snapshot.diagnostics.find((diagnostic) => diagnostic.message.includes(key));
       expect(warning).toMatchObject({
         severity: 'warning',

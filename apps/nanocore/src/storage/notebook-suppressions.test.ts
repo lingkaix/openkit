@@ -588,7 +588,9 @@ describe('notebook-suppressions single gateway', () => {
 
     const rows = await attention({ workspaceId: fixture.workspaceId, context: ctx });
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.actions).toEqual([{ kind: 'reject_knowledge', label: 'Reject' }]);
+    expect(rows[0]!.actions).toEqual([
+      { kind: 'reject_knowledge', label: 'Reject', method: 'POST' },
+    ]);
     const serialized = JSON.stringify(rows[0]);
     expect(serialized).not.toContain('Secret Policy');
     expect(serialized).not.toContain('Secret rationale');

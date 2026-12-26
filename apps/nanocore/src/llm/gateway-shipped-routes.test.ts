@@ -596,6 +596,9 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
     dataRoot: fixture.dataRoot,
     mode: 'local',
     releaseIdentity: { releaseTag: null, sourceCommit: null },
+    securityPosturePorts: () => {
+      throw new Error('Unexpected posture read in diagnostics.app');
+    },
     runtimeConfig: () => connectedSnapshot,
     runtimeConfigManager: {
       status: () => ({

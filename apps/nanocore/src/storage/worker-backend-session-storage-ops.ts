@@ -234,7 +234,9 @@ export function isBusyRefusalAttemptRow(row: {
   return (
     row.phase === 'closed' &&
     row.disposition === 'not_accepted' &&
-    (row.terminalCause === 'busy' || row.terminalCause === 'backend-busy') &&
+    (row.terminalCause === 'busy' ||
+      row.terminalCause === 'backend-busy' ||
+      row.terminalCause === 'placement-refused-pre-t1') &&
     row.operationId === null
   );
 }

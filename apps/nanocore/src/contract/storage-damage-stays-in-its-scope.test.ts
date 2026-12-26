@@ -51,7 +51,7 @@ afterAll(async () => {
 
 /** The databases of a stopped deployment under one part of its Data Root. */
 async function databases(dataRoot: string, part: string): Promise<string[]> {
-  const found = [];
+  const found: string[] = [];
   for (const entry of await readdir(join(dataRoot, part), {
     recursive: true,
     withFileTypes: true,

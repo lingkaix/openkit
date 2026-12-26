@@ -463,7 +463,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     expect(unmasked.lifted.map((u) => u.pageId)).toEqual(['secret']);
   });
 
-  it('masks backup-history pages absent from live when live mask records are damaged, writes one Audit event, and writes zero when none are masked', async () => {
+  it('masks backup-history pages absent from live when live mask records are damaged and writes one Audit event', async () => {
     const fx = await openWorkspaceFixture();
     const { dataRoot, workspaceId, ctx, knowledgeOps, maskWithConfirm } = fx;
 
@@ -636,9 +636,9 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     const afterUnmask = await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
     const readBack = afterUnmask.pages.find((item) => item.path === 'masked-after.md');
     expect(readBack?.content).toContain('Masked after backup eta');
+  });
 
-    // Second damaged-list restore where live notebook already shows every page of the backup:
-    // masks 0 pages and writes ZERO knowledge.notebook.mask Audit events.
+  it('writes zero mask Audit events when live mask records are damaged and live notebook already shows every backup page', async () => {
     const fxEmpty = await openWorkspaceFixture();
     const init2 = await fxEmpty.knowledgeOps['knowledge.notebook.list'](
       { workspaceId: fxEmpty.workspaceId },

@@ -125,7 +125,7 @@ function openaiCompletionsProvider() {
   return createProvider({
     id: stock.id,
     name: stock.name,
-    baseUrl: stock.baseUrl,
+    ...(stock.baseUrl !== undefined ? { baseUrl: stock.baseUrl } : {}),
     auth: stock.auth,
     models: [{ ...model, api: 'openai-completions' }],
     api: openAICompletionsApi(),
@@ -249,22 +249,20 @@ async function send(
         }),
   };
   // The branch-specific input shape is deliberately constructed above.
+  const transport = onProviderHandoff ? { onProviderHandoff } : {};
   const result =
     path.endpoint === 'chat'
       ? path.stream
-        ? await f.client.createChatCompletionStream(f.config, request as never, undefined, {
-            onProviderHandoff,
-          })
-        : await f.client.createChatCompletion(f.config, request as never, undefined, {
-            onProviderHandoff,
-          })
+        ? await f.client.createChatCompletionStream(
+            f.config,
+            request as never,
+            undefined,
+            transport
+          )
+        : await f.client.createChatCompletion(f.config, request as never, undefined, transport)
       : path.stream
-        ? await f.client.createResponsesStream(f.config, request as never, undefined, {
-            onProviderHandoff,
-          })
-        : await f.client.createResponses(f.config, request as never, undefined, {
-            onProviderHandoff,
-          });
+        ? await f.client.createResponsesStream(f.config, request as never, undefined, transport)
+        : await f.client.createResponses(f.config, request as never, undefined, transport);
   expect(
     result instanceof ReadableStream ? await new Response(result).text() : JSON.stringify(result)
   ).toContain('ok');

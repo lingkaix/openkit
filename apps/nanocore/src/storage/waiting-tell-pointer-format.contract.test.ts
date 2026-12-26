@@ -1,0 +1,396 @@
+// openkit-test-platform: posix
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { prepareAuditEvent, readTellEvents, recordWorkspaceAuditEvent } from '../audit-events.js';
+import { notebookAuditEventId } from '../knowledge/knowledge-records.js';
+import { KnowledgeNotebook } from '../knowledge/notebook.js';
+import { readHeadOffMain } from '../knowledge/workspace-knowledge-service.js';
+import { workspaceNotebookStorageOperations } from '../storage-operations/knowledge.js';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
+import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import {
+  type ModelProvider,
+  type ModelRequest,
+  startModelProvider,
+  toolNames,
+  useModelProvider,
+} from '../test-support/model-provider-stub.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { workspaceTarget } from './workspace-target.js';
+
+// biome-ignore lint/suspicious/noExplicitAny: Model requests are read by documented keys.
+type Any = any;
+
+let core: Core;
+let provider: ModelProvider;
+let team: Awaited<ReturnType<typeof seedTeam>>;
+
+const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+
+const maintenanceTaskOf = (request: ModelRequest): Any | null => {
+  const texts = (request.body?.messages ?? []).flatMap((entry: Any) =>
+    typeof entry.content === 'string'
+      ? [entry.content]
+      : Array.isArray(entry.content)
+        ? entry.content.map((part: Any) => part.text ?? '')
+        : []
+  );
+  const raw = texts.find((text: string) => text.startsWith('{"task":"maintenance"'));
+  return raw ? JSON.parse(raw) : null;
+};
+
+beforeAll(async () => {
+  team = await seedTeam();
+  provider = await startModelProvider();
+  await useModelProvider(team.dataRoot, provider);
+  await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
+  core = await start();
+});
+
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+it('reads a literal stored waiting-tell Source pointer (captureChannel knowledge.tell + JSON reference list body) and delivers its reference to maintenance while keeping edited non-JSON bodies safe', async () => {
+  const { workspaceId, owner } = team;
+
+  // Register one ordinary Source (`captureChannel: knowledge.source.register`) that MUST NOT be
+  // treated as a waiting tell, and establish the Workspace maintenance Thread.
+  const refSource = ok(
+    await core.call(
+      'knowledge.source.register',
+      {
+        workspaceId,
+        kind: 'document',
+        title: 'Referenced baseline spec',
+        content: 'Baseline reference document text.',
+      },
+      owner.session
+    )
+  ).source as { id: string; contentDigest: string };
+  const expectedRef = `source:${refSource.id}@${refSource.contentDigest}`;
+
+  // Run one initial maintenance pass so the Workspace maintenance Thread exists.
+  provider.answer = (request) => {
+    if (toolNames(request).includes('knowledge_notebook_update')) {
+      return {
+        toolCalls: [
+          { name: 'knowledge_notebook_update', arguments: { summary: 'No-op baseline.' } },
+        ],
+      };
+    }
+    return { text: 'Done.' };
+  };
+  const { threadId: maintenanceThreadId } = ok(
+    await core.call(
+      'knowledge.maintain',
+      { workspaceId, instruction: 'Initialize maintenance thread.' },
+      owner.session
+    )
+  ) as { threadId: string };
+
+  // Stop Core and write THREE literal OKF 0.3 Source pointer files directly (NOT produced by
+  // serializeSourcePointer): one local tell with captureChannel knowledge.tell and a JSON
+  // reference array body, one local tell whose body was edited to non-JSON prose, and one
+  // imported-shape pointer with captureChannel knowledge.tell and originatingThreadId: null
+  // (which MUST stay ordinary material and never wait or fail waitingTells without Audit).
+  await core.stop();
+  const waitingTellId = allocateEntityId('ks');
+  const editedTellId = allocateEntityId('ks');
+  const importedTellId = allocateEntityId('ks');
+  const waitingText = 'Literal stored waiting tell text.';
+  const editedText = 'Literal stored tell text after body edit.';
+  const importedText = 'Literal imported pointer text with no local thread.';
+  try {
+    const ownerScope = { kind: 'workspace' as const, workspaceId };
+    const [registerAudit] = await readTellEvents(team.dataRoot, ownerScope, [refSource.id]);
+    expect(registerAudit?.authentication?.credentialKind).toBe('session');
+    expect(typeof registerAudit?.authentication?.credentialId).toBe('string');
+    const { head } = await readHeadOffMain(team.dataRoot, workspaceId, CORE_CALLER);
+    expect(head).not.toBeNull();
+    const knowledgeBaseId = head!.knowledgeBaseId;
+    const baseRevision = head!.notebookCommit;
+    const workspaceRoot = join(team.dataRoot, 'workspaces', workspaceId);
+    const rawRoot = join(workspaceRoot, 'knowledge', 'raw');
+
+    const writeRaw = async (sourceId: string, body: string) => {
+      const relPath = `sources/${sourceId}/original`;
+      const fullPath = join(rawRoot, relPath);
+      await mkdir(join(rawRoot, 'sources', sourceId), { recursive: true });
+      await writeFile(fullPath, body, 'utf8');
+      const digest = `sha256:${createHash('sha256').update(body, 'utf8').digest('hex')}`;
+      return { relPath, byteLength: Buffer.byteLength(body, 'utf8'), digest };
+    };
+    const waitingRaw = await writeRaw(waitingTellId, waitingText);
+    const editedRaw = await writeRaw(editedTellId, editedText);
+    const importedRaw = await writeRaw(importedTellId, importedText);
+
+    const literalPointer = (
+      title: string,
+      capturedAt: string,
+      raw: { relPath: string; byteLength: number; digest: string },
+      originatingThreadId: string | null,
+      markdownBody: string
+    ) => `---
+type: SourceSummary
+title: ${title}
+status: stable
+sources: []
+generated:
+  by: process:openkit
+  at: "${capturedAt}"
+x-openkit-schema-version: openkit-scope-knowledge-schema-v2
+x-openkit-scope:
+  kind: workspace
+  workspaceId: "${workspaceId}"
+x-openkit-required-features:
+  - openkit.knowledge-owner-scope.v1
+  - openkit.knowledge-git-notebook.v1
+x-openkit-review-state: user-authored
+x-openkit-sensitivity: internal
+x-openkit-freshness: unknown
+x-openkit-source:
+  contentRef:
+    knowledgeBaseId: "${knowledgeBaseId}"
+    contentDigest: "${raw.digest}"
+    range: null
+    availability: available
+    locator:
+      ownerScope:
+        kind: workspace
+        workspaceId: "${workspaceId}"
+      mount: managed
+      path: "${raw.relPath}"
+  byteLength: ${raw.byteLength}
+  mediaType: text/plain
+  sourceKind: document
+  uri: null
+  capturedAt: "${capturedAt}"
+  captureChannel: knowledge.tell
+  originatingThreadId: ${originatingThreadId ? `"${originatingThreadId}"` : 'null'}
+  originatingTurnId: null
+  originatingFileId: null
+---
+${markdownBody}
+`;
+
+    const waitingPointerText = literalPointer(
+      'Literal waiting tell',
+      '2026-12-26T00:01:00.000Z',
+      waitingRaw,
+      maintenanceThreadId,
+      `["${expectedRef}"]`
+    );
+    const editedPointerText = literalPointer(
+      'Literal edited tell',
+      '2026-12-26T00:02:00.000Z',
+      editedRaw,
+      maintenanceThreadId,
+      'Human note replacing the JSON list.'
+    );
+    const importedPointerText = literalPointer(
+      'Literal imported pointer',
+      '2026-12-26T00:03:00.000Z',
+      importedRaw,
+      null,
+      `["${expectedRef}"]`
+    );
+
+    const notebook = new KnowledgeNotebook({
+      repositoryPath: join(workspaceRoot, 'knowledge', 'notebook.git'),
+      selectedRevision: baseRevision,
+    });
+    const reqId = randomUUID();
+    const actor = { kind: 'user' as const, id: owner.userId };
+    const authority = {
+      kind: 'direct' as const,
+      instructionReference: `knowledge.source.register:${reqId}`,
+    };
+    const semanticInput = { workspaceId, sourceId: waitingTellId };
+    const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
+    const candidateRevision = await notebook.prepareSourcePointersAsync({
+      baseRevision,
+      changes: {
+        [waitingTellId]: waitingPointerText,
+        [editedTellId]: editedPointerText,
+        [importedTellId]: importedPointerText,
+      },
+      metadata: {
+        summary: 'Seed literal waiting-tell pointers',
+        changeRequest: { requestId: reqId, inputDigest },
+        producer: actor,
+        authority,
+        sourceReferences: [],
+        externallyInfluenced: false,
+      },
+    });
+    const nextHead = { ...head!, notebookCommit: candidateRevision };
+    const evidence = {
+      ownerScope,
+      requestId: reqId,
+      inputDigest,
+      baseRevision,
+      candidateRevision,
+      producer: actor,
+      authority,
+      sourceReferences: [],
+    };
+    const resource = `knowledge-source:${waitingTellId}`;
+    const audits = (['knowledge.notebook.admit', 'knowledge.source.register'] as const).map(
+      (action) =>
+        prepareAuditEvent({
+          auditEventId: notebookAuditEventId({
+            ownerScope,
+            action,
+            resource,
+            actor,
+            requestId: reqId,
+          }),
+          workspaceId,
+          requestId: reqId,
+          actor,
+          authentication: registerAudit!.authentication,
+          category: 'knowledge',
+          action,
+          resource,
+          outcome: 'succeeded',
+          summary: 'Seeded literal waiting tell source.',
+          notebookAdmission: evidence,
+        })
+    );
+    const target = await workspaceTarget(team.dataRoot, workspaceId, { access: 'write' });
+    await getCoreStorageClient(team.dataRoot).write(
+      target,
+      workspaceNotebookStorageOperations.ops.publish,
+      {
+        workspaceId,
+        caller: CORE_CALLER,
+        requestId: reqId,
+        actor,
+        commandName: 'knowledge.source.register',
+        responseKind: 'knowledge_source',
+        responseId: waitingTellId,
+        sourceId: waitingTellId,
+        committedRevision: candidateRevision,
+        authority,
+        originatingThreadId: null,
+        originatingTurnId: null,
+        expectedHead: head!,
+        nextHead,
+        semanticInput,
+        audits,
+      }
+    );
+    await notebook.syncPublishedRefAsync(candidateRevision);
+    await recordWorkspaceAuditEvent(team.dataRoot, {
+      workspaceId,
+      actor,
+      authentication: registerAudit!.authentication,
+      action: 'knowledge.source.register',
+      resource: `knowledge-source:${editedTellId}`,
+      outcome: 'succeeded',
+      summary: 'Seeded literal edited-body tell source.',
+    });
+  } finally {
+    await shutdownAllCoreStorageClients();
+    core = await start();
+  }
+
+  // Trigger a maintenance pass; upon completion, followTells MUST discover both literal
+  // captureChannel=knowledge.tell pointers (never refSource with knowledge.source.register) and
+  // pass waitingTellId's JSON reference list plus both verified raw texts to the Knowledge Manager.
+  const observedTasks: Any[] = [];
+  let resolveFollowUp!: () => void;
+  const followUpSeen = new Promise<void>((resolve) => {
+    resolveFollowUp = resolve;
+  });
+
+  provider.answer = (request) => {
+    const task = maintenanceTaskOf(request);
+    if (task) {
+      observedTasks.push(task);
+      if (task.information) resolveFollowUp();
+    }
+    return {
+      toolCalls: [
+        {
+          name: 'knowledge_notebook_update',
+          arguments: { summary: 'Acknowledged waiting tells.' },
+        },
+      ],
+    };
+  };
+
+  ok(
+    await core.call(
+      'knowledge.maintain',
+      { workspaceId, instruction: 'Trigger follow-up of literal tells.' },
+      owner.session
+    )
+  );
+  await Promise.race([
+    followUpSeen,
+    new Promise<never>((_, reject) =>
+      setTimeout(
+        () => reject(new Error('Timed out waiting for follow-up maintenance run.')),
+        15_000
+      )
+    ),
+  ]);
+
+  const followTask = observedTasks.find((task) => task.information !== undefined);
+  expect(followTask).toBeDefined();
+  const entries = Array.isArray(followTask.information)
+    ? (followTask.information as Array<{
+        reference: string;
+        content: string;
+        references: string[];
+      }>)
+    : ([followTask.information] as Array<{
+        reference: string;
+        content: string;
+        references: string[];
+      }>);
+
+  // Ordinary captureChannel=knowledge.source.register Source and imported-shape pointer without
+  // originatingThreadId MUST NOT appear in waiting tells.
+  expect(entries.some((entry) => entry.reference.startsWith(`source:${refSource.id}@`))).toBe(
+    false
+  );
+  expect(entries.some((entry) => entry.reference.startsWith(`source:${importedTellId}@`))).toBe(
+    false
+  );
+
+  // Literal waiting-tell pointer delivers both verified raw text and its JSON-list reference.
+  const waitingEntry = entries.find((entry) =>
+    entry.reference.startsWith(`source:${waitingTellId}@`)
+  );
+  expect(waitingEntry).toMatchObject({
+    content: waitingText,
+    references: [expectedRef],
+  });
+  expect(followTask.sources).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        sourceId: refSource.id,
+        reference: expectedRef,
+        isAvailable: true,
+      }),
+    ])
+  );
+
+  // Edited non-JSON pointer body loses references without losing the verified raw Source text.
+  const editedEntry = entries.find((entry) =>
+    entry.reference.startsWith(`source:${editedTellId}@`)
+  );
+  expect(editedEntry).toMatchObject({
+    content: editedText,
+    references: [],
+  });
+});

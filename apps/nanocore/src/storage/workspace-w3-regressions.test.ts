@@ -95,7 +95,7 @@ import {
   workspaceRestoreSlotDir,
 } from './fs-layout.js';
 import { runLifecycleTransition } from './lifecycle-commit-p03.js';
-import { applyScopedMigrations } from './migrate.js';
+import { applyMigrations } from './migrate.js';
 import { CORE_CALLER, type UserStorageCaller } from './storage-caller.js';
 import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 import {
@@ -115,7 +115,7 @@ function createTestRoot(): {
   tempRoots.push(dataRoot, `${dataRoot}.backups`);
   ensureLayout(dataRoot);
   const core = openCoreDb(dataRoot);
-  applyScopedMigrations({ scope: 'core', sqlite: core.sqlite, dataRoot });
+  applyMigrations(core);
   core.sqlite.close();
 
   const seedUser = (userId: string, email: string) => {
@@ -146,13 +146,19 @@ function makeUserCaller(
   };
 }
 
-function makeAdmittedContext(userId: string, isAdmin = false): AdmittedOperationContext {
+function makeAdmittedContext(
+  userId: string,
+  isAdmin = false
+): Extract<AdmittedOperationContext, { kind: 'public' }> {
   return {
     kind: 'public',
     delivery: 'human',
+    modelRole: null,
+    actor: { kind: 'local', userId },
     actorRef: { kind: 'user', id: userId },
     caller: makeUserCaller(userId, { isDeploymentAdministrator: isAdmin }),
-  } as AdmittedOperationContext;
+    scope: { kind: 'server' },
+  };
 }
 
 function insertLegalHold(dataRoot: string, workspaceId: string, generation = 1): void {
@@ -250,7 +256,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     );
     const prepareSpy = vi.spyOn(Database.prototype, 'prepare');
     try {
-      const drBackup = await dataRootOps['backup.create']({});
+      const drBackup = await dataRootOps['backup.create']();
       expect(prepareSpy.mock.calls.length).toBe(0);
       await dataRootOps['backup.verify'](
         { backupId: drBackup.backupId },
@@ -1083,41 +1089,38 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         sandboxId: 'sbx_1',
         ...member,
       };
-      store.write(
-        (tx) => {
-          runLifecycleTransition(tx, {
-            object: 'SandboxParticipant',
-            ownerModule: 'Execution',
-            edgeId: 'J1',
-            subjectKey,
-            expectedVersion: 1,
-            originalKey: 'close:part_1',
-            committedAt: new Date().toISOString(),
-            evidence: { kind: 'participant-close', ...member, closeRef: 'retire:part_1' },
-            decide: () => ({ authorized: true, patch: { harnessSequence: 2 } }),
-          });
-          runLifecycleTransition(tx, {
-            object: 'SandboxParticipant',
-            ownerModule: 'Execution',
-            edgeId: 'J2',
-            subjectKey,
-            expectedVersion: 2,
-            originalKey: 'disposed:part_1',
-            committedAt: new Date().toISOString(),
-            evidence: {
-              kind: 'participant-dispose',
-              ...member,
-              workspaceCleanupVerified: true,
-              proof: { kind: 'whole-cover', hostFenced: true },
-            },
-            decide: () => ({
-              authorized: true,
-              patch: { harnessSequence: 3, turnOccupied: false },
-            }),
-          });
-        },
-        { scope: 'nanohost', ownerModule: 'Execution', allowedObjects: ['SandboxParticipant'] }
-      );
+      store.write((tx) => {
+        runLifecycleTransition(tx, {
+          object: 'SandboxParticipant',
+          ownerModule: 'Execution',
+          edgeId: 'J1',
+          subjectKey,
+          expectedVersion: 1,
+          originalKey: 'close:part_1',
+          committedAt: new Date().toISOString(),
+          evidence: { kind: 'participant-close', ...member, closeRef: 'retire:part_1' },
+          decide: () => ({ authorized: true, patch: { harnessSequence: 2 } }),
+        });
+        runLifecycleTransition(tx, {
+          object: 'SandboxParticipant',
+          ownerModule: 'Execution',
+          edgeId: 'J2',
+          subjectKey,
+          expectedVersion: 2,
+          originalKey: 'disposed:part_1',
+          committedAt: new Date().toISOString(),
+          evidence: {
+            kind: 'participant-dispose',
+            ...member,
+            workspaceCleanupVerified: true,
+            proof: { kind: 'whole-cover', hostFenced: true },
+          },
+          decide: () => ({
+            authorized: true,
+            patch: { harnessSequence: 3, turnOccupied: false },
+          }),
+        });
+      });
       await expect(
         archiveWorkspaceOffMain(dataRoot, {
           modelRole: null,
@@ -1126,25 +1129,23 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           workspaceId: hostedWs.id,
         })
       ).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
-      store.write(
-        (tx) =>
-          runLifecycleTransition(tx, {
-            object: 'Sandbox',
-            ownerModule: 'Execution',
-            edgeId: 'S13',
-            subjectKey: { sandboxRuntimeId: 'inc_1' },
-            expectedVersion: 1,
-            originalKey: 'stopped:inc_1',
-            committedAt: new Date().toISOString(),
-            evidence: {
-              kind: 'sandbox-lost-stopped',
-              sandboxRuntimeId: 'inc_1',
-              workspaceCleanupVerified: true,
-              proof: { kind: 'host-fenced' },
-            },
-            decide: () => ({ authorized: true, patch: { updatedAt: new Date().toISOString() } }),
-          }),
-        { scope: 'nanohost', ownerModule: 'Execution', allowedObjects: ['Sandbox'] }
+      store.write((tx) =>
+        runLifecycleTransition(tx, {
+          object: 'Sandbox',
+          ownerModule: 'Execution',
+          edgeId: 'S13',
+          subjectKey: { sandboxRuntimeId: 'inc_1' },
+          expectedVersion: 1,
+          originalKey: 'stopped:inc_1',
+          committedAt: new Date().toISOString(),
+          evidence: {
+            kind: 'sandbox-lost-stopped',
+            sandboxRuntimeId: 'inc_1',
+            workspaceCleanupVerified: true,
+            proof: { kind: 'host-fenced' },
+          },
+          decide: () => ({ authorized: true, patch: { updatedAt: new Date().toISOString() } }),
+        })
       );
     } finally {
       hostClear.close();
@@ -1669,7 +1670,9 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: restoreReqId,
       acknowledgeLostSafety: true,
       fileAdmission,
-      reloadRecoveredWorkspace: (id) => reloaded.push(id),
+      reloadRecoveredWorkspace: (id) => {
+        reloaded.push(id);
+      },
     });
     expect(restored.disposition).toBe('restored');
     expect(reloaded).toEqual([workspaceId]);
@@ -1984,7 +1987,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         const res = await origWrite(target, op, payload, opts);
         if (op.op === workspaceStorageOperations.ops.restoreActivateCommit.op && !droppedOnce) {
           droppedOnce = true;
-          throw new ControlStoreWorkerError('worker-stopped', 'unknown');
+          throw new ControlStoreWorkerError('commit-unknown', 'unknown');
         }
         return res;
       });
@@ -2727,7 +2730,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
         ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
     ).toBe(false);
-    await configManager.reload('apply');
+    await configManager.reload({ dryRun: false, mode: 'safe' });
     expect(
       configManager
         .current()
@@ -2767,11 +2770,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
             schemaPolicy: echoBinding.schemaPolicy,
             timeoutMs: echoBinding.timeoutMs,
           },
-          {
-            ...makeAdmittedContext(adminId, true),
-            actor: { kind: 'local', userId: adminId, role: 'admin' },
-            scope: { kind: 'workspace', workspaceId: ws.id },
-          } as AdmittedOperationContext
+          makeAdmittedContext(adminId, true)
         )
     );
     const reauthorizedCatalog = readWorkspaceResourceCatalog(dataRoot, ws.id);
@@ -2898,7 +2897,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         const res = await origWrite(target, op, payload, opts);
         if (op.op === workspaceStorageOperations.ops.restoreStartCommit.op && !droppedW7) {
           droppedW7 = true;
-          throw new ControlStoreWorkerError('worker-stopped', 'unknown');
+          throw new ControlStoreWorkerError('commit-unknown', 'unknown');
         }
         return res;
       });
@@ -3449,13 +3448,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       dataRoot,
       reviewRequiredPageIds: () => [],
     });
-    const kbContext: AdmittedOperationContext = {
-      kind: 'user',
-      caller: admin,
-      actorRef: { kind: 'user', id: adminId },
-      requestId: randomUUID(),
-      signal: undefined,
-    };
+    const kbContext = makeAdmittedContext(adminId, true);
     await kbOps['knowledge.source.register'](
       {
         workspaceId: ws.id,

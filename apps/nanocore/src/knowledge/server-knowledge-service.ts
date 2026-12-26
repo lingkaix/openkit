@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import type { ReadKnowledgeProposalResponse } from '@openkit/app-api-schemas';
+import type { HumanAttentionRow, ReadKnowledgeProposalResponse } from '@openkit/app-api-schemas';
 import {
   allocateEntityId,
   compareCodeUnits,
@@ -8,6 +8,7 @@ import {
   type KnowledgeNotebookAdmission,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { prepareAuditEvent } from '../audit-events.js';
 import { findDefaultKnowledgeBaseIdAsync } from '../config/knowledge-base.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -77,6 +78,11 @@ import {
   createDefaultScopeKnowledgeSchemaText,
   parseScopeKnowledgeSchema,
 } from './okf.js';
+import type { SourceRegistrationContext } from './pending-tells.js';
+import {
+  buildProposalAttentionRows,
+  isExternalNotebookStoreDamaged,
+} from './proposal-attention.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
 import {
   decodeSourcePointer,
@@ -283,7 +289,7 @@ async function openLoadedHead(dataRoot: string, head: NotebookHeadRecord): Promi
 }
 
 /** Loads an existing server notebook without creating the store; returns null when never used. */
-async function loadReadOnly(scope: ServerKnowledgeScope): Promise<LoadedNotebook | null> {
+export async function loadReadOnly(scope: ServerKnowledgeScope): Promise<LoadedNotebook | null> {
   const row = await readRow(scope);
   if (!row.head) {
     if (row.hasPriorAdmissionAudit) throw new NotebookError('recovery_required');
@@ -453,6 +459,7 @@ async function publish(
       requestId,
       actor: producer,
       ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+      ...(context.authentication ? { authentication: context.authentication } : {}),
       category: 'knowledge',
       action,
       resource,
@@ -463,6 +470,7 @@ async function publish(
         : 'Server Knowledge notebook revision published.',
     })
   );
+  if (commandName === 'knowledge.notebook.maintain') await context.recheckAdmission?.();
   const committed = await client.write(
     target,
     ops.publish,
@@ -492,8 +500,9 @@ async function publish(
 export async function keepServerSource(
   dataRoot: string,
   given: { readonly requestId: string; readonly title: string; readonly content: string },
-  context: AdmittedOperationContext
+  context: SourceRegistrationContext
 ): Promise<{ readonly id: string; readonly contentDigest: string }> {
+  const { busyTell } = context;
   const { requestId, title, content } = given;
   const { actorRef: producer, signal } = context;
   const contentDigest = digestOf(content);
@@ -502,8 +511,13 @@ export async function keepServerSource(
     kind: 'direct' as const,
     instructionReference: `knowledge.source.register:${requestId}`,
   };
-  const semanticInput = { ownerScope: SERVER_SCOPE, title, contentDigest };
-  return withNotebookGate(dataRoot, SERVER_SCOPE, async () => {
+  const semanticInput = {
+    ownerScope: SERVER_SCOPE,
+    title,
+    contentDigest,
+    ...(busyTell && { busyTell }),
+  };
+  const capture = async () => {
     const scope = scopeOf(dataRoot, context);
     const loaded = await loadForWrite(scope, true);
     const { caller, client, options, target } = connect(scope);
@@ -542,6 +556,7 @@ export async function keepServerSource(
       uri: null,
     };
     const pointer = serializeSourcePointer({
+      ...(busyTell && { summary: JSON.stringify(busyTell.references) }),
       ownerScope: SERVER_SCOPE,
       knowledgeBaseId: head.knowledgeBaseId,
       scopeSchemaText,
@@ -566,7 +581,7 @@ export async function keepServerSource(
         byteLength: bytes.byteLength,
         mediaType: 'text/plain',
         sourceKind: 'document',
-        captureChannel: 'knowledge.source.register',
+        captureChannel: busyTell?.command ?? 'knowledge.source.register',
       },
     });
     const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
@@ -604,7 +619,8 @@ export async function keepServerSource(
       id
     );
     return { id, contentDigest };
-  });
+  };
+  return busyTell ? capture() : withNotebookGate(dataRoot, SERVER_SCOPE, capture);
 }
 
 /** Checks an edit of the Knowledge Manager and makes a commit of it. Nothing refers to it yet. */
@@ -807,6 +823,7 @@ export async function proposeMaintainedServerNotebook(
       );
     }
     await fileWorkerSyncTree(repositoryOf(dataRoot), context.signal);
+    await context.recheckAdmission?.();
     const committed = await client.write(
       target,
       ops.draftProposal,
@@ -1802,5 +1819,51 @@ export async function restoreServerNotebookPagesAsync(
         ownerScope: SERVER_SCOPE,
       },
     };
+  });
+}
+
+/**
+ * Projects pending and deferred Server Knowledge Proposals into unified Human Attention rows for a
+ * deployment administrator's personal Workspace without creating or failing on an unused/held store.
+ */
+export async function listServerKnowledgeAttentionRowsAsync(
+  dataRoot: string,
+  workspaceId: string,
+  context: AdmittedOperationContext
+): Promise<HumanAttentionRow[]> {
+  if (context.caller.kind !== 'core' && !context.caller.isDeploymentAdministrator) return [];
+  const { caller, client, options, target } = connect({
+    dataRoot,
+    caller: context.caller,
+    signal: context.signal,
+  });
+  let listed: NotebookReadOutput;
+  try {
+    listed = await client.read(target, ops.read, { caller, includeProposals: true }, options);
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.code === 'not-open') return [];
+    if (isExternalNotebookStoreDamaged(error)) {
+      logRedactedErrorCause('server_knowledge_unavailable_for_attention', error, { workspaceId });
+      return [];
+    }
+    throw error;
+  }
+  if (!listed.head) return [];
+  const notebook = new KnowledgeNotebook({
+    repositoryPath: repositoryOf(dataRoot),
+    selectedRevision: listed.head.notebookCommit,
+  });
+  return buildProposalAttentionRows({
+    ownerScope: SERVER_SCOPE,
+    workspaceId,
+    idPrefix: 'server-knowledge-proposal',
+    label: 'Server Knowledge',
+    suppressionKind: 'server-knowledge',
+    notebook,
+    knowledgeBaseId: listed.head.knowledgeBaseId,
+    proposals: listed.proposals,
+    damagedProposalIds: listed.damagedProposalIds,
+    suppressions: listed.suppressions,
+    maySeeDamaged: async () => true,
   });
 }

@@ -7,6 +7,7 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import {
   COMPLETED,
   endOfTask,
+  oneWorkerPerSandbox,
   openWorkers,
   readTask,
   seedWorkers,
@@ -52,7 +53,7 @@ async function writeMaxSandboxes(core: Core, maxSandboxes?: number): Promise<voi
 
 describe('many Sandboxes on one NanoHost', () => {
   it('runs more than two Sandboxes concurrently and applies nanohost.maxSandboxes from 1 up with machine-ceiling clamping', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
     const { workspaceId, owner, administrator } = seed.team;
 
     await host.disconnect();
@@ -176,7 +177,10 @@ describe('many Sandboxes on one NanoHost', () => {
       };
       await writeFile(
         path,
-        JSON.stringify({ ...current, nanohost: { ...current.nanohost, maxSandboxes: 2 } })
+        JSON.stringify({
+          ...current,
+          nanohost: { ...current.nanohost, maxActiveTurnsPerSandbox: 1, maxSandboxes: 2 },
+        })
       );
     });
     const { workspaceId, owner, administrator } = seed.team;

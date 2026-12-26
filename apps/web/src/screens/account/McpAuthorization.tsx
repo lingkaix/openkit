@@ -1,0 +1,275 @@
+import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
+import { ApiCallError } from '@openkit/core-client';
+import { useMutation, useQuery } from '@tanstack/react-query';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { useConnection, useCoreClient } from '../../app/core-client';
+import { Button, Card, InlineAlert, Picker, RadioGroup, Skeleton } from '../../primitives';
+import { AccountBoundary, AccountFrame } from './SignInScreen';
+import { useAccountAdmission, useAccountIdentity } from './session';
+import { tokenWorkspaceChoices } from './token-workspaces';
+
+/** Preserve one request across sign-in, outside browser history and storage. */
+export function McpAuthorizationRoute() {
+  const { pathname, search, hash } = useLocation();
+  const navigate = useNavigate();
+  const [query, setQuery] = useState('');
+  useEffect(() => {
+    if (!search && !hash) return;
+    setQuery(hash ? '' : search);
+    navigate(pathname, { replace: true });
+  }, [hash, navigate, pathname, search]);
+  if (search || hash) return null;
+  return (
+    <AccountBoundary>
+      <AccountFrame>
+        <Card className="flex min-w-0 flex-col gap-4 text-sm">
+          <h1 className="text-title font-heading text-fg-strong">Connect a desktop client</h1>
+          {query ? (
+            <Visit query={query} />
+          ) : (
+            <InlineAlert message="Start the connection again in your client." />
+          )}
+        </Card>
+      </AccountFrame>
+    </AccountBoundary>
+  );
+}
+
+function Visit({ query }: { query: string }) {
+  const admission = useAccountAdmission({ enabled: false });
+  const identity = useAccountIdentity();
+  // Keep this visit mounted but hidden until the refreshed account is known.
+  const [accountId, setAccountId] = useState<string>();
+  const caller = admission.isFetching || identity.isFetching ? undefined : identity.data;
+  if (caller && caller.userId !== accountId) setAccountId(caller.userId);
+  if (identity.isError)
+    return (
+      <InlineAlert message="Couldn’t check your account." onRetry={() => void identity.refetch()} />
+    );
+  if (!accountId) return <Skeleton lines={3} />;
+  return (
+    <>
+      {caller && <p className="break-all">Signed in as {caller.name ?? caller.userId}</p>}
+      <Decision key={accountId} query={query} userId={accountId} checking={!caller} />
+    </>
+  );
+}
+
+type Result = OperationOutput<'mcp.oauth-approve'>;
+
+function Decision({
+  query,
+  userId,
+  checking,
+}: {
+  query: string;
+  userId: string;
+  checking: boolean;
+}) {
+  const client = useCoreClient();
+  const connection = useConnection();
+  const visit = useId();
+  const consent = useRef('');
+  const [selected, setSelected] = useState<string[]>([]);
+  const [access, setAccess] = useState('read');
+  const [days, setDays] = useState('30');
+  const [completed, setCompleted] = useState<{ result: Result; returnAt: number }>();
+  const returned = useRef(false);
+  const preview = useQuery({
+    queryKey: ['account', 'mcp-authorization', userId, visit],
+    retry: false,
+    gcTime: 0,
+    staleTime: Infinity,
+    queryFn: async ({ signal }) => {
+      const { consentToken, ...summary } = await client.operations['mcp.oauth-preview'](
+        { query },
+        { signal }
+      );
+      signal.throwIfAborted();
+      if (summary.userId !== userId) throw new Error('The signed-in account changed.');
+      consent.current = consentToken;
+      return summary;
+    },
+  });
+  const offer = preview.data;
+  const expiresAt =
+    offer && new Date(Date.parse(offer.expiresAt) - (30 - Number(days)) * 86400000).toISOString();
+  const decision = useMutation({
+    retry: false,
+    gcTime: 0,
+    networkMode: 'always',
+    mutationFn: async (approve: boolean) => {
+      if (!offer || !expiresAt) return;
+      const choice: OperationInput<'mcp.oauth-approve'>['choice'] = approve
+        ? {
+            decision: 'approve',
+            workspaceIds: selected,
+            access: access === 'write' ? 'write' : 'read',
+            expiresAt,
+          }
+        : { decision: 'deny' };
+      // Neither the signed consent nor the returned code belongs in a query or mutation cache.
+      const result = await client.operations['mcp.oauth-approve']({
+        resource: offer.resource,
+        consentToken: consent.current,
+        choice,
+      });
+      setCompleted({ result, returnAt: Date.now() + 5000 });
+    },
+  });
+  const returnToClient = useCallback(() => {
+    if (!completed || checking || returned.current) return;
+    returned.current = true;
+    window.location.replace(completed.result.redirectTo);
+  }, [completed, checking]);
+  useEffect(() => {
+    if (!completed || checking) return;
+    const timer = window.setTimeout(returnToClient, Math.max(0, completed.returnAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [completed, checking, returnToClient]);
+
+  if (checking) return <Skeleton lines={3} />;
+  const result = completed?.result;
+  if (result)
+    return (
+      <>
+        {'tokenId' in result ? (
+          <div role="status" className="flex flex-col gap-2">
+            <p>
+              Approved until {new Date(result.expiresAt).toLocaleString()}. After the client
+              connects, use this reference to end access in{' '}
+              <Link
+                className="underline"
+                to="/settings/access-tokens"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Access Tokens
+              </Link>
+              .
+            </p>
+            <code className="break-all">{result.tokenId}</code>
+          </div>
+        ) : (
+          <p role="status">Access denied.</p>
+        )}
+        <p>Returning to the client…</p>
+        <a
+          className="underline"
+          href={result.redirectTo}
+          rel="noreferrer"
+          onClick={(event) => {
+            event.preventDefault();
+            returnToClient();
+          }}
+        >
+          Continue to client
+        </a>
+      </>
+    );
+  const error = preview.error;
+  const unreachable =
+    error instanceof TypeError ||
+    (error instanceof ApiCallError && !error.code && [502, 503, 504].includes(error.status));
+  const connectionAlert = (
+    <InlineAlert
+      message="Can’t reach OpenKit. Check your connection."
+      onRetry={() => {
+        if (connection.failed) connection.retry();
+        if (!offer || preview.isError) void preview.refetch();
+      }}
+    />
+  );
+  if (unreachable || (!offer && connection.failed)) return connectionAlert;
+  if (preview.isError) {
+    const message =
+      error instanceof ApiCallError && error.code === 'mcp_sign_in_unavailable'
+        ? error.message
+        : error instanceof ApiCallError && error.status === 403
+          ? 'This connection isn’t available for your account or server.'
+          : 'Couldn’t verify this request. Start the connection again in your client.';
+    return <InlineAlert message={message} />;
+  }
+  if (!offer || !expiresAt) return <Skeleton lines={5} />;
+  const busy = decision.isPending || connection.failed;
+  const choices = tokenWorkspaceChoices(offer.workspaces);
+  return (
+    <>
+      <div className="flex flex-col gap-1">
+        <p className="break-words">
+          <strong>
+            <bdi>{offer.clientName}</bdi>
+          </strong>{' '}
+          (name not verified) wants access to your Workspaces.
+        </p>
+        <p className="break-all">{offer.resource}</p>
+        <p className="mt-2 font-bold">Return address</p>
+        <code className="break-all" dir="ltr">
+          {offer.redirectUri}
+        </code>
+        <p className="text-fg-muted">
+          Approve only if you started this connection and recognize the address.
+        </p>
+      </div>
+      <fieldset disabled={busy} className="flex flex-col gap-2">
+        <legend className="mb-1 font-bold">Choose Workspaces</legend>
+        {offer.workspaces.length === 0 && <p>Join a Workspace before connecting this client.</p>}
+        {choices.length < offer.workspaces.length && (
+          <p>
+            Some Workspaces are hidden. Each name must be unique, differ from the Workspace ID and
+            contain no @ sign.
+          </p>
+        )}
+        {choices.map(({ id, label }) => (
+          <label key={id} className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={selected.includes(id)}
+              onChange={(event) =>
+                setSelected(
+                  event.target.checked ? [...selected, id] : selected.filter((item) => item !== id)
+                )
+              }
+            />
+            <span className="break-words">{label}</span>
+          </label>
+        ))}
+      </fieldset>
+      <RadioGroup
+        label="Access"
+        value={access}
+        onChange={setAccess}
+        isDisabled={busy}
+        items={[
+          { id: 'read', label: 'Read-only' },
+          ...(offer.canWrite ? [{ id: 'write', label: 'Read and write' }] : []),
+        ]}
+      />
+      <Picker
+        label="Access ends"
+        selectedKey={days}
+        onSelectionChange={(value) => setDays(String(value))}
+        isDisabled={busy}
+        items={[1, 7, 30].map((value) => ({
+          id: String(value),
+          label: value === 1 ? 'In 1 day' : `In ${value} days`,
+        }))}
+        description={new Date(expiresAt).toLocaleString()}
+      />
+      {connection.failed && connectionAlert}
+      {decision.isError && (
+        <InlineAlert message="Couldn’t confirm your decision. Check Access Tokens before starting again." />
+      )}
+      <div className="flex justify-end gap-2">
+        <Button variant="secondary" isDisabled={busy} onPress={() => decision.mutate(false)}>
+          Deny
+        </Button>
+        <Button isDisabled={busy || !selected.length} onPress={() => decision.mutate(true)}>
+          Approve
+        </Button>
+      </div>
+      {decision.isPending && <p role="status">Confirming your decision…</p>}
+    </>
+  );
+}
