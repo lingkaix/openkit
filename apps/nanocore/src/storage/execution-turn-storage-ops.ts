@@ -2398,6 +2398,20 @@ export function findPendingPlaceFileDeliveriesInTx(
   }
 }
 
+/** Keep the first selection of each Worker platform digest, even when an Agent is removed. */
+export function recordWorkerImageSelectionInTx(
+  tx: StorageWriteTx,
+  key: `execution.worker_image_selected:${string}:${string}`,
+  now: string
+): void {
+  tx.run(
+    `INSERT INTO server_settings (key, value, updated_at, schema_version)
+     VALUES (?, '{}', ?, 1) ON CONFLICT DO NOTHING`,
+    key,
+    now
+  );
+}
+
 function readCoreReleaseHandoffsForSandbox(
   coreTx: StorageReadTx,
   sandboxRuntimeId: string

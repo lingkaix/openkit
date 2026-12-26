@@ -48,7 +48,7 @@ function fixture() {
       selections.add(digest);
     }),
     sources: vi.fn(async () => [`${repository}@${old}`]),
-    audit: vi.fn(async () => {}),
+    audit: vi.fn(async () => 'aud_00000000-0000-7000-8000-000000000001'),
   };
   const write = vi.fn(async () => {
     current = next;
@@ -192,6 +192,41 @@ describe('Worker image selection', () => {
       code: 'worker_image_update_history_unavailable',
     });
     expect(f.write).not.toHaveBeenCalled();
+  });
+
+  it.each(['defaults_or_layout_changed', 'apply_failed_audited'] as const)(
+    'identifies the decision that needs judgment: %s',
+    async (reason) => {
+      const f = fixture();
+      if (reason === 'defaults_or_layout_changed') f.prepared.layoutDigest = sha('7');
+      else f.write.mockRejectedValue(new Error('changed revision'));
+      const onOutcome = vi.fn();
+      await maintainWorkerImage({ ...f.input, onOutcome });
+      expect(onOutcome).toHaveBeenCalledExactlyOnceWith({
+        agentId: f.input.agentId,
+        currentDigest: old,
+        targetDigest: next,
+        reason,
+        auditEventId:
+          reason === 'apply_failed_audited' ? 'aud_00000000-0000-7000-8000-000000000001' : null,
+        statementId: allow.statementId,
+        statementDigest: allow.statementDigest,
+        responsibleUserId: allow.responsibleUserId,
+      });
+    }
+  );
+
+  it('does not ask for judgment on a successful selection or when Audit could not commit', async () => {
+    for (const fails of [false, true]) {
+      const f = fixture();
+      if (fails) {
+        f.write.mockRejectedValue(new Error('changed revision'));
+        f.history.audit.mockRejectedValue(new Error('Audit unavailable'));
+      }
+      const onOutcome = vi.fn();
+      await maintainWorkerImage({ ...f.input, onOutcome });
+      expect(onOutcome).toHaveBeenCalledExactlyOnceWith(null);
+    }
   });
 
   it('names the current image and audits a failed configuration write', async () => {

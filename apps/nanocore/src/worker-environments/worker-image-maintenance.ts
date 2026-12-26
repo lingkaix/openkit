@@ -12,7 +12,21 @@ interface ImageFacts {
   releaseTag: string | null;
 }
 
+/** Evidence for a person to review. A failed attempt is reportable only after Audit commits. */
+export type WorkerImageJudgment = Pick<
+  Permission,
+  'statementId' | 'statementDigest' | 'responsibleUserId'
+> & {
+  agentId: string;
+  currentDigest: string;
+  targetDigest: string;
+} & (
+    | { reason: 'defaults_or_layout_changed'; auditEventId: null }
+    | { reason: 'apply_failed_audited'; auditEventId: string }
+  );
+
 export interface MaintenanceInput {
+  onOutcome?: (outcome: WorkerImageJudgment | null) => void;
   agentId: string;
   reference: string | null;
   release: PairedWorkerImage;
@@ -77,6 +91,20 @@ function isNewer(target: string, current: string | null) {
 export async function maintainWorkerImage(
   input: MaintenanceInput
 ): Promise<WorkerImageNotice | null> {
+  let judgment: WorkerImageJudgment | null = null;
+  try {
+    return await selectImage(input, (outcome) => {
+      judgment = outcome;
+    });
+  } finally {
+    input.onOutcome?.(judgment);
+  }
+}
+
+async function selectImage(
+  input: MaintenanceInput,
+  needsJudgment: (outcome: WorkerImageJudgment) => void
+): Promise<WorkerImageNotice | null> {
   const { agentId, reference, release, history } = input;
   if (!reference) return imageNotice('custom_image');
   const [repository, index] = release.reference.split('@');
@@ -130,11 +158,24 @@ export async function maintainWorkerImage(
     if (refusal) return refusal;
     if (prepared.digest !== digest || prepared.platform !== active.platform)
       return imageFailure(present);
+    const { statementId, statementDigest, responsibleUserId } = permission;
+    const evidence = {
+      agentId,
+      currentDigest: selected,
+      targetDigest: digest,
+      statementId,
+      statementDigest,
+      responsibleUserId,
+    };
     if (
       prepared.defaultsDigest !== active.defaultsDigest ||
       prepared.layoutDigest !== active.layoutDigest
-    )
+    ) {
+      const current = await check();
+      if (current.effect === 'deny') return imageNotice(current.reason);
+      needsJudgment({ ...evidence, reason: 'defaults_or_layout_changed', auditEventId: null });
       return imageNotice('defaults_or_layout_changed');
+    }
     const write = await input.plan(permission.responsibleUserId, digest);
     try {
       await history.record(agentId, present);
@@ -158,7 +199,9 @@ export async function maintainWorkerImage(
       outcome = 'succeeded';
       return null;
     } finally {
-      await history.audit({ agentId, previous, digest, decision, outcome });
+      const auditEventId = await history.audit({ agentId, previous, digest, decision, outcome });
+      if (outcome === 'failed')
+        needsJudgment({ ...evidence, reason: 'apply_failed_audited', auditEventId });
     }
   } catch (error) {
     if (refusal) return refusal;

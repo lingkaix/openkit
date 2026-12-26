@@ -159,8 +159,8 @@
       "predecessorOwner": "docs/core/policy.md; pre-reset audit usage and evidence owner",
       "class": "canonical decision evidence",
       "versionMarkerOrIdentity": "J(core) current baseline; required schema_version 1",
-      "readerBoundary": "C/policy/retained-records-v1.ts checks the marker before JSON decoding and validates the frozen decision core; summaries tolerate descriptive additions. Containment decisions record system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}`, action `security.containment` and enforcement point `security.containment@admit`, with retained context linking execution, Workspace, process, sensor Audit and template",
-      "fixtureSources": "C/policy/retained-records-v1.test.ts",
+      "readerBoundary": "C/policy/retained-records-v1.ts checks the marker before JSON decoding and validates the frozen decision core; summaries tolerate descriptive additions. Containment decisions record system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}`, action `security.containment` and enforcement point `security.containment@admit`, with retained context linking execution, Workspace, process, sensor Audit and template. Worker image decisions record the system Actor `{kind:'system',id:'worker-environment-maintenance',responsibleUserId}` in the subject summary, action `worker-environment.maintenance-apply`, the Server Policy revision, statement ID and digest, and the linked Audit event.",
+      "fixtureSources": "C/policy/retained-records-v1.test.ts; C/storage/worker-image-selection.test.ts",
       "gapOrLimit": "Policy revision and row format remain separate; no predecessor conversion or release-pair qualification."
     },
     {
@@ -169,8 +169,8 @@
       "predecessorOwner": "pre-reset audit usage and evidence owner",
       "class": "retained evidence",
       "versionMarkerOrIdentity": "Ordinary Audit requires schema_version 1 in J(core) single `0000_baseline` (including nullable `supply_publication_json` with version 1 and nullable `delegated_by_json`); boot and Vault Audit retain their separate marker boundaries",
-      "readerBoundary": "C/policy/retained-records-v1.ts checks ordinary Audit before decoding; notebook, mediated, and Supply publication v1 semantics stay closed. Containment Audit records use system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}` and action `security.containment`",
-      "fixtureSources": "C/bootstrap/audit.test.ts; C/policy/retained-records-v1.test.ts; C/storage/supply-storage.contract.test.ts",
+      "readerBoundary": "C/policy/retained-records-v1.ts checks ordinary Audit before decoding; notebook, mediated, and Supply publication v1 semantics stay closed. Containment Audit records use system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}` and action `security.containment`. An attempted Worker image selection records `worker_environment.maintenance.applied` in `audit_events` with system Actor `{kind:'system',id:'worker-environment-maintenance',responsibleUserId}`. The responsible person authored the permission. The event names the Agent, previous and proposed digests, outcome and permission decision.",
+      "fixtureSources": "C/bootstrap/audit.test.ts; C/policy/retained-records-v1.test.ts; C/storage/supply-storage.contract.test.ts; C/storage/worker-image-selection.test.ts",
       "gapOrLimit": "Ordinary Audit markers do not qualify the separate boot/Vault Audit families or a release pair."
     },
     {
@@ -454,6 +454,16 @@
       "gapOrLimit": "A Core without this variant runs nothing and records the approved call as failed."
     },
     {
+      "family": "Server Policy permission to select a Worker image",
+      "predecessorLocation": "Existing Server Policy document in `config/server.jsonc`",
+      "predecessorOwner": "docs/core/policy.md; C/policy/statements.ts",
+      "class": "authored authority",
+      "versionMarkerOrIdentity": "Policy document schemaVersion 1; grant kind `worker-environment-maintenance`",
+      "readerBoundary": "C/policy/statements.ts admits only a manual allow for one exact Server Agent. The same human is the author, authority and subject. C/policy/worker-environment-maintenance.ts checks the live permission, optional expiry, administrator authority and restrictions. Workspace Policy refuses this grant.",
+      "fixtureSources": "C/policy/worker-environment-maintenance.test.ts; C/worker-environments/worker-image-cutover.test.ts",
+      "gapOrLimit": "An older Core without this grant kind refuses the whole Policy document. Remove these statements before rolling back the App."
+    },
+    {
       "family": "Policy statements about Action rights",
       "predecessorLocation": "Existing Policy document in `server.jsonc`",
       "predecessorOwner": "docs/core/policy.md: ordinary human permission statements",
@@ -632,6 +642,16 @@
       "readerBoundary": "Only the key is read. With it Core removes nothing at the place of that Workspace. Without it Core goes on with the removal, but only when each file has the bytes of the last copy and the database names this Workspace. A Light App database is known by its name in the last copy.",
       "fixtureSources": "C/storage/workspace-deletion-cleanup.test.ts",
       "gapOrLimit": "Fresh-install v0.2.0 format; no migration path."
+    },
+    {
+      "family": "Worker image selection history",
+      "predecessorLocation": "`server/db/core.sqlite`: `server_settings`, one key for each Agent and selected platform image",
+      "predecessorOwner": "C/worker-environments/worker-environment-storage-ops.ts",
+      "class": "canonical operational state",
+      "versionMarkerOrIdentity": "SQL schema_version 1; `execution.worker_image_selected:<agentId>:<imageDigest>` uses the platform OCI manifest digest, not the index digest. The writer inserts `{}` with ON CONFLICT DO NOTHING.",
+      "readerBoundary": "Core checks key presence and schema_version, not the value. A read failure or unknown version stops automatic selection for this Agent. Core records the current image at startup and before changing the Agent file, and the selected image after the change. It intentionally keeps keys for removed Agents.",
+      "fixtureSources": "C/storage/worker-image-selection.test.ts; C/storage/worker-image-history.test.ts; C/worker-environments/worker-image-cutover.test.ts",
+      "gapOrLimit": "a restore brings back the record of the backup"
     },
     {
       "family": "Sandbox release handoffs",

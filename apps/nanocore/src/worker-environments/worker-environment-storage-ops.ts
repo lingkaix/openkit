@@ -16,6 +16,7 @@ import {
   type ArtifactVersionRecord,
   AuditAuthenticationSchema,
   type AuditEvent,
+  AuditEventIdSchema,
   AuthenticationSessionIdSchema,
   allocateEntityId,
   compareCodeUnits,
@@ -70,6 +71,7 @@ import {
   type StorageReadTx,
   storageIdempotencyKey,
 } from '../storage/core-write-operation-table.js';
+import { recordWorkerImageSelectionInTx } from '../storage/execution-turn-storage-ops.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { readNanoHostDesiredObject } from '../storage/nanohost-desired-objects-native.js';
@@ -1082,6 +1084,7 @@ function acceptPrepareAuthoredId(input: AcceptPrepareInput): string {
 const selectionSchema = z.strictObject({ agentId: z.string().min(1), digest: sha256DigestSchema });
 type Selection = z.infer<typeof selectionSchema>;
 const selectionAttemptSchema = selectionSchema.extend({
+  auditEventId: AuditEventIdSchema,
   previous: sha256DigestSchema,
   outcome: z.enum(['succeeded', 'failed']),
   decision: z.strictObject({
@@ -1096,7 +1099,7 @@ const selectionAttemptSchema = selectionSchema.extend({
 type SelectionAttempt = z.infer<typeof selectionAttemptSchema>;
 
 function selectionKey({ agentId, digest }: Selection) {
-  return `execution.worker_image_selected:${agentId}:${digest}`;
+  return `execution.worker_image_selected:${agentId}:${digest}` as const;
 }
 
 function selected(tx: StorageReadTx, input: Selection): boolean {
@@ -1190,12 +1193,7 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
     answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (ctx, input: Selection) => {
-      ctx.tx.run(
-        `INSERT INTO server_settings (key, value, updated_at, schema_version)
-                  VALUES (?, '{}', ?, 1) ON CONFLICT DO NOTHING`,
-        selectionKey(input),
-        ctx.now
-      );
+      recordWorkerImageSelectionInTx(ctx.tx, selectionKey(input), ctx.now);
       if (!selected(ctx.readTx, input))
         refuseWorkerEnv('recovery_required', 'worker-image-selection');
     },
@@ -1210,7 +1208,7 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
     answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (ctx, input: SelectionAttempt) => {
-      const { agentId, previous, digest, decision, outcome } = input;
+      const { agentId, previous, digest, decision, outcome, auditEventId } = input;
       const { responsibleUserId, statementId, statementDigest, policyRevision } = decision;
       const actor = {
         kind: 'system' as const,
@@ -1218,7 +1216,6 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         responsibleUserId,
       };
       const decisionId = allocateEntityId('pd');
-      const auditEventId = allocateEntityId('aud');
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({
@@ -3050,8 +3047,13 @@ export function workerImageSelections(dataRoot: string) {
     async record(agentId: string, digest: string) {
       await getCoreStorageClient(dataRoot).write(target, ops.recordSelection, { agentId, digest });
     },
-    async audit(attempt: SelectionAttempt) {
-      await getCoreStorageClient(dataRoot).write(target, ops.auditSelection, attempt);
+    async audit(attempt: Omit<SelectionAttempt, 'auditEventId'>) {
+      const auditEventId = allocateEntityId('aud');
+      await getCoreStorageClient(dataRoot).write(target, ops.auditSelection, {
+        ...attempt,
+        auditEventId,
+      });
+      return auditEventId;
     },
   };
 }

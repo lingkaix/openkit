@@ -3,10 +3,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { coreDbPath } from '../storage/fs-layout.js';
-import { applyNativeScopeMigrations } from '../storage/migrate.js';
-import { workerImageSelections } from './worker-environment-storage-ops.js';
+import { workerImageSelections } from '../worker-environments/worker-environment-storage-ops.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { coreDbPath } from './fs-layout.js';
+import { applyNativeScopeMigrations } from './migrate.js';
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -57,7 +57,7 @@ it.each(['succeeded', 'failed'] as const)(
     const responsibleUserId = 'usr_00000000-0000-7000-8000-000000000001';
     const actor = { kind: 'system', id: 'worker-environment-maintenance', responsibleUserId };
     try {
-      await history.audit({
+      const eventId = await history.audit({
         agentId,
         previous,
         digest,
@@ -72,12 +72,13 @@ it.each(['succeeded', 'failed'] as const)(
         },
       });
       const rows = db
-        .prepare(`SELECT a.actor_json, a.summary, a.outcome, d.subject_summary_json, d.context_summary_json, d.policy_snapshot_id
+        .prepare(`SELECT a.audit_event_id, a.actor_json, a.summary, a.outcome, d.subject_summary_json, d.context_summary_json, d.policy_snapshot_id
       FROM audit_events a JOIN permission_decisions d ON d.audit_event_id = a.audit_event_id
       WHERE a.action = 'worker_environment.maintenance.applied' AND a.resource = ?`)
         .all(`agent:${agentId}`);
       expect(rows).toHaveLength(1);
       const row = rows[0] as Record<string, string>;
+      expect(eventId).toBe(row.audit_event_id);
       expect(JSON.parse(row.actor_json!)).toEqual(actor);
       expect(JSON.parse(row.subject_summary_json!)).toEqual(actor);
       expect(JSON.parse(row.context_summary_json!)).toMatchObject({

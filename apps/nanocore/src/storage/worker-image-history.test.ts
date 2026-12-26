@@ -1,0 +1,74 @@
+// openkit-test-platform: posix
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { afterAll, expect, it } from 'vitest';
+import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import {
+  activateImage,
+  configureNewHost,
+  enrollHost,
+  prepareImage,
+} from '../test-support/outside-host.js';
+import { workerImageSelections } from '../worker-environments/worker-environment-storage-ops.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { coreDbPath } from './fs-layout.js';
+
+afterAll(async () => {
+  await shutdownAllCoreStorageClients();
+  await disposeCores();
+});
+
+it('recovers the platform selection at startup and proves a human digest pin from the Host settlement and Core request', async () => {
+  const { administrator, dataRoot } = await seedTeam();
+  const path = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
+  const agent = JSON.parse(await readFile(path, 'utf8'));
+  const ref = `ghcr.io/example/openkit-worker-runtimes@sha256:${'1'.repeat(64)}`;
+  agent.runtime.image = { kind: 'reference', pullPolicy: 'if-not-present', ref };
+  await writeFile(path, JSON.stringify(agent));
+  const start = () => startCore({ dataRoot, mode: 'server', identified: true });
+  const { core, host } = await configureNewHost(await start(), 'selection-test');
+  try {
+    await enrollHost(core, administrator);
+    await host.connect();
+    const prepared = await prepareImage(core, host, administrator);
+    expect(prepared.state).toBe('resolved');
+    ok(await activateImage(core, administrator, prepared.result));
+  } finally {
+    await host.disconnect();
+    await core.stop();
+  }
+  const selected = JSON.parse(await readFile(path, 'utf8')).runtime.image;
+  const digest = selected.ref;
+  expect(selected).toEqual({
+    kind: 'reference',
+    pullPolicy: 'never',
+    ref: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+  });
+  const history = workerImageSelections(dataRoot);
+  expect(await history.has(agent.id, digest)).toBe(true);
+  expect(await history.has(agent.id, ref.split('@')[1]!)).toBe(false);
+  expect(await history.sources(digest)).toEqual([ref]);
+  await shutdownAllCoreStorageClients();
+  // Simulate a stop after the Agent file was saved but before the new selection was recorded.
+  const db = new Database(coreDbPath(dataRoot));
+  try {
+    expect(
+      db
+        .prepare('DELETE FROM server_settings WHERE key = ?')
+        .run(`execution.worker_image_selected:${agent.id}:${digest}`).changes
+    ).toBe(1);
+  } finally {
+    db.close();
+  }
+  const restarted = await start();
+  await restarted.stop();
+  expect(await history.has(agent.id, digest)).toBe(true);
+  const withoutRequest = new Database(coreDbPath(dataRoot));
+  try {
+    withoutRequest.prepare("DELETE FROM host_desired_objects WHERE kind = 'image'").run();
+  } finally {
+    withoutRequest.close();
+  }
+  expect(await history.sources(digest)).toEqual([]);
+});
