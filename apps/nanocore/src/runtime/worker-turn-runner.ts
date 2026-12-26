@@ -473,6 +473,13 @@ const threadHeld = {
   message: 'The Worker of an earlier Turn of this Thread did not end yet. Try again when it ended.',
 } as const;
 
+/** Marks a proved launch-permission refusal so a concurrent Core stop still records it. */
+class LaunchPermissionRefusedError extends OperationError {
+  constructor(refusal: LaunchRefusal) {
+    super(refusal.code, refusal.message, 403);
+  }
+}
+
 /** Creates the off-Main Worker Turn execution runner and `TurnExecution` seam. */
 export function createWorkerTurnRunner(deps: {
   readonly dataRoot: string;
@@ -1715,8 +1722,10 @@ export function createWorkerTurnRunner(deps: {
       const deadline = deadlineFromTimeoutMs(budgetMs);
       for (;;) {
         const result = await readLaunchPermission();
+        // A proved refusal still counts as a refusal even if Core began stopping concurrently.
+        if (result.kind === 'refused') return result;
         if (shutdown.aborted || signal.aborted) return { kind: 'stopped' };
-        if (result.kind !== 'unavailable') return result;
+        if (result.kind === 'allowed') return result;
         if (await hasTurnEnded()) return { kind: 'stopped' };
         const leftMs = remainingTimeMs(deadline);
         if (leftMs <= 0) {
@@ -1739,6 +1748,26 @@ export function createWorkerTurnRunner(deps: {
         untilStopped,
         BEFORE_PLACE_AUTHORITY_RETRY_BUDGET_MS
       );
+      if (permission.kind === 'refused') {
+        job.queueWait.finish('rejected');
+        // Preserve an accepted Automation occurrence's 'admitted' reservation so automation.history
+        // retains the acceptance and terminal failed Turn link rather than projecting pending (9f9083994 A2).
+        await updateWorkerAttemptOffMain(dataRoot, {
+          kind: 'close',
+          attemptId,
+          terminalCause: 'authority_denied',
+          ...(storedTurn.triggerActor.kind === 'automation'
+            ? {}
+            : { admissionStatus: 'denied' as const, denialReason: 'authority-denied' as const }),
+        }).catch(() => {});
+        await safeEndTurn(workspaceId, turnId, {
+          outcome: 'failed',
+          completedAt: new Date().toISOString(),
+          error: permission.refusal,
+          requestId: start.requestId,
+        });
+        return true;
+      }
       if (shutdown.aborted) {
         job.queueWait.finish('unknown');
         return true;
@@ -1749,61 +1778,33 @@ export function createWorkerTurnRunner(deps: {
         return true;
       }
       if (permission.kind === 'allowed') return false;
-      if (permission.kind === 'unavailable') {
-        job.queueWait.finish('failure');
-        await updateWorkerAttemptOffMain(dataRoot, {
-          kind: 'close',
-          attemptId,
-          terminalCause: 'authority_unavailable',
-        }).catch(() => {});
-        await safeEndTurn(workspaceId, turnId, {
-          outcome: 'failed',
-          completedAt: new Date().toISOString(),
-          error: {
-            code: 'operation_unavailable',
-            message: 'Core could not verify current access for this Turn. Try again.',
-          },
-          requestId: start.requestId,
-        });
-        return true;
-      }
-      job.queueWait.finish('rejected');
-      // Preserve an accepted Automation occurrence's 'admitted' reservation so automation.history
-      // retains the acceptance and terminal failed Turn link rather than projecting pending (9f9083994 A2).
+      job.queueWait.finish('failure');
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
         attemptId,
-        terminalCause: 'authority_denied',
-        ...(storedTurn.triggerActor.kind === 'automation'
-          ? {}
-          : { admissionStatus: 'denied' as const, denialReason: 'authority-denied' as const }),
+        terminalCause: 'authority_unavailable',
       }).catch(() => {});
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
-        error: permission.refusal,
+        error: {
+          code: 'operation_unavailable',
+          message: 'Core could not verify current access for this Turn. Try again.',
+        },
         requestId: start.requestId,
       });
       return true;
     }
 
-    /** Throws a clean refusal or unavailability error once the job holds a Sandbox reservation. */
+    /** Throws unless current launch authority is proved allowed; never falls through on stop. */
     async function requireLaunchAllowed(): Promise<void> {
       const permission = await awaitLaunchPermission(
         placementController.signal,
         HELD_PLACE_AUTHORITY_RETRY_BUDGET_MS
       );
       if (permission.kind === 'allowed') return;
-      if (permission.kind === 'stopped') {
-        if (shutdown.aborted) return;
-        if (await hasTurnEnded()) {
-          throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
-        }
-        throw new OperationError(
-          'worker_deadline_exceeded',
-          'Worker startup did not complete within its placement budget.',
-          409
-        );
+      if (permission.kind === 'refused') {
+        throw new LaunchPermissionRefusedError(permission.refusal);
       }
       if (permission.kind === 'unavailable') {
         throw new OperationError(
@@ -1812,7 +1813,17 @@ export function createWorkerTurnRunner(deps: {
           503
         );
       }
-      throw new OperationError(permission.refusal.code, permission.refusal.message, 403);
+      if (shutdown.aborted) {
+        throw new OperationError('core_stopping', 'Core is stopping before launch.', 503);
+      }
+      if (await hasTurnEnded()) {
+        throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
+      }
+      throw new OperationError(
+        'worker_deadline_exceeded',
+        'Worker startup did not complete within its placement budget.',
+        409
+      );
     }
 
     // 1. Wait for the end of a pause, then recheck what admitted the Turn before claiming Host resources.
@@ -3326,12 +3337,15 @@ export function createWorkerTurnRunner(deps: {
         // Core is shutting down; leave durable state for boot recovery. No later Core gets the answer again.
         broker.unregisterWorkerSession(packageSnapshotId);
         broker.unregisterHarness(sandboxBindingRef);
-        if (hasAnswer())
+        if (error instanceof LaunchPermissionRefusedError && !turnStartDispatched) {
+          await storeEnding('failed', { code: error.code, message: error.message });
+        } else if (hasAnswer()) {
           await storeEnding('interrupted', {
             code: 'worker_outcome_unknown',
             message:
               'Core stopped before it stored everything that the Worker left. The answer of the Worker is here. Its other results are not confirmed.',
           });
+        }
         endRun(turnId);
         runDone.resolve();
         return;

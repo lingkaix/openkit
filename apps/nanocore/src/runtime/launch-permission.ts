@@ -99,7 +99,11 @@ export async function checkLaunchPermission(
       agentId: resolvedAgentId,
       responsibleUserId: responsibleUserIdForActor(triggerActor),
       humanKernel,
-      requiredRights: agentRequiredPlanRights(runtimeConfig.current(), workspaceId, resolvedAgentId),
+      requiredRights: agentRequiredPlanRights(
+        runtimeConfig.current(),
+        workspaceId,
+        resolvedAgentId
+      ),
       isGiven: task.isGiven,
     });
     return refusal

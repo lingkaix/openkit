@@ -53,11 +53,15 @@ afterAll(async () => {
 });
 
 async function setupSeededRunner(options: {
+  readonly dataRoot?: string | undefined;
   readonly readWorkspacePolicyCount: () => number;
   readonly hideWorkspacePolicy: () => boolean;
+  readonly closeThreadId?: () => string | null;
+  readonly waitForSessionReady?: (() => Promise<void>) | undefined;
+  readonly onPolicyRead?: ((abortShutdown: () => void) => void) | undefined;
 }) {
   seed.needHost();
-  const dataRoot = await copyRoot(seed.team.dataRoot);
+  const dataRoot = options.dataRoot ?? (await copyRoot(seed.team.dataRoot));
   const { workspaceId, owner } = seed.team;
   const baseConfig = createRuntimeConfigManager({ dataRoot });
 
@@ -106,26 +110,82 @@ async function setupSeededRunner(options: {
     slotCount: 2,
   });
 
+  const shutdown = new AbortController();
   const runtimeConfig = new Proxy(baseConfig, {
     get(targetObj, prop, receiver) {
       if (prop === 'current') {
         return () => {
           const snapshot = baseConfig.current();
-          if (!options.hideWorkspacePolicy()) return snapshot;
-          options.readWorkspacePolicyCount();
+          if (options.hideWorkspacePolicy()) {
+            options.readWorkspacePolicyCount();
+            return {
+              ...snapshot,
+              workspaceConfigs: snapshot.workspaceConfigs.filter(
+                (entry) => entry.workspaceId !== workspaceId
+              ),
+            };
+          }
+          const closedThreadId = options.closeThreadId?.() ?? null;
+          if (!closedThreadId) {
+            options.onPolicyRead?.(() => shutdown.abort());
+            return snapshot;
+          }
+          const threadOwner = { kind: 'workspace' as const, workspaceId };
+          const resources = [
+            {
+              kind: 'container' as const,
+              container: { owner: threadOwner, kind: 'thread' as const, id: closedThreadId },
+            },
+          ];
+          const closedWorkspaceConfigs = snapshot.workspaceConfigs.map((entry) =>
+            entry.workspaceId !== workspaceId
+              ? entry
+              : {
+                  ...entry,
+                  config: {
+                    ...entry.config,
+                    workspace: {
+                      ...entry.config.workspace,
+                      policy: {
+                        ...entry.config.workspace.policy,
+                        mediation: {
+                          schemaVersion: 1 as const,
+                          statements: [
+                            {
+                              id: `boundary-${closedThreadId}`,
+                              kind: 'managed-boundary' as const,
+                              author: { kind: 'human' as const, id: owner.userId },
+                              authority: { kind: 'human' as const, userId: owner.userId },
+                              authoredAt: '2026-12-22T00:00:00.000Z',
+                              state: 'active' as const,
+                              lifetime: {
+                                anchor: {
+                                  owner: threadOwner,
+                                  kind: 'workspace' as const,
+                                  id: workspaceId,
+                                },
+                              },
+                              scope: { subjects: [], actions: [], resources },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                }
+          );
           return {
             ...snapshot,
-            workspaceConfigs: snapshot.workspaceConfigs.filter(
-              (entry) => entry.workspaceId !== workspaceId
-            ),
+            get workspaceConfigs() {
+              options.onPolicyRead?.(() => shutdown.abort());
+              return closedWorkspaceConfigs;
+            },
           };
         };
       }
       return Reflect.get(targetObj, prop, receiver);
     },
   });
-
-  const shutdown = new AbortController();
   const readiness = {
     targetId: target.targetId,
     deploymentId: target.deploymentId,
@@ -168,6 +228,10 @@ async function setupSeededRunner(options: {
     },
   }));
 
+  const startSandboxSpy = vi.fn(async () => {
+    throw new Error('Test stops before Sandbox creation.');
+  });
+
   const runner = createWorkerTurnRunner({
     dataRoot,
     hosts: {
@@ -175,10 +239,8 @@ async function setupSeededRunner(options: {
       watchEpochEnd: () => () => {},
       renewHostLease: () => {},
       objectExchange: {
-        waitForSessionReady: async () => {},
-        startSandboxObject: vi.fn(async () => {
-          throw new Error('Test stops before Sandbox creation.');
-        }),
+        waitForSessionReady: options.waitForSessionReady ?? (async () => {}),
+        startSandboxObject: startSandboxSpy,
         stopSandboxObject: vi.fn(async () => {
           throw new Error('Test stops before Sandbox deletion.');
         }),
@@ -266,9 +328,15 @@ async function setupSeededRunner(options: {
   }
 
   return {
+    dataRoot,
     scope,
     inspectImageSpy,
+    startSandboxSpy,
     enqueueTurn,
+    stopOnly: async () => {
+      shutdown.abort();
+      await runner.stop();
+    },
     close: async () => {
       shutdown.abort();
       await runner.stop();
@@ -337,4 +405,93 @@ describe('a Turn waits and retries when launch authority facts are unreadable', 
       await ctx.close();
     }
   }, 45_000);
+
+  it('does not launch when Core stops while facts cannot be read, and gives the Turn its true end after restart', async () => {
+    // A-POL-67, A-POL-104
+    let hiddenReads = 0;
+    const firstRunner = await setupSeededRunner({
+      hideWorkspacePolicy: () => true,
+      readWorkspacePolicyCount: () => {
+        hiddenReads += 1;
+        return hiddenReads;
+      },
+    });
+
+    let restartedRunner: Awaited<ReturnType<typeof setupSeededRunner>> | null = null;
+    try {
+      const turn = await firstRunner.enqueueTurn('Waiting across Core stop while unreadable');
+      await expect.poll(() => hiddenReads, { timeout: 5_000 }).toBeGreaterThanOrEqual(2);
+      expect(firstRunner.inspectImageSpy).not.toHaveBeenCalled();
+      expect(firstRunner.startSandboxSpy).not.toHaveBeenCalled();
+
+      await firstRunner.stopOnly();
+      expect(firstRunner.inspectImageSpy).not.toHaveBeenCalled();
+      expect(firstRunner.startSandboxSpy).not.toHaveBeenCalled();
+      expect((await getTurnMetadata(firstRunner.scope, turn.turnId))?.status).toBe('pending');
+
+      // After Core restarts with facts readable and the Thread closed, the Turn gets its true refused end.
+      restartedRunner = await setupSeededRunner({
+        dataRoot: firstRunner.dataRoot,
+        hideWorkspacePolicy: () => false,
+        readWorkspacePolicyCount: () => 0,
+        closeThreadId: () => turn.threadId,
+      });
+      await expect
+        .poll(async () => (await getTurnMetadata(restartedRunner!.scope, turn.turnId))?.status, {
+          timeout: 10_000,
+        })
+        .toBe('failed');
+      const ended = await getTurnMetadata(restartedRunner.scope, turn.turnId);
+      expect(ended?.error?.code).toBe('workspace_access_denied');
+      expect(restartedRunner.inspectImageSpy).not.toHaveBeenCalled();
+      expect(restartedRunner.startSandboxSpy).not.toHaveBeenCalled();
+    } finally {
+      if (restartedRunner) await restartedRunner.close();
+      else await firstRunner.close();
+    }
+  });
+
+  it('records a proved refusal even when Core stops during the permission check, without launching', async () => {
+    // A-POL-67, A-POL-104
+    let closedThreadId: string | null = null;
+    let activeThreadId: string | null = null;
+    let armed = false;
+    let policyReads = 0;
+    let abortedDuringRefusal = false;
+    const ctx = await setupSeededRunner({
+      hideWorkspacePolicy: () => false,
+      readWorkspacePolicyCount: () => 0,
+      closeThreadId: () => closedThreadId,
+      waitForSessionReady: async () => {
+        closedThreadId = activeThreadId;
+        armed = true;
+      },
+      onPolicyRead: (abortShutdown) => {
+        if (!armed) return;
+        policyReads += 1;
+        // Read 1 is policyAuthorFacts; read 2 is workspaceResourcePolicy inside the authority snapshot.
+        if (policyReads === 2 && !abortedDuringRefusal) {
+          abortedDuringRefusal = true;
+          abortShutdown();
+        }
+      },
+    });
+
+    try {
+      const turn = await ctx.enqueueTurn('Refused while Core stops');
+      activeThreadId = turn.threadId;
+      await expect
+        .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
+          timeout: 10_000,
+        })
+        .toBe('failed');
+      expect(abortedDuringRefusal).toBe(true);
+      const ended = await getTurnMetadata(ctx.scope, turn.turnId);
+      expect(ended?.error?.code).toBe('workspace_access_denied');
+      expect(ctx.inspectImageSpy).not.toHaveBeenCalled();
+      expect(ctx.startSandboxSpy).not.toHaveBeenCalled();
+    } finally {
+      await ctx.close();
+    }
+  });
 });
