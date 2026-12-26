@@ -25,6 +25,25 @@ export type AssistantGenerativeInvocation = (
   context: ToolExecutionContext
 ) => Promise<unknown>;
 
+const ordered: readonly AssistantGenerativeOperationId[] = [
+  'kernel.apps.list',
+  'kernel.apps.create',
+  'kernel.apps.get',
+  'kernel.schema.update',
+  'kernel.apps.retire',
+  'kernel.records.list',
+  'kernel.records.get',
+  'kernel.records.create',
+  'kernel.records.update',
+  'kernel.records.batch',
+  'generative-ui.publish',
+];
+
+const boundFields = ['workspaceId', 'threadId', 'turnId', 'requestId'] as const;
+const generativeToolSchemas = new Map(
+  ordered.map((name) => [name, operationModelInput(definitions[name].inputSchema, boundFields)])
+);
+
 /**
  * Projects the fixed Kernel and native publication family for one admitted internal command.
  *
@@ -34,27 +53,9 @@ export type AssistantGenerativeInvocation = (
  * @returns Definition-derived Tools with no direct command bypass.
  */
 export function createAssistantGenerativeTools(invoke: AssistantGenerativeInvocation): AgentTool[] {
-  const ordered: AssistantGenerativeOperationId[] = [
-    'kernel.apps.list',
-    'kernel.apps.create',
-    'kernel.apps.get',
-    'kernel.schema.update',
-    'kernel.apps.retire',
-    'kernel.records.list',
-    'kernel.records.get',
-    'kernel.records.create',
-    'kernel.records.update',
-    'kernel.records.batch',
-    'generative-ui.publish',
-  ];
   return ordered.map((name): AgentTool => {
     const definition = definitions[name];
-    const schema = operationModelInput(definition.inputSchema, [
-      'workspaceId',
-      'threadId',
-      'turnId',
-      'requestId',
-    ]);
+    const schema = generativeToolSchemas.get(name)!;
     return Object.freeze({
       name,
       description: definition.description,

@@ -128,6 +128,16 @@ export function listCurrentArtifacts(
   );
 }
 
+/** Lists every Artifact at its current version, most recently updated first. */
+export function listCurrentArtifactsNewestFirst(
+  tx: StorageReadTx
+): readonly { readonly artifactId: string; readonly version: number }[] {
+  return tx.all(
+    `SELECT artifact_id AS artifactId, MAX(accepted_version_id) AS version
+     FROM artifact_version_heads GROUP BY artifact_id ORDER BY MAX(rowid) DESC`
+  );
+}
+
 /** Reads one accepted version, or the current one. The answer is null when there is none. */
 export function readArtifactVersion(
   store: ArtifactStore,

@@ -141,7 +141,7 @@
     "app.search": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1d949144f18e02acc30c08663cd93eb9c67a92c91ae5fb5d92e52ed5fbee07e4"
+      "digest": "sha256:2dfc36d33c7bee3bf9b2bf9de22e1c7b7d35a718dbb25053c2292b7f07008efa"
     },
     "approval.respond": {
       "stability": "settled",

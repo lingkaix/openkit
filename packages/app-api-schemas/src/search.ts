@@ -13,6 +13,7 @@ export const AppSearchResultSchema = z.object({
 /** App-local search response. */
 export const AppSearchResponseSchema = z.object({
   items: z.array(AppSearchResultSchema),
+  truncated: z.boolean().optional(),
 });
 
 /** App-local search result returned by NanoCore. */

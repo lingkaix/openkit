@@ -35524,6 +35524,9 @@
               ],
               "additionalProperties": false
             }
+          },
+          "truncated": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -196857,5 +196860,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:9f3538235cfcbec5302618d61f00c1a25b5e13759fcec245f8e2852c58b9515d"
+  "x-openkit-source-digest": "sha256:dad8991a0c4ae33f4b0f72ad6f4fbd50519d6f0892cd8d276a9ee85ca698ba73"
 }

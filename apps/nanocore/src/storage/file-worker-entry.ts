@@ -84,14 +84,18 @@ import {
   recordAgentEnvironmentPackageSnapshotInWorker,
   serializeAepSnapshotRecord,
 } from '../runtime/aep-snapshot-worker-ops.js';
+import { projectExcerptMessage, projectToolMessage } from '../runtime/history-message-search.js';
+import { decodeItemBody } from '../runtime/history-records.js';
 import type { WorkSources } from '../runtime/source-lineage-read.js';
 import { readWorkerTranscript } from '../runtime/worker-transcript-reading.js';
+import { containsQueryInFields, parseSearchQuery } from '../search-text.js';
 import { removeSecretsOfWorkspaces } from '../vault/vault-encrypted-file-backend.js';
 import { runVaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
 import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
 } from './agent-environment-snapshot-errors.js';
+import { CONTENT_BODY_LIMITS, contentMount } from './content-body.js';
 import { sealDataRootBackup, verifyDataRootBackup } from './data-root-backup.js';
 import { captureDataRoot } from './data-root-capture.js';
 import { WorkerTaskError } from './file-worker-error.js';
@@ -100,6 +104,7 @@ import type {
   FileWorkerBackupDownloadPlan,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
+  FileWorkerMatchedHistoryItem,
   FileWorkerNotebookListPage,
   FileWorkerNotebookRefusal,
   FileWorkerNotebookValidation,
@@ -111,6 +116,7 @@ import type {
   RawWorkspaceConfigFiles,
 } from './file-worker-protocol.js';
 import { findUnsupportedWorkspaceRecord, workspaceLiveDir } from './fs-layout.js';
+import { readImmutableContentBytes } from './immutable-content-read.js';
 import {
   isKnowledgePackagePath,
   type KnowledgePackageFile,
@@ -1072,8 +1078,8 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       if (!existsSync(request.repoPath)) {
         return { matches: [] satisfies readonly FileWorkerKnowledgeSearchMatch[] };
       }
-      const needle = request.query.toLowerCase();
-      if (!needle) {
+      const parsedQuery = parseSearchQuery(request.query);
+      if (!parsedQuery.ok || parsedQuery.query.terms.length === 0) {
         return { matches: [] satisfies readonly FileWorkerKnowledgeSearchMatch[] };
       }
       const notebook = new KnowledgeNotebook({
@@ -1114,11 +1120,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
             : '';
         const title = rawTitle || id;
         const body = parsed.document.body;
-        if (
-          !title.toLowerCase().includes(needle) &&
-          !id.toLowerCase().includes(needle) &&
-          !body.toLowerCase().includes(needle)
-        ) {
+        if (!containsQueryInFields([title, id, body], parsedQuery.query)) {
           continue;
         }
         matches.push({ id, title });
@@ -1858,6 +1860,46 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'subscription-account':
       return runSubscriptionAccountStep(request.step);
+
+    case 'match-history-items': {
+      const parsed = parseSearchQuery(request.query);
+      if (!parsed.ok || parsed.query.terms.length === 0) {
+        return { matches: [] satisfies readonly FileWorkerMatchedHistoryItem[] };
+      }
+      const mount = contentMount(request.dataRoot, request.owner);
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      const matches: FileWorkerMatchedHistoryItem[] = [];
+      for (let index = 0; index < request.entries.length; index += 1) {
+        const file = request.entries[index]!;
+        if (request.excludeTurnId && file.turnId === request.excludeTurnId) continue;
+        let rawText: string;
+        try {
+          const bytes = readImmutableContentBytes(
+            mount,
+            request.owner,
+            file.content,
+            CONTENT_BODY_LIMITS.fileBytes
+          );
+          rawText = decoder.decode(bytes);
+        } catch (error) {
+          throw new WorkerTaskError(
+            'recovery_required',
+            'Control product immutable file cannot be verified.',
+            { cause: error }
+          );
+        }
+        const item = decodeItemBody(request.owner, rawText, file);
+        if (request.projection === 'excerpt') {
+          const match = projectExcerptMessage(item, parsed.query);
+          if (match) matches.push({ index, kind: 'excerpt', match });
+        } else {
+          const match = projectToolMessage(item, parsed.query, request.maxTextBytes);
+          if (match) matches.push({ index, kind: 'tool', match });
+        }
+        if (request.limit !== undefined && matches.length >= request.limit) break;
+      }
+      return { matches };
+    }
   }
 }
 

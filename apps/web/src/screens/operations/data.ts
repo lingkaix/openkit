@@ -52,6 +52,12 @@ export type AppSearchHit = {
   threadId?: string;
 };
 
+/** Product-safe app search page with Core's truncation marker. */
+export type AppSearchPage = {
+  items: AppSearchHit[];
+  truncated: boolean;
+};
+
 /** Exact interrupted-worker retry command, including stable request identity. */
 export type RetryInterruptedWorkerInput = {
   workspaceId: string;
@@ -327,17 +333,20 @@ export function useAppSearch(query: string) {
   const client = useCoreClient();
   return useQuery({
     queryKey: operationsKeys.search(query),
-    queryFn: async ({ signal }): Promise<AppSearchHit[]> => {
+    queryFn: async ({ signal }): Promise<AppSearchPage> => {
       try {
         const payload = await client.operations['app.search']({ query });
         signal.throwIfAborted();
-        return payload.items.map((item) => ({
-          kind: item.kind,
-          id: safeText(item.id),
-          title: safeText(item.title),
-          ...(item.workspaceId ? { workspaceId: safeText(item.workspaceId) } : {}),
-          ...(item.threadId ? { threadId: safeText(item.threadId) } : {}),
-        }));
+        return {
+          items: payload.items.map((item) => ({
+            kind: item.kind,
+            id: safeText(item.id),
+            title: safeText(item.title),
+            ...(item.workspaceId ? { workspaceId: safeText(item.workspaceId) } : {}),
+            ...(item.threadId ? { threadId: safeText(item.threadId) } : {}),
+          })),
+          truncated: payload.truncated === true,
+        };
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof ApiCallError) {
