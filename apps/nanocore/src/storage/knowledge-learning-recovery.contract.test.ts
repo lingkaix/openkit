@@ -3,8 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { readMaintenancePriorState } from '../runtime/knowledge-learning-read.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
@@ -22,7 +26,9 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { workspaceGenerationPath } from './fs-layout.js';
+import { CORE_CALLER } from './storage-caller.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let seed: string;
@@ -367,3 +373,103 @@ it('an unreadable Proposal interrupts only its own recovery and leaves its messa
   expect(ok(await learn()).outcome).toBe('no-change');
   expect(received).toBe(true);
 });
+
+it('retains a full list of deferred work across a failed run, a revision and a restart (A-KNW-14)', async () => {
+  const { workspaceId, owner, dataRoot } = team;
+  await writeFile(join(bin, 'release'), '');
+  proposeHours();
+  const proposal = ok(await learn());
+  expect(proposal.outcome).toBe('review-required');
+  const { id: threadId } = ok(
+    await call('thread.create', { name: 'Seats', visibility: 'workspace' })
+  );
+  const append = async (text: string) =>
+    ok(await call('thread.message-append', { threadId, text })).turnId;
+  const ids: string[] = [];
+  for (let n = 0; n < 64; n++) ids.push(await append(`Seat ${n}`));
+
+  // Arrange a completed run which saw these 64 Turns while they were still running.
+  // All have ended by the time Core opens the Workspace again.
+  await core.stop();
+  const scope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+  const id = allocateEntityId('tu');
+  try {
+    await createTurn(scope, {
+      turn: {
+        id,
+        owner: { kind: 'workspace', workspaceId },
+        threadId: proposal.threadId,
+        triggerActor: { kind: 'user', id: owner.userId },
+        error: null,
+        configVersion: null,
+        startedAt: new Date().toISOString(),
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Maintain',
+      start: true,
+    });
+    const { currentAdmissionOrder } = await readMaintenancePriorState(scope, proposal.threadId, id);
+    await recordTurn(scope, id, {
+      knowledgeMaintenance: {
+        learnedThroughAdmissionOrder: currentAdmissionOrder - 1,
+        deferredRunningTurnIds: ids,
+      },
+    });
+    await endTurn(scope, id, { outcome: 'completed' });
+  } finally {
+    await shutdownCoreStorageClient(dataRoot);
+  }
+  core = await start();
+  ids.push(await append('Last seat.'));
+  provider.answer = () => ({ status: 400, message: 'Model setting refused.' });
+  expect(ok(await learn()).outcome).toBe('failed');
+
+  const note = 'Seats must be reserved.';
+  const enter = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  provider.answer = async ({ raw }) => {
+    if (raw.includes(note)) return { text: 'Held.', hold: true };
+    enter.resolve();
+    await release.promise;
+    return submit;
+  };
+  const revision = call('knowledge.maintain', {
+    proposalId: proposal.proposalId,
+    instruction: 'Revise.',
+  });
+  const requestId = randomUUID();
+  const tell = () => call('knowledge.tell', { content: note }, requestId);
+  let kept: { sourceId: string; keptReason: string };
+  try {
+    await Promise.race([
+      enter.promise,
+      revision.then(() => {
+        throw new Error('Revision ended before model work.');
+      }),
+    ]);
+    kept = ok(await tell());
+    expect(kept.keptReason).toBe('busy');
+  } finally {
+    release.resolve();
+  }
+  expect(ok(await revision).outcome).toBe('no-change');
+  await expect.poll(provider.waiting, { timeout: 30000 }).toBe(1);
+  await core.kill();
+
+  const delivered: string[] = [];
+  provider.answer = ({ raw }) => {
+    if (raw.includes(note)) delivered.push(note);
+    delivered.push(
+      ...ids.filter((id) => raw.includes(id)).sort((a, b) => raw.indexOf(a) - raw.indexOf(b))
+    );
+    return submit;
+  };
+  core = await start();
+  await expect
+    .poll(async () => ok(await tell()), { timeout: 30000 })
+    .toMatchObject({ outcome: 'no-change', sourceId: kept.sourceId });
+  expect(delivered).toEqual([note]);
+  for (let i = 0; i < 6; i++) expect(ok(await learn()).outcome).toBe('no-change');
+  expect(delivered).toEqual([note, ...ids]);
+}, 180000);
