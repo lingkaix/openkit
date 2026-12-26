@@ -38,6 +38,10 @@ Confirmed native Codex compaction uses only the adapter-validated ephemeral `req
 
 Worker inference refuses a syntactically valid model outside its authenticated AEP with `worker_logical_model_not_allowed` before Provider or capability effects. It uses the same refusal when a primary request names a logical model other than the Turn selection in that AEP. Validated prewarm, compaction, and runtime-native child evidence keep their own selection within the allowed set. Caller-supplied scope, Provider, state and other lineage authority retain `worker_inference_lineage_mismatch`; request-shape validation remains separate.
 
+When one Responses answer requests several Tools, the Gateway keeps those calls together and matches each result by its call ID. Text and reasoning between calls stay in order on Anthropic and Responses. Chat carries the text in one content field alongside its ordered list of calls. The [provider request tests](pi-ai-parallel-calls.test.ts) cover the Assistant and Worker routes and the serialized history of single calls.
+
+When a user or assistant message separates results from one group, pi-ai can insert a placeholder for each outstanding call before its real result, a sequence no live run has shown so far.
+
 ## Verification
 
 Run the focused Gateway, dispatcher, upstream client, provider-subscription, usage, mapping, and prompt-cache tests affected by the change, followed by the package gates in the [NanoCore source guide](../README.md).
