@@ -17,7 +17,7 @@ export function Switch({ children, className, ...props }: SwitchProps) {
   return (
     <AriaSwitch
       {...props}
-      className={`group flex min-h-control-md items-center gap-2 text-sm text-fg outline-none data-[disabled]:text-disabled-fg ${typeof className === 'string' ? className : ''}`}
+      className={`group relative flex min-h-control-md items-center gap-2 text-sm text-fg outline-none data-[disabled]:text-disabled-fg ${typeof className === 'string' ? className : ''}`}
     >
       {({ isSelected }) => (
         <>

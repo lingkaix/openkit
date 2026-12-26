@@ -81,6 +81,25 @@ for (const touch of [false, true]) {
   });
 }
 
+for (const touch of [false, true]) {
+  test(`focusing a Switch keeps the ${touch ? 'touch' : 'desktop'} gallery in its frame`, async ({
+    browser,
+  }) => {
+    const page = await newPage(browser, touch);
+    await openGallery(page);
+    const control = page.getByRole('switch', { name: 'Ask before spending' });
+    const label = page.getByText('Ask before spending', { exact: true });
+    await label.evaluate((node) => node.scrollIntoView({ block: 'center' }));
+    await expect(label).toBeInViewport();
+    const pageY = await page.evaluate(() => window.scrollY);
+    await control.focus();
+    expect(await page.evaluate(() => window.scrollY)).toBe(pageY);
+    await expect(label).toBeInViewport();
+    await page.keyboard.press('Space');
+    await expect(control).not.toBeChecked();
+  });
+}
+
 /** S2 Tooltip: React Aria on hover and focus, 160px wide at most on desktop. */
 test('shows the S2 tooltip on keyboard focus within its maximum width', async ({ browser }) => {
   const page = await newPage(browser, false);
