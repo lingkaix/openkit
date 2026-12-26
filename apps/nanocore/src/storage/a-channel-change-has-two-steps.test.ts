@@ -1,5 +1,7 @@
 import type { Channel, Connection, Manage, ManagementCalls } from '@openkit/channels';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { createCredentialOperationImplementations } from '../auth/credential-operations.js';
+import * as identityStorage from '../auth/identity-storage.js';
 import { createChannelManagementModule } from '../composition/channel-management.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
@@ -13,6 +15,7 @@ const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
 const TIME = '2026-12-22T00:00:00.000Z';
 const SECRET_PLACE = 'the-outside-place';
+const KEY = 'a'.repeat(32);
 const as: OperationInvocationContext = {
   kind: 'public',
   actor: { kind: 'session', userId: MEMBER },
@@ -43,15 +46,13 @@ function setup(shared: Partial<Connection> = {}) {
     return true as ManagementCalls['commit']['output'];
   });
   const answers: { [K in keyof ManagementCalls]?: (input: never) => unknown } = {
-    configuration: () => ({ connections: [connection], channels: [channel] }),
+    configuration: () => ({ connections: [{ ...connection, keyId: KEY }], channels: [channel] }),
     list: () => {
       const { id, connection: on, inside, outside, state, since } = channel;
       const { settings: _, by: _by, held: problem, ...shown } = connection;
       return {
         channels: [{ id, connection: on, inside, outside, state, since, expiresAt: null }],
-        connections: [
-          { ...shown, ready: true, input: true, needsKey: false, problem, lastRequestAt: TIME },
-        ],
+        connections: [{ ...shown, ready: true, input: true, problem, lastRequestAt: TIME }],
       };
     },
     'connection-stop': () => true,
@@ -86,10 +87,10 @@ function setup(shared: Partial<Connection> = {}) {
   const invoke = createOperationEngine(
     {
       ...module.operations!,
-      'credential.revoke': async (input, context) => {
-        await module.keys.end(input.id, context);
-        return { status: 'revoked' };
-      },
+      ...createCredentialOperationImplementations({
+        ...{ coreDb: { dataRoot: fixture.dataRoot }, mode: 'server' },
+        extensionKeys: module.keys,
+      }),
     },
     admission
   );
@@ -176,13 +177,14 @@ it('makes no change before Core has compared the Tokens with the records', async
 });
 
 const id = 'connection';
+const key = { kind: 'extension-key', id: `${id}.${KEY}` } as const;
 const shared = () => ({ owner: { kind: 'workspace' as const, id: fixture.workspaceId } });
 const settings = { kind: 'settings', name: 'Bridge', settings: {}, enabled: false } as const;
 
 it.each([
   ['connection-key', 'channel.connection-update', { id, change: { kind: 'key' } }, null],
   ['connection-account', 'channel.connection-update', { id, change: { kind: 'account' } }, null],
-  ['connection-key-end', 'credential.revoke', { kind: 'extension-key', id }, null],
+  ['connection-key-end', 'credential.revoke', key, null],
   ['connection-settings', 'channel.connection-update', { id, change: settings }, null],
   ['connection-retry', 'channel.connection-retry', { id }, 'It stopped.'],
   ['connection-remove', 'channel.connection-remove', { id }, null],
@@ -199,6 +201,66 @@ it.each([
     expect(calls.at(-1)).toBe('connection-go');
   }
 );
+
+it('hides a key whose manager loses the right while the list still reads other credentials', async () => {
+  const { invoke, withdraw } = setup(shared());
+  const keys = async () => {
+    const { items, extensionKeysUnavailable } = await invoke('credential.list', {}, as);
+    expect(extensionKeysUnavailable).toBeUndefined();
+    return items.map((item) => item.id);
+  };
+  expect(await keys()).toEqual([key.id]);
+  const read = identityStorage.readCredentialSnapshotOffMain;
+  const later = vi.spyOn(identityStorage, 'readCredentialSnapshotOffMain');
+  later.mockImplementation(async (...input) => {
+    const snapshot = await read(...input);
+    await withdraw();
+    return snapshot;
+  });
+  try {
+    expect(await keys()).toEqual([]);
+  } finally {
+    later.mockRestore();
+  }
+});
+
+const ends = () =>
+  fixture.core
+    .prepare(
+      `SELECT outcome, summary FROM audit_events
+       WHERE action = 'auth.program-key.revoke' AND resource = ? AND actor_json LIKE ?
+       ORDER BY rowid`
+    )
+    .all(`program-key:${key.id}`, `%${MEMBER}%`);
+const asked = { outcome: 'unknown', summary: expect.stringContaining('no answer yet') };
+
+it.each([
+  ['credential.revoke', key, 'by request'],
+  ['channel.connection-update', { id, change: { kind: 'key' } }, 'because a new key replaced it'],
+  ['channel.connection-remove', { id }, 'with its connection'],
+] as const)(
+  '%s records who ended a key, and never an end that it does not know (A-EVD-1)',
+  async (operation, input, why) => {
+    const { invoke, during } = setup();
+    await invoke(operation, input as never, as);
+    const ended = { outcome: 'succeeded', summary: `Program key ${key.id} ended ${why}.` };
+    expect(ends()).toEqual([asked, ended]);
+
+    during('connection-stop', () => {
+      throw new Error('No answer');
+    });
+    await expect(invoke(operation, input as never, as)).rejects.toMatchObject({ status: 503 });
+    expect(ends()).toEqual([asked, ended, asked]);
+  }
+);
+
+it('records that a key was not ended for a member who lost the right', async () => {
+  const { invoke, during, withdraw } = setup(shared());
+  during('connection-stop', withdraw);
+  await expect(invoke('credential.revoke', key, as)).rejects.toMatchObject({ status: 403 });
+  const kept = { outcome: 'failed', summary: `Program key ${key.id} was not ended.` };
+  expect(ends()).toEqual([asked, kept]);
+});
 
 it('gives the new key to a member who still has the right after a change of the owner', async () => {
   const { manage, invoke, during } = setup(shared());
@@ -232,7 +294,7 @@ it('makes no key for a member whose stay in the Workspace cannot be proved', asy
     manage.mock.calls.map(([op]) => op).filter((op) => op.startsWith('connection-'));
   expect(changes()).toEqual([]);
   // This member can still turn the connection off, so they can also end its key.
-  await invoke('credential.revoke', { kind: 'extension-key', id }, as);
+  await invoke('credential.revoke', key, as);
   expect(changes()).toEqual(['connection-stop', 'connection-key-end', 'connection-go']);
 });
 

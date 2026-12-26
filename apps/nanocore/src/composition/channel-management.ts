@@ -2,11 +2,13 @@ import { isDeepStrictEqual } from 'node:util';
 import type { OperationOutput } from '@openkit/app-api-schemas';
 import type { Channel, Connection, Manage, ManagementCalls } from '@openkit/channels';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { recordServerAuditEvent } from '../audit-events.js';
 import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
 import {
   DeploymentAdminRequiredError,
   type OpenKitAccessTokenRecord,
 } from '../auth/access-token-store.js';
+import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import {
   grantChannelToken,
   readChannelTokens,
@@ -38,6 +40,7 @@ import type { CoreModule, CoreServices } from './core-module.js';
 
 type Inside = Channel['inside'];
 type Records = ManagementCalls['configuration']['output'];
+type KnownConnection = Records['connections'][number];
 type Owner = Connection['owner'];
 type Refusal = Exclude<Extract<ManagementCalls['open']['output'], { refused: unknown }>, never>;
 type Prepared = Exclude<ManagementCalls['prepare']['output'], Refusal>;
@@ -55,8 +58,7 @@ const REFUSED = 'This Workspace does not allow Channels.';
 const NO_ACCESS = 'You have no access to the Workspace of this Channel now.';
 const NEEDS_KEY =
   'This connection needs a new key. The member who received the last one has left the Workspace, or a restore could not confirm their membership. A present member who may change the Workspace must make the new key.';
-const KEY_ENDED =
-  'The key of this connection was ended. The person who manages it must make a new key.';
+const KEY_ENDED = 'The key of this connection was ended. The connection waits for a new key.';
 const NO_STAY =
   'OpenKit cannot confirm your membership in this Workspace, so it made no key. Nothing has changed.';
 
@@ -93,6 +95,12 @@ function accepted<T extends object | true>(result: T | Refusal): T {
   if (typeof result === 'object' && 'refused' in result) throw refusal(result.refused);
   return result as T;
 }
+
+/** OpenKit starts every other program itself, so only an own program has a key. */
+const isKeyEnded = ({ program, keyId }: KnownConnection) => program === 'own' && keyId === null;
+
+/** The public name of one issued key. The connection is found with it also after the key has ended. */
+const keySelector = (connection: string, keyId: string) => `${connection}.${keyId}`;
 
 const workspacesOf = (inside: Inside) =>
   inside.kind === 'agent' ? [inside.workspace] : inside.workspaces;
@@ -224,7 +232,15 @@ export function createChannelManagementModule(
     context: AdmittedOperationContext,
     use: (rights: ReturnType<typeof rightsOf>) => Promise<T> | T
   ): Promise<T> {
-    const records = await ask('configuration', null);
+    return withRightsTo(await ask('configuration', null), context, use);
+  }
+
+  /** Reads what the person may do now with records that Core has already. */
+  async function withRightsTo<T>(
+    records: Records,
+    context: AdmittedOperationContext,
+    use: (rights: ReturnType<typeof rightsOf>) => Promise<T> | T
+  ): Promise<T> {
     const actor = publicOperationActor(context);
     const authority = workspaceAuthority(admission, actor);
     const holders = records.connections.flatMap(({ owner, by }) =>
@@ -330,7 +346,7 @@ export function createChannelManagementModule(
       },
 
       /** A connection of somebody else does not exist for this person. */
-      managed(id: string): Connection {
+      managed(id: string): KnownConnection {
         const connection = connectionOf(id);
         const access = connection && accessTo(connection);
         if (!access) throw refusal('not-found');
@@ -347,9 +363,9 @@ export function createChannelManagementModule(
       },
 
       /** What stops a connection, in words for a person who can only use it. */
-      connectionProblem(connection: Connection, needsKey: boolean): string | null {
+      connectionProblem(connection: KnownConnection): string | null {
         if (accessTo(connection) && !hasOwner(connection)) return NEEDS_KEY;
-        if (needsKey) return KEY_ENDED;
+        if (isKeyEnded(connection)) return KEY_ENDED;
         if (!connection.enabled) return 'The connection of this Channel is turned off.';
         return connection.held === null
           ? null
@@ -400,14 +416,14 @@ export function createChannelManagementModule(
       const { connections: known } = rights.records;
       let isUnfinished = !isDeepStrictEqual(records, rights.records);
       const connections = listed.connections.flatMap(
-        ({ account, problem, lastRequestAt, needsKey, ...shown }) => {
+        ({ account, problem, lastRequestAt, ...shown }) => {
           const connection = known.find(({ id }) => id === shown.id);
           const access = connection && rights.accessTo(connection);
           if (!access) return [];
           const canManage = access === 'manage';
           // A program can still run with the key of a member who has left. It cannot take a code.
           const hasHolder = hasOwner(connection);
-          const seen = !hasHolder ? NEEDS_KEY : needsKey ? KEY_ENDED : problem;
+          const seen = !hasHolder ? NEEDS_KEY : isKeyEnded(connection) ? KEY_ENDED : problem;
           const forManager = { account, problem: seen, lastRequestAt };
           return [
             {
@@ -417,7 +433,6 @@ export function createChannelManagementModule(
           ];
         }
       );
-      const keyless = new Set(listed.connections.flatMap((c) => (c.needsKey ? [c.id] : [])));
       const channels = listed.channels.flatMap((shown) => {
         const connection = known.find(({ id }) => id === shown.connection);
         if (!connection) return [];
@@ -426,7 +441,7 @@ export function createChannelManagementModule(
         const problem =
           token?.problem ??
           rights.insideProblem(shown.inside) ??
-          rights.connectionProblem(connection, keyless.has(connection.id));
+          rights.connectionProblem(connection);
         // Without a Token the Channel cannot act, whatever its record says.
         const state = shown.state === 'open' && !token?.isUsable ? 'paused' : shown.state;
         return [{ ...shown, state, expiresAt: token?.expiresAt ?? shown.expiresAt, problem }];
@@ -497,27 +512,75 @@ export function createChannelManagementModule(
   /**
    * Every change of a connection has one order: its program stops if `check` says so, which can wait
    * for an open message; then Core reads the rights of that moment; then `store` runs. If the rights
-   * ended during the wait, nothing has changed and the program goes on with its key.
+   * ended during the wait, nothing has changed and the program goes on with its key. `endsKey` says
+   * why the change ends the present key, for the Audit.
    */
   async function changeConnection<T>(
     context: AdmittedOperationContext,
     id: string,
-    check: (rights: ReturnType<typeof rightsOf>, connection: Connection) => boolean,
-    store: (rights: ReturnType<typeof rightsOf>, connection: Connection) => Promise<T>
+    check: (rights: ReturnType<typeof rightsOf>, connection: KnownConnection) => boolean,
+    store: (rights: ReturnType<typeof rightsOf>, connection: KnownConnection) => Promise<T>,
+    endsKey?: string
   ): Promise<T> {
+    const { stops, keyId } = await withRights(context, (rights) => {
+      const connection = rights.managed(id);
+      return { stops: check(rights, connection), keyId: connection.keyId };
+    });
     const act = async () => {
       await context.recheckAdmission?.();
       return withRights(context, (rights) => store(rights, rights.managed(id)));
     };
-    if (!(await withRights(context, (rights) => check(rights, rights.managed(id))))) return act();
-    accepted(await ask('connection-stop', { id }));
-    try {
-      return await act();
-    } finally {
-      await ask('connection-go', { id }).catch((cause) =>
-        logRedactedErrorCause('channel_connection_not_released', cause)
+    if (!stops) return act();
+    const run = async () => {
+      accepted(await ask('connection-stop', { id }));
+      try {
+        return await act();
+      } finally {
+        await ask('connection-go', { id }).catch((cause) =>
+          logRedactedErrorCause('channel_connection_not_released', cause)
+        );
+      }
+    };
+    return endsKey && keyId ? recordKeyEnd(context, keySelector(id, keyId), endsKey, run) : run();
+  }
+
+  /**
+   * A-EVD-1: the Audit names who ended a key. Core and the extension share no transaction, so the
+   * record of the unknown outcome comes first. It is the last word if no answer comes, or if Core
+   * stops before the answer.
+   */
+  async function recordKeyEnd<T>(
+    context: AdmittedOperationContext,
+    selector: string,
+    why: string,
+    run: () => Promise<T>
+  ): Promise<T> {
+    const record = (outcome: 'unknown' | 'succeeded' | 'failed', summary: string) =>
+      recordServerAuditEvent(dataRoot, {
+        action: 'auth.program-key.revoke',
+        resource: `program-key:${selector}`,
+        actor: context.actorRef,
+        ...(context.delegatedBy && { delegatedBy: context.delegatedBy }),
+        authentication:
+          context.authentication ?? auditAuthenticationFromActor(publicOperationActor(context)),
+        outcome,
+        summary: `Program key ${selector} ${summary}`,
+      });
+    const recordAnswer = (...answer: Parameters<typeof record>) =>
+      record(...answer).catch((cause) =>
+        logRedactedErrorCause('program_key_end_answer_not_recorded', cause)
       );
+    await record('unknown', `is to end ${why}. OpenKit has no answer yet.`);
+    let result: T;
+    try {
+      result = await run();
+    } catch (error) {
+      if (error instanceof OperationError && error.status < 500)
+        await recordAnswer('failed', 'was not ended.');
+      throw error;
     }
+    await recordAnswer('succeeded', `ended ${why}.`);
+    return result;
   }
 
   const channelsOn = ({ channels }: Records, connection: string) =>
@@ -650,7 +713,8 @@ export function createChannelManagementModule(
                 return true;
               },
               async (rights, { owner }) =>
-                accepted(await ask('connection-key', { id, ...rights.keyHolder(owner) }))
+                accepted(await ask('connection-key', { id, ...rights.keyHolder(owner) })),
+              'because a new key replaced it'
             ));
         }
         return withKey(context, id, key);
@@ -676,7 +740,8 @@ export function createChannelManagementModule(
           async ({ records }) => {
             accepted(await ask('connection-remove', { id }));
             return channelsOn(records, id);
-          }
+          },
+          'with its connection'
         );
         await settle(actor, channels);
         return { id };
@@ -697,29 +762,34 @@ export function createChannelManagementModule(
   };
 
   const keys: ExtensionKeys = {
-    list: async (context) => {
+    read: async (context) => {
       const { userId } = publicOperationActor(context);
-      const { connections } = await ask('list', { user: userId });
-      return withRights(context, ({ records, accessTo }) =>
-        connections.flatMap(({ id, name, program, needsKey, lastRequestAt }) => {
-          const connection = records.connections.find((c) => c.id === id);
-          const isShown = connection && accessTo(connection) === 'manage';
-          return isShown && program === 'own' && !needsKey
-            ? [{ id, name, lastUsedAt: lastRequestAt }]
-            : [];
-        })
-      );
+      const listed = await ask('list', { user: userId });
+      const records = await ask('configuration', null);
+      const lastUse = new Map(listed.connections.map((c) => [c.id, c.lastRequestAt]));
+      return () =>
+        withRightsTo(records, context, ({ accessTo }) =>
+          records.connections.flatMap((connection) => {
+            const { id, name, keyId } = connection;
+            return keyId && accessTo(connection) === 'manage'
+              ? [{ id: keySelector(id, keyId), name, lastUsedAt: lastUse.get(id) ?? null }]
+              : [];
+          })
+        );
     },
-    end: (id, context) =>
+    end: (selector, context) =>
       change(context, async () => {
+        const [id = '', keyId = ''] = selector.split('.');
         await changeConnection(
           context,
           id,
-          (_rights, { program }) => {
-            if (program !== 'own') throw refusal('not-found');
-            return true;
+          (_rights, connection) => {
+            if (connection.program !== 'own') throw refusal('not-found');
+            // A key that has ended already needs no stop, so the program with a later key goes on.
+            return connection.keyId === keyId;
           },
-          async () => accepted(await ask('connection-key-end', { id }))
+          async () => accepted(await ask('connection-key-end', { id, keyId })),
+          'by request'
         );
       }),
   };

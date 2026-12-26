@@ -66,6 +66,12 @@ type Selection =
       forMcpClient: boolean;
     };
 type Issued = { token: string; expiresAt: string; cutoff?: string | null };
+type ExtensionKey = Extract<InboundCredentialRecord, { kind: 'extension-key' }>;
+/** What happened to the key that this person last tried to end. */
+type KeyResult = { userId: string | undefined; key: ExtensionKey; isEnded: boolean };
+
+/** Names can be equal. The end of the identifier tells two keys apart. */
+const keyName = ({ name, id }: ExtensionKey) => `${name}, ID ${id.slice(-8)}`;
 
 function FollowingAccess({ other = false }: { other?: boolean }) {
   if (other)
@@ -154,6 +160,9 @@ export function AccessTokensScreen() {
   const { inventory, current } = useAccountCredentials(true);
   const identity = useAccountIdentity();
   const caller = identity.isSuccess && !identity.isFetching ? identity.data : undefined;
+  // The list can lose the key, or fail to load, just after the attempt. The result stays here.
+  const [keyResult, setKeyResult] = useState<KeyResult>();
+  const shownResult = keyResult?.userId === identity.data?.userId ? keyResult : undefined;
   return (
     <Page>
       <PageHeader
@@ -161,6 +170,16 @@ export function AccessTokensScreen() {
         title="Credentials"
         subtitle="Manage access for clients and other connections."
       />
+      {shownResult?.isEnded === true ? (
+        <p role="status" className="break-words">
+          Key ended: {keyName(shownResult.key)}.
+        </p>
+      ) : null}
+      {shownResult?.isEnded === false ? (
+        <InlineAlert
+          message={`Couldn't confirm that this key was ended: ${keyName(shownResult.key)}. Its program may still use it. Try again.`}
+        />
+      ) : null}
       {inventory.isError ? (
         isAccessDenied(inventory.error) ? (
           <EmptyState
@@ -188,6 +207,7 @@ export function AccessTokensScreen() {
             (item) => item.kind !== 'auth-session' && item.kind !== 'access-token'
           )}
           isIncomplete={inventory.data.extensionKeysUnavailable === true}
+          onKeyResult={(key, isEnded) => setKeyResult({ userId: caller?.userId, key, isEnded })}
           admin={inventory.data.canManageServerCredentials}
           canDelegate={current?.canManageOperationsDelegation === true}
           blocked={!current}
@@ -204,6 +224,7 @@ function Credentials({
   tokens: inventoryTokens,
   other,
   isIncomplete,
+  onKeyResult,
   admin,
   canDelegate,
   blocked,
@@ -212,6 +233,7 @@ function Credentials({
   tokens: Token[];
   other: Exclude<InboundCredentialRecord, { kind: 'auth-session' | 'access-token' }>[];
   isIncomplete: boolean;
+  onKeyResult: (key: ExtensionKey, isEnded: boolean) => void;
   admin: boolean;
   canDelegate: boolean;
   blocked: boolean;
@@ -305,6 +327,13 @@ function Credentials({
           void cache.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
         throw new Error("Couldn't confirm the change.");
       }
+    },
+    onSuccess: (_result, item) => {
+      setReviewId(null);
+      if (item.kind === 'extension-key') onKeyResult(item, true);
+    },
+    onError: (_error, item) => {
+      if (item.kind === 'extension-key') onKeyResult(item, false);
     },
     onSettled: refresh,
   });
@@ -576,13 +605,9 @@ function Credentials({
       {(other.length > 0 || isIncomplete) && !(admin && lookupOwner) ? (
         <section className="flex flex-col gap-3" aria-label="Other connections">
           <h2 className="font-heading text-lg font-bold">Other connections</h2>
-          {revoke.isSuccess ? (
+          {revoke.isSuccess && revoke.variables.kind !== 'extension-key' ? (
             <p role="status">
-              {revoke.variables.kind === 'extension-key'
-                ? 'Key ended.'
-                : revoke.data.status === 'ending'
-                  ? 'Connection is ending.'
-                  : 'Connection revoked.'}
+              {revoke.data.status === 'ending' ? 'Connection is ending.' : 'Connection revoked.'}
             </p>
           ) : null}
           {isIncomplete ? (
@@ -595,7 +620,7 @@ function Credentials({
                 .filter((item) =>
                   matchesLoadedRow(filter, {
                     outcome: credentialStatus(item),
-                    title: item.kind === 'extension-key' ? item.name : item.kind,
+                    title: item.kind === 'extension-key' ? keyName(item) : item.kind,
                     at: credentialTime(item),
                   })
                 )
@@ -622,7 +647,6 @@ function Credentials({
                         item={item}
                         reviewing={reviewing}
                         busy={busy}
-                        failed={failed}
                         onReview={review}
                         onRevoke={() => revoke.mutate(item)}
                       />
@@ -830,41 +854,51 @@ function ExtensionKeyRow({
   item,
   reviewing,
   busy,
-  failed,
   onReview,
   onRevoke,
 }: {
-  item: Extract<InboundCredentialRecord, { kind: 'extension-key' }>;
+  item: ExtensionKey;
   reviewing: boolean;
   busy: boolean;
-  failed: boolean;
   onReview: () => void;
   onRevoke: () => void;
 }) {
+  const name = keyName(item);
   return (
     <ListRow className="flex-wrap">
       <div className="min-w-0 flex-1 basis-full sm:basis-auto">
         <p className="truncate text-sm font-bold text-fg-strong">Program key · {item.name}</p>
         <p className="text-xs text-fg-muted">
+          ID {item.id.slice(-8)} ·{' '}
           {item.lastUsedAt
             ? `Last used ${localTime(item.lastUsedAt)}`
             : 'Not used since the server or the connection last changed'}
         </p>
         {reviewing ? (
-          <p>The program stops at once. Its connection stays, and you can make a new key there.</p>
+          <p className="break-words">
+            End this key: {name}? Its program stops at once. The connection stays and waits for a
+            new key.
+          </p>
         ) : null}
       </div>
-      {failed ? (
-        <div className="basis-full">
-          <InlineAlert message="Couldn't confirm that the key was ended. The program may still use it. Try again." />
-        </div>
-      ) : null}
       <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
-        <Button size="sm" variant="secondary" isDisabled={busy} onPress={onReview}>
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={busy}
+          onPress={onReview}
+          aria-label={`${reviewing ? 'Keep key' : 'Review ending'}: ${name}`}
+        >
           {reviewing ? 'Keep key' : 'Review ending'}
         </Button>
         {reviewing ? (
-          <ActionButton size="sm" isQuiet isDisabled={busy} onPress={onRevoke}>
+          <ActionButton
+            size="sm"
+            isQuiet
+            isDisabled={busy}
+            onPress={onRevoke}
+            aria-label={`End key: ${name}`}
+          >
             End key
           </ActionButton>
         ) : null}

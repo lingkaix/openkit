@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { OpenKitAccessTokenRecordSchema } from './auth.js';
 import { NanoHostTransportTokenRecordSchema } from './nanohost.js';
 
-/** The extension that made the key chose this selector. It is not the key. */
+/** Names one issued key of an extension. It is not the key, and a later key has another name. */
 const ExtensionKeyIdSchema = z.string().min(1).max(256);
 
 /** One redacted projection over the original inbound credential owners. */

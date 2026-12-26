@@ -110,11 +110,18 @@ const EXTENSION_KEYS_LIMIT_MS = 5_000;
 
 /** The owner of keys that let external programs reach OpenKit through an extension. */
 export interface ExtensionKeys {
-  /** The keys that this person can end. */
-  list(
+  /**
+   * Reads the keys, and gives the function that decides which of them this person can manage at the
+   * moment of its call. A caller that sees a key cannot always end it: `credential.revoke` has its
+   * own rule of entry.
+   */
+  read(
     context: AdmittedOperationContext
-  ): Promise<{ id: string; name: string; lastUsedAt: string | null }[]>;
-  /** Ends the key, its session and a waiting request. It refuses a key that `list` does not show. */
+  ): Promise<() => Promise<{ id: string; name: string; lastUsedAt: string | null }[]>>;
+  /**
+   * Ends exactly this key, its session and a waiting request. A key that has ended already stays so,
+   * and a later key of the same connection goes on.
+   */
   end(id: string, context: AdmittedOperationContext): Promise<void>;
 }
 
@@ -188,20 +195,21 @@ export function createCredentialOperationImplementations(
 
   /** A-IDN-12: without the extension a person must still see and end every other credential. */
   const readExtensionKeys = async (context: AdmittedOperationContext) => {
-    if (!owners.extensionKeys) return [];
+    if (!owners.extensionKeys) return async () => [];
+    const failed = (cause: unknown) => {
+      logRedactedErrorCause('extension_keys_unavailable', cause);
+      return null;
+    };
     const limit = Promise.withResolvers<null>();
     const timer = setTimeout(() => limit.resolve(null), EXTENSION_KEYS_LIMIT_MS);
-    const keys = await Promise.race([
-      owners.extensionKeys.list(context).catch((cause) => {
-        logRedactedErrorCause('extension_keys_unavailable', cause);
-        return null;
-      }),
+    const decide = await Promise.race([
+      owners.extensionKeys.read(context).catch(failed),
       limit.promise,
     ]);
     clearTimeout(timer);
     context.signal?.throwIfAborted();
     await context.recheckAdmission?.();
-    return keys;
+    return decide && (() => decide().catch(failed));
   };
 
   const readOptionalServerPolicy = (db: ReturnType<typeof storage>) => {
@@ -219,7 +227,7 @@ export function createCredentialOperationImplementations(
     'credential.list': async (_input, context) => {
       const actor = publicOperationActor(context);
       const db = storage();
-      const extensionKeys = await readExtensionKeys(context);
+      const decideExtensionKeys = await readExtensionKeys(context);
       const { policy: serverPolicy, unavailable: serverPolicyUnavailable } =
         readOptionalServerPolicy(db);
       const initialSnapshot = await readCredentialSnapshotOffMain(db.dataRoot, {
@@ -304,6 +312,8 @@ export function createCredentialOperationImplementations(
           items.push({ kind: 'nanohost-transport', id: record.tokenId, record });
         }
       }
+      // Every other read is done, so a right that ended meanwhile hides its key.
+      const extensionKeys = decideExtensionKeys && (await decideExtensionKeys());
       for (const key of extensionKeys ?? []) items.push({ kind: 'extension-key', ...key });
       return {
         items,

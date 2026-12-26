@@ -31,6 +31,8 @@ const keysOf = async (core: Core, person: Person) =>
   (await credentials(core, person)).items.filter(
     (item): item is Key => item.kind === 'extension-key'
   );
+const keyOf = async (core: Core, person: Person, connection: string) =>
+  (await keysOf(core, person)).find(({ id }) => id.startsWith(`${connection}.`))!.id;
 const end = (core: Core, { session }: Person, id: string) =>
   core.call('credential.revoke', { kind: 'extension-key', id }, session);
 const add = async (core: Core, { session }: Person, owner: object) => {
@@ -47,31 +49,49 @@ it('ends there at once and stays ended after a restart, and a new key starts the
   let core = await start();
   const { member } = team;
   const { id, key } = await add(core, member, { kind: 'user', id: member.userId });
+  const ended = await keyOf(core, member, id);
   expect(await keysOf(core, member)).toEqual([
-    { kind: 'extension-key', id, name: 'Bridge', lastUsedAt: null },
+    { kind: 'extension-key', id: ended, name: 'Bridge', lastUsedAt: null },
   ]);
+  // The name of a key opens nothing.
+  const authorization = `Bearer ${ended.split('.')[1]}`;
+  const named = await core.send('/api/channels/program', {
+    headers: { authorization },
+    body: '{}',
+  });
+  expect(named.status).toBe(401);
   const program = await startProgram(core, key);
   expect((await keysOf(core, member))[0]?.lastUsedAt).not.toBeNull();
 
-  expect(ok(await end(core, member, id))).toEqual({ status: 'revoked' });
+  expect(ok(await end(core, member, ended))).toEqual({ status: 'revoked' });
   const refused = async () => (await program.ask('next', { after: 0, outcome: null })).status;
   expect(await refused()).toBe(401);
   expect(await keysOf(core, member)).toEqual([]);
   expect(await connectionOf(core, member, id)).toMatchObject({
     ...{ enabled: true, ready: false },
-    problem: 'The key of this connection was ended. The person who manages it must make a new key.',
+    problem: 'The key of this connection was ended. The connection waits for a new key.',
   });
   // An answer can be lost, so a repeat succeeds.
-  ok(await end(core, member, id));
+  ok(await end(core, member, ended));
 
   await core.stop();
   core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
   await expect(startProgram(core, key)).rejects.toThrow('401');
+  const audit = await core.call('audit.server-list', { limit: 100 }, team.administrator.session);
+  const acts: { resource: string; outcome: string; actor: { id: string } }[] =
+    ok(audit).auditEvents;
+  const ends = acts.filter(({ resource }) => resource === `program-key:${ended}`);
+  expect(ends.map(({ outcome }) => outcome).sort()).toEqual(['succeeded', 'unknown']);
+  expect(ends.map(({ actor }) => actor.id)).toEqual([member.userId, member.userId]);
 
   const renewed = ok(
     await core.call('channel.connection-update', { id, change: { kind: 'key' } }, member.session)
   );
-  await startProgram(core, renewed.key, { replaces: program.session });
+  const next = await startProgram(core, renewed.key, { replaces: program.session });
+  // The same request again names the earlier key, so the program with the new key goes on.
+  ok(await end(core, member, ended));
+  expect((await next.ask('next', { after: 0, outcome: null })).status).toBe(200);
+  expect(await keyOf(core, member, id)).not.toBe(ended);
   expect(await connectionOf(core, member, id)).toMatchObject({ ready: true, problem: null });
 });
 
@@ -81,15 +101,17 @@ it('is shown to nobody who cannot manage its connection, and they cannot end it'
   const own = await add(core, member, { kind: 'user', id: member.userId });
   const shared = await add(core, administrator, { kind: 'server' });
   const ids = async (person: Person) => (await keysOf(core, person)).map(({ id }) => id);
-  expect(await ids(member)).toEqual([own.id]);
+  const ownKey = await keyOf(core, member, own.id);
+  const sharedKey = await keyOf(core, administrator, shared.id);
+  expect(await ids(member)).toEqual([ownKey]);
   expect(await ids(owner)).toEqual([]);
-  expect(await ids(administrator)).toEqual([shared.id]);
+  expect(await ids(administrator)).toEqual([sharedKey]);
 
-  expect((await end(core, owner, own.id)).status).toBe(404);
-  expect((await end(core, administrator, own.id)).status).toBe(404);
+  expect((await end(core, owner, ownKey)).status).toBe(404);
+  expect((await end(core, administrator, ownKey)).status).toBe(404);
   // A member can use the connection of the Server, but not change it.
   expect(await connectionOf(core, member, shared.id)).toMatchObject({ canManage: false });
-  expect((await end(core, member, shared.id)).status).toBe(403);
+  expect((await end(core, member, sharedKey)).status).toBe(403);
   await startProgram(core, own.key);
   await startProgram(core, shared.key);
 });
@@ -104,14 +126,15 @@ it('is ended only by a signed-in person, while the Token of an administrator can
   };
   const remove = ({ session }: Person) => core.call('channel.connection-remove', { id }, session);
 
+  const keyId = await keyOf(core, administrator, id);
   const agent = await callerOf('user');
   expect((await core.call('credential.list', {}, agent.session)).status).toBe(403);
-  expect((await end(core, agent, id)).status).toBe(403);
+  expect((await end(core, agent, keyId)).status).toBe(403);
   expect((await remove(agent)).status).toBe(403);
 
   const caller = await callerOf('server-admin');
-  expect((await keysOf(core, caller)).map((item) => item.id)).toEqual([id]);
-  expect((await end(core, caller, id)).status).toBe(403);
+  expect((await keysOf(core, caller)).map((item) => item.id)).toEqual([keyId]);
+  expect((await end(core, caller, keyId)).status).toBe(403);
   const program = await startProgram(core, key);
   ok(await remove(caller));
   expect((await program.ask('next', { after: 0, outcome: null })).status).toBe(401);
@@ -122,6 +145,7 @@ it('leaves every other credential listed and revocable while the extension is do
   const { member } = team;
   const { id } = await add(core, member, { kind: 'user', id: member.userId });
   const { items: expected } = await credentials(core, member);
+  const keyId = await keyOf(core, member, id);
   const path = join(core.dataRoot, 'server', 'extensions', 'channels', 'channels.json');
   const good = await readFile(path, 'utf8');
   await core.stop();
@@ -133,7 +157,7 @@ it('leaves every other credential listed and revocable while the extension is do
   const others = (items: Listed['items']) =>
     items.filter(({ kind }) => kind !== 'extension-key').map((item) => item.id);
   expect(others(listed.items)).toEqual(others(expected));
-  expect(await end(core, member, id)).toMatchObject({
+  expect(await end(core, member, keyId)).toMatchObject({
     status: 503,
     body: { code: 'extension_key_end_unconfirmed' },
   });

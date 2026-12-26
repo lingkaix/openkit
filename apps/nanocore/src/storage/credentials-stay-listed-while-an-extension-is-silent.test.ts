@@ -37,7 +37,7 @@ it('lists every other credential and says that the program keys are missing (A-I
     createCredentialOperationImplementations({
       coreDb: { dataRoot },
       mode: 'server',
-      extensionKeys: { list: () => new Promise(() => {}), end: async () => {} },
+      extensionKeys: { read: () => new Promise(() => {}), end: async () => {} },
     }),
     {
       dataRoot,
