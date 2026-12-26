@@ -33,7 +33,8 @@ export interface MaintenanceInput {
   release: PairedWorkerImage;
   history: ReturnType<typeof workerImageSelections>;
   selected: () => Promise<string | null>;
-  active: (digest: string) => Promise<ImageFacts | null>;
+  /** Null when the Host cannot inspect the active image. */
+  active: ((digest: string) => Promise<ImageFacts | null>) | null;
   authorize: () => Promise<WorkerMaintenanceDecision>;
   prepare: (
     reference: string,
@@ -115,18 +116,18 @@ async function selectImage(
   let refusal: WorkerImageNotice | undefined;
   try {
     const selected = await input.selected();
-    if (!selected) return imageNotice('custom_image');
+    if (!selected || workerImageChoice(selected, release).kind !== 'candidate') return null;
     present = selected;
     const sources = await history.sources(selected);
     if (!sources.length || !sources.every((ref) => distributionSource(ref, release)))
       return imageNotice('custom_image');
+    if (!input.active) return imageFailure(reference);
     const active = await input.active(selected);
     if (!active) return imageNotice('custom_image');
     if (active.digest !== selected) return imageFailure(present);
     const target = release.platforms.find((p) => p.platform === active.platform);
     if (!target) return imageFailure(present);
     const { digest } = target;
-    if (workerImageChoice(present, release).kind !== 'candidate') return null;
     if (!isNewer(release.releaseTag, active.releaseTag)) return null;
     try {
       if (await history.has(agentId, digest)) return imageNotice('already_selected_previously');

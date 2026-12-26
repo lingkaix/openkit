@@ -49,7 +49,7 @@ import {
   startWorkerEnvironmentActivateOffMain,
   workerImageSelections,
 } from './worker-environment-storage-ops.js';
-import { workerImageChoice } from './worker-image-choice.js';
+import { namedWorkerDigest, workerImageChoice } from './worker-image-choice.js';
 
 type ConfigFiles = Pick<AsyncRuntimeConfigFileService, 'readFile' | 'updateFile'>;
 type EstablishedConfiguration = NonNullable<ActivateWorkerEnvironmentResponse['configuration']>;
@@ -94,7 +94,7 @@ export interface CreateWorkerEnvironmentAffectedStorageDeriverInput {
 /** Dependencies for off-Main exact candidate activation. */
 export interface CreateWorkerEnvironmentActivationInput {
   readonly dataRoot: string;
-  readonly release?: PairedWorkerImage | null;
+  readonly release: PairedWorkerImage | null;
   readonly admission: OperationAdmissionOwner;
   readonly runtimeEffects: Pick<WorkerEnvironmentRuntimeEffects, 'inspectImage'>;
   readonly configFilesForActor: (actor: Actor) => ConfigFiles;
@@ -725,30 +725,37 @@ async function prepareAgentConfigurationUpdate(
 export async function activeWorkerDigest(
   dataRoot: string,
   image: AuthoredAgentConfig['runtime']['image'],
-  release?: PairedWorkerImage | null,
+  release: PairedWorkerImage | null,
   host?: { os: string; architecture: string }
 ) {
   const ref = image.kind === 'reference' ? image.ref : null;
-  const choice = workerImageChoice(ref, release);
+  const pin = namedWorkerDigest(ref);
+  const choice = workerImageChoice(pin, release);
   if (choice.kind === 'index' && host) {
     const platform = `${host.os}/${host.architecture}`;
     return release?.platforms.find((p) => p.platform === platform)?.digest ?? null;
   }
-  if (
-    choice.kind === 'platform' ||
-    (choice.kind === 'candidate' && choice.key === ref && ref?.startsWith('sha256:'))
-  )
-    return choice.key;
-  const environment = await readWorkerImageEnvironmentOffMain(dataRoot, {
-    imageDigest: null,
-    inputDigest: commandInputHash(materializeRuntimeImage(image)),
-    mode: 'defaults',
-  });
-  const digest = environment.defaults?.imageDigest ?? null;
-  const resolved = workerImageChoice(digest, release);
-  if (resolved.kind === 'index' || (choice.kind === 'index' && resolved.kind !== 'platform'))
-    return null;
-  return digest;
+  if (choice.kind === 'platform') return choice.key;
+  const inputDigest = commandInputHash(materializeRuntimeImage(image));
+  const settled = async (imageDigest: string | null) => {
+    const { defaults } = await readWorkerImageEnvironmentOffMain(dataRoot, {
+      imageDigest,
+      inputDigest,
+      mode: 'defaults',
+    });
+    return defaults?.imageDigest ?? null;
+  };
+  // An index can settle to a different digest. Activation then pins that platform in
+  // the Agent file, so its declaration no longer has the original acquisition hash.
+  const digest = await settled(null);
+  if (digest) {
+    const resolved = workerImageChoice(digest, release);
+    if (resolved.kind === 'index' || (choice.kind === 'index' && resolved.kind !== 'platform'))
+      return null;
+    return digest;
+  }
+  if (!pin || choice.kind === 'index') return null;
+  return (await settled(pin)) === pin ? pin : null;
 }
 
 /** Compare the actual Agent file to the admitted manifest before preparing its revision-bound edit. */

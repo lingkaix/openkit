@@ -10,7 +10,10 @@ import {
   enrollHost,
   prepareImage,
 } from '../test-support/outside-host.js';
+import { activeWorkerDigest } from '../worker-environments/worker-environment-activation.js';
+import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { workerImageSelections } from '../worker-environments/worker-environment-storage-ops.js';
+import { commandInputHash } from './control-store-input.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath } from './fs-layout.js';
 
@@ -45,6 +48,11 @@ it('recovers the platform selection at startup and proves a human digest pin fro
     pullPolicy: 'never',
     ref: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
   });
+  expect(commandInputHash(materializeRuntimeImage(selected))).not.toBe(
+    commandInputHash(materializeRuntimeImage(agent.runtime.image))
+  );
+  expect(await activeWorkerDigest(dataRoot, agent.runtime.image, null)).toBe(digest);
+  expect(await activeWorkerDigest(dataRoot, selected, null)).toBe(digest);
   const history = workerImageSelections(dataRoot);
   expect(await history.has(agent.id, digest)).toBe(true);
   expect(await history.has(agent.id, ref.split('@')[1]!)).toBe(false);

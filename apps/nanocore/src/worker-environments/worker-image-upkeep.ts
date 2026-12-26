@@ -21,7 +21,6 @@ import { materializeRuntimeImage } from './worker-environment-preparation.js';
 import { workerImageSelections } from './worker-environment-storage-ops.js';
 import { workerImageChoice } from './worker-image-choice.js';
 import {
-  imageFailure,
   imageNotice,
   maintainWorkerImage,
   type WorkerImageNotice,
@@ -64,43 +63,42 @@ export function createWorkerImageUpkeep(input: Upkeep) {
     return live && choiceOf(live).key === choiceOf(agent).key ? live : null;
   };
   const unreadable = new Map<string, string>();
+  async function remember(agent: AgentManifest) {
+    try {
+      const digest = await activeWorkerDigest(dataRoot, agent.runtime.image, release);
+      if (digest) await history.record(agent.id, digest);
+    } catch {
+      unreadable.set(agent.id, choiceOf(agent).key);
+    }
+  }
   async function recordActive() {
     for (const agent of runtimeConfig.current().agentManifests) {
       if (shutdown.aborted) return;
-      try {
-        const digest = await activeWorkerDigest(dataRoot, agent.runtime.image, release);
-        if (!digest && choiceOf(agent).kind === 'index')
-          throw new Error('Worker platform not established.');
-        if (digest) await history.record(agent.id, digest);
-      } catch {
-        unreadable.set(agent.id, choiceOf(agent).key);
-        const live = current(agent);
-        if (live) input.notice(live, imageNotice('history_unavailable'));
-      }
+      await remember(agent);
+      const live = current(agent);
+      if (live && unreadable.get(agent.id) === choiceOf(agent).key)
+        input.notice(live, imageNotice('history_unavailable'));
     }
   }
   async function select() {
     if (!release || shutdown.aborted) return;
     if (!runtimeConfig.current().agentManifests.length) return;
+    let online = true;
     try {
       await exchange.waitForSessionReady(AbortSignal.any([shutdown, AbortSignal.timeout(300_000)]));
     } catch {
-      if (!shutdown.aborted)
-        for (const agent of runtimeConfig.current().agentManifests) {
-          const choice = choiceOf(agent);
-          if (unreadable.get(agent.id) === choice.key)
-            input.notice(agent, imageNotice('history_unavailable'));
-          else if (choice.kind === 'candidate' && choice.ref)
-            input.notice(agent, imageFailure(choice.ref));
-        }
-      return;
+      online = false;
     }
     const notices = new Map<AgentManifest, WorkerImageNotice>();
     for (const initial of runtimeConfig.current().agentManifests) {
       if (shutdown.aborted) return;
       const agent = current(initial);
       if (!agent) continue;
-      if (unreadable.get(agent.id) === choiceOf(agent).key) {
+      const choice = choiceOf(agent);
+      // A fresh installation can start before the Host settles the release index.
+      if (online && choice.kind === 'index' && unreadable.get(agent.id) !== choice.key)
+        await remember(agent);
+      if (unreadable.get(agent.id) === choice.key) {
         notices.set(agent, imageNotice('history_unavailable'));
         continue;
       }
@@ -108,7 +106,7 @@ export function createWorkerImageUpkeep(input: Upkeep) {
       const signal = AbortSignal.any([shutdown, AbortSignal.timeout(300_000)]);
       const notice = await maintainWorkerImage({
         agentId: agent.id,
-        reference: choiceOf(agent).ref,
+        reference: choice.ref,
         release,
         history,
         authorize: async () => {
@@ -119,26 +117,28 @@ export function createWorkerImageUpkeep(input: Upkeep) {
           const live = current(agent);
           return live ? activeWorkerDigest(dataRoot, live.runtime.image, release) : null;
         },
-        active: async (digest) => {
-          const { defaults } = await readWorkerImageEnvironmentOffMain(
-            dataRoot,
-            {
-              imageDigest: digest,
-              inputDigest: commandInputHash(materializeRuntimeImage(image)),
-              mode: 'defaults',
+        active: !online
+          ? null
+          : async (digest) => {
+              const { defaults } = await readWorkerImageEnvironmentOffMain(
+                dataRoot,
+                {
+                  imageDigest: digest,
+                  inputDigest: commandInputHash(materializeRuntimeImage(image)),
+                  mode: 'defaults',
+                },
+                { signal }
+              );
+              if (!defaults) return null;
+              const inspected = await input.effects.inspectImage({
+                authorize: () => !signal.aborted,
+                imageDigest: digest,
+                // Inspection is a new observation even when the release has not changed.
+                requestId: randomUUID(),
+                signal,
+              });
+              return facts(inspected, defaults.defaultsDigest);
             },
-            { signal }
-          );
-          if (!defaults) return null;
-          const inspected = await input.effects.inspectImage({
-            authorize: () => !signal.aborted,
-            imageDigest: digest,
-            // Inspection is a new observation even when the release has not changed.
-            requestId: randomUUID(),
-            signal,
-          });
-          return facts(inspected, defaults.defaultsDigest);
-        },
         prepare: async (reference, authorize) => {
           const declaration = {
             kind: 'reference',

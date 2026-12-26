@@ -449,6 +449,7 @@ describe('The preparation of a Worker environment', () => {
     }
     const activation = createWorkerEnvironmentActivation({
       dataRoot: fixture.dataRoot,
+      release: null,
       admission,
       runtimeEffects: {
         inspectImage: vi.fn(async () => ({

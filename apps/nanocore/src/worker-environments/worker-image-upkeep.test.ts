@@ -37,7 +37,7 @@ afterEach(() => {
 });
 
 const platform = { os: 'linux', architecture: 'amd64' };
-function configured(ref: string) {
+function configured(ref: string, app: PairedWorkerImage = release) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-image-'));
   const runtimeConfig = createRuntimeConfigManager({ dataRoot });
   const snapshot = runtimeConfig.current();
@@ -64,7 +64,7 @@ function configured(ref: string) {
   const upkeep = createWorkerImageUpkeep({
     dataRoot,
     runtimeConfig,
-    release,
+    release: app,
     shutdown: new AbortController().signal,
     files: vi.fn(),
     exchange,
@@ -100,6 +100,7 @@ it.each([release.reference, digest('3')])(
           architecture: 'arm64',
         })
       ).toBe(digest('4'));
+      f.read.mockRejectedValue(new Error('Host history read failed'));
       await f.upkeep.recordActive();
       await f.upkeep.select();
       expect(f.record).not.toHaveBeenCalled();
@@ -108,6 +109,96 @@ it.each([release.reference, digest('3')])(
         f.agent,
         expect.objectContaining({ code: 'worker_image_update_history_unavailable' })
       );
+    } finally {
+      f.close();
+    }
+  }
+);
+
+const later: PairedWorkerImage = {
+  releaseTag: 'v0.2.0-rc.11',
+  reference: `${repository}@${digest('7')}`,
+  platforms: [
+    { platform: 'linux/amd64', digest: digest('8') },
+    { platform: 'linux/arm64', digest: digest('9') },
+  ],
+};
+const settled = (imageDigest: string) => ({
+  defaults: { imageDigest, defaultsDigest: digest('5'), values: {} },
+  rows: [],
+});
+
+it.each([release.reference, digest('3')])(
+  'leaves a fresh release index silent and records the platform when the Host settles %s',
+  async (ref) => {
+    const f = configured(ref);
+    try {
+      await f.upkeep.recordActive();
+      expect(f.record).not.toHaveBeenCalled();
+      expect(f.notice).not.toHaveBeenCalled();
+      await f.upkeep.select();
+      expect(f.record).not.toHaveBeenCalled();
+      expect(f.notice).not.toHaveBeenCalled();
+      f.read.mockResolvedValue(settled(target));
+      await f.upkeep.select();
+      expect(f.record).toHaveBeenCalledExactlyOnceWith(f.agent.id, target);
+      expect(f.notice).not.toHaveBeenCalled();
+    } finally {
+      f.close();
+    }
+  }
+);
+
+it('reports a failed history write even when the release platform is known', async () => {
+  const f = configured(target);
+  try {
+    f.record.mockRejectedValue(new Error('history unavailable'));
+    await f.upkeep.recordActive();
+    expect(f.notice).toHaveBeenCalledWith(
+      f.agent,
+      expect.objectContaining({ code: 'worker_image_update_history_unavailable' })
+    );
+  } finally {
+    f.close();
+  }
+});
+
+it.each([digest('3'), release.reference, target, `${repository}@${target}`])(
+  'uses the stored platform after an App change for %s',
+  async (ref) => {
+    const f = configured(ref, later);
+    try {
+      const index = ref.endsWith(digest('3'));
+      f.read.mockImplementation(async (_, query) => {
+        if (index && query.imageDigest === null) return settled(target);
+        if (!index && query.imageDigest === target) return settled(target);
+        return { defaults: null, rows: [] };
+      });
+      await f.upkeep.recordActive();
+      expect(f.record).toHaveBeenCalledExactlyOnceWith(f.agent.id, target);
+      expect(await activeWorkerDigest(f.dataRoot, f.agent.runtime.image, later, platform)).toBe(
+        target
+      );
+      expect(f.notice).not.toHaveBeenCalled();
+    } finally {
+      f.close();
+    }
+  }
+);
+
+it.each([digest('3'), release.reference])(
+  'does not treat an unproved former release index as a platform: %s',
+  async (ref) => {
+    const f = configured(ref, later);
+    try {
+      await f.upkeep.recordActive();
+      await f.upkeep.select();
+      expect(
+        await activeWorkerDigest(f.dataRoot, f.agent.runtime.image, later, platform)
+      ).toBeNull();
+      expect(f.record).not.toHaveBeenCalled();
+      expect(f.notice).not.toHaveBeenCalled();
+      expect(f.effects.inspectImage).not.toHaveBeenCalled();
     } finally {
       f.close();
     }
@@ -132,12 +223,13 @@ it.each([release.reference, digest('3'), target])(
   }
 );
 
-it('a manual choice away from an unproved older index does not block an unused newer release', async () => {
+it('a manual rollback blocks a used release, not a genuinely newer unused release', async () => {
   const f = configured(`${repository}@${digest('9')}`);
   try {
     const previous = await activeWorkerDigest(f.dataRoot, f.agent.runtime.image, release, platform);
     expect(previous).toBeNull();
     f.publish(old);
+    f.read.mockResolvedValue(settled(old));
     await f.upkeep.recordActive();
     expect(f.record).toHaveBeenCalledExactlyOnceWith(f.agent.id, old);
     const active = {
@@ -302,6 +394,26 @@ it('keeps a manual rollback made during preparation even when the restored Agent
   expect(audit).not.toHaveBeenCalled();
 });
 
+it('does not report an offline update failure for an unproved or custom pin', async () => {
+  const f = configured(old);
+  try {
+    f.exchange.waitForSessionReady.mockRejectedValue(new Error('offline'));
+    await f.upkeep.select();
+    expect(f.notice).not.toHaveBeenCalled();
+    f.read.mockResolvedValue(settled(old));
+    storage.workerImageSelections(f.dataRoot).sources = async () => [
+      'ghcr.io/example/custom:latest',
+    ];
+    await f.upkeep.select();
+    expect(f.notice).toHaveBeenCalledExactlyOnceWith(
+      f.agent,
+      expect.objectContaining({ code: 'worker_image_update_custom_image' })
+    );
+  } finally {
+    f.close();
+  }
+});
+
 it('reports an unavailable Host for older distribution images, not the current index or platform pins', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-image-offline-'));
   try {
@@ -323,6 +435,13 @@ it('reports an unavailable Host for older distribution images, not the current i
       );
     }
     const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    vi.spyOn(defaults, 'readWorkerImageEnvironmentOffMain').mockResolvedValue(settled(old));
+    vi.spyOn(storage, 'workerImageSelections').mockReturnValue({
+      sources: async () => [`${repository}@${old}`],
+      has: vi.fn(),
+      record: vi.fn(),
+      audit: vi.fn(),
+    });
     expect(runtimeConfig.current().agentManifests).toHaveLength(refs.length);
     const notice = vi.fn();
     const upkeep = createWorkerImageUpkeep({
