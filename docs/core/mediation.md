@@ -143,7 +143,7 @@ unknown
 
 Capability call records are not a substitute for the item log.
 
-- A product-visible capability call MUST produce item-backed events or be referenced by them, usually through a `tool-call`, `command-execution`, `artifact-event`, `knowledge-injection`, or status item. An infrastructure call MAY be recorded only as capability call, usage, and audit records. (`A-MED-18`; tier 2; enforced by: `apps/nanocore/src/runtime/team-tools.contract.test.ts` case "shows each call of the server once in the Thread, with how it ended", review)
+- A product-visible capability call MUST produce item-backed events or be referenced by them, usually through a `tool-call`, `command-execution`, `artifact-event`, `knowledge-injection`, or status item. An infrastructure call MAY be recorded only as capability call, usage, and audit records. (`A-MED-18`; tier 2; enforced by: `apps/nanocore/src/runtime/team-tools.contract.test.ts` case "shows each call of the server once in the Thread, with how it ended and what Policy decided", review)
 
 This rule keeps user-visible history in the item log while allowing high-volume infrastructure calls to remain out of the conversation transcript.
 

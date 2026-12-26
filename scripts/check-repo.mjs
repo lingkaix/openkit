@@ -37,6 +37,11 @@ export const REPO_CHECKS = Object.freeze([
     deps: [],
   },
   {
+    name: 'check-named-core-tests',
+    command: ['node', 'scripts/check-named-core-tests.mjs'],
+    deps: [],
+  },
+  {
     name: 'validate-agent-interface-reachability',
     command: ['node', 'scripts/validate-agent-interface-reachability.mjs'],
     deps: [],

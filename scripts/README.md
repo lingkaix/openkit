@@ -20,6 +20,7 @@ Two directories have their own guide: [`docker/`](docker/README.md) for the imag
 | `validate-doc-model.mjs` | A document outside the document families of root `AGENTS.md`, a wrong metadata field, a dead link |
 | `validate-story-schema.mjs` | A Story that breaks the Story schema |
 | `generate-doc-index.mjs`, `generate-truth-index.mjs` | With `--check`: a document index or truth index that is out of date. Without it they write the file. |
+| `check-named-core-tests.mjs` | A Core anchor whose enforcer names a test file or a test case that does not exist |
 | `check-truth-envelope.mjs` | Nothing yet. It reports duplicate rules, dangling links, missing enforcers and gaps, and counts the sentences outside the authority documents that state a rule. CI runs it for information. |
 | `check-omni-validate.mjs` | Runs in CI only. It builds the pinned Omni commit and checks that its `validate` command exists. |
 | `validate-agent-interface-reachability.mjs` | A return of agent interfaces that were removed |
