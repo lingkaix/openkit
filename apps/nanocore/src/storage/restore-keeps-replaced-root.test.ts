@@ -437,9 +437,9 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
       expect(summary.replacedDataRoot).not.toBeNull();
       const kept = summary.replacedDataRoot!;
       expect(kept.inventoryStatus).toBe('unreadable');
-      expect(kept.inventoryNote).toBeTruthy();
-      expect(kept.inventoryNote).not.toMatch(/read the replaced deployment/i);
-      expect(kept.inventoryNote).toMatch(/temporary copy/i);
+      expect(kept.inventoryNote).toBe(
+        'The Workspaces and Users that exist only in the replaced Data Root could not be listed; inspect the kept directory before you remove it.'
+      );
       expect(kept.workspacesOnlyInReplaced).toEqual([]);
       expect(kept.usersOnlyInReplaced).toEqual([]);
       expect(await digestTree(kept.path)).toEqual(beforeSnapshot);
@@ -596,5 +596,56 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
     );
     expect(JSON.stringify(workspacesAfterC)).toContain(team.workspaceId);
     await coreAfterC.stop();
+  });
+
+  it('refuses to call a hold published when target, replacedRoot, and stagingRoot are all present', async () => {
+    // Simulate a stop between renames where stagingRoot is still present and a fresh empty
+    // directory later appeared at target (for example, NanoCore started on the missing target).
+    const dataRoot = await copyRoot(afterBackupRoot);
+    const localBackup = await copyRoot(backupRoot);
+    const replacedRoot = `${dataRoot}.replaced-20261226T000001Z-bbbb2222`;
+    const stagingRoot = `${dataRoot}.restore-staging`;
+    const markerPath = `${dataRoot}.restore-in-progress`;
+
+    fsSync.renameSync(dataRoot, replacedRoot);
+    await mkdir(stagingRoot, { recursive: true });
+    await writeFile(join(stagingRoot, 'staged.tmp'), 'staged-bytes');
+    // Fresh empty directory created at target after the stop.
+    await mkdir(join(dataRoot, 'server'), { recursive: true });
+    await writeFile(join(dataRoot, 'server', 'empty-new.tmp'), 'new-empty-deployment');
+    await writeFile(
+      markerPath,
+      JSON.stringify({
+        dataRoot,
+        replacedRoot,
+        stagingRoot,
+        backupId: 'bk-unpublished-c',
+      }),
+      { mode: 0o600 }
+    );
+
+    const refused = await runRestoreCommand('--backup-root', localBackup, '--data-root', dataRoot);
+    expect(refused.code).not.toBe(0);
+    expect(refused.output).toMatch(/not published/i);
+    expect(refused.output).toMatch(/not the restored deployment/i);
+    expect(refused.output).not.toMatch(/restore was published/i);
+    expect(existsSync(markerPath)).toBe(true);
+    expect(existsSync(replacedRoot)).toBe(true);
+    expect(existsSync(stagingRoot)).toBe(true);
+
+    // Follow the guide: leave marker, move target aside, restore replacedRoot back to target,
+    // remove staging tree and marker, then start Core on the recovered deployment.
+    const movedAside = `${dataRoot}.unexpected-target`;
+    fsSync.renameSync(dataRoot, movedAside);
+    fsSync.renameSync(replacedRoot, dataRoot);
+    fsSync.rmSync(stagingRoot, { recursive: true, force: true });
+    fsSync.rmSync(markerPath, { force: true });
+
+    const recoveredCore = await startCore({ dataRoot, mode: 'server' });
+    const recoveredWorkspaces = ok(
+      await recoveredCore.call('workspace.list', {}, team.administrator.session)
+    );
+    expect(JSON.stringify(recoveredWorkspaces)).toContain(team.workspaceId);
+    await recoveredCore.stop();
   });
 });
