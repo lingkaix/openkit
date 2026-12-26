@@ -456,12 +456,13 @@ export function KnowledgeScreen() {
   const livePageIds = new Set(pages.map((page) => page.id));
   const masksForbidden =
     masks.isError && masks.error instanceof ApiCallError && masks.error.status === 403;
-  const knowledgeProposals =
-    attention.data?.filter(
-      (row) =>
-        row.source.type === 'knowledge' &&
-        isWorkspaceKnowledgeProposalSource(row.source, workspaceId)
-    ) ?? [];
+  const knowledgeProposals = workspaceId
+    ? (attention.data?.filter(
+        (row) =>
+          row.source.type === 'knowledge' &&
+          isWorkspaceKnowledgeProposalSource(row.source, workspaceId)
+      ) ?? [])
+    : [];
 
   const [recorded, setRecorded] = useState<KnowledgeProposalDecisionInput | null>(null);
   const receipt = useRef<HTMLParagraphElement>(null);
