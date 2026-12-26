@@ -438,10 +438,20 @@
       "predecessorLocation": "Existing Policy document in `server.jsonc`",
       "predecessorOwner": "docs/core/policy.md: ordinary human permission statements",
       "class": "authored authority",
-      "versionMarkerOrIdentity": "Policy document schemaVersion 1; the digest of a statement includes its authoring time",
-      "readerBoundary": "C/policy/statements.ts accepts `prohibit` for `action.discover`, `action.read` and `action.execute`, and `require_approval` for `action.execute`, for people in one exact Workspace",
-      "fixtureSources": "C/contract/app-actions-run-once.test.ts",
+      "versionMarkerOrIdentity": "Policy document schemaVersion 1; the effective digest of a statement includes its authoring time and the sorted members of any Policy groups it references",
+      "readerBoundary": "C/policy/statements.ts accepts `prohibit` for `action.discover`, `action.read` and `action.execute`, and `require_approval` for `action.execute`, for named people or Policy groups in one exact Workspace",
+      "fixtureSources": "C/contract/app-actions-run-once.test.ts; C/contract/policy-groups.test.ts",
       "gapOrLimit": "A Core without these forms refuses the whole document and answers no product request, so a deployment that stored one cannot go back."
+    },
+    {
+      "family": "Policy groups for restrictions",
+      "predecessorLocation": "Existing Policy document in `server.jsonc` and Workspace Policy in `workspace.jsonc`",
+      "predecessorOwner": "docs/core/policy.md",
+      "class": "authored authority",
+      "versionMarkerOrIdentity": "Policy document schemaVersion 1 optional `groups` array (max 256 groups, max 1,024 unique UserIds per group, max 4,096 total memberships per document) and restrict-only `{ kind: 'group', id }` scope subject selector",
+      "readerBoundary": "P/src/models/policy-v1.ts enforces strict document shape, unique group IDs, unique members, document-wide 4,096 membership bound, no dangling references, no deletion while referenced, and restrictions-only usage (`permission` statements with `prohibit` or `require_approval`, never `allow`, `binding`, `delegation`, `agent-principal`, or `managed-boundary`). C/policy/statements.ts refuses group subjects on `user` containers and evaluates membership through `policySubjectMatchesPerson` and `effectivePolicyStatementDigest` across admission, Tool/Action conditions, Policy preparation, self-widening/lockout checks, and Sandbox sharing parity",
+      "fixtureSources": "P/src/models/policy-v1.test.ts; C/policy/statements.test.ts; C/contract/policy-groups.test.ts",
+      "gapOrLimit": "Older Core readers reject unknown `groups` and `{ kind: 'group', id }` fail-closed and never read an unknown subject kind as nobody."
     },
     {
       "family": "Policy right for Knowledge page masking",

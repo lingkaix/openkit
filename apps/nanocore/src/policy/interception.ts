@@ -25,6 +25,7 @@ import {
   shippedPolicyApplies,
   withAdmittedPolicySnapshot,
 } from './admitted-document.js';
+import { compiledPolicyDocument } from './compiled-policy.js';
 import {
   type AuthorityDataRoot,
   evaluateProductAuthorization,
@@ -50,7 +51,6 @@ import {
 import type { GoalTaskAccessResult } from './workspace-access.js';
 import {
   buildEvaluatedRulesOrUndefined,
-  compilePolicyGraph,
   evaluatedRulesOfKernelDecision,
 } from './workspace-access.js';
 
@@ -154,7 +154,8 @@ export class PolicyInterception {
       | { readonly kind: 'independent'; readonly owner: string }
       | undefined;
   }): boolean {
-    if (PolicyInterception.isExposureOpen(input)) return true;
+    const validated = PolicyInterception.checkExposureOpen(input);
+    if (validated.open) return true;
     // A control's author identifies its native admission, not the evaluated caller.
     // Losing that author's current authority never restores shared availability.
     if (!input.coreDb) {
@@ -164,28 +165,26 @@ export class PolicyInterception {
         503
       );
     }
-    readAdmittedPolicyDocument(
-      input.coreDb,
-      validatePolicyDocument(input.policy ?? EMPTY_POLICY_DOCUMENT)
-    );
+    readAdmittedPolicyDocument(input.coreDb, validated.document);
     return false;
   }
 
   /** Whether the configured Policy has no control for this group, which needs no stored decision. */
-  private static isExposureOpen({
+  private static checkExposureOpen({
     exposure,
     policy: configured,
-  }: Pick<
-    Parameters<typeof PolicyInterception.isExposureAvailable>[0],
-    'exposure' | 'policy'
-  >): boolean {
+  }: Pick<Parameters<typeof PolicyInterception.isExposureAvailable>[0], 'exposure' | 'policy'>):
+    | { readonly open: true }
+    | { readonly open: false; readonly document: PolicyDocumentV1 } {
     if (!exposure?.owner.trim()) throw new Error('Operation exposure owner is unavailable.');
-    if (exposure.kind === 'independent') return true;
+    if (exposure.kind === 'independent') return { open: true };
     if (exposure.kind !== 'switchable' || !exposure.group.trim())
       throw new Error('Operation exposure group is unavailable.');
     const document = validatePolicyDocument(configured ?? EMPTY_POLICY_DOCUMENT);
-    const { policy } = compilePolicyGraph({ exposure: { group: exposure.group, document } });
-    return !policy.prohibitions?.length;
+    if (!compiledPolicyDocument(document).closedExposureGroups.has(exposure.group)) {
+      return { open: true };
+    }
+    return { open: false, document };
   }
 
   /** Async off-Main convenience wrapper for `isExposureAvailable` outside an active authority snapshot. */
@@ -197,10 +196,11 @@ export class PolicyInterception {
       | { readonly kind: 'independent'; readonly owner: string }
       | undefined;
   }): Promise<boolean> {
-    if (PolicyInterception.isExposureOpen(input)) return true;
+    const validated = PolicyInterception.checkExposureOpen(input);
+    if (validated.open) return true;
     if (!input.coreDb) return PolicyInterception.isExposureAvailable(input);
     return withAdmittedPolicySnapshot(input.coreDb.dataRoot, () =>
-      PolicyInterception.isExposureAvailable(input)
+      PolicyInterception.isExposureAvailable({ ...input, policy: validated.document })
     );
   }
 
@@ -265,7 +265,7 @@ export class PolicyInterception {
       if (
         !current ||
         current.state !== 'active' ||
-        policyDigest(current) !== statement.digest ||
+        effectivePolicyStatementDigest(current, input.document) !== statement.digest ||
         current.lifetime.uses !== limit
       )
         throw new Error('Finite authorization must match the current Policy statement and limit.');
@@ -309,7 +309,10 @@ export class PolicyInterception {
     const { policyRevision, proposalDigest } = prepared;
     for (const binding of bindings.filter((value) => value.mode === 'gate')) {
       if (binding.lifetime.uses !== undefined) {
-        const reference = { id: binding.id, digest: policyDigest(binding) };
+        const reference = {
+          id: binding.id,
+          digest: effectivePolicyStatementDigest(binding, input.document),
+        };
         const count = input.userDb
           ? await readPolicyStatementUseCountOffMain(
               input.userDb.dataRoot,
@@ -442,7 +445,10 @@ export class PolicyInterception {
                 ...used
                   .filter((binding) => binding.lifetime.uses !== undefined)
                   .map((binding) => ({
-                    statement: { id: binding.id, digest: policyDigest(binding) },
+                    statement: {
+                      id: binding.id,
+                      digest: effectivePolicyStatementDigest(binding, input.document),
+                    },
                     limit: binding.lifetime.uses!,
                   })),
               ].map((value) => [value.statement.id, value])
@@ -596,7 +602,10 @@ export class PolicyInterception {
     )
       throw new Error('Policy participation is unavailable at this operation point.');
     const startedAt = new Date().toISOString();
-    const bindingRef = { id: binding.id, digest: policyDigest(binding) };
+    const bindingRef = {
+      id: binding.id,
+      digest: effectivePolicyStatementDigest(binding, input.document),
+    };
     const key = bindingRef.digest;
     const circuit = this.circuits.get(key) ?? { failures: 0, retryAt: 0, probing: false };
     let outcome: PolicyInvocationV1['outcome'] = 'unavailable';

@@ -18,6 +18,7 @@ import {
   AgentIdSchema,
   buildPolicyEvaluatedRules,
   canonicalIdentifierName,
+  expandPolicyScopeSubjects,
   type PolicyBindingV1,
   type PolicyDelegationV1Schema,
   type PolicyDocumentScopeV1,
@@ -26,9 +27,13 @@ import {
   type PolicyEvaluatedRuleRoleV1,
   type PolicyEvaluatedRulesV1,
   type PolicyEvaluatedRuleV1,
+  type PolicyGroupV1,
+  type PolicyPermissionScopeSubjectV1,
   PolicyPermissionV1Schema,
   PolicyResourceV1Schema,
   PolicySubjectV1Schema,
+  policyGroupMemberSet,
+  policySubjectMatchesPerson,
   UserIdSchema,
 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
@@ -37,10 +42,10 @@ import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { ThreadPolicyActor } from '../auth/identity.js';
+import { compiledPolicyDocument, getValidatedPolicyDocument } from './compiled-policy.js';
 import {
   credentialPresets,
   IDENTITY_OPERATIONS,
-  isServerUserProhibitionStatement,
   SERVER_FAMILY_OPERATIONS,
   statementAuthorApplies,
   userTokenBaselineOperations,
@@ -192,10 +197,29 @@ export type GoalDomainStatement = z.infer<typeof PolicyDelegationV1Schema>;
 
 /** Exact finite selectors make disclosure containment decidable without a wildcard language. */
 export function policyScopeContains(
-  scope: PolicyBindingV1['scope'],
-  disclosure: PolicyBindingV1['inputDisclosure']
+  scope: {
+    readonly subjects: readonly PolicyPermissionScopeSubjectV1[];
+    readonly actions: readonly string[];
+    readonly resources: readonly z.infer<typeof PolicyResourceV1Schema>[];
+  },
+  disclosure: {
+    readonly subjects: readonly PolicyPermissionScopeSubjectV1[];
+    readonly actions: readonly string[];
+    readonly resources: readonly z.infer<typeof PolicyResourceV1Schema>[];
+  },
+  scopeGroups?: readonly PolicyGroupV1[],
+  disclosureGroups?: readonly PolicyGroupV1[]
 ): boolean {
-  return (['subjects', 'actions', 'resources'] as const).every((key) => {
+  const admittedSubjects = new Set(
+    expandPolicyScopeSubjects(scope.subjects, scopeGroups).map((value) => policyDigest(value))
+  );
+  if (
+    !expandPolicyScopeSubjects(disclosure.subjects, disclosureGroups).every((value) =>
+      admittedSubjects.has(policyDigest(value))
+    )
+  )
+    return false;
+  return (['actions', 'resources'] as const).every((key) => {
     const admitted = new Set(scope[key].map((value) => policyDigest(value)));
     return disclosure[key].every((value) => admitted.has(policyDigest(value)));
   });
@@ -431,6 +455,7 @@ function matchesThreadPolicySubject(
   subject: WorkspacePolicySubject,
   actor: ThreadPolicyActor
 ): boolean {
+  if (subject.kind === 'group') return false;
   return (
     subject.kind === actor.kind &&
     subject.userId === actor.userId &&
@@ -906,10 +931,14 @@ function compilePolicyGraphInternal(
       policy.prohibitions = [
         ...(policy.prohibitions ?? []),
         ...managed.prohibitions.flatMap((prohibition, index) => {
-          // A User restriction follows that User's mapped processes; an Agent restriction stays exact.
+          // A User or Group restriction follows that User's mapped processes; an Agent restriction stays exact.
           const restrictUser =
-            prohibition.subject.kind === 'user' &&
-            prohibition.subject.userId === facts.actor.userId;
+            (prohibition.subject.kind === 'user' &&
+              prohibition.subject.userId === facts.actor.userId) ||
+            (prohibition.subject.kind === 'group' &&
+              policyGroupMemberSet(document.groups, prohibition.subject.groupId).has(
+                facts.actor.userId
+              ));
           if (!restrictUser && !matchesThreadPolicySubject(prohibition.subject, facts.actor))
             return [];
           const prohibitionId = `prohibition:resource${suffix}:${index}`;
@@ -1583,7 +1612,10 @@ function compilePolicyGraphInternal(
   }
   if ('maintenance' in input) {
     const { facts, authorCurrent } = input.maintenance;
-    const parsed = PolicyDocumentV1Schema.safeParse(input.maintenance.document);
+    const cachedDoc = getValidatedPolicyDocument(input.maintenance.document)?.document;
+    const parsed = cachedDoc
+      ? ({ success: true, data: cachedDoc } as const)
+      : PolicyDocumentV1Schema.safeParse(input.maintenance.document);
     const candidates = parsed.success
       ? parsed.data.statements.filter((statement) => {
           if (
@@ -1656,6 +1688,9 @@ function compilePolicyGraphInternal(
       }
     }
   }
+  const prohibitions: NonNullable<PolicyState['prohibitions']>[number][] = policy.prohibitions
+    ? [...policy.prohibitions]
+    : [];
   if (input.policy) {
     const policyDocumentScope = input.policy.documentScope;
     for (const statement of input.policy.document.statements) {
@@ -1686,13 +1721,16 @@ function compilePolicyGraphInternal(
           selector.workspaceId === process.workspaceId &&
           selector.threadId === process.threadId &&
           selector.turnId === process.turnId;
+        const selectedHuman =
+          principal.kind === 'human' &&
+          policySubjectMatchesPerson(selector, principal.id, input.policy.document.groups);
         const selectedHumanForAgent =
           principal.kind === 'agent' &&
           responsibleHumanId !== undefined &&
-          selector.kind === 'human' &&
-          selector.id === responsibleHumanId;
+          policySubjectMatchesPerson(selector, responsibleHumanId, input.policy.document.groups);
         if (
           !selectedProcess &&
+          !selectedHuman &&
           !selectedHumanForAgent &&
           canonicalIdentifierName(selector) !== canonicalIdentifierName(principal)
         )
@@ -1712,37 +1750,48 @@ function compilePolicyGraphInternal(
           statement,
           sourceDocument: input.policy.document,
         });
-        policy.prohibitions = [...(policy.prohibitions ?? []), prohibitionEntry];
+        prohibitions.push(prohibitionEntry);
       }
     }
   }
-  for (const statement of primary?.serverPolicy?.document.statements ?? []) {
-    if (!isServerUserProhibitionStatement(statement)) continue;
-    const { notAfter } = statement.lifetime;
-    if (notAfter !== undefined && Date.parse(notAfter) <= primary!.serverPolicy!.now) continue;
-    if (
-      !statement.scope.subjects.some(
-        (selector) => selector.kind === 'human' && selector.id === primary!.facts.userId
+  if (primary?.serverPolicy) {
+    const compiledServer = compiledPolicyDocument(primary.serverPolicy.document);
+    const matchingServerProhibitions =
+      compiledServer.serverUserProhibitionsByOperation.get(input.operation) ?? [];
+    for (const compiled of matchingServerProhibitions) {
+      if (compiled.notAfterMs !== null && compiled.notAfterMs <= primary.serverPolicy.now) continue;
+      const { statement } = compiled;
+      if (
+        !statement.scope.subjects.some((selector) =>
+          policySubjectMatchesPerson(
+            selector,
+            primary.facts.userId,
+            primary.serverPolicy!.document.groups
+          )
+        )
       )
-    )
-      continue;
-    const prohibitionId = `${SERVER_PROHIBITION}${statement.id}`;
-    const serverProhibitionEntry = {
-      id: prohibitionId,
-      kind: 'user' as const,
-      subject: user,
-      accessRights: expandRestrictedOperations(statement.scope.actions).map(right),
-      range: {
-        type: 'disjunctive' as const,
-        include: statement.scope.resources.map(resourceAttribute),
-      },
-    };
-    indexKernelRule(ruleIndex.prohibitions, serverProhibitionEntry, {
-      document: 'server',
-      statement,
-      sourceDocument: primary!.serverPolicy!.document,
-    });
-    policy.prohibitions = [...(policy.prohibitions ?? []), serverProhibitionEntry];
+        continue;
+      const prohibitionId = `${SERVER_PROHIBITION}${statement.id}`;
+      const serverProhibitionEntry = {
+        id: prohibitionId,
+        kind: 'user' as const,
+        subject: user,
+        accessRights: compiled.expandedOperations.map(right),
+        range: {
+          type: 'disjunctive' as const,
+          include: statement.scope.resources.map(resourceAttribute),
+        },
+      };
+      indexKernelRule(ruleIndex.prohibitions, serverProhibitionEntry, {
+        document: 'server',
+        statement,
+        sourceDocument: primary.serverPolicy.document,
+      });
+      prohibitions.push(serverProhibitionEntry);
+    }
+  }
+  if (prohibitions.length > 0) {
+    policy.prohibitions = prohibitions;
   }
   return {
     policy,
