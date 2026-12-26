@@ -22,11 +22,21 @@ interface OfficialProgram {
 
 /** The extension worker owns one live child per connection, including while it is stopping. */
 export class OfficialPrograms {
-  private readonly running = new Map<string, () => void>();
+  private readonly running = new Map<
+    string,
+    { check(): void; close(): void; exit: Promise<unknown> }
+  >();
   constructor(private readonly services: ProgramServices) {
     services.files.onConfigured = () => {
-      for (const check of this.running.values()) check();
+      for (const child of this.running.values()) child.check();
     };
+  }
+
+  async close(connection: string) {
+    const child = this.running.get(connection);
+    if (!child) return;
+    child.close();
+    await child.exit;
   }
 
   start(connection: string, program: OfficialProgram) {
@@ -37,7 +47,8 @@ export class OfficialPrograms {
       !owner?.enabled ||
       owner.held !== null ||
       owner.program === 'own' ||
-      this.running.has(connection)
+      this.running.has(connection) ||
+      this.services.stopping?.has(connection)
     )
       return null;
     const session = randomUUID();
@@ -45,6 +56,7 @@ export class OfficialPrograms {
       const live = source();
       const current = files.history.last.get(connection);
       return (
+        !this.services.stopping?.has(connection) &&
         live?.enabled &&
         live.program === owner.program &&
         live.held === null &&
@@ -64,7 +76,6 @@ export class OfficialPrograms {
         drain = setTimeout(() => child.stopNow(), 10_000);
       }
     };
-    this.running.set(connection, boundFinalReport);
     const answer = async (frame: Buffer) => {
       const now = Date.now();
       const parsed = parseProgramRequest(frame, now);
@@ -79,22 +90,23 @@ export class OfficialPrograms {
           return;
         }
         const allowed = permitted() && (await program.allowLogin(request.data.params.account));
-        if (this.running.get(connection) !== boundFinalReport) return;
-        const reply = !permitted()
-          ? failure(parsed.id, { code: -32006, message: 'connection_off' })
-          : allowed
-            ? { jsonrpc: '2.0', id: parsed.id, result: {} }
-            : failure(parsed.id, {
-                code: -32004,
-                message: 'later',
-                data: { retryAfterSeconds: 1 },
-              });
+        if (this.running.get(connection)?.check !== boundFinalReport) return;
+        const reply =
+          !permitted() && !this.services.stopping?.has(connection)
+            ? failure(parsed.id, { code: -32006, message: 'connection_off' })
+            : allowed && permitted()
+              ? { jsonrpc: '2.0', id: parsed.id, result: {} }
+              : failure(parsed.id, {
+                  code: -32004,
+                  message: 'later',
+                  data: { retryAfterSeconds: 1 },
+                });
         if (!child.write(reply)) child.stopNow();
         return;
       }
       if (parsed.params.session !== session) return child.stopNow();
       const reply = await programRequest(connection, parsed, now, this.services, session);
-      if (this.running.get(connection) !== boundFinalReport) return;
+      if (this.running.get(connection)?.check !== boundFinalReport) return;
       if (parsed.method === 'initialize' && 'result' in reply) {
         // Saving a different connection also reconstructs this object. Compare only this launch's data.
         if (!isDeepStrictEqual(source(), owner) || !permitted()) return child.stopNow();
@@ -114,6 +126,7 @@ export class OfficialPrograms {
         sessions.end(connection, Date.now());
       return result;
     });
+    this.running.set(connection, { check: boundFinalReport, close: child.close, exit });
     return { session, exit, close: child.close, stopNow: child.stopNow };
   }
 }

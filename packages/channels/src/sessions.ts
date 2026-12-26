@@ -41,7 +41,7 @@ function recordResult(
 
 export class Sessions {
   private readonly seen = new Map<string, number>();
-  private readonly waiting = new Set<string>();
+  private readonly waiting = new Map<string, () => void>();
 
   constructor(
     private readonly files: ChannelFiles,
@@ -73,7 +73,7 @@ export class Sessions {
     this.closeUnreported(current, now);
     const { session } = current.start;
     this.files.append({ session, ended: true, at: timestamp(now) });
-    this.waiting.delete(session);
+    this.waiting.get(session)?.();
     this.seen.delete(session);
   }
 
@@ -180,6 +180,7 @@ export class Sessions {
       if (error) return error;
     }
     this.files.append({ session, report, state, digest: proof, at: timestamp(now) });
+    this.waiting.get(session)?.();
     if (state === 'stopped') this.closeUnreported(current, now);
     return undefined;
   }
@@ -242,8 +243,21 @@ export class Sessions {
     return claim;
   }
 
-  setWaiting(session: string, waiting: boolean) {
-    if (waiting) this.waiting.add(session);
-    else this.waiting.delete(session);
+  /** A takeover, status change or stop wakes a poll even if a Workspace does not answer. */
+  async waitForOffer<T>(session: string, next: (signal: AbortSignal) => Promise<T>) {
+    if (this.waiting.has(session)) return null;
+    const wait = new AbortController();
+    const wake = () => wait.abort();
+    this.waiting.set(session, wake);
+    const timeout = setTimeout(wake, 25_000);
+    try {
+      const cancelled = new Promise<null>((resolve) => {
+        wait.signal.addEventListener('abort', () => resolve(null), { once: true });
+      });
+      return await Promise.race([cancelled, next(wait.signal)]);
+    } finally {
+      clearTimeout(timeout);
+      this.waiting.delete(session);
+    }
   }
 }
