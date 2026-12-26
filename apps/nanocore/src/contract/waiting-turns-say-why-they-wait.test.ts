@@ -24,6 +24,7 @@ import {
   type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { killWithConversationOnRecord } from '../test-support/worker-files.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -232,7 +233,7 @@ describe('waiting Turns say why they wait and since when', () => {
 
     const first = await startTask(lost, workspaceId, owner);
     await workerTurn(host, first);
-    await lost.kill();
+    await killWithConversationOnRecord(lost, first);
     await host.disconnect();
 
     const core = await startCore({ dataRoot: lost.dataRoot, mode: 'server', identified: true });

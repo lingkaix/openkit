@@ -1,6 +1,13 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'vitest';
+import { workerPlaceStorageOperations } from '../runtime/worker-work-place.js';
+import {
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+} from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { nanohostTarget } from '../storage/workspace-target.js';
 import { type Core, type CoreStart, ok, startCore } from './core-process.js';
 import {
   completeTurn,
@@ -119,6 +126,28 @@ export async function filesWithoutStop(seed: WorkerSeed): Promise<WorkWithFiles>
     .toMatchObject({ lifecycleState: 'closing' });
   expect(await timesTaken(core, seed)).toBe(1);
   return work;
+}
+
+/**
+ * Ends the process of Core once it has the conversation of the running Worker on record. Core stores
+ * it only after the Harness heard that the Turn started. When Core ends before that, the next Worker
+ * of the Thread starts in new storage, and nothing waits for the earlier one.
+ */
+export async function killWithConversationOnRecord(
+  core: Core,
+  { workspaceId, threadId }: WorkerTask
+): Promise<void> {
+  const { dataRoot } = core;
+  const conversation = () =>
+    getCoreStorageClient(dataRoot).read(
+      nanohostTarget(dataRoot),
+      workerPlaceStorageOperations.ops.readEarlierPlace,
+      { workspaceId, threadId, caller: CORE_CALLER }
+    );
+  await expect.poll(conversation, PATIENCE).not.toBeNull();
+  await core.kill();
+  // Only now, because the connection of the case cannot close while Core still runs.
+  await shutdownAllCoreStorageClients();
 }
 
 /** Ends the processes of Core and of its connection to the Host, without any shutdown work. */
