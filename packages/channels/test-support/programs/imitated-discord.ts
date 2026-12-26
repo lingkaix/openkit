@@ -104,7 +104,10 @@ export async function imitateDiscord({ interval = 60_000 } = {}) {
     /** How many connections to the Gateway were opened. */
     opened: () => sockets.size,
     /** Answers one message of the bot. Null closes the connection after Discord has the request. */
-    answer: (_post: Post): Answer | null => ({ status: 200, body: { id: '900' } }),
+    answer: (_post: Post): Answer | null | Promise<Answer | null> => ({
+      status: 200,
+      body: { id: '900' },
+    }),
     /** The next connection that the program opens to the Gateway. */
     async connection(): Promise<GatewayConnection> {
       return (
@@ -143,7 +146,7 @@ export async function imitateDiscord({ interval = 60_000 } = {}) {
       body: JSON.parse(Buffer.concat(await request.toArray()).toString()),
     };
     posts.push(post);
-    const answer = discord.answer(post);
+    const answer = await discord.answer(post);
     if (answer) reply(answer);
     else request.socket.destroy();
   });

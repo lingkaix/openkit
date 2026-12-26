@@ -88,7 +88,13 @@ function setup(connection = bot) {
       now
     );
     if ('error' in parsed) throw new Error('Invalid test request');
-    return programRequest('bot', parsed, now, { files, sessions, incoming, next });
+    return programRequest(
+      'bot',
+      parsed,
+      now,
+      { files, sessions, incoming, next },
+      connection.program === 'own' ? undefined : parsed.params.session
+    );
   };
   return { directory, files, sessions, submit, proofs, incoming, next, call };
 }
@@ -290,6 +296,40 @@ it('holds a poll across an account change without releasing the old destination'
   await call({ method: 'status', params: ready(session, 'different', 2) });
   wait.resolve({ number: 1, place: 'old', text: 'before change', link: null });
   expect(await answer).toMatchObject({ result: { send: null } });
+});
+
+it('persists a terminal hold before stopped, refuses new work, and can still take the open result', async () => {
+  const { call, sessions, files, next, submit, directory } = setup({ ...bot, program: 'discord' });
+  const session = randomUUID();
+  await call({ method: 'initialize', params: start(session) });
+  await call({ method: 'status', params: ready(session, 'first') });
+  sessions.claim('bot', session, 'notice', null, now);
+  const problem = { session, state: 'problem', text: 'login refused', report: 2 } as const;
+  expect(await call({ method: 'status', params: problem })).toMatchObject({ result: {} });
+  const disk = new ChannelFiles(directory, now);
+  expect(disk.configuration.connections[0]?.held).toBe(problem.text);
+  expect(disk.history.last.get('bot')?.open).toBeDefined();
+  expect(disk.history.last.get('bot')?.end).toBeUndefined();
+  expect(await call({ method: 'initialize', params: start(randomUUID(), session) })).toMatchObject({
+    error: { code: -32006 },
+  });
+  expect(await call({ method: 'message', params: message(session) })).toMatchObject({
+    error: { code: -32006 },
+  });
+  expect(await call({ method: 'next', params: poll(session) })).toMatchObject({
+    error: { code: -32006 },
+  });
+  expect(submit).not.toHaveBeenCalled();
+  expect(next).not.toHaveBeenCalled();
+  const last = { session, after: 1, outcome: { result: 'sent', text: null } } as const;
+  expect(await call({ method: 'next', params: last })).toMatchObject({ result: { send: null } });
+  expect(next).not.toHaveBeenCalled();
+  expect(
+    await call({ method: 'status', params: { ...last, state: 'stopped', report: 3 } })
+  ).toMatchObject({ result: {} });
+  expect(files.history.last.get('bot')?.sends.get(1)?.result?.state).toBe('sent');
+  expect(files.history.last.get('bot')?.end).toBeDefined();
+  expect(files.configuration.connections[0]?.held).toBe(problem.text);
 });
 
 it('requires an official program to report an account even on its first session', async () => {

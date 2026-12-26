@@ -8,4 +8,6 @@ The two files in the deployment's Channel directory form one set. The configurat
 
 `src/program-endpoint.ts` handles authenticated program requests. After a connection names an account, each new session must report it before messages or delivery can start. Official programs always report an account. A different account requires new confirmation of every Channel on that connection. Pending fixed replies end before the new account takes effect, even if a program repeats its message after a restart.
 
+`src/official-programs.ts` starts bundled programs through private pipes. A terminal login problem puts the connection on hold before OpenKit acknowledges the report. The current child can still report its last send and stop. The hold survives a server restart; changing the login or an explicit retry is required before another start.
+
 Run `pnpm --filter @openkit/channels typecheck`, `pnpm --filter @openkit/channels lint`, `pnpm --filter @openkit/channels build` and `pnpm --filter @openkit/channels test` from the repository root. The shared test setup gives each test run its own temporary directory.

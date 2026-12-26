@@ -8,6 +8,7 @@ import {
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { ChannelFiles } from './files.js';
 import type { Session } from './history.js';
+import { terminalProblem } from './programs/terminal-problem.js';
 import type { Connection } from './records.js';
 
 type Params<M extends ChannelRequest['method']> = Extract<ChannelRequest, { method: M }>['params'];
@@ -153,6 +154,22 @@ export class Sessions {
     if (current.report?.report === report && current.report.digest === proof) return undefined;
     if (current.report?.state === 'stopped' || report <= (current.report?.report ?? 0))
       return conflict('report');
+    if (params.state === 'problem') {
+      const config = this.files.configuration;
+      const source = config.connections.find((c) => c.id === connection);
+      if (source && terminalProblem(source.program, params.text)) {
+        // The final report can overwrite this status. Persist the hold before acknowledging it.
+        this.files.configure(
+          {
+            ...config,
+            connections: config.connections.map((c) =>
+              c.id === connection ? { ...c, held: params.text } : c
+            ),
+          },
+          now
+        );
+      }
+    }
     if (params.state === 'ready') {
       if (!params.account.id)
         return { code: -32602, message: 'Invalid params', data: { field: 'account.id' } };

@@ -4,7 +4,7 @@ import type { Incoming } from './incoming.js';
 import { failure } from './program-request.js';
 import type { Sessions } from './sessions.js';
 
-interface ProgramServices {
+export interface ProgramServices {
   files: ChannelFiles;
   sessions: Sessions;
   incoming: Incoming;
@@ -27,11 +27,31 @@ export async function programRequest(
   const response = { jsonrpc: '2.0', id } as const;
   const source = files.configuration.connections.find((c) => c.id === connection);
   if (!source?.enabled || source.held !== null) {
-    sessions.end(connection, now);
+    const current = files.history.last.get(connection);
+    // A held process may finish its open send. It cannot acquire another one or restart.
+    if (source && assigned === session && current?.start.session === session && !current.end) {
+      if (request.method === 'status' && request.params.state === 'stopped') {
+        const error = sessions.status(connection, request.params, now);
+        if (error) return failure(id, error);
+        sessions.end(connection, now);
+        return { ...response, result: {} };
+      }
+      if (request.method === 'next' && request.params.after > 0) {
+        const result = sessions.poll(connection, request.params, now);
+        if ('code' in result) return failure(id, result);
+        return { ...response, result: { send: null } };
+      }
+    } else if (assigned === undefined) sessions.end(connection, now);
     return failure(id, { code: -32006, message: 'connection_off' });
   }
   if (request.method === 'initialize') {
-    const agreed = sessions.initialize(connection, request.params, now, assigned);
+    // A fresh child cannot know which earlier process it replaces. Its supervisor knows.
+    const previous = files.history.last.get(connection);
+    const params =
+      assigned && previous?.end && request.params.replaces === null
+        ? { ...request.params, replaces: previous.start.session }
+        : request.params;
+    const agreed = sessions.initialize(connection, params, now, assigned);
     if ('code' in agreed) return failure(id, agreed);
     const { protocolVersion, ...capabilities } = agreed;
     return { ...response, result: { protocolVersion, capabilities, settings: {}, secrets: {} } };
