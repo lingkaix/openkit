@@ -153,9 +153,9 @@ export function resolveAgentSetup(
   const unsupportedResources = unsupportedAgentResourceDiagnostic(config);
   if (unsupportedResources) diagnostics.push(unsupportedResources);
 
-  // On a tagged release whose release identity omits or corrupts workerImage.reference,
-  // refuse Agents still pointing at the development image with an explicit explanation
-  // while leaving source builds and operator-pinned images usable.
+  // On a tagged release, Agents still pointing at the development image cannot run on NanoHost
+  // (whether the release omitted/corrupted workerImage.reference or a leftover :dev file survived
+  // from an earlier broken start). Source builds and operator-pinned images stay usable.
   if (
     config.runtime.image?.kind === 'reference' &&
     config.runtime.image.ref === DEV_WORKER_IMAGE_REF
@@ -166,6 +166,13 @@ export function resolveAgentSetup(
         agentId: config.id,
         code: 'agent_setup.release_worker_image_missing',
         message: releaseWorkerImage.reason,
+        severity: 'error',
+      });
+    } else if (releaseWorkerImage.status === 'pinned' && releaseWorkerImage.releaseTag !== null) {
+      diagnostics.push({
+        agentId: config.id,
+        code: 'agent_setup.release_worker_image_missing',
+        message: `Agent ${config.id} still references the development image ${DEV_WORKER_IMAGE_REF}, which cannot run on release ${releaseWorkerImage.releaseTag}. Set runtime.image.ref to ${releaseWorkerImage.reference} or another digest-pinned Worker image.`,
         severity: 'error',
       });
     }

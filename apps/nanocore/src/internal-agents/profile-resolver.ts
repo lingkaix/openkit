@@ -1,9 +1,10 @@
-import type {
-  GatewayConfig,
+import { isDeepStrictEqual } from 'node:util';
+import {
+  type GatewayConfig,
   InternalRoleExecutionProfileSchema,
-  InternalRoleProfilesConfig,
-  UserConfig,
-  WorkspaceConfig,
+  type InternalRoleProfilesConfig,
+  type UserConfig,
+  type WorkspaceConfig,
 } from '@openkit/config-schema';
 import type { z } from 'zod';
 import {
@@ -15,6 +16,42 @@ import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscri
 import type { ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
 
 type InternalRoleProfile = z.infer<typeof InternalRoleExecutionProfileSchema>;
+
+/**
+ * Canonical shipped built-in role profiles matching `data-templates/config/internal-role-profiles.jsonc`.
+ * Mechanically verified against the template in `shipped-templates.test.ts` so fallback recognizes an
+ * untouched shipped default by its exact content rather than guessing who did not author a choice.
+ */
+export const SHIPPED_DEFAULT_INTERNAL_ROLE_PROFILES: readonly InternalRoleProfile[] = Object.freeze(
+  [
+    InternalRoleExecutionProfileSchema.parse({
+      id: 'assistant-default',
+      roleId: 'assistant',
+      preferredLogicalModelId: 'core',
+      compatibleLogicalModelIds: ['pro', 'flash', 'lite'],
+      requiredLogicalModelCapabilities: ['chat-completions'],
+    }),
+    InternalRoleExecutionProfileSchema.parse({
+      id: 'knowledge-manager-default',
+      roleId: 'knowledge-manager',
+      preferredLogicalModelId: 'flash',
+      compatibleLogicalModelIds: ['core'],
+      requiredLogicalModelCapabilities: ['responses', 'tool-calling'],
+      limits: {
+        maxModelTurns: 8,
+        maxToolCalls: 24,
+        deadlineMs: 300_000,
+      },
+    }),
+  ]
+);
+
+function isUntouchedShippedRoleDefault(profile: InternalRoleProfile | null): boolean {
+  if (!profile) return false;
+  return SHIPPED_DEFAULT_INTERNAL_ROLE_PROFILES.some((shipped) =>
+    isDeepStrictEqual(profile, shipped)
+  );
+}
 
 /** Fully resolved internal-role profile and logical-model contract. */
 export interface ResolvedInternalRoleProfile {
@@ -120,24 +157,19 @@ export function resolveInternalRoleProfile(input: {
     catalogPreferred.shipped !== undefined &&
     catalogPreferred.routes.length === 0;
 
-  // Only a role that nobody explicitly set takes `core` when its shipped preset has no computed routes.
-  // Authored route lists (including empty `routes: []`), arbitrary private IDs, missing capabilities,
-  // and explicit profile or model choices stay untouched so an authored choice never switches providers.
+  // Only an untouched shipped role default may fall back to `core` when its shipped preset has zero
+  // computed routes and no User, Workspace, or call-level override is present. Server-authored profiles
+  // (including edited built-in profiles), authored route lists (`routes: []`), missing capabilities,
+  // and explicit choices stay untouched so a written preference never silently switches providers.
   if (
     !hasExplicitRoleSetting &&
+    isUntouchedShippedRoleDefault(profile) &&
     isEmptyShippedPreset &&
     configuredPreferredLogicalModelId !== 'core'
   ) {
-    const fallbackCore =
-      logicalModels.find((model) => model.id === 'core') ??
-      (profile === null
-        ? catalog.find((model) => model.id === 'core' && meetsRequiredCapabilities(model))
-        : undefined);
+    const fallbackCore = logicalModels.find((model) => model.id === 'core');
     if (fallbackCore && hasSelectableAvailableLeaf(fallbackCore)) {
-      const modelsWithFallback = logicalModels.some((model) => model.id === fallbackCore.id)
-        ? logicalModels
-        : [...logicalModels, fallbackCore];
-      return { logicalModel: fallbackCore, logicalModels: modelsWithFallback, profile };
+      return { logicalModel: fallbackCore, logicalModels, profile };
     }
   }
 

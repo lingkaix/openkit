@@ -13,12 +13,18 @@ export const RELEASE_IDENTITY_PATH = '/usr/local/lib/openkit/release-identity.js
 /** Development Worker image reference used only by source builds without a pinned release image. */
 export const DEV_WORKER_IMAGE_REF = 'openkit/worker-runtimes:dev';
 
-const WORKER_IMAGE_REFERENCE_PATTERN = /^[^@\s]+@sha256:[a-f0-9]{64}$/;
+/**
+ * Exact digest-pinned Worker image coordinate emitted by `scripts/release-candidate.mjs`
+ * (`ghcr.io/<owner>/openkit-worker-runtimes@sha256:<64 hex>`, matching `containers/images.json`
+ * and NanoHost's tag-free registry reference rules).
+ */
+const RELEASE_WORKER_IMAGE_REFERENCE_PATTERN =
+  /^ghcr\.io\/[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?\/openkit-worker-runtimes@sha256:[a-f0-9]{64}$/;
 
 /** Classification of the release Worker image record carried by the App build. */
 export type ReleaseWorkerImageResolution =
-  | { readonly status: 'source-build'; readonly reference: null }
-  | { readonly status: 'pinned'; readonly reference: string }
+  | { readonly status: 'source-build'; readonly reference: null; readonly releaseTag: null }
+  | { readonly status: 'pinned'; readonly reference: string; readonly releaseTag: string | null }
   | {
       readonly status: 'missing-in-release';
       readonly reference: null;
@@ -38,7 +44,7 @@ export function inspectReleaseWorkerImage(
     bytes = readFileSync(path);
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-      return { status: 'source-build', reference: null };
+      return { status: 'source-build', reference: null, releaseTag: null };
     }
     return {
       status: 'missing-in-release',
@@ -81,7 +87,7 @@ export function inspectReleaseWorkerImage(
 
   if (record.workerImage === undefined) {
     if (releaseTag === null) {
-      return { status: 'source-build', reference: null };
+      return { status: 'source-build', reference: null, releaseTag: null };
     }
     return {
       status: 'missing-in-release',
@@ -96,8 +102,8 @@ export function inspectReleaseWorkerImage(
     typeof workerImage === 'object' && workerImage !== null && 'reference' in workerImage
       ? (workerImage as { readonly reference?: unknown }).reference
       : undefined;
-  if (typeof reference === 'string' && WORKER_IMAGE_REFERENCE_PATTERN.test(reference)) {
-    return { status: 'pinned', reference };
+  if (typeof reference === 'string' && RELEASE_WORKER_IMAGE_REFERENCE_PATTERN.test(reference)) {
+    return { status: 'pinned', reference, releaseTag };
   }
 
   return {

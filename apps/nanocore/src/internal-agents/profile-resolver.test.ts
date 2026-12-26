@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
 import { ProviderRegistry } from '../providers/registry.js';
-import { resolveInternalRoleProfile } from './profile-resolver.js';
+import {
+  resolveInternalRoleProfile,
+  SHIPPED_DEFAULT_INTERNAL_ROLE_PROFILES,
+} from './profile-resolver.js';
 
 const providers = new ProviderRegistry([
   {
@@ -155,29 +158,12 @@ describe('internal role profile resolution', () => {
     const profilesConfig = {
       schemaVersion: 1 as const,
       defaultLogicalModelId: 'core',
-      profiles: [
-        {
-          id: 'assistant-default',
-          roleId: 'assistant' as const,
-          preferredLogicalModelId: 'core',
-          compatibleLogicalModelIds: ['pro', 'flash'],
-          requiredLogicalModelCapabilities: ['chat-completions'],
-          limits: { maxModelTurns: 16, maxToolCalls: 48, deadlineMs: 600_000 },
-        },
-        {
-          id: 'knowledge-manager-default',
-          roleId: 'knowledge-manager' as const,
-          preferredLogicalModelId: 'flash',
-          compatibleLogicalModelIds: ['core'],
-          requiredLogicalModelCapabilities: ['responses', 'tool-calling'],
-          limits: { maxModelTurns: 16, maxToolCalls: 48, deadlineMs: 300_000 },
-        },
-      ],
+      profiles: [...SHIPPED_DEFAULT_INTERNAL_ROLE_PROFILES],
     };
     const wsId = 'ws_00000000-0000-7000-8000-000000000001';
     const connected = (ref: string | undefined) => ref === 'vault://vault_openai';
 
-    // Knowledge Manager prefers flash (empty), nobody set an override -> falls back to core.
+    // Untouched shipped Knowledge Manager default prefers flash (empty shipped tier) -> falls back to core.
     const kmFallback = resolveInternalRoleProfile({
       roleId: 'knowledge-manager',
       workspaceId: wsId,
@@ -188,16 +174,92 @@ describe('internal role profile resolution', () => {
     });
     expect(kmFallback?.logicalModel.id).toBe('core');
 
-    // Unset role with no profile whose defaultLogicalModelId is empty -> falls back to core.
-    const unsetFallback = resolveInternalRoleProfile({
-      roleId: 'goal-orchestrator',
-      workspaceId: wsId,
-      gatewayConfig: shippedGateway,
-      providerRegistry: coreOnlyProviders,
-      providerCredentialConfigured: connected,
-      profilesConfig: { schemaVersion: 1, defaultLogicalModelId: 'flash', profiles: [] },
-    });
-    expect(unsetFallback?.logicalModel.id).toBe('core');
+    // A server-authored defaultLogicalModelId ('flash') with no profile is an operator choice -> stays refused.
+    expect(
+      resolveInternalRoleProfile({
+        roleId: 'goal-orchestrator',
+        workspaceId: wsId,
+        gatewayConfig: shippedGateway,
+        providerRegistry: coreOnlyProviders,
+        providerCredentialConfigured: connected,
+        profilesConfig: { schemaVersion: 1, defaultLogicalModelId: 'flash', profiles: [] },
+      })
+    ).toBeNull();
+
+    // A server-authored sole Assistant profile (`operator-only`) preferring `flash` with `core` compatible
+    // never silently switches to `core`.
+    expect(
+      resolveInternalRoleProfile({
+        roleId: 'assistant',
+        workspaceId: wsId,
+        gatewayConfig: shippedGateway,
+        providerRegistry: coreOnlyProviders,
+        providerCredentialConfigured: connected,
+        profilesConfig: {
+          schemaVersion: 1,
+          defaultLogicalModelId: 'core',
+          profiles: [
+            {
+              id: 'operator-only',
+              roleId: 'assistant',
+              preferredLogicalModelId: 'flash',
+              compatibleLogicalModelIds: ['core'],
+              requiredLogicalModelCapabilities: ['chat-completions'],
+              limits: { maxModelTurns: 16, maxToolCalls: 48, deadlineMs: 600_000 },
+            },
+          ],
+        },
+      })
+    ).toBeNull();
+
+    // Editing a built-in profile (`assistant-default` -> prefer `pro`, or `knowledge-manager-default` -> prefer `pro`
+    // or customized limits) makes it a server-authored preference -> never falls back to `core`.
+    expect(
+      resolveInternalRoleProfile({
+        roleId: 'assistant',
+        workspaceId: wsId,
+        gatewayConfig: shippedGateway,
+        providerRegistry: coreOnlyProviders,
+        providerCredentialConfigured: connected,
+        profilesConfig: {
+          schemaVersion: 1,
+          defaultLogicalModelId: 'core',
+          profiles: [
+            {
+              id: 'assistant-default',
+              roleId: 'assistant',
+              preferredLogicalModelId: 'pro',
+              compatibleLogicalModelIds: ['core', 'flash', 'lite'],
+              requiredLogicalModelCapabilities: ['chat-completions'],
+              limits: { maxModelTurns: 16, maxToolCalls: 48, deadlineMs: 600_000 },
+            },
+          ],
+        },
+      })
+    ).toBeNull();
+    expect(
+      resolveInternalRoleProfile({
+        roleId: 'knowledge-manager',
+        workspaceId: wsId,
+        gatewayConfig: shippedGateway,
+        providerRegistry: coreOnlyProviders,
+        providerCredentialConfigured: connected,
+        profilesConfig: {
+          schemaVersion: 1,
+          defaultLogicalModelId: 'core',
+          profiles: [
+            {
+              id: 'knowledge-manager-default',
+              roleId: 'knowledge-manager',
+              preferredLogicalModelId: 'pro',
+              compatibleLogicalModelIds: ['core'],
+              requiredLogicalModelCapabilities: ['responses', 'tool-calling'],
+              limits: { maxModelTurns: 8, maxToolCalls: 24, deadlineMs: 300_000 },
+            },
+          ],
+        },
+      })
+    ).toBeNull();
 
     // Explicit per-request call to an empty preset stays refused (never substitutes core).
     expect(
@@ -402,16 +464,7 @@ describe('internal role profile resolution', () => {
     const kmProfiles = {
       schemaVersion: 1 as const,
       defaultLogicalModelId: 'core',
-      profiles: [
-        {
-          id: 'knowledge-manager-default',
-          roleId: 'knowledge-manager' as const,
-          preferredLogicalModelId: 'flash',
-          compatibleLogicalModelIds: ['core'],
-          requiredLogicalModelCapabilities: ['responses', 'tool-calling'],
-          limits: { maxModelTurns: 16, maxToolCalls: 48, deadlineMs: 300_000 },
-        },
-      ],
+      profiles: [SHIPPED_DEFAULT_INTERNAL_ROLE_PROFILES[1]!],
     };
     expect(
       resolveInternalRoleProfile({

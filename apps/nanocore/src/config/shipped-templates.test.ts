@@ -21,7 +21,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
 import { modelOutputReserveTokens } from '../context/model-request-admission.js';
-import { resolveInternalRoleProfile } from '../internal-agents/profile-resolver.js';
+import {
+  resolveInternalRoleProfile,
+  SHIPPED_DEFAULT_INTERNAL_ROLE_PROFILES,
+} from '../internal-agents/profile-resolver.js';
 import {
   isResolvedLogicalModelConcreteRoute,
   resolveEffectiveModelMetadata,
@@ -169,6 +172,7 @@ describe('shipped tier templates', () => {
     }
 
     expect(snapshot.internalRoleProfiles.defaultLogicalModelId).toBe('core');
+    expect(snapshot.internalRoleProfiles.profiles).toEqual(SHIPPED_DEFAULT_INTERNAL_ROLE_PROFILES);
     expect(
       snapshot.internalRoleProfiles.profiles.map((profile) => ({
         id: profile.id,
@@ -378,12 +382,73 @@ describe('shipped tier templates', () => {
         workerImage: { reference: 'not-a-digest-ref' },
       })
     );
+    const taggedDigestIdentityPath = join(identityRoot, 'tagged-digest-release-identity.json');
+    writeFileSync(
+      taggedDigestIdentityPath,
+      JSON.stringify({
+        releaseTag: 'v0.2.0-rc.8',
+        sourceCommit: 'a'.repeat(40),
+        workerImage: {
+          reference: `ghcr.io/lingkaix/openkit-worker-runtimes:latest@sha256:${'a'.repeat(64)}`,
+        },
+      })
+    );
+    const schemeDigestIdentityPath = join(identityRoot, 'scheme-digest-release-identity.json');
+    writeFileSync(
+      schemeDigestIdentityPath,
+      JSON.stringify({
+        releaseTag: 'v0.2.0-rc.8',
+        sourceCommit: 'a'.repeat(40),
+        workerImage: {
+          reference: `https://ghcr.io/lingkaix/openkit-worker-runtimes@sha256:${'a'.repeat(64)}`,
+        },
+      })
+    );
+    const wrongRepoDigestIdentityPath = join(identityRoot, 'wrong-repo-release-identity.json');
+    writeFileSync(
+      wrongRepoDigestIdentityPath,
+      JSON.stringify({
+        releaseTag: 'v0.2.0-rc.8',
+        sourceCommit: 'a'.repeat(40),
+        workerImage: {
+          reference: `ghcr.io/lingkaix/other-image@sha256:${'a'.repeat(64)}`,
+        },
+      })
+    );
+    const repairedPinRef = `ghcr.io/lingkaix/openkit-worker-runtimes@sha256:${'e'.repeat(64)}`;
+    const repairedIdentityPath = join(identityRoot, 'repaired-release-identity.json');
+    writeFileSync(
+      repairedIdentityPath,
+      JSON.stringify({
+        releaseTag: 'v0.2.0-rc.8',
+        sourceCommit: 'a'.repeat(40),
+        workerImage: {
+          reference: repairedPinRef,
+        },
+      })
+    );
     const sourceIdentityPath = join(identityRoot, 'source-build-identity.json');
     writeFileSync(
       sourceIdentityPath,
       JSON.stringify({ releaseTag: null, sourceCommit: 'a'.repeat(40) })
     );
 
+    // Invalid repository/tag/scheme text with a valid digest is never seeded into fresh Agent files.
+    for (const badPath of [
+      taggedDigestIdentityPath,
+      schemeDigestIdentityPath,
+      wrongRepoDigestIdentityPath,
+    ]) {
+      const badRoot = freshDataRoot(badPath);
+      const badSnapshot = loadRuntimeConfig(badRoot);
+      const badPi = badSnapshot.agentManifests.find((agent) => agent.id === 'agent_pi')!;
+      expect(badPi.runtime.image).toMatchObject({
+        kind: 'reference',
+        ref: 'openkit/worker-runtimes:dev',
+      });
+    }
+
+    // Boot 1 on broken tagged release (missing workerImage): Assistant works, shipped :dev Agent is blocked.
     const root = freshDataRoot(missingIdentityPath);
     const snapshot = loadRuntimeConfig(root);
     const openaiSecretRef = snapshot.providerRegistry.get('openai')!.secretRef;
@@ -401,9 +466,15 @@ describe('shipped tier templates', () => {
     });
     expect(assistant?.logicalModel.id).toBe('core');
 
-    // A shipped Agent still pointing at :dev reports the missing release Worker image explicitly.
+    // A shipped Agent still pointing at :dev reports the missing/invalid release Worker image explicitly.
     const pi = snapshot.agentManifests.find((agent) => agent.id === 'agent_pi')!;
-    for (const badPath of [missingIdentityPath, corruptIdentityPath]) {
+    for (const badPath of [
+      missingIdentityPath,
+      corruptIdentityPath,
+      taggedDigestIdentityPath,
+      schemeDigestIdentityPath,
+      wrongRepoDigestIdentityPath,
+    ]) {
       const blocked = resolveAgentSetup(pi, {
         gatewayConfig: snapshot.gatewayConfig,
         providerRegistry: snapshot.providerRegistry,
@@ -419,31 +490,62 @@ describe('shipped tier templates', () => {
       );
     }
 
-    // Creating a blank Agent file on a tagged release missing its Worker image refuses explicitly.
-    const runtimeConfigManager = createRuntimeConfigManager({ dataRoot: root });
-    const files = new RuntimeConfigFileService({
-      dataRoot: root,
-      userId: 'usr_00000000-0000-7000-8000-000000000001',
-      workspaceIds: [],
-      runtimeConfigManager,
-      readRuntimeConfigStatus: () => runtimeConfigManager.status(),
-      releaseIdentityPath: missingIdentityPath,
+    // Boot 2 on the SAME root after restarting with a repaired valid tagged release:
+    // copy-on-init preserves saved Agent files (does not rewrite them), and resolveAgentSetup
+    // keeps the leftover :dev placeholder blocked with an actionable message naming the pinned ref.
+    const piPath = join(root, 'config', 'agents', 'pi.agent.jsonc');
+    const savedPiBytesBeforeRestart = readFileSync(piPath, 'utf8');
+    ensureConfigTemplateSurface(root, { releaseIdentityPath: repairedIdentityPath });
+    expect(readFileSync(piPath, 'utf8')).toBe(savedPiBytesBeforeRestart);
+    const afterRestartSnapshot = loadRuntimeConfig(root);
+    const piAfterRestart = afterRestartSnapshot.agentManifests.find(
+      (agent) => agent.id === 'agent_pi'
+    )!;
+    const stillBlocked = resolveAgentSetup(piAfterRestart, {
+      gatewayConfig: afterRestartSnapshot.gatewayConfig,
+      providerRegistry: afterRestartSnapshot.providerRegistry,
+      providerCredentialConfigured: oneConnected,
+      releaseIdentityPath: repairedIdentityPath,
     });
-    await expect(
-      files.createFile({ id: 'agents/blank.agent.jsonc', kind: 'agent' })
-    ).rejects.toMatchObject({
-      code: 'release_worker_image_missing',
-      status: 422,
-    });
+    expect(stillBlocked.setup).toBeNull();
+    expect(stillBlocked.diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: 'agent_setup.release_worker_image_missing',
+        message: expect.stringContaining(repairedPinRef),
+      })
+    );
 
-    // An operator-pinned image stays ready on that same release, and a source build stays usable with :dev.
+    // Creating a blank Agent file on a tagged release with missing or invalid Worker image refuses explicitly.
+    const runtimeConfigManager = createRuntimeConfigManager({ dataRoot: root });
+    for (const badPath of [
+      missingIdentityPath,
+      taggedDigestIdentityPath,
+      schemeDigestIdentityPath,
+    ]) {
+      const files = new RuntimeConfigFileService({
+        dataRoot: root,
+        userId: 'usr_00000000-0000-7000-8000-000000000001',
+        workspaceIds: [],
+        runtimeConfigManager,
+        readRuntimeConfigStatus: () => runtimeConfigManager.status(),
+        releaseIdentityPath: badPath,
+      });
+      await expect(
+        files.createFile({ id: 'agents/blank.agent.jsonc', kind: 'agent' })
+      ).rejects.toMatchObject({
+        code: 'release_worker_image_missing',
+        status: 422,
+      });
+    }
+
+    // An operator-pinned image stays ready on both broken and repaired releases, and a source build stays usable with :dev.
     const pinnedAgent = {
       ...pi,
       runtime: {
         ...pi.runtime,
         image: {
           kind: 'reference' as const,
-          ref: `ghcr.io/lingkaix/openkit-worker-runtimes@sha256:${'f'.repeat(64)}`,
+          ref: repairedPinRef,
           pullPolicy: 'if-not-present' as const,
         },
       },
@@ -454,6 +556,14 @@ describe('shipped tier templates', () => {
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: oneConnected,
         releaseIdentityPath: missingIdentityPath,
+      }).diagnostics
+    ).toEqual([]);
+    expect(
+      resolveAgentSetup(pinnedAgent, {
+        gatewayConfig: snapshot.gatewayConfig,
+        providerRegistry: snapshot.providerRegistry,
+        providerCredentialConfigured: oneConnected,
+        releaseIdentityPath: repairedIdentityPath,
       }).diagnostics
     ).toEqual([]);
     expect(
