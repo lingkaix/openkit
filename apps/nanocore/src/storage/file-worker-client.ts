@@ -25,6 +25,7 @@ import type {
   KnowledgePackageContent,
   RemintedKnowledgePackage,
 } from '../knowledge/knowledge-package-remint.js';
+import type { attributeNotebookPages, NotebookPageEdits } from '../knowledge/notebook-edit.js';
 import type {
   NotebookChange,
   NotebookComparison,
@@ -121,6 +122,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-origins' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'parse-scope-schema' }>, 'id'>
+  | ({ readonly kind: 'attribute-notebook-pages' } & NotebookPageEdits)
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-notebook-candidate' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-memory-candidate' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'compute-suppression-impact' }>, 'id'>
@@ -720,6 +722,13 @@ export function fileWorkerParseScopeSchema(
     { kind: 'parse-scope-schema', scopeSchemaText },
     signal
   );
+}
+
+/** Stamps only the submitted pages and returns their exact bytes and citations. */
+export function fileWorkerAttributeNotebookPages(
+  input: NotebookPageEdits
+): ReturnType<typeof attributeNotebookPages> {
+  return sharedFileWorker.call({ kind: 'attribute-notebook-pages', ...input });
 }
 
 export function fileWorkerValidateNotebookCandidate(
