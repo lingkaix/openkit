@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
+import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import { UPLOAD_PREFIX } from '../files/file-payload.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { controlStoreFor } from './control-store.js';
@@ -49,7 +50,10 @@ import { removeUnacceptedFiles } from './workspace-copy.js';
  */
 export async function prepareDatabases(
   dataRoot: string,
-  options: { readonly freshInitialization: boolean }
+  options: {
+    readonly freshInitialization: boolean;
+    readonly releaseWorkerImage: ReleaseWorkerImageResolution;
+  }
 ): Promise<{ readonly migrationIds: string[] }> {
   reapInterruptedWorkspaceCopies(dataRoot);
   removeInterruptedUploads(dataRoot);

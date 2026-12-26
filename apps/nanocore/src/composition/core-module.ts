@@ -1,10 +1,15 @@
-import type { BootReadinessSnapshot, JsonOperationId, OperationId } from '@openkit/app-api-schemas';
+import type {
+  BootReadinessSnapshot,
+  JsonOperationId,
+  OperationId,
+  ReleaseBuildIdentity,
+} from '@openkit/app-api-schemas';
 import type { Hono, MiddlewareHandler } from 'hono';
 import type { AuthVariables } from '../auth/middleware.js';
 import type { CoreListenerSnapshot } from '../bootstrap/listeners.js';
 import type { CoreMode } from '../config/mode.js';
 import type { createRuntimeConfigManager, RuntimeConfigManager } from '../config/runtime-config.js';
-import type { readReleaseIdentity } from '../diagnostics/release-identity.js';
+import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import type { SearchSource } from '../entry/app-search.js';
 import type { AttentionSource } from '../entry/attention.js';
 import type { FileStorageAdmission } from '../files/file-admission.js';
@@ -35,7 +40,9 @@ export interface CoreServices {
   readonly deploymentId: string;
   readonly mode: CoreMode;
   readonly bootId: string;
-  readonly releaseIdentity: ReturnType<typeof readReleaseIdentity>;
+  readonly releaseIdentity: ReleaseBuildIdentity;
+  /** Worker image fact derived from the same startup release-identity read (never re-read on Main). */
+  readonly releaseWorkerImage: ReleaseWorkerImageResolution;
   readonly runtimeConfig: RuntimeConfigManager;
   readonly vault: VaultUnlockState;
   readonly fileAdmission: FileStorageAdmission;

@@ -20,6 +20,7 @@ import {
 } from '../capability/gateway-storage.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { createDiagnosticsOperationImplementations } from '../diagnostics/diagnostics-operations.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-provider.js';
@@ -510,12 +511,14 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
     {
       gatewayConfig: emptyConfig,
       providerRegistry: emptyRegistry,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     }
   );
-  expect(setup.diagnostics[0]?.message).toContain('openai-codex');
-  expect(setup.diagnostics[0]?.message).toContain('core');
+  expect(setup.diagnostics[0]?.message).toBe(
+    'Model "core" has no usable provider now. An administrator can connect or check one in Models and providers.'
+  );
 
-  // Empty shipped tier behind another logical model explains the missing providers in setup too.
+  // The Worker sees the chosen model even when a nested tier is empty.
   const nestedSetup = resolveAgentSetup(
     agentManifest({
       models: {
@@ -526,11 +529,12 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
     {
       gatewayConfig: emptyConfig,
       providerRegistry: emptyRegistry,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     }
   );
-  expect(nestedSetup.diagnostics[0]?.message).toContain('team-wrapper');
-  expect(nestedSetup.diagnostics[0]?.message).toContain('openai-codex');
-  expect(nestedSetup.diagnostics[0]?.message).toContain('openai');
+  expect(nestedSetup.diagnostics[0]?.message).toBe(
+    'Model "team-wrapper" has no usable provider now. An administrator can connect or check one in Models and providers.'
+  );
 
   const app = new Hono<{ Variables: AuthVariables }>();
   app.use('*', createAuthMiddleware('local', undefined, { localUserId: userId }));
@@ -596,6 +600,7 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
     dataRoot: fixture.dataRoot,
     mode: 'local',
     releaseIdentity: { releaseTag: null, sourceCommit: null },
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     securityPosturePorts: () => {
       throw new Error('Unexpected posture read in diagnostics.app');
     },
@@ -1075,6 +1080,7 @@ it('keeps a running Worker Turn on its started capability contract when a smalle
     gatewayConfig: config,
     providerRegistry: startRegistry,
     providerCredentialConfigured: () => true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
   expect(setupResult.diagnostics).toEqual([]);
   expect(setupResult.setup?.logicalModels.allowed[0]?.modelParameters).toMatchObject({
@@ -1475,6 +1481,7 @@ function workerInference({
     gatewayConfig: config,
     providerRegistry: registry,
     providerCredentialConfigured: () => true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
   expect(setupResult.diagnostics).toEqual([]);
   const aep = buildWorkerEnvironmentPackage({

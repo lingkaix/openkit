@@ -152,6 +152,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     const setupOf = (manifest: AgentManifest) =>
       resolveAgentSetup(manifest, {
         supportedRequiredFeatures: supportedFeatures,
+        releaseWorkerImage: services.releaseWorkerImage,
         gatewayConfig: snapshot.gatewayConfig,
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: ports.providerCredentialConfigured,
@@ -203,8 +204,12 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       throw notReady(agentNotReadyMessage(agent.id, readiness.status));
 
     const { allowedLogicalModelIds } = agent.models;
+    const modelDeclaredInGateway =
+      request.modelId !== undefined &&
+      snapshot.gatewayConfig.logicalModels.some((model) => model.id === request.modelId);
     if (
       request.modelId &&
+      modelDeclaredInGateway &&
       allowedLogicalModelIds !== 'all' &&
       !allowedLogicalModelIds.includes(request.modelId)
     )

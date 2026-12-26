@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
@@ -209,7 +210,10 @@ it('upgrades a whole deployment with Server, Workspace and disabled User values 
     for (const scope of ['core', 'workspace', 'user'] as const) previousJournal(original, scope);
     process.chdir(root);
     ensureLayout(dataRoot);
-    await prepareDatabases(dataRoot, { freshInitialization: true });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
     ensureWorkspaceLayout(dataRoot, workspaceId);
     const workspacePath = workspaceGenerationPath(
       join(dataRoot, 'workspaces', workspaceId),
@@ -267,7 +271,10 @@ it('upgrades a whole deployment with Server, Workspace and disabled User values 
       }
     })();
     process.chdir(cwd);
-    await prepareDatabases(dataRoot, { freshInitialization: false });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: false,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
     for (const item of items) expect(existsSync(item.file)).toBe(true);
     const opened = await vault.unlock({ masterKey });
     for (const item of items) {

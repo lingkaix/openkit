@@ -27,6 +27,8 @@ One family is exported but not part of the running API: the product integrity ch
 
 The [Turn read](src/turn-operations.ts) can include `childActivity`. Show “This Harness does not report child activity” for `unsupported`. Only `complete` with zero counts establishes a reported zero. `unknown` means there is no report to rely on, and `partial` counts only what Core observed. When the four counts add up to more than the length of `children`, show that the list is cut.
 
+In `diagnostics.app`, `gateway.modelNotice` carries the message for Models and providers. Core returns `null` when the default is usable.
+
 ## Add or change an operation
 
 1. Define the operation in the table of its family, with schemas that reuse `@openkit/protocol`.

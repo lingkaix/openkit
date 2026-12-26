@@ -145,6 +145,7 @@ export function createAdministrationConversation(
           userId: actor.userId,
           runtimeConfigManager: runtimeConfig,
           readRuntimeConfigStatus: () => runtimeConfig.status(),
+          releaseWorkerImage: services.releaseWorkerImage,
         }).asyncView(),
         readTurn: (failed) =>
           invoke('turn.read', failed, { kind: 'public', actor, signal: run.signal }),

@@ -78,19 +78,19 @@ describe('loadAgentManifests', () => {
         expect.objectContaining({
           displayName: 'Codex Agent',
           id: 'agent_codex_host',
-          models: expect.objectContaining({ preferredLogicalModelId: 'smart' }),
+          models: expect.objectContaining({ preferredLogicalModelId: 'core' }),
           runtime: expect.objectContaining({ kind: 'codex' }),
         }),
         expect.objectContaining({
           displayName: 'OpenCode Agent',
           id: 'agent_opencode_server',
-          models: expect.objectContaining({ preferredLogicalModelId: 'smart' }),
+          models: expect.objectContaining({ preferredLogicalModelId: 'core' }),
           runtime: expect.objectContaining({ kind: 'opencode' }),
         }),
         expect.objectContaining({
           displayName: 'Pi Agent',
           id: 'agent_pi',
-          models: expect.objectContaining({ preferredLogicalModelId: 'smart' }),
+          models: expect.objectContaining({ preferredLogicalModelId: 'core' }),
           runtime: expect.objectContaining({ adapter: 'pi', kind: 'pi' }),
         }),
       ])

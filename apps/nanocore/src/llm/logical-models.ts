@@ -187,6 +187,30 @@ export interface ResolvedLogicalModel {
   };
 }
 
+/** Check the exact configured name before permission or supply. A disabled Gateway has an empty live catalog. */
+export function logicalModelRefusal(
+  config: GatewayConfig,
+  id: string | null | undefined,
+  allowed: 'all' | readonly string[],
+  usable: boolean
+) {
+  if (!id) return { message: 'No model is chosen.' };
+  if (!config.logicalModels.some((model) => model.id === id)) {
+    return { missing: true, message: `This server has no model named "${id}".` };
+  }
+  if (allowed !== 'all' && !allowed.includes(id)) {
+    return { message: `Model "${id}" is not allowed for this Agent or role.` };
+  }
+  if (!usable) {
+    const summary = `Model "${id}" has no usable provider now.`;
+    return {
+      summary,
+      message: `${summary} An administrator can connect or check one in Models and providers.`,
+    };
+  }
+  return null;
+}
+
 /** Returns true when a resolved logical model has at least one selectable available concrete leaf. */
 export function hasSelectableAvailableLeaf(
   model: ResolvedLogicalModel,

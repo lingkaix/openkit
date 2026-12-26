@@ -26,6 +26,7 @@ import {
   RuntimeConfigFileServiceError,
 } from '../config/runtime-config-files.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
@@ -104,8 +105,9 @@ function assertWorkspaceAttachmentSourcePolicy(
 export function createWorkspaceRepositoryOperations(dependencies: {
   readonly dataRoot: string;
   readonly runtimeConfig: RuntimeConfigManager;
+  readonly releaseWorkerImage: ReleaseWorkerImageResolution;
 }) {
-  const { dataRoot, runtimeConfig } = dependencies;
+  const { dataRoot, runtimeConfig, releaseWorkerImage } = dependencies;
   const filesForActor = (actor: Actor, workspaceId: string) => {
     const authentication = auditAuthenticationFromActor(actor);
     return new RuntimeConfigFileService({
@@ -115,6 +117,7 @@ export function createWorkspaceRepositoryOperations(dependencies: {
       workspaceIds: [workspaceId],
       runtimeConfigManager: runtimeConfig,
       readRuntimeConfigStatus: () => runtimeConfig.status(),
+      releaseWorkerImage,
       onDataSourceAuthorityChange: async (change) => {
         await recordWorkspaceAuditEvent(dataRoot, {
           workspaceId: change.workspaceId,

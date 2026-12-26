@@ -32,6 +32,7 @@ import {
 } from '@openkit/storage';
 import { assertScopeAdmitted, isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
+import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import {
   ServerOwnerAdmissionError,
   SPLIT_STORAGE_DB_PATHS,
@@ -217,8 +218,11 @@ export interface WorkspaceLayoutPaths {
  * @param root Data root directory to initialize.
  * @returns Absolute or relative paths for the created layout.
  */
-export function ensureLayout(root: string): FsLayoutPaths {
-  const paths = ensureLayoutDirectories(root);
+export function ensureLayout(
+  root: string,
+  options?: { readonly releaseWorkerImage: ReleaseWorkerImageResolution }
+): FsLayoutPaths {
+  const paths = ensureLayoutDirectories(root, options);
   // A visible marker may remain after a failed publication acknowledgement.
   syncCanonicalDirectory(paths.server);
   verifyNoLegacyOwnershipViolations(root);
@@ -235,7 +239,10 @@ export function ensureLayout(root: string): FsLayoutPaths {
  * @param root Data root directory to initialize.
  * @returns Paths for the initialized layout.
  */
-export function ensureLayoutDirectories(root: string): FsLayoutPaths {
+export function ensureLayoutDirectories(
+  root: string,
+  options: { readonly releaseWorkerImage: ReleaseWorkerImageResolution } | undefined
+): FsLayoutPaths {
   const serverRoot = resolveDataRootPath(root, 'server');
   const paths: FsLayoutPaths = {
     root,
@@ -269,7 +276,7 @@ export function ensureLayoutDirectories(root: string): FsLayoutPaths {
     ensureLayoutDirectory(path);
   }
 
-  ensureConfigTemplateSurface(root);
+  ensureConfigTemplateSurface(root, options);
 
   return paths;
 }
@@ -279,7 +286,10 @@ export function ensureLayoutDirectories(root: string): FsLayoutPaths {
  *
  * @param root Data root directory to prepare for config loading.
  */
-export function ensureConfigTemplateSurface(root: string): void {
+export function ensureConfigTemplateSurface(
+  root: string,
+  options?: { readonly releaseWorkerImage: ReleaseWorkerImageResolution }
+): void {
   const configRoot = resolveDataRootPath(root, 'config');
   const providersRoot = join(configRoot, 'providers');
   const agentsRoot = join(configRoot, 'agents');
@@ -291,8 +301,8 @@ export function ensureConfigTemplateSurface(root: string): void {
   }
 
   copyRootConfigTemplates(configRoot);
-  copyConfigTemplates(providersRoot, 'providers', true);
-  copyConfigTemplates(agentsRoot, 'agents', false);
+  copyConfigTemplates(providersRoot, 'providers', true, options?.releaseWorkerImage);
+  copyConfigTemplates(agentsRoot, 'agents', false, options?.releaseWorkerImage);
 }
 
 /**
@@ -996,13 +1006,19 @@ function copyRootConfigTemplates(configRoot: string): void {
 function copyConfigTemplates(
   targetRoot: string,
   templateKind: 'providers' | 'agents',
-  copyMissingTemplates: boolean
+  copyMissingTemplates: boolean,
+  releaseWorkerImage?: ReleaseWorkerImageResolution
 ): void {
   const templateRoot = findConfigTemplateRoot(templateKind);
 
   if (!templateRoot || (!copyMissingTemplates && readdirSync(targetRoot).length > 0)) {
     return;
   }
+
+  const pinnedWorkerImageRef =
+    templateKind === 'agents' && releaseWorkerImage?.status === 'pinned'
+      ? releaseWorkerImage.reference
+      : null;
 
   for (const fileName of readdirSync(templateRoot).sort()) {
     if (!fileName.endsWith(CONFIG_TEMPLATE_SUFFIXES[templateKind])) {
@@ -1021,14 +1037,20 @@ function copyConfigTemplates(
     }
 
     const template = readFileSync(sourcePath, 'utf8');
-    // Each first-published Provider template retains its own independent Vault candidate.
+    // Each first-published Provider template retains its own independent Vault candidate, and a
+    // release build writes its digest-pinned Worker image into freshly copied Agent templates.
     const content =
       templateKind === 'providers'
         ? template.replace(
             /("secretRef"\s*:\s*)"vault:\/\/[^"\n]+"/,
             (_match, field) => `${field}${JSON.stringify(`vault://${allocateEntityId('vault')}`)}`
           )
-        : template;
+        : pinnedWorkerImageRef
+          ? template.replace(
+              /("ref"\s*:\s*)"openkit\/worker-runtimes:dev"/,
+              (_match, field) => `${field}${JSON.stringify(pinnedWorkerImageRef)}`
+            )
+          : template;
     writeFileSync(targetPath, content, { encoding: 'utf8', flag: 'wx' });
   }
 }

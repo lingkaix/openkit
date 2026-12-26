@@ -2589,4 +2589,48 @@ describe('Round 2 Gateway dependency recovery', () => {
     expect(document.getElementById('guided-subscription-setup')).toHaveFocus();
     expect(scrollIntoView).toHaveBeenCalled();
   });
+
+  it('shows the Core invitation once, keeps an empty tier editable and leaves a working default alone', async () => {
+    const empty = {
+      id: 'core',
+      displayName: 'Core',
+      capabilities: [],
+      routing: { strategy: 'order' },
+      routes: [],
+    };
+    const show = (modelNotice: string | null, models: { id: string }[], defaultModelId = 'core') =>
+      renderScreen(
+        makeClient({
+          operations: {
+            'diagnostics.app': vi.fn().mockResolvedValue({
+              ...GATEWAY_DIAGNOSTICS,
+              gateway: {
+                ...GATEWAY_DIAGNOSTICS.gateway,
+                defaultModelId,
+                modelNotice,
+                models,
+              },
+            }),
+          },
+        })
+      );
+    const invitation =
+      'No model has a usable provider now. Connect a provider. To use one of your own, choose it in the route of a model.';
+    const noCards = show(invitation, []);
+    expect(await screen.findByText(invitation)).toBeVisible();
+    expect(screen.getByText('No model routes yet')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Edit route' })).not.toBeInTheDocument();
+    noCards.unmount();
+    const first = show(invitation, [empty]);
+    expect(await screen.findByText(invitation)).toBeVisible();
+    const core = screen.getByRole('region', { name: 'Core' });
+    expect(within(core).getByText('No routes yet.')).toBeVisible();
+    expect(within(core).getByRole('button', { name: 'Edit route' })).toBeEnabled();
+    first.unmount();
+    const working = GATEWAY_DIAGNOSTICS.gateway.models[0]!;
+    show(null, [working, empty], working.id);
+    expect(await screen.findByText('No routes yet.')).toBeVisible();
+    expect(screen.queryByText(invitation)).not.toBeInTheDocument();
+    expect(screen.queryByText(/No model is chosen/)).not.toBeInTheDocument();
+  });
 });

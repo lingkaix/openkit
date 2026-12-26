@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
@@ -15,6 +16,7 @@ import { createDiagnosticsModule } from '../composition/diagnostics.js';
 import { createGatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { createOperationEngine } from '../operation-invocation.js';
 
 import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
@@ -271,6 +273,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
       dataRoot: fixture.dataRoot,
       mode: 'server' as const,
       bootId: READY_BOOT_BASE.bootId,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       releaseIdentity: {
         releaseTag: null,
         sourceCommit: 'a'.repeat(40),
@@ -436,6 +439,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
       dataRoot: fixture.dataRoot,
       mode: 'server' as const,
       bootId: READY_BOOT_BASE.bootId,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       releaseIdentity: {
         releaseTag: null,
         sourceCommit: 'a'.repeat(40),

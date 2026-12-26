@@ -25,6 +25,7 @@ import {
   scopeAuthorityFailure,
   withScopeAdmissionReadiness,
 } from '../bootstrap/readiness.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { markItemsSeen, readSeenItemIds } from '../history/thread-read-receipts.js';
 import { isNanoHostStorageAvailableOffMain } from '../hosts/nanohost-transport-native.js';
 import { prepareDatabases } from './boot-preparation.js';
@@ -45,7 +46,10 @@ afterEach(async () => {
 async function deployment() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-held-'));
   roots.push(dataRoot);
-  await prepareDatabases(dataRoot, { freshInitialization: true });
+  await prepareDatabases(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   const inCore = (change: (core: Database.Database) => void) => {
     const core = new Database(coreDbPath(dataRoot));
     core.pragma('foreign_keys = OFF');
@@ -89,7 +93,10 @@ async function deployment() {
     },
     restart: async () => {
       await shutdownAllCoreStorageClients();
-      await prepareDatabases(dataRoot, { freshInitialization: false });
+      await prepareDatabases(dataRoot, {
+        freshInitialization: false,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      });
     },
   };
 }
@@ -337,7 +344,10 @@ it('does not provision a NanoHost database on an existing unmarked Core root whe
   // A-STO-24
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-held-unmarked-'));
   roots.push(dataRoot);
-  const core = openCoreDbWithIntegrityCheck(dataRoot, { freshInitialization: true });
+  const core = openCoreDbWithIntegrityCheck(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   try {
     applyMigrations(core);
   } finally {
@@ -346,7 +356,10 @@ it('does not provision a NanoHost database on an existing unmarked Core root whe
   const nhPath = serverStoragePath(dataRoot, 'nanohost');
   expect(existsSync(nhPath)).toBe(false);
 
-  await prepareDatabases(dataRoot, { freshInitialization: false });
+  await prepareDatabases(dataRoot, {
+    freshInitialization: false,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   expect(existsSync(nhPath)).toBe(false);
   expect(await isNanoHostStorageAvailableOffMain(dataRoot)).toBe(false);
   await expect(

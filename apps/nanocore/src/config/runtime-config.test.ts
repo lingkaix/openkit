@@ -11,6 +11,7 @@ import { RETAINED_FORMAT_VERSION } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import { isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { replaceWorkspaceEffectiveMcpCatalog } from '../catalog/resource-catalog.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { resolveLogicalModelCatalog } from '../llm/logical-models.js';
 import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
 import {
@@ -513,24 +514,28 @@ describe('runtime config loading and reload planning', () => {
     expect(manager.current()).toBe(after);
   });
 
-  it('reloads fresh shipped templates without credentials with exactly the authored tiers and routes', async () => {
+  it('reloads fresh shipped templates without credentials with shipped tiers and zero route warnings', async () => {
     const dataRoot = createDataRoot();
     ensureConfigTemplateSurface(dataRoot);
-    const manager = createRuntimeConfigManager({ dataRoot });
+    const providerCredentialConfigured = () => false;
+    const manager = createRuntimeConfigManager({ dataRoot, providerCredentialConfigured });
 
     expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
     const snapshot = manager.current();
-    expect(snapshot.diagnostics.filter((diagnostic) => diagnostic.severity === 'error')).toEqual(
-      []
+    expect(snapshot.diagnostics).toEqual([]);
+    const catalog = resolveLogicalModelCatalog(
+      snapshot.gatewayConfig,
+      snapshot.providerRegistry,
+      undefined,
+      providerCredentialConfigured
     );
-    const catalog = resolveLogicalModelCatalog(snapshot.gatewayConfig, snapshot.providerRegistry);
-    expect(catalog.map((model) => model.id)).toEqual(['free', 'flash', 'smart', 'pro']);
-    expect(snapshot.gatewayConfig.defaultLogicalModelId).toBe('smart');
-    expect(
-      catalog.map((model) =>
-        model.routes.map(({ available, unavailableReason, ...route }) => route)
-      )
-    ).toEqual(snapshot.gatewayConfig.logicalModels.map((model) => model.routes));
+    expect(catalog.map((model) => model.id)).toEqual(['pro', 'core', 'flash', 'lite']);
+    expect(snapshot.gatewayConfig.defaultLogicalModelId).toBe('core');
+    expect(snapshot.gatewayConfig.titleLogicalModelId).toBe('lite');
+    expect(snapshot.gatewayConfig.logicalModels.every((model) => model.routes === 'shipped')).toBe(
+      true
+    );
+    expect(catalog.every((model) => model.routes.length === 0)).toBe(true);
   });
 
   it.each(['absent', 'delisted'])(
@@ -1468,6 +1473,7 @@ describe('runtime config loading and reload planning', () => {
         workspaceIds: ['ws_00000000-0000-7000-8000-000000000001'],
         runtimeConfigManager: manager,
         readRuntimeConfigStatus: manager.status,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       });
       const initial = manager.current();
       const initialGatewayRevision = files.readFile(gatewayId).file.revision;
@@ -1589,6 +1595,7 @@ describe('runtime config loading and reload planning', () => {
       workspaceIds: [],
       runtimeConfigManager: manager,
       readRuntimeConfigStatus: () => manager.status(),
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     const content = readFileSync(join(dataRoot, 'config', 'gateway.jsonc'), 'utf8');
     expect(files.validate({ files: [{ id: 'gateway.jsonc', content }], mode: 'safe' }).valid).toBe(
@@ -1618,6 +1625,7 @@ describe('runtime config loading and reload planning', () => {
       workspaceIds: [],
       runtimeConfigManager: manager,
       readRuntimeConfigStatus: () => manager.status(),
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     const chatUsesWhisper = JSON.stringify({
       schemaVersion: 1,
@@ -1688,20 +1696,36 @@ describe('runtime config loading and reload planning', () => {
     expect(snapshot.providerRegistry.get('openai-compatible-custom')).toBeNull();
     expect(snapshot.providerRegistry.get('openai')?.models).toEqual([
       'gpt-6-luna',
-      'gpt-6.1-sol',
-      'gpt-6-astra',
+      'gpt-6.1-terra',
+      'gpt-6.2-sol',
+      'gpt-6.3-astra',
     ]);
     expect(snapshot.providerRegistry.get('anthropic')?.models).toEqual([
-      'claude-sonnet-5-5',
-      'claude-opus-5-5',
+      'claude-haiku-5-5',
+      'claude-sonnet-5-6',
+      'claude-opus-5-6',
     ]);
     expect(snapshot.providerRegistry.get('openrouter')?.models).toEqual([
-      'z-ai/glm-5.3:free',
-      'nvidia/nemotron-3-ultra-550b-a55b:free',
-      'google/gemma-4-31b-it:free',
+      'openai/gpt-6.3-astra',
+      'anthropic/claude-opus-5.6',
+      'google/gemini-4-carbon',
+      'openai/gpt-6.2-sol',
+      'x-ai/grok-4.7',
+      'anthropic/claude-sonnet-5.6',
+      'google/gemini-4-neon',
+      'openai/gpt-6.1-terra',
+      'anthropic/claude-haiku-5.5',
+      'google/gemini-4-hydrogen',
+      'openai/gpt-6-luna',
+      'google/gemini-3.1-flash-lite',
     ]);
     expect(snapshot.providerRegistry.get('xai')?.models).toEqual(['grok-4.7']);
-    expect(snapshot.providerRegistry.get('google')?.models).toEqual(['gemini-3.8-flash']);
+    expect(snapshot.providerRegistry.get('google')?.models).toEqual([
+      'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
+      'gemini-4-neon',
+      'gemini-4-carbon',
+    ]);
   });
 });
 

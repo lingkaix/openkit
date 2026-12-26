@@ -11,6 +11,7 @@ import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, ItemSchema } from '@openkit/protocol';
 import { expect, test } from '@playwright/test';
 import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
+import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 const shotsDir =
   process.env.OPENKIT_E2E_SHOTS_DIR ?? join(tmpdir(), 'openkit-e2e-shots', 'timeline-twfix1');
@@ -72,7 +73,7 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
       workspaceId,
       threadId,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: STAND_IN_LOGICAL_MODEL.id,
       input: 'Reply with one short sentence so the timeline check has a run.',
     });
     await expect

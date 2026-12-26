@@ -7,6 +7,7 @@ import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, ItemSchema } from '@openkit/protocol';
 import { expect, type Page, test } from '@playwright/test';
 import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
+import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 const TOTAL_RUNS = 5_000;
 const TOTAL_ITEMS = 10_000;
@@ -36,7 +37,7 @@ test('TW9VERIFY keeps cumulative CLS at most 0.05 from navigation through divide
       workspaceId,
       threadId,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: STAND_IN_LOGICAL_MODEL.id,
       input: 'Reply with one short sentence so the scale measure has a visible run.',
     });
     let resolvedItemId = '';

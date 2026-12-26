@@ -7,6 +7,7 @@ import { parseJsoncObject } from '../config/jsonc.js';
 import { loadProviderProfiles, type ProviderProfile } from '../config/providers-loader.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { ensureLayout } from '../storage/fs-layout.js';
 import { resolveProviderProfileToLLMConfig } from './llm-config.js';
 import { ProviderRegistry } from './registry.js';
@@ -189,6 +190,7 @@ describe('Provider.kind vocabulary V5 through native profiles and the registry',
           userId: 'usr_0190f4c8-0000-7000-8000-000000000001',
           runtimeConfigManager: manager,
           readRuntimeConfigStatus: () => manager.status(),
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
         });
         const id = 'providers/new-profile.provider.jsonc';
         const path = join(dataRoot, 'config', id);

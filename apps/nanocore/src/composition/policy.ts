@@ -57,7 +57,8 @@ function policyReadFailure(error: unknown): never {
 }
 
 /** Policy: retained permission decision reads, governed Workspace resource Policy, and off-Main authorization evidence. */
-export function createPolicyModule({ dataRoot, runtimeConfig }: CoreServices): CoreModule {
+export function createPolicyModule(services: CoreServices): CoreModule {
+  const { dataRoot, runtimeConfig } = services;
   const filesForActor = (actor: Actor, workspaceId: string) =>
     new RuntimeConfigFileService({
       actor: { kind: 'user', id: actor.userId },
@@ -66,6 +67,7 @@ export function createPolicyModule({ dataRoot, runtimeConfig }: CoreServices): C
       workspaceIds: [workspaceId],
       runtimeConfigManager: runtimeConfig,
       readRuntimeConfigStatus: () => runtimeConfig.status(),
+      releaseWorkerImage: services.releaseWorkerImage,
     }).asyncView();
   const resourcePolicyOps = createResourcePolicyOperationImplementations({
     dataRoot,

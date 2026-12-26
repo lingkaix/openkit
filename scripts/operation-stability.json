@@ -466,7 +466,7 @@
     "diagnostics.app": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:5b7c46e00381baa8d1a8dcc3687805fbdd79b6435b416c4a61388b571baeda52"
+      "digest": "sha256:4868832bbfa49fbbff7ae78b47b21294189ed790fb5edf67f17ad18a4a5524e5"
     },
     "diagnostics.security-posture": {
       "stability": "release-coupled",

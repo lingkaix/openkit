@@ -15,6 +15,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { isScopeAdmitted, scopeAuthorityFailure } from '../bootstrap/readiness.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { sealDataRootBackup, verifyDataRootBackup } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
 import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
@@ -125,7 +126,10 @@ async function seedVersionNDeployment(): Promise<{
   const container = tempDir('openkit-upgrade-root-');
   const dataRoot = join(container, 'data');
   const backupRoot = join(container, 'backup');
-  await prepareDatabases(dataRoot, { freshInitialization: true });
+  await prepareDatabases(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
 
   const userId = allocateEntityId('usr');
   const targetId = `nhid_${randomUUID()}`;
@@ -203,7 +207,10 @@ describe('database upgrade admission at start, restore, and serving boundaries (
       // Starting on both the original deployment and the restored backup brings Core and NanoHost up to date.
       for (const root of [dataRoot, restoredRoot]) {
         expect(await admitDataRootForBoot(root)).toBe(false);
-        await prepareDatabases(root, { freshInitialization: false });
+        await prepareDatabases(root, {
+          freshInitialization: false,
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+        });
 
         expect(readTables(coreDbPath(root))).toContain('_upgrade_proof_s1');
         expect(readTables(serverStoragePath(root, 'nanohost'))).toContain('_upgrade_proof_s1');
@@ -273,7 +280,10 @@ describe('database upgrade admission at start, restore, and serving boundaries (
         checkWorkdir: v2Workdir,
         prepare: async (dataRoot) => {
           await withCwd(v1Workdir, async () => {
-            await prepareDatabases(dataRoot, { freshInitialization: false });
+            await prepareDatabases(dataRoot, {
+              freshInitialization: false,
+              releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+            });
           });
           const core = new Database(coreDbPath(dataRoot));
           try {
@@ -298,7 +308,10 @@ describe('database upgrade admission at start, restore, and serving boundaries (
         checkWorkdir: v2Workdir,
         prepare: async (dataRoot) => {
           await withCwd(v2Workdir, async () => {
-            await prepareDatabases(dataRoot, { freshInitialization: false });
+            await prepareDatabases(dataRoot, {
+              freshInitialization: false,
+              releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+            });
           });
           const core = new Database(coreDbPath(dataRoot));
           try {
@@ -339,7 +352,10 @@ describe('database upgrade admission at start, restore, and serving boundaries (
         checkWorkdir: ORIGINAL_CWD,
         prepare: async (dataRoot) => {
           await withCwd(v1Workdir, async () => {
-            await prepareDatabases(dataRoot, { freshInitialization: false });
+            await prepareDatabases(dataRoot, {
+              freshInitialization: false,
+              releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+            });
           });
         },
         expectedMessage: /newer version|beyond this release/i,
@@ -359,9 +375,10 @@ describe('database upgrade admission at start, restore, and serving boundaries (
         expect(msg, testCase.label).not.toContain('A fresh v0.2.0 installation is required.');
         expect(msg, testCase.label).not.toContain('Storage Reinstall');
 
-        const prepErr = await prepareDatabases(dataRoot, { freshInitialization: false }).catch(
-          (error: unknown) => error
-        );
+        const prepErr = await prepareDatabases(dataRoot, {
+          freshInitialization: false,
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+        }).catch((error: unknown) => error);
         expect(prepErr, testCase.label).toBeInstanceOf(Error);
         expect((prepErr as Error).message, testCase.label).toMatch(testCase.expectedMessage);
 
@@ -414,7 +431,10 @@ describe('database upgrade admission at start, restore, and serving boundaries (
         checkWorkdir: v2Workdir,
         mutate: async (dataRoot) => {
           await withCwd(v1Workdir, async () => {
-            await prepareDatabases(dataRoot, { freshInitialization: false });
+            await prepareDatabases(dataRoot, {
+              freshInitialization: false,
+              releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+            });
           });
           const nh = new Database(serverStoragePath(dataRoot, 'nanohost'));
           try {
@@ -439,7 +459,10 @@ describe('database upgrade admission at start, restore, and serving boundaries (
         checkWorkdir: v2Workdir,
         mutate: async (dataRoot) => {
           await withCwd(v2Workdir, async () => {
-            await prepareDatabases(dataRoot, { freshInitialization: false });
+            await prepareDatabases(dataRoot, {
+              freshInitialization: false,
+              releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+            });
           });
           const nh = new Database(serverStoragePath(dataRoot, 'nanohost'));
           try {
@@ -478,7 +501,10 @@ describe('database upgrade admission at start, restore, and serving boundaries (
         checkWorkdir: ORIGINAL_CWD,
         mutate: async (dataRoot) => {
           await withCwd(v1Workdir, async () => {
-            await prepareDatabases(dataRoot, { freshInitialization: false });
+            await prepareDatabases(dataRoot, {
+              freshInitialization: false,
+              releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+            });
           });
         },
         expectedMessage: /newer version|beyond this release/i,
@@ -494,7 +520,10 @@ describe('database upgrade admission at start, restore, and serving boundaries (
       await withCwd(testCase.checkWorkdir, async () => {
         // Boot isolates the bad NanoHost DB without modifying a byte.
         if (testCase.checkWorkdir !== ORIGINAL_CWD) {
-          await prepareDatabases(dataRoot, { freshInitialization: false });
+          await prepareDatabases(dataRoot, {
+            freshInitialization: false,
+            releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+          });
           expect(isScopeAdmitted(dataRoot, 'extension', 'nanohost'), testCase.label).toBe(false);
           expect(
             scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')?.reasonCategory,
@@ -551,7 +580,10 @@ describe('database upgrade admission at start, restore, and serving boundaries (
 
     await withCwd(v1Workdir, async () => {
       expect(await admitDataRootForBoot(crashedRoot)).toBe(false);
-      await prepareDatabases(crashedRoot, { freshInitialization: false });
+      await prepareDatabases(crashedRoot, {
+        freshInitialization: false,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      });
       const tables = readTables(coreDbPath(crashedRoot));
       expect(tables).toContain('_upgrade_proof_s1');
       expect(tables).not.toContain('_interrupted_ddl');
@@ -569,7 +601,10 @@ describe('database upgrade admission at start, restore, and serving boundaries (
     const { dataRoot: splitRoot, targetId } = await seedVersionNDeployment();
     const nhV0Bytes = readFileSync(serverStoragePath(splitRoot, 'nanohost'));
     await withCwd(v1Workdir, async () => {
-      await prepareDatabases(splitRoot, { freshInitialization: false });
+      await prepareDatabases(splitRoot, {
+        freshInitialization: false,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      });
     });
     // Restore NanoHost back to its V0 file while Core remains at V1.
     rmSync(`${serverStoragePath(splitRoot, 'nanohost')}-wal`, { force: true });
@@ -578,7 +613,10 @@ describe('database upgrade admission at start, restore, and serving boundaries (
 
     await withCwd(v1Workdir, async () => {
       expect(await admitDataRootForBoot(splitRoot)).toBe(false);
-      await prepareDatabases(splitRoot, { freshInitialization: false });
+      await prepareDatabases(splitRoot, {
+        freshInitialization: false,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      });
       expect(readTables(serverStoragePath(splitRoot, 'nanohost'))).toContain('_upgrade_proof_s1');
       const nh = new Database(serverStoragePath(splitRoot, 'nanohost'), {
         fileMustExist: true,

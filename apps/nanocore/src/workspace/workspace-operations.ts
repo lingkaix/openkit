@@ -403,9 +403,12 @@ export function registerWorkspaceRoutes(
 
 /** Workspace App API operation implementations (lifecycle, projections, membership, sharing, backup/restore, export). */
 export function createWorkspaceOperations(
-  services: Pick<CoreServices, 'dataRoot' | 'runtimeConfig' | 'fileAdmission'>
+  services: Pick<
+    CoreServices,
+    'dataRoot' | 'runtimeConfig' | 'fileAdmission' | 'releaseWorkerImage'
+  >
 ): NonNullable<CoreModule['operations']> {
-  const { dataRoot, runtimeConfig, fileAdmission } = services;
+  const { dataRoot, runtimeConfig, fileAdmission, releaseWorkerImage } = services;
   const owner = { dataRoot };
 
   const workspaceUpdateGates = new Map<string, Promise<void>>();
@@ -549,7 +552,11 @@ export function createWorkspaceOperations(
     return offer;
   };
 
-  const repositorySupply = createWorkspaceRepositoryOperations({ dataRoot, runtimeConfig });
+  const repositorySupply = createWorkspaceRepositoryOperations({
+    dataRoot,
+    runtimeConfig,
+    releaseWorkerImage,
+  });
 
   return {
     ...repositorySupply.operations,

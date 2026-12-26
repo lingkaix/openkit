@@ -15,6 +15,7 @@ import {
 } from '@openkit/protocol';
 import { expect, type Page, test } from '@playwright/test';
 import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
+import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 const shotsDir =
   process.env.OPENKIT_E2E_SHOTS_DIR ?? join(tmpdir(), 'openkit-e2e-shots', 'timeline-window');
@@ -179,7 +180,7 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
       workspaceId,
       threadId,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: STAND_IN_LOGICAL_MODEL.id,
       input: 'Reply with one short sentence so the window check has a run.',
     });
     await expect

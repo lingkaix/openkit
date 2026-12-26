@@ -13,7 +13,10 @@ import { ADMINISTRATION_TOOL_NAMES } from '../administration/administration-tool
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { composeCore } from '../composition/compose.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import { readReleaseIdentity } from '../diagnostics/release-identity.js';
+import {
+  readBootReleaseIdentity,
+  SOURCE_BUILD_WORKER_IMAGE,
+} from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import {
   assembleBuiltInSystemPrompt,
@@ -321,7 +324,8 @@ function composeUnavailableOperations(): readonly JsonOperationId[] {
         deploymentId: 'dep_123e4567-e89b-57d3-a456-426614174000',
         mode: 'local',
         bootId,
-        releaseIdentity: readReleaseIdentity(),
+        releaseIdentity: readBootReleaseIdentity().build,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
         runtimeConfig: createRuntimeConfigManager({ dataRoot }),
         vault,
         fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),

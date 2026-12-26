@@ -1,6 +1,7 @@
 import { createCoreClient } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
 import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
+import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 type Rect = { x: number; y: number; width: number; height: number };
 type ShiftSource = { node: string; previousRect: Rect; currentRect: Rect };
@@ -110,7 +111,7 @@ test('phone retains a stable layout through a Worker run', async ({ page }) => {
     const turn = await client.operations['turn.start']({
       ...selector,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: STAND_IN_LOGICAL_MODEL.id,
       input: 'Prepare a deterministic plan.',
     });
     const turnId = turn.id;

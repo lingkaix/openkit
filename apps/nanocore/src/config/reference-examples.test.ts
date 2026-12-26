@@ -16,6 +16,7 @@ import { readRetainedV1 } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { z } from 'zod';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
 import { parseJsoncObject } from './jsonc.js';
 import { createRuntimeConfigManager } from './runtime-config.js';
@@ -203,6 +204,7 @@ describe('nanocore-data-root-config.en.md full-file JSONC examples', () => {
       dataRoot,
       runtimeConfigManager,
       readRuntimeConfigStatus: () => runtimeConfigManager.status(),
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       userId: EXAMPLE_USER_ID,
       workspaceIds: [EXAMPLE_WORKSPACE_ID],
     });

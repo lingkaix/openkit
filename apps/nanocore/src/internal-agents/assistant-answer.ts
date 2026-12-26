@@ -21,10 +21,7 @@ import {
   providerToolDefinitions,
   runInternalAgentLoop,
 } from './internal-agent-loop.js';
-import {
-  type ResolvedInternalRoleProfile,
-  resolveInternalRoleProfile,
-} from './profile-resolver.js';
+import { inspectInternalRoleModel, type ResolvedInternalRoleProfile } from './profile-resolver.js';
 import {
   internalContextFailure,
   type KnowledgeWork,
@@ -126,8 +123,8 @@ export function lastAnswerText(messages: readonly AgentMessage[]): string {
     .trim();
 }
 
-/** Chooses the model of a role for one person, from the configuration that is in force. */
-export function selectRoleModel(
+/** Resolves the configured role and its current availability for one person from current config. */
+export function inspectRoleModel(
   { runtimeConfig }: CoreServices,
   gateway: GatewayModule,
   role: {
@@ -137,12 +134,12 @@ export function selectRoleModel(
     readonly workspaceId?: string | undefined;
     readonly logicalModelId?: string | null | undefined;
   }
-): ResolvedInternalRoleProfile | null {
+) {
   const { roleId, userId, workspaceId, logicalModelId } = role;
   const snapshot = runtimeConfig.current();
   const workspaceConfig = workspaceId && findWorkspaceConfig(snapshot, workspaceId)?.config;
   const userConfig = snapshot.userConfigs.find((entry) => entry.userId === userId)?.config;
-  return resolveInternalRoleProfile({
+  return inspectInternalRoleModel({
     roleId,
     ...(workspaceId ? { workspaceId } : {}),
     gatewayConfig: snapshot.gatewayConfig,
@@ -156,6 +153,13 @@ export function selectRoleModel(
   });
 }
 
+/** Chooses the model of a role for one person, from the configuration that is in force. */
+export function selectRoleModel(
+  ...args: Parameters<typeof inspectRoleModel>
+): ResolvedInternalRoleProfile | null {
+  return inspectRoleModel(...args).selection;
+}
+
 /**
  * Has a model answer one question inside a running Turn, with the conversation before it.
  *
@@ -163,7 +167,7 @@ export function selectRoleModel(
  * no answer is always a refusal with its reason; an unknown failure is thrown.
  */
 export async function answerWithModel(
-  { runtimeConfig }: CoreServices,
+  { runtimeConfig, releaseIdentity }: CoreServices,
   gateway: GatewayModule,
   run: AssistantRun,
   question: AssistantQuestion
@@ -198,6 +202,7 @@ export async function answerWithModel(
         `${name} requires an admitted logical model with responses and tool-calling capabilities.`
       );
     await recordTurnEnvironment({ ...history, caller: CORE_CALLER }, turn.id, {
+      release: releaseIdentity,
       systemPrompt,
       tools: providerToolDefinitions(tools),
     });

@@ -10,6 +10,7 @@ import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import * as repositoryRef from '../workspace/repository-ref.js';
@@ -195,6 +196,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     const supply = createWorkspaceRepositoryOperations({
       dataRoot: fixture.dataRoot,
       runtimeConfig,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     const ctx = makeContext(ownerId);
 
@@ -328,6 +330,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     const supply = createWorkspaceRepositoryOperations({
       dataRoot: fixture.dataRoot,
       runtimeConfig,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     const client = getCoreStorageClient(fixture.dataRoot);
     const catalogPath = join(
@@ -471,6 +474,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     const supplyAllowed = createWorkspaceRepositoryOperations({
       dataRoot: fixtureAllowed.dataRoot,
       runtimeConfig: configAllowed,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     const attached = await withWorkerWorkspaceMembership(
       { dataRoot: fixtureAllowed.dataRoot },
@@ -602,6 +606,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     const supplyBlocked = createWorkspaceRepositoryOperations({
       dataRoot: fixtureBlocked.dataRoot,
       runtimeConfig: configBlocked,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     await expect(
       withWorkerWorkspaceMembership(

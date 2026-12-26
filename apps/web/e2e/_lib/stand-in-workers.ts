@@ -43,6 +43,12 @@ export interface StandInWorkers {
   stop(): Promise<void>;
 }
 
+/** Single logical model declared by the Web e2e stand-in and simulator stacks for shipped Workers. */
+export const STAND_IN_LOGICAL_MODEL = {
+  id: 'core',
+  displayName: 'Core',
+} as const;
+
 /** Starts the stand-in model that Worker Turns call. */
 export function startStandInModel(): Promise<ModelProvider> {
   return startModelProvider(() => ({ text: 'The work is done.' }));
@@ -60,9 +66,15 @@ export async function seedStandInModel(dataRoot: string, provider: ModelProvider
       JSON.stringify({
         schemaVersion: 1,
         enabled: true,
-        defaultLogicalModelId: 'smart',
+        defaultLogicalModelId: STAND_IN_LOGICAL_MODEL.id,
         requiredFeatures: ['gateway.routing.v1'],
-        logicalModels: [{ id: 'smart', displayName: 'Smart', routes: [] }],
+        logicalModels: [
+          {
+            id: STAND_IN_LOGICAL_MODEL.id,
+            displayName: STAND_IN_LOGICAL_MODEL.displayName,
+            routes: [],
+          },
+        ],
       })
     );
   }

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { identityStorageOps } from '../auth/identity-storage.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
   registerLoadedServerPolicy,
@@ -40,7 +41,10 @@ async function closeAndRemove(dataRoot: string): Promise<void> {
 async function prepareRoot(): Promise<string> {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-workspace-fixture-'));
   ensureLayout(dataRoot);
-  await prepareDatabases(dataRoot, { freshInitialization: true });
+  await prepareDatabases(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   return dataRoot;
 }
 

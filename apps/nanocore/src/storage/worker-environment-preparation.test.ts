@@ -15,6 +15,7 @@ import {
   type AsyncRuntimeConfigFileService,
   RuntimeConfigFileService,
 } from '../config/runtime-config-files.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { getTurn, listThreadTurns, workspaceHistory } from '../history/work-history.js';
 import { createTurn, endTurn } from '../history/work-history-writes.js';
 import { NanoHostEffectNotEnqueuedError } from '../hosts/nanohost-effect-identity.js';
@@ -348,6 +349,7 @@ describe('The preparation of a Worker environment', () => {
     // Verify RuntimeConfigFileService.asyncView exposes async readFile/updateFile.
     const asyncView = new RuntimeConfigFileService({
       dataRoot: fixture.dataRoot,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       userId: env.adminUserId,
       workspaceIds: [fixture.workspaceId],
       runtimeConfigManager: {} as never,
@@ -732,6 +734,7 @@ describe('The preparation of a Worker environment', () => {
     };
     const initialConfigRead = await new RuntimeConfigFileService({
       dataRoot: fixture.dataRoot,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       userId: env.adminUserId,
       workspaceIds: [fixture.workspaceId],
       runtimeConfigManager: runtimeConfigMock as never,

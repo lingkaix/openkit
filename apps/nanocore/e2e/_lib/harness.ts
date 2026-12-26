@@ -357,10 +357,10 @@ export async function removeDataRoot(dataRoot: string): Promise<void> {
 }
 
 /**
- * Gives the shipped `smart` logical model live Gateway supply through a credential-free local Provider.
+ * Gives the configured default logical model live Gateway supply through a credential-free local Provider.
  *
  * Diagnostics publish `ready` only after setup supply accepts an Agent, and the
- * shipped `smart` routes need Provider credentials that a disposable root lacks.
+ * shipped routes need Provider credentials that a disposable root lacks.
  * Takes effect at the next NanoCore start.
  */
 export async function seedLocalSmartSupply(dataRoot: string): Promise<void> {
@@ -381,15 +381,21 @@ export async function seedLocalSmartSupply(dataRoot: string): Promise<void> {
   );
   const gatewayPath = join(dataRoot, 'config', 'gateway.jsonc');
   const gateway = JSON.parse(await readFile(gatewayPath, 'utf8')) as {
+    defaultLogicalModelId?: string;
     logicalModels: Array<{ id: string }>;
   };
+  const targetId = gateway.defaultLogicalModelId ?? 'core';
   gateway.logicalModels = gateway.logicalModels.map((logicalModel) =>
-    logicalModel.id === 'smart'
+    logicalModel.id === targetId
       ? {
           ...logicalModel,
           contextManagement: [{ type: 'compaction', compactThreshold: 12_000 }],
           routes: [
-            { id: 'smart-e2e', providerProfileId: 'provider_e2e', providerModel: 'model-e2e' },
+            {
+              id: `${targetId}-e2e`,
+              providerProfileId: 'provider_e2e',
+              providerModel: 'model-e2e',
+            },
           ],
         }
       : logicalModel

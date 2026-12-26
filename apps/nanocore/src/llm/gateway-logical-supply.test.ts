@@ -12,6 +12,7 @@ import { type AuthVariables, createAuthMiddleware } from '../auth/middleware.js'
 import { computeBootReadinessSnapshot } from '../bootstrap/readiness.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { createDiagnosticsOperationImplementations } from '../diagnostics/diagnostics-operations.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import { compileServerPolicy, registerLoadedServerPolicy } from '../policy/admitted-document.js';
@@ -78,7 +79,11 @@ it('accepts an explicit allowlist with a declared empty route and offers only th
   const config = agentManifest({
     models: { preferredLogicalModelId: writing.id, allowedLogicalModelIds: [writing.id, empty.id] },
   });
-  const deps = { gatewayConfig: gateway(writing, empty), providerRegistry: available };
+  const deps = {
+    gatewayConfig: gateway(writing, empty),
+    providerRegistry: available,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  };
   const result = resolveAgentSetup(config, deps);
   expect(result.diagnostics).toEqual([]);
   expect(result.setup?.logicalModels.preferredLogicalModelId).toBe(writing.id);
@@ -217,6 +222,7 @@ it('diagnostics.app returns the strategy and both direct target kinds under the 
     dataRoot: null,
     mode: 'local',
     releaseIdentity: { releaseTag: null, sourceCommit: null },
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     runtimeConfig: () => snapshot,
     runtimeConfigManager: {
       status: () => ({
@@ -281,7 +287,11 @@ it('enforces Agent allowedLogicalModelIds on nested names so a wrapper cannot re
         allowedLogicalModelIds: ['wrapper-only', 'forbidden'],
       },
     }),
-    { gatewayConfig: config, providerRegistry: registry }
+    {
+      gatewayConfig: config,
+      providerRegistry: registry,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    }
   );
   expect(bothAllowedSetup.diagnostics).toEqual([]);
   expect(bothAllowedSetup.setup?.logicalModels.allowed.map((m) => m.id)).toEqual([
@@ -296,7 +306,11 @@ it('enforces Agent allowedLogicalModelIds on nested names so a wrapper cannot re
         allowedLogicalModelIds: ['wrapper-only'],
       },
     }),
-    { gatewayConfig: config, providerRegistry: registry }
+    {
+      gatewayConfig: config,
+      providerRegistry: registry,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    }
   );
   expect(onlySetup.setup).toBeNull();
   expect(onlySetup.diagnostics).toContainEqual(
@@ -310,7 +324,11 @@ it('enforces Agent allowedLogicalModelIds on nested names so a wrapper cannot re
         allowedLogicalModelIds: ['wrapper-with-backup'],
       },
     }),
-    { gatewayConfig: config, providerRegistry: registry }
+    {
+      gatewayConfig: config,
+      providerRegistry: registry,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    }
   );
   expect(backupSetup.diagnostics).toEqual([]);
   expect(backupSetup.setup?.logicalModels.allowed.map((m) => m.id)).toEqual([
@@ -455,6 +473,7 @@ it('Worker Turn uses a recovered nested model allowed by the Agent and never rea
   const setupResult = resolveAgentSetup(manifest, {
     gatewayConfig: config,
     providerRegistry: startRegistry,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
   expect(setupResult.diagnostics).toEqual([]);
   expect(setupResult.setup).not.toBeNull();
@@ -663,6 +682,7 @@ it('Worker Turn keeps using its started root model when removed from live Agent 
   const setupResult = resolveAgentSetup(startManifest, {
     gatewayConfig: config,
     providerRegistry: allRegistry,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
   expect(setupResult.diagnostics).toEqual([]);
   expect(setupResult.setup).not.toBeNull();

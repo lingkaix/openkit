@@ -20,6 +20,7 @@ import {
   scopeAuthorityFailure,
   withScopeAdmissionReadiness,
 } from '../bootstrap/readiness.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { getTurn, listTurnItems, workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
 import { previewCascadeImpact } from '../history/work-lineage.js';
@@ -760,7 +761,10 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
 
   it('enforces idempotency, W4/W5/W6/W8/W9 lifecycle edges, and transfer-vs-remove serialization', async () => {
     const { dataRoot, seedUser } = createTestRoot();
-    await prepareDatabases(dataRoot, { freshInitialization: true });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
     const ownerId = allocateEntityId('usr');
     const memberId = allocateEntityId('usr');
     seedUser(ownerId, 'owner@example.invalid');
@@ -1105,7 +1109,10 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     const { dataRoot, seedUser } = createTestRoot();
     const ownerId = allocateEntityId('usr');
     seedUser(ownerId, 'a3a4b1@example.invalid');
-    await prepareDatabases(dataRoot, { freshInitialization: true });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
     const ownerCaller = {
       kind: 'user' as const,
       userId: ownerId,

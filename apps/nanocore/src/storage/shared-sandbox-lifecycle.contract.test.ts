@@ -19,6 +19,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import {
   recordUnavailableWorkerFiles,
   type WorkspaceCollectionIdentity,
@@ -427,7 +428,10 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
 
     // Initialize a real v0.2.0 Data Root (Core at current baseline), then replace its nanohost
     // database with a real 0002 database populated before 0003_multi_harness_sandbox existed.
-    await prepareDatabases(upgradeRoot, { freshInitialization: true });
+    await prepareDatabases(upgradeRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
     const nhPath = serverStoragePath(upgradeRoot, 'nanohost');
     rmSync(nhPath, { force: true });
     rmSync(`${nhPath}-wal`, { force: true });
@@ -564,7 +568,10 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     }
 
     // Boot storage preparation applies 0003 cleanly on the existing 0002 Host database.
-    await prepareDatabases(upgradeRoot, { freshInitialization: false });
+    await prepareDatabases(upgradeRoot, {
+      freshInitialization: false,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
 
     const upgraded = new Database(nhPath, { readonly: true });
     try {

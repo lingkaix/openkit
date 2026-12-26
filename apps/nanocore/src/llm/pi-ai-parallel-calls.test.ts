@@ -6,6 +6,7 @@ import type { AuthoredAgentConfig } from '../agents/manifest.js';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
 import type { AuthVariables } from '../auth/middleware.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-provider.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
@@ -362,6 +363,7 @@ async function workerRoute(format: Format) {
     gatewayConfig: config,
     providerRegistry: registry,
     providerCredentialConfigured: () => true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
   expect(setupResult.diagnostics).toEqual([]);
   const aep = buildWorkerEnvironmentPackage({

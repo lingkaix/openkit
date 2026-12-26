@@ -1,34 +1,30 @@
 {
   "schemaVersion": 1,
   "enabled": true,
-  "defaultLogicalModelId": "smart",
+  "defaultLogicalModelId": "core",
+  "titleLogicalModelId": "lite",
   "logicalModels": [
     {
-      "id": "free",
-      "displayName": "Free",
+      "id": "pro",
+      "displayName": "Pro",
       "contextManagement": [
         {
           "type": "compaction",
-          "compactThreshold": 160000
+          "compactThreshold": 128000
         }
       ],
-      "routes": [
+      "routes": "shipped"
+    },
+    {
+      "id": "core",
+      "displayName": "Core",
+      "contextManagement": [
         {
-          "id": "free-glm-primary",
-          "providerProfileId": "openrouter",
-          "providerModel": "z-ai/glm-5.3:free"
-        },
-        {
-          "id": "free-nemotron-backup",
-          "providerProfileId": "openrouter",
-          "providerModel": "nvidia/nemotron-3-ultra-550b-a55b:free"
-        },
-        {
-          "id": "free-gemma-backup",
-          "providerProfileId": "openrouter",
-          "providerModel": "google/gemma-4-31b-it:free"
+          "type": "compaction",
+          "compactThreshold": 128000
         }
-      ]
+      ],
+      "routes": "shipped"
     },
     {
       "id": "flash",
@@ -36,70 +32,21 @@
       "contextManagement": [
         {
           "type": "compaction",
-          "compactThreshold": 200000
+          "compactThreshold": 128000
         }
       ],
-      "routes": [
-        {
-          "id": "flash-luna-primary",
-          "providerProfileId": "openai",
-          "providerModel": "gpt-6-luna"
-        },
-        {
-          "id": "flash-gemini-backup",
-          "providerProfileId": "google",
-          "providerModel": "gemini-3.8-flash"
-        }
-      ]
+      "routes": "shipped"
     },
     {
-      "id": "smart",
-      "displayName": "Smart",
+      "id": "lite",
+      "displayName": "Lite",
       "contextManagement": [
         {
           "type": "compaction",
-          "compactThreshold": 200000
+          "compactThreshold": 128000
         }
       ],
-      "routes": [
-        {
-          "id": "smart-sol-primary",
-          "providerProfileId": "openai",
-          "providerModel": "gpt-6.1-sol"
-        },
-        {
-          "id": "smart-sonnet-backup",
-          "providerProfileId": "anthropic",
-          "providerModel": "claude-sonnet-5-5"
-        },
-        {
-          "id": "smart-grok-backup",
-          "providerProfileId": "xai",
-          "providerModel": "grok-4.7"
-        }
-      ]
-    },
-    {
-      "id": "pro",
-      "displayName": "Pro",
-      "contextManagement": [
-        {
-          "type": "compaction",
-          "compactThreshold": 200000
-        }
-      ],
-      "routes": [
-        {
-          "id": "pro-astra-primary",
-          "providerProfileId": "openai",
-          "providerModel": "gpt-6-astra"
-        },
-        {
-          "id": "pro-opus-backup",
-          "providerProfileId": "anthropic",
-          "providerModel": "claude-opus-5-5"
-        }
-      ]
+      "routes": "shipped"
     }
   ],
   "requiredFeatures": ["gateway.routing.v1"],

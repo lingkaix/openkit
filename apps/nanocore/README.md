@@ -11,6 +11,8 @@ NanoCore is the Core server of OpenKit. It keeps every durable record, decides w
 - NanoCore starts no container. [NanoHost](../nanohost/README.md) runs the Sandboxes, and the [Worker Shim](../../packages/worker-shim/README.md) runs inside them.
 - The records of the Data Root are the source of truth. An index, a dashboard or a log is not.
 
+The Gateway checks the exact model name against the configuration before checking permission and live supply. Conversation targets and Worker setup give every reader the same explanation. Only administrators see route details in Models and providers.
+
 ## How The Process Is Built
 
 1. `src/index.ts` runs the start and the end of the process. [Bootstrap](src/bootstrap/README.md) has the order of the steps.

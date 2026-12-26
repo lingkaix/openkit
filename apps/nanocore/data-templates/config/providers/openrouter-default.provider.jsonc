@@ -8,9 +8,18 @@
   "kind": "llm-gateway",
   "baseUrl": "https://openrouter.ai/api/v1",
   "models": [
-    "z-ai/glm-5.3:free",
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
-    "google/gemma-4-31b-it:free"
+    "openai/gpt-6.3-astra",
+    "anthropic/claude-opus-5.6",
+    "google/gemini-4-carbon",
+    "openai/gpt-6.2-sol",
+    "x-ai/grok-4.7",
+    "anthropic/claude-sonnet-5.6",
+    "google/gemini-4-neon",
+    "openai/gpt-6.1-terra",
+    "anthropic/claude-haiku-5.5",
+    "google/gemini-4-hydrogen",
+    "openai/gpt-6-luna",
+    "google/gemini-3.1-flash-lite"
   ],
   "secretRef": "vault://provider_openrouter"
 }

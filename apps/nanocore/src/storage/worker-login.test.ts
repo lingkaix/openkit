@@ -22,6 +22,7 @@ import type { CoreApp, CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { workspaceContainerResource } from '../goals/goal-task-plan.js';
 import { workerInputId } from '../history/turn-command-operations.js';
 import { workspaceHistory } from '../history/work-history.js';
@@ -1166,6 +1167,7 @@ it('retries the combined emergency withdrawal write once on a transient uncommit
   const shutdown = new AbortController();
   const runner = createWorkerTurnRunner({
     dataRoot,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     hosts: {
       readCurrentReadiness: () => (hostOnline ? { targetId: 'target-retry-once' } : null),
       watchEpochEnd: () => () => {},

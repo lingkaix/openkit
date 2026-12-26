@@ -12,9 +12,9 @@ import { resolveDefaultAgentId } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type { ConversationPlace } from '../history/conversation-turn-operations.js';
 import { KNOWLEDGE_MANAGER_AGENT_ID } from '../history/core-run-turns.js';
-import { selectRoleModel } from '../internal-agents/assistant-answer.js';
+import { inspectRoleModel } from '../internal-agents/assistant-answer.js';
 import { type ResolvedLogicalModel, resolveTranscriptionRoute } from '../llm/logical-models.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { STEER_REFUSALS, type TurnExecution } from '../runtime/turn-execution.js';
 import { ASSISTANT_ROLE_ID, ASSISTANT_TARGET_REF } from './assistant-reply.js';
 
@@ -29,7 +29,6 @@ const WORKSPACE_WORKER = 'warm-worker';
 /** How the reference of the Worker of a Thread begins. The Thread and the Agent follow. */
 const THREAD_WORKER = 'running-worker';
 
-const NO_MODEL = 'No admitted logical model is configured.';
 const NO_WORKER = 'This server cannot run a Worker now.';
 const RESULT_WAITS =
   'The Worker is done. OpenKit stores its result as soon as the storage takes it.';
@@ -92,7 +91,7 @@ export function listConversationTargets(
   const userConfig = snapshot.userConfigs.find((entry) => entry.userId === userId)?.config;
   const { providerCredentialConfigured, providerSubscriptionAccountManager } = gateway;
 
-  const assistant = selectRoleModel(services, gateway, {
+  const assistant = inspectRoleModel(services, gateway, {
     roleId: ASSISTANT_ROLE_ID,
     userId,
     workspaceId,
@@ -100,9 +99,7 @@ export function listConversationTargets(
   const assistantReason =
     place?.thread.visibility === 'workspace' && !place.assistantAnswered
       ? 'Use your private conversation for the Personal Assistant.'
-      : assistant
-        ? null
-        : NO_MODEL;
+      : assistant.unavailableReason;
   const assistantTarget: Target = {
     ...NOT_STEERABLE,
     targetRef: ASSISTANT_TARGET_REF,
@@ -111,9 +108,9 @@ export function listConversationTargets(
     description: 'OpenKit Core Assistant.',
     ...availability(assistantReason),
     threadId,
-    profileId: assistant?.profile?.id ?? null,
-    logicalModels: assistant?.logicalModels.map(modelChoice) ?? [],
-    defaultLogicalModelId: assistant?.logicalModel.id ?? null,
+    profileId: assistant.profile?.id ?? null,
+    logicalModels: assistant.logicalModels.map(modelChoice),
+    defaultLogicalModelId: assistant.chosenModelId,
   };
 
   /** Core stores a message to one of its own roles in this Thread, which takes one Turn at a time. */
@@ -121,6 +118,13 @@ export function listConversationTargets(
     place?.activeTurn
       ? ({ availability: 'busy', unavailableReason: BUSY_THREAD } as const)
       : availability(reason);
+  const knowledgeInspection = may('knowledge.ask')
+    ? inspectRoleModel(services, gateway, {
+        roleId: KNOWLEDGE_MANAGER_AGENT_ID,
+        userId,
+        workspaceId,
+      })
+    : null;
   const knowledgeManager: Target = {
     ...NOT_STEERABLE,
     targetRef: KNOWLEDGE_MANAGER_TARGET_REF,
@@ -128,15 +132,7 @@ export function listConversationTargets(
     label: 'Knowledge Manager',
     description: 'Answers from the Knowledge of this Workspace, in a Thread of its own.',
     ...roleSupply(
-      !may('knowledge.ask')
-        ? WORKSPACE_ACCESS_DENIED.message
-        : selectRoleModel(services, gateway, {
-              roleId: KNOWLEDGE_MANAGER_AGENT_ID,
-              userId,
-              workspaceId,
-            })
-          ? null
-          : NO_MODEL
+      knowledgeInspection ? knowledgeInspection.unavailableReason : WORKSPACE_ACCESS_DENIED.message
     ),
     threadId,
     profileId: null,
@@ -168,8 +164,9 @@ export function listConversationTargets(
   const workerSupply = (agentId: string | null | undefined, selectedProfileId?: string | null) => {
     const manifest = snapshot.agentManifests.find(({ id }) => id === agentId);
     if (!manifest) return null;
-    const { setup, diagnostics } = resolveAgentSetup(manifest, {
+    const { setup, diagnostics, preferredLogicalModelId } = resolveAgentSetup(manifest, {
       supportedRequiredFeatures: execution?.supportedFeatures ?? [],
+      releaseWorkerImage: services.releaseWorkerImage,
       gatewayConfig: snapshot.gatewayConfig,
       providerRegistry: snapshot.providerRegistry,
       providerCredentialConfigured,
@@ -195,7 +192,7 @@ export function listConversationTargets(
         threadId: null,
         profileId: setup?.profileId ?? manifest.defaultProfileId ?? null,
         logicalModels: setup?.logicalModels.allowed.map(modelChoice) ?? [],
-        defaultLogicalModelId: setup?.logicalModels.preferredLogicalModelId ?? null,
+        defaultLogicalModelId: preferredLogicalModelId,
       },
     };
   };
@@ -254,12 +251,6 @@ export function listConversationTargets(
     description: 'Create a linked Task execution Thread and start a Worker.',
   };
 
-  if (!assistant && newTask.availability !== 'available')
-    throw new OperationError(
-      'conversation_target_not_configured',
-      'No default Assistant or Worker is configured for this Workspace.',
-      409
-    );
   const transcription = resolveTranscriptionRoute(
     snapshot.gatewayConfig,
     snapshot.providerRegistry,
@@ -285,7 +276,10 @@ export function listConversationTargets(
     workspaceId,
     threadId,
     targets: closed ? targets.map((target) => ({ ...target, ...availability(closed) })) : targets,
-    defaultTargetRef: assistant ? ASSISTANT_TARGET_REF : NEW_TASK_TARGET_REF,
+    defaultTargetRef:
+      assistant.unavailableReason && newTask.availability === 'available'
+        ? NEW_TASK_TARGET_REF
+        : ASSISTANT_TARGET_REF,
     ...(transcription.configured ? { transcription: transcriptionSupply(transcription) } : {}),
   };
 }

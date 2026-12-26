@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { workerInputId } from '../history/turn-command-operations.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn, recordTurn } from '../history/work-history-writes.js';
@@ -170,6 +171,7 @@ async function runCreateFailureCase(mode: 'not-enqueued' | 'uncertain-error'): P
 
   const runner = createWorkerTurnRunner({
     dataRoot,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     hosts: {
       readCurrentReadiness: () => readiness,
       watchEpochEnd: () => () => {},

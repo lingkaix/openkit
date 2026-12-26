@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { createRuntimeConfigManager, loadRuntimeConfig } from './runtime-config.js';
 import { RuntimeConfigFileService } from './runtime-config-files.js';
 
@@ -22,6 +23,7 @@ function fixture() {
     workspaceIds: [],
     runtimeConfigManager,
     readRuntimeConfigStatus: () => runtimeConfigManager.status(),
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
   return { dataRoot, files };
 }

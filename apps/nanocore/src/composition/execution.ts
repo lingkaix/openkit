@@ -264,6 +264,7 @@ export function createExecutionModule(
       userId,
       runtimeConfigManager: runtimeConfig,
       readRuntimeConfigStatus: () => runtimeConfig.status(),
+      releaseWorkerImage: services.releaseWorkerImage,
     }).asyncView();
 
   let volumePurgeExpiryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -598,6 +599,7 @@ export function createExecutionModule(
     const supply = await gateway.observeSupply(snapshot);
     const { setup, diagnostics } = resolveAgentSetup(selectedAgent, {
       supportedRequiredFeatures: runner.turnExecution.supportedFeatures,
+      releaseWorkerImage: services.releaseWorkerImage,
       gatewayConfig: snapshot.gatewayConfig,
       providerRegistry: snapshot.providerRegistry,
       providerCredentialConfigured: supply.providerCredentialConfigured,
@@ -761,6 +763,7 @@ export function createExecutionModule(
     hosts,
     gateway,
     runtimeConfig,
+    releaseWorkerImage: services.releaseWorkerImage,
     runtimeEffects: workerEnvironmentRuntimeEffects,
     broker: workerHarnessBroker,
     vault: services.vault,
@@ -831,6 +834,7 @@ export function createExecutionModule(
     const supply = await gateway.observeSupply(snapshot);
     const { setup, diagnostics } = resolveAgentSetup(agent, {
       supportedRequiredFeatures: turnRunner.turnExecution.supportedFeatures,
+      releaseWorkerImage: services.releaseWorkerImage,
       gatewayConfig: snapshot.gatewayConfig,
       providerRegistry: snapshot.providerRegistry,
       providerCredentialConfigured: supply.providerCredentialConfigured,

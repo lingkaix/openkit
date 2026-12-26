@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { createRuntimeConfigManager } from './runtime-config.js';
 import { RuntimeConfigFileService, RuntimeConfigFileServiceError } from './runtime-config-files.js';
 
@@ -41,6 +42,7 @@ it.each(['create', 'update'] as const)(
         userId: 'user_00000000-0000-7000-8000-000000000002',
         runtimeConfigManager: manager,
         readRuntimeConfigStatus: () => manager.status(),
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       };
       const source = {
         id: 'repo_default',

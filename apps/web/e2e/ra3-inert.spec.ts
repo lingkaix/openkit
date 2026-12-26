@@ -14,6 +14,7 @@ import {
   signInStandInOwner,
   startWorkerWebStack,
 } from './_lib/servers.js';
+import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 // RA3-SF3 / RUNANCHOR2-VERIFY: inherited HTML inertness must retain the same
 // pending run-placement intent as an inert attribute on the entry itself.
@@ -100,7 +101,7 @@ async function journey(page: Page, owner: 'self' | 'ancestor') {
     workspaceId,
     threadId,
     agentId: 'agent_codex_host',
-    modelId: 'smart',
+    modelId: STAND_IN_LOGICAL_MODEL.id,
     input: 'Reply with one short sentence.',
   });
   await expect

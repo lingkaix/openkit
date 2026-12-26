@@ -51,7 +51,12 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
     },
     operations: {
       ...createDataRootAdminOperationImplementations(dataRoot, fileAdmission),
-      ...createWorkspaceOperations({ dataRoot, runtimeConfig, fileAdmission }),
+      ...createWorkspaceOperations({
+        dataRoot,
+        runtimeConfig,
+        fileAdmission,
+        releaseWorkerImage: services.releaseWorkerImage,
+      }),
     },
   };
 }

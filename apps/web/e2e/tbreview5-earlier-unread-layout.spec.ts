@@ -8,6 +8,7 @@ import { createCoreClient } from '@openkit/core-client';
 import { ItemSchema } from '@openkit/protocol';
 import { expect, test } from '@playwright/test';
 import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
+import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 /** EU-WEB: the reserved divider line must not move the next run when a count arrives. */
 test('W6 a delayed null-to-count earlierUnread does not move the next run at 360px', async ({
@@ -32,7 +33,7 @@ test('W6 a delayed null-to-count earlierUnread does not move the next run at 360
       const turn = await client.operations['turn.start']({
         ...selector,
         agentId: 'agent_codex_host',
-        modelId: 'smart',
+        modelId: STAND_IN_LOGICAL_MODEL.id,
         input: `Reply briefly for delayed-count layout run ${index + 1}.`,
       });
       await expect

@@ -7,6 +7,7 @@ import { EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF } from '@openkit/co
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { parseAgentManifestsFromEntries } from './agents-loader.js';
 import { openKitConfigPath, parseOpenKitConfigWithDiagnosticsFromText } from './openkit-config.js';
 import { createRuntimeConfigManager, loadRuntimeConfig } from './runtime-config.js';
@@ -63,6 +64,7 @@ describe('authored configuration tolerance', () => {
       workspaceIds: [],
       runtimeConfigManager: manager,
       readRuntimeConfigStatus: () => manager.status(),
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     const validation = files.validate({ files: [{ id: 'gateway.jsonc', content }], mode: 'safe' });
     expect(validation.valid).toBe(true);
@@ -140,6 +142,7 @@ describe('authored configuration tolerance', () => {
         workspaceIds: [],
         runtimeConfigManager: manager,
         readRuntimeConfigStatus: () => manager.status(),
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       });
       const validation = files.validate({
         files: [{ id: 'agents/future.agent.jsonc', content }],
@@ -195,6 +198,7 @@ describe('authored configuration tolerance', () => {
       workspaceIds: [],
       runtimeConfigManager: manager,
       readRuntimeConfigStatus: () => manager.status(),
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     const revision = files.readFile('server.jsonc').file.revision;
     const validation = files.validate({ files: [{ id: 'server.jsonc', content }], mode: 'safe' });
@@ -365,6 +369,7 @@ describe('authored configuration tolerance', () => {
       workspaceIds: ['ws_00000000-0000-7000-8000-000000000001'],
       runtimeConfigManager: manager,
       readRuntimeConfigStatus: () => manager.status(),
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     const id = 'workspaces/ws_00000000-0000-7000-8000-000000000001/data-sources.jsonc';
     const content = JSON.stringify({
@@ -409,6 +414,7 @@ describe('authored configuration tolerance', () => {
       workspaceIds: [workspaceId],
       runtimeConfigManager: manager,
       readRuntimeConfigStatus: () => manager.status(),
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     const invalid = JSON.stringify({
       schemaVersion: 1,
@@ -483,6 +489,7 @@ describe('authored configuration tolerance', () => {
       workspaceIds: ['ws_00000000-0000-7000-8000-000000000001'],
       runtimeConfigManager: manager,
       readRuntimeConfigStatus: () => manager.status(),
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
 
     const validation = files.validate({
@@ -721,6 +728,7 @@ describe('descriptive configuration extension loading', () => {
         workspaceIds: [],
         runtimeConfigManager: manager,
         readRuntimeConfigStatus: () => manager.status(),
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       });
       const validation = files.validate({ files: [{ id: file, content }], mode: 'safe' });
       expect(validation.valid).toBe(true);
@@ -877,6 +885,7 @@ describe('descriptive configuration extension loading', () => {
         workspaceIds: [],
         runtimeConfigManager: manager,
         readRuntimeConfigStatus: () => manager.status(),
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       });
       expect(
         files.validate({

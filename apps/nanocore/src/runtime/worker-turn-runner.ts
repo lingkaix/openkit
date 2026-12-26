@@ -29,6 +29,7 @@ import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import {
   createWorkerFiles,
   FILES_LOST,
@@ -737,6 +738,7 @@ export function createWorkerTurnRunner(deps: {
   readonly hosts: HostsCoreModule;
   readonly gateway: GatewayModule;
   readonly runtimeConfig: RuntimeConfigManager;
+  readonly releaseWorkerImage: ReleaseWorkerImageResolution;
   readonly runtimeEffects: Pick<WorkerEnvironmentRuntimeEffects, 'inspectImage' | 'inspectStorage'>;
   readonly broker: WorkerHarnessBroker;
   readonly vault: CoreServices['vault'];
@@ -748,6 +750,7 @@ export function createWorkerTurnRunner(deps: {
     hosts,
     gateway,
     runtimeConfig,
+    releaseWorkerImage,
     runtimeEffects,
     broker,
     vault,
@@ -3092,6 +3095,7 @@ export function createWorkerTurnRunner(deps: {
           };
     const { setup, diagnostics } = resolveAgentSetup(agent, {
       supportedRequiredFeatures: DEFAULT_SUPPORTED_FEATURES,
+      releaseWorkerImage,
       gatewayConfig: snapshot.gatewayConfig,
       providerRegistry: snapshot.providerRegistry,
       providerCredentialConfigured: supply.providerCredentialConfigured,

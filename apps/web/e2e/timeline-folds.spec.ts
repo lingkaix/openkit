@@ -7,6 +7,7 @@ import {
   signInStandInOwner,
   startWorkerWebStack,
 } from './_lib/servers.js';
+import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 /**
  * U7: expanding a run's step fold keeps the control in place.
@@ -39,7 +40,7 @@ test('keeps the step fold in place on desktop and at 360px', async ({ page }) =>
     const turn = await client.operations['turn.start']({
       ...selector,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: STAND_IN_LOGICAL_MODEL.id,
       input: 'Prepare a short reply so the fold check has a run.',
     });
     await expect

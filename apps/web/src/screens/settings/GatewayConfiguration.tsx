@@ -1,5 +1,8 @@
-import type { AppDiagnosticsResponse, ProviderRegistryEntry } from '@openkit/app-api-schemas';
-import { ProviderApiKeyProfileIdSchema } from '@openkit/app-api-schemas';
+import {
+  type AppDiagnosticsResponse,
+  ProviderApiKeyProfileIdSchema,
+  type ProviderRegistryEntry,
+} from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { writeRetainedV1 } from '@openkit/protocol';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -102,32 +105,6 @@ export function usedByLabels(gateway: Gateway | null, providerId: string): strin
     });
   }
   return labels;
-}
-
-/**
- * Card status from returned member flags and the returned routing strategy.
- * A missing route list or routing block is unknown. This does not call the resolver.
- */
-export function logicalModelAvailability(model: {
-  routing?: { strategy?: GatewayRoutingStrategy; pick?: string };
-  routes?: Array<{ id?: string; available?: boolean }>;
-}): string {
-  const routes = model.routes;
-  const strategy = model.routing?.strategy;
-  if (!routes || !strategy) return 'status unknown';
-  if (routes.length === 0) return 'unavailable';
-  if (routes.some((route) => typeof route.available !== 'boolean')) return 'status unknown';
-  const usable =
-    strategy === 'manual'
-      ? (() => {
-          const picked =
-            model.routing?.pick !== undefined
-              ? routes.find((route) => route.id === model.routing?.pick)
-              : routes[0];
-          return picked?.available === true;
-        })()
-      : routes.some((route) => route.available === true);
-  return usable ? 'available' : 'unavailable';
 }
 
 /** Routing strategy summary copy. An omitted strategy stays unknown. */
@@ -1396,7 +1373,6 @@ function LogicalModelCard({
       >
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h3 className="text-lg font-heading text-fg-strong">{model.displayName}</h3>
-          <p className="text-sm text-fg">{logicalModelAvailability(model)}</p>
         </div>
         {routes.length > 0 ? (
           <div className="flex flex-col gap-3">
@@ -1433,7 +1409,11 @@ function LogicalModelCard({
               );
             })}
           </div>
-        ) : null}
+        ) : (
+          <p className="text-sm text-fg-muted">
+            {model.routes ? 'No routes yet.' : 'status unknown'}
+          </p>
+        )}
         <div className="flex flex-col gap-1">
           <p className="text-base text-fg">{strategyCopy.state}</p>
           {strategyCopy.sentence ? (
@@ -1885,6 +1865,7 @@ export function GatewayConfiguration({
       : editing?.type === 'transcription'
         ? 'Edit transcription chain'
         : 'Edit route';
+  const gatewayModelNotice = diagnostics.gateway.modelNotice;
   return (
     <section className="flex min-w-0 flex-col gap-3" aria-labelledby="gateway-in-use">
       <h2 id="gateway-in-use" className="text-lg font-heading text-fg-strong">
@@ -1929,6 +1910,7 @@ export function GatewayConfiguration({
       </Card>
       <LocalSpeechCard client={client} disconnected={disconnected} onChanged={onChanged} />
       <LocalSmallLlmCard client={client} disconnected={disconnected} onChanged={onChanged} />
+      {gatewayModelNotice ? <InlineAlert variant="notice" message={gatewayModelNotice} /> : null}
       {requestedModel && !listed ? (
         <p role="status" className="text-sm text-fg">
           That model is not listed.

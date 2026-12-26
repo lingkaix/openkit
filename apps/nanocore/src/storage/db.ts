@@ -18,6 +18,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { assertScopeAdmitted, isScopeAdmitted } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
+import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import { closeVaultReaders } from '../vault/vault-home-readers.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import {
@@ -485,12 +486,15 @@ bindWorkspaceGenerationReader(readWorkspaceLifecycleAtRoot);
  */
 export function openCoreDb(
   dataRoot: string,
-  options: { readonly freshInitialization?: boolean } = {}
+  options?: {
+    readonly freshInitialization?: boolean;
+    readonly releaseWorkerImage: ReleaseWorkerImageResolution;
+  }
 ): CoreDb {
   const canInitializeLocalUser =
     !existsSync(coreDbPath(dataRoot)) &&
-    (options.freshInitialization ?? isFreshCoreInitializationScope(dataRoot));
-  ensureLayoutDirectories(dataRoot);
+    (options?.freshInitialization ?? isFreshCoreInitializationScope(dataRoot));
+  ensureLayoutDirectories(dataRoot, options);
 
   const sqlite = openOwnedSqlite(coreDbPath(dataRoot), 'core');
 
@@ -507,20 +511,22 @@ export function openCoreDb(
  */
 export function openCoreDbWithIntegrityCheck(
   dataRoot: string,
-  options: { readonly freshInitialization?: boolean } = {}
+  options: {
+    readonly freshInitialization: boolean;
+    readonly releaseWorkerImage: ReleaseWorkerImageResolution;
+  }
 ): CoreDb {
-  const freshInitialization =
-    options.freshInitialization ?? isFreshCoreInitializationScope(dataRoot);
+  const { freshInitialization } = options;
   const path = serverStoragePath(dataRoot, 'control-kernel');
   // SQLite accepts a zero-byte file as new; an established deployment has no such initialization proof.
   const present = existsSync(path);
   if (!freshInitialization && (!present || statSync(path).size === 0)) {
     throw new Error('Core database is missing from an existing deployment.');
   }
-  ensureLayout(dataRoot);
+  ensureLayout(dataRoot, options);
   if (!freshInitialization || present) return openExistingCoreDbWithIntegrityCheck(dataRoot);
   assertSqliteIntegrity(path);
-  return openCoreDb(dataRoot, { freshInitialization });
+  return openCoreDb(dataRoot, options);
 }
 
 /**

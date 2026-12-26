@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { EMPTY_DIRECTORY } from '../files/workspace-collect-wire.js';
 import { workerInputId } from '../history/turn-command-operations.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
@@ -429,6 +430,7 @@ async function setupDrainScanRunner() {
 
   const runner = createWorkerTurnRunner({
     dataRoot,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     hosts: {
       readCurrentReadiness: () => readiness,
       watchEpochEnd: () => () => {},

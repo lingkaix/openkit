@@ -10,13 +10,16 @@ import type { RuntimeConfigManager, RuntimeConfigSnapshot } from '../config/runt
 import { CORE_CAPABILITIES } from '../entry/service-routes.js';
 import type { GatewayUsageTracker } from '../llm/gateway-usage.js';
 import {
+  hasSelectableAvailableLeaf,
   isResolvedLogicalModelConcreteRoute,
+  logicalModelRefusal,
   resolveLogicalModelCatalog,
   resolveTranscriptionRoute,
 } from '../llm/logical-models.js';
 import type { FamilyImplementations } from '../operation-contract.js';
 import { createProcessDiagnosticsSample } from './process-sample.js';
 import { type OperationalReadinessPorts, observeOperationalReadiness } from './readiness.js';
+import type { ReleaseWorkerImageResolution } from './release-worker-image.js';
 import {
   observeSecurityPosture,
   type SecurityPostureObservationPorts,
@@ -28,6 +31,7 @@ export interface DiagnosticsOperationServices {
   readonly dataRoot: string | null;
   readonly mode: CoreMode;
   readonly releaseIdentity: ReleaseBuildIdentity;
+  readonly releaseWorkerImage: ReleaseWorkerImageResolution;
   readonly runtimeConfig: () => RuntimeConfigSnapshot;
   readonly runtimeConfigManager: Pick<RuntimeConfigManager, 'status'>;
   readonly getBootReadiness: () => BootReadinessSnapshot;
@@ -46,6 +50,24 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
       const config = services.runtimeConfig();
       const supply = await services.observeSupply(config);
       const boot = services.getBootReadiness();
+      const models = resolveLogicalModelCatalog(
+        config.gatewayConfig,
+        config.providerRegistry,
+        supply.subscriptionAccounts,
+        supply.providerCredentialConfigured
+      );
+      const defaultId = config.gatewayConfig.defaultLogicalModelId ?? null;
+      const available = models.filter((model) => hasSelectableAvailableLeaf(model));
+      const refusal = logicalModelRefusal(
+        config.gatewayConfig,
+        defaultId,
+        'all',
+        available.some((model) => model.id === defaultId)
+      );
+      const modelNotice =
+        available.length === 0
+          ? 'No model has a usable provider now. Connect a provider. To use one of your own, choose it in the route of a model.'
+          : (refusal?.summary ?? refusal?.message ?? null);
       const transcription = resolveTranscriptionRoute(
         config.gatewayConfig,
         config.providerRegistry,
@@ -62,16 +84,12 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
         process: createProcessDiagnosticsSample(),
         build: services.releaseIdentity,
         gateway: {
-          status: 'ok',
+          status: config.gatewayConfig.enabled ? 'ok' : 'disabled',
           endpoints: ['/health', '/v1/models', '/v1/chat/completions', '/v1/responses'],
-          defaultModelId: config.gatewayConfig.defaultLogicalModelId ?? null,
+          defaultModelId: defaultId,
+          modelNotice,
           titleModelId: config.gatewayConfig.titleLogicalModelId ?? null,
-          models: resolveLogicalModelCatalog(
-            config.gatewayConfig,
-            config.providerRegistry,
-            supply.subscriptionAccounts,
-            supply.providerCredentialConfigured
-          ).map(
+          models: models.map(
             ({
               id,
               displayName,
@@ -162,6 +180,7 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
       const supply = await services.observeSupply(config);
       return createSetupDiagnostics({
         supportedRequiredFeatures: services.supportedRequiredFeatures?.() ?? [],
+        releaseWorkerImage: services.releaseWorkerImage,
         dataRoot: services.dataRoot,
         gatewayConfig: config.gatewayConfig,
         mode: services.mode,

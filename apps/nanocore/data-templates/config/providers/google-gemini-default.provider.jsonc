@@ -7,6 +7,6 @@
   "displayName": "Google Gemini",
   "kind": "direct",
   "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
-  "models": ["gemini-3.8-flash"],
+  "models": ["gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"],
   "secretRef": "vault://provider_google"
 }

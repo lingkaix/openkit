@@ -9,6 +9,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
@@ -32,7 +33,10 @@ async function createTestRoot(): Promise<{
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-ws-update-order-'));
   tempRoots.push(dataRoot);
   ensureLayout(dataRoot);
-  await prepareDatabases(dataRoot, { freshInitialization: true });
+  await prepareDatabases(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   return {
     dataRoot,
     seedUser(userId: string, email: string) {
@@ -98,7 +102,12 @@ async function setupWorkspaceFixture() {
 
   const runtimeConfig = createRuntimeConfigManager({ dataRoot });
   const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
-  const ops = createWorkspaceOperations({ dataRoot, runtimeConfig, fileAdmission });
+  const ops = createWorkspaceOperations({
+    dataRoot,
+    runtimeConfig,
+    fileAdmission,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   const runUpdate = (input: Parameters<NonNullable<(typeof ops)['workspace.update']>>[0]) =>
     withWorkerWorkspaceMembership(
       { dataRoot },

@@ -188100,6 +188100,17 @@
                   "null"
                 ]
               },
+              "modelNotice": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "titleModelId": {
                 "type": [
                   "string",
@@ -201014,5 +201025,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:609fcca9fcd8cd18dcdf1ff2af1d4a2b657a499b5b859c45f32162e28eeaad7e"
+  "x-openkit-source-digest": "sha256:130f474ee0aa31fc333d62acb1b83c1d5f2c868cff57768c9d8dccef78a73223"
 }

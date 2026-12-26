@@ -16,6 +16,8 @@ Vault administration shows lock state and diagnostics. Vault references and use 
 - Secret input stays in component state until it is sent. It never enters a query cache, a mutation cache, browser storage or a URL.
 - An unknown result of a command is shown as unknown. A retry repeats the same request identity; the app never repeats a command on its own to refresh a view.
 
+Chat displays the reason from `conversation.targets`. Models and providers displays `gateway.modelNotice` from `diagnostics.app` and the status Core reports for each route.
+
 ## Source map
 
 ```

@@ -14,6 +14,7 @@ import {
   signInStandInOwner,
   startWorkerWebStack,
 } from './_lib/servers.js';
+import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 // RUNANCHOR-VERIFY S2 / Conversation Timeline U12: a pending run back-link
 // waits for addressability without repeatedly fighting a user's modal. The
@@ -128,7 +129,7 @@ async function runJourney(page: Page, kind: Journey) {
     workspaceId,
     threadId: thread.id,
     agentId: 'agent_codex_host',
-    modelId: 'smart',
+    modelId: STAND_IN_LOGICAL_MODEL.id,
     input: 'Reply with one short sentence.',
   });
   await expect

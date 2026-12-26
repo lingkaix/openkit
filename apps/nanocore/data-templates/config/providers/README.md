@@ -12,7 +12,7 @@ Core copies three files with the additional ending `.example`, so they are not l
 
 ## Logical models
 
-`../gateway.jsonc` ships four logical models: `free`, `flash`, `smart` and `pro`; `smart` is the default. An administrator can change them and add others. A request uses the first available route and then the others in their order. The file names the routes, and `src/config/shipped-templates.test.ts` checks that each compaction threshold leaves room for the largest answer of every route. `free` takes only text.
+`../gateway.jsonc` ships four logical models: `pro`, `core`, `flash` and `lite`, each with `"routes": "shipped"`; `core` is the default and `lite` names new Threads. OpenKit fills each shipped tier on read from the official providers you connected, without writing routes back to disk or warning about providers you did not connect. An administrator can replace `"routes": "shipped"` with an authored list or add other models, and `src/config/shipped-templates.test.ts` checks that each compaction threshold fits every shipped tier model. Custom and local providers never enter shipped tiers automatically; choose their models in a route list.
 
 To use a model of an example file, add a logical model with one route:
 

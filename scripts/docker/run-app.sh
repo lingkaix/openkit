@@ -76,16 +76,6 @@ const { parse, printParseErrorCode } = require(path.join(
   'node_modules',
   'jsonc-parser'
 ));
-const models = [
-  'deepseek/deepseek-v4-flash:free',
-  'google/gemma-4-26b-a4b-it:free',
-  'google/gemma-4-31b-it:free',
-  'z-ai/glm-4.5-air:free',
-  'arcee-ai/trinity-large-thinking:free',
-  'cognitivecomputations/dolphin-mistral-24b-venice-edition:free',
-];
-const defaultModel = 'z-ai/glm-4.5-air:free';
-const defaultSecretRef = 'env:OPENROUTER_API_KEY';
 const inlineSecretFields = ['apiKey', 'clientSecret', 'secret', 'token'];
 
 function mkdirp(target) {
@@ -124,7 +114,7 @@ function validateNoInlineProviderSecrets(provider) {
     if (Object.hasOwn(provider, field)) {
       const providerId = typeof provider.id === 'string' ? provider.id : 'unknown-provider';
       throw new Error(
-        `${field} is not supported in app provider config for ${providerId}; use secretRef such as "${defaultSecretRef}" instead.`
+        `${field} is not supported in app provider config for ${providerId}; use secretRef instead.`
       );
     }
   }
@@ -137,60 +127,8 @@ function serverConfig() {
       mode: 'server',
       server: loopbackAppServer(process.env.APP_PUBLIC_PORT),
       defaults: {
-        defaultAgentId: 'agent_codex_host',
+        defaultAgentId: 'agent_pi',
       },
-    },
-    null,
-    2
-  )}\n`;
-}
-
-function providerConfig() {
-  return `${JSON.stringify(
-    {
-      id: 'openrouter',
-      displayName: 'OpenRouter',
-      vendor: 'openrouter',
-      kind: 'custom',
-      baseUrl: 'https://openrouter.ai/api/v1',
-      models,
-      defaultModel,
-      secretRef: defaultSecretRef,
-    },
-    null,
-    2
-  )}\n`;
-}
-
-function gatewayConfig() {
-  return `${JSON.stringify(
-    {
-      schemaVersion: 1,
-      enabled: true,
-      defaultLogicalModelId: 'reasoning-free',
-      logicalModels: [
-        {
-          id: 'reasoning-free',
-          displayName: 'Reasoning Free',
-          contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
-          routes: [
-            { id: 'openrouter-primary', providerProfileId: 'openrouter', providerModel: defaultModel },
-          ],
-        },
-      ],
-      requiredFeatures: [],
-    },
-    null,
-    2
-  )}\n`;
-}
-
-function internalRoleProfiles() {
-  return `${JSON.stringify(
-    {
-      schemaVersion: 1,
-      defaultLogicalModelId: 'reasoning-free',
-      profiles: [],
     },
     null,
     2
@@ -206,18 +144,18 @@ mkdirp(path.join(dataRoot, 'config', 'providers'));
 mkdirp(path.join(dataRoot, 'workspaces'));
 
 const serverConfigPath = path.join(dataRoot, 'config', 'server.jsonc');
-const providerConfigPath = path.join(dataRoot, 'config', 'providers', 'openrouter.provider.jsonc');
-const gatewayConfigPath = path.join(dataRoot, 'config', 'gateway.jsonc');
-const internalRoleProfilesPath = path.join(dataRoot, 'config', 'internal-role-profiles.jsonc');
 const wroteServerConfig = writeFileIfMissing(serverConfigPath, serverConfig());
-writeFileIfMissing(providerConfigPath, providerConfig());
-writeFileIfMissing(gatewayConfigPath, gatewayConfig());
-writeFileIfMissing(internalRoleProfilesPath, internalRoleProfiles());
 readJsoncObject(serverConfigPath);
-validateNoInlineProviderSecrets(readJsoncObject(providerConfigPath));
+
+// Existing operator provider files stay untouched and keep the inline-secret guard;
+// fresh installations receive their shipped Gateway, provider, role, and Agent templates from Core.
+const providersRoot = path.join(dataRoot, 'config', 'providers');
+for (const fileName of fs.readdirSync(providersRoot).filter((name) => name.endsWith('.provider.jsonc'))) {
+  validateNoInlineProviderSecrets(readJsoncObject(path.join(providersRoot, fileName)));
+}
 
 if (wroteServerConfig) {
-  console.log(`Created ${serverConfigPath} with secretRef env references.`);
+  console.log(`Created ${serverConfigPath} for loopback server mode.`);
 } else {
   console.log(`Using existing ${serverConfigPath}.`);
 }

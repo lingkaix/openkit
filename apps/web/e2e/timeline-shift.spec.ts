@@ -6,6 +6,7 @@ import {
   startIsolatedWebStack,
   startWorkerWebStack,
 } from './_lib/servers.js';
+import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 /** Records layout shift for the next document, ignoring shifts caused by input. */
 async function armLayoutShift(page: Page) {
@@ -110,7 +111,7 @@ test.describe('Phone read receipts', () => {
           workspaceId,
           threadId: thread.id,
           agentId: 'agent_codex_host',
-          modelId: 'smart',
+          modelId: STAND_IN_LOGICAL_MODEL.id,
           input: 'Prepare a deterministic plan.',
         });
         const answer = page.getByRole('article').getByText('The work is done.', { exact: true });

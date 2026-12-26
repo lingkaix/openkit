@@ -331,8 +331,12 @@ const layouts = new Map<string, Promise<string>>();
  * @param identified Whether the build names its source commit, as a released build does. Backup, restore and deletion need that, and such a build also captures Workspaces by itself.
  * @param releaseTag Optional v-prefixed release tag written beside the source commit.
  */
-function compiledCore(identified: boolean, releaseTag?: string): Promise<string> {
-  const key = identified ? (releaseTag ?? 'source') : 'unidentified';
+function compiledCore(
+  identified: boolean,
+  releaseTag?: string,
+  workerImageRef?: string
+): Promise<string> {
+  const key = identified ? `${releaseTag ?? 'source'}:${workerImageRef ?? ''}` : 'unidentified';
   const known = layouts.get(key);
   if (known) return known;
   const layout = (async () => {
@@ -354,7 +358,11 @@ function compiledCore(identified: boolean, releaseTag?: string): Promise<string>
     if (identified)
       await writeFile(
         join(app, 'dist', 'source-build-identity.json'),
-        JSON.stringify({ releaseTag: releaseTag ?? null, sourceCommit: '0'.repeat(40) })
+        JSON.stringify({
+          releaseTag: releaseTag ?? null,
+          sourceCommit: '0'.repeat(40),
+          ...(workerImageRef === undefined ? {} : { workerImage: { reference: workerImageRef } }),
+        })
       );
     return app;
   })();
@@ -369,9 +377,10 @@ function compiledCore(identified: boolean, releaseTag?: string): Promise<string>
 async function compiledCoreWithDrizzle(
   identified: boolean,
   drizzleDir?: string,
-  releaseTag?: string
+  releaseTag?: string,
+  workerImageRef?: string
 ): Promise<string> {
-  const baseApp = await compiledCore(identified, releaseTag);
+  const baseApp = await compiledCore(identified, releaseTag, workerImageRef);
   if (!drizzleDir) return baseApp;
   const root = await fixtureRoot();
   const app = join(root, 'apps', 'nanocore');
@@ -515,6 +524,8 @@ export interface CoreStart {
   readonly identified?: boolean;
   /** Optional v-prefixed release tag written beside the source commit when `identified` is true. */
   readonly releaseTag?: string;
+  /** Optional `workerImage.reference` written beside the source commit when `identified` is true. */
+  readonly workerImageRef?: string;
   readonly env?: Readonly<Record<string, string>>;
   /** Moves the clock of the process this many days ahead, as when the deployment starts again after that time. */
   readonly daysLater?: number;
@@ -568,7 +579,8 @@ export async function startCore(options: CoreStart) {
   const app = await compiledCoreWithDrizzle(
     options.identified ?? false,
     options.drizzleDir,
-    options.releaseTag
+    options.releaseTag,
+    options.workerImageRef
   );
   const entry = join(app, 'dist', 'index.js');
   const report = reportOfProcess(entry);

@@ -29,6 +29,7 @@ export function createConfigModule(services: CoreServices): CoreModule {
       workspaceIds: [...workspaceIds],
       runtimeConfigManager: runtimeConfig,
       readRuntimeConfigStatus: () => runtimeConfig.status(),
+      releaseWorkerImage: services.releaseWorkerImage,
       ...(removalActor
         ? {
             revokeProviderSecret: (secretRef: string) =>

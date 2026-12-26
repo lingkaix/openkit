@@ -22,6 +22,7 @@ import {
   signInStandInOwner,
   startWorkerWebStack,
 } from './_lib/servers.js';
+import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 // P6-FIX / U11–U12: preserve a later focus choice and offer useful, identifier-safe history.
 // The simulator owns bootstrap/records; controlled HTTP projections keep UI cases deterministic.
@@ -97,7 +98,7 @@ async function fixture(
     workspaceId: ws,
     threadId: thread.id,
     agentId: 'agent_codex_host',
-    modelId: 'smart',
+    modelId: STAND_IN_LOGICAL_MODEL.id,
     input: 'Prepare a release note for the acceptance reader.',
   });
   await expect

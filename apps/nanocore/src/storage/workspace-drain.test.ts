@@ -7,6 +7,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { goalOperations } from '../goals/goal-commands.js';
 import { stopAgent, stopAgentEffects } from '../history/agent-stop.js';
@@ -314,7 +315,10 @@ it.each(['allocating', 'lost'])(
   'W5 and W9 see a %s Sandbox before the first participant joins',
   async (state) => {
     await shutdownAllCoreStorageClients();
-    await prepareDatabases(dataRoot, { freshInitialization: true });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
     await seedSandbox(dataRoot, workspaceId, caller.userId, state);
     await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
     expect(
@@ -328,7 +332,10 @@ it.each(['allocating', 'lost'])(
 it('neither archives nor deletes a Workspace while the store of the Hosts is missing', async () => {
   // Without it nobody can tell whether a Worker still has files of the Workspace.
   await shutdownAllCoreStorageClients();
-  await prepareDatabases(dataRoot, { freshInitialization: true });
+  await prepareDatabases(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   const store = nanohostTarget(dataRoot).dbPath;
   const move = async (from: string, to: string) => {
     await shutdownAllCoreStorageClients();
@@ -1068,6 +1075,7 @@ it('public workspace.archive with deleteAfter reserves destination space and ski
     dataRoot,
     runtimeConfig: createRuntimeConfigManager({ dataRoot }),
     fileAdmission: tinyAdmission,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
   const requestId = randomUUID();
   const result = await ops['workspace.archive']!(
@@ -1201,6 +1209,7 @@ it('deferred watchDrain archive-delete wakeup preserves destination admission on
     dataRoot,
     runtimeConfig: createRuntimeConfigManager({ dataRoot }),
     fileAdmission: tinyAdmission,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
   const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
   try {
@@ -1472,7 +1481,10 @@ describe('W6/W9 unarchive reopens archive-stopped chat Agents through A4', () =>
     const { turnId, item } = await openCall();
     const { threadId } = item;
     await shutdownAllCoreStorageClients();
-    await prepareDatabases(dataRoot, { freshInitialization: true });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
     await seedSandbox(dataRoot, workspaceId, caller.userId, 'lost');
     await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
     expect(await lifecycleState()).toBe('archiving');

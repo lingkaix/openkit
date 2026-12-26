@@ -248,7 +248,7 @@ export class WorkerTurn {
   }
 
   /** Asks a model one question through Core, as the agent inside the Sandbox does. */
-  infer(question: string, model = 'smart'): Promise<HostReply> {
+  infer(question: string, model = 'core'): Promise<HostReply> {
     return this.#post(
       '/inference/v1/chat/completions',
       { model, stream: true, messages: [{ role: 'user', content: question }] },
@@ -257,7 +257,7 @@ export class WorkerTurn {
   }
 
   /** Asks a model the same through the other wire that a Worker can use. */
-  inferResponse(question: string, model = 'smart'): Promise<HostReply> {
+  inferResponse(question: string, model = 'core'): Promise<HostReply> {
     return this.#post(
       '/inference/v1/responses',
       { model, stream: true, input: question },

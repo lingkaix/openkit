@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import * as vaultStorage from '../vault/vault-storage.js';
 import * as executionStorage from './execution-turn-storage-ops.js';
 import type { WorkerHarnessBroker } from './worker-harness-broker.js';
@@ -27,6 +28,7 @@ function createMinimalRunner(options: {
   const shutdown = new AbortController();
   const runner = createWorkerTurnRunner({
     dataRoot: '/tmp/nonexistent-stop-wish-backoff-test',
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     hosts: {
       readCurrentReadiness: options.readCurrentReadiness,
       watchEpochEnd: () => () => {},

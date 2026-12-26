@@ -39,6 +39,7 @@ export function createDiagnosticsModule(
       dataRoot,
       mode,
       releaseIdentity,
+      releaseWorkerImage: services.releaseWorkerImage,
       runtimeConfig: () => runtimeConfig.current(),
       runtimeConfigManager: runtimeConfig,
       getBootReadiness: readiness,

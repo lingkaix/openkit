@@ -9,7 +9,10 @@ import { createApp } from '../app.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { composeCore } from '../composition/compose.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import { readReleaseIdentity } from '../diagnostics/release-identity.js';
+import {
+  readBootReleaseIdentity,
+  SOURCE_BUILD_WORKER_IMAGE,
+} from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
@@ -2068,7 +2071,8 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         deploymentId: 'dep_123e4567-e89b-57d3-a456-426614174000',
         mode: 'server',
         bootId,
-        releaseIdentity: readReleaseIdentity(),
+        releaseIdentity: readBootReleaseIdentity().build,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
         runtimeConfig: createRuntimeConfigManager({ dataRoot }),
         vault,
         fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),

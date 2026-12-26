@@ -6,7 +6,10 @@ import { type JsonOperationId, OPERATION_DEFINITIONS } from '@openkit/app-api-sc
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import { readReleaseIdentity } from '../diagnostics/release-identity.js';
+import {
+  readBootReleaseIdentity,
+  SOURCE_BUILD_WORKER_IMAGE,
+} from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import {
   INTENTIONALLY_UNWIRED_OPERATIONS,
@@ -50,7 +53,8 @@ describe('Core composition and unwired operation startup check', () => {
           deploymentId: 'dep_123e4567-e89b-57d3-a456-426614174000',
           mode: 'local',
           bootId,
-          releaseIdentity: readReleaseIdentity(),
+          releaseIdentity: readBootReleaseIdentity().build,
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
           runtimeConfig: createRuntimeConfigManager({ dataRoot }),
           vault,
           fileAdmission: new FileStorageAdmission(dataRoot, () =>

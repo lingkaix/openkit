@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,6 +9,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { prepareAuditEvent } from '../audit-events.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { isNanoHostStorageAvailableOffMain } from '../hosts/nanohost-transport-storage-ops.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
@@ -728,7 +730,10 @@ describe('NanoHost 0003 -> 0004 upgrade drops unused tables and keeps all remain
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-nh-upgrade-0004-'));
     cleanupFns.push(() => rmSync(dataRoot, { recursive: true, force: true }));
 
-    await prepareDatabases(dataRoot, { freshInitialization: true });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
     const nhPath = serverStoragePath(dataRoot, 'nanohost');
     rmSync(nhPath, { force: true });
     rmSync(`${nhPath}-wal`, { force: true });
@@ -955,7 +960,10 @@ describe('NanoHost 0003 -> 0004 upgrade drops unused tables and keeps all remain
     }
 
     // Boot preparation upgrades 0003 -> 0004 in place.
-    await prepareDatabases(dataRoot, { freshInitialization: false });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: false,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
 
     const upgraded = new Database(nhPath, { readonly: true });
     try {

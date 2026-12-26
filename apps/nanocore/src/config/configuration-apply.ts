@@ -87,7 +87,7 @@ async function readStreamUtf8(
 
 type ApplyServices = Pick<
   CoreServices,
-  'admission' | 'dataRoot' | 'invoke' | 'mode' | 'runtimeConfig'
+  'admission' | 'dataRoot' | 'invoke' | 'mode' | 'runtimeConfig' | 'releaseWorkerImage'
 >;
 
 /** On whose authority a candidate is applied, and what stops it before its effect. */
@@ -174,6 +174,7 @@ async function applyCandidate(
     userId: actor.userId,
     runtimeConfigManager: runtimeConfig,
     readRuntimeConfigStatus: () => runtimeConfig.status(),
+    releaseWorkerImage: services.releaseWorkerImage,
   }).asyncView();
 
   const requireAdmin = () => {

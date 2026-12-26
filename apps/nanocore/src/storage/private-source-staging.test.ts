@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { walkWorkspaceSourceForBackupSync } from '../workspace/workspace-backup-files.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { listWorkspaceDirectories } from './db.js';
@@ -58,7 +59,10 @@ it('removes a crash leftover under workspaces/.staging at the next start and not
     writeFileSync(path, 'stays unless it is a leftover');
   }
 
-  await prepareDatabases(dataRoot, { freshInitialization: true });
+  await prepareDatabases(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
 
   expect(existsSync(leftover)).toBe(false);
   expect(existsSync(dirname(leftover))).toBe(false);

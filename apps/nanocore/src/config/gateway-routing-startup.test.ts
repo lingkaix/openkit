@@ -16,6 +16,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { parse } from 'jsonc-parser';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { acquireDataRootLock, type DataRootLock, DataRootLockError } from '../bootstrap/lock.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { dispatchLogicalModel } from '../llm/gateway-routes.js';
 import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
 import {
@@ -247,6 +248,7 @@ it('validation reports one info for an empty logical model while loading and saf
     workspaceIds: [],
     runtimeConfigManager: manager,
     readRuntimeConfigStatus: () => manager.status(),
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
   const content = JSON.stringify(
     gateway(model('writing', [leaf('ready')]), model('empty-pool', []))
@@ -420,6 +422,7 @@ it('tells a pasted legacy draft what gateway.routing.v1 fields it needs', () => 
     workspaceIds: [],
     runtimeConfigManager: manager,
     readRuntimeConfigStatus: () => manager.status(),
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
   const draft = files.validate({
     files: [{ id: 'gateway.jsonc', content: legacy(false) }],

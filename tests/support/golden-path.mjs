@@ -549,11 +549,11 @@ async function install(providerPort) {
     JSON.stringify({
       schemaVersion: 1,
       enabled: true,
-      defaultLogicalModelId: 'smart',
+      defaultLogicalModelId: 'core',
       requiredFeatures: ['gateway.routing.v1'],
       logicalModels: [
         {
-          id: 'smart',
+          id: 'core',
           displayName: 'Runner model stub',
           contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
           routes: [{ id: 'stub', providerProfileId: 'golden', providerModel: 'golden' }],

@@ -1,16 +1,58 @@
-import type {
-  GatewayConfig,
+import { isDeepStrictEqual } from 'node:util';
+import {
+  type GatewayConfig,
   InternalRoleExecutionProfileSchema,
-  InternalRoleProfilesConfig,
-  UserConfig,
-  WorkspaceConfig,
+  type InternalRoleProfilesConfig,
+  type UserConfig,
+  type WorkspaceConfig,
 } from '@openkit/config-schema';
 import type { z } from 'zod';
-import { type ResolvedLogicalModel, resolveLogicalModelCatalog } from '../llm/logical-models.js';
+import {
+  hasSelectableAvailableLeaf,
+  logicalModelRefusal,
+  type ResolvedLogicalModel,
+  resolveLogicalModelCatalog,
+} from '../llm/logical-models.js';
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import type { ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
 
 type InternalRoleProfile = z.infer<typeof InternalRoleExecutionProfileSchema>;
+
+/**
+ * Canonical shipped built-in role profiles matching `data-templates/config/internal-role-profiles.jsonc`.
+ * Mechanically verified against the template in `shipped-templates.test.ts` so fallback recognizes an
+ * untouched shipped default by its exact content rather than guessing who did not author a choice.
+ */
+export const SHIPPED_DEFAULT_INTERNAL_ROLE_PROFILES: readonly InternalRoleProfile[] = Object.freeze(
+  [
+    InternalRoleExecutionProfileSchema.parse({
+      id: 'assistant-default',
+      roleId: 'assistant',
+      preferredLogicalModelId: 'core',
+      compatibleLogicalModelIds: ['pro', 'flash', 'lite'],
+      requiredLogicalModelCapabilities: ['chat-completions'],
+    }),
+    InternalRoleExecutionProfileSchema.parse({
+      id: 'knowledge-manager-default',
+      roleId: 'knowledge-manager',
+      preferredLogicalModelId: 'flash',
+      compatibleLogicalModelIds: ['core'],
+      requiredLogicalModelCapabilities: ['responses', 'tool-calling'],
+      limits: {
+        maxModelTurns: 8,
+        maxToolCalls: 24,
+        deadlineMs: 300_000,
+      },
+    }),
+  ]
+);
+
+function isUntouchedShippedRoleDefault(profile: InternalRoleProfile | null): boolean {
+  if (!profile) return false;
+  return SHIPPED_DEFAULT_INTERNAL_ROLE_PROFILES.some((shipped) =>
+    isDeepStrictEqual(profile, shipped)
+  );
+}
 
 /** Fully resolved internal-role profile and logical-model contract. */
 export interface ResolvedInternalRoleProfile {
@@ -19,8 +61,8 @@ export interface ResolvedInternalRoleProfile {
   readonly logicalModels: readonly ResolvedLogicalModel[];
 }
 
-/** Resolves one role using explicit, User, Workspace, Server-profile, then Gateway preferences. */
-export function resolveInternalRoleProfile(input: {
+/** Shared inputs for internal-role model inspection and resolution. */
+export interface InternalRoleModelInput {
   readonly roleId: string;
   /** Absent for a Server-owned role; User Workspace preferences do not apply. */
   readonly workspaceId?: string;
@@ -36,7 +78,10 @@ export function resolveInternalRoleProfile(input: {
   readonly requestedLogicalModelId?: string;
   readonly userConfig?: UserConfig;
   readonly workspaceConfig?: WorkspaceConfig;
-}): ResolvedInternalRoleProfile | null {
+}
+
+/** The configured choice stays visible even when the role cannot use it. */
+export function inspectInternalRoleModel(input: InternalRoleModelInput) {
   const userRole = input.userConfig?.workspaces
     .find((workspace) => workspace.workspaceId === input.workspaceId)
     ?.internalRoles.find((role) => role.roleId === input.roleId);
@@ -54,9 +99,6 @@ export function resolveInternalRoleProfile(input: {
     : roleProfiles.length === 1
       ? (roleProfiles[0] ?? null)
       : null;
-  if (selectedProfileId && !profile) {
-    return null;
-  }
 
   const configuredPreferredLogicalModelId =
     userRole?.logicalModelId ??
@@ -64,9 +106,6 @@ export function resolveInternalRoleProfile(input: {
     profile?.preferredLogicalModelId ??
     input.profilesConfig.defaultLogicalModelId ??
     input.gatewayConfig.defaultLogicalModelId;
-  if (!configuredPreferredLogicalModelId) {
-    return null;
-  }
 
   const catalog = resolveLogicalModelCatalog(
     input.gatewayConfig,
@@ -74,22 +113,59 @@ export function resolveInternalRoleProfile(input: {
     input.providerSubscriptionAccountManager,
     input.providerCredentialConfigured
   );
-  const admittedIds = [
-    configuredPreferredLogicalModelId,
-    ...(profile?.compatibleLogicalModelIds ?? []),
-  ];
-  const logicalModels = [...new Set(admittedIds)]
+  const hasExplicitRoleSetting =
+    input.requestedLogicalModelId !== undefined ||
+    selectedProfileId !== undefined ||
+    userRole?.logicalModelId !== undefined ||
+    workspaceRole?.preferredLogicalModelId !== undefined;
+  const requiredCapabilities = profile?.requiredLogicalModelCapabilities ?? [];
+  const meetsRequiredCapabilities = (
+    model: ResolvedLogicalModel | undefined
+  ): model is ResolvedLogicalModel =>
+    Boolean(model) &&
+    requiredCapabilities.every((capability) => model?.capabilities.includes(capability));
+  const admittedIds =
+    configuredPreferredLogicalModelId && !(selectedProfileId && !profile)
+      ? [
+          ...new Set([
+            configuredPreferredLogicalModelId,
+            ...(profile?.compatibleLogicalModelIds ?? []),
+          ]),
+        ]
+      : [];
+  const logicalModels = admittedIds
     .map((id) => catalog.find((model) => model.id === id))
-    .filter(
-      (model): model is ResolvedLogicalModel =>
-        Boolean(model) &&
-        (profile?.requiredLogicalModelCapabilities ?? []).every((capability) =>
-          model?.capabilities.includes(capability)
-        )
-    );
-  const logicalModel = logicalModels.find(
-    (model) => model.id === (input.requestedLogicalModelId ?? configuredPreferredLogicalModelId)
-  );
+    .filter(meetsRequiredCapabilities);
 
-  return logicalModel ? { logicalModel, logicalModels, profile } : null;
+  let chosenModelId = input.requestedLogicalModelId ?? configuredPreferredLogicalModelId ?? null;
+  // Only an unset shipped role can use its shipped fallback. Keep its name even without supply.
+  if (
+    !hasExplicitRoleSetting &&
+    isUntouchedShippedRoleDefault(profile) &&
+    chosenModelId !== 'core'
+  ) {
+    const preferred = catalog.find((model) => model.id === chosenModelId);
+    if (preferred?.shipped && preferred.routes.length === 0) chosenModelId = 'core';
+  }
+  const logicalModel = logicalModels.find((model) => model.id === chosenModelId);
+  const refusal = logicalModelRefusal(
+    input.gatewayConfig,
+    chosenModelId,
+    admittedIds,
+    !!logicalModel && hasSelectableAvailableLeaf(logicalModel)
+  );
+  return {
+    profile,
+    logicalModels,
+    chosenModelId,
+    unavailableReason: refusal?.message ?? null,
+    selection: logicalModel ? { profile, logicalModel, logicalModels } : null,
+  };
+}
+
+/** An admitted profile pins its contract even if its routes are temporarily offline. */
+export function resolveInternalRoleProfile(
+  input: InternalRoleModelInput
+): ResolvedInternalRoleProfile | null {
+  return inspectInternalRoleModel(input).selection;
 }

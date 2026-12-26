@@ -1,6 +1,7 @@
 import { createCoreClient } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
 import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
+import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 /** Real API reads do not mark a reply read; its displayed body does, and Core retains that receipt. */
 test('records an actually displayed reply and retains it after Core restart', async ({ page }) => {
@@ -19,7 +20,7 @@ test('records an actually displayed reply and retains it after Core restart', as
     const turn = await client.operations['turn.start']({
       ...selector,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: STAND_IN_LOGICAL_MODEL.id,
       input: 'Prepare the reply for the read receipt check.',
     });
     await expect

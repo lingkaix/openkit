@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { recordWorkspaceApplyPlan } from '../files/workspace-apply-plans.js';
 import {
   countTurnCollectedFilesInTx,
@@ -35,7 +36,10 @@ function createFilesFixture() {
   const threadId = allocateEntityId('th');
   const now = '2026-12-22T08:30:00.000Z';
 
-  const coreDb = openCoreDb(dataRoot, { freshInitialization: true });
+  const coreDb = openCoreDb(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   try {
     applyMigrations(coreDb);
     coreDb.sqlite

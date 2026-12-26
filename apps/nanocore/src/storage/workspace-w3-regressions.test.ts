@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -37,6 +38,7 @@ import {
   replaceWorkspaceEffectiveMcpCatalog,
 } from '../catalog/resource-catalog.js';
 import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { importArtifact, withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
@@ -972,7 +974,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // A5: an initialized NanoHost store moved offline MUST refuse W5 drain (never count as 0 participants).
     await shutdownAllCoreStorageClients();
-    await prepareDatabases(dataRoot, { freshInitialization: true });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
     const hostDbPath = serverStoragePath(dataRoot, 'nanohost');
     expect(existsSync(hostDbPath)).toBe(true);
 
@@ -1166,7 +1171,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     await shutdownAllCoreStorageClients();
     renameSync(hostDbPath, offlinePath);
-    await prepareDatabases(dataRoot, { freshInitialization: false });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: false,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
     await expect(
       archiveWorkspaceOffMain(dataRoot, {
         modelRole: null,
@@ -2277,7 +2285,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'rev9306-a3a4@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
-    await prepareDatabases(dataRoot, { freshInitialization: true });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
 
     const ws = await createWorkspaceOffMain(dataRoot, {
       caller: admin,

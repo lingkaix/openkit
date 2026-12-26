@@ -5,10 +5,25 @@ import {
   type WorkspaceConfig,
 } from '@openkit/config-schema';
 import { describe, expect, it, vi } from 'vitest';
-
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import type { AuthoredAgentConfig } from './manifest.js';
-import { resolveAgentSetup } from './setup-resolver.js';
+import {
+  type AgentSetupResolverDependencies,
+  resolveAgentSetup as resolveAgentSetupRaw,
+} from './setup-resolver.js';
+
+function resolveAgentSetup(
+  manifest: AuthoredAgentConfig,
+  dependencies: Omit<AgentSetupResolverDependencies, 'releaseWorkerImage'> & {
+    readonly releaseWorkerImage?: AgentSetupResolverDependencies['releaseWorkerImage'];
+  }
+) {
+  return resolveAgentSetupRaw(manifest, {
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    ...dependencies,
+  });
+}
 
 function agentConfig(overrides: Partial<AuthoredAgentConfig> = {}): AuthoredAgentConfig {
   return {
@@ -485,7 +500,7 @@ describe('resolveAgentSetup', () => {
         agentId: 'agent_codex_host',
         code: 'agent_setup.gateway_disabled',
         message:
-          'Agent agent_codex_host cannot resolve logical models because the Gateway is disabled.',
+          'Model "reasoning" has no usable provider now. An administrator can connect or check one in Models and providers.',
         severity: 'error',
       },
     ]);
@@ -1003,5 +1018,55 @@ describe('explicit Codex Login setup metadata', () => {
         code: 'agent_setup.missing_credential_binding',
       })
     );
+  });
+
+  it.each(['all', 'explicit'] as const)(
+    'reports only agent_setup.logical_model_not_found without does-not-allow when preferred model is missing (%s allowlist)',
+    (allowlistKind) => {
+      const result = resolveAgentSetup(
+        agentConfig({
+          models: {
+            preferredLogicalModelId: 'core',
+            allowedLogicalModelIds: allowlistKind === 'all' ? 'all' : ['core'],
+          },
+        }),
+        { gatewayConfig: gatewayConfig(), providerRegistry: providerRegistry() }
+      );
+      expect(result.setup).toBeNull();
+      expect(result.preferredLogicalModelId).toBe('core');
+      expect(result.diagnostics).toHaveLength(1);
+      expect(result.diagnostics[0]).toMatchObject({
+        code: 'agent_setup.logical_model_not_found',
+      });
+      expect(result.diagnostics[0]?.message).toContain('core');
+      expect(result.diagnostics[0]?.message).not.toContain('does not allow');
+    }
+  );
+
+  it('checks the exact requested name before the Agent allowance, then checks supply', () => {
+    const gateway = gatewayConfig();
+    const alpha = { ...gateway.logicalModels[0]!, id: 'alpha' };
+    const beta = { ...alpha, id: 'beta' };
+    const manifest = agentConfig({
+      models: { preferredLogicalModelId: 'alpha', allowedLogicalModelIds: ['alpha'] },
+    });
+    const setup = (models: GatewayConfig['logicalModels']) =>
+      resolveAgentSetup(manifest, {
+        requestedLogicalModelId: 'beta',
+        gatewayConfig: { ...gateway, defaultLogicalModelId: 'alpha', logicalModels: models },
+        providerRegistry: providerRegistry(),
+      });
+    expect(setup([alpha]).diagnostics).toEqual([
+      expect.objectContaining({
+        code: 'agent_setup.logical_model_not_found',
+        message: 'This server has no model named "beta".',
+      }),
+    ]);
+    expect(setup([alpha, beta]).diagnostics).toEqual([
+      expect.objectContaining({
+        code: 'agent_setup.logical_model_not_allowed',
+        message: expect.stringContaining('"beta" is not allowed'),
+      }),
+    ]);
   });
 });

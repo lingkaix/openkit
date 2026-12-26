@@ -4,6 +4,7 @@ import {
   signInWithSupplyOperator,
   startIsolatedWebStack,
 } from './_lib/servers.js';
+import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 /**
  * Desktop initial navigation for Gateway.
@@ -86,7 +87,10 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
 
   const seeded = page.getByRole('region', { name: 'Agent OpenRouter test local' });
   await expect(
-    seeded.getByText('Used by: Reasoning (primary), Smart (primary)', { exact: true })
+    seeded.getByText(
+      `Used by: Reasoning (primary), ${STAND_IN_LOGICAL_MODEL.displayName} (primary)`,
+      { exact: true }
+    )
   ).toBeVisible();
   await expect(seeded.getByText('agent-openrouter · local', { exact: true })).toBeVisible();
   await expect(seeded.getByRole('textbox', { name: 'Provider API key' })).toHaveCount(0);
@@ -241,7 +245,10 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   await checkActiveProviders();
   await expect(reasoning.getByText('Strategy: manual', { exact: true })).toBeVisible();
   await expect(
-    seeded.getByText('Used by: Reasoning (primary), Smart (primary)', { exact: true })
+    seeded.getByText(
+      `Used by: Reasoning (primary), ${STAND_IN_LOGICAL_MODEL.displayName} (primary)`,
+      { exact: true }
+    )
   ).toBeVisible();
 
   expect(counts.validate).toBe(1);

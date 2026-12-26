@@ -59,6 +59,10 @@ import { type ParseError, parse, printParseErrorCode } from 'jsonc-parser';
 import { z } from 'zod';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import { recordServerAuditEvent } from '../audit-events.js';
+import {
+  DEV_WORKER_IMAGE_REF,
+  type ReleaseWorkerImageResolution,
+} from '../diagnostics/release-identity.js';
 import { planLogicalModel } from '../llm/gateway-execution.js';
 import { resolveLogicalModelCatalog } from '../llm/logical-models.js';
 import { LISTENER_TLS_PLAN_PATH } from '../native-listener-tls.js';
@@ -163,6 +167,8 @@ export interface RuntimeConfigFileServiceOptions {
   onDataSourceAuthorityChange?: (
     change: RuntimeConfigDataSourceAuthorityChange
   ) => void | Promise<void>;
+  /** Startup Worker image classification derived once from release-identity.json. */
+  releaseWorkerImage: ReleaseWorkerImageResolution;
 }
 
 /**
@@ -241,6 +247,7 @@ export class RuntimeConfigFileService {
   private readonly onDataSourceAuthorityChange:
     | ((change: RuntimeConfigDataSourceAuthorityChange) => void | Promise<void>)
     | undefined;
+  private readonly releaseWorkerImage: ReleaseWorkerImageResolution;
 
   /**
    * Creates a runtime config file service.
@@ -265,6 +272,7 @@ export class RuntimeConfigFileService {
     this.readRuntimeConfigStatus = options.readRuntimeConfigStatus;
     this.onCredentialBindingChange = options.onCredentialBindingChange;
     this.onDataSourceAuthorityChange = options.onDataSourceAuthorityChange;
+    this.releaseWorkerImage = options.releaseWorkerImage;
   }
 
   /**
@@ -390,7 +398,7 @@ export class RuntimeConfigFileService {
       );
     }
 
-    const content = input.content ?? this.templateForSpec(spec);
+    const content = input.content ?? this.templateForSpec(spec, preloaded);
     if (
       spec.kind === 'workspace' &&
       options?.requireUnchangedWorkspacePolicy &&
@@ -1390,13 +1398,31 @@ export class RuntimeConfigFileService {
     }
   }
 
+  private defaultAgentLogicalModelId(preloaded?: ConfigFileTreeSnapshot): string {
+    const preloadedGatewayContent = preloaded?.gateway?.content;
+    if (preloadedGatewayContent !== undefined) {
+      const errors: ParseError[] = [];
+      const parsed = parse(preloadedGatewayContent, errors, { allowTrailingComma: true });
+      if (errors.length === 0) {
+        const gateway = GatewayConfigSchema.safeParse(parsed);
+        if (gateway.success) {
+          const fromDisk = gateway.data.defaultLogicalModelId ?? gateway.data.logicalModels[0]?.id;
+          if (fromDisk) return fromDisk;
+        }
+      }
+    }
+    const loadedGateway = this.runtimeConfigManager.current().gatewayConfig;
+    return loadedGateway.defaultLogicalModelId ?? loadedGateway.logicalModels[0]?.id ?? 'core';
+  }
+
   /**
    * Returns a server-owned template for a new provider, agent, or workspace config file.
    *
    * @param spec Resolved file spec.
+   * @param preloaded Optional pre-read config tree for the active Data Root.
    * @returns JSONC template content.
    */
-  private templateForSpec(spec: RuntimeConfigFileSpec): string {
+  private templateForSpec(spec: RuntimeConfigFileSpec, preloaded?: ConfigFileTreeSnapshot): string {
     const id =
       spec.kind === 'provider'
         ? basename(spec.relativePath, '.provider.jsonc')
@@ -1468,6 +1494,16 @@ export class RuntimeConfigFileService {
       )}\n`;
     }
 
+    const workerImage = this.releaseWorkerImage;
+    if (workerImage.status === 'missing-in-release') {
+      throw new RuntimeConfigFileServiceError(
+        'release_worker_image_missing',
+        workerImage.reason,
+        422
+      );
+    }
+    const preferredLogicalModelId = this.defaultAgentLogicalModelId(preloaded);
+
     return `{
   "schemaVersion": 1,
   "id": "${id}",
@@ -1479,7 +1515,7 @@ export class RuntimeConfigFileService {
     "version": "0.169.0",
     "image": {
       "kind": "reference",
-      "ref": "openkit/worker-runtimes:dev",
+      "ref": ${JSON.stringify(workerImage.reference ?? DEV_WORKER_IMAGE_REF)},
       "pullPolicy": "if-not-present"
     },
     "binaries": [
@@ -1501,7 +1537,7 @@ export class RuntimeConfigFileService {
     ]
   },
   "models": {
-    "preferredLogicalModelId": "smart",
+    "preferredLogicalModelId": ${JSON.stringify(preferredLogicalModelId)},
     "allowedLogicalModelIds": "all"
   },
   "profiles": [{ "id": "default" }],

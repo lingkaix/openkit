@@ -14,6 +14,7 @@ import {
   RuntimeConfigFileService,
   RuntimeConfigFileServiceError,
 } from '../config/runtime-config-files.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -71,6 +72,7 @@ describe('Serving configuration file operations execute off Main via the shared 
       userId,
       runtimeConfigManager: manager,
       readRuntimeConfigStatus: () => manager.status(),
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     const asyncFiles = service.asyncView();
 
@@ -216,6 +218,7 @@ describe('Serving configuration file operations execute off Main via the shared 
       userId,
       runtimeConfigManager: manager,
       readRuntimeConfigStatus: () => manager.status(),
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     const created = await writer.createFile({
       id: providerId,
@@ -231,6 +234,7 @@ describe('Serving configuration file operations execute off Main via the shared 
         userId,
         runtimeConfigManager: manager,
         readRuntimeConfigStatus: () => manager.status(),
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
         revokeProviderSecret: async () => {
           throw new VaultChangeUnknownError({});
         },
@@ -248,6 +252,7 @@ describe('Serving configuration file operations execute off Main via the shared 
       userId,
       runtimeConfigManager: manager,
       readRuntimeConfigStatus: () => manager.status(),
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       revokeProviderSecret: async () => {
         await writer.updateFile({
           id: providerId,
@@ -363,6 +368,7 @@ describe('Serving configuration file operations execute off Main via the shared 
         userId: adminId,
         runtimeConfigManager: manager,
         readRuntimeConfigStatus: () => manager.status(),
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       }).asyncView(),
       publish: async (body) => ({
         artifactId: allocateEntityId('ar'),

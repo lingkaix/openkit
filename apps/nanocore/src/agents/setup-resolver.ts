@@ -6,10 +6,14 @@ import type {
   WorkspaceConfig,
 } from '@openkit/config-schema';
 import { ReasoningEffortSchema } from '@openkit/protocol';
+import {
+  DEV_WORKER_IMAGE_REF,
+  type ReleaseWorkerImageResolution,
+} from '../diagnostics/release-identity.js';
 import { planLogicalModel } from '../llm/gateway-execution.js';
 import {
-  collectEmptyShippedReasons,
   hasSelectableAvailableLeaf,
+  logicalModelRefusal,
   type ResolvedLogicalModel,
   resolveHarnessLogicalModelCatalog,
   resolveLogicalModelCatalog,
@@ -30,6 +34,7 @@ export interface AgentSetupDiagnostic {
     | 'agent_setup.logical_model_not_found'
     | 'agent_setup.gateway_disabled'
     | 'agent_setup.missing_control_binary'
+    | 'agent_setup.release_worker_image_missing'
     | 'agent_setup.unsupported_resources'
     | 'agent_setup.unsupported_required_feature';
   message: string;
@@ -64,6 +69,7 @@ export type ResolvedAgentManifest = Omit<AgentManifest, 'sandbox'> & {
 export interface AgentSetupResolveResult {
   diagnostics: AgentSetupDiagnostic[];
   setup: ResolvedAgentSetup | null;
+  preferredLogicalModelId: string;
 }
 
 /** Inputs required to compose an Agent Manifest without exposing private Gateway routes. */
@@ -82,6 +88,8 @@ export interface AgentSetupResolverDependencies {
   selectedProfileId?: string | null;
   requestedLogicalModelId?: string | null;
   supportedRequiredFeatures?: readonly string[];
+  /** Startup Worker image classification derived once from release-identity.json. */
+  releaseWorkerImage: ReleaseWorkerImageResolution;
 }
 
 /**
@@ -145,6 +153,31 @@ export function resolveAgentSetup(
   // No Worker backend enforces these limits; match the AEP refusal before reporting readiness.
   const unsupportedResources = unsupportedAgentResourceDiagnostic(config);
   if (unsupportedResources) diagnostics.push(unsupportedResources);
+
+  // On a tagged release, Agents still pointing at the development image cannot run on NanoHost
+  // (whether the release omitted/corrupted workerImage.reference or a leftover :dev file survived
+  // from an earlier broken start). Source builds and operator-pinned images stay usable.
+  if (
+    config.runtime.image?.kind === 'reference' &&
+    config.runtime.image.ref === DEV_WORKER_IMAGE_REF
+  ) {
+    const { releaseWorkerImage } = dependencies;
+    if (releaseWorkerImage.status === 'missing-in-release') {
+      diagnostics.push({
+        agentId: config.id,
+        code: 'agent_setup.release_worker_image_missing',
+        message: releaseWorkerImage.reason,
+        severity: 'error',
+      });
+    } else if (releaseWorkerImage.status === 'pinned' && releaseWorkerImage.releaseTag !== null) {
+      diagnostics.push({
+        agentId: config.id,
+        code: 'agent_setup.release_worker_image_missing',
+        message: `Agent ${config.id} still references the development image ${DEV_WORKER_IMAGE_REF}, which cannot run on release ${releaseWorkerImage.releaseTag}. Set runtime.image.ref to ${releaseWorkerImage.reference} or another digest-pinned Worker image.`,
+        severity: 'error',
+      });
+    }
+  }
 
   // AEP construction requires both fixed control paths, regardless of the native adapter.
   for (const name of ['node', 'openkit-worker-shim'] as const) {
@@ -213,105 +246,70 @@ export function resolveAgentSetup(
     workspaceBinding?.preferredLogicalModelId ??
     profile?.preferredLogicalModelId ??
     config.models.preferredLogicalModelId;
+  const { gatewayConfig } = dependencies;
+  const isAllowed =
+    allowedDeclaration === 'all' ? undefined : (id: string) => allowedDeclaration.includes(id);
   let catalog: ResolvedLogicalModel[] = [];
-  let supplyCatalog: ResolvedLogicalModel[] = [];
-  let allowed: ResolvedLogicalModel[] = [];
-  // A disabled Gateway empties the catalog.
-  // Report that cause instead of a missing or disallowed model.
-  if (!harnessLoginDeclared && !dependencies.gatewayConfig.enabled) {
+  let catalogFailed = false;
+  try {
+    if (harnessLoginDeclared) {
+      if (config.runtime.adapter !== 'codex') {
+        throw new Error('The codex-login consumer requires the Codex runtime adapter.');
+      }
+      catalog = resolveHarnessLogicalModelCatalog(
+        gatewayConfig,
+        dependencies.providerRegistry,
+        allowedDeclaration
+      );
+    } else {
+      catalog = resolveLogicalModelCatalog(
+        gatewayConfig,
+        dependencies.providerRegistry,
+        dependencies.subscriptionAccounts,
+        dependencies.providerCredentialConfigured
+      ).filter((model) => hasEligibleModelSupply(model, isAllowed));
+    }
+  } catch {
+    catalogFailed = true;
+  }
+
+  const allowed =
+    allowedDeclaration === 'all'
+      ? catalog
+      : allowedDeclaration.flatMap((id) => {
+          const model = catalog.find((candidate) => candidate.id === id);
+          if (
+            !model &&
+            id !== preferredLogicalModelId &&
+            !gatewayConfig.logicalModels.some((entry) => entry.id === id)
+          ) {
+            diagnostics.push({
+              agentId: config.id,
+              code: 'agent_setup.logical_model_not_found',
+              message: `Agent ${config.id} references missing logical model: ${id}.`,
+              severity: 'error',
+            });
+          }
+          return model ? [model] : [];
+        });
+  const refusal = logicalModelRefusal(
+    gatewayConfig,
+    preferredLogicalModelId,
+    allowedDeclaration,
+    allowed.some((model) => model.id === preferredLogicalModelId)
+  );
+  if (refusal) {
     diagnostics.push({
       agentId: config.id,
-      code: 'agent_setup.gateway_disabled',
-      message: `Agent ${config.id} cannot resolve logical models because the Gateway is disabled.`,
+      code:
+        refusal.missing || catalogFailed
+          ? 'agent_setup.logical_model_not_found'
+          : !harnessLoginDeclared && !gatewayConfig.enabled
+            ? 'agent_setup.gateway_disabled'
+            : 'agent_setup.logical_model_not_allowed',
+      message: refusal.message,
       severity: 'error',
     });
-  } else {
-    const allowedSet = allowedDeclaration === 'all' ? null : new Set(allowedDeclaration);
-    const isLogicalModelAllowed = allowedSet ? (id: string) => allowedSet.has(id) : undefined;
-    try {
-      if (harnessLoginDeclared) {
-        if (config.runtime.adapter !== 'codex') {
-          throw new Error('The codex-login consumer requires the Codex runtime adapter.');
-        }
-        catalog = resolveHarnessLogicalModelCatalog(
-          dependencies.gatewayConfig,
-          dependencies.providerRegistry,
-          allowedDeclaration
-        );
-      } else {
-        supplyCatalog = resolveLogicalModelCatalog(
-          dependencies.gatewayConfig,
-          dependencies.providerRegistry,
-          dependencies.subscriptionAccounts,
-          dependencies.providerCredentialConfigured
-        );
-        // Gateway setup still requires live Server supply; native metadata grants no such readiness.
-        catalog = supplyCatalog.filter((model) =>
-          hasEligibleModelSupply(model, isLogicalModelAllowed)
-        );
-      }
-    } catch {
-      diagnostics.push({
-        agentId: config.id,
-        code: 'agent_setup.logical_model_not_found',
-        message: `Agent ${config.id} cannot resolve the current logical model catalog.`,
-        severity: 'error',
-      });
-    }
-
-    if (allowedDeclaration === 'all') {
-      allowed = catalog;
-    } else if (harnessLoginDeclared) {
-      allowed = allowedDeclaration.flatMap((id) => {
-        const logicalModel = catalog.find((candidate) => candidate.id === id);
-        if (!logicalModel) {
-          diagnostics.push({
-            agentId: config.id,
-            code: 'agent_setup.logical_model_not_found',
-            message: `Agent ${config.id} references missing logical model: ${id}.`,
-            severity: 'error',
-          });
-          return [];
-        }
-        return [logicalModel];
-      });
-    } else {
-      allowed = allowedDeclaration.flatMap((id) => {
-        const declared = supplyCatalog.find((candidate) => candidate.id === id);
-        if (!declared) {
-          diagnostics.push({
-            agentId: config.id,
-            code: 'agent_setup.logical_model_not_found',
-            message: `Agent ${config.id} references missing logical model: ${id}.`,
-            severity: 'error',
-          });
-          return [];
-        }
-        // Declared logical models without eligible supply stay valid references and are hidden from allowed.
-        const supplied = catalog.find((candidate) => candidate.id === id);
-        return supplied ? [supplied] : [];
-      });
-    }
-
-    if (!allowed.some((logicalModel) => logicalModel.id === preferredLogicalModelId)) {
-      const authored = supplyCatalog.find((candidate) => candidate.id === preferredLogicalModelId);
-      const namedByAllowlist =
-        allowedDeclaration === 'all' || allowedDeclaration.includes(preferredLogicalModelId);
-      if (
-        authored !== undefined &&
-        namedByAllowlist &&
-        !hasEligibleModelSupply(authored, isLogicalModelAllowed)
-      ) {
-        reportMissingModelSupply(config.id, authored, diagnostics, isLogicalModelAllowed);
-      } else {
-        diagnostics.push({
-          agentId: config.id,
-          code: 'agent_setup.logical_model_not_allowed',
-          message: `Agent ${config.id} does not allow logical model: ${preferredLogicalModelId}.`,
-          severity: 'error',
-        });
-      }
-    }
   }
 
   const skillReferences = [
@@ -344,7 +342,7 @@ export function resolveAgentSetup(
     diagnostics
   );
 
-  if (diagnostics.length > 0) return { diagnostics, setup: null };
+  if (diagnostics.length > 0) return { diagnostics, setup: null, preferredLogicalModelId };
 
   const manifest = composeManifest(
     config,
@@ -362,7 +360,7 @@ export function resolveAgentSetup(
     dependencies,
     diagnostics
   );
-  if (diagnostics.length > 0) return { diagnostics, setup: null };
+  if (diagnostics.length > 0) return { diagnostics, setup: null, preferredLogicalModelId };
   manifest.skills = (manifest.skills ?? []).map((skill) => {
     const digest = exactSkillVersions.get(skill.id);
     return digest === undefined ? skill : { ...skill, digest };
@@ -370,6 +368,7 @@ export function resolveAgentSetup(
   return {
     diagnostics: [],
     setup: { manifest, profileId, logicalModels: { preferredLogicalModelId, allowed } },
+    preferredLogicalModelId,
   };
 }
 
@@ -563,30 +562,6 @@ function hasEligibleModelSupply(
   return planLogicalModel(model, [], () => true, {
     ...(isLogicalModelAllowed ? { isLogicalModelAllowed } : {}),
   }).some((selection) => selection.selected);
-}
-
-/**
- * Records one missing-supply refusal.
- *
- * An authored model that the planner cannot select is not an allowlist rejection.
- * Repeating the same model keeps one diagnostic.
- */
-function reportMissingModelSupply(
-  agentId: string,
-  logicalModel: ResolvedLogicalModel,
-  diagnostics: AgentSetupDiagnostic[],
-  isLogicalModelAllowed?: (logicalModelId: string) => boolean
-): void {
-  const emptyReasons = collectEmptyShippedReasons(logicalModel, isLogicalModelAllowed);
-  const detail = emptyReasons.length > 0 ? ` ${emptyReasons.join(' ')}` : '';
-  const message = `Agent ${agentId} has no eligible model supply for logical model: ${logicalModel.id}.${detail}`;
-  if (diagnostics.some((diagnostic) => diagnostic.message === message)) return;
-  diagnostics.push({
-    agentId,
-    code: 'agent_setup.logical_model_not_allowed',
-    message,
-    severity: 'error',
-  });
 }
 
 function rejectUnsupportedRequiredFeatures(

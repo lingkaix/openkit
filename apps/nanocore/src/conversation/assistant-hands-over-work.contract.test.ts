@@ -235,9 +235,13 @@ describe('a confirmed proposal', () => {
   it('starts exactly the shown Task, and nothing else of the conversation goes along', async () => {
     const gatewayPath = join(seed.team.dataRoot, 'config', 'gateway.jsonc');
     const before = await readFile(gatewayPath, 'utf8');
+    const parsedGateway = JSON.parse(before) as { defaultLogicalModelId?: string };
     await writeFile(
       gatewayPath,
-      JSON.stringify({ ...JSON.parse(before), titleLogicalModelId: 'smart' })
+      JSON.stringify({
+        ...parsedGateway,
+        titleLogicalModelId: parsedGateway.defaultLogicalModelId ?? 'core',
+      })
     );
     try {
       const { core, host } = await open(seed);

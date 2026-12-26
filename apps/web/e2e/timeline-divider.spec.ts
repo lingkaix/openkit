@@ -10,6 +10,7 @@ import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, ItemSchema } from '@openkit/protocol';
 import { expect, type Page, test } from '@playwright/test';
 import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
+import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 const shotsDir =
   process.env.OPENKIT_E2E_SHOTS_DIR ?? join(tmpdir(), 'openkit-e2e-shots', 'timeline-divider');
@@ -140,7 +141,7 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
       workspaceId,
       threadId: longThread.id,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: STAND_IN_LOGICAL_MODEL.id,
       input: 'Reply with one short sentence so the divider check has a run.',
     });
     const shortThread = await client.operations['thread.create']({
@@ -152,7 +153,7 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
       workspaceId,
       threadId: shortThread.id,
       agentId: 'agent_codex_host',
-      modelId: 'smart',
+      modelId: STAND_IN_LOGICAL_MODEL.id,
       input: 'Reply with one short sentence so the short tail has a run.',
     });
 

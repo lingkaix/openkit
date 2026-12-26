@@ -28,7 +28,7 @@ describe('nanocore e2e config loading', () => {
     harness = await startNanoCoreHarness();
     const agentRoot = join(harness.dataRoot, 'config', 'agents');
 
-    // Seeds provider_e2e and routes the shipped `smart` logical model to it.
+    // Seeds provider_e2e and routes the configured default logical model (`core`) to it.
     await seedLocalSmartSupply(harness.dataRoot);
     writeFileSync(
       join(agentRoot, 'e2e.agent.jsonc'),
@@ -37,8 +37,8 @@ describe('nanocore e2e config loading', () => {
         id: 'agent_e2e',
         displayName: 'E2E Agent',
         models: {
-          preferredLogicalModelId: 'smart',
-          allowedLogicalModelIds: ['smart'],
+          preferredLogicalModelId: 'core',
+          allowedLogicalModelIds: ['core'],
         },
         runtime: {
           kind: 'custom',

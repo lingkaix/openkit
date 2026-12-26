@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type KnowledgeOwnerScope, RETAINED_FORMAT_VERSION } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { creationManagedKnowledgeMount, readDefaultKnowledgeBaseId } from './knowledge-base.js';
 import { createRuntimeConfigManager } from './runtime-config.js';
 import { RuntimeConfigFileService } from './runtime-config-files.js';
@@ -86,6 +87,7 @@ describe('retained default Knowledge Base identity', () => {
         userId,
         runtimeConfigManager: manager,
         readRuntimeConfigStatus: () => manager.status(),
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       });
       const expectedRevision = service.readFile(id).file.revision;
       const replacement = retained.replaceAll(

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId, deriveEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { createMaterialOperationImplementations } from '../files/material-operation-implementations.js';
 import * as workspaceMaterials from '../files/workspace-materials.js';
 import {
@@ -38,7 +39,10 @@ function createMaterialFixture() {
   const privateThreadId = allocateEntityId('th');
   const now = '2026-12-22T08:00:00.000Z';
 
-  const coreDb = openCoreDb(dataRoot, { freshInitialization: true });
+  const coreDb = openCoreDb(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   try {
     applyMigrations(coreDb);
     coreDb.sqlite
