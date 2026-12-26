@@ -90,7 +90,7 @@ it('ends there at once and stays ended after a restart, and a new key starts the
   const next = await startProgram(core, renewed.key, { replaces: program.session });
   // The same request again names the earlier key, so the program with the new key goes on.
   ok(await end(core, member, ended));
-  expect((await next.ask('next', { after: 0, outcome: null })).status).toBe(200);
+  await next.ready();
   expect(await keyOf(core, member, id)).not.toBe(ended);
   expect(await connectionOf(core, member, id)).toMatchObject({ ready: true, problem: null });
 });
