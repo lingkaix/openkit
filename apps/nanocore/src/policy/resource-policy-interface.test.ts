@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { z } from 'zod';
+import { PendingRequestCommandError } from '../history/pending-request-error.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import {
   checkResourcePolicyOperationIntentAsync,
   createResourcePolicyOperationImplementations,

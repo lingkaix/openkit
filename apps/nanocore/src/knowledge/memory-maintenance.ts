@@ -1,8 +1,7 @@
 import type { CoreServices } from '../composition/core-module.js';
+import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import type { AdmittedOperationContext, OperationImplementations } from '../operation-contract.js';
 import { callingWork } from '../operation-contract.js';
-import { MEMORY_MAINTENANCE } from '../runtime/knowledge-work-operations.js';
-import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
@@ -16,6 +15,7 @@ import type {
   MaintenanceAsking,
   MaintenanceTask,
 } from './knowledge-maintenance.js';
+import { MEMORY_MAINTENANCE } from './knowledge-work-operations.js';
 import { admitMemoryUse, readMemoryPages } from './memory-pages.js';
 import { NotebookError } from './notebook.js';
 import type { NotebookPages } from './notebook-pages.js';

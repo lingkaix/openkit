@@ -1,6 +1,6 @@
 import { setImmediate } from 'node:timers/promises';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
-import type { WorkSources } from '../runtime/source-lineage-read.js';
+import type { WorkSources } from '../history/source-lineage-read.js';
 import type { KnowledgeNotebook, PageChange, PageHistories } from './notebook.js';
 import { pageScopeOf } from './notebook-edit.js';
 import { NotebookError } from './notebook-error.js';

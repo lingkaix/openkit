@@ -3,15 +3,15 @@ import { type ActorRef, compareCodeUnits, type Thread } from '@openkit/protocol'
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Actor } from '../auth/identity.js';
 import type { CoreServices } from '../composition/core-module.js';
-import type { AgentMessage } from '../internal-agents/internal-agent-loop.js';
-import { redactInternalAgentText } from '../internal-agents/redaction.js';
-import { admitRequest, callableOperations } from '../operation-admission.js';
-import { OperationError } from '../operation-error.js';
 import {
   getThread,
   type WorkspaceHistoryScope,
   workspaceHistory,
-} from '../runtime/work-history.js';
+} from '../history/work-history.js';
+import type { AgentMessage } from '../internal-agents/internal-agent-loop.js';
+import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { admitRequest, callableOperations } from '../operation-admission.js';
+import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerExists } from '../storage/file-worker-client.js';

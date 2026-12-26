@@ -10,6 +10,11 @@ import { isCanonicalUserActiveOffMain } from '../auth/identity-storage.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreApp, CoreServices } from '../composition/core-module.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { type GoalTaskScope, goalTaskOperations } from '../goals/goal-task-operations.js';
+import {
+  evaluateGoalTaskEnvelopeEffect,
+  workspaceContainerResource,
+} from '../goals/goal-task-plan.js';
 import { OperationError } from '../operation-error.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
@@ -21,10 +26,9 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { type AbsoluteMonotonicDeadline, hasRemainingTime } from '../storage/core-write-time.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { HarnessLoginObservationsSchema } from '../storage/vault-native-codecs.js';
-import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
+import { HarnessLoginObservationsSchema } from '../vault/vault-native-codecs.js';
 import {
   createVaultInjectionPlanOffMain,
   createVaultInjectionReceiptOffMain,
@@ -37,8 +41,7 @@ import {
   observeVaultLoginOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
-import { type GoalTaskScope, goalTaskOperations } from './goal-task-operations.js';
-import { evaluateGoalTaskEnvelopeEffect, workspaceContainerResource } from './goal-task-plan.js';
+import { isTargetIssuedEffectAuthority } from '../workspace/workspace-import-authority.js';
 import type { WorkerControlGateway } from './worker-control-gateway.js';
 import type { WorkerToolPorts } from './worker-tools.js';
 

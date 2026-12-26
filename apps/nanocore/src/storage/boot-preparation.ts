@@ -3,8 +3,8 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
+import { UPLOAD_PREFIX } from '../files/file-payload.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
-import { UPLOAD_PREFIX } from './artifacts/file-payload.js';
 import { controlStoreFor } from './control-store.js';
 import {
   assertSqliteIntegrity,

@@ -19,23 +19,40 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn } from '../runtime/work-history-writes.js';
+import {
+  recordUnavailableWorkerFiles,
+  type WorkspaceCollectionIdentity,
+} from '../files/workspace-snapshot-chain.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn } from '../history/work-history-writes.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
+import {
+  deriveSandboxDrainCutoffAt,
+  listOpenExecutionSandboxesOffMain,
+  MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS,
+  mutateExecutionSandboxLifecycleOffMain,
+  parseParticipantCloseIntent,
+  parseParticipantDisposeIntent,
+  parseSandboxDrainIntent,
+  parseSandboxTokenFenceIntent,
+  readSandboxTokenFenceOffMain,
+  recordSandboxReleaseHandoffOffMain,
+} from '../runtime/execution-turn-storage-ops.js';
+import { mutateWorkerBackendSessionOffMain } from '../runtime/worker-backend-session-storage-ops.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
   workerStorageLayoutDigest,
 } from '../runtime/worker-storage-binding-records.js';
+import {
+  mutateWorkerStorageBindingOffMain,
+  readWorkerStorageBindingOffMain,
+} from '../runtime/worker-storage-binding-storage-ops.js';
 import { admitWorkerStorageContributor } from '../runtime/worker-storage-bindings.js';
 import {
   flushPendingSandboxDrainAttempt,
   type PendingSandboxDrainState,
 } from '../runtime/worker-turn-runner.js';
-import {
-  recordUnavailableWorkerFiles,
-  type WorkspaceCollectionIdentity,
-} from '../runtime/workspace-snapshot-chain.js';
 import {
   copyRoot,
   disposeCores,
@@ -49,28 +66,11 @@ import { seedWorkers } from '../test-support/outside-host.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
-import {
-  deriveSandboxDrainCutoffAt,
-  listOpenExecutionSandboxesOffMain,
-  MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS,
-  mutateExecutionSandboxLifecycleOffMain,
-  parseParticipantCloseIntent,
-  parseParticipantDisposeIntent,
-  parseSandboxDrainIntent,
-  parseSandboxTokenFenceIntent,
-  readSandboxTokenFenceOffMain,
-  recordSandboxReleaseHandoffOffMain,
-} from './execution-turn-storage-ops.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { recordNanoHostDatabase } from './user-database.js';
-import { mutateWorkerBackendSessionOffMain } from './worker-backend-session-storage-ops.js';
-import {
-  mutateWorkerStorageBindingOffMain,
-  readWorkerStorageBindingOffMain,
-} from './worker-storage-binding-storage-ops.js';
 
 const IMAGE_DIGEST = `sha256:${'a'.repeat(64)}`;
 const SCOPE_DIGEST = `sha256:${'b'.repeat(64)}`;

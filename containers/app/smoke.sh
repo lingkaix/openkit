@@ -68,7 +68,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { closeRetrievalServices, getRetrievalService } from '/app/nanocore/dist/retrieval-service.js';
+import { closeRetrievalServices, getRetrievalService } from '/app/nanocore/dist/knowledge/retrieval-service.js';
 const root = mkdtempSync(join(tmpdir(), 'openkit-retrieval-smoke-'));
 const sources = join(root, 'sources');
 mkdirSync(sources);

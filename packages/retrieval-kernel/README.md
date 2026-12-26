@@ -1,6 +1,6 @@
 # Retrieval Kernel
 
-This package is the local search program of OpenKit, in Rust. It searches text by words (BM25), by an exact string and by a regular expression, and knows how to split Chinese and Japanese. It knows nothing of people, Workspaces or permissions. NanoCore starts it, gives it only what the caller may read, and checks each result again; that side is `apps/nanocore/src/retrieval-service.ts` and the [Knowledge guide](../../apps/nanocore/src/knowledge/README.md).
+This package is the local search program of OpenKit, in Rust. It searches text by words (BM25), by an exact string and by a regular expression, and knows how to split Chinese and Japanese. It knows nothing of people, Workspaces or permissions. NanoCore starts it, gives it only what the caller may read, and checks each result again; that side is `apps/nanocore/src/knowledge/retrieval-service.ts` and the [Knowledge guide](../../apps/nanocore/src/knowledge/README.md).
 
 ## The code
 

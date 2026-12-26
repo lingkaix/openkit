@@ -8,27 +8,27 @@ import {
 } from '@openkit/app-api-schemas';
 import { compareCodeUnits } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import { authorizeWorkspace } from '../auth/operation-authorizer.js';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { mayUseThread } from '../history/thread-access.js';
+import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
-import { mayUseThread } from '../runtime/thread-access.js';
-import { getThreadAudience, workspaceHistory } from '../runtime/work-history.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { authorizeWorkspace } from '../policy/operation-authorizer.js';
 import {
   listOpenExecutionSandboxesOffMain,
   openSandboxLaunchesOf,
-} from '../storage/execution-turn-storage-ops.js';
+} from '../runtime/execution-turn-storage-ops.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import type {
   VaultInjectionPlanRecord,
   VaultInjectionReceiptRecord,
   VaultReferenceRecord,
   VaultUseRecord,
-} from '../storage/vault-native-codecs.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
+} from './vault-native-codecs.js';
 import {
   getVaultInjectionPlanOffMain,
   listVaultGrantsOffMain,

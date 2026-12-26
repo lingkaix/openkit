@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, expect, it } from 'vitest';
-import { createServerMcpOperationImplementations } from '../administration/server-mcp-operations.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
 import {
   readWorkspaceResourceCatalog,
   resourceCatalogDocumentPath,
@@ -16,13 +16,13 @@ import {
   EMPTY_COMPILED_SERVER_POLICY,
   registerLoadedServerPolicy,
 } from '../policy/admitted-document.js';
-import { archiveWorkspaceOffMain } from '../workspace-lifecycle-service.js';
-import { createWorkspaceOffMain } from '../workspace-provisioning.js';
+import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
+import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
   restoreWorkspaceBackupOffMain,
   verifyWorkspaceBackupOffMain,
-} from '../workspace-snapshot-service.js';
+} from '../workspace/workspace-snapshot-service.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';

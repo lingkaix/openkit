@@ -10,18 +10,16 @@ import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
+import { contextIsExternallyInfluenced } from '../history/context-influence.js';
+import { KNOWLEDGE_MANAGER_AGENT_ID } from '../history/core-run-turns.js';
+import { getTurnMetadata, type WorkspaceHistoryScope } from '../history/work-history.js';
 import { answerWithModel, refused, selectRoleModel } from '../internal-agents/assistant-answer.js';
 import type { AssistantRun, AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import type { AdmittedOperationContext, OperationImplementations } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { getRetrievalService } from '../retrieval-service.js';
-import { KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
-import { knowledgeWorkOperations } from '../runtime/knowledge-work-operations.js';
-import { getTurnMetadata, type WorkspaceHistoryScope } from '../runtime/work-history.js';
-import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
-import { contextIsExternallyInfluenced } from '../security/context-influence.js';
+import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -44,10 +42,12 @@ import {
   receiveNotebookInfluence,
   type WorkspaceKnowledgeAsker,
 } from './knowledge-retrieval.js';
+import { knowledgeWorkOperations } from './knowledge-work-operations.js';
 import { admitMemoryUse, readMemoryPages } from './memory-pages.js';
 import { mayReadServerKnowledgeForThread } from './notebook-audience.js';
 import { type NotebookPage, type NotebookPages, readNotebookPages } from './notebook-pages.js';
 import { resolveRegisteredKnowledgeSourceReference } from './okf.js';
+import { getRetrievalService } from './retrieval-service.js';
 import { findServerNotebookPages } from './server-knowledge-service.js';
 
 /*

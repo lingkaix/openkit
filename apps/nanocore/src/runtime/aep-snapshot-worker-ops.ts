@@ -26,11 +26,11 @@ import {
   writeCanonicalFileAtomicAsync,
 } from '@openkit/storage';
 import { z } from 'zod';
+import { assertSafeWorkspacePathSegment } from '../storage/workspace-path-segment.js';
 import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
-} from '../storage/agent-environment-snapshot-errors.js';
-import { assertSafeWorkspacePathSegment } from '../storage/workspace-path-segment.js';
+} from './agent-environment-snapshot-errors.js';
 
 const StoredAgentEnvironmentSnapshotV1Schema = z
   .object({

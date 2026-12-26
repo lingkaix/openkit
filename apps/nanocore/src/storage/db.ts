@@ -18,6 +18,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { assertScopeAdmitted, isScopeAdmitted } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
+import { closeVaultReaders } from '../vault/vault-home-readers.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import {
   bindWorkspaceGenerationReader,
@@ -45,7 +46,6 @@ import {
   withPrivateReadOnlyDatabase,
 } from './migrate.js';
 import * as schema from './schema/index.js';
-import { closeVaultReaders } from './vault-home-readers.js';
 
 export { inspectServerOwnerFile, isScopeAdmitted, serverStoragePath, workspaceDbPath };
 

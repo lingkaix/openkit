@@ -1,10 +1,10 @@
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { appendAuditEvent, prepareAuditEvent } from '../../audit-events.js';
-import { hostFenceStorageOperations } from '../../runtime/host-fence-storage.js';
+import { FENCE_REQUEST_ACTION, hostResource } from '../../hosts/host-fence-records.js';
+import { hostFenceStorageOperations } from '../../hosts/host-fence-storage.js';
 import { getCoreStorageClient } from '../core-write-entry.js';
 import { coreDbPath } from '../fs-layout.js';
-import { FENCE_REQUEST_ACTION, hostResource } from '../host-fence-records.js';
 import { CORE_CALLER } from '../storage-caller.js';
 import { nanohostTarget } from '../workspace-target.js';
 

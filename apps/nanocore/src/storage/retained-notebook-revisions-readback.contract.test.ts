@@ -5,6 +5,11 @@ import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import {
+  readTurnRetrievalTraces,
+  retrievalTraceRelativePath,
+  traceReference,
+} from '../knowledge/retrieval-traces.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import {
@@ -16,11 +21,6 @@ import {
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 import { workspaceGenerationPath } from './fs-layout.js';
-import {
-  readTurnRetrievalTraces,
-  retrievalTraceRelativePath,
-  traceReference,
-} from './retrieval-traces.js';
 
 /*
  * Case 28 / Format Committee K3 (A-EVO-15): a Turn of the Knowledge Manager, its terminal Status

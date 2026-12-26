@@ -40,10 +40,10 @@ import {
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
+import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
+import { runDataRootRestoreCli } from '../workspace/data-root-restore-cli.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
-import { restoreDataRootBackup } from './data-root-restore.js';
-import { runDataRootRestoreCli } from './data-root-restore-cli.js';
 import { reconcileStagedRestoreEndings } from './data-root-restore-endings.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { withPrivateReadOnlyDatabase } from './migrate.js';
@@ -564,8 +564,8 @@ describe('whole-deployment restore preserves access endings', () => {
       workspace_invitations: 'auth/membership-copy.ts (reconciled)',
       permission_decisions: 'policy/policy-storage.ts (admitted Server policy.write carried)',
       audit_events: 'audit-events.ts (admitted Server policy.write carried + backup.restore)',
-      nanohost_integration_identities: 'storage/nanohost-transport-storage-ops.ts (reconciled)',
-      nanohost_transport_tokens: 'storage/nanohost-transport-storage-ops.ts (reconciled)',
+      nanohost_integration_identities: 'hosts/nanohost-transport-storage-ops.ts (reconciled)',
+      nanohost_transport_tokens: 'hosts/nanohost-transport-storage-ops.ts (reconciled)',
     } as const;
 
     const accessFiles = [
@@ -573,11 +573,11 @@ describe('whole-deployment restore preserves access endings', () => {
       'auth/identity-storage.ts',
       'auth/better-auth-native.ts',
       'auth/identity-port.ts',
-      'auth/authority-evaluator.ts',
+      'policy/authority-evaluator.ts',
       'policy/admitted-document.ts',
       'policy/policy-storage.ts',
       'channels/discord-storage.ts',
-      'storage/nanohost-transport-storage-ops.ts',
+      'hosts/nanohost-transport-storage-ops.ts',
     ];
     // Tables read by those files that are NOT access-granting state (or explicitly deferred to vault-2b).
     const nonGrantingOrDeferred = new Set([

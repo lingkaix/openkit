@@ -3,12 +3,12 @@ import { join } from 'node:path';
 import type { OperationInput } from '@openkit/app-api-schemas';
 import type { ActorRef } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import { lightAppRoot, writeDurableFile } from '../storage/app-db.js';
 import { changeTables } from '../storage/control-store.js';
 import {
   StorageOperationRefusalError,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
+import { lightAppRoot, writeDurableFile } from './app-db.js';
 import { type AppMetadataRow, assertWritable, requireCurrentSchema } from './app-model.js';
 import { selectedSchema } from './definition.js';
 import { KernelCommandError } from './errors.js';

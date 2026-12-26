@@ -7,7 +7,7 @@ import { WorkspaceCaptureAdmissionError } from './operation-error-core.js';
 import {
   AgentEnvironmentSnapshotPreparationError,
   AgentEnvironmentSnapshotReadError,
-} from './storage/agent-environment-snapshot-errors.js';
+} from './runtime/agent-environment-snapshot-errors.js';
 
 /**
  * Creates a protocol-stamped API error response.

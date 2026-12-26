@@ -22,15 +22,6 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { recordServerAuditEvent, recordUserAuditEvent } from '../audit-events.js';
 import { listUsableDeploymentAdminsOffMain } from '../auth/identity-storage.js';
-import {
-  authorizedWorkspaceSet,
-  authorizeWorkspace,
-  currentWorkspaceAuthority,
-  evaluateProductAuthorization,
-  isCanonicalUserActive,
-  isCanonicalUserOperationAuthorized,
-  isCurrentDeploymentAdministrator,
-} from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { loadBootPolicyKernel } from '../bootstrap/policy.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -43,6 +34,15 @@ import {
 } from '../policy/admitted-document.js';
 import { preparePolicyConfiguration } from '../policy/configuration.js';
 import { PolicyInterception } from '../policy/interception.js';
+import {
+  authorizedWorkspaceSet,
+  authorizeWorkspace,
+  currentWorkspaceAuthority,
+  evaluateProductAuthorization,
+  isCanonicalUserActive,
+  isCanonicalUserOperationAuthorized,
+  isCurrentDeploymentAdministrator,
+} from '../policy/operation-authorizer.js';
 import {
   listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,

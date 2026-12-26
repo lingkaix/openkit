@@ -1,12 +1,18 @@
-import { createDataRootAdminOperationImplementations } from '../storage/data-root-admin-operations.js';
 import { createDailyWorkspaceBackups } from '../workspace/daily-backups.js';
-import { searchWorkspaceName } from '../workspace/workspace-search.js';
+import { createDataRootAdminOperationImplementations } from '../workspace/data-root-admin-operations.js';
 import {
   recoverWorkspaceLifecyclesOffMain,
   stopWorkspaceLifecycles,
-} from '../workspace-lifecycle-service.js';
-import { createWorkspaceOperations, registerWorkspaceRoutes } from '../workspace-operations.js';
-import { ensurePersonalWorkspace, recoverRestoringWorkspaces } from '../workspace-provisioning.js';
+} from '../workspace/workspace-lifecycle-service.js';
+import {
+  createWorkspaceOperations,
+  registerWorkspaceRoutes,
+} from '../workspace/workspace-operations.js';
+import {
+  ensurePersonalWorkspace,
+  recoverRestoringWorkspaces,
+} from '../workspace/workspace-provisioning.js';
+import { searchWorkspaceName } from '../workspace/workspace-search.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Workspace: personal and shared Workspace lifecycle, projections, membership, sharing, and backups. */

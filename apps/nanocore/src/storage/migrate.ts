@@ -25,6 +25,7 @@ import { BetterSQLiteSession } from 'drizzle-orm/better-sqlite3';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { BootConfigError } from '../config/mode.js';
+import { makeVaultHistoryInert } from '../vault/vault-portable.js';
 import {
   controlStoreFor,
   type StorageReadTx,
@@ -35,7 +36,6 @@ import { configureOwnedSqlite } from './control-store-config.js';
 import { RestoreSourceUnreadableError } from './data-root-restore-record.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import type { StorageOwner, StorageUnavailable } from './storage-owner.js';
-import { makeVaultHistoryInert } from './vault-portable.js';
 
 /** Ownership scope for one native Drizzle journal. */
 export type StorageMigrationScope = 'core' | 'user' | 'workspace' | 'app';

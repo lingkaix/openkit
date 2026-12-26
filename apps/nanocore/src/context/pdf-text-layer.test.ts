@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
 import {
   PDF_TEXT_LAYER_LIMITS,
   type PdfTextLayerSource,

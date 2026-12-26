@@ -12,6 +12,11 @@ import {
   recordMcpToolSchemaSnapshotOffMain,
   startCapabilityCallOffMain,
 } from '../capability/gateway-storage.js';
+import {
+  type WorkerMcpGateway,
+  WorkerMcpGatewayCallError,
+  type WorkerMcpGatewayServerInput,
+} from '../capability/worker-mcp-gateway.js';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { OperationError } from '../operation-error.js';
@@ -28,11 +33,6 @@ import {
   type ToolServerGrant,
   toolDefinitionDigest,
 } from './tool-definition-review.js';
-import {
-  type WorkerMcpGateway,
-  WorkerMcpGatewayCallError,
-  type WorkerMcpGatewayServerInput,
-} from './worker-mcp-gateway.js';
 import { workerToolOperations } from './worker-tool-operations.js';
 import type { ToolDescription, ToolServer, ToolUse } from './worker-tool-server.js';
 

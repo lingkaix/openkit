@@ -1,4 +1,4 @@
-import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
+import { isTargetIssuedEffectAuthority } from '../workspace/workspace-import-authority.js';
 import type { VaultGrantRecord } from './vault-grants.js';
 
 /** One use of a grant: how the credential travels, and to whom. */

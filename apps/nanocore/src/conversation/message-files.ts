@@ -6,8 +6,8 @@ import {
   type SubmitConversationResponse,
 } from '@openkit/app-api-schemas';
 import { asOperationError } from '../api-errors.js';
-import { fileRefusal, withUploadedFiles } from '../artifacts.js';
 import type { CoreServices } from '../composition/core-module.js';
+import { fileRefusal, withUploadedFiles } from '../files/artifacts.js';
 import { prepareOperation } from '../operation-admission.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError, projectOperationError } from '../operation-error.js';

@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { settleInterruptedCommands } from '../runtime/approved-commands.js';
-import { listUnfinishedCoreTurns, submitConversationTurn } from '../runtime/conversation-turns.js';
+import { settleInterruptedCommands } from '../history/approved-commands.js';
+import { listUnfinishedCoreTurns, submitConversationTurn } from '../history/conversation-turns.js';
 import {
   type CreateGateInput,
   createGate,
@@ -11,11 +11,11 @@ import {
   getGate,
   respondGate,
   withdrawGate,
-} from '../runtime/gate.js';
-import { deliverOutcomes, recoverOutcomes } from '../runtime/gate-delivery.js';
-import { changeThread, openThread } from '../runtime/thread-commands.js';
-import { getTurn, listThreadTurns, workspaceHistory } from '../runtime/work-history.js';
-import { cancelTurn, createTurn, endTurn } from '../runtime/work-history-writes.js';
+} from '../history/gate.js';
+import { deliverOutcomes, recoverOutcomes } from '../history/gate-delivery.js';
+import { changeThread, openThread } from '../history/thread-commands.js';
+import { getTurn, listThreadTurns, workspaceHistory } from '../history/work-history.js';
+import { cancelTurn, createTurn, endTurn } from '../history/work-history-writes.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';

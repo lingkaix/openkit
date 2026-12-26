@@ -5,23 +5,23 @@ import { deriveEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import type { ArtifactMaterialProposal } from '@openkit/protocol/retained';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { createArtifactReview } from '../artifact-review-storage-operations.js';
+import { createAttentionOperations } from '../entry/attention.js';
+import { commitArtifactVersion, importArtifact, withUploadedFile } from '../files/artifacts.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
+import {
+  getWorkspaceMaterialAsync,
+  saveWorkspaceMaterialRevision,
+} from '../files/workspace-materials.js';
+import { createArtifactReview } from '../history/artifact-review-storage-operations.js';
 import {
   decideArtifactReview,
   listArtifactReviews,
   listOpenArtifactReviews,
   selectReviewCandidate,
-} from '../artifact-reviews.js';
-import { commitArtifactVersion, importArtifact, withUploadedFile } from '../artifacts.js';
-import { createAttentionOperations } from '../attention.js';
-import { artifactReviewAttention } from '../history-attention.js';
-import { openThread } from '../runtime/thread-commands.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import {
-  getWorkspaceMaterialAsync,
-  saveWorkspaceMaterialRevision,
-} from '../workspace-materials.js';
-import { FileStorageAdmission } from './artifacts/file-admission.js';
+} from '../history/artifact-reviews.js';
+import { artifactReviewAttention } from '../history/history-attention.js';
+import { openThread } from '../history/thread-commands.js';
+import { workspaceHistory } from '../history/work-history.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 

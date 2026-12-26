@@ -5,10 +5,10 @@ import { deepseekProvider } from '@earendil-works/pi-ai/providers/deepseek';
 import { openaiProvider } from '@earendil-works/pi-ai/providers/openai';
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { admitModelRequest } from '../context/model-request-admission.js';
+import * as observations from '../history/turn-observations.js';
+import * as history from '../history/work-history.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
-import * as observations from '../runtime/turn-observations.js';
-import * as history from '../runtime/work-history.js';
+import { admitModelRequest } from './model-request-admission.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';
 import {
   LLMGatewayProviderDispatcher,

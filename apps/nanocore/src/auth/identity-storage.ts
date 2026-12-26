@@ -11,6 +11,10 @@ import {
 } from '@openkit/protocol';
 import type { WorkspaceRegistryStatus } from '@openkit/protocol/retained';
 import { z } from 'zod';
+import {
+  evaluateNanoHostTransportTokenUsability,
+  type NanoHostTransportTokenUsabilityInput,
+} from '../hosts/nanohost-transport-token.js';
 import { isServerUserProhibitionStatement } from '../policy/default-policy.js';
 import { canPersonChangePolicy } from '../policy/workspace-access.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
@@ -102,10 +106,6 @@ import {
   ControlLocalIdentityResultSchema,
   ControlLocalIdentitySchema,
 } from './local-identity-codecs.js';
-import {
-  evaluateNanoHostTransportTokenUsability,
-  type NanoHostTransportTokenUsabilityInput,
-} from './nanohost-transport-token.js';
 import {
   applyUserDisableInTx,
   checkPriorUserDisableAuditInTx,

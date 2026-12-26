@@ -1,5 +1,5 @@
-import type { AttentionSource } from '../attention.js';
 import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
+import type { AttentionSource } from '../entry/attention.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { createDailyKnowledgeMaintenance } from '../knowledge/daily-maintenance.js';
 import {
@@ -13,6 +13,7 @@ import { createKnowledgeRetrievalOperations } from '../knowledge/knowledge-retri
 import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
 import { createKnowledgeUpkeepOperations } from '../knowledge/knowledge-upkeep.js';
 import { createMemoryMaintenanceOperations } from '../knowledge/memory-maintenance.js';
+import { closeRetrievalServices } from '../knowledge/retrieval-service.js';
 import { createServerKnowledgeOperations } from '../knowledge/server-knowledge.js';
 import { listServerKnowledgeAttentionRowsAsync } from '../knowledge/server-knowledge-service.js';
 import {
@@ -25,7 +26,6 @@ import {
   reviewRequiredPagesIn,
 } from '../knowledge/workspace-knowledge-service.js';
 import { callableOperations } from '../operation-admission.js';
-import { closeRetrievalServices } from '../retrieval-service.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
 

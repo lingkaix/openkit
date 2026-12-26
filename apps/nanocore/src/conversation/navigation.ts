@@ -6,18 +6,18 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import { OperationError } from '../operation-error.js';
-import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
 import {
   type ConversationActivity,
   type CountedMessages,
   listConversationActivity,
   listConversationMessages,
   UNREAD_PROOF_BYTES,
-} from '../runtime/conversation-activity.js';
-import { readSeenAcross } from '../runtime/thread-read-receipts.js';
-import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
-import { DECIDING_ACTIONS } from '../thread-operations.js';
+} from '../history/conversation-activity.js';
+import { DECIDING_ACTIONS } from '../history/thread-operations.js';
+import { readSeenAcross } from '../history/thread-read-receipts.js';
+import type { WorkspaceHistoryScope } from '../history/work-history.js';
+import { OperationError } from '../operation-error.js';
+import { QUICK_CHAT_AGENT_ID } from './quick-chat-agent.js';
 
 type NavigationItem = ConversationNavigationResponse['items'][number];
 
