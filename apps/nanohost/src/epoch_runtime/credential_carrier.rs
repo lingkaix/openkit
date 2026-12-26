@@ -785,51 +785,51 @@ pub fn remove_fenced_epoch_carriers(run_root: &Path) -> std::io::Result<()> {
 mod fixtures;
 
 #[cfg(test)]
+impl CredentialCarrier {
+    pub(super) fn for_unit_test(
+        stage: &crate::exec_core::StagedTempDir,
+        sandbox_id: &str,
+        bindings: Vec<CredentialBinding>,
+    ) -> Self {
+        let mut carrier = Self {
+            namespace: None,
+            root: stage.path().to_path_buf(),
+            sandbox_id: sandbox_id.to_owned(),
+            bindings: Vec::new(),
+            mount_points: Vec::new(),
+            projection: None,
+            staged_secrets: Mutex::new(Vec::new()),
+        };
+        for (index, binding) in bindings.into_iter().enumerate() {
+            let source = carrier.root.join(index.to_string());
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o400)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&source)
+                .expect("create test carrier file");
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o400)).expect("set 0400 mode");
+            let metadata = file.metadata().expect("metadata");
+            let mount = CredentialMount {
+                source,
+                target: binding.target_path.clone(),
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                namespace: None,
+                skip_tmpfs_check_for_test: true,
+            };
+            carrier.bindings.push((binding, mount, file, None));
+        }
+        carrier
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::exec_core::StagedTempDir;
-
-    impl CredentialCarrier {
-        fn for_unit_test(
-            stage: &StagedTempDir,
-            sandbox_id: &str,
-            bindings: Vec<CredentialBinding>,
-        ) -> Self {
-            let mut carrier = Self {
-                namespace: None,
-                root: stage.path().to_path_buf(),
-                sandbox_id: sandbox_id.to_owned(),
-                bindings: Vec::new(),
-                mount_points: Vec::new(),
-                projection: None,
-                staged_secrets: Mutex::new(Vec::new()),
-            };
-            for (index, binding) in bindings.into_iter().enumerate() {
-                let source = carrier.root.join(index.to_string());
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o400)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(&source)
-                    .expect("create test carrier file");
-                fs::set_permissions(&source, fs::Permissions::from_mode(0o400))
-                    .expect("set 0400 mode");
-                let metadata = file.metadata().expect("metadata");
-                let mount = CredentialMount {
-                    source,
-                    target: binding.target_path.clone(),
-                    device: metadata.dev(),
-                    inode: metadata.ino(),
-                    namespace: None,
-                    skip_tmpfs_check_for_test: true,
-                };
-                carrier.bindings.push((binding, mount, file, None));
-            }
-            carrier
-        }
-    }
 
     fn binding_address(binding: &CredentialBinding) -> PathBuf {
         let bytes = serde_json::to_vec(&[

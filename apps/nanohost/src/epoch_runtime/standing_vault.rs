@@ -311,3 +311,344 @@ impl StandingResourceVault {
 
 #[cfg(test)]
 mod fixtures;
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Barrier};
+
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::contract::{CredentialBinding, HostObjectKind};
+    use crate::exec_core::{
+        AttemptCancelHandle, AttemptGrant, AttemptId, AttemptKey, AttemptLoans, AttemptOp,
+        AttemptResidue, AttemptRuntime, AttemptWorkResult, Clock, EpochCancelToken, ExecCtx,
+        ExecutorOutcome, LaneConfig, ManualClock, OwnerBudget, SecretBuf, SpawnOutcome,
+        StagedTempDir,
+    };
+
+    fn test_binding(id: &str) -> CredentialBinding {
+        CredentialBinding {
+            declaration_id: format!("decl-{id}"),
+            plan_id: format!("plan-{id}"),
+            receipt_id: format!("rcpt-{id}"),
+            target_path: format!("/sandbox/.secret-{id}"),
+        }
+    }
+
+    fn binding_address(binding: &CredentialBinding) -> PathBuf {
+        let bytes = serde_json::to_vec(&[
+            &binding.declaration_id,
+            &binding.plan_id,
+            &binding.receipt_id,
+        ])
+        .expect("serialize binding address");
+        PathBuf::from(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    fn test_grant(id: u64, object_id: &str) -> AttemptGrant {
+        let clock = Arc::new(ManualClock::new(0));
+        let budget = OwnerBudget::new(10_000, None, None);
+        let admitted_at = clock.now();
+        let deadline_at = budget.deadline_from(admitted_at);
+        let attempt_id = AttemptId::for_test(id);
+        let ctx = ExecCtx::bind_deadline(
+            attempt_id,
+            deadline_at,
+            clock,
+            AttemptCancelHandle::new(),
+            EpochCancelToken::new(),
+        );
+        AttemptGrant::for_unit_test(
+            AttemptKey::new(object_id, attempt_id),
+            HostObjectKind::Transfer,
+            AttemptOp::StartObject,
+            json!({}),
+            budget,
+            admitted_at,
+            deadline_at,
+            ctx,
+            None,
+        )
+    }
+
+    fn assert_vault_unheld_for_sibling(
+        vault: &StandingResourceVault,
+        lent_handle: &StandingCustodyHandle,
+        sibling_handle: &StandingCustodyHandle,
+        phase: &str,
+    ) {
+        assert!(
+            vault.inner.try_lock().is_ok(),
+            "vault mutex must stay unheld during carrier {phase}"
+        );
+        assert!(
+            vault.take_carrier(lent_handle).is_none(),
+            "lent carrier must remain absent from vault during {phase}"
+        );
+        let sibling = vault
+            .take_carrier(sibling_handle)
+            .expect("sibling carrier must stay accessible while another carrier runs I/O");
+        vault.restore_carrier(sibling_handle, sibling);
+        let (carriers, _, _) = vault.standing_counts();
+        assert_eq!(
+            carriers, 1,
+            "only the unlent sibling carrier remains in vault during {phase}"
+        );
+    }
+
+    /// Proves every `CredentialCarrier` file I/O operation (`import_secret`, `replace_secret`,
+    /// `withdraw_sources`, `remove_after_absence`) runs off the `StandingResourceVault` mutex via
+    /// `take_carrier` and `run_blocking_with_loan` while sibling Sandboxes continue accessing the
+    /// vault without blocking.
+    #[tokio::test]
+    async fn carrier_file_operations_run_without_holding_vault_mutex() {
+        let pid = std::process::id();
+        let parent = std::env::temp_dir().join(format!("nanohost-vault-loan-{pid}"));
+        let stage_a = StagedTempDir::create(&parent, "carrier-a").expect("stage carrier a");
+        let stage_b = StagedTempDir::create(&parent, "carrier-b").expect("stage carrier b");
+        let stage_a_path = stage_a.path().to_path_buf();
+
+        let binding_a = test_binding("loan-a");
+        let binding_b = test_binding("loan-b");
+        let address_a = binding_address(&binding_a);
+        let initial_receipt_hash = format!("{:x}", Sha256::digest(binding_a.receipt_id.as_bytes()));
+
+        let vault = StandingResourceVault::new();
+        let (handle_a, _) = vault.store_carrier(CredentialCarrier::for_unit_test(
+            &stage_a,
+            "sbx-loan-a",
+            vec![binding_a],
+        ));
+        let (handle_b, _) = vault.store_carrier(CredentialCarrier::for_unit_test(
+            &stage_b,
+            "sbx-loan-b",
+            vec![binding_b],
+        ));
+        let handle_a = Arc::new(handle_a);
+        let handle_b = Arc::new(handle_b);
+        assert_eq!(vault.standing_counts().0, 2);
+
+        let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
+        let vault_worker = vault.clone();
+        let handle_a_worker = Arc::clone(&handle_a);
+        let handle_b_worker = Arc::clone(&handle_b);
+        let address_for_worker = address_a.clone();
+        let receipt_for_worker = initial_receipt_hash.clone();
+
+        let outcome = runtime.spawn(
+            test_grant(1, "sbx-loan-a"),
+            AttemptLoans {
+                sandbox_id: None,
+                carrier: None,
+                bridge: None,
+                static_provider_bindings: Vec::new(),
+                provider_secret_views: Vec::new(),
+                has_live_sandbox_named: false,
+            },
+            move |_grant, _loans, attempt_handle| async move {
+                // Phase 1: import_secret off-loop while vault mutex stays unheld.
+                let carrier = vault_worker
+                    .take_carrier(&handle_a_worker)
+                    .expect("take carrier for import_secret");
+                let v1 = carrier.stage_secret(SecretBuf::new(b"vault-loan-secret-v1".to_vec()));
+                let v1_observer = v1.wipe_observer();
+                let d1 = format!("sha256:{:x}", Sha256::digest(b"vault-loan-secret-v1"));
+                let enter = Arc::new(Barrier::new(2));
+                let leave = Arc::new(Barrier::new(2));
+                let enter_probe = Arc::clone(&enter);
+                let leave_probe = Arc::clone(&leave);
+                let vault_probe = vault_worker.clone();
+                let lent_probe = Arc::clone(&handle_a_worker);
+                let sibling_probe = Arc::clone(&handle_b_worker);
+                let probe = std::thread::spawn(move || {
+                    enter_probe.wait();
+                    assert_vault_unheld_for_sibling(
+                        &vault_probe,
+                        &lent_probe,
+                        &sibling_probe,
+                        "import_secret",
+                    );
+                    leave_probe.wait();
+                });
+                let addr_p1 = address_for_worker.clone();
+                let v1_for_io = v1.clone();
+                let (carrier, import_res) = attempt_handle
+                    .run_blocking_with_loan("test.carrier.import", carrier, move |c| {
+                        enter.wait();
+                        let res = c.import_secret("sbx-loan-a", &addr_p1, &v1_for_io, &d1);
+                        leave.wait();
+                        res
+                    })
+                    .await;
+                probe.join().expect("import probe thread");
+                let mount = import_res
+                    .expect("blocking loan import ok")
+                    .expect("import_secret succeeded");
+                let source_path = mount.source().expect("source verified").to_path_buf();
+                assert_eq!(
+                    std::fs::read(&source_path).expect("read imported secret"),
+                    b"vault-loan-secret-v1"
+                );
+                assert!(v1.is_sealed());
+                assert!(v1_observer.is_wiped());
+                vault_worker.restore_carrier(&handle_a_worker, carrier);
+
+                // Phase 2: replace_secret off-loop while vault mutex stays unheld.
+                let carrier = vault_worker
+                    .take_carrier(&handle_a_worker)
+                    .expect("take carrier for replace_secret");
+                let v2 = carrier.stage_secret(SecretBuf::new(b"vault-loan-secret-v2".to_vec()));
+                let v2_observer = v2.wipe_observer();
+                let d2 = format!("sha256:{:x}", Sha256::digest(b"vault-loan-secret-v2"));
+                let enter = Arc::new(Barrier::new(2));
+                let leave = Arc::new(Barrier::new(2));
+                let enter_probe = Arc::clone(&enter);
+                let leave_probe = Arc::clone(&leave);
+                let vault_probe = vault_worker.clone();
+                let lent_probe = Arc::clone(&handle_a_worker);
+                let sibling_probe = Arc::clone(&handle_b_worker);
+                let probe = std::thread::spawn(move || {
+                    enter_probe.wait();
+                    assert_vault_unheld_for_sibling(
+                        &vault_probe,
+                        &lent_probe,
+                        &sibling_probe,
+                        "replace_secret",
+                    );
+                    leave_probe.wait();
+                });
+                let addr_p2 = address_for_worker.clone();
+                let rcpt_p2 = receipt_for_worker.clone();
+                let v2_for_io = v2.clone();
+                let (carrier, replace_res) = attempt_handle
+                    .run_blocking_with_loan("test.carrier.replace", carrier, move |c| {
+                        enter.wait();
+                        let res = c.replace_secret(
+                            "sbx-loan-a",
+                            &addr_p2,
+                            &rcpt_p2,
+                            "rcpt-loan-a-v2",
+                            &v2_for_io,
+                            &d2,
+                        );
+                        leave.wait();
+                        res
+                    })
+                    .await;
+                probe.join().expect("replace probe thread");
+                let replaced_mount = replace_res
+                    .expect("blocking loan replace ok")
+                    .expect("replace_secret succeeded");
+                assert_eq!(
+                    std::fs::read(replaced_mount.source().expect("replaced source"))
+                        .expect("read replaced secret"),
+                    b"vault-loan-secret-v2"
+                );
+                assert!(v2.is_sealed());
+                assert!(v2_observer.is_wiped());
+                vault_worker.restore_carrier(&handle_a_worker, carrier);
+
+                // Phase 3: withdraw_sources off-loop while vault mutex stays unheld.
+                let carrier = vault_worker
+                    .take_carrier(&handle_a_worker)
+                    .expect("take carrier for withdraw_sources");
+                let staged_v3 =
+                    carrier.stage_secret(SecretBuf::new(b"vault-loan-secret-v3".to_vec()));
+                let staged_v3_observer = staged_v3.wipe_observer();
+                let enter = Arc::new(Barrier::new(2));
+                let leave = Arc::new(Barrier::new(2));
+                let enter_probe = Arc::clone(&enter);
+                let leave_probe = Arc::clone(&leave);
+                let vault_probe = vault_worker.clone();
+                let lent_probe = Arc::clone(&handle_a_worker);
+                let sibling_probe = Arc::clone(&handle_b_worker);
+                let probe = std::thread::spawn(move || {
+                    enter_probe.wait();
+                    assert_vault_unheld_for_sibling(
+                        &vault_probe,
+                        &lent_probe,
+                        &sibling_probe,
+                        "withdraw_sources",
+                    );
+                    leave_probe.wait();
+                });
+                let (carrier, withdraw_res) = attempt_handle
+                    .run_blocking_with_loan("test.carrier.withdraw", carrier, move |c| {
+                        enter.wait();
+                        let res = c.withdraw_sources();
+                        leave.wait();
+                        res
+                    })
+                    .await;
+                probe.join().expect("withdraw probe thread");
+                withdraw_res
+                    .expect("blocking loan withdraw ok")
+                    .expect("withdraw_sources succeeded");
+                assert!(staged_v3_observer.is_wiped());
+                assert!(!source_path.exists());
+                vault_worker.restore_carrier(&handle_a_worker, carrier);
+
+                // Phase 4: remove_after_absence off-loop while vault mutex stays unheld.
+                let carrier = vault_worker
+                    .take_carrier(&handle_a_worker)
+                    .expect("take carrier for remove_after_absence");
+                let enter = Arc::new(Barrier::new(2));
+                let leave = Arc::new(Barrier::new(2));
+                let enter_probe = Arc::clone(&enter);
+                let leave_probe = Arc::clone(&leave);
+                let vault_probe = vault_worker.clone();
+                let lent_probe = Arc::clone(&handle_a_worker);
+                let sibling_probe = Arc::clone(&handle_b_worker);
+                let probe = std::thread::spawn(move || {
+                    enter_probe.wait();
+                    assert_vault_unheld_for_sibling(
+                        &vault_probe,
+                        &lent_probe,
+                        &sibling_probe,
+                        "remove_after_absence",
+                    );
+                    leave_probe.wait();
+                });
+                let (carrier, remove_res) = attempt_handle
+                    .run_blocking_with_loan("test.carrier.remove", carrier, move |c| {
+                        enter.wait();
+                        let res = c.remove_after_absence();
+                        leave.wait();
+                        res
+                    })
+                    .await;
+                probe.join().expect("remove probe thread");
+                remove_res
+                    .expect("blocking loan remove ok")
+                    .expect("remove_after_absence succeeded");
+                drop(carrier);
+
+                AttemptWorkResult::simple(
+                    ExecutorOutcome::Succeeded { result: json!({}) },
+                    AttemptResidue::None,
+                )
+            },
+        );
+        assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
+
+        let notice = done_rx.recv().await.expect("attempt finished");
+        assert!(matches!(
+            notice.outcome(),
+            ExecutorOutcome::Succeeded { .. }
+        ));
+        assert!(
+            !stage_a_path.exists(),
+            "remove_after_absence must remove the carrier root directory"
+        );
+        assert_eq!(vault.standing_counts().0, 1);
+
+        drop(vault.take_carrier(&handle_b));
+        let _ = stage_a.remove_now();
+        let _ = stage_b.remove_now();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+}
