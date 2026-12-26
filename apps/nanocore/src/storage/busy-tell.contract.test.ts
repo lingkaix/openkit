@@ -49,6 +49,7 @@ beforeAll(async () => {
   seed = team.dataRoot;
 });
 beforeEach(async () => {
+  provider.answer = () => ({ text: 'Understood.' });
   team = { ...team, dataRoot: await copyRoot(seed) };
   core = await start();
 });
