@@ -200,7 +200,7 @@ The following table mirrors the required features in the shared registry. The re
 | `worker.runtime-provenance.v1` | active | Worker runtime provenance links admitted Agent Environment Packages to retained transcript evidence. |
 | `worker.harness-login.v1` | active | Workspace-bound Codex Login requirements and harness Login execution require explicit reader support. |
 | `evidence.bundle.v1` | active | Evidence bundles retain exact lineage, content digests, retention, sensitivity, and import disposition. |
-| `gateway.routing.v1` | active | Gateway logical models support layered routes (concrete or nested logical members, or empty routes) and explicit per-layer routing strategies without autoFailover. |
+| `gateway.routing.v1` | active | Gateway logical models support layered routes (concrete or nested logical members, empty or shipped tier routes) and explicit per-layer routing strategies without autoFailover. |
 | `openkit.workspace-resource-policy.v1` | active | Workspace configuration carries managed resource boundaries and exact associations and prohibitions across verified export. Ordinary portable Workspace import is absent and does not carry them. |
 | `openkit.memory-suppression.v1` | active | User Memory suppression reserves forgotten page identities and requires current and historical disclosure suppression. |
 | `agent.resource-catalog.v1` | active | Workspace export includes the Skill, MCP, and Agent Plugin portable catalog projection. |
@@ -211,7 +211,7 @@ The following table mirrors the required features in the shared registry. The re
 | `openkit.work-observations.truncation.v1` | active | A Turn states that its record of observations is incomplete, with one bounded omission summary. |
 | `openkit.server-threads.v1` | active | Thread, Turn and Item history has an immutable Server owner without a Workspace anchor. |
 | `openkit.thread-entry.v1` | active | Thread records preserve the immutable server-authored conversation or administration entry path. |
-| `openkit.knowledge-git-notebook.v1` | active | Notebook Git revisions own page content, exact-base publication and retained history. |
+| `openkit.knowledge-git-notebook.v1` | active | Notebook Git revisions own page content and retained history, and no publication overwrites a page that moved on. |
 | `openkit.knowledge-owner-scope.v1` | active | Knowledge records retain exact User, Workspace or Server ownership and source restrictions. |
 | `openkit.thread-visibility.v1` | active | Thread records require explicit private or Workspace audience and exact private ownership. |
 | `session.concurrent-turns` | active | A Harness may process active Turns concurrently only across distinct single-flight Sandbox participants and Threads. |

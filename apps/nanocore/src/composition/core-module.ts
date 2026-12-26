@@ -3,6 +3,7 @@ import type { Hono, MiddlewareHandler } from 'hono';
 import type { SearchSource } from '../app-search.js';
 import type { AttentionSource } from '../attention.js';
 import type { AuthVariables } from '../auth/middleware.js';
+import type { CoreListenerSnapshot } from '../bootstrap/listeners.js';
 import type { CoreMode } from '../config/mode.js';
 import type { createRuntimeConfigManager, RuntimeConfigManager } from '../config/runtime-config.js';
 import type { readReleaseIdentity } from '../diagnostics/release-identity.js';
@@ -36,6 +37,8 @@ export interface CoreServices {
   readonly vault: VaultUnlockState;
   readonly fileAdmission: FileStorageAdmission;
   readonly readiness: () => BootReadinessSnapshot;
+  /** Current live binding and TLS expiry of Core's listeners. */
+  readonly listenerPosture: () => CoreListenerSnapshot;
   /** Aborts when the process starts to shut down. */
   readonly shutdown: AbortSignal;
   /** Checks a caller for a route or a job that is not a JSON operation. */
@@ -54,6 +57,8 @@ export interface CoreServices {
   readonly readInFlightCommandCount: () => number;
   /** The checks that the modules supply. It is complete after composition, like `invoke`. */
   readonly commandIntentChecks: CommandIntentChecks;
+  /** Optional HTTP transport override for connector reads (defaults to `globalThis.fetch`). */
+  readonly connectorExchange?: ((request: Request) => Promise<Response>) | undefined;
 }
 
 /**
@@ -71,8 +76,16 @@ export interface LiveFacts
   > {
   /** Tells whether every configured model can answer now. */
   readonly modelsAvailable?: (() => boolean) | undefined;
+  /** Optional safe explanation when no Gateway logical model can currently answer. */
+  readonly modelsUnavailableReason?: (() => string | undefined) | undefined;
   /** The Turns that are over and whose result the storage did not take yet. */
   readonly waitingTurnResults?: (() => WaitingResults) | undefined;
+}
+
+/** The accounts attached when the application opens its HTTP listener. */
+export interface BrowserAuth {
+  readonly localUserId?: string | undefined;
+  readonly betterAuth?: import('../auth/middleware.js').BetterAuthServer | undefined;
 }
 
 /** The HTTP application that receives the routes. Authentication already runs before them. */
@@ -106,8 +119,8 @@ export interface CoreModule {
    * is authenticated before them; a route that a browser may call uses `browserOrigin` itself.
    */
   readonly selfAuthenticatedRoutes?: (app: CoreApp, browserOrigin: MiddlewareHandler) => void;
-  /** Registers the routes that are not JSON operations. The caller is authenticated already. */
-  readonly routes?: (app: CoreApp) => void;
+  /** Registers non-operation routes after the shared HTTP authentication middleware. */
+  readonly routes?: (app: CoreApp, auth: BrowserAuth) => void;
   /** Settles work that an earlier process left unfinished. It runs before the listeners open. */
   readonly recover?: () => Promise<void>;
   /** Starts background work after the listeners open. */

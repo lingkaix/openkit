@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAppSearchOperation } from '../app-search.js';
 import { runWithWorkspaceMembershipContext } from '../auth/identity-port.js';
@@ -12,12 +14,17 @@ import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
   createKnowledgeOperationImplementations,
   createKnowledgeReviewAttentionSource,
+  proposeMaintainedNotebook,
 } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { withAdmittedPolicySnapshot } from '../policy/admitted-document.js';
 import { createThread } from '../runtime/work-history-writes.js';
-import { getCoreStorageClient } from './core-write-entry.js';
+import {
+  NOTEBOOK_ADMISSION_AUDIT_QUERIES,
+  workspaceNotebookStorageOperations,
+} from '../storage-operations/knowledge.js';
+import { CoreStorageClient, getCoreStorageClient } from './core-write-entry.js';
 import { fileWorkerExists, shutdownFileWorker } from './file-worker-client.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
@@ -110,7 +117,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     expect(listed0.pages).toEqual([]);
     expect(listed0.knowledgeBaseId).toMatch(/^kb_/);
 
-    // Concurrent creates from the same baseRevision: exactly one succeeds and one conflicts (A-FLT-58).
+    // Concurrent creates of the same page from the same baseRevision: exactly one succeeds and one conflicts (A-FLT-58, A-KNW-4).
     const settled = await Promise.allSettled([
       ops['knowledge.notebook.create'](
         {
@@ -128,9 +135,9 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
           baseRevision: listed0.notebookRevision,
-          path: 'second.md',
-          summary: 'Add second page',
-          content: makePage('Second', 'Body second', fixture.workspaceId),
+          path: 'first.md',
+          summary: 'Add conflicting first page',
+          content: makePage('First conflicting', 'Body second', fixture.workspaceId),
         },
         ctx
       ),
@@ -384,8 +391,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         proposalId: draft.proposal.id,
         requestId: randomUUID(),
         decision: 'deferred',
-        proposalDigest: preview.proposalDigest,
-        baseRevision: preview.baseRevision,
         candidateRevision: preview.candidateRevision,
       },
       ownerCtx
@@ -399,8 +404,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         proposalId: draft.proposal.id,
         requestId: randomUUID(),
         decision: 'accepted',
-        proposalDigest: preview.proposalDigest,
-        baseRevision: preview.baseRevision,
         candidateRevision: preview.candidateRevision,
       },
       ownerCtx
@@ -507,8 +510,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         proposalId: draft1.proposal.id,
         requestId: randomUUID(),
         decision: 'accepted',
-        proposalDigest: preview1.proposalDigest,
-        baseRevision: preview1.baseRevision,
         candidateRevision: preview1.candidateRevision,
       },
       ctx
@@ -591,8 +592,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         proposalId: draft2.proposal.id,
         requestId: randomUUID(),
         decision: 'accepted',
-        proposalDigest: preview2.proposalDigest,
-        baseRevision: preview2.baseRevision,
         candidateRevision: preview2.candidateRevision,
       },
       ctx
@@ -757,8 +756,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       proposalId: drafted.proposal.id,
       requestId: decideReqId,
       decision: 'accepted' as const,
-      proposalDigest: preview.proposalDigest,
-      baseRevision: preview.baseRevision,
       candidateRevision: preview.candidateRevision,
     };
     const decided = await ops['knowledge.proposal.decide'](decideInput, ctx);
@@ -773,7 +770,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     });
   });
 
-  it('A3: refuses proposal.draft with recovery_required when refs/proposals/<id> already retains a different commit on the same parent', async () => {
+  it('a crash between Git objects and SQL commit never blocks retry for a person draft or maintenance run, and a changed retry gets idempotency_key_conflict', async () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
@@ -811,10 +808,12 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const draftReqId = randomUUID();
     const proposalId = knowledgeProposalId(
       { kind: 'workspace', workspaceId: fixture.workspaceId },
+      nb0.knowledgeBaseId,
+      ctx.actorRef,
       draftReqId
     );
 
-    // Pre-retain a different commit on refs/proposals/<proposalId> with the SAME parent baseRevision.
+    // 1. Direct knowledge.proposal.draft: simulate an orphan ref + crash right before SQL commit.
     const repoPath = join(
       fixture.dataRoot,
       'workspaces',
@@ -828,7 +827,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     });
     const stalePage = makePage(
       'Stale',
-      'Different retained candidate',
+      'Crashed prior attempt text',
       fixture.workspaceId,
       'accepted'
     );
@@ -844,7 +843,11 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         externallyInfluenced: false,
       },
     });
-    await nb.retainCandidateAsync({ proposalId, candidateRevision: staleRev });
+    await nb.syncProposalRefAsync({
+      proposalId,
+      versionNumber: 1,
+      proposedRevision: staleRev,
+    });
 
     const newPage = makePage(
       'Candidate',
@@ -852,28 +855,269 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       fixture.workspaceId,
       'accepted'
     ).replace('sources: []', `sources: ${JSON.stringify([{ resource: launchUri }])}`);
+    const draftInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: draftReqId,
+      baseRevision: created.notebookRevision,
+      knowledgePageId: 'candidate',
+      canonicalPageBytes: newPage,
+      contentDigest: digestOf(newPage),
+      sourceReferences: [launchUri],
+      rationale: 'Retry draft after interrupted prior attempt.',
+      confidence: 0.85,
+    };
+
+    const origWrite = CoreStorageClient.prototype.write;
+    let failedDirectOnce = false;
+    const directSpy = vi.spyOn(CoreStorageClient.prototype, 'write').mockImplementation(function (
+      this: CoreStorageClient,
+      target,
+      op,
+      payload,
+      options
+    ) {
+      if (!failedDirectOnce && op.op === workspaceNotebookStorageOperations.ops.draftProposal.op) {
+        failedDirectOnce = true;
+        return Promise.reject(new Error('Simulated crash before SQL commit'));
+      }
+      return origWrite.call(this, target, op, payload, options);
+    });
+    await expect(ops['knowledge.proposal.draft'](draftInput, ctx)).rejects.toMatchObject({
+      status: 503,
+    });
+    directSpy.mockRestore();
+    expect(failedDirectOnce).toBe(true);
+
+    // Retry with the SAME requestId succeeds cleanly, creating ONE Proposal with the retried text.
+    const retried = await ops['knowledge.proposal.draft'](draftInput, ctx);
+    expect(retried.proposal.id).toBe(proposalId);
+    const preview = await ops['knowledge.proposal.read'](
+      { workspaceId: fixture.workspaceId, proposalId, path: 'candidate.md', offset: 0 },
+      ctx
+    );
+    expect(preview.after).toContain('New draft text');
+    expect(preview.after).not.toContain('Crashed prior attempt text');
+    expect(
+      fixture.workspace
+        .prepare('SELECT COUNT(*) AS count FROM notebook_proposals WHERE proposal_id = ?')
+        .get(proposalId)
+    ).toEqual({ count: 1 });
+
+    // Retry with the SAME requestId and DIFFERENT text gets 409 idempotency_key_conflict.
+    const mutatedPage = makePage(
+      'Candidate',
+      'Different text on same key',
+      fixture.workspaceId,
+      'accepted'
+    ).replace('sources: []', `sources: ${JSON.stringify([{ resource: launchUri }])}`);
     await expect(
       ops['knowledge.proposal.draft'](
         {
-          workspaceId: fixture.workspaceId,
-          requestId: draftReqId,
-          baseRevision: created.notebookRevision,
-          knowledgePageId: 'candidate',
-          canonicalPageBytes: newPage,
-          contentDigest: digestOf(newPage),
-          sourceReferences: [launchUri],
-          rationale: 'Retry draft after interrupted prior retain.',
-          confidence: 0.85,
+          ...draftInput,
+          canonicalPageBytes: mutatedPage,
+          contentDigest: digestOf(mutatedPage),
         },
         ctx
       )
-    ).rejects.toMatchObject({ status: 503, code: 'recovery_required' });
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
 
-    // Confirm no broken Proposal row was stored.
-    const row = fixture.workspace
-      .prepare('SELECT proposal_id FROM knowledge_notebook_proposals WHERE proposal_id = ?')
-      .get(proposalId);
-    expect(row).toBeUndefined();
+    // 2. Maintenance run (proposeMaintainedNotebook): crash after Git prepare before SQL commit,
+    //    followed by a retry after a clock tick (so Core stamps a new generated.at timestamp and
+    //    different Git bytes/SHA) succeeds cleanly with one Proposal, and a changed retry conflicts.
+    const maintReqId = randomUUID();
+    const maintPage = makePage(
+      'Maintained',
+      'Maintenance synthesis.',
+      fixture.workspaceId,
+      'accepted'
+    ).replace('sources: []', `sources: ${JSON.stringify([{ resource: launchUri }])}`);
+    const maintInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: maintReqId,
+      baseRevision: created.notebookRevision,
+      summary: 'Maintenance proposal',
+      changes: { 'maintained.md': maintPage },
+      context: ctx,
+    };
+    let failedMaintOnce = false;
+    const maintSpy = vi.spyOn(CoreStorageClient.prototype, 'write').mockImplementation(function (
+      this: CoreStorageClient,
+      target,
+      op,
+      payload,
+      options
+    ) {
+      if (!failedMaintOnce && op.op === workspaceNotebookStorageOperations.ops.draftProposal.op) {
+        failedMaintOnce = true;
+        return Promise.reject(new Error('Simulated maintenance crash before SQL commit'));
+      }
+      return origWrite.call(this, target, op, payload, options);
+    });
+    await expect(proposeMaintainedNotebook(fixture.dataRoot, maintInput)).rejects.toThrow(
+      /Simulated maintenance crash/
+    );
+    maintSpy.mockRestore();
+    expect(failedMaintOnce).toBe(true);
+
+    // Wait a tick so Core's generated.at stamp differs from the crashed attempt's Git commit.
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const maintRetried = await proposeMaintainedNotebook(fixture.dataRoot, maintInput);
+    expect(
+      fixture.workspace
+        .prepare('SELECT COUNT(*) AS count FROM notebook_proposals WHERE proposal_id = ?')
+        .get(maintRetried.proposalId)
+    ).toEqual({ count: 1 });
+    // Exact repeat replays the committed Proposal cleanly.
+    expect(await proposeMaintainedNotebook(fixture.dataRoot, maintInput)).toEqual(maintRetried);
+    // Changed maintenance content under the same requestId refuses with idempotency_key_conflict.
+    await expect(
+      proposeMaintainedNotebook(fixture.dataRoot, {
+        ...maintInput,
+        changes: {
+          'maintained.md': makePage(
+            'Maintained',
+            'Changed maintenance text.',
+            fixture.workspaceId,
+            'accepted'
+          ).replace('sources: []', `sources: ${JSON.stringify([{ resource: launchUri }])}`),
+        },
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+  });
+
+  it('distinct actors share a requestId without Proposal collision, and reversing with the same requestId as accept writes reversed without decision_id collision', async () => {
+    const ownerId = allocateEntityId('usr');
+    const memberId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId, memberId]);
+    fixtures.push(fixture);
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
+    const ownerCtx = makeContext(fixture.workspaceId, ownerId);
+    const memberCtx = makeContext(fixture.workspaceId, memberId);
+
+    const nb0 = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ownerCtx
+    );
+    const created = await ops['knowledge.notebook.create'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: nb0.notebookRevision,
+        path: 'launch.md',
+        summary: 'Add launch',
+        content: makePage('Launch', 'Base', fixture.workspaceId),
+      },
+      ownerCtx
+    );
+    const afterLaunch = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ownerCtx
+    );
+    const launchPage = afterLaunch.pages.find((p) => p.id === 'launch')!;
+    const launchUri = formatReferenceUri(
+      {
+        scopeId: `page/workspace/${fixture.workspaceId}/${nb0.knowledgeBaseId}`,
+        objectId: 'launch',
+      },
+      launchPage.contentDigest
+    );
+    const sharedDraftReqId = randomUUID();
+    const ownerPage = makePage('OwnerNote', 'By owner.', fixture.workspaceId, 'accepted').replace(
+      'sources: []',
+      `sources: ${JSON.stringify([{ resource: launchUri }])}`
+    );
+    const memberPage = makePage(
+      'MemberNote',
+      'By member.',
+      fixture.workspaceId,
+      'accepted'
+    ).replace('sources: []', `sources: ${JSON.stringify([{ resource: launchUri }])}`);
+
+    // K6: two distinct actors drafting with the exact same requestId get two distinct Proposals.
+    const ownerDraft = await ops['knowledge.proposal.draft'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: sharedDraftReqId,
+        baseRevision: created.notebookRevision,
+        knowledgePageId: 'owner-note',
+        canonicalPageBytes: ownerPage,
+        contentDigest: digestOf(ownerPage),
+        sourceReferences: [launchUri],
+        rationale: 'Owner draft.',
+        confidence: 0.9,
+      },
+      ownerCtx
+    );
+    const memberDraft = await ops['knowledge.proposal.draft'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: sharedDraftReqId,
+        baseRevision: created.notebookRevision,
+        knowledgePageId: 'member-note',
+        canonicalPageBytes: memberPage,
+        contentDigest: digestOf(memberPage),
+        sourceReferences: [launchUri],
+        rationale: 'Member draft.',
+        confidence: 0.9,
+      },
+      memberCtx
+    );
+    expect(ownerDraft.proposal.id).not.toBe(memberDraft.proposal.id);
+
+    // Accept with sharedDecisionReqId, then reverse with the same requestId.
+    const preview = await ops['knowledge.proposal.read'](
+      { workspaceId: fixture.workspaceId, proposalId: ownerDraft.proposal.id, offset: 0 },
+      ownerCtx
+    );
+    const sharedDecisionReqId = randomUUID();
+    const accepted = await ops['knowledge.proposal.decide'](
+      {
+        workspaceId: fixture.workspaceId,
+        proposalId: ownerDraft.proposal.id,
+        requestId: sharedDecisionReqId,
+        decision: 'accepted',
+        candidateRevision: preview.candidateRevision,
+      },
+      ownerCtx
+    );
+    expect(accepted.review.decision).toBe('accepted');
+
+    const reverseInput = {
+      workspaceId: fixture.workspaceId,
+      proposalId: ownerDraft.proposal.id,
+      requestId: sharedDecisionReqId,
+      baseRevision: accepted.application!.notebookRevision,
+      reviewId: accepted.review.reviewId,
+      knowledgePageId: 'owner-note',
+      expectedContentDigest: ownerDraft.proposal.contentDigest,
+      confirmRemoval: true as const,
+    };
+    const reversed = await ops['knowledge.proposal.reverse'](reverseInput, ownerCtx);
+    expect(reversed.application.present).toBe(false);
+    // Exact replay of reverse returns the exact same reversal.
+    expect(await ops['knowledge.proposal.reverse'](reverseInput, ownerCtx)).toEqual(reversed);
+    // Decisions table holds BOTH accepted and reversed rows with distinct decision_ids.
+    const decisionRows = fixture.workspace
+      .prepare(
+        'SELECT decision_id, decision FROM notebook_decisions WHERE proposal_id = ? ORDER BY rowid'
+      )
+      .all(ownerDraft.proposal.id) as Array<{ decision_id: string; decision: string }>;
+    expect(decisionRows.map((row) => row.decision)).toEqual(['accepted', 'reversed']);
+    expect(decisionRows[0]!.decision_id).not.toBe(decisionRows[1]!.decision_id);
+    // A second reversal under a fresh requestId is refused with 409 conflict.
+    await expect(
+      ops['knowledge.proposal.reverse'](
+        {
+          ...reverseInput,
+          requestId: randomUUID(),
+          baseRevision: reversed.application.notebookRevision,
+        },
+        ownerCtx
+      )
+    ).rejects.toMatchObject({ status: 409, code: 'conflict' });
   });
 
   it.each([
@@ -988,9 +1232,10 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     }
   );
 
-  it('B1: fails attention list with recovery_required when a pending Proposal document is missing or corrupt', async () => {
+  it('keeps a deferred Proposal in attention as deferred, isolates damaged Proposals to Workspace administrators without fabricated fields, and tolerates backward clocks on decisions', async () => {
     const ownerId = allocateEntityId('usr');
-    const fixture = createStorageFixture([ownerId]);
+    const memberId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId, memberId]);
     fixtures.push(fixture);
     const ops = createKnowledgeOperationImplementations({
       dataRoot: fixture.dataRoot,
@@ -998,6 +1243,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     });
     const attention = createKnowledgeReviewAttentionSource(fixture.dataRoot);
     const ctx = makeContext(fixture.workspaceId, ownerId);
+    const memberCtx = makeContext(fixture.workspaceId, memberId);
 
     const nb0 = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
     const launchText = makePage('Launch', 'Base', fixture.workspaceId);
@@ -1024,43 +1270,300 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       },
       launchPage.contentDigest
     );
-    const propBytes = makePage('CorruptTarget', 'Body', fixture.workspaceId, 'accepted').replace(
-      'sources: []',
-      `sources: ${JSON.stringify([{ resource: launchUri }])}`
-    );
-    const draft = await ops['knowledge.proposal.draft'](
+    const healthyBytes = makePage(
+      'HealthyTarget',
+      'Healthy body',
+      fixture.workspaceId,
+      'accepted'
+    ).replace('sources: []', `sources: ${JSON.stringify([{ resource: launchUri }])}`);
+    const damagedBytes = makePage(
+      'DamagedTarget',
+      'Damaged body',
+      fixture.workspaceId,
+      'accepted'
+    ).replace('sources: []', `sources: ${JSON.stringify([{ resource: launchUri }])}`);
+    const sqlDamagedBytes = makePage(
+      'SqlDamagedTarget',
+      'SQL damaged body',
+      fixture.workspaceId,
+      'accepted'
+    ).replace('sources: []', `sources: ${JSON.stringify([{ resource: launchUri }])}`);
+    const healthyDraft = await ops['knowledge.proposal.draft'](
       {
         workspaceId: fixture.workspaceId,
         requestId: randomUUID(),
         baseRevision: created.notebookRevision,
-        knowledgePageId: 'corrupt-target',
-        canonicalPageBytes: propBytes,
-        contentDigest: digestOf(propBytes),
+        knowledgePageId: 'healthy-target',
+        canonicalPageBytes: healthyBytes,
+        contentDigest: digestOf(healthyBytes),
         sourceReferences: [launchUri],
-        rationale: 'Verify attention fails closed.',
+        rationale: 'Healthy proposal.',
         confidence: 0.9,
       },
       ctx
     );
-    const preview = await ops['knowledge.proposal.read'](
-      { workspaceId: fixture.workspaceId, proposalId: draft.proposal.id, offset: 0 },
+    const damagedDraft = await ops['knowledge.proposal.draft'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: created.notebookRevision,
+        knowledgePageId: 'damaged-target',
+        canonicalPageBytes: damagedBytes,
+        contentDigest: digestOf(damagedBytes),
+        sourceReferences: [launchUri],
+        rationale: 'Damaged proposal.',
+        confidence: 0.9,
+      },
       ctx
     );
-    const docHex = preview.proposalDigest.slice('sha256:'.length);
-    const docPath = join(
-      fixture.dataRoot,
-      'workspaces',
-      fixture.workspaceId,
-      'knowledge',
-      'content',
-      'sha256',
-      docHex
+    const sqlDamagedDraft = await ops['knowledge.proposal.draft'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: created.notebookRevision,
+        knowledgePageId: 'sql-damaged-target',
+        canonicalPageBytes: sqlDamagedBytes,
+        contentDigest: digestOf(sqlDamagedBytes),
+        sourceReferences: [launchUri],
+        rationale: 'SQL damaged proposal.',
+        confidence: 0.9,
+      },
+      ctx
     );
-    rmSync(docPath);
+    const healthyPreview = await ops['knowledge.proposal.read'](
+      { workspaceId: fixture.workspaceId, proposalId: healthyDraft.proposal.id, offset: 0 },
+      ctx
+    );
 
+    // Deferring keeps the Proposal visible in attention with status 'deferred'.
+    await ops['knowledge.proposal.decide'](
+      {
+        workspaceId: fixture.workspaceId,
+        proposalId: healthyDraft.proposal.id,
+        requestId: randomUUID(),
+        decision: 'deferred',
+        candidateRevision: healthyPreview.candidateRevision,
+      },
+      ctx
+    );
+
+    // Corrupt the second Proposal's proposed_revision to a nonexistent commit, and corrupt the
+    // third Proposal's actor_json so SQLite decoding flags it in damagedProposalIds.
+    const propUpdateTriggerSql = (
+      fixture.workspace
+        .prepare(
+          "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'notebook_proposals_no_update'"
+        )
+        .get() as { sql: string }
+    ).sql;
+    fixture.workspace.exec('DROP TRIGGER notebook_proposals_no_update');
+    fixture.workspace
+      .prepare('UPDATE notebook_proposals SET proposed_revision = ? WHERE proposal_id = ?')
+      .run('f'.repeat(64), damagedDraft.proposal.id);
+    fixture.workspace
+      .prepare('UPDATE notebook_proposals SET actor_json = ? WHERE proposal_id = ?')
+      .run('{}', sqlDamagedDraft.proposal.id);
+    fixture.workspace.exec(propUpdateTriggerSql);
+
+    const ownerRows = await attention({ workspaceId: fixture.workspaceId, context: ctx });
+    const healthyRow = ownerRows.find(
+      (r) => r.id === `knowledge-proposal:${healthyDraft.proposal.id}`
+    );
+    const damagedRow = ownerRows.find(
+      (r) => r.id === `knowledge-proposal:${damagedDraft.proposal.id}`
+    );
+    const sqlDamagedRow = ownerRows.find(
+      (r) => r.id === `knowledge-proposal:${sqlDamagedDraft.proposal.id}`
+    );
+    expect(healthyRow?.source).toMatchObject({ type: 'knowledge', status: 'deferred' });
+    expect(damagedRow?.source).toEqual({
+      type: 'knowledge',
+      ownerScope: { kind: 'workspace', workspaceId: fixture.workspaceId },
+      knowledgeProposalId: damagedDraft.proposal.id,
+      workspaceId: fixture.workspaceId,
+      status: 'recovery_required',
+    });
+    expect(damagedRow?.actions).toEqual([]);
+    expect(sqlDamagedRow?.source).toEqual({
+      type: 'knowledge',
+      ownerScope: { kind: 'workspace', workspaceId: fixture.workspaceId },
+      knowledgeProposalId: sqlDamagedDraft.proposal.id,
+      workspaceId: fixture.workspaceId,
+      status: 'recovery_required',
+    });
+    expect(sqlDamagedRow?.createdAt).toBeUndefined();
+    expect(sqlDamagedRow?.actions).toEqual([]);
+
+    // A regular Workspace member who does not administer the Workspace sees only healthy Proposals
+    // and learns nothing about damaged Proposals.
+    const memberRows = await attention({ workspaceId: fixture.workspaceId, context: memberCtx });
+    expect(memberRows.map((r) => r.id)).toEqual([`knowledge-proposal:${healthyDraft.proposal.id}`]);
+
+    // The healthy deferred Proposal can still be accepted cleanly despite the damaged siblings.
+    const accepted = await ops['knowledge.proposal.decide'](
+      {
+        workspaceId: fixture.workspaceId,
+        proposalId: healthyDraft.proposal.id,
+        requestId: randomUUID(),
+        decision: 'accepted',
+        candidateRevision: healthyPreview.candidateRevision,
+      },
+      ctx
+    );
+    expect(accepted.review.decision).toBe('accepted');
+
+    // Reversing the accepted Proposal still reads as reversed even when the host clock steps back
+    // so deferred (:05) > accepted (:03) > reversed (:01).
+    const reversed = await ops['knowledge.proposal.reverse'](
+      {
+        workspaceId: fixture.workspaceId,
+        proposalId: healthyDraft.proposal.id,
+        requestId: randomUUID(),
+        baseRevision: accepted.application!.notebookRevision,
+        reviewId: accepted.review.reviewId,
+        knowledgePageId: 'healthy-target',
+        expectedContentDigest: accepted.review.contentDigest,
+        confirmRemoval: true,
+      },
+      ctx
+    );
+    expect(reversed.application.present).toBe(false);
+    const decUpdateTriggerSql = (
+      fixture.workspace
+        .prepare(
+          "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'notebook_decisions_no_update'"
+        )
+        .get() as { sql: string }
+    ).sql;
+    fixture.workspace.exec('DROP TRIGGER notebook_decisions_no_update');
+    fixture.workspace
+      .prepare(
+        "UPDATE notebook_decisions SET decided_at = ? WHERE proposal_id = ? AND decision = 'deferred'"
+      )
+      .run('2026-12-25T10:00:05.000Z', healthyDraft.proposal.id);
+    fixture.workspace
+      .prepare(
+        "UPDATE notebook_decisions SET decided_at = ? WHERE proposal_id = ? AND decision = 'accepted'"
+      )
+      .run('2026-12-25T10:00:03.000Z', healthyDraft.proposal.id);
+    fixture.workspace
+      .prepare(
+        "UPDATE notebook_decisions SET decided_at = ? WHERE proposal_id = ? AND decision = 'reversed'"
+      )
+      .run('2026-12-25T10:00:01.000Z', healthyDraft.proposal.id);
+    fixture.workspace.exec(decUpdateTriggerSql);
+    fixture.workspace
+      .prepare('UPDATE audit_events SET created_at = ? WHERE request_id = ?')
+      .run('2026-12-25T10:00:03.000Z', accepted.review.requestId);
+    const readBack = await getCoreStorageClient(fixture.dataRoot).read(
+      {
+        dbKey: `workspace:${fixture.workspaceId}`,
+        dbPath: join(
+          fixture.dataRoot,
+          'workspaces',
+          fixture.workspaceId,
+          'db',
+          `ws_${fixture.workspaceId}.gen_1.sqlite`
+        ),
+        scope: 'workspace',
+        generation: 1,
+      },
+      workspaceNotebookStorageOperations.ops.read,
+      { workspaceId: fixture.workspaceId, caller: ctx.caller, proposalId: healthyDraft.proposal.id }
+    );
+    expect(readBack.proposal?.status).toBe('reversed');
+    expect(readBack.proposal?.decisions.map((d) => d.decision)).toEqual([
+      'deferred',
+      'accepted',
+      'reversed',
+    ]);
+
+    // A damaged Audit row on an old accepted Proposal leaves notebook pages readable while flagging
+    // that Proposal for recovery.
+    fixture.workspace
+      .prepare(
+        `DELETE FROM audit_events WHERE workspace_id = ? AND request_id = ? AND action = 'knowledge.proposal.decide'`
+      )
+      .run(fixture.workspaceId, accepted.review.requestId);
+    const listedPages = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ctx
+    );
+    expect(listedPages.pages.some((p) => p.id === 'launch')).toBe(true);
     await expect(
-      attention({ workspaceId: fixture.workspaceId, context: ctx })
-    ).rejects.toMatchObject({ status: 503, code: 'recovery_required' });
+      ops['knowledge.proposal.read'](
+        { workspaceId: fixture.workspaceId, proposalId: healthyDraft.proposal.id, offset: 0 },
+        ctx
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+    const ownerAfterOldAuditLoss = await attention({
+      workspaceId: fixture.workspaceId,
+      context: ctx,
+    });
+    expect(
+      ownerAfterOldAuditLoss.find((r) => r.id === `knowledge-proposal:${healthyDraft.proposal.id}`)
+        ?.source
+    ).toEqual({
+      type: 'knowledge',
+      ownerScope: { kind: 'workspace', workspaceId: fixture.workspaceId },
+      knowledgeProposalId: healthyDraft.proposal.id,
+      workspaceId: fixture.workspaceId,
+      status: 'recovery_required',
+    });
+
+    // SQLite CHECK constraints use case-sensitive GLOB for usr_ actors and sha256: digests.
+    expect(() =>
+      fixture.workspace
+        .prepare(
+          `INSERT INTO notebook_suppressions
+             (suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+              source_references_json, actor_id, request_id, reason, created_at, schema_version)
+           VALUES (?, ?, 'bad-actor', 'mask', ?, ?, '[]', 'usrXabc', ?, 'reason', ?, 1)`
+        )
+        .run(
+          'ksup_00000000-0000-5000-8000-000000000001',
+          nb0.knowledgeBaseId,
+          created.notebookRevision,
+          `sha256:${'a'.repeat(64)}`,
+          randomUUID(),
+          '2026-12-25T10:00:00.000Z'
+        )
+    ).toThrow(/CHECK constraint/);
+    expect(() =>
+      fixture.workspace
+        .prepare(
+          `INSERT INTO notebook_suppressions
+             (suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+              source_references_json, actor_id, request_id, reason, created_at, schema_version)
+           VALUES (?, ?, 'bad-upper', 'mask', ?, ?, '[]', 'USR_abc', ?, 'reason', ?, 1)`
+        )
+        .run(
+          'ksup_00000000-0000-5000-8000-000000000002',
+          nb0.knowledgeBaseId,
+          created.notebookRevision,
+          `sha256:${'a'.repeat(64)}`,
+          randomUUID(),
+          '2026-12-25T10:00:00.000Z'
+        )
+    ).toThrow(/CHECK constraint/);
+    expect(() =>
+      fixture.workspace
+        .prepare(
+          `INSERT INTO notebook_suppressions
+             (suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+              source_references_json, actor_id, request_id, reason, created_at, schema_version)
+           VALUES (?, ?, 'bad-digest', 'mask', ?, ?, '[]', ?, ?, 'reason', ?, 1)`
+        )
+        .run(
+          'ksup_00000000-0000-5000-8000-000000000003',
+          nb0.knowledgeBaseId,
+          created.notebookRevision,
+          `SHA256:${'a'.repeat(64)}`,
+          ownerId,
+          randomUUID(),
+          '2026-12-25T10:00:00.000Z'
+        )
+    ).toThrow(/CHECK constraint/);
   });
 
   it('A5 + CoreModule.search: searches Knowledge pages off-Main with Policy/lineage filtering', async () => {
@@ -1209,7 +1712,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       async () => authoritySnapshot(ownerCtx),
       () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: ownerCtx })
     );
-    expect(ownerHits.map((r) => `${r.kind}:${r.id}`).sort()).toEqual([
+    expect(ownerHits.items.map((r) => `${r.kind}:${r.id}`).sort()).toEqual([
       'knowledge:marsh',
       'knowledge:private-heron',
     ]);
@@ -1224,7 +1727,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       async () => authoritySnapshot(memberCtx),
       () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: closedCtx })
     );
-    expect(memberHits.map((r) => `${r.kind}:${r.id}`)).toEqual(['knowledge:marsh']);
+    expect(memberHits.items.map((r) => `${r.kind}:${r.id}`)).toEqual(['knowledge:marsh']);
 
     const outsiderId = allocateEntityId('usr');
     const outsiderCtx = makeContext(fixture.workspaceId, outsiderId);
@@ -1246,7 +1749,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       },
       () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: outsiderCtx })
     );
-    expect(outsiderHits).toEqual([]);
+    expect(outsiderHits.items).toEqual([]);
   });
 
   it('R2-A1: keeps Workspace admission until an aborted cold file-worker mutation finishes and isolates replacement worker tasks', async () => {
@@ -1509,6 +2012,96 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
   });
 
+  it('answers a repeated decision about a Proposal after its receipt expired, refuses another decision with the same request id, and asks for recovery when the receipt is lost before its time', async () => {
+    const ownerId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId]);
+    fixtures.push(fixture);
+    const { workspaceId } = fixture;
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
+    const ctx = makeContext(workspaceId, ownerId);
+    const create = async (path: string, title: string) => {
+      const { notebookRevision } = await ops['knowledge.notebook.list']({ workspaceId }, ctx);
+      const content = makePage(title, 'Body', workspaceId);
+      return ops['knowledge.notebook.create'](
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          baseRevision: notebookRevision,
+          path,
+          summary: `Create ${title}`,
+          content,
+        },
+        ctx
+      );
+    };
+    await create('doc.md', 'Doc');
+    const { knowledgeBaseId, notebookRevision, pages } = await ops['knowledge.notebook.list'](
+      { workspaceId },
+      ctx
+    );
+    const source = formatReferenceUri(
+      { scopeId: `page/workspace/${workspaceId}/${knowledgeBaseId}`, objectId: 'doc' },
+      pages.find(({ id }) => id === 'doc')!.contentDigest
+    );
+    const content = makePage('Agreed', 'Body', workspaceId, 'accepted').replace(
+      'sources: []',
+      `sources: ${JSON.stringify([{ resource: source }])}`
+    );
+    const { proposal } = await ops['knowledge.proposal.draft'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        baseRevision: notebookRevision,
+        knowledgePageId: 'agreed',
+        canonicalPageBytes: content,
+        contentDigest: digestOf(content),
+        sourceReferences: [source],
+        rationale: 'A page to decide about.',
+        confidence: 0.9,
+      },
+      ctx
+    );
+    const read = await ops['knowledge.proposal.read'](
+      { workspaceId, proposalId: proposal.id, offset: 0 },
+      ctx
+    );
+    const accept = {
+      workspaceId,
+      proposalId: proposal.id,
+      requestId: randomUUID(),
+      decision: 'accepted' as const,
+      candidateRevision: read.candidateRevision,
+    };
+    const accepted = await ops['knowledge.proposal.decide'](accept, ctx);
+    const later = await create('later.md', 'Later');
+
+    fixture.workspace
+      .prepare(
+        `UPDATE idempotency_requests
+         SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
+         WHERE request_id = ?`
+      )
+      .run(accept.requestId);
+    expect(await ops['knowledge.proposal.decide'](accept, ctx)).toEqual(accepted);
+    await expect(
+      ops['knowledge.proposal.decide']({ ...accept, decision: 'rejected' }, ctx)
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+
+    // The Audit of the decision is from today, so its receipt cannot have expired.
+    fixture.workspace
+      .prepare('DELETE FROM idempotency_requests WHERE request_id = ?')
+      .run(accept.requestId);
+    await expect(ops['knowledge.proposal.decide'](accept, ctx)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    expect((await ops['knowledge.notebook.list']({ workspaceId }, ctx)).notebookRevision).toBe(
+      later.notebookRevision
+    );
+  });
+
   it('R2-A4: refuses replay with recovery_required when completion Audit notebookAdmission disagrees with admission Audit', async () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
@@ -1601,8 +2194,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       proposalId: draft.proposal.id,
       requestId: decideReq,
       decision: 'accepted' as const,
-      proposalDigest: preview.proposalDigest,
-      baseRevision: preview.baseRevision,
       candidateRevision: preview.candidateRevision,
     };
     const decided = await ops['knowledge.proposal.decide'](decideInput, ctx);
@@ -1666,14 +2257,9 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       },
     });
     await notebook.syncPublishedRefAsync(brokenRev);
-    const headRow = damaged.workspace
-      .prepare('SELECT record_json FROM knowledge_notebook_heads WHERE workspace_id = ?')
-      .get(damaged.workspaceId) as { record_json: string };
-    const nextRecord = JSON.parse(headRow.record_json) as Record<string, unknown>;
-    nextRecord.notebookCommit = brokenRev;
     damaged.workspace
-      .prepare('UPDATE knowledge_notebook_heads SET record_json = ? WHERE workspace_id = ?')
-      .run(JSON.stringify(nextRecord), damaged.workspaceId);
+      .prepare('UPDATE notebook_heads SET notebook_commit = ? WHERE knowledge_base_id = ?')
+      .run(brokenRev, nb0.knowledgeBaseId);
 
     // Direct Knowledge search MUST fail closed with recovery_required instead of returning unfiltered raw content.
     const search = searchWorkspaceKnowledge(damaged.dataRoot);
@@ -1820,5 +2406,68 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const listed = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
     expect(listed.pages).toEqual([]);
     expect(listed.notebookRevision).toBe(listed0.notebookRevision);
+  });
+
+  it('uses the partial admission index for head and prior-admission queries across all three notebook baselines', () => {
+    const baselines = [
+      { name: 'user', path: '../../drizzle/user/0000_baseline.sql', workspaceId: null },
+      {
+        name: 'workspace',
+        path: '../../drizzle/workspace/0000_baseline.sql',
+        workspaceId: allocateEntityId('ws'),
+      },
+      {
+        name: 'server-knowledge',
+        path: '../../drizzle/services/server-knowledge/0000_baseline.sql',
+        workspaceId: null,
+      },
+    ] as const;
+
+    const rev = 'a'.repeat(64);
+    const resource = `knowledge-notebook:${rev}`;
+    for (const baseline of baselines) {
+      const db = new Database(':memory:');
+      try {
+        const sql = readFileSync(fileURLToPath(new URL(baseline.path, import.meta.url)), 'utf8');
+        for (const stmt of sql.split('--> statement-breakpoint')) {
+          const trimmed = stmt.trim();
+          if (trimmed) db.exec(trimmed);
+        }
+        const headPlan = (
+          baseline.workspaceId === null
+            ? db
+                .prepare(`EXPLAIN QUERY PLAN ${NOTEBOOK_ADMISSION_AUDIT_QUERIES.headNullWorkspace}`)
+                .all(rev, resource)
+            : db
+                .prepare(`EXPLAIN QUERY PLAN ${NOTEBOOK_ADMISSION_AUDIT_QUERIES.headWorkspace}`)
+                .all(baseline.workspaceId, rev, resource)
+        ) as Array<{ readonly detail: string }>;
+        const priorPlan = (
+          baseline.workspaceId === null
+            ? db
+                .prepare(
+                  `EXPLAIN QUERY PLAN ${NOTEBOOK_ADMISSION_AUDIT_QUERIES.priorNullWorkspace}`
+                )
+                .all()
+            : db
+                .prepare(`EXPLAIN QUERY PLAN ${NOTEBOOK_ADMISSION_AUDIT_QUERIES.priorWorkspace}`)
+                .all(baseline.workspaceId)
+        ) as Array<{ readonly detail: string }>;
+
+        for (const [label, plan] of [
+          ['head', headPlan],
+          ['prior', priorPlan],
+        ] as const) {
+          const details = plan.map((row) => row.detail).join(' | ');
+          expect(details, `${baseline.name} ${label}`).toContain(
+            'USING INDEX audit_events_notebook_admit_candidate_idx'
+          );
+          expect(details, `${baseline.name} ${label}`).not.toContain('SCAN audit_events');
+          expect(details, `${baseline.name} ${label}`).not.toContain('audit_events_workspace_idx');
+        }
+      } finally {
+        db.close();
+      }
+    }
   });
 });

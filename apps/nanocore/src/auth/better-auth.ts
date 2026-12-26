@@ -10,9 +10,8 @@ import {
 import { betterAuth } from 'better-auth';
 import { APIError, createAuthEndpoint, createAuthMiddleware } from 'better-auth/api';
 
-import { resolveBindHost, resolveBindPort } from '../config/bind-host.js';
 import type { CoreMode } from '../config/mode.js';
-import type { OpenKitConfig } from '../config/openkit-config.js';
+import { type OpenKitConfig, resolveBindHost, resolveBindPort } from '../config/openkit-config.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   commitBetterAuthStage,
@@ -191,9 +190,10 @@ function createSdk(
     rateLimit: {
       enabled: true,
       storage: 'memory',
-      // The SDK otherwise enables only in production and limits sign-in to 3 per 10 seconds.
+      // The SDK otherwise enables only in production and limits sign-in and password change to 3 per 10 seconds.
       customRules: {
         '/sign-in/*': { window: 900, max: 50 },
+        '/change-password': { window: 900, max: 50 },
         // Preserve the SDK's production limits on other authentication routes.
         ...(!betterAuthProduction ? { '/**': false as const } : {}),
       },

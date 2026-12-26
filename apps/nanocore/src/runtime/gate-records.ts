@@ -3,6 +3,7 @@ import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { type LifecycleEffect, runLifecycleTransition } from '../storage/lifecycle-commit-p03.js';
+import { toolCallNeedsRunningTurn } from './built-in-tool-servers.js';
 
 /** Every column of a Gate row, in the shape that readers decode. */
 export const SELECT_GATE_COLUMNS = `
@@ -41,19 +42,71 @@ export function selectGateRow(tx: StorageReadTx, requestId: string): StoredGateR
   );
 }
 
-/** Every pending Gate of a Turn that ends must end with it. */
-export function pendingGateEffects(tx: StorageReadTx, turnId: string): LifecycleEffect[] {
-  return tx
-    .all<{ readonly request_id: string }>(
-      `SELECT request_id FROM pending_requests
-       WHERE raising_turn_id = ? AND state = 'pending'`,
-      turnId
+/**
+ * Whether this pending request needs its raising Turn to stay running so its approved call can run
+ * (`A-POL-106`).
+ */
+export function gateNeedsRunningTurn(
+  gate: Pick<StoredGateRow, 'kind' | 'server_id' | 'tool_name'>
+): boolean {
+  return gate.kind === 'approval' && toolCallNeedsRunningTurn(gate.server_id, gate.tool_name);
+}
+
+/** Pending Gates of one Turn that must end with it. Normal completion ends only Turn-bound ones. */
+export function pendingGatesEndingWithTurn(
+  tx: StorageReadTx,
+  turnId: string,
+  completed = false
+): StoredGateRow[] {
+  const pending = tx.all<StoredGateRow>(
+    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+     WHERE raising_turn_id = ? AND state = 'pending'`,
+    turnId
+  );
+  return completed ? pending.filter(gateNeedsRunningTurn) : pending;
+}
+
+/**
+ * Pending Gates whose raising Turn is already terminal and cannot carry them any longer.
+ *
+ * A failed or cancelled Turn ends every open Gate it raised. A completed Turn ends only open
+ * Turn-bound approvals and leaves every other request pending (`A-PRT-72`, `A-POL-106`).
+ */
+export function pendingGatesOfEndedTurns(tx: StorageReadTx): StoredGateRow[] {
+  const ofStoppedTurns = tx.all<StoredGateRow>(
+    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+     WHERE state = 'pending'
+       AND raising_turn_id IN (
+         SELECT id FROM control_turns WHERE status IN ('Failed', 'Cancelled')
+       )
+     ORDER BY created_at, request_id`
+  );
+  const ofCompletedTurns = tx
+    .all<StoredGateRow>(
+      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+       WHERE state = 'pending' AND kind = 'approval' AND server_id IS NOT NULL
+         AND raising_turn_id IN (
+           SELECT id FROM control_turns WHERE status = 'Completed'
+         )
+       ORDER BY created_at, request_id`
     )
-    .map(({ request_id: requestId }) => ({
+    .filter(gateNeedsRunningTurn);
+  return [...ofStoppedTurns, ...ofCompletedTurns];
+}
+
+/** Every pending Gate of a Turn that ends with it. */
+export function pendingGateEffects(
+  tx: StorageReadTx,
+  turnId: string,
+  options?: { readonly completed?: boolean }
+): LifecycleEffect[] {
+  return pendingGatesEndingWithTurn(tx, turnId, options?.completed === true).map(
+    ({ request_id: requestId }) => ({
       object: 'Gate',
       subjectKey: { requestId },
       endsIn: ['Denied'],
-    }));
+    })
+  );
 }
 
 /** Records one Gate step in the audit of the same transaction. */
@@ -143,20 +196,22 @@ interface PendingGateEnding {
 }
 
 /**
- * Ends every pending Gate of a Turn that is ending, in the Turn's own transaction.
+ * Ends every pending Gate of a Turn that must end with it, in the Turn's own transaction.
  *
- * A captured call behind such a Gate never runs.
+ * When `completed` is true (normal `T9` completion), only Turn-bound approval requests end here
+ * (`A-POL-106`); requests that can run or be answered after their Turn stay open (`A-PRT-65`).
+ * A captured call behind an ended Gate never runs.
  */
 export function endPendingGatesOfTurn(
   tx: StorageWriteTx,
-  { turnId, ...ending }: PendingGateEnding & { readonly turnId: string }
+  {
+    turnId,
+    completed = false,
+    ...ending
+  }: PendingGateEnding & { readonly turnId: string; readonly completed?: boolean }
 ): void {
-  const pending = tx.all<StoredGateRow>(
-    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-     WHERE raising_turn_id = ? AND state = 'pending'`,
-    turnId
-  );
-  for (const gate of pending) endPendingGate(tx, gate, ending);
+  for (const gate of pendingGatesEndingWithTurn(tx, turnId, completed))
+    endPendingGate(tx, gate, ending);
 }
 
 /** Ends one pending Gate without a decision. The step that causes it is in the same transaction. */

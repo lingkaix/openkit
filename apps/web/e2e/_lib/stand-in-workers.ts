@@ -9,11 +9,8 @@ import type {
   Person,
   Reply,
 } from '../../../nanocore/src/test-support/core-process.js';
-import {
-  configuredCorePorts,
-  freePort,
-  ok,
-} from '../../../nanocore/src/test-support/core-process.js';
+import { configuredCorePorts, ok } from '../../../nanocore/src/test-support/core-process.js';
+import { releaseHostPorts, reserveHostPort } from '../../../nanocore/src/test-support/host-port.js';
 import { createMcpHttpStub } from '../../../nanocore/src/test-support/mcp-http-stub.js';
 import {
   useModelProvider as applyModelProvider,
@@ -77,7 +74,7 @@ export async function seedStandInModel(dataRoot: string, provider: ModelProvider
 export async function configureStandInHost(
   dataRoot: string
 ): Promise<{ readonly port: number; readonly slots: string }> {
-  const port = await freePort(await configuredCorePorts(dataRoot));
+  const port = await reserveHostPort(await configuredCorePorts(dataRoot));
   const slots = join(dirname(dataRoot), `host-credentials-${randomUUID()}`);
   await mkdir(slots, { recursive: true });
   const { deploymentId } = JSON.parse(
@@ -216,9 +213,19 @@ export async function startStandInWorkers(
     session,
   };
   const host = new OutsideHost(place);
+  const configuredHostId =
+    (
+      JSON.parse(await readFile(join(dataRoot, 'config', 'server.jsonc'), 'utf8')) as {
+        nanohost?: { identityId?: string };
+      }
+    ).nanohost?.identityId ?? 'stand-in-host';
   const enrolled = await core.call(
     'nanohost.enroll',
-    { targetSlot: 'A', expiresAt: new Date(Date.now() + 86_400_000).toISOString() },
+    {
+      hostId: configuredHostId,
+      targetSlot: 'A',
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    },
     session
   );
   if (enrolled.status !== 201) {
@@ -238,6 +245,7 @@ export async function startStandInWorkers(
     async stop() {
       await host.disconnect();
       await provider.close();
+      releaseHostPorts();
     },
   };
 }

@@ -1,7 +1,13 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { allocateEntityId, deriveEntityId, writeRetainedV1 } from '@openkit/protocol';
+import { AutomationHistoryResponseSchema } from '@openkit/app-api-schemas';
+import {
+  allocateEntityId,
+  deriveEntityId,
+  type PolicyDocumentV1,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -20,12 +26,15 @@ import {
 } from '../lib/automation-store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
+import { compileServerPolicy } from '../policy/admitted-document.js';
 import {
+  mayPersonRunOccurrence,
   publishAutomationOccurrence,
   runAutomationScanOnce,
   submitExternalPollEvent,
 } from '../runtime/automation-admission.js';
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
+import type { ThreadAccessOwner } from '../runtime/thread-access.js';
 import { getThread, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import {
   cancelTurn,
@@ -42,7 +51,11 @@ import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-writ
 import type { CoreDb } from './db.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
-import { decideOccurrenceAdmission } from './recurring-records.js';
+import {
+  exportRecurringPortableHistory,
+  readRecurringPortableHistory,
+} from './recurring-portable-history.js';
+import { decideOccurrenceAdmission, type RecurringOccurrence } from './recurring-records.js';
 import {
   cancelSchedulerAdmissionOffMain,
   denySchedulerAdmissionOffMain,
@@ -86,6 +99,28 @@ interface AutomationFixture {
   readonly nonMemberAuth: AutomationPersonAuth;
   readonly adminNonMemberAuth: AutomationPersonAuth;
   readonly wsPath: string;
+}
+
+function administratorAuth(
+  dataRoot: string,
+  caller: UserStorageCaller,
+  expiresAt = '2099-01-01T00:00:00.000Z'
+) {
+  const tokenId = allocateEntityId('tok');
+  const core = new Database(coreDbPath(dataRoot));
+  try {
+    core
+      .prepare(`INSERT INTO openkit_access_tokens
+      (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at)
+      VALUES (?, ?, ?, 'server-admin', '[]', 'active', '2000-01-01T00:00:00.000Z', ?)`)
+      .run(tokenId, sha256Hex(tokenId), caller.userId, expiresAt);
+  } finally {
+    core.close();
+  }
+  return {
+    caller: { ...caller, isDeploymentAdministrator: true },
+    actor: { kind: 'token', userId: caller.userId, tokenId, tokenScope: 'server-admin' } as const,
+  };
 }
 
 function createAutomationFixture(): AutomationFixture {
@@ -176,7 +211,7 @@ function createAutomationFixture(): AutomationFixture {
     memberAuth: { caller: memberCaller },
     secondMemberAuth: { caller: secondMemberCaller },
     nonMemberAuth: { caller: nonMemberCaller },
-    adminNonMemberAuth: { caller: adminNonMemberCaller },
+    adminNonMemberAuth: administratorAuth(dataRoot, adminNonMemberCaller),
     wsPath,
   };
 }
@@ -265,6 +300,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     });
     expect(active.status).toBe('active');
     expect(active.revision).toBe(2);
+    if (active.detailsHidden) throw new Error('expected visible schedule');
     expect(active.authorization).toEqual({ userId, revision: 2 });
 
     const listed = await store.listAuthorizedAutomations([workspaceId], memberCaller);
@@ -543,6 +579,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       { automationId: created.id, limit: 20 },
       {
         kind: 'internal',
+        caller: memberAuth.caller,
         resolvedLineage: { workspaceId, ownerUserId: userId },
       } as unknown as Parameters<(typeof operations)['automation.history']>[1]
     );
@@ -577,6 +614,8 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       workspaceId,
       userId: userA,
       secondMemberUserId: userB,
+      nonMemberUserId,
+      adminNonMemberUserId,
       threadId,
       coreDb,
       memberCaller: callerA,
@@ -717,6 +756,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       scheduledAt: '2026-12-22T01:00:00.000Z',
     });
     expect(activeA.revision).toBe(2);
+    if (activeA.detailsHidden) throw new Error('expected visible schedule');
     expect(activeA.authorization).toEqual({ userId: userA, revision: 2 });
 
     await expect(
@@ -748,6 +788,8 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     expect(pausedByB.status).toBe('paused');
     expect(pausedByB.revision).toBe(3);
     expect(pausedByB.responsibleUserId).toBe(userA);
+    expect(pausedByB.detailsHidden).not.toBe(true);
+    if (pausedByB.detailsHidden) throw new Error('expected visible schedule');
     expect(pausedByB.actor.responsibleUserId).toBe(userA);
     expect(pausedByB.authorization).toBeNull();
     expect(pausedByB.nextScheduledAt).toBeNull();
@@ -757,16 +799,19 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       id: userB,
     });
 
-    // B can also delete a schedule created by A, and Audit records B without altering A's ownership.
+    // Plain member B cannot delete A's schedule (ENG-ADMIN-TOKEN-MANAGE-1226); a deployment administrator can.
     const schedA2 = await store.createAutomation(authA, {
       ...createPayload,
       name: 'Second schedule',
     });
-    await store.deleteAutomation(authB, workspaceId, schedA2.id);
+    await expect(store.deleteAutomation(authB, workspaceId, schedA2.id)).rejects.toSatisfy(
+      (err: unknown) => err instanceof OperationError && err.code === 'forbidden'
+    );
+    await store.deleteAutomation(adminNonMemberAuth, workspaceId, schedA2.id);
     const auditsAfterDel = await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER);
     expect(auditsAfterDel[auditsAfterDel.length - 1]!).toMatchObject({
       action: 'automation.delete',
-      actor: { kind: 'user', id: userB },
+      actor: { kind: 'user', id: adminNonMemberUserId },
     });
 
     // A reactivates schedA so we can test Core-only loop writes + user caller refusals (fresh AND replay!).
@@ -927,55 +972,72 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
     );
 
-    // Probe 3b: Legacy split binding (stored authorization.userId = B != responsibleUserId = A) is NOT relabelled and starts NO runnable work!
+    // Probe 3b: Author stays bound to responsibleUserId/actor while authorization.userId names the active starter (ENG-ADMIN-TOKEN-MANAGE-1226).
+    // An active member starter B runs for B without relabelling A; a non-member starter starts NO runnable work and records authority_denied.
     const splitId = allocateEntityId('auto');
-    const splitSchedule = {
-      id: splitId,
+    const nonMemberStarterId = allocateEntityId('auto');
+    const makeStarterSchedule = (id: string, starterUserId: string) => ({
+      id,
       workspaceId,
-      name: 'Legacy split binding',
+      name: 'Separate starter binding',
       threadId,
       intervalSeconds: 300,
-      prompt: 'Must not run until A activates.',
+      prompt: 'Run under active starter.',
       responsibleUserId: userA,
-      actor: { kind: 'automation', id: splitId, responsibleUserId: userA },
+      actor: { kind: 'automation', id, responsibleUserId: userA },
       status: 'active',
       revision: 2,
-      authorization: { userId: userB, revision: 2 },
+      authorization: { userId: starterUserId, revision: 2 },
       nextScheduledAt: '2026-12-22T01:00:00.000Z',
       greatestAccountedScheduledAt: null,
       createdAt: '2026-12-22T00:50:00.000Z',
       updatedAt: '2026-12-22T00:55:00.000Z',
       deletedAt: null,
-    };
+    });
+    const splitSchedule = makeStarterSchedule(splitId, userB);
+    const nonMemberStarterSchedule = makeStarterSchedule(nonMemberStarterId, nonMemberUserId);
     await shutdownAllCoreStorageClients();
     const ws = new Database(fixture.wsPath);
     try {
-      const env = writeRetainedV1(splitSchedule);
-      ws.prepare(
-        `INSERT INTO recurring_schedules (
-           id, workspace_id, responsible_user_id, status, revision,
-           next_scheduled_at, record_json, schema_version
-         ) VALUES (?, ?, ?, 'active', 2, ?, ?, ?)`
-      ).run(
-        splitId,
-        workspaceId,
-        userA,
-        Date.parse('2026-12-22T01:00:00.000Z'),
-        JSON.stringify(splitSchedule),
-        env.schemaVersion
-      );
+      for (const rec of [splitSchedule, nonMemberStarterSchedule]) {
+        const env = writeRetainedV1(rec);
+        ws.prepare(
+          `INSERT INTO recurring_schedules (
+             id, workspace_id, responsible_user_id, status, revision,
+             next_scheduled_at, record_json, schema_version
+           ) VALUES (?, ?, ?, 'active', 2, ?, ?, ?)`
+        ).run(
+          rec.id,
+          workspaceId,
+          userA,
+          Date.parse('2026-12-22T01:00:00.000Z'),
+          JSON.stringify(rec),
+          env.schemaVersion
+        );
+      }
     } finally {
       ws.close();
     }
     const splitCandidates = await store.collectScanCandidates('2026-12-22T01:01:00.000Z');
-    expect(splitCandidates.some((o) => o.scheduleId === splitId)).toBe(false);
-    // Stored split binding is preserved un-relabelled, and refused slot is visible in history!
+    const startedForB = splitCandidates.find((o) => o.scheduleId === splitId);
+    expect(startedForB?.snapshot.actor.responsibleUserId).toBe(userB);
+    expect(startedForB?.initiatedBy).toBe(userB);
+    expect(splitCandidates.some((o) => o.scheduleId === nonMemberStarterId)).toBe(false);
+    // Author stays A on both definitions, and the non-member starter is recorded as authority_denied.
     const splitAfter = await store.getAutomation(splitId, workspaceId, callerA);
     expect(splitAfter.responsibleUserId).toBe(userA);
+    expect(splitAfter.runsForUserId).toBe(userB);
+    if (splitAfter.detailsHidden) throw new Error('expected visible schedule');
     expect(splitAfter.authorization).toEqual({ userId: userB, revision: 2 });
-    const splitHistory = await store.listHistory(splitId, 10, undefined, workspaceId, callerA);
+    const refusedHistory = await store.listHistory(
+      nonMemberStarterId,
+      10,
+      undefined,
+      workspaceId,
+      callerA
+    );
     expect(
-      splitHistory.items.some(
+      refusedHistory.items.some(
         (item) =>
           item.kind === 'occurrence' &&
           item.record.outcome?.kind === 'refused' &&
@@ -1247,24 +1309,27 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
 
     // Composition A1: cold composed Automation requests make ZERO Main-thread better-sqlite3 prepares!
+    const runtimeConfig = {
+      current: () => ({
+        compiledServerPolicy: compileServerPolicy(undefined),
+        openKitConfig: {},
+        workspaceConfigs: [
+          {
+            workspaceId,
+            path: join(dataRoot, 'workspaces', workspaceId, 'workspace.json'),
+            config: { workspace: { id: workspaceId } },
+          },
+        ],
+      }),
+    } as unknown as CoreServices['runtimeConfig'];
     const executionModule = createExecutionModule(
       {
         dataRoot,
         mode: 'server',
         bootId: 'boot_comp_test',
         releaseIdentity: { version: '0.2.0', commit: '0'.repeat(40), dirty: false },
-        runtimeConfig: {
-          current: () => ({
-            openKitConfig: {},
-            workspaceConfigs: [
-              {
-                workspaceId,
-                path: join(dataRoot, 'workspaces', workspaceId, 'workspace.json'),
-                config: { workspace: {} },
-              },
-            ],
-          }),
-        } as unknown as CoreServices['runtimeConfig'],
+        runtimeConfig,
+        admission: { dataRoot, runtimeConfig },
         vault: {} as unknown as CoreServices['vault'],
         fileAdmission: {} as unknown as CoreServices['fileAdmission'],
         readiness: () => ({}) as unknown as ReturnType<CoreServices['readiness']>,
@@ -2078,7 +2143,8 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const fixture = createAutomationFixture();
     const { dataRoot, workspaceId, threadId, coreDb, memberAuth } = fixture;
     await seedWorkspaceThread(fixture);
-    const store = new AutomationStore(coreDb, () => '2026-12-22T05:00:00.000Z');
+    let now = '2026-12-22T05:00:00.000Z';
+    const store = new AutomationStore(coreDb, () => now);
     const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
 
     const schedule = await store.createAutomation(memberAuth, {
@@ -2155,6 +2221,8 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       coreAdmitPoll.close();
     }
 
+    // The event must be newer than its slot for history to show it first.
+    now = deps.now();
     // First external poll creates isolated child worker Thread, reserves in scheduler, creates child Turn, and commits acceptance atomically.
     const firstPoll = await submitExternalPollEvent(deps, {
       source: pollSource,
@@ -2170,6 +2238,20 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     expect(childThread.parentThreadId).toBe(threadId);
     expect(childThread.threadSource).toBe('worker');
     expect(childThread.visibility).toBe('workspace');
+
+    const history = createAutomationOperationImplementations({ automationStore: store })[
+      'automation.history'
+    ];
+    const page = await history({ automationId: schedule.id }, {
+      caller: fixture.memberCaller,
+      resolvedLineage: { workspaceId, ownerUserId: fixture.userId },
+    } as Parameters<typeof history>[1]);
+    expect(page.items).toMatchObject([
+      { record: { source: 'event' } },
+      { record: { source: 'slot' } },
+    ]);
+    expect(JSON.stringify(page)).not.toContain('github:pr-101');
+    expect(JSON.stringify(page)).not.toContain('sourceTurnId');
 
     // Full storage worker restart!
     await shutdownAllCoreStorageClients();
@@ -2782,5 +2864,477 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     await expect(getTurnMetadata(historyScope, occInputId.turnId)).rejects.toThrow(
       StoreRecordNotFoundError
     );
+  });
+
+  it('shows a schedule and its runs by the Thread that each belongs to, on every page of the history', async () => {
+    // A-POL-54
+    const fixture = createAutomationFixture();
+    const { workspaceId, threadId, coreDb, wsPath } = fixture;
+    const { memberCaller: author, secondMemberCaller: other, memberAuth } = fixture;
+    const administrator = { ...other, isDeploymentAdministrator: true };
+    await seedWorkspaceThread(fixture);
+    const store = new AutomationStore(coreDb, () => '2026-12-22T01:00:00.000Z');
+    const terms = { workspaceId, name: 'Knot', intervalSeconds: 300, prompt: 'Look.' };
+    const gone = allocateEntityId('th');
+    const shared = await store.createAutomation(memberAuth, { ...terms, threadId: gone });
+    const lost = await store.createAutomation(memberAuth, { ...terms, threadId: gone });
+    const runFrom = async (expectedRevision: number, hour: string, change: object = {}) => {
+      await store.updateAutomation(memberAuth, workspaceId, shared.id, {
+        ...change,
+        expectedRevision,
+        status: 'active',
+        scheduledAt: `2026-12-22T${hour}:00:00.000Z`,
+      });
+      for (const minute of ['00', '05', '10', '59'])
+        await store.collectScanCandidates(`2026-12-22T${hour}:${minute}:00.000Z`);
+    };
+    await runFrom(1, '01');
+    const old = await store.listHistory(shared.id, 128, undefined, workspaceId, author);
+    await runFrom(2, '03', { threadId });
+
+    const ids = async (caller: UserStorageCaller) =>
+      (await store.listAuthorizedAutomations([workspaceId], caller)).map(({ id }) => id);
+    const both = [shared.id, lost.id].sort();
+    const everybody = [author, administrator, other];
+    expect(await Promise.all(everybody.map(ids))).toEqual([both, both, [shared.id]]);
+
+    /** All entries that one person reaches, page by page. */
+    const reached = async (caller: UserStorageCaller, limit: number) => {
+      const found: string[] = [];
+      let before: string | undefined;
+      do {
+        const page = await store.listHistory(shared.id, limit, before, workspaceId, caller);
+        expect(page.items.length).toBeGreaterThan(0);
+        found.push(...page.items.map(({ record }) => record.id));
+        before = page.nextBefore ?? undefined;
+      } while (before);
+      return found;
+    };
+    const all = await reached(author, 128);
+    const open = all.slice(0, -old.items.length);
+    expect(all.slice(-old.items.length)).toEqual(old.items.map(({ record }) => record.id));
+    expect(old.items.map(({ kind }) => kind)).toContain('expired-range');
+    expect(open.length).toBeGreaterThan(3);
+
+    // Two runs of one instant stay on one page, which is then longer than the limit.
+    await shutdownAllCoreStorageClients();
+    const ws = new Database(wsPath);
+    ws.prepare(
+      `UPDATE recurring_occurrences SET scheduled_at =
+         (SELECT scheduled_at FROM recurring_occurrences WHERE id = ?) WHERE id = ?`
+    ).run(open[0], open[1]);
+    ws.prepare(`UPDATE recurring_schedules SET record_json = '{' WHERE id = ?`).run(lost.id);
+    ws.close();
+    const operations = createAutomationOperationImplementations({ automationStore: store, coreDb });
+    const page = await operations['automation.history']({ automationId: shared.id, limit: 1 }, {
+      caller: other,
+      resolvedLineage: { workspaceId, ownerUserId: author.userId },
+    } as unknown as Parameters<(typeof operations)['automation.history']>[1]);
+    expect(AutomationHistoryResponseSchema.parse(page).items).toHaveLength(2);
+    for (const limit of [1, 2, 128]) {
+      expect((await reached(author, limit)).sort()).toEqual([...all].sort());
+      expect((await reached(other, limit)).sort()).toEqual([...open].sort());
+    }
+    // A damaged record that a person may not read changes nothing for that person.
+    expect(await ids(other)).toEqual([shared.id]);
+    await expect(ids(author)).rejects.toThrow();
+    await expect(store.getAutomation(lost.id, workspaceId, other)).rejects.toMatchObject({
+      code: 'workspace_access_denied',
+    });
+  });
+
+  it('leaves the end of a schedule without its Thread to its author and to an administrator', async () => {
+    // A-POL-54
+    const fixture = createAutomationFixture();
+    const { workspaceId, threadId, coreDb, memberAuth, secondMemberCaller, secondMemberAuth } =
+      fixture;
+    const store = new AutomationStore(coreDb, () => '2026-12-22T01:00:00.000Z');
+    const administrator = administratorAuth(fixture.dataRoot, secondMemberCaller);
+    const terms = { workspaceId, threadId, name: 'Knot', intervalSeconds: 300, prompt: 'Look.' };
+    const pause = { expectedRevision: 1, status: 'paused' as const };
+    const denied = { code: 'workspace_access_denied' };
+    for (const person of [memberAuth, administrator]) {
+      const { id } = await store.createAutomation(memberAuth, terms);
+      await expect(
+        store.updateAutomation(secondMemberAuth, workspaceId, id, pause)
+      ).rejects.toMatchObject(denied);
+      await expect(store.deleteAutomation(secondMemberAuth, workspaceId, id)).rejects.toMatchObject(
+        denied
+      );
+      await expect(
+        store.listHistory(id, 1, undefined, workspaceId, secondMemberCaller)
+      ).rejects.toMatchObject(denied);
+      expect(await store.listHistory(id, 1, undefined, workspaceId, person.caller)).toEqual({
+        items: [],
+        nextBefore: null,
+      });
+      expect((await store.updateAutomation(person, workspaceId, id, pause)).status).toBe('paused');
+      await store.deleteAutomation(person, workspaceId, id);
+    }
+  });
+
+  /** A Workspace whose Policy a case can change, and a shared Thread with a schedule in it. */
+  async function policyFixture() {
+    const fixture = createAutomationFixture();
+    const { dataRoot, workspaceId, userId, secondMemberUserId, threadId, coreDb } = fixture;
+    await seedWorkspaceThread(fixture);
+    const statements: PolicyDocumentV1['statements'][number][] = [];
+    const config = {
+      workspace: { id: workspaceId, policy: { mediation: { schemaVersion: 1, statements } } },
+    };
+    const runtimeConfig = {
+      current: () => ({
+        compiledServerPolicy: compileServerPolicy(undefined),
+        openKitConfig: {},
+        workspaceConfigs: [{ workspaceId, config }],
+      }),
+    } as unknown as ThreadAccessOwner['runtimeConfig'];
+    const owner = { dataRoot, runtimeConfig };
+    const workspace = { kind: 'workspace' as const, workspaceId };
+    /** Leaves the Thread open to the named people alone. */
+    const restrict = (readers: readonly string[]) => {
+      const statement = {
+        author: { kind: 'human', id: userId },
+        authority: { kind: 'human', userId },
+        authoredAt: '2026-12-22T00:00:00.000Z',
+        state: 'active',
+        lifetime: { anchor: { owner: workspace, kind: 'workspace', id: workspaceId } },
+      };
+      const resources = [
+        { kind: 'container', container: { owner: workspace, kind: 'thread', id: threadId } },
+      ];
+      const boundary = {
+        ...statement,
+        id: 'boundary',
+        kind: 'managed-boundary',
+        scope: { subjects: [], actions: [], resources },
+      };
+      const allowed = readers.map((id) => ({
+        ...statement,
+        id: `reader-${id}`,
+        kind: 'permission',
+        scope: {
+          subjects: [{ kind: 'human', id }],
+          actions: ['thread.read', 'turn.run'],
+          resources,
+        },
+        effect: 'allow',
+        grant: { kind: 'ordinary' },
+      }));
+      statements.splice(0, statements.length, ...([boundary, ...allowed] as typeof statements));
+    };
+    const store = new AutomationStore(coreDb, () => '2026-12-22T09:00:00.000Z');
+    const due = async (minute: string) => {
+      const { id } = await store.createAutomation(fixture.secondMemberAuth, {
+        workspaceId,
+        threadId,
+        name: 'Knot',
+        intervalSeconds: 3600,
+        prompt: 'Look.',
+      });
+      await store.updateAutomation(fixture.secondMemberAuth, workspaceId, id, {
+        expectedRevision: 1,
+        status: 'active',
+        scheduledAt: `2026-12-22T09:${minute}:00.000Z`,
+      });
+      const found = await store.collectScanCandidates(`2026-12-22T09:${minute}:01.000Z`);
+      return found.find(({ scheduleId }) => scheduleId === id)!;
+    };
+    const deps = (minute: string) => ({
+      schedules: store,
+      whileAdmitting: alone,
+      now: () => `2026-12-22T09:${minute}:02.000Z`,
+      resolveSelection: async (occurrence: RecurringOccurrence) =>
+        (await mayPersonRunOccurrence(owner, occurrence))
+          ? {
+              kind: 'ready' as const,
+              agentId: 'agent-default',
+              profileRef: null,
+              modelId: null,
+              captureCoverage: { scope: 'server' as const, value: 'on' as const },
+            }
+          : { kind: 'refused' as const, reason: 'authority_denied' as const, policyDenied: true },
+    });
+    return { ...fixture, author: secondMemberUserId, store, owner, restrict, due, deps };
+  }
+
+  it('starts no run in a Thread that a Policy closed to the author, also between its place in the queue and its Turn', async () => {
+    // A-POL-54, A-POL-80, A-POL-104
+    const { dataRoot, workspaceId, userId, author, store, restrict, due, deps, ...rest } =
+      await policyFixture();
+    const readTurn = (turnId: string) =>
+      getTurnMetadata(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), turnId);
+
+    // The queue holds the run, and Core stops before it wrote the Turn.
+    const queued = await due('00');
+    const lost = {
+      ...deps('00'),
+      createTurn: async () => {
+        throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      },
+    };
+    await publishAutomationOccurrence(lost, queued).catch(() => {});
+    const reservation = await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, queued);
+    expect(reservation).toMatchObject({ kind: 'one', entry: { status: 'queued' } });
+
+    restrict([userId]);
+    expect(await publishAutomationOccurrence(deps('00'), queued)).toMatchObject({
+      status: 'refused',
+    });
+    expect(await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, queued)).toMatchObject({
+      kind: 'one',
+      entry: { status: 'cancelled' },
+    });
+    await expect(readTurn(queued.turnId)).rejects.toBeInstanceOf(StoreRecordNotFoundError);
+
+    const refused = await due('02');
+    expect(await publishAutomationOccurrence(deps('02'), refused)).toMatchObject({
+      status: 'refused',
+      occurrence: { outcome: { kind: 'refused', reason: 'authority_denied' } },
+    });
+    // A schedule inherits no administrator credential of its author.
+    const core = new Database(coreDbPath(rest.coreDb.dataRoot));
+    core
+      .prepare(
+        `INSERT INTO openkit_access_tokens
+           (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at)
+         VALUES (?, 'hash', ?, 'server-admin', '[]', 'active', ?, '2099-01-01T00:00:00.000Z')`
+      )
+      .run(allocateEntityId('tok'), author, '2026-12-22T00:00:00.000Z');
+    core.close();
+    expect(await mayPersonRunOccurrence(rest.owner, refused)).toBe(false);
+
+    restrict([userId, author]);
+    const allowed = await due('04');
+    expect((await publishAutomationOccurrence(deps('04'), allowed)).status).toBe('accepted');
+    expect((await readTurn(allowed.turnId)).threadId).toBe(rest.threadId);
+    expect(await store.occurrence(workspaceId, allowed)).toMatchObject({
+      outcome: { kind: 'accepted' },
+    });
+  });
+
+  it('decides the run of an event that has no Thread yet by the Thread of its poll', async () => {
+    // A-POL-54
+    const { userId, author, owner, restrict, due, deps } = await policyFixture();
+    const poll = await due('00');
+    expect((await publishAutomationOccurrence(deps('00'), poll)).status).toBe('accepted');
+    const event: RecurringOccurrence = {
+      ...poll,
+      source: { kind: 'event', eventKey: 'change-1', sourceTurnId: poll.turnId },
+      snapshot: { ...poll.snapshot, threadId: allocateEntityId('th') },
+    };
+    expect(await mayPersonRunOccurrence(owner, event)).toBe(true);
+    restrict([userId]);
+    expect(await mayPersonRunOccurrence(owner, event)).toBe(false);
+    restrict([userId, author]);
+    expect(await mayPersonRunOccurrence(owner, event)).toBe(true);
+  });
+
+  it('uses the time of authorization rather than the earlier request time for administrator expiry', async () => {
+    // A-POL-79, A-POL-80. The record clock is before expiry, but the storage transaction is after it.
+    const fixture = createAutomationFixture();
+    const { dataRoot, coreDb, workspaceId, threadId, memberAuth, secondMemberCaller } = fixture;
+    const expired = administratorAuth(dataRoot, secondMemberCaller, '2002-01-01T00:00:00.000Z');
+    await seedWorkspaceThread(fixture);
+    const store = new AutomationStore(coreDb, () => '2001-01-01T00:00:00.000Z');
+    const { id } = await store.createAutomation(memberAuth, {
+      workspaceId,
+      threadId,
+      name: 'Check',
+      prompt: 'Read.',
+      intervalSeconds: 60,
+    });
+    const before = await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER);
+    const update = createAutomationOperationImplementations({ automationStore: store })[
+      'automation.update'
+    ];
+    await expect(
+      update({ automationId: id, expectedRevision: 1, intervalSeconds: 90 }, {
+        kind: 'public',
+        ...expired,
+        resolvedLineage: { workspaceId, ownerUserId: fixture.userId },
+      } as Parameters<typeof update>[1])
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      store.deleteAutomation({ caller: expired.caller }, workspaceId, id)
+    ).rejects.toMatchObject({ status: 403 });
+    expect(await store.getAutomation(id, workspaceId, fixture.memberCaller)).toMatchObject({
+      revision: 1,
+      status: 'paused',
+      intervalSeconds: 60,
+    });
+    expect(await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER)).toEqual(before);
+  });
+
+  it('refuses a schedule write in-transaction when an administrator loses their admin credential between admission and the write (Case 6)', async () => {
+    // A-POL-74, A-POL-75, ENG-ADMIN-TOKEN-MANAGE-1226
+    const fixture = createAutomationFixture();
+    const { dataRoot, workspaceId, threadId, coreDb, memberAuth, secondMemberUserId } = fixture;
+    const corePath = coreDbPath(dataRoot);
+    await seedWorkspaceThread(fixture);
+    const store = new AutomationStore(coreDb, () => '2026-12-22T01:00:00.000Z');
+    const created = await store.createAutomation(memberAuth, {
+      workspaceId,
+      threadId,
+      name: 'Protected schedule',
+      intervalSeconds: 300,
+      prompt: 'Original words.',
+    });
+    const tokenId = allocateEntityId('tok');
+    await shutdownAllCoreStorageClients();
+    const core = new Database(corePath);
+    core
+      .prepare(
+        `INSERT INTO openkit_access_tokens
+           (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at)
+         VALUES (?, 'hash-admin', ?, 'server-admin', '[]', 'active', '2026-12-22T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`
+      )
+      .run(tokenId, secondMemberUserId);
+    core.close();
+
+    const adminActor = {
+      userId: secondMemberUserId,
+      kind: 'token' as const,
+      tokenId,
+      tokenScope: 'server-admin' as const,
+    };
+    const staleAdminAuth = {
+      caller: {
+        kind: 'user' as const,
+        userId: secondMemberUserId,
+        isDeploymentAdministrator: true,
+      },
+      actor: adminActor,
+      revalidate: async () => {
+        // Simulate losing the administrator Token right after admission and before the write tx commits.
+        await shutdownAllCoreStorageClients();
+        const db = new Database(corePath);
+        db.prepare(`UPDATE openkit_access_tokens SET status = 'revoked' WHERE token_id = ?`).run(
+          tokenId
+        );
+        db.close();
+      },
+    };
+    await expect(
+      store.updateAutomation(staleAdminAuth, workspaceId, created.id, {
+        expectedRevision: created.revision,
+        prompt: 'Must not write.',
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
+    );
+    await expect(store.deleteAutomation(staleAdminAuth, workspaceId, created.id)).rejects.toSatisfy(
+      (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
+    );
+    const unchanged = await store.getAutomation(created.id, workspaceId, fixture.memberCaller);
+    expect(unchanged.revision).toBe(created.revision);
+    expect(unchanged.status).toBe('paused');
+    if (unchanged.detailsHidden) throw new Error('expected visible schedule');
+    expect(unchanged.prompt).toBe('Original words.');
+  });
+
+  it('validates per-revision starter lineage across A -> admin B -> A with accepted runs and expired ranges, and refuses two starters within one revision (Case 9)', async () => {
+    // A-WRK-19, A-WRK-20, A-STO-22
+    const fixture = createAutomationFixture();
+    const {
+      workspaceId,
+      threadId,
+      coreDb,
+      memberAuth,
+      secondMemberCaller,
+      userId: userA,
+      secondMemberUserId: userB,
+      wsPath,
+    } = fixture;
+    await seedWorkspaceThread(fixture);
+    const adminBAuth = administratorAuth(fixture.dataRoot, secondMemberCaller);
+    const store = new AutomationStore(coreDb, () => '2026-12-22T01:00:00.000Z');
+    const created = await store.createAutomation(memberAuth, {
+      workspaceId,
+      threadId,
+      name: 'Multi-starter portable history',
+      intervalSeconds: 300,
+      prompt: 'Check status.',
+    });
+
+    // Rev 2: A starts at 00:00 -> scan at 01:00 collapses an expired range and emits an occurrence for A.
+    const rev2 = await store.updateAutomation(memberAuth, workspaceId, created.id, {
+      expectedRevision: created.revision,
+      status: 'active',
+      scheduledAt: '2026-12-22T00:00:00.000Z',
+    });
+    const occsA1 = await store.collectScanCandidates('2026-12-22T01:00:00.000Z');
+    expect(occsA1.length).toBeGreaterThan(0);
+    expect(occsA1[0]!.snapshot.actor.responsibleUserId).toBe(userA);
+
+    // Rev 3 -> Rev 4: admin B pauses and starts at 02:00 -> scan at 03:00 emits expired range + occurrence for B.
+    const rev3 = await store.updateAutomation(adminBAuth, workspaceId, created.id, {
+      expectedRevision: rev2.revision,
+      status: 'paused',
+    });
+    const rev4 = await store.updateAutomation(adminBAuth, workspaceId, created.id, {
+      expectedRevision: rev3.revision,
+      status: 'active',
+      scheduledAt: '2026-12-22T02:00:00.000Z',
+    });
+    const occsB = await store.collectScanCandidates('2026-12-22T03:00:00.000Z');
+    const bSlot = occsB.find((o) => o.definitionRevision === rev4.revision);
+    expect(bSlot?.snapshot.actor.responsibleUserId).toBe(userB);
+
+    // Rev 5 -> Rev 6: A pauses and starts at 04:00 -> scan at 05:00 emits expired range + occurrence for A.
+    const rev5 = await store.updateAutomation(memberAuth, workspaceId, created.id, {
+      expectedRevision: rev4.revision,
+      status: 'paused',
+    });
+    const rev6 = await store.updateAutomation(memberAuth, workspaceId, created.id, {
+      expectedRevision: rev5.revision,
+      status: 'active',
+      scheduledAt: '2026-12-22T04:00:00.000Z',
+    });
+    const occsA2 = await store.collectScanCandidates('2026-12-22T05:00:00.000Z');
+    const a2Slot = occsA2.find((o) => o.definitionRevision === rev6.revision);
+    expect(a2Slot?.snapshot.actor.responsibleUserId).toBe(userA);
+
+    // Export and validate portable history: A -> B -> A with both occurrences and expired ranges passes!
+    await shutdownAllCoreStorageClients();
+    const ws = new Database(wsPath);
+    try {
+      const tx = {
+        get: <T>(sql: string, ...params: unknown[]) => ws.prepare(sql).get(...params) as T,
+        all: <T>(sql: string, ...params: unknown[]) => ws.prepare(sql).all(...params) as T[],
+      };
+      const exported = exportRecurringPortableHistory(tx, workspaceId);
+      expect(exported.expiredRanges.length).toBeGreaterThanOrEqual(3);
+      expect(exported.expiredRanges.map((r) => r.snapshot.actor.responsibleUserId)).toContain(
+        userA
+      );
+      expect(exported.expiredRanges.map((r) => r.snapshot.actor.responsibleUserId)).toContain(
+        userB
+      );
+      expect(exported.occurrences.map((o) => o.snapshot.actor.responsibleUserId)).toContain(userA);
+      expect(exported.occurrences.map((o) => o.snapshot.actor.responsibleUserId)).toContain(userB);
+
+      // Negative check: two different starters within the SAME definitionRevision must be refused!
+      const badRange = exported.expiredRanges.find((r) => r.definitionRevision === rev4.revision)!;
+      const forged = {
+        ...exported,
+        expiredRanges: exported.expiredRanges.map((r) =>
+          r.id === badRange.id
+            ? {
+                ...r,
+                snapshot: {
+                  ...r.snapshot,
+                  actor: { ...r.snapshot.actor, responsibleUserId: userA },
+                },
+              }
+            : r
+        ),
+      };
+      expect(() => readRecurringPortableHistory(forged)).toThrow(
+        'Contradictory occurrence lineage.'
+      );
+    } finally {
+      ws.close();
+    }
   });
 });

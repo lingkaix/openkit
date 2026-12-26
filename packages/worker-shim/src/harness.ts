@@ -18,6 +18,8 @@ import {
   type HarnessSessionOpenBody,
   HarnessSessionOpenBodySchema,
   type HarnessSessionSelectorBody,
+  type HarnessSkillSupplyRefusal,
+  HarnessSkillSupplyRefusalSchema,
   type HarnessTurnInterruptBody,
   type HarnessTurnStartBody,
   HarnessTurnStartBodySchema,
@@ -93,6 +95,10 @@ import type {
 const HARNESS_POLL_PATH = '/worker-control/harness/poll';
 const HARNESS_RESULT_PATH = '/worker-control/harness/result';
 const HARNESS_OUTAGE_BUDGET_MS = 300_000;
+/** Upper bound on disposable Turn input cleanup before fencing so final status never hangs. */
+const TURN_INPUT_CLEANUP_MS = LIFECYCLE_DEFAULTS.nativeStopMs;
+/** Upper bound on awaiting a finishing Turn's post-final-status teardown before admitting the next Turn. */
+const TURN_TEARDOWN_WAIT_MS = LIFECYCLE_DEFAULTS.nativeRequestMs;
 /** Minimum resident binding capacity; authored active capacity can require more resident bindings. */
 const HARNESS_MAX_OPEN_SESSIONS = 8;
 /** Fixed non-retained scratch root granted by the compiled Worker policy. */
@@ -135,6 +141,7 @@ interface ActiveTurn {
   nativeTurn?: WorkerResidentTurn;
   readonly abort: AbortController;
   barrierReached: boolean;
+  finalStatusStarted: boolean;
   readonly leaseId: string;
   readonly promise: Promise<void>;
   readonly turnId: string;
@@ -158,6 +165,8 @@ interface HarnessSession {
    * so the binding and its Harness hold their capacity until wider cleanup proves safety.
    */
   activeTurn: ActiveTurn | null;
+  /** Serializes a next Turn waiting for a finishing Turn's post-final-status teardown. */
+  pendingTurnStart: boolean;
   readonly launchId: string;
   readonly bindingId: string;
   readonly hostManagedLogin: boolean;
@@ -269,12 +278,15 @@ class ResidentRuntime {
   private readonly sandboxRoot: string;
   private readonly ownerSignal: AbortSignal | undefined;
   private readonly clock: WorkerClock | undefined;
+  private readonly removeInputSlot: (path: string) => Promise<void>;
   private readonly sessions = new Map<string, HarnessSession>();
 
   /** Starts with an empty Harness handle registry. */
-  public constructor(options: WorkerHarnessOptions, clock?: WorkerClock) {
+  public constructor(options: WorkerHarnessOptions, controls?: ResidentRuntimeControls) {
     this.adapters = options.adapters ?? WORKER_ADAPTERS;
-    this.clock = clock;
+    this.clock = controls?.clock;
+    this.removeInputSlot =
+      controls?.removeInputSlot ?? ((path) => rm(path, { force: true, recursive: true }));
     this.environment = options.environment ?? process.env;
     this.integration = options.integration;
     this.threadRootDirectory = resolve(options.threadRootDirectory ?? '/openkit/threads');
@@ -430,6 +442,7 @@ class ResidentRuntime {
         } catch (error) {
           throw Object.assign(harnessError('dependency_failed'), {
             startupFailure: describeWorkerStartupFailure('workspace_materialization', error),
+            ...skillSupplyOf(error),
           });
         }
         const hostManagedLogin = await raceOpen(() =>
@@ -518,7 +531,7 @@ class ResidentRuntime {
               (error.retainedSessionWork === 'suspended' || error.retainedSessionWork === 'queued')
             )
               Object.assign(refusal, { retainedSessionWork: error.retainedSessionWork });
-            throw Object.assign(refusal, nativeConfigurationOf(error));
+            throw Object.assign(refusal, nativeConfigurationOf(error), skillSupplyOf(error));
           });
         let openCompleted = false;
         closeResident =
@@ -527,6 +540,7 @@ class ResidentRuntime {
         if (admission && !admission.isCurrent()) throw harnessError('stale');
         const session: HarnessSession = {
           activeTurn: null,
+          pendingTurnStart: false,
           launchId: body.launchId,
           bindingId: body.harnessHandleId,
           hostManagedLogin,
@@ -642,13 +656,36 @@ class ResidentRuntime {
   /** Starts one Turn on the resident binding and answers once the runtime accepted it. */
   public async startTurn(body: HarnessTurnStartBody, admission?: ShimTurnAdmission) {
     const session = this.requireSession(body);
+    const finishing = session.activeTurn;
+    if (
+      finishing?.finalStatusStarted &&
+      !session.failed &&
+      !session.closing &&
+      !session.pendingTurnStart
+    ) {
+      session.pendingTurnStart = true;
+      const clock = this.clock ?? SYSTEM_WORKER_CLOCK;
+      const timerAbort = new AbortController();
+      try {
+        await Promise.race([
+          finishing.promise,
+          clock.sleep(TURN_TEARDOWN_WAIT_MS, timerAbort.signal),
+        ]);
+      } finally {
+        timerAbort.abort();
+        session.pendingTurnStart = false;
+      }
+      if (this.sessions.get(session.bindingId) !== session) {
+        throw harnessError('missing');
+      }
+    }
     if (session.failed || session.closing || (session.turnsStarted > 0 && !session.established)) {
       // A binding whose first Turn did not complete, whose host ended, whose native settlement is
       // unknown, or that is closing takes no Turn.
       throw harnessError('conflict');
     }
     if (this.draining) throw harnessError('busy', 'harness.draining');
-    if (session.activeTurn || session.cleanupState !== 'clean')
+    if (session.activeTurn || session.pendingTurnStart || session.cleanupState !== 'clean')
       throw harnessError('busy', 'harnessHandle.activeTurn');
     if (this.activeTurnCount() >= this.maxActiveTurns)
       throw harnessError('busy', 'harness.activeTurns');
@@ -680,6 +717,11 @@ class ResidentRuntime {
       markStarted = resolveStarted;
     });
     let startupFailure: WorkerStartupFailure | undefined;
+    let cleanupPromise: Promise<void> | undefined;
+    const cleanInputsOnce = () => {
+      cleanupPromise ??= this.cleanTurnInputs(session);
+      return cleanupPromise;
+    };
     // Reserve activeTurn in this synchronous entry before preparation can yield to another start.
     const run = (async () => {
       const created = await mkdir(dirname(captureDirectory), { mode: 0o700, recursive: true });
@@ -751,6 +793,12 @@ class ResidentRuntime {
             session.cleanupState = 'pending';
           }
         },
+        beforeFinalStatus: cleanInputsOnce,
+        onFinalStatusStarting: () => {
+          if (session.activeTurn?.turnId === body.turnId) {
+            session.activeTurn.finalStatusStarted = true;
+          }
+        },
         ...(admission && {
           beforeNativeInput: (input: string) => {
             admission.beforeNativeInput(input);
@@ -788,14 +836,14 @@ class ResidentRuntime {
     const promise = run.then(
       async (turn) => {
         if (turn.status === 'completed') session.established = true;
-        await this.cleanTurnInputs(session);
+        await cleanInputsOnce();
       },
       async (error: unknown) => {
         if (isNativeSettlementUnknown(error) || error instanceof TurnRouteCleanupError) {
           // Fence before disposable input cleanup can overwrite either missing proof.
           this.fenceSession(session);
         } else {
-          await this.cleanTurnInputs(session);
+          await cleanInputsOnce();
         }
         throw error;
       }
@@ -817,6 +865,7 @@ class ResidentRuntime {
       turnSequence: body.turnSequence,
       abort,
       barrierReached: false,
+      finalStatusStarted: false,
       leaseId: body.leaseId,
       promise: settled,
       turnId: body.turnId,
@@ -834,6 +883,7 @@ class ResidentRuntime {
             cause: error,
             startupFailure,
             ...nativeConfigurationOf(error),
+            ...skillSupplyOf(error),
           });
         }
       ),
@@ -1068,18 +1118,33 @@ class ResidentRuntime {
     this.draining = true;
   }
 
-  /** Removes disposable Turn input slots; unproved removal fences admission and retains occupancy. */
+  /** Removes disposable Turn input slots within a bound; unproved removal fences admission and retains occupancy. */
   private async cleanTurnInputs(session: HarnessSession): Promise<void> {
     session.cleanupState = 'pending';
+    const clock = this.clock ?? SYSTEM_WORKER_CLOCK;
+    const timerAbort = new AbortController();
+    let timedOut = false;
     try {
       const inputRoot = this.mapSandboxPath(workerSessionInputPaths(session.launchId).root);
-      await Promise.all(
+      const removeSlots = Promise.all(
         ['config', 'context', 'supply'].map((slot) =>
-          rm(resolve(inputRoot, slot), { force: true, recursive: true })
+          this.removeInputSlot(resolve(inputRoot, slot))
         )
       );
-      session.cleanupState = 'clean';
+      removeSlots.catch(() => undefined);
+      await Promise.race([
+        removeSlots,
+        clock.sleep(TURN_INPUT_CLEANUP_MS, timerAbort.signal).then(() => {
+          timedOut = true;
+          throw new Error('Turn input cleanup timed out.');
+        }),
+      ]);
+      timerAbort.abort();
+      if (!timedOut && session.cleanupState === 'pending') {
+        session.cleanupState = 'clean';
+      }
     } catch {
+      timerAbort.abort();
       this.fenceSession(session);
     }
   }
@@ -1164,18 +1229,53 @@ class ResidentRuntime {
   }
 }
 
-let injectedHarnessClock: WorkerClock | undefined;
+/** Package-internal test controls for clock and Turn input slot removal. */
+export interface ResidentRuntimeControls {
+  readonly clock?: WorkerClock | undefined;
+  readonly removeInputSlot?: ((path: string) => Promise<void>) | undefined;
+}
+
+let injectedRuntimeControls: ResidentRuntimeControls | undefined;
 
 /** Package-internal factory that binds a WorkerHarness to an explicit WorkerClock. */
 export function createWorkerHarnessWithClock(
   options: WorkerHarnessOptions,
   clock: WorkerClock
 ): WorkerHarness {
-  injectedHarnessClock = clock;
+  return createWorkerHarnessWithControls(options, { clock });
+}
+
+/** Package-internal factory that binds a WorkerHarness to explicit runtime controls. */
+export function createWorkerHarnessWithControls(
+  options: WorkerHarnessOptions,
+  controls: ResidentRuntimeControls
+): WorkerHarness {
+  injectedRuntimeControls = controls;
   try {
     return new WorkerHarness(options);
   } finally {
-    injectedHarnessClock = undefined;
+    injectedRuntimeControls = undefined;
+  }
+}
+
+/** Package-internal factory that binds a WorkerShim to explicit runtime controls. */
+export function createWorkerShimWithControls(
+  options: WorkerHarnessOptions,
+  incarnationId: string,
+  readStart: (workerId: string) =>
+    | {
+        readonly worker: WorkerShimStart;
+        readonly body: HarnessSessionOpenBody;
+      }
+    | undefined,
+  workMaterial: ShimWorkMaterial | undefined,
+  controls: ResidentRuntimeControls
+): WorkerShim {
+  injectedRuntimeControls = controls;
+  try {
+    return new WorkerShim(options, incarnationId, readStart, workMaterial);
+  } finally {
+    injectedRuntimeControls = undefined;
   }
 }
 
@@ -1185,9 +1285,9 @@ export class WorkerHarness {
 
   /** Creates a Harness with one adapter-scoped resident runtime. */
   public constructor(options: WorkerHarnessOptions) {
-    const clock = injectedHarnessClock;
-    injectedHarnessClock = undefined;
-    this.runtime = new ResidentRuntime(options, clock);
+    const controls = injectedRuntimeControls;
+    injectedRuntimeControls = undefined;
+    this.runtime = new ResidentRuntime(options, controls);
   }
 
   /**
@@ -1249,6 +1349,7 @@ export class WorkerHarness {
           : {}),
         ...(startupFailure ? { startupFailure } : {}),
         ...nativeConfigurationOf(error),
+        ...skillSupplyOf(error),
       });
     }
   }
@@ -1261,6 +1362,15 @@ function nativeConfigurationOf(error: unknown): {
   if (!isRecord(error)) return {};
   const { data } = HarnessNativeConfigurationRefusalSchema.safeParse(error.nativeConfiguration);
   return data ? { nativeConfiguration: data } : {};
+}
+
+/** Reads which supplied Skill could not be placed or loaded, and nothing else of its error. */
+function skillSupplyOf(error: unknown): {
+  skillSupply?: HarnessSkillSupplyRefusal;
+} {
+  if (!isRecord(error)) return {};
+  const { data } = HarnessSkillSupplyRefusalSchema.safeParse(error.skillSupply);
+  return data ? { skillSupply: data } : {};
 }
 
 /** Retains the original start while child observations and local cleanup advance independently. */
@@ -1353,6 +1463,8 @@ export class WorkerShim implements WorkerShimPort {
   private generation = -1;
   private revision = -1;
 
+  private readonly runtimeControls: ResidentRuntimeControls | undefined;
+
   /** Binds one shim instance to its incarnation and the embedding owner's admitted placement. */
   public constructor(
     private readonly options: WorkerHarnessOptions,
@@ -1364,7 +1476,10 @@ export class WorkerShim implements WorkerShimPort {
         }
       | undefined,
     private readonly workMaterial?: ShimWorkMaterial
-  ) {}
+  ) {
+    this.runtimeControls = injectedRuntimeControls;
+    injectedRuntimeControls = undefined;
+  }
 
   /** Reserves the Worker and its local work slot before asynchronous setup can enter. */
   public async start(worker: WorkerShimStart): Promise<WorkerShimDisposition> {
@@ -1398,7 +1513,7 @@ export class WorkerShim implements WorkerShimPort {
     const entry: WorkerLifetime = {
       start: { ...worker, resume: body.resume },
       stopScope: adapter.stop ?? { kind: 'best-effort' },
-      runtime: new ResidentRuntime(this.options),
+      runtime: new ResidentRuntime(this.options, this.runtimeControls),
       selector: {
         launchId: body.launchId,
         harnessHandleId: body.harnessHandleId,
@@ -1860,6 +1975,13 @@ export async function runWorkerHarness(
         owner.busy = false;
         wakePoll();
       } catch (error) {
+        if (error instanceof HarnessResultRecordOutageError) {
+          // Core did not record this Harness's result before its outage budget expired.
+          // Hold only this Harness under recovery without advancing or re-running it, so
+          // sibling Harnesses continue over the shared Integration.
+          holdHarness(owner);
+          return;
+        }
         owner.busy = false;
         if (!options.signal?.aborted) failLoop(error);
       }
@@ -1956,6 +2078,22 @@ export async function runWorkerHarness(
 }
 
 /**
+ * Signals that a single Harness's `/result` submission exhausted its outage budget while Core
+ * kept answering HTTP 503 (result not yet recorded) rather than failing the shared Integration.
+ */
+class HarnessResultRecordOutageError extends Error {
+  constructor(cause: unknown) {
+    super(
+      cause instanceof Error
+        ? cause.message
+        : 'Harness result was not recorded before the outage budget expired.',
+      { cause }
+    );
+    this.name = 'HarnessResultRecordOutageError';
+  }
+}
+
+/**
  * Sends one immutable private request and retries exactly that request, on a transport failure or
  * a retryable HTTP status, under the bounded monotonic outage budget. Other statuses return to
  * the caller for disposition. A retry resends the original bytes without re-executing the command.
@@ -1968,10 +2106,18 @@ async function requestWithOutageBudget(
 ) {
   const deadline = new LifecycleDeadline(HARNESS_OUTAGE_BUDGET_MS);
   let failure: unknown = new Error('Harness request outage budget expired.');
+  let sawResultRecord503 = false;
+  let gotNonRetryableHeaders = false;
+  const throwOutageExhausted = (): never => {
+    if (path === HARNESS_RESULT_PATH && sawResultRecord503 && !gotNonRetryableHeaders) {
+      throw new HarnessResultRecordOutageError(failure);
+    }
+    throw failure;
+  };
   for (;;) {
     signal?.throwIfAborted();
     const remaining = deadline.remainingMs();
-    if (remaining <= 0) throw failure;
+    if (remaining <= 0) throwOutageExhausted();
     const timeout = new AbortController();
     // A committed command may still be awaiting headers. Keep its carriage alive, but never
     // renew the enclosing allowance across headers, body collection or immutable retries.
@@ -1980,6 +2126,7 @@ async function requestWithOutageBudget(
       remaining
     );
     const requestSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+    gotNonRetryableHeaders = false;
     try {
       const response = await integration.harnessControlFetch(path, {
         body,
@@ -1989,6 +2136,11 @@ async function requestWithOutageBudget(
       });
       // Collection may resolve despite an abort. Do not inspect an abandoned body.
       requestSignal.throwIfAborted();
+      if (!isRetryableHttpStatus(response.status)) {
+        gotNonRetryableHeaders = true;
+      } else {
+        sawResultRecord503 = response.status === 503;
+      }
       const text = await response.text();
       requestSignal.throwIfAborted();
       if (!isRetryableHttpStatus(response.status)) {
@@ -1997,13 +2149,16 @@ async function requestWithOutageBudget(
       failure = new Error(`Harness request failed with retryable HTTP ${response.status}.`);
     } catch (error) {
       signal?.throwIfAborted();
+      if (!timeout.signal.aborted) {
+        sawResultRecord503 = false;
+      }
       failure = error;
     } finally {
       clearTimeout(timer);
     }
     const retryRemaining = deadline.remainingMs(LIFECYCLE_DEFAULTS.harnessPollMinimumMs);
     if (retryRemaining <= 0) {
-      throw failure;
+      throwOutageExhausted();
     }
     await delay(retryRemaining, undefined, { signal });
   }

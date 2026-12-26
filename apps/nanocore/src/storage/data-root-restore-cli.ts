@@ -7,7 +7,12 @@ import {
   dataRootLockPath,
   releaseReplacedDataRootLock,
 } from '../bootstrap/lock.js';
-import { assertDataRootRestoreRecoveryClear, restoreDataRootBackup } from './data-root-restore.js';
+import {
+  assertDataRootRestoreRecoveryClear,
+  hasExistingDataRootContent,
+  type ReplacedDataRootInfo,
+  restoreDataRootBackup,
+} from './data-root-restore.js';
 
 /** Parsed arguments for the stopped-server data-root restore CLI. */
 export interface DataRootRestoreCliArgs {
@@ -23,14 +28,20 @@ export interface DataRootRestoreCliArgs {
 export interface DataRootRestoreCliSummary {
   /** Backup id from the verified backup manifest. */
   backupId: string;
+  /** Backup timestamp from the verified manifest (when the backup completed). */
+  backupCreatedAt: string;
   /** Backup capture mode from the verified manifest. */
   backupMode: 'cold' | 'hot';
   /** Backup consistency from the verified manifest. */
   consistency: 'clean' | 'crash-consistent';
   /** Inventory files verified before restore. */
   checkedFiles: string[];
+  /** Plain-language notice explaining that forgets and masks made after this backup were lost. */
+  notice: string;
   /** True after the target data root replacement completed. */
   restored: true;
+  /** Kept copy of the replaced Data Root when one existed; null when restoring onto an empty target. */
+  replacedDataRoot: ReplacedDataRootInfo | null;
 }
 
 /** Parses stopped-server data-root restore CLI arguments. */
@@ -50,6 +61,7 @@ export async function runDataRootRestoreCli(
 ): Promise<DataRootRestoreCliSummary> {
   const args = parseDataRootRestoreArgs(argv);
   assertDataRootRestoreRecoveryClear(args.dataRoot);
+  const replaceExistingTarget = hasExistingDataRootContent(args.dataRoot);
   const lockPath = dataRootLockPath(args.dataRoot);
   ensureCanonicalDirectory(dirname(lockPath), 0o777, 'retry-creation');
   let lock: ReturnType<typeof acquireDataRootLock>;
@@ -65,13 +77,21 @@ export async function runDataRootRestoreCli(
   }
 
   try {
-    const restored = await restoreDataRootBackup({ ...args, targetLock: lock });
+    const restored = await restoreDataRootBackup({
+      ...args,
+      targetLock: lock,
+      replaceExistingTarget,
+    });
+    const backupCreatedAt = restored.manifest.backupCompletedAt ?? restored.manifest.createdAt;
     const summary: DataRootRestoreCliSummary = {
       backupId: restored.manifest.id,
+      backupCreatedAt,
       backupMode: restored.manifest.backupMode,
       consistency: restored.manifest.consistency,
       checkedFiles: restored.checkedFiles,
+      notice: `Restored backup from ${backupCreatedAt}. Every forget and mask made after this backup was lost and must be made again.`,
       restored: true,
+      replacedDataRoot: restored.replacedDataRoot,
     };
 
     write(`${JSON.stringify(summary, null, 2)}\n`);

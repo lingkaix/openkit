@@ -34,7 +34,7 @@ const processStamp = z.object({
 // The public owner now carries the nullable stored witness. No local wire extension or old-response fallback is needed.
 const StoredRuntimeTargetSchema = NanoHostRuntimeTargetStatusResponseSchema.strip();
 // P02's accepted Live Operator Inspection owner (08b252dc) defines this wire shape.
-// The effective-unit digest is opaque here; P02 owns its 40-property normalization.
+// The effective-unit digest is opaque here; P02 owns its 41-property normalization.
 const inspectionSchema = z.object({
   nonce: digest,
   outcome: z.literal('observed'),

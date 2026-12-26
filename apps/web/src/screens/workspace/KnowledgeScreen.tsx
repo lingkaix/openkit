@@ -1,4 +1,4 @@
-import { createRequestId } from '@openkit/core-client';
+import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { KnowledgeBrowser } from '@openkit/knowledge-ui';
 import { type QueryClient, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
@@ -29,6 +29,7 @@ import {
   type CheckKnowledgeHealthCommand,
   type CreateKnowledgeCommand,
   type DeleteKnowledgeCommand,
+  isWorkspaceKnowledgeProposalSource,
   type KnowledgeNotebookPage,
   type KnowledgeProposalDecisionInput,
   type KnowledgeStoreProjection,
@@ -59,10 +60,12 @@ import {
   useSubmitKnowledgeProposalDecision,
   useSuggestKnowledgeRepairs,
   useUpdateKnowledge,
+  useWorkspaceNotebookMasks,
   withoutDeniedReadData,
   workspaceKeys,
   workspaceKnowledgePageScopeId,
 } from './data';
+import { KnowledgeMasksPanel, MaskKnowledgePageModal } from './KnowledgeMasksPanel';
 import { KnowledgeProposalReview } from './KnowledgeProposalRow';
 import { useOpenKitKnowledgeClient } from './knowledge-client';
 import {
@@ -239,7 +242,10 @@ export function KnowledgeScreen() {
   const update = useUpdateKnowledge();
   const remove = useDeleteKnowledge();
   const attention = withoutDeniedReadData(useHumanAttention(workspaceId));
+  const masks = withoutDeniedReadData(useWorkspaceNotebookMasks(workspaceId));
   const proposalDecision = useSubmitKnowledgeProposalDecision();
+  const [maskingPageId, setMaskingPageId] = useWorkspaceScoped<string | null>(workspaceId, null);
+  const [maskedNotice, setMaskedNotice] = useWorkspaceScoped<string | null>(workspaceId, null);
   const { checking, failed } = useConnection();
   const queryClient = useQueryClient();
   const [addDraft, setAddDraft, clearAddDraft] = useWorkspaceScoped(workspaceId, EMPTY_ADD_DRAFT);
@@ -447,7 +453,16 @@ export function KnowledgeScreen() {
   );
 
   const pages = knowledge.data?.pages ?? [];
-  const knowledgeProposals = attention.data?.filter((row) => row.source.type === 'knowledge') ?? [];
+  const livePageIds = new Set(pages.map((page) => page.id));
+  const masksForbidden =
+    masks.isError && masks.error instanceof ApiCallError && masks.error.status === 403;
+  const knowledgeProposals = workspaceId
+    ? (attention.data?.filter(
+        (row) =>
+          row.source.type === 'knowledge' &&
+          isWorkspaceKnowledgeProposalSource(row.source, workspaceId)
+      ) ?? [])
+    : [];
 
   const [recorded, setRecorded] = useState<KnowledgeProposalDecisionInput | null>(null);
   const receipt = useRef<HTMLParagraphElement>(null);
@@ -616,7 +631,7 @@ export function KnowledgeScreen() {
                       <p className="mt-1 text-xs text-fg-muted">
                         State: {display.state ?? 'unstated'}
                       </p>
-                      <div className="flex shrink-0 gap-2">
+                      <div className="flex flex-wrap gap-2">
                         <ActionButton
                           ref={(node) => {
                             if (node) editButtonRefs.current.set(page.id, node);
@@ -686,6 +701,20 @@ export function KnowledgeScreen() {
                         >
                           Details
                         </ActionButton>
+                        {masks.isSuccess ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            aria-label={`Mask ${display.title}`}
+                            isDisabled={entryWriteBlocked}
+                            onPress={() => {
+                              setMaskedNotice(null);
+                              setMaskingPageId(page.id);
+                            }}
+                          >
+                            Mask
+                          </Button>
+                        ) : null}
                       </div>
                       {detailsOpen ? (
                         <div>
@@ -755,6 +784,52 @@ export function KnowledgeScreen() {
             />
           </section>
         )}
+
+        {maskedNotice ? (
+          <p role="status" className="text-sm text-fg">
+            {maskedNotice}
+          </p>
+        ) : null}
+
+        {masks.isError && !masksForbidden ? (
+          <fieldset disabled={connectionBlocked || masks.isFetching} className="contents">
+            <InlineAlert
+              message="Couldn't load masked pages."
+              onRetry={() => void masks.refetch()}
+            />
+          </fieldset>
+        ) : null}
+
+        {masks.isSuccess && workspaceId ? (
+          <KnowledgeMasksPanel
+            key={workspaceId}
+            workspaceId={workspaceId}
+            notebookRevision={knowledge.data?.notebookRevision ?? null}
+            masks={masks.data.masks}
+            livePageIds={livePageIds}
+            blocked={entryWriteBlocked}
+          />
+        ) : null}
+
+        <MaskKnowledgePageModal
+          key={`${workspaceId ?? ''}:${maskingPageId ?? ''}`}
+          workspaceId={workspaceId}
+          page={pages.find((candidate) => candidate.id === maskingPageId) ?? null}
+          pageTitle={(() => {
+            const target = pages.find((candidate) => candidate.id === maskingPageId);
+            return target ? readKnowledgePageDisplay(target.path, target.content).title : '';
+          })()}
+          baseRevision={knowledge.data?.notebookRevision ?? null}
+          blocked={entryWriteBlocked}
+          isOpen={Boolean(maskingPageId)}
+          onOpenChange={(open) => {
+            if (!open) setMaskingPageId(null);
+          }}
+          onMasked={(pageId) => {
+            setMaskingPageId(null);
+            setMaskedNotice(`Masked ${pageId}.`);
+          }}
+        />
 
         <div className="flex flex-col gap-2">
           <DisclosureButton

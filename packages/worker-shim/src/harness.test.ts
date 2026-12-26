@@ -39,6 +39,7 @@ import { fileURLToPath } from 'node:url';
 import {
   type AgentEnvironmentCredentialDeclaration,
   AgentEnvironmentPackageSchema,
+  hashOpenKitTreeEntries,
 } from '@openkit/config-schema';
 import { allocateEntityId, isRecord } from '@openkit/protocol';
 
@@ -74,6 +75,9 @@ import * as controlClient from './control-client.js';
 import { WorkerControlClient, type WorkerControlFetch } from './control-client.js';
 import {
   createWorkerHarnessWithClock,
+  createWorkerHarnessWithControls,
+  createWorkerShimWithControls,
+  type ResidentRuntimeControls,
   runWorkerHarness,
   WorkerHarness,
   WorkerShim,
@@ -483,6 +487,7 @@ function harnessFixture(
   options: {
     adapter?: ReturnType<typeof fakeAdapter>;
     clock?: WorkerClock;
+    removeInputSlot?: ResidentRuntimeControls['removeInputSlot'];
     /** Declares generated outputs for the output materialization regression. */
     outputSlot?: boolean;
     adapterId?: string;
@@ -509,8 +514,14 @@ function harnessFixture(
     rootDirectory: privateRoot,
     sandboxRoot,
   };
-  const harness = options.clock
-    ? createWorkerHarnessWithClock(harnessOptions, options.clock)
+  const runtimeControls: ResidentRuntimeControls | undefined =
+    options.clock || options.removeInputSlot
+      ? { clock: options.clock, removeInputSlot: options.removeInputSlot }
+      : undefined;
+  const harness = runtimeControls
+    ? options.removeInputSlot
+      ? createWorkerHarnessWithControls(harnessOptions, runtimeControls)
+      : createWorkerHarnessWithClock(harnessOptions, options.clock!)
     : new WorkerHarness(harnessOptions);
   let sequence = 0;
   const send = (operation: string, body: Readonly<Record<string, unknown>>) =>
@@ -574,6 +585,7 @@ function harnessFixture(
       runtimeEnvNames?: readonly string[];
       nativeLogMaxBytes?: number;
       mcpIds?: readonly string[];
+      skills?: unknown;
       threadId?: string;
     } = {}
   ) => {
@@ -680,7 +692,10 @@ function harnessFixture(
             : {}),
         },
         snapshotId: `package-${turnId}`,
-        supply: { mcpServers: (extra.mcpIds ?? ['echo']).map((id) => ({ id })) },
+        supply: {
+          mcpServers: (extra.mcpIds ?? ['echo']).map((id) => ({ id })),
+          ...(extra.skills === undefined ? {} : { skills: extra.skills }),
+        },
       })
     );
   };
@@ -743,6 +758,7 @@ function harnessFixture(
     privateRoot,
     referencePath,
     root,
+    runtimeControls,
     sandboxRoot,
     selector,
     send,
@@ -776,15 +792,26 @@ function workerLifetimeFixture(fixture = harnessFixture(), incarnationId = 'fixt
     sandboxIncarnationId: incarnationId,
     connectionGeneration: 1,
   };
-  const shim = new WorkerShim(
-    fixture.harnessOptions,
-    incarnationId,
-    (workerId) => authorizations.get(workerId),
-    {
-      input: (id) => inputs.get(id),
-      steer: (id) => steers.get(id),
-    }
-  );
+  const shim = fixture.runtimeControls
+    ? createWorkerShimWithControls(
+        fixture.harnessOptions,
+        incarnationId,
+        (workerId) => authorizations.get(workerId),
+        {
+          input: (id) => inputs.get(id),
+          steer: (id) => steers.get(id),
+        },
+        fixture.runtimeControls
+      )
+    : new WorkerShim(
+        fixture.harnessOptions,
+        incarnationId,
+        (workerId) => authorizations.get(workerId),
+        {
+          input: (id) => inputs.get(id),
+          steer: (id) => steers.get(id),
+        }
+      );
   let revision = 0;
   const pollWork = async (
     work: Partial<Omit<WorkerShimDesiredSet, 'session' | 'revision'>>,
@@ -966,8 +993,7 @@ describe('Worker Shim keyed work', () => {
       native.finish();
       await vi.waitFor(() => expect(f.integration.finalStatuses).toHaveLength(1));
     }
-    await vi.waitFor(() => expect(existsSync(f.packagePath(worker.launchId))).toBe(false));
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(existsSync(f.packagePath(worker.launchId))).toBe(false);
     const next = f.admitInput(worker, 'first-ack-next-input');
     expect(await f.shim.keyedTurnInput(next)).toBe('accepted');
     expect(contacts).toHaveBeenCalledTimes(2);
@@ -3599,6 +3625,212 @@ describe('Worker Harness loop', () => {
       expect(polls.at(-1)).toEqual([{ harnessInstanceId: 'harness-b', nextSequence: 2 }]);
     }
   );
+
+  it('holds only the affected Harness when its result retries spend the 503 outage budget, never re-runs the command, and lets a sibling continue', async () => {
+    const controller = new AbortController();
+    const cmdA = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-a' };
+    const replayA = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-a' };
+    const b0 = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-b' };
+    const b1 = {
+      ...command('session.inspect', 1, {
+        launchId: 'launch_00000000-0000-75b0-a387-3019b80ed6d1',
+        harnessHandleId: 'hnd-b1',
+      }),
+      harnessInstanceId: 'harness-b',
+    };
+    const realNow = performance.now.bind(performance);
+    let timeOffset = 0;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => realNow() + timeOffset);
+    const handleSpy = vi.spyOn(WorkerHarness.prototype, 'handle');
+    const results: HarnessResultEnvelope[] = [];
+    const polls: Array<Array<{ harnessInstanceId: string; nextSequence: number; busy?: boolean }>> =
+      [];
+    let aResultAttempts = 0;
+    let aHeldObserved = false;
+    let b0Settled = false;
+    let b1Settled = false;
+    const queue = [cmdA, replayA, b0, b1];
+    loopFixture.client = {
+      close: async () => undefined,
+      ready: Promise.resolve(),
+      harnessControlFetch: async (path: string, init: { body: string }) => {
+        if (path.endsWith('/result')) {
+          const posted = JSON.parse(init.body) as HarnessResultEnvelope;
+          results.push(posted);
+          if (posted.harnessInstanceId === 'harness-a') {
+            aResultAttempts += 1;
+            // Advance monotonic time across two 503 attempts so A's 300 s outage budget expires.
+            timeOffset += 150_000;
+            return { ok: false, status: 503, text: async () => '' };
+          }
+          if (posted.harnessInstanceId === 'harness-b' && posted.sequence === 0) b0Settled = true;
+          if (posted.harnessInstanceId === 'harness-b' && posted.sequence === 1) b1Settled = true;
+          return { ok: true, status: 204, text: async () => '' };
+        }
+        const harnesses = JSON.parse(init.body).harnesses as Array<{
+          harnessInstanceId: string;
+          nextSequence: number;
+          busy?: boolean;
+        }>;
+        polls.push(harnesses);
+        if (queue[0] === cmdA) {
+          return { ok: true, status: 200, text: async () => JSON.stringify(queue.shift()) };
+        }
+        if (aResultAttempts < 2) {
+          return { ok: true, status: 204, text: async () => '' };
+        }
+        if (!aHeldObserved) {
+          if (harnesses.some((entry) => entry.harnessInstanceId === 'harness-a')) {
+            return { ok: true, status: 204, text: async () => '' };
+          }
+          aHeldObserved = true;
+        }
+        if (queue[0] === replayA) {
+          return { ok: true, status: 200, text: async () => JSON.stringify(queue.shift()) };
+        }
+        if (queue[0] === b0) {
+          return { ok: true, status: 200, text: async () => JSON.stringify(queue.shift()) };
+        }
+        if (!b0Settled) {
+          return { ok: true, status: 204, text: async () => '' };
+        }
+        if (queue[0] === b1) {
+          return { ok: true, status: 200, text: async () => JSON.stringify(queue.shift()) };
+        }
+        if (b1Settled && harnesses.every((entry) => !entry.busy)) {
+          controller.abort(new Error('fixture-complete'));
+        }
+        return { ok: true, status: 204, text: async () => '' };
+      },
+    } as unknown as SandboxIntegrationClient;
+
+    let handledCalls: Array<[string, number]> = [];
+    try {
+      await expect(
+        runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT, signal: controller.signal })
+      ).rejects.toThrow('fixture-complete');
+      handledCalls = handleSpy.mock.calls.map(([cmd]) => [cmd.harnessInstanceId, cmd.sequence]);
+    } finally {
+      handleSpy.mockRestore();
+      nowSpy.mockRestore();
+    }
+    expect(aResultAttempts).toBeGreaterThanOrEqual(2);
+    expect(handledCalls).toEqual([
+      ['harness-a', 0],
+      ['harness-b', 0],
+      ['harness-b', 1],
+    ]);
+    expect(results.filter((entry) => entry.harnessInstanceId === 'harness-b')).toEqual([
+      {
+        body: { activeTurns: 0, openSessions: 0, state: 'draining' },
+        disposition: 'succeeded',
+        harnessInstanceId: 'harness-b',
+        operationId: b0.operationId,
+        schemaVersion: 2,
+        sequence: 0,
+      },
+      {
+        body: { reasonCode: 'missing' },
+        disposition: 'refused',
+        harnessInstanceId: 'harness-b',
+        operationId: b1.operationId,
+        schemaVersion: 2,
+        sequence: 1,
+      },
+    ]);
+    expect(polls.at(-1)).toEqual([{ harnessInstanceId: 'harness-b', nextSequence: 2 }]);
+  });
+
+  it('holds only the affected Harness when a retry after 503 times out awaiting headers, while repeated 502 on result still ends the shared loop', async () => {
+    const controller = new AbortController();
+    const cmdA = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-a' };
+    const b0 = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-b' };
+    const realNow = performance.now.bind(performance);
+    let timeOffset = 0;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => realNow() + timeOffset);
+    let aAttempts = 0;
+    let bSettled = false;
+    const queue = [cmdA, b0];
+    loopFixture.client = {
+      close: async () => undefined,
+      ready: Promise.resolve(),
+      harnessControlFetch: async (path: string, init: { body: string; signal?: AbortSignal }) => {
+        if (path.endsWith('/result')) {
+          const posted = JSON.parse(init.body) as HarnessResultEnvelope;
+          if (posted.harnessInstanceId === 'harness-a') {
+            aAttempts += 1;
+            if (aAttempts === 1) {
+              // First attempt gets 503 and leaves 30 ms on the 300 s budget so the retry timer fires.
+              timeOffset += 299_720;
+              return { ok: false, status: 503, text: async () => '' };
+            }
+            // Final retry stalls awaiting headers until the enclosing outage timer aborts it.
+            await new Promise<void>((_, reject) => {
+              const onAbort = () => reject(init.signal?.reason ?? new Error('aborted'));
+              if (init.signal?.aborted) onAbort();
+              else init.signal?.addEventListener('abort', onAbort, { once: true });
+            });
+          }
+          bSettled = true;
+          return { ok: true, status: 204, text: async () => '' };
+        }
+        const harnesses = JSON.parse(init.body).harnesses as Array<{
+          harnessInstanceId: string;
+          nextSequence: number;
+          busy?: boolean;
+        }>;
+        if (queue[0] === cmdA) {
+          return { ok: true, status: 200, text: async () => JSON.stringify(queue.shift()) };
+        }
+        if (aAttempts < 2 || harnesses.some((entry) => entry.harnessInstanceId === 'harness-a')) {
+          return { ok: true, status: 204, text: async () => '' };
+        }
+        if (queue[0] === b0) {
+          return { ok: true, status: 200, text: async () => JSON.stringify(queue.shift()) };
+        }
+        if (bSettled && harnesses.every((entry) => !entry.busy)) {
+          controller.abort(new Error('fixture-complete'));
+        }
+        return { ok: true, status: 204, text: async () => '' };
+      },
+    } as unknown as SandboxIntegrationClient;
+    try {
+      await expect(
+        runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT, signal: controller.signal })
+      ).rejects.toThrow('fixture-complete');
+    } finally {
+      nowSpy.mockRestore();
+    }
+    expect(aAttempts).toBe(2);
+    expect(bSettled).toBe(true);
+
+    // Control: repeated 502 on /result is a shared channel failure and still ends the whole loop.
+    let offset502 = 0;
+    const nowSpy502 = vi.spyOn(performance, 'now').mockImplementation(() => realNow() + offset502);
+    let dispatched502 = false;
+    loopFixture.client = {
+      close: async () => undefined,
+      ready: Promise.resolve(),
+      harnessControlFetch: async (path: string) => {
+        if (path.endsWith('/result')) {
+          offset502 += 150_000;
+          return { ok: false, status: 502, text: async () => '' };
+        }
+        if (!dispatched502) {
+          dispatched502 = true;
+          return { ok: true, status: 200, text: async () => JSON.stringify(cmdA) };
+        }
+        return { ok: true, status: 204, text: async () => '' };
+      },
+    } as unknown as SandboxIntegrationClient;
+    try {
+      await expect(runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT })).rejects.toThrow(
+        /retryable HTTP 502/u
+      );
+    } finally {
+      nowSpy502.mockRestore();
+    }
+  });
 
   it('still ends the shared loop on a whole-Sandbox 401 refusal of a Harness result', async () => {
     const cmdA = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-a' };
@@ -6883,6 +7115,157 @@ describe('Worker Harness resident AgentSessions', () => {
     60_000
   );
 
+  it('refuses damaged or unsupported Skill supply and names the Skill before native work', async () => {
+    const f = harnessFixture();
+    const badLaunch = 'launch_00000000-0000-75b0-a387-3019b80ed701';
+    f.writePackage(badLaunch, 'initial', {
+      skills: [
+        {
+          id: 'house-rules',
+          materialization: { kind: 'remote-url', targetPath: 'https://example.invalid/skill' },
+        },
+      ],
+    });
+    const unsupported = await f.open(badLaunch);
+    expect(unsupported).toMatchObject({
+      disposition: 'refused',
+      body: {
+        reasonCode: 'dependency_failed',
+        skillSupply: { entry: 'house-rules', problem: 'unsupported_entry' },
+      },
+    });
+    expect(f.fake.residents).toHaveLength(0);
+
+    const loadFailLaunch = 'launch_00000000-0000-75b0-a387-3019b80ed702';
+    const turnId = 'tu_00000000-0000-7e49-8268-e35715b55702';
+    const skillDir = join(f.sandboxRoot, 'sessions', loadFailLaunch, 'supply', 'inputs', 'bad-pi');
+    mkdirSync(skillDir, { recursive: true });
+    const markdown = Buffer.from('---\nname: bad-pi\n---\nMissing description.\n');
+    writeFileSync(join(skillDir, 'SKILL.md'), markdown, { mode: 0o600 });
+    const digest = hashOpenKitTreeEntries([{ path: 'SKILL.md', kind: 1, content: markdown }]);
+    const skillEntry = {
+      id: 'bad-pi',
+      digestFormat: 'openkit-tree-v1',
+      integrity: { sha256: digest },
+      materialization: { kind: 'filesystem-copy', targetPath: skillDir },
+    };
+    f.writePackage(loadFailLaunch, turnId, { skills: [skillEntry] });
+    expect(await f.open(loadFailLaunch)).toMatchObject({ disposition: 'succeeded' });
+    f.fake.script.push({
+      kind: 'reject',
+      error: Object.assign(new Error('Pi host could not load Skill bad-pi.'), {
+        skillSupply: { entry: 'bad-pi', problem: 'runtime_load_failed' },
+      }),
+    });
+    const refusedTurn = await f.send('turn.start', f.startBody(loadFailLaunch, turnId));
+    expect(refusedTurn).toMatchObject({
+      disposition: 'refused',
+      body: {
+        reasonCode: 'dependency_failed',
+        skillSupply: { entry: 'bad-pi', problem: 'runtime_load_failed' },
+      },
+    });
+    await f.send('session.close', f.selector(loadFailLaunch));
+  });
+
+  it('removes a Worker Skill supply on Sandbox reuse without touching a sibling Worker or person files', async () => {
+    const f = harnessFixture();
+    const threadA = 'th_00000000-0000-730e-88b8-d76794f39a10';
+    const threadB = 'th_00000000-0000-730e-88b8-d76794f39a20';
+    const launchA1 = 'launch_00000000-0000-75b0-a387-3019b80ed711';
+    const launchA2 = 'launch_00000000-0000-75b0-a387-3019b80ed712';
+    const launchB = 'launch_00000000-0000-75b0-a387-3019b80ed721';
+    const turnA1 = 'tu_00000000-0000-7e49-8268-e35715b55711';
+    const turnA2 = 'tu_00000000-0000-7e49-8268-e35715b55712';
+    const turnB = 'tu_00000000-0000-7e49-8268-e35715b55721';
+
+    const makeSkill = (launchId: string, id: string, rule: string) => {
+      const targetPath = join(f.sandboxRoot, 'sessions', launchId, 'supply', 'inputs', id);
+      mkdirSync(targetPath, { recursive: true });
+      const markdown = Buffer.from(`---\nname: ${id}\ndescription: ${rule}\n---\n${rule}\n`);
+      writeFileSync(join(targetPath, 'SKILL.md'), markdown, { mode: 0o600 });
+      return {
+        targetPath,
+        entry: {
+          id,
+          digestFormat: 'openkit-tree-v1',
+          integrity: {
+            sha256: hashOpenKitTreeEntries([{ path: 'SKILL.md', kind: 1, content: markdown }]),
+          },
+          materialization: { kind: 'filesystem-copy', targetPath },
+        },
+      };
+    };
+
+    const skillA = makeSkill(launchA1, 'skill-a', 'Worker A rule');
+    const skillB = makeSkill(launchB, 'skill-b', 'Worker B rule');
+    const personFile = join(f.sandboxRoot, 'worktrees', launchA1, 'person-notes.txt');
+    mkdirSync(join(f.sandboxRoot, 'worktrees', launchA1), { recursive: true });
+    writeFileSync(personFile, 'Keep this file intact.');
+    const nativePersonalSkill = join(
+      f.nativeRoot,
+      threadA,
+      ADAPTER,
+      'native',
+      'skills',
+      'personal',
+      'SKILL.md'
+    );
+    mkdirSync(join(f.nativeRoot, threadA, ADAPTER, 'native', 'skills', 'personal'), {
+      recursive: true,
+    });
+    writeFileSync(nativePersonalSkill, 'Personal native skill.');
+
+    f.writePackage(launchA1, turnA1, { threadId: threadA, skills: [skillA.entry] });
+    f.writePackage(launchB, turnB, { threadId: threadB, skills: [skillB.entry] });
+    expect(await f.open(launchA1, { threadId: threadA })).toMatchObject({
+      disposition: 'succeeded',
+    });
+    expect(await f.open(launchB, { threadId: threadB })).toMatchObject({
+      disposition: 'succeeded',
+    });
+    f.fake.script.push({ kind: 'hold' }, { kind: 'complete' });
+    expect(
+      await f.send('turn.start', { ...f.startBody(launchB, turnB), threadId: threadB })
+    ).toMatchObject({ disposition: 'succeeded' });
+    expect(
+      await f.send('turn.start', { ...f.startBody(launchA1, turnA1), threadId: threadA })
+    ).toMatchObject({ disposition: 'succeeded' });
+    await vi.waitFor(() =>
+      expect(f.integration.finalStatuses.some((entry) => entry.lineage.turnId === turnA1)).toBe(
+        true
+      )
+    );
+    expect(await f.send('session.close', f.selector(launchA1))).toMatchObject({
+      disposition: 'succeeded',
+    });
+
+    // Worker A's removed Skill is gone on reuse, while sibling Worker B and the person's files stay untouched.
+    expect(existsSync(skillA.targetPath)).toBe(false);
+    expect(readFileSync(join(skillB.targetPath, 'SKILL.md'), 'utf8')).toContain('Worker B rule');
+    expect(readFileSync(personFile, 'utf8')).toBe('Keep this file intact.');
+    expect(readFileSync(nativePersonalSkill, 'utf8')).toBe('Personal native skill.');
+
+    f.writePackage(launchA2, turnA2, { threadId: threadA, skills: [] });
+    expect(await f.open(launchA2, { threadId: threadA })).toMatchObject({
+      disposition: 'succeeded',
+    });
+    expect(
+      await f.send('turn.start', { ...f.startBody(launchA2, turnA2), threadId: threadA })
+    ).toMatchObject({ disposition: 'succeeded' });
+    expect(f.fake.residents.at(-1)?.turns.at(-1)?.skillTargetPaths).toEqual([]);
+    expect(readFileSync(join(skillB.targetPath, 'SKILL.md'), 'utf8')).toContain('Worker B rule');
+    expect(readFileSync(personFile, 'utf8')).toBe('Keep this file intact.');
+    expect(readFileSync(nativePersonalSkill, 'utf8')).toBe('Personal native skill.');
+
+    f.fake.residents[1]?.finish();
+    await vi.waitFor(() =>
+      expect(f.integration.finalStatuses.some((entry) => entry.lineage.turnId === turnB)).toBe(true)
+    );
+    await f.send('session.close', f.selector(launchB));
+    await f.send('session.close', f.selector(launchA2));
+  });
+
   it('keeps a pending binding non-reusable after a refused first native Turn', async () => {
     const f = harnessFixture();
     await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
@@ -8396,6 +8779,215 @@ describe('N4c local input cleanup proof', () => {
       });
     }
   );
+});
+
+describe('Turn handoff and input cleanup ordering', () => {
+  it('finishes Turn input cleanup before final status so an immediate next Turn is accepted and keeps its files', async () => {
+    const cleanupEntered = observation();
+    const releaseCleanup = observation();
+    let holdCleanup = true;
+    const removedPaths: string[] = [];
+    const fake = fakeAdapter({ acknowledgeInput: true, readyAtOpen: true });
+    const f = workerLifetimeFixture(
+      harnessFixture({
+        adapter: fake,
+        removeInputSlot: async (path) => {
+          removedPaths.push(path);
+          if (holdCleanup) {
+            cleanupEntered.resolve();
+            await releaseCleanup.promise;
+          }
+          await files.rm(path, { force: true, recursive: true });
+        },
+      })
+    );
+    const worker = f.admit('held-cleanup-worker');
+    await f.shim.start(worker);
+    fake.script.push({ kind: 'hold' });
+    const first = f.admitInput(worker, 'held-cleanup-first');
+    expect(await f.shim.keyedTurnInput(first)).toBe('accepted');
+    const native = f.fake.residents[0]!;
+    try {
+      native.finish();
+      await cleanupEntered.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      // Final status must wait for disposable input cleanup so Core never materializes Turn 2 into an active rm.
+      expect(f.integration.finalStatuses).toHaveLength(0);
+      holdCleanup = false;
+      releaseCleanup.resolve();
+      await vi.waitFor(() => expect(f.integration.finalStatuses).toHaveLength(1));
+      expect(existsSync(f.packagePath(worker.launchId))).toBe(false);
+      const removedBeforeNext = removedPaths.length;
+
+      // Immediately after final status is accepted, Turn 2 is materialized and sent without any extra wait.
+      const next = f.admitInput(worker, 'held-cleanup-second');
+      expect(existsSync(f.packagePath(worker.launchId))).toBe(true);
+      expect(await f.shim.keyedTurnInput(next)).toBe('accepted');
+      await vi.waitFor(() => expect(f.integration.finalStatuses).toHaveLength(2));
+      expect(removedPaths.length).toBeGreaterThan(removedBeforeNext);
+      expect(native.turns.map((turn) => turn.turnId)).toEqual([first.turnId, next.turnId]);
+      expect(native.closed).toBe(false);
+      expect(f.integration.finalStatuses.map((entry) => entry.body.status)).toEqual([
+        'completed',
+        'completed',
+      ]);
+    } finally {
+      releaseCleanup.resolve();
+      await f.shim.stop(worker.workerId);
+    }
+  });
+
+  it('accepts a next Turn arriving while post-final-status teardown finishes, and orders route clear before next bind', async () => {
+    const clearEntered = observation();
+    const releaseClear = observation();
+    let holdClear = true;
+    const fake = fakeAdapter({ acknowledgeInput: true, readyAtOpen: true });
+    const base = harnessFixture({ adapter: fake });
+    const originalClear = base.integration.client.clearTurnRouteTokens.bind(
+      base.integration.client
+    );
+    vi.spyOn(base.integration.client, 'clearTurnRouteTokens').mockImplementation(
+      async (launchId) => {
+        if (holdClear) {
+          holdClear = false;
+          clearEntered.resolve();
+          await releaseClear.promise;
+        }
+        return originalClear(launchId);
+      }
+    );
+    const f = workerLifetimeFixture(base);
+    const worker = f.admit('teardown-handoff-worker');
+    await f.shim.start(worker);
+    fake.script.push({ kind: 'hold' });
+    const first = f.admitInput(worker, 'teardown-handoff-first');
+    expect(await f.shim.keyedTurnInput(first)).toBe('accepted');
+    const native = f.fake.residents[0]!;
+    try {
+      native.finish();
+      await vi.waitFor(() => expect(f.integration.finalStatuses).toHaveLength(1));
+      await clearEntered.promise;
+      expect(existsSync(f.packagePath(worker.launchId))).toBe(false);
+
+      const next = f.admitInput(worker, 'teardown-handoff-second');
+      const nextDisposition = f.shim.keyedTurnInput(next);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      // Turn 2 must wait until Turn 1 has cleared its route tokens before binding its own.
+      expect(f.integration.boundTokens).toHaveLength(1);
+      releaseClear.resolve();
+
+      expect(await nextDisposition).toBe('accepted');
+      await vi.waitFor(() => expect(f.integration.finalStatuses).toHaveLength(2));
+      const relevant = f.integration.calls.filter(
+        (call) => call === `bind:${worker.launchId}` || call === `clear:${worker.launchId}`
+      );
+      expect(relevant).toEqual([
+        `bind:${worker.launchId}`,
+        `clear:${worker.launchId}`,
+        `bind:${worker.launchId}`,
+        `clear:${worker.launchId}`,
+      ]);
+      expect(native.turns.map((turn) => turn.turnId)).toEqual([first.turnId, next.turnId]);
+    } finally {
+      releaseClear.resolve();
+      await f.shim.stop(worker.workerId);
+    }
+  });
+
+  it('bounds a hung input cleanup, fences the session, and still sends final status', async () => {
+    const clock = controlSchedulingTime();
+    const cleanupEntered = observation();
+    const releaseHungCleanup = observation();
+    const launchId = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
+    const turnId = 'tu_00000000-0000-7284-ad4a-925c8b639663';
+    try {
+      const f = harnessFixture({
+        adapter: fakeAdapter({ readyAtOpen: true }),
+        removeInputSlot: async () => {
+          cleanupEntered.resolve();
+          await releaseHungCleanup.promise;
+        },
+      });
+      await f.open(launchId);
+      f.fake.script.push({ kind: 'hold' });
+      expect(await f.start(launchId, turnId)).toMatchObject({ disposition: 'succeeded' });
+      f.fake.residents[0]!.finish();
+      await cleanupEntered.promise;
+      expect(f.integration.finalStatuses).toHaveLength(0);
+
+      await clock.advance(LIFECYCLE_DEFAULTS.nativeStopMs);
+      expect(f.integration.finalStatuses).toMatchObject([
+        { lineage: { turnId }, body: { status: 'completed' } },
+      ]);
+      expect(await f.send('session.inspect', f.selector(launchId))).toMatchObject({
+        body: { cleanupState: 'unknown', state: 'failed' },
+      });
+      expect(await f.start(launchId, 'tu_00000000-0000-7844-bcf4-193003261f58')).toMatchObject({
+        disposition: 'refused',
+        body: { reasonCode: 'conflict' },
+      });
+      expect(
+        await f.open('launch_00000000-0000-7f6a-bdd8-7ee572509572', {
+          threadId: 'th_00000000-0000-7aec-9e8c-32361ee0a8f2',
+        })
+      ).toMatchObject({ disposition: 'refused', body: { reasonCode: 'busy' } });
+      expect(await f.send('session.close', f.selector(launchId))).toMatchObject({
+        disposition: 'refused',
+        body: { reasonCode: 'cleanup_required' },
+      });
+
+      // Late completion of the hung rm must never clear the fence.
+      releaseHungCleanup.resolve();
+      await clock.advance(0);
+      expect(await f.send('session.inspect', f.selector(launchId))).toMatchObject({
+        body: { cleanupState: 'unknown', state: 'failed' },
+      });
+    } finally {
+      releaseHungCleanup.resolve();
+      clock.restore();
+    }
+  });
+
+  it('bounds waiting on hung post-final-status teardown and still refuses a Turn beside a running one', async () => {
+    const clock = controlSchedulingTime();
+    const clearEntered = observation();
+    const releaseHungClear = observation();
+    const launchId = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
+    try {
+      const f = harnessFixture({ adapter: fakeAdapter({ readyAtOpen: true }) });
+      const originalClear = f.integration.client.clearTurnRouteTokens.bind(f.integration.client);
+      vi.spyOn(f.integration.client, 'clearTurnRouteTokens').mockImplementation(async (id) => {
+        clearEntered.resolve();
+        await releaseHungClear.promise;
+        return originalClear(id);
+      });
+      await f.open(launchId);
+      f.fake.script.push({ kind: 'hold' });
+      expect(await f.start(launchId, 'tu_00000000-0000-7e49-8268-e35715b55d0c')).toMatchObject({
+        disposition: 'succeeded',
+      });
+
+      // While Turn 1 is still running native work, a second Turn is immediately refused without waiting.
+      expect(await f.start(launchId, 'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4')).toMatchObject({
+        disposition: 'refused',
+        body: { reasonCode: 'busy', exhaustedBound: 'harnessHandle.activeTurn' },
+      });
+
+      f.fake.residents[0]!.finish();
+      await clearEntered.promise;
+      expect(f.integration.finalStatuses).toHaveLength(1);
+
+      const second = f.start(launchId, 'tu_00000000-0000-701a-ab45-3210b32e0cff');
+      await clock.advance(LIFECYCLE_DEFAULTS.nativeRequestMs);
+      expect(await second).toMatchObject({
+        disposition: 'refused',
+        body: { reasonCode: 'busy', exhaustedBound: 'harnessHandle.activeTurn' },
+      });
+    } finally {
+      releaseHungClear.resolve();
+      clock.restore();
+    }
+  });
 });
 
 describe('shared lifecycle evidence and deadlines', () => {

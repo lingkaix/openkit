@@ -37,6 +37,8 @@ import {
   type WorkspaceMember,
   WorkspaceMemberSchema,
   type WorkspaceRegistryStatus,
+  type WorkspaceRestoreKnowledgeSchemaChange,
+  WorkspaceRestoreKnowledgeSchemaChangeSchema,
   WorkspaceSnapshotSelectionSchema,
 } from '@openkit/protocol/retained';
 import { readCanonicalTextFile, writeCanonicalFileAtomic } from '@openkit/storage';
@@ -125,6 +127,7 @@ import {
 import {
   IncompleteWorkspaceGenerationError,
   inspectExistingWorkspaceGeneration,
+  migrateWorkspaceGenerationFile,
   readWorkspaceLegalHoldIdsInGenerationReadOnly,
   readWorkspaceMemberStatusInGenerationReadOnly,
   stageNewWorkspaceGeneration,
@@ -903,7 +906,7 @@ function projectWorkspaceInTx(
             compareCodeUnits(right.updatedAt, left.updatedAt) || compareCodeUnits(left.id, right.id)
         );
 
-        const turnRows = [];
+        const turnRows: ReturnType<typeof listTurnRows> = [];
         let afterOrder = -1;
         for (;;) {
           const page = listTurnRows(tx, owner, thread.id, afterOrder, 128);
@@ -1535,6 +1538,7 @@ const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   /** The request that finishes a stopped restore, and who had asked for that restore. */
   finish: z.strictObject({ requestId: RequestIdSchema, requestedBy: UserIdSchema }).optional(),
   interruptedTurnIds: z.array(z.string().min(1)).default([]),
+  knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
 });
 
 const WorkspaceRecoveryRequestSchema = z.strictObject({
@@ -1575,6 +1579,11 @@ const WorkspaceGenerationStagePayloadSchema = z.strictObject({
   name: z.string().min(1),
   workspaceKind: WorkspaceKindSchema.optional(),
   verifyOnly: z.boolean().optional(),
+});
+
+const WorkspaceGenerationPrepareReturnedPayloadSchema = z.strictObject({
+  dataRoot: z.string().min(1).optional(),
+  workspaceId: WorkspaceIdSchema,
 });
 
 const WorkspaceLifecycleActivatePayloadSchema = z.strictObject({
@@ -5658,18 +5667,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (resolvedPersonal.workspaceId !== activate.workspaceId) {
           throw refusal('conflict', 'workspace-activate-personal-binding', 'execute');
         }
-        // Commit personal_workspace_id in the same transaction BEFORE W1 so the W1 binding guard verifies it.
-        const bound = ctx.tx.run(
-          `UPDATE users
-           SET personal_workspace_id = ?
-           WHERE id = ? AND (personal_workspace_id IS NULL OR personal_workspace_id = ?)`,
-          activate.workspaceId,
-          activate.bindPersonalForUserId,
-          activate.workspaceId
-        );
-        if (bound.changes !== 1) {
-          throw refusal('conflict', 'workspace-activate-personal-cas', 'execute');
-        }
       } else if (activate.bindPersonalForUserId !== undefined) {
         throw refusal('conflict', 'workspace-activate-personal-owner', 'execute');
       }
@@ -5690,6 +5687,38 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           activate.workspaceId
         );
         createAuditRequestId = receiptRow?.request_id ?? null;
+      }
+      // Migrate a staged pre-upgrade generation before W1 makes it active (startup migrations skip Restoring).
+      try {
+        migrateWorkspaceGenerationFile(genPath, { requireCleanAtRest: true });
+      } catch (error) {
+        logRedactedErrorCause('workspace-activate-migration-failed', error, {
+          workspaceId: activate.workspaceId,
+          generation: activate.generation,
+        });
+        throw new StorageOperationRefusalError(
+          'recovery_required',
+          {
+            owner: 'Workspace',
+            check: 'workspace-activate-migration-failed',
+            stage: 'execute',
+          },
+          { cause: error }
+        );
+      }
+      if (reservedPersonal) {
+        // Commit personal_workspace_id in the same transaction BEFORE W1 so the W1 binding guard verifies it.
+        const bound = ctx.tx.run(
+          `UPDATE users
+           SET personal_workspace_id = ?
+           WHERE id = ? AND (personal_workspace_id IS NULL OR personal_workspace_id = ?)`,
+          activate.workspaceId,
+          activate.bindPersonalForUserId,
+          activate.workspaceId
+        );
+        if (bound.changes !== 1) {
+          throw refusal('conflict', 'workspace-activate-personal-cas', 'execute');
+        }
       }
       runLifecycleTransition(ctx.tx, {
         object: 'Workspace',
@@ -5936,6 +5965,91 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         },
       });
       // File retirement happens ONLY after W2/W3 commits, never inside the Core transaction (gaps-ws-restore-1222.md).
+    },
+  },
+
+  generationPrepareReturned: {
+    kind: 'write',
+    op: 'workspace.generation.prepare-returned',
+    families: ['core'],
+    validateInput: (payload: unknown) => {
+      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
+      const parsed = WorkspaceGenerationPrepareReturnedPayloadSchema.safeParse(
+        (payload as { prepare?: unknown } | null)?.prepare
+      );
+      if (!parsed.success) {
+        throw refusal('invalid_request', 'workspace-generation-prepare-returned', 'validate');
+      }
+      return { caller, prepare: parsed.data };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx, input: { readonly caller: StorageCaller }) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: { caller: input.caller } }
+        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+    validateOutput: (value: unknown) =>
+      z.strictObject({ workspaceId: WorkspaceIdSchema }).parse(value),
+    answer: {
+      requested: (
+        _ctx,
+        input: {
+          readonly prepare: z.infer<typeof WorkspaceGenerationPrepareReturnedPayloadSchema>;
+        }
+      ) => input.prepare.workspaceId,
+      key: (result: { readonly workspaceId: string }) => result.workspaceId,
+    },
+    receipt: { mode: 'none' },
+    handler: (
+      ctx,
+      input: {
+        readonly prepare: z.infer<typeof WorkspaceGenerationPrepareReturnedPayloadSchema>;
+      }
+    ): { readonly workspaceId: string } => {
+      const { prepare } = input;
+      const dataRoot = requireWorkerDataRoot(
+        ctx.dataRoot ?? prepare.dataRoot,
+        'generation-prepare-returned-root'
+      );
+      const row = readRegistryRow(ctx.tx, prepare.workspaceId);
+      if (
+        !row ||
+        row.active_db_generation === null ||
+        row.lifecycle_state === 'restoring' ||
+        row.lifecycle_state === 'deleted' ||
+        row.status === 'retired'
+      ) {
+        throw refusal(
+          'workspace_lifecycle_conflict',
+          'generation-prepare-returned-state',
+          'execute'
+        );
+      }
+      const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', prepare.workspaceId);
+      const dbPath = workspaceGenerationPath(
+        workspaceRoot,
+        prepare.workspaceId,
+        row.active_db_generation
+      );
+      try {
+        migrateWorkspaceGenerationFile(dbPath, {
+          requireCleanAtRest: row.lifecycle_state !== 'active',
+        });
+      } catch (error) {
+        logRedactedErrorCause('workspace-returned-migration-failed', error, {
+          workspaceId: prepare.workspaceId,
+          generation: row.active_db_generation,
+        });
+        throw new StorageOperationRefusalError(
+          'recovery_required',
+          {
+            owner: 'Workspace',
+            check: 'workspace-returned-migration-failed',
+            stage: 'execute',
+          },
+          { cause: error }
+        );
+      }
+      return { workspaceId: prepare.workspaceId };
     },
   },
 
@@ -6396,6 +6510,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             status: z.literal('match'),
             record: CoreWorkspaceRegistryRecordSchema,
             interruptedTurnIds: z.array(z.string().min(1)),
+            knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
           }),
         ])
         .parse(value),
@@ -6412,6 +6527,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           readonly status: 'match';
           readonly record: CoreWorkspaceRegistryRecord;
           readonly interruptedTurnIds: readonly string[];
+          readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
         } => {
       const requestKey = storageIdempotencyKey('workspace.restore', input.query.requestId, {
         workspaceId: input.query.workspaceId,
@@ -6474,6 +6590,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             readonly sourceBackupId?: unknown;
             readonly backupId?: unknown;
             readonly interruptedTurnIds?: unknown;
+            readonly knowledgeSchemaChange?: unknown;
           };
           const recordedBackup =
             typeof parsedIntent.sourceBackupId === 'string'
@@ -6491,7 +6608,26 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             )
               ? [...parsedIntent.interruptedTurnIds]
               : [];
-          return { status: 'match', record: projectRegistryRow(row), interruptedTurnIds };
+          let knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChange | undefined;
+          if (parsedIntent.knowledgeSchemaChange !== undefined) {
+            const parsedSchemaChange = WorkspaceRestoreKnowledgeSchemaChangeSchema.safeParse(
+              parsedIntent.knowledgeSchemaChange
+            );
+            if (!parsedSchemaChange.success) {
+              throw refusal(
+                'recovery_required',
+                'workspace-restore-receipt-schema-change-corrupt',
+                'read'
+              );
+            }
+            knowledgeSchemaChange = parsedSchemaChange.data;
+          }
+          return {
+            status: 'match',
+            record: projectRegistryRow(row),
+            interruptedTurnIds,
+            ...(knowledgeSchemaChange !== undefined ? { knowledgeSchemaChange } : {}),
+          };
         }
       }
       // On receipt miss or expiry, check durable W1 original commits (A-PRT-106 / A-PRT-109).
@@ -6638,6 +6774,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
               toRevision: z.number().int().positive(),
               preservationManifestDigest: SealedBackupDigestSchema.nullable(),
               interruptedTurnIds: z.array(z.string().min(1)),
+              knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
             })
             .nullable(),
           w2: z
@@ -6840,6 +6977,22 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
                   )
                     ? [...w1Intent.interruptedTurnIds]
                     : [],
+                ...(w1Intent.knowledgeSchemaChange !== undefined
+                  ? (() => {
+                      const parsedSchemaChange =
+                        WorkspaceRestoreKnowledgeSchemaChangeSchema.safeParse(
+                          w1Intent.knowledgeSchemaChange
+                        );
+                      if (!parsedSchemaChange.success) {
+                        throw refusal(
+                          'recovery_required',
+                          'workspace-restore-journal-schema-change-corrupt',
+                          'read'
+                        );
+                      }
+                      return { knowledgeSchemaChange: parsedSchemaChange.data };
+                    })()
+                  : {}),
               }
             : null,
         w2:
@@ -7792,6 +7945,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           placedLiveIno: activate.placementProof.liveIno,
           placedDbIno: activate.placementProof.dbIno,
           interruptedTurnIds: [...activate.interruptedTurnIds],
+          ...(activate.knowledgeSchemaChange !== undefined
+            ? { knowledgeSchemaChange: activate.knowledgeSchemaChange }
+            : {}),
         }),
         audit: (tx) => {
           appendAuditEvent(
@@ -8197,10 +8353,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           knowledgeBaseIds = wsTx
             .all<{ readonly knowledge_base_id: string }>(
               `SELECT knowledge_base_id
-               FROM knowledge_notebook_heads
-               WHERE workspace_id = ?
-               ORDER BY knowledge_base_id ASC`,
-              workspaceId
+               FROM notebook_heads
+               ORDER BY knowledge_base_id ASC`
             )
             .map((entry) => entry.knowledge_base_id);
         });

@@ -51,19 +51,13 @@ describe('storage layout report', () => {
       expect(report.workspaces[0]?.workspaceId).toBe(workspaceId);
       expect(report.workspaces[0]?.workspaceDb.appliedMigrations).toEqual([
         'workspace_0000_baseline',
-        'workspace_0001_external_agent_requester_kind',
-        'workspace_0002_supply_publication_audit',
-        'workspace_0003_observation_content',
-        'workspace_0004_audit_delegated_by',
+        'workspace_0001_scope_owner_guards_and_drop_unused',
+        'workspace_0002_vault_use_stop_requested_at',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
-        'core_0001_supply_publication_audit',
-        'core_0002_observation_content',
-        'core_0003_server_knowledge',
-        'core_0004_attempt_input_obligations',
-        'core_0005_attempt_loopback_digests',
-        'core_0006_audit_delegated_by',
+        'core_0001_scope_owner_guards',
+        'core_0002_vault_use_stop_requested_at',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(workspace.sqlite.serialize().equals(before)).toBe(true);
@@ -92,12 +86,8 @@ describe('storage layout report', () => {
       expect(report.serverDb.exists).toBe(true);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
-        'core_0001_supply_publication_audit',
-        'core_0002_observation_content',
-        'core_0003_server_knowledge',
-        'core_0004_attempt_input_obligations',
-        'core_0005_attempt_loopback_digests',
-        'core_0006_audit_delegated_by',
+        'core_0001_scope_owner_guards',
+        'core_0002_vault_use_stop_requested_at',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([
@@ -105,11 +95,7 @@ describe('storage layout report', () => {
             userId: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
             userDb: expect.objectContaining({
               exists: true,
-              appliedMigrations: [
-                'user_0000_baseline',
-                'user_0001_user_memory_control',
-                'user_0002_audit_delegated_by',
-              ],
+              appliedMigrations: ['user_0000_baseline', 'user_0001_scope_owner_guards'],
             }),
           },
         ])
@@ -122,10 +108,8 @@ describe('storage layout report', () => {
             exists: true,
             appliedMigrations: [
               'workspace_0000_baseline',
-              'workspace_0001_external_agent_requester_kind',
-              'workspace_0002_supply_publication_audit',
-              'workspace_0003_observation_content',
-              'workspace_0004_audit_delegated_by',
+              'workspace_0001_scope_owner_guards_and_drop_unused',
+              'workspace_0002_vault_use_stop_requested_at',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),

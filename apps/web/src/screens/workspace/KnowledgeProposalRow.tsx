@@ -1,12 +1,18 @@
-import type { CoreClient } from '@openkit/core-client';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { ActionButton, Button, DiffView, InlineAlert, Skeleton } from '../../primitives';
 import {
   type AttentionRow,
+  isSupportedKnowledgeProposalOwnerScope,
+  isWorkspaceKnowledgeProposalSource,
   type KnowledgeProposalDecision,
   type KnowledgeProposalDecisionInput,
+  type KnowledgeProposalPreview,
+  knowledgeProposalDecisionErrorMessage,
+  knowledgeProposalOwnerLabel,
+  knowledgeProposalOwnerScopeKey,
+  readKnowledgeProposal,
   type useSubmitKnowledgeProposalDecision,
   workspaceKeys,
 } from './data';
@@ -15,13 +21,13 @@ import { readKnowledgePageLifecycle } from './knowledge-okf';
 const reviewAction = 'h-auto min-h-control-sm max-w-full self-start py-1';
 
 type Source = KnowledgeProposalDecisionInput['source'];
-type Preview = Awaited<ReturnType<CoreClient['operations']['knowledge.proposal.read']>>;
+type Preview = KnowledgeProposalPreview;
 
 /** Only a preview of the displayed candidate can enable its acceptance. */
 function assertIdentity(preview: Preview, source: Source): Preview {
   if (
     preview.proposalId !== source.knowledgeProposalId ||
-    preview.proposalDigest !== source.proposalDigest ||
+    preview.versionNumber !== source.versionNumber ||
     preview.baseRevision !== source.baseRevision ||
     preview.candidateRevision !== source.candidateRevision
   )
@@ -47,11 +53,12 @@ function decisionFor(action: AttentionRow['actions'][number]): KnowledgeProposal
 function previewKey(source: Source) {
   return [
     'knowledge-proposal-preview',
+    knowledgeProposalOwnerScopeKey(source.ownerScope),
     source.workspaceId,
     source.knowledgeProposalId,
-    source.proposalDigest,
-    source.baseRevision,
-    source.candidateRevision,
+    String(source.versionNumber ?? ''),
+    source.baseRevision ?? '',
+    source.candidateRevision ?? '',
   ];
 }
 
@@ -76,12 +83,15 @@ export function KnowledgeProposalReview({
       ? decision.variables
       : null;
   const failed = decision.isError && attempt;
-  const uncertain = failed && failed.decision === 'accepted';
+  const failureInfo = failed
+    ? knowledgeProposalDecisionErrorMessage(decision.error, failed.decision)
+    : null;
+  const uncertain = Boolean(failureInfo?.uncertain);
   const disabled = blocked || decision.isPending;
   const attention = workspaceKeys.attention(source.workspaceId);
 
   async function refresh(accepted: boolean) {
-    if (accepted) {
+    if (accepted && isWorkspaceKnowledgeProposalSource(source, source.workspaceId)) {
       void cache.invalidateQueries({ queryKey: workspaceKeys.knowledge(source.workspaceId) });
       void cache.invalidateQueries({
         queryKey: workspaceKeys.knowledgeIndexes(source.workspaceId),
@@ -115,23 +125,26 @@ export function KnowledgeProposalReview({
           Recording proposal decision.
         </p>
       ) : null}
-      {failed ? (
+      {failed && failureInfo ? (
         <InlineAlert
-          message={
-            uncertain
-              ? "We couldn't confirm the change. Check the proposal before deciding again."
-              : "Couldn't submit that proposal decision."
-          }
+          message={failureInfo.message}
           action={
             <ActionButton
               className={reviewAction}
               isDisabled={disabled}
               onPress={async () => {
-                if (!uncertain) return submit(failed);
-                if (await refresh(true)) decision.reset();
+                if (uncertain || failed.decision === 'accepted') {
+                  if (await refresh(true)) decision.reset();
+                  return;
+                }
+                return submit(failed);
               }}
             >
-              {uncertain ? 'Check status' : 'Try again'}
+              {uncertain
+                ? 'Check status'
+                : failed.decision === 'accepted'
+                  ? 'Refresh'
+                  : 'Try again'}
             </ActionButton>
           }
         />
@@ -159,18 +172,17 @@ export function KnowledgeProposalRow({
   const accept = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
   const source = row.source as Source;
+  const supported = isSupportedKnowledgeProposalOwnerScope(source);
+  const ownerLabel = knowledgeProposalOwnerLabel(source.ownerScope);
+  const inspectable =
+    supported &&
+    source.status !== 'recovery_required' &&
+    Boolean(source.versionNumber && source.baseRevision && source.candidateRevision);
   const key = previewKey(source);
   const preview = useQuery({
     queryKey: key,
-    queryFn: async () =>
-      assertIdentity(
-        await client.operations['knowledge.proposal.read']({
-          workspaceId: source.workspaceId,
-          proposalId: source.knowledgeProposalId,
-        }),
-        source
-      ),
-    enabled: open,
+    queryFn: async () => assertIdentity(await readKnowledgeProposal(client, source), source),
+    enabled: open && inspectable,
     retry: false,
     refetchOnMount: 'always',
   });
@@ -190,48 +202,63 @@ export function KnowledgeProposalRow({
     <div className="flex min-w-0 flex-col gap-3 py-2">
       <div className="flex min-w-0 flex-wrap items-start gap-2 pointer-coarse:gap-3.5">
         <div className="min-w-0 grow basis-60 py-1">
-          <p className="text-sm font-bold text-fg-strong">{row.title}</p>
+          <div className="flex flex-wrap items-baseline gap-2">
+            <p className="text-sm font-bold text-fg-strong">{row.title}</p>
+            {ownerLabel ? (
+              <span className="text-xs font-medium text-fg-muted">{ownerLabel}</span>
+            ) : null}
+            {source.versionNumber !== undefined && source.versionNumber > 1 ? (
+              <span className="text-xs font-medium text-fg-muted">
+                Version {source.versionNumber}
+              </span>
+            ) : null}
+          </div>
           <p className="mt-0.5 text-xs text-fg-muted">{row.summary}</p>
         </div>
-        <div className="flex min-w-0 flex-wrap items-start gap-2 pointer-coarse:gap-3.5">
-          <ActionButton
-            isQuiet
-            size="sm"
-            className={reviewAction}
-            aria-expanded={open}
-            isDisabled={blocked}
-            onPress={() => {
-              setReading(null);
-              setOpen(!open);
-            }}
-          >
-            {open ? 'Hide changes' : 'Inspect changes'}
-          </ActionButton>
-          {row.actions.map((action) => {
-            const decision = decisionFor(action);
-            return decision ? (
-              <div key={action.kind} className="flex flex-col items-start gap-1">
-                <Button
-                  size="sm"
-                  className={reviewAction}
-                  ref={decision === 'accepted' ? accept : undefined}
-                  variant={decision === 'accepted' ? 'primary' : 'secondary'}
-                  isDisabled={
-                    blocked || action.disabled === true || (decision === 'accepted' && !complete)
-                  }
-                  onPress={() => onDecide({ source, decision })}
-                >
-                  {action.label}
-                </Button>
-                {action.reason ? (
-                  <p className="max-w-64 text-xs text-fg-muted">{action.reason}</p>
-                ) : null}
-              </div>
-            ) : null;
-          })}
-        </div>
+        {supported ? (
+          <div className="flex min-w-0 flex-wrap items-start gap-2 pointer-coarse:gap-3.5">
+            {inspectable ? (
+              <ActionButton
+                isQuiet
+                size="sm"
+                className={reviewAction}
+                aria-expanded={open}
+                isDisabled={blocked}
+                onPress={() => {
+                  setReading(null);
+                  setOpen(!open);
+                }}
+              >
+                {open ? 'Hide changes' : 'Inspect changes'}
+              </ActionButton>
+            ) : null}
+            {row.actions.map((action) => {
+              const decision = decisionFor(action);
+              return decision ? (
+                <div key={action.kind} className="flex flex-col items-start gap-1">
+                  <Button
+                    size="sm"
+                    className={reviewAction}
+                    ref={decision === 'accepted' ? accept : undefined}
+                    variant={decision === 'accepted' ? 'primary' : 'secondary'}
+                    isDisabled={
+                      blocked || action.disabled === true || (decision === 'accepted' && !complete)
+                    }
+                    onPress={() => onDecide({ source, decision })}
+                  >
+                    {action.label}
+                  </Button>
+                  {action.reason ? (
+                    <p className="max-w-64 text-xs text-fg-muted">{action.reason}</p>
+                  ) : null}
+                </div>
+              ) : null;
+            })}
+          </div>
+        ) : null}
       </div>
-      {row.actions.some((action) => decisionFor(action) === 'accepted' && !action.disabled) &&
+      {supported &&
+      row.actions.some((action) => decisionFor(action) === 'accepted' && !action.disabled) &&
       !complete ? (
         <p className="text-xs text-fg-muted">
           Read every part and mark each changed page inspected to enable Accept.
@@ -250,25 +277,33 @@ export function KnowledgeProposalRow({
             />
           ) : null}
           {displayed ? (
-            <div className="flex flex-wrap items-center gap-3">
-              <p role="status" className="text-sm text-fg">
-                {inspected.length} of {displayed.paths.length}{' '}
-                {displayed.paths.length === 1 ? 'page' : 'pages'} inspected
-              </p>
-              {next ? (
-                <ActionButton
-                  size="sm"
-                  className={reviewAction}
-                  ref={nextButton}
-                  isDisabled={blocked}
-                  onPress={() => {
-                    setReading(next);
-                    nextPage.current?.focus();
-                  }}
-                >
-                  Next unreviewed
-                </ActionButton>
+            <div className="flex flex-col gap-1">
+              {displayed.previousVersion ? (
+                <p className="text-xs text-fg-muted">
+                  Updated to version {displayed.versionNumber} from version{' '}
+                  {displayed.previousVersion.versionNumber} after the base notebook changed.
+                </p>
               ) : null}
+              <div className="flex flex-wrap items-center gap-3">
+                <p role="status" className="text-sm text-fg">
+                  {inspected.length} of {displayed.paths.length}{' '}
+                  {displayed.paths.length === 1 ? 'page' : 'pages'} inspected
+                </p>
+                {next ? (
+                  <ActionButton
+                    size="sm"
+                    className={reviewAction}
+                    ref={nextButton}
+                    isDisabled={blocked}
+                    onPress={() => {
+                      setReading(next);
+                      nextPage.current?.focus();
+                    }}
+                  >
+                    Next unreviewed
+                  </ActionButton>
+                ) : null}
+              </div>
             </div>
           ) : null}
           {displayed
@@ -277,6 +312,7 @@ export function KnowledgeProposalRow({
                   key={path}
                   source={source}
                   path={path}
+                  previousVersion={displayed.previousVersion}
                   open={reading === path}
                   onToggle={() => setReading(reading === path ? null : path)}
                   trigger={path === next ? nextPage : undefined}
@@ -307,6 +343,7 @@ function ProposalPage({
   source,
   path,
   paths,
+  previousVersion,
   open,
   onToggle,
   trigger,
@@ -319,6 +356,7 @@ function ProposalPage({
   source: Source;
   path: string;
   paths: string[];
+  previousVersion?: Preview['previousVersion'];
   open: boolean;
   onToggle: () => void;
   trigger?: React.Ref<HTMLButtonElement>;
@@ -334,12 +372,7 @@ function ProposalPage({
     initialPageParam: 0,
     queryFn: async ({ pageParam }) => {
       const value = assertIdentity(
-        await client.operations['knowledge.proposal.read']({
-          workspaceId: source.workspaceId,
-          proposalId: source.knowledgeProposalId,
-          path,
-          offset: pageParam,
-        }),
+        await readKnowledgeProposal(client, source, { path, offset: pageParam }),
         source
       );
       if (
@@ -398,13 +431,24 @@ function ProposalPage({
           ) : null}
           {chunks.isSuccess && !chunks.isFetching
             ? chunks.data.pages.map((chunk, index) => (
-                <DiffView
-                  key={`${path}-${chunk.nextOffset ?? 'last'}`}
-                  before={chunk.before ?? ''}
-                  after={chunk.after ?? ''}
-                  beforeLabel={`${path} before, part ${index + 1}${chunk.before === null ? ' (absent)' : ''}`}
-                  afterLabel={`${path} after, part ${index + 1}${chunk.after === null ? ' (removed)' : ''}`}
-                />
+                <div key={`${path}-${chunk.nextOffset ?? 'last'}`} className="flex flex-col gap-2">
+                  {previousVersion &&
+                  chunk.previousBase !== undefined &&
+                  chunk.previousBase !== chunk.before ? (
+                    <DiffView
+                      before={chunk.previousBase ?? ''}
+                      after={chunk.before ?? ''}
+                      beforeLabel={`${path} version ${previousVersion.versionNumber} base, part ${index + 1}${chunk.previousBase === null ? ' (absent)' : ''}`}
+                      afterLabel={`${path} current base, part ${index + 1}${chunk.before === null ? ' (absent)' : ''}`}
+                    />
+                  ) : null}
+                  <DiffView
+                    before={chunk.before ?? ''}
+                    after={chunk.after ?? ''}
+                    beforeLabel={`${path} before, part ${index + 1}${chunk.before === null ? ' (absent)' : ''}`}
+                    afterLabel={`${path} after, part ${index + 1}${chunk.after === null ? ' (removed)' : ''}`}
+                  />
+                </div>
               ))
             : null}
           {chunks.isSuccess && chunks.hasNextPage ? (

@@ -163,6 +163,12 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
     // Core then opens that file, and refuses the original one when it is back.
     // A backup closes the connection of the Workspace database, and Core compares the file only while it is open.
     await dailyBackupIsMade(core, seed.team);
+    const newBackupId = () => `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
+    const taken = { workspaceId, backupId: newBackupId() };
+    const capture = { purpose: 'backup' };
+    ok(
+      await core.call('workspace.backup-capture', { ...taken, ...capture }, administrator.session)
+    );
     const database = databaseOf(core);
     let isReplaced = false;
     host.answer = ({ operation }) => {
@@ -198,14 +204,12 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
       ],
     });
     // Each of these closes the database. None of them may make Core take the other file for the right one.
-    const backupId = `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
     const refusal = { status: 503, body: { code: 'recovery_required' } };
     for (const [operation, input] of [
-      ['workspace.backup-capture', { purpose: 'backup' }],
-      ['workspace.backup-restore', { acknowledgeLostSafety: true }],
+      ['workspace.backup-capture', { workspaceId, backupId: newBackupId(), ...capture }],
+      ['workspace.backup-restore', { ...taken, acknowledgeLostSafety: true }],
     ] as const) {
-      const asked = { workspaceId, backupId, ...input };
-      expect(await core.call(operation, asked, administrator.session)).toMatchObject(refusal);
+      expect(await core.call(operation, input, administrator.session)).toMatchObject(refusal);
       expect(await core.call('turn.read', { ...task }, owner.session)).toMatchObject(refusal);
     }
     renameSync(`${database}.away`, database);

@@ -517,3 +517,39 @@ it('ends the Turn with the reason when the message alone is more than a Worker c
   });
   expect(host.turns).toEqual([]);
 });
+
+it('counts the notebook overview toward the budget and counts Thread Material once near the limit', async () => {
+  const { core, host } = await openWorkers(seed);
+  const conversation = await openThread(core, host);
+  const { workspaceId, threadId, call } = conversation;
+  const { notebookRevision: baseRevision } = await call('knowledge.notebook.list');
+  await call('knowledge.notebook.update', {
+    baseRevision,
+    summary: 'Write sized overview.',
+    changes: [
+      {
+        path: 'index.md',
+        content: `---\nokf_version: "0.3"\n---\n# Overview\n\n${'o'.repeat(3_000)}\n`,
+      },
+    ],
+  });
+  const { revisionId } = await attach(conversation, 'm'.repeat(2_048));
+
+  // Total byte budget is 707,712 bytes ((240,000 - 4,096) * 3). With a ~3,450-byte overview,
+  // 701,500 bytes of instructions leaves ~2,762 bytes: enough for one 2,048-byte Material preview,
+  // and too little if Material were counted twice (4,096 bytes).
+  const { given } = await conversation.work('a'.repeat(701_500));
+  expect(Buffer.byteLength(given.overview, 'utf8')).toBeGreaterThan(3_000);
+  expect(given.manifest.materialSelections).toMatchObject([{ revisionId }]);
+
+  // 706,000 bytes of instructions fits alone (<= 707,712), but crosses the budget once the ~3,450-byte
+  // overview is counted, refusing with worker_context_too_large before launching a Worker.
+  const turnsBefore = host.turns.length;
+  const { turn } = await call('task.start', { threadId, input: 'b'.repeat(706_000) });
+  const task = { workspaceId, threadId, turnId: turn.id };
+  expect(await endOfTask(core, host, task, seed.team.owner)).toMatchObject({
+    status: 'failed',
+    error: { code: 'worker_context_too_large' },
+  });
+  expect(host.turns).toHaveLength(turnsBefore);
+});

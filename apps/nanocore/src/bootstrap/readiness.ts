@@ -18,7 +18,7 @@ export type ScopeFailureDetail = 'unpublished-candidate-kept';
 
 /** A refused authority or unavailable projection; never persisted or used as replacement truth. */
 export interface ScopeAdmissionFailure {
-  readonly scope: 'workspace' | 'user' | 'extension';
+  readonly scope: 'workspace' | 'user' | 'extension' | 'service';
   readonly id: string;
   readonly check: 'layout' | 'database' | 'records' | 'recovery' | 'index' | 'retired';
   /** Closed safe refusal category for A-STO-25 route and readiness distinction. */
@@ -85,6 +85,27 @@ export function settleWorkspaceRecoveryScope(input: {
   )
     throw new OperationError('recovery_required', 'Workspace recovery is not current.', 409);
   failures.delete(key);
+}
+
+/**
+ * Clears a boot-time database refusal after a committed restore (W1) replaced that damaged
+ * generation with a verified successor. Never clears retirement, recovery, layout, or boot-walk holds.
+ */
+export function settleReplacedWorkspaceDatabaseScope(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+}): void {
+  const failures = scopeFailures.get(resolve(input.dataRoot));
+  const key = `workspace:${input.workspaceId}:authority`;
+  const current = failures?.get(key);
+  if (
+    current &&
+    current.scope === 'workspace' &&
+    current.check === 'database' &&
+    current.stage === undefined
+  ) {
+    failures?.delete(key);
+  }
 }
 
 /** Tests admission without opening or reconstructing a refused scope. */
@@ -308,6 +329,8 @@ export function computeCurrentReadiness(input: {
   readonly snapshot: BootReadinessSnapshot;
   readonly vaultHealth: 'available' | 'locked' | 'unavailable';
   readonly llmGatewayAvailable: boolean;
+  /** Optional safe explanation when Gateway supply is unavailable (e.g. empty shipped tier). */
+  readonly llmGatewayUnavailableMessage?: string | undefined;
   /** The Turns that are over while the storage does not take their result. */
   readonly waitingTurnResults?: WaitingResults | undefined;
   readonly dataRoot: string;
@@ -344,7 +367,9 @@ export function computeCurrentReadiness(input: {
             reasons: [
               {
                 code: 'llm.gateway_unavailable',
-                message: 'Gateway supply is unavailable or degraded.',
+                message:
+                  input.llmGatewayUnavailableMessage ??
+                  'Gateway supply is unavailable or degraded.',
                 blocks: ['llm.inference'],
               },
             ],

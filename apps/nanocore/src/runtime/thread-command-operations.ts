@@ -33,7 +33,12 @@ import {
   historyDbKey,
   parseHistoryRequest,
 } from './history-operations.js';
-import { readActiveTurnRow, readThreadRow, type ThreadRow } from './history-records.js';
+import {
+  listPrivateConversationRows,
+  readActiveTurnRow,
+  readThreadRow,
+  type ThreadRow,
+} from './history-records.js';
 import { createThread, updateThread } from './history-turns.js';
 
 /** Who sent one command of a person in a Thread, for its receipt and its Audit record. */
@@ -86,7 +91,8 @@ export function refuse(
     | 'private_artifact'
     | 'idempotency_key_conflict'
     | 'steer_target_stale'
-    | 'shared_conversation_required',
+    | 'shared_conversation_required'
+    | 'goal_task_not_allowed',
   check: string
 ): never {
   throw new StorageOperationRefusalError(code, { owner: 'History', check, stage: 'load' });
@@ -395,6 +401,13 @@ export const threadCommandOperations = defineOwnerStorageOperations('History', {
     handler: (ctx: StorageWriteContext, input: OpenThreadInput): void => {
       const id = openedThreadId(input);
       if (readThreadRow(ctx.tx, input.owner, id)) return;
+      if (
+        input.visibility === 'private' &&
+        listPrivateConversationRows(ctx.tx, input.owner, input.userId).length > 0
+      ) {
+        // An existing private conversation hidden by Policy still owns this person's slot; never open a second one.
+        refuse('not_found', 'thread');
+      }
       createThread(writerOf(ctx, input), {
         id,
         owner: input.owner,

@@ -13,6 +13,7 @@ export type OperationPolicy =
   | 'artifact.read'
   | 'artifact.write'
   | 'audit.read'
+  | 'knowledge.mask'
   | 'knowledge.propose'
   | 'knowledge.read'
   | 'knowledge.write'
@@ -940,6 +941,36 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: true,
+    policyOperation: 'vault.withdraw',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.secret-emergency-revoke': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'vault.withdraw',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.withdrawal-preview': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: false,
     policyOperation: 'vault.withdraw',
     usesBootstrapSecret: false,
     exposure: {
@@ -2637,6 +2668,51 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'knowledge',
     },
   },
+  'knowledge.notebook.mask': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'knowledge.mask',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'knowledge',
+      group: 'knowledge',
+    },
+  },
+  'knowledge.notebook.unmask': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'knowledge.mask',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'knowledge',
+      group: 'knowledge',
+    },
+  },
+  'knowledge.notebook.masks': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: false,
+    policyOperation: 'knowledge.mask',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'knowledge',
+      group: 'knowledge',
+    },
+  },
   'knowledge.package.export': {
     binding: 'streaming',
     scope: {
@@ -2878,20 +2954,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'memory.notebook.restore': {
-    binding: 'json',
-    scope: {
-      kind: 'user',
-    },
-    mutating: true,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'memory',
-      group: 'memory',
-    },
-  },
-  'memory.forget.prepare': {
     binding: 'json',
     scope: {
       kind: 'user',
@@ -3392,21 +3454,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'sync',
-      group: 'sync',
-    },
-  },
-  'sync.backend-handle-list': {
-    binding: 'json',
-    scope: {
-      kind: 'body-workspace',
-      field: 'workspaceId',
-    },
-    mutating: false,
-    policyOperation: 'audit.read',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
@@ -4576,6 +4623,58 @@ export const OPERATION_METADATA = deepFreeze({
       owner: 'knowledge',
     },
   },
+  'knowledge.server.mask': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: true,
+    policyOperation: 'knowledge.mask',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'knowledge',
+    },
+  },
+  'knowledge.server.unmask': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: true,
+    policyOperation: 'knowledge.mask',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'knowledge',
+    },
+  },
+  'knowledge.server.masks': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'knowledge.mask',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'knowledge',
+    },
+  },
+  'knowledge.server.restore': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: true,
+    policyOperation: 'knowledge.write',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'knowledge',
+    },
+  },
   'catalog.light-app-list': {
     binding: 'json',
     scope: {
@@ -4846,6 +4945,21 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'permission.workspace-list': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: false,
+    policyOperation: 'audit.read',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'permission',
+      group: 'permission',
+    },
+  },
+  'permission.decision-read': {
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -5356,6 +5470,19 @@ export const OPERATION_METADATA = deepFreeze({
       owner: 'diagnostics',
     },
   },
+  'diagnostics.security-posture': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'diagnostics',
+    },
+  },
   'nanohost.enroll': {
     binding: 'json',
     scope: {
@@ -5720,6 +5847,22 @@ export const OPERATION_METADATA = deepFreeze({
       owner: 'credential',
     },
   },
+  'mcp.oauth-preview': {
+    binding: 'json',
+    scope: { kind: 'user' },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
+  'mcp.oauth-approve': {
+    binding: 'json',
+    scope: { kind: 'user' },
+    mutating: true,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
   'policy.write': {
     binding: 'native',
     policyOperation: 'workspace.configure',
@@ -5820,6 +5963,21 @@ export const NON_API_EXPOSURE_METADATA = deepFreeze({
     exposure: { kind: 'switchable', owner: 'thread', group: 'thread' },
   },
   // The agents that people connect. Every other method of the entry is refused by itself.
+  'GET /.well-known/oauth-protected-resource': {
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
+  'GET /.well-known/oauth-protected-resource/mcp': {
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
+  'GET /.well-known/oauth-authorization-server': {
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
+  'POST /api/oauth/register': {
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
+  'POST /api/oauth/token': {
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
   'POST /mcp': {
     exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
   },
@@ -5919,6 +6077,8 @@ export const VAULT_OPERATION_IDS = Object.freeze([
   'vault.secret-create',
   'vault.secret-rotate',
   'vault.secret-revoke',
+  'vault.secret-emergency-revoke',
+  'vault.withdrawal-preview',
   'vault.grant-create',
   'vault.grant-narrow',
   'vault.grant-withdraw',

@@ -1,8 +1,11 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, renameSync } from 'node:fs';
 import { appendFile, cp, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
@@ -26,6 +29,7 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
+import { openThreeNotebooks, THREE_NOTEBOOKS } from '../test-support/three-notebooks.js';
 import {
   type ContentRead,
   IMPORTED_BYTES,
@@ -123,6 +127,15 @@ beforeAll(async () => {
   original = await readContent(core);
   const { backupId } = ok(await call(core, 'backup.create', {}));
   ok(await call(core, 'backup.verify', { backupId }));
+  const serverAudit = ok(await call(core, 'audit.server-list', { limit: 100 }));
+  expect(serverAudit.auditEvents).toContainEqual(
+    expect.objectContaining({
+      action: 'backup.create',
+      outcome: 'succeeded',
+      resource: `data-root-backup:${backupId}`,
+      summary: 'Data-root backup created.',
+    })
+  );
   ok(await call(core, 'workspace.create', { name: 'Created after the backup' }));
   await core.stop();
   made = {
@@ -140,8 +153,22 @@ describe('a backup of the whole deployment', () => {
   it('gives back all accepted content and every account on an empty place, without later changes', async () => {
     // A-FLT-57, A-STO-31
     const target = await workCopy();
+    const manifest = JSON.parse(
+      await readFile(join(target.backupRoot, 'openkit-data-root-backup.json'), 'utf8')
+    ) as { backupCompletedAt: string };
     const { code, output } = await restore(target);
     expect(code, output).toBe(0);
+    const report = JSON.parse(output) as {
+      backupCreatedAt: string;
+      notice: string;
+      restored: boolean;
+    };
+    expect(report.restored).toBe(true);
+    expect(report.backupCreatedAt).toBe(manifest.backupCompletedAt);
+    expect(report.notice).toContain(manifest.backupCompletedAt);
+    expect(report.notice).toContain(
+      'Every forget and mask made after this backup was lost and must be made again.'
+    );
     let core = await start(target.dataRoot);
     for (const restarted of [false, true]) {
       if (restarted) {
@@ -168,6 +195,44 @@ describe('a backup of the whole deployment', () => {
     const { code, output } = await restore(target);
     expect(code, output).toBe(0);
     expect(await readContent(await start(target.dataRoot), reads)).toEqual(bodies);
+  });
+
+  it('gives back the text of each notebook and what waits for a decision', async () => {
+    // A-FLT-57, A-KNW-26
+    const dataRoot = await copyRoot(made.dataRoot);
+    await useModelProvider(dataRoot, provider);
+    await arrangeConversationPolicy(dataRoot, team.administrator.userId);
+    const open = (root: string) => startCore({ dataRoot: root, mode: 'server', identified: true });
+    let core = await open(dataRoot);
+    // Memory is used from a private conversation of its person.
+    const mine = { workspaceId: team.workspaceId, name: 'Mine' };
+    ok(await core.call('thread.create', mine, team.owner.session));
+    const notebooks = openThreeNotebooks({ core: () => core, provider, team });
+    const waiting = new Map<string, Awaited<ReturnType<typeof notebooks.Memory.propose>>>();
+    for (const name of THREE_NOTEBOOKS) {
+      const notebook = notebooks[name];
+      const first = await notebook.propose({ crane: 'Lifts granite.' });
+      ok(await notebook.decide(first, 'accepted'));
+      waiting.set(name, await notebook.propose({ crane: 'Lifts timber.' }));
+    }
+    const { backupId } = ok(await call(core, 'backup.create', {}));
+    for (const name of THREE_NOTEBOOKS)
+      ok(await notebooks[name].decide(waiting.get(name)!, 'rejected'));
+    await core.stop();
+
+    const restored = join(dirname(dataRoot), 'restored');
+    const backupRoot = join(`${dataRoot}.backups`, backupId);
+    const { code, output } = await restore({ backupRoot, dataRoot: restored });
+    expect(code, output).toBe(0);
+    core = await open(restored);
+    for (const name of THREE_NOTEBOOKS) {
+      const notebook = notebooks[name];
+      const seen = waiting.get(name)!;
+      expect(await notebook.holding('granite'), name).toEqual(['crane']);
+      expect(await notebook.read(seen.proposalId), name).toEqual(seen);
+      ok(await notebook.decide(seen, 'accepted'));
+      expect(await notebook.holding('timber'), name).toEqual(['crane']);
+    }
   });
 
   it.each(['changed', 'missing'])('is refused when one of its files is %s', async (how) => {
@@ -297,10 +362,10 @@ describe('a backup of the whole deployment', () => {
       const server = async (operation: string, given: Readonly<Record<string, unknown>>) =>
         ok(await core.call(`knowledge.server.${operation}`, given, reader));
       const { proposalId } = await server('maintain', { instruction: `Add ${marker}.` });
-      const { baseRevision, candidateRevision, proposalDigest } = await server('proposal.read', {
+      const { candidateRevision } = await server('proposal.read', {
         proposalId,
       });
-      const proposal = { proposalId, proposalDigest, baseRevision, candidateRevision };
+      const proposal = { proposalId, candidateRevision };
       await server('proposal.decide', { ...proposal, decision: 'accepted' });
       const input = { workspaceId: place, query: marker, sourceScope: 'server' };
       accepted.push({ operation: 'knowledge.retrieval', input, reader, marker });
@@ -425,6 +490,15 @@ describe('a backup of the whole deployment', () => {
       expect(refusedBackup.status).toBe(400);
       expect(refusedBackup.body.code).toBe('data_root_backup_failed');
       expect((await readdir(backupsDir)).sort()).toEqual(beforeBackups);
+      const failureAudit = ok(await call(core, 'audit.server-list', { limit: 100 }));
+      expect(failureAudit.auditEvents).toContainEqual(
+        expect.objectContaining({
+          action: 'backup.create',
+          outcome: 'failed',
+          errorCode: 'data_root_backup_failed',
+          summary: 'Data-root backup failed.',
+        })
+      );
 
       // Putting the original file back restores both memory.list and backup.create.
       renameSync(`${userDb}.away`, userDb);
@@ -434,5 +508,153 @@ describe('a backup of the whole deployment', () => {
     } finally {
       await core.stop();
     }
+  });
+
+  it('restores a pre-Server-Knowledge backup over a deployment that used Server Knowledge, and refuses a backup missing a recorded Server Knowledge store even on an empty target', async () => {
+    const dataRoot = await copyRoot(made.dataRoot);
+    await useModelProvider(dataRoot, provider);
+    await arrangeConversationPolicy(dataRoot, team.administrator.userId);
+    let core = await start(dataRoot);
+    // The backup does not hold every Workspace of this list, and the order of the list says nothing.
+    const { workspace: inTheBackup } = ok(await call(core, 'workspace.list', {})).items.find(
+      ({ workspace }: { workspace: { name: string } }) =>
+        workspace.name !== 'Created after the backup'
+    );
+    provider.answer = (request) => ({
+      toolCalls: [
+        lastToolResult(request) === undefined
+          ? {
+              name: 'knowledge_notebook_edit',
+              arguments: {
+                changes: [
+                  {
+                    path: 'beacon.md',
+                    content: page('Beacon', 'The beacon flashes twice.', { kind: 'server' }),
+                  },
+                ],
+              },
+            }
+          : { name: 'knowledge_notebook_update', arguments: { summary: 'Add beacon.' } },
+      ],
+    });
+    const maintained = ok(
+      await call(core, 'knowledge.server.maintain', { instruction: 'Add beacon.' })
+    );
+    const proposal = ok(
+      await call(core, 'knowledge.server.proposal.read', { proposalId: maintained.proposalId })
+    );
+    ok(
+      await call(core, 'knowledge.server.proposal.decide', {
+        proposalId: maintained.proposalId,
+        candidateRevision: proposal.candidateRevision,
+        decision: 'accepted',
+      })
+    );
+    const { backupId: postUseBackupId } = ok(await call(core, 'backup.create', {}));
+    await core.stop();
+    expect(existsSync(join(dataRoot, 'server', 'knowledge', 'knowledge.sqlite'))).toBe(true);
+    const liveMissingSk = await copyRoot(dataRoot);
+
+    // 1. Restoring the earlier backup (taken before Server Knowledge was ever used) over the
+    //    live deployment that used Server Knowledge succeeds and leaves Server Knowledge unused.
+    const preUseRestore = await restore({ backupRoot: made.backupRoot, dataRoot });
+    expect(preUseRestore.code, preUseRestore.output).toBe(0);
+    expect(existsSync(join(dataRoot, 'server', 'knowledge', 'knowledge.sqlite'))).toBe(false);
+    core = await start(dataRoot);
+    const retrieval = ok(
+      await call(core, 'knowledge.retrieval', {
+        workspaceId: inTheBackup.id,
+        query: 'beacon',
+        sourceScope: 'server',
+      })
+    );
+    expect(retrieval.selected).toEqual([]);
+    expect(retrieval.notebookRevision).toBeNull();
+    ok(await call(core, 'audit.server-list', { limit: 10 }));
+    expect(existsSync(join(dataRoot, 'server', 'knowledge', 'knowledge.sqlite'))).toBe(false);
+    await core.stop();
+
+    // 2. A backup whose core.sqlite records Server Knowledge but whose tree omits
+    //    server/knowledge/knowledge.sqlite is refused even when restoring onto an empty target.
+    const postUseBackupCopy = await copyRoot(join(`${dataRoot}.backups`, postUseBackupId));
+    const manifestPath = join(postUseBackupCopy, 'openkit-data-root-backup.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      contentInventory: Array<{ path: string; bytes: number; digest: string }>;
+      contentDigest: string;
+    };
+    const dropped = manifest.contentInventory.filter((entry) =>
+      entry.path.startsWith('server/knowledge/knowledge.sqlite')
+    );
+    expect(dropped.length).toBeGreaterThan(0);
+    for (const entry of dropped) {
+      await unlink(join(postUseBackupCopy, entry.path));
+    }
+    manifest.contentInventory = manifest.contentInventory.filter(
+      (entry) => !entry.path.startsWith('server/knowledge/knowledge.sqlite')
+    );
+    manifest.contentDigest = `sha256:${createHash('sha256')
+      .update(JSON.stringify(manifest.contentInventory))
+      .digest('hex')}`;
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+
+    const emptyTarget = join(dirname(postUseBackupCopy), 'restored-missing-sk');
+    const refused = await restore({ backupRoot: postUseBackupCopy, dataRoot: emptyTarget });
+    expect(refused.code, refused.output).not.toBe(0);
+    expect(refused.output).toContain('server/knowledge/knowledge.sqlite');
+    expect(refused.output).not.toContain('server/db/core.sqlite');
+    expect(await filesIn(emptyTarget)).toEqual([]);
+
+    // 3. Creating a backup when a recorded Server Knowledge database file is missing refuses with
+    //    the missing Server Knowledge path rather than blaming core.sqlite.
+    await unlink(join(liveMissingSk, 'server', 'knowledge', 'knowledge.sqlite'));
+    const missingSkCore = await start(liveMissingSk);
+    try {
+      const createRefused = await call(missingSkCore, 'backup.create', {});
+      expect(createRefused.status).not.toBe(200);
+      expect(createRefused.raw).toContain('server/knowledge/knowledge.sqlite');
+      expect(createRefused.raw).not.toContain('server/db/core.sqlite');
+    } finally {
+      await missingSkCore.stop();
+    }
+  });
+
+  it('refuses deployment backups made by an earlier version with a plain message before any change, keeping the backup intact', async () => {
+    const target = await workCopy();
+    const archive = fileURLToPath(
+      new URL('../test-support/older-data-roots/v0.2.0-rc.4.tar.gz', import.meta.url)
+    );
+    const { stdout: earlierCoreBytes } = await promisify(execFile)(
+      'tar',
+      ['-xOzf', archive, './server/db/core.sqlite'],
+      { encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 }
+    );
+    const coreDbFile = join(target.backupRoot, 'server', 'db', 'core.sqlite');
+    await writeFile(coreDbFile, earlierCoreBytes);
+    const coreDigest = `sha256:${createHash('sha256').update(earlierCoreBytes).digest('hex')}`;
+    const manifestPath = join(target.backupRoot, 'openkit-data-root-backup.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      contentInventory: Array<{ path: string; bytes: number; digest: string }>;
+      contentDigest: string;
+    };
+    const coreEntry = manifest.contentInventory.find(
+      (entry) => entry.path === 'server/db/core.sqlite'
+    );
+    expect(coreEntry).toBeDefined();
+    coreEntry!.bytes = earlierCoreBytes.byteLength;
+    coreEntry!.digest = coreDigest;
+    manifest.contentDigest = `sha256:${createHash('sha256')
+      .update(JSON.stringify(manifest.contentInventory))
+      .digest('hex')}`;
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    const manifestBefore = await readFile(manifestPath);
+
+    const refused = await restore(target);
+    expect(refused.code, refused.output).not.toBe(0);
+    expect(refused.output).toContain(
+      'This backup was made by a different version of OpenKit and this version cannot restore it.'
+    );
+    expect(await filesIn(target.dataRoot)).toEqual([]);
+    expect((await readFile(manifestPath)).equals(manifestBefore)).toBe(true);
+    expect((await readFile(coreDbFile)).equals(earlierCoreBytes)).toBe(true);
   });
 });

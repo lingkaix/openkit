@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import {
   type KnowledgeOwnerScope,
   parseReferenceScope,
@@ -92,13 +93,29 @@ export function validateNotebookCandidate(input: {
   /** Trusted current suppression permits an unavailable link, never a readable or restored page. */
   readonly suppressedPageIds?: readonly string[];
 }): NotebookValidationResult {
-  return validatePreparedNotebookCandidate(input);
+  const steps = validatePreparedNotebookCandidate(input);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+}
+
+/** The worker owns a private copy of the candidate and its resolved references for this call. */
+export async function validateNotebookCandidateAsync(
+  input: Parameters<typeof validateNotebookCandidate>[0]
+): Promise<NotebookValidationResult> {
+  const steps = validatePreparedNotebookCandidate(input);
+  let step = steps.next();
+  while (!step.done) {
+    await setImmediate();
+    step = steps.next();
+  }
+  return step.value;
 }
 
 /** Rechecks the complete predicate with current authority facts. */
-function validatePreparedNotebookCandidate(
+function* validatePreparedNotebookCandidate(
   input: Parameters<typeof validateNotebookCandidate>[0]
-): NotebookValidationResult {
+): Generator<void, NotebookValidationResult> {
   const paths = [
     ...new Set([...Object.keys(input.base.files), ...Object.keys(input.candidate.files)]),
   ].sort();
@@ -108,9 +125,7 @@ function validatePreparedNotebookCandidate(
   const changed = new Set(changedPaths);
   const removedPaths = changedPaths.filter((path) => !Object.hasOwn(input.candidate.files, path));
   const removed = new Set(removedPaths);
-  const suppressedPaths = new Set(
-    input.ownerScope.kind === 'user' ? input.suppressedPageIds?.map((pageId) => `${pageId}.md`) : []
-  );
+  const suppressedPaths = new Set(input.suppressedPageIds?.map((pageId) => `${pageId}.md`) ?? []);
   const knowledgeIds = new Set(
     Object.keys(input.candidate.files)
       .filter(
@@ -129,11 +144,14 @@ function validatePreparedNotebookCandidate(
   };
   for (const path of removedPaths)
     if (path.startsWith('@sources/')) fail(path.slice(0, -3), 'notebook.invalid_source_edit');
+  let visited = 0;
   for (const path of Object.keys(input.candidate.files).sort((left, right) => {
     const a = left.slice(0, -3);
     const b = right.slice(0, -3);
     return a < b ? -1 : a > b ? 1 : 0;
   })) {
+    if (visited > 0 && visited % 16 === 0) yield;
+    visited++;
     const pageId = path.slice(0, -3);
     const content = input.candidate.files[path]!;
     if (path.startsWith('@sources/') && changed.has(path)) {

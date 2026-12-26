@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
 import {
+  compareCodeUnits,
   KNOWLEDGE_NOTEBOOK_COMMIT_SCHEMA_VERSION,
   KnowledgeNotebookCommitMetadataSchema,
   KnowledgeSourceIdSchema,
@@ -1047,21 +1048,165 @@ export class KnowledgeNotebook {
   }
 
   /** Reads only native Source pointers through the same strict immutable tree. */
-  async readSourcePointersAsync(revision: string): Promise<Readonly<Record<string, string>>> {
+  async readSourcePointersAsync(
+    revision: string,
+    ids?: readonly string[]
+  ): Promise<Readonly<Record<string, string>>> {
     let sources: Readonly<Record<string, string>> = {};
     const { blobs } = await this.inspectRevisionTreeAsync(revision, (_entries, tree) => {
-      sources = this.sourceObjects(revision, tree);
+      const available = this.sourceObjects(revision, tree);
+      sources = ids
+        ? Object.fromEntries(ids.filter((id) => available[id]).map((id) => [id, available[id]!]))
+        : available;
       return { objects: Object.values(sources) };
     });
     return Object.fromEntries(Object.keys(sources).map((id, index) => [id, blobs[index]!]));
   }
 
-  /** Checks history's limit-one published ancestry without loading Page bodies. */
+  /** Source additions since the last settlement, oldest first. A restore may replace that history. */
+  async addedSources(from: string | undefined, head: string): Promise<string[] | null> {
+    if (!from) return null;
+    if (from === head) return [];
+    try {
+      await this.gitAsync(['merge-base', '--is-ancestor', from, head]);
+    } catch {
+      return null;
+    }
+    const files = await this.gitAsync([
+      'log',
+      '--reverse',
+      '--diff-filter=A',
+      '--name-only',
+      '--pretty=format:',
+      `${from}..${head}`,
+      '--',
+      'sources',
+    ]);
+    return [...files.matchAll(/^sources\/(ks_[\w-]+)\.md$/gmu)].map((match) => match[1]!);
+  }
+
+  /** Checks history's published ancestry without masking repository damage as invalid_request. */
   async assertPublishedAncestryAsync(revision: string): Promise<void> {
+    if (!HEX_64_PATTERN.test(revision)) throw new NotebookError('invalid_request');
     const published = await this.publishedRevisionAsync();
+    if (revision === published) return;
+    // `git rev-list` walks only the published chain and exits 0 unless the repository itself is
+    // damaged (which stays `recovery_required`); any absent 64-hex id is a caller mistake.
+    const ancestors = (await this.gitAsync(['rev-list', '--first-parent', published]))
+      .split(/\r?\n/u)
+      .filter(Boolean);
+    if (!ancestors.includes(revision)) throw new NotebookError('invalid_request');
     await this.inspectRevisionAsync(revision);
-    if ((await this.gitAsync(['merge-base', revision, published])).trim() !== revision)
-      throw new NotebookError('invalid_request');
+  }
+
+  /**
+   * Finds the newest published revision at or before `headRevision` that contained `path` and
+   * returns that revision with the page's exact bytes, or null if the page never existed.
+   */
+  async findLatestPageRevisionInHistoryAsync(
+    headRevision: string,
+    path: string
+  ): Promise<{ readonly revision: string; readonly content: string } | null> {
+    if (!HEX_64_PATTERN.test(headRevision)) throw new NotebookError('recovery_required');
+    validateNotebookFiles({ [path]: '' }, true);
+    await this.inspectRevisionAsync(headRevision);
+    const out = await this.gitAsync(['rev-list', headRevision, '--', `pages/${path}`]);
+    for (const candidate of out.split(/\r?\n/u).filter(Boolean)) {
+      if (!HEX_64_PATTERN.test(candidate)) throw new NotebookError('recovery_required');
+      const inspected = await this.inspectRevisionAsync(candidate);
+      if (Object.hasOwn(inspected.entries, path)) {
+        const read = await this.readRevisionAsync(candidate, [path]);
+        const content = read.files[path];
+        if (content !== undefined) return { revision: candidate, content };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Synchronously walks the entire history reachable from `headRevision` in ONE Git process and
+   * returns the newest `(lastRevision, blobOid)` for every non-navigation page that ever existed.
+   */
+  listAllHistoricalPageRefsSync(
+    headRevision: string
+  ): ReadonlyMap<string, { readonly lastRevision: string; readonly blobOid: string }> {
+    if (!HEX_64_PATTERN.test(headRevision)) throw new NotebookError('recovery_required');
+    this.assertPreparedRoot();
+    const out = this.git([
+      'log',
+      '--root',
+      '--format=COMMIT:%H',
+      '--raw',
+      '--no-abbrev',
+      '--no-renames',
+      '-z',
+      headRevision,
+      '--',
+      'pages/',
+    ]);
+    const tokens = out.split('\0');
+    const found = new Map<string, { readonly lastRevision: string; readonly blobOid: string }>();
+    let currentCommit: string | null = null;
+    for (let index = 0; index < tokens.length; index++) {
+      const token = tokens[index]!;
+      if (token.length === 0) continue;
+      // A commit marker may be prefixed by a newline after the previous commit's path list.
+      const commitIdx = token.lastIndexOf('COMMIT:');
+      if (commitIdx !== -1 && (commitIdx === 0 || token[commitIdx - 1] === '\n')) {
+        const rest = token.slice(commitIdx + 'COMMIT:'.length);
+        const nl = rest.indexOf('\n');
+        const hash = (nl === -1 ? rest : rest.slice(0, nl)).trim();
+        if (!HEX_64_PATTERN.test(hash)) throw new NotebookError('recovery_required');
+        currentCommit = hash;
+        // If a raw header immediately follows on the next line of the same token, parse it too.
+        const remainder = nl === -1 ? '' : rest.slice(nl + 1).trim();
+        if (!remainder.startsWith(':')) continue;
+        const parsed = /^:[0-7]+ [0-7]+ [a-f0-9]{64} ([a-f0-9]{64}) ([A-Z])\d*$/u.exec(remainder);
+        const relPath = tokens[++index];
+        if (!parsed || !relPath) throw new NotebookError('recovery_required');
+        this.recordHistoricalPageRef(found, currentCommit, parsed[1]!, parsed[2]!, relPath);
+        continue;
+      }
+      const trimmed = token.trim();
+      if (!trimmed.startsWith(':')) continue;
+      if (!currentCommit) throw new NotebookError('recovery_required');
+      const parsed = /^:[0-7]+ [0-7]+ [a-f0-9]{64} ([a-f0-9]{64}) ([A-Z])\d*$/u.exec(trimmed);
+      const relPath = tokens[++index];
+      if (!parsed || !relPath) throw new NotebookError('recovery_required');
+      this.recordHistoricalPageRef(found, currentCommit, parsed[1]!, parsed[2]!, relPath);
+    }
+    return found;
+  }
+
+  private recordHistoricalPageRef(
+    found: Map<string, { readonly lastRevision: string; readonly blobOid: string }>,
+    commit: string,
+    newOid: string,
+    status: string,
+    relPath: string
+  ): void {
+    if (status === 'D' || newOid === '0'.repeat(64)) return;
+    if (!relPath.startsWith('pages/') || !relPath.endsWith('.md')) return;
+    const bundlePath = relPath.slice('pages/'.length);
+    if (['index.md', 'log.md'].includes(basename(bundlePath))) return;
+    const pageId = bundlePath.slice(0, -'.md'.length);
+    if (!found.has(pageId)) {
+      found.set(pageId, { lastRevision: commit, blobOid: newOid });
+    }
+  }
+
+  /** Synchronously reads a batch of Git blob OIDs in ONE `cat-file --batch` process. */
+  readHistoricalBlobsSync(blobOids: readonly string[]): ReadonlyMap<string, string> {
+    this.assertPreparedRoot();
+    const unique = [...new Set(blobOids)];
+    if (unique.length === 0) return new Map();
+    const raw = this.readObjectsBatch(unique.map((id) => ({ id, type: 'blob' as const })));
+    const result = new Map<string, string>();
+    for (let index = 0; index < unique.length; index++) {
+      const id = unique[index]!;
+      result.set(id, this.decodeBlob(id, raw[index]!));
+    }
+    return result;
   }
 
   /** Reads exact path-qualified content for edit and Proposal deltas; Page projections stay separate. */
@@ -1245,11 +1390,23 @@ export class KnowledgeNotebook {
     return notebook.finishPlumbingAsync(notebook.prepareSourcePointerSteps(input));
   }
 
+  /** Synchronously prepares and publishes a revision inside the off-Main file worker (Workspace restore). */
+  prepareAndPublishSync(input: Parameters<KnowledgeNotebook['prepareAsync']>[0]): string {
+    const candidateRevision = this.finishPlumbing(this.prepareSteps(input, true));
+    const candidate = this.inspectRevision(candidateRevision);
+    if (candidate.parentRevision !== input.baseRevision) throw new NotebookError('invalid_request');
+    this.git(['fsck', '--strict', '--no-reflogs', '--no-dangling', candidateRevision]);
+    this.git(['update-ref', PUBLISHED_REF, candidateRevision]);
+    return candidateRevision;
+  }
+
   /** Common edit validation and native serialization, independent of scheduling. */
   private *prepareSteps(
-    input: Parameters<KnowledgeNotebook['prepareAsync']>[0]
+    input: Parameters<KnowledgeNotebook['prepareAsync']>[0],
+    allowUnlimitedChanges = false
   ): Generator<NotebookGitCommand, string, string> {
-    if (Object.keys(input.changes).length > 256) throw new NotebookError('invalid_request');
+    if (!allowUnlimitedChanges && Object.keys(input.changes).length > 256)
+      throw new NotebookError('invalid_request');
     const metadata = NotebookCommitMetadataSchema.safeParse(input.metadata);
     if (!metadata.success) throw new NotebookError('invalid_request');
     const inspected = this.inspectRevisionTree(input.baseRevision);
@@ -1330,32 +1487,47 @@ export class KnowledgeNotebook {
     await this.gitAsync(['update-ref', PUBLISHED_REF, revision]);
   }
   /** Retains exact required-review evidence without blocking Main on Git. */
-  async retainCandidateAsync(input: {
+  /**
+   * Projects an already-committed SQL Proposal version onto `refs/proposals/<proposalId>/v<versionNumber>`.
+   * Never authority: SQL `notebook_proposals.proposed_revision` decides, and an orphan ref from an
+   * earlier crashed draft is overwritten cleanly.
+   */
+  async syncProposalRefAsync(input: {
     readonly proposalId: string;
-    readonly candidateRevision: string;
-    revalidateInfluence?: () => Promise<void>;
-    beforeRetain?: () => void;
+    readonly versionNumber: number;
+    readonly proposedRevision: string;
   }): Promise<void> {
-    if (!/^[A-Za-z0-9_-]+$/.test(input.proposalId)) throw new NotebookError('invalid_request');
-    const candidate = await this.inspectRevisionAsync(input.candidateRevision);
+    if (
+      !/^[A-Za-z0-9_-]+$/.test(input.proposalId) ||
+      !Number.isSafeInteger(input.versionNumber) ||
+      input.versionNumber < 1
+    ) {
+      throw new NotebookError('invalid_request');
+    }
+    const candidate = await this.inspectRevisionAsync(input.proposedRevision);
     if (!candidate.parentRevision) throw new NotebookError('invalid_request');
-    if (input.revalidateInfluence) await input.revalidateInfluence();
-    input.beforeRetain?.();
     await this.gitAsync([
       'update-ref',
-      `refs/proposals/${input.proposalId}`,
-      input.candidateRevision,
-      '0'.repeat(input.candidateRevision.length),
+      `refs/proposals/${input.proposalId}/v${input.versionNumber}`,
+      input.proposedRevision,
     ]);
   }
 
-  /** Reads the service-owned ref asynchronously, then verifies its exact immutable candidate. */
-  async retainedCandidateAsync(proposalId: string): Promise<Omit<NotebookRevision, 'files'>> {
-    if (!/^[A-Za-z0-9_-]+$/.test(proposalId)) throw new NotebookError('invalid_request');
-    const revision = (
-      await this.gitAsync(['rev-parse', '--verify', `refs/proposals/${proposalId}`])
-    ).trim();
-    return this.inspectRevisionAsync(revision);
+  /**
+   * Computes sorted changed page paths between `baseRevision` and `targetRevision` from tree
+   * entries alone (no blob reads).
+   */
+  async changedPagePathsAsync(
+    baseRevision: string,
+    targetRevision: string
+  ): Promise<readonly string[]> {
+    const [base, target] = await Promise.all([
+      this.inspectRevisionAsync(baseRevision),
+      this.inspectRevisionAsync(targetRevision),
+    ]);
+    return [...new Set([...Object.keys(base.entries), ...Object.keys(target.entries)])]
+      .filter((path) => base.entries[path] !== target.entries[path])
+      .sort(compareCodeUnits);
   }
 
   /** Reads the commit that gave a page the bytes that it has in this revision. */
@@ -1513,7 +1685,7 @@ export class KnowledgeNotebook {
           throw new NotebookError('recovery_required');
         continue;
       }
-      const proposal = /^refs\/proposals\/([A-Za-z0-9_-]+)$/.exec(ref);
+      const proposal = /^refs\/proposals\/([A-Za-z0-9_-]+)(?:\/v([1-9]\d*))?$/.exec(ref);
       if (!proposal) throw new NotebookError('recovery_required');
       const candidate = this.inspectRevision(revision);
       if (

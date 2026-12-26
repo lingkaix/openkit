@@ -11,7 +11,6 @@ import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import {
   authorizeWorkspace,
-  currentWorkspaceAuthority,
   isCurrentDeploymentAdministrator,
   isWorkspaceOperationAuthorized,
   requireAdministratorOperation,
@@ -37,6 +36,7 @@ import {
 import type { CapturedCall } from '../runtime/approved-commands.js';
 import {
   type AutomationSelectionOutcome,
+  mayPersonRunOccurrence,
   runAutomationScanOnce,
 } from '../runtime/automation-admission.js';
 import { createDeletedWorkspaceStorageRemoval } from '../runtime/deleted-workspace-storages.js';
@@ -46,6 +46,7 @@ import { createExternalTriggerOperationImplementations } from '../runtime/extern
 import { createHostFenceOperations } from '../runtime/host-fence.js';
 import { settleHostFencesOffMain } from '../runtime/host-fence-storage.js';
 import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
+import { SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE } from '../runtime/sandbox-sharing-admission.js';
 import { createSchedulerAdmissionOperationImplementations } from '../runtime/scheduler-admission-operations.js';
 import { createStoppedWorkOperations } from '../runtime/stopped-work.js';
 import { submissionIdOf } from '../runtime/submission-mark.js';
@@ -745,6 +746,15 @@ export function createExecutionModule(
         turnId,
         turnRunnerRef?.secretsOf(turnId) ?? []
       ),
+    checkSharedSandboxParity: (input) =>
+      turnRunnerRef
+        ? turnRunnerRef.checkSharedSandboxParity(input)
+        : Promise.resolve({
+            allowed: false as const,
+            status: 503 as const,
+            code: 'shared_sandbox_parity_unavailable',
+            message: SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE,
+          }),
   });
   const turnRunner = createWorkerTurnRunner({
     dataRoot,
@@ -791,30 +801,7 @@ export function createExecutionModule(
       return { kind: 'refused', reason: 'authority_denied' };
     }
     try {
-      const allowed = await withWorkerWorkspaceMembership(
-        services.admission,
-        {
-          mode: 'workspace',
-          workspaceId: occurrence.workspaceId,
-          memberUserIds: [responsibleUserId],
-          extraUserIds: [responsibleUserId],
-        },
-        () =>
-          currentWorkspaceAuthority(
-            services.admission,
-            occurrence.workspaceId,
-            { kind: 'user', id: responsibleUserId },
-            'turn.run',
-            true
-          ) !== null &&
-          currentWorkspaceAuthority(
-            services.admission,
-            occurrence.workspaceId,
-            { kind: 'user', id: responsibleUserId },
-            'runtime.launch',
-            true
-          ) !== null
-      );
+      const allowed = await mayPersonRunOccurrence(services.admission, occurrence);
       if (!allowed) {
         return { kind: 'refused', reason: 'authority_denied', policyDenied: true };
       }
@@ -990,6 +977,7 @@ export function createExecutionModule(
       ...createAutomationOperationImplementations({
         automationStore,
         dataRoot,
+        access: admission,
       }),
       ...createExternalTriggerOperationImplementations({
         dataRoot,

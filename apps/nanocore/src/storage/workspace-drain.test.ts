@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { agentOperations } from '../agents/agent-storage.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { stopAgent, stopAgentEffects } from '../runtime/agent-stop.js';
+import { agentOperations } from '../runtime/agent-storage.js';
 import { createGate, getGate } from '../runtime/gate.js';
 import { goalOperations } from '../runtime/goal-commands.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
@@ -61,7 +61,7 @@ import {
 import { ensureLayout, workspaceGenerationPath } from './fs-layout.js';
 import { agentScopeKey } from './lifecycle-bindings-agents.js';
 import { assertLifecycleEffects, declareLifecycleEffects } from './lifecycle-commit-p03.js';
-import { applyScopedMigrations } from './migrate.js';
+import { applyMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
@@ -88,7 +88,7 @@ beforeEach(async () => {
   ensureLayout(dataRoot);
   const db = openCoreDb(dataRoot);
   try {
-    applyScopedMigrations({ scope: 'core', sqlite: db.sqlite, dataRoot });
+    applyMigrations(db);
     db.sqlite
       .prepare(
         `INSERT INTO users (id,display_name,email,email_verified,kind,status,created_at,updated_at) VALUES (?, 'Owner','owner@example.invalid',1,'human','active',1734825600000,1734825600000)`
@@ -1026,17 +1026,13 @@ function makePublicArchiveContext(requestId: string): AdmittedOperationContext {
     actor: {
       userId: caller.userId,
       kind: 'local',
-      isDeploymentAdministrator: true,
-      roles: ['deployment_administrator'],
     },
     caller,
     actorRef: { kind: 'user', id: caller.userId },
-    requestId,
     publicRequestId: requestId,
-    authentication: { kind: 'session', credentialId: null },
+    authentication: { credentialKind: 'session', credentialId: null },
     scope: { kind: 'authorized-workspace-set', workspaceIds: [workspaceId] },
-    signal: undefined,
-  } as AdmittedOperationContext;
+  };
 }
 
 function listIfPresent(dir: string): string[] {

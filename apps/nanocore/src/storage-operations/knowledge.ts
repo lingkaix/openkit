@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   type ActorRef,
   ActorRefSchema,
+  compareCodeUnits,
   type KernelAuditEvent,
   KernelAuditEventSchema,
   KnowledgeBaseIdSchema,
@@ -10,35 +11,28 @@ import {
   type KnowledgeOwnerScope,
   KnowledgeSourceIdSchema,
   RequestIdSchema,
-  readRetainedV1,
   UserIdSchema,
   WorkspaceIdSchema,
-  writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import {
-  type ControlKnowledgeHead,
-  type ControlKnowledgeProposal,
-  type ControlKnowledgeProposalState,
-  type ControlUserMemoryHead,
-  type ControlUserMemoryProposal,
-  type ControlUserMemoryProposalState,
-  decodeControlKnowledgeHead,
-  decodeControlKnowledgeHeadRow,
-  decodeControlKnowledgeProposal,
-  decodeControlUserMemoryProposal,
-  deriveUserMemoryReviewId,
-  encodeControlKnowledgeHeadV1,
-  encodeControlKnowledgeProposalV1,
-  encodeControlUserMemoryProposalV1,
-  type KnowledgeProposalReviewRecord,
-  KnowledgeProposalReviewRecordSchema,
-  UNAMBIGUOUS_KNOWLEDGE_HEAD_CORE_SQL,
-  type UserMemoryProposalReviewRecord,
-  validateProposalReviews,
-  validateUserMemoryProposalReviews,
+  ActorRefReaderSchema,
+  deriveProposalStatus,
+  type NotebookDecisionRecord,
+  NotebookDecisionRecordSchema,
+  type NotebookHeadRecord,
+  NotebookHeadRecordSchema,
+  type NotebookProposalState,
+  type NotebookProposalVersionRecord,
+  NotebookProposalVersionRecordSchema,
+  type NotebookSuppressionRecord,
+  NotebookSuppressionRecordSchema,
+  notebookAuditEventId,
+  notebookDecisionId,
+  notebookSuppressionId,
+  SERVER_SCOPE,
 } from '../knowledge/knowledge-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { NotebookAdmissionRetainedV1Schema } from '../policy/retained-records-v1.js';
@@ -58,549 +52,126 @@ import {
 } from '../storage/core-write-operation-table.js';
 import {
   assertActorIsCaller,
+  authorizeServerCaller,
   authorizeWorkspaceCaller,
   mayReadThreadRecord,
   parseStorageCaller,
   type StorageCaller,
 } from '../storage/storage-caller.js';
 
-interface RawHeadRow {
-  readonly workspace_id: string;
-  readonly knowledge_base_id: string;
-  readonly record_json: string;
-  readonly unambiguous: number;
-}
-
-interface RawProposalRow {
-  readonly workspace_id: string;
-  readonly knowledge_base_id: string;
-  readonly proposal_id: string;
-  readonly record_json: string;
-  readonly reviews_json: string;
-}
-
 /** What the Audit of an applied schema names: the stored report, by its digest. */
 export const SCHEMA_REPORT_RESOURCE = 'knowledge-schema-report:';
 
-/** Thread visibility check returned by `knowledge.head.read`. */
+/** Closed storage scope kinds served by the unified Knowledge storage mechanism. */
+export type NotebookStorageScopeKind = 'workspace' | 'user' | 'server-knowledge';
+
+/** Direct publication commands handled by the unified `publish` operation. */
+export const NOTEBOOK_PUBLISH_COMMANDS = [
+  'knowledge.notebook.create',
+  'knowledge.notebook.update',
+  'knowledge.notebook.delete',
+  'knowledge.notebook.restore',
+  'knowledge.notebook.maintain',
+  'knowledge.source.register',
+  'knowledge.schema.apply',
+  'knowledge.package.import',
+] as const;
+export type NotebookPublishCommand = (typeof NOTEBOOK_PUBLISH_COMMANDS)[number];
+
+const NotebookPublishCommandSchema = z.enum(NOTEBOOK_PUBLISH_COMMANDS);
+const ProposalIdSchema = z.string().regex(/^kp_[a-f0-9]{64}$/);
+const Sha256DigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+
+/** Thread visibility check returned by Workspace `read`. */
 export interface KnowledgeThreadVisibility {
   readonly exists: boolean;
   readonly readable: boolean;
 }
 
-/** Turn lineage & visibility check returned by `knowledge.head.read`. */
+/** Turn lineage & visibility check returned by Workspace `read`. */
 export interface KnowledgeTurnVisibility {
   readonly exists: boolean;
   readonly threadId: string | null;
   readonly readable: boolean;
+  readonly isCompletedWorkerTurn?: boolean | undefined;
 }
 
-/** Item lineage & visibility check returned by `knowledge.head.read`. */
+/** Item lineage & visibility check returned by Workspace `read`. */
 export interface KnowledgeItemVisibility {
   readonly exists: boolean;
   readonly threadId: string | null;
   readonly turnId: string | null;
   readonly readable: boolean;
+  readonly isCompletedWorkerTurn?: boolean | undefined;
 }
 
-const HeadReadPayloadSchema = z.strictObject({
-  workspaceId: WorkspaceIdSchema,
-  knowledgeBaseId: KnowledgeBaseIdSchema.optional(),
-  checkThreadIds: z.array(z.string().min(1)).max(256).optional(),
-  checkTurnIds: z.array(z.string().min(1)).max(256).optional(),
-  checkItemIds: z.array(z.string().min(1)).max(256).optional(),
-});
-
-const HeadInitPayloadSchema = z.strictObject({
-  workspaceId: WorkspaceIdSchema,
-  audits: z.array(KernelAuditEventSchema).min(1).max(8),
-});
-
-const HeadPublishPayloadSchema = z.strictObject({
-  workspaceId: WorkspaceIdSchema,
-  requestId: RequestIdSchema,
-  actor: ActorRefSchema,
-  committedRevision: KnowledgeNotebookRevisionSchema.optional(),
-  semanticInput: z.record(z.string(), z.unknown()),
-  audits: z.array(KernelAuditEventSchema).min(1).max(8).optional(),
-});
-
-const SourceRegisterPayloadSchema = z.strictObject({
-  workspaceId: WorkspaceIdSchema,
-  requestId: RequestIdSchema,
-  actor: ActorRefSchema,
-  sourceId: KnowledgeSourceIdSchema,
-  originatingThreadId: z.string().min(1).nullable().optional(),
-  originatingTurnId: z.string().min(1).nullable().optional(),
-  semanticInput: z.record(z.string(), z.unknown()),
-  audits: z.array(KernelAuditEventSchema).min(1).max(8).optional(),
-});
-
-const ProposalDraftPayloadSchema = z.strictObject({
-  workspaceId: WorkspaceIdSchema,
-  requestId: RequestIdSchema,
-  actor: ActorRefSchema,
-  proposalId: z.string().regex(/^kp_[a-f0-9]{64}$/),
-  semanticInput: z.record(z.string(), z.unknown()),
-  audits: z.array(KernelAuditEventSchema).min(1).max(8).optional(),
-});
-
-const ProposalReadPayloadSchema = z.strictObject({
-  workspaceId: WorkspaceIdSchema,
-  proposalId: z.string().regex(/^kp_[a-f0-9]{64}$/),
-});
-
-const ProposalListPayloadSchema = z.strictObject({
-  workspaceId: WorkspaceIdSchema,
-});
-
-const ProposalReviewPayloadSchema = z.strictObject({
-  workspaceId: WorkspaceIdSchema,
-  requestId: RequestIdSchema,
-  actor: ActorRefSchema,
-  proposalId: z.string().regex(/^kp_[a-f0-9]{64}$/),
-  reviewId: z.string().min(1),
-  review: KnowledgeProposalReviewRecordSchema.optional(),
-  semanticInput: z.record(z.string(), z.unknown()),
-  audits: z.array(KernelAuditEventSchema).min(1).max(8).optional(),
-});
-
-const SchemaApplyPayloadSchema = z.strictObject({
-  workspaceId: WorkspaceIdSchema,
-  requestId: RequestIdSchema,
-  actor: ActorRefSchema,
-  reportDigest: z
-    .string()
-    .regex(/^sha256:[a-f0-9]{64}$/)
-    .optional(),
-  semanticInput: z.record(z.string(), z.unknown()),
-  audits: z.array(KernelAuditEventSchema).min(1).max(2).optional(),
-});
-
-interface SchemaApplyInput extends z.infer<typeof SchemaApplyPayloadSchema> {
-  readonly caller: StorageCaller;
-  readonly expectedHead?: ControlKnowledgeHead | undefined;
-  readonly nextHead?: ControlKnowledgeHead | undefined;
-}
-
-export interface SchemaApplyOutput {
-  /** The stored report of what the change did. */
-  readonly reportDigest: string;
-  readonly head: ControlKnowledgeHead;
-}
-
-interface HeadReadInput {
-  readonly workspaceId: string;
-  readonly caller: StorageCaller;
-  readonly knowledgeBaseId?: string | undefined;
-  readonly checkThreadIds?: readonly string[] | undefined;
-  readonly checkTurnIds?: readonly string[] | undefined;
-  readonly checkItemIds?: readonly string[] | undefined;
-}
-
-export interface HeadReadOutput {
-  readonly head: ControlKnowledgeHead | null;
-  readonly workspaceName: string | null;
-  readonly threads: Readonly<Record<string, KnowledgeThreadVisibility>>;
-  readonly turns: Readonly<Record<string, KnowledgeTurnVisibility>>;
-  readonly items: Readonly<Record<string, KnowledgeItemVisibility>>;
-}
-
-interface HeadInitInput {
-  readonly workspaceId: string;
-  readonly caller: StorageCaller;
-  readonly head: ControlKnowledgeHead;
-  readonly audits: readonly KernelAuditEvent[];
-}
-
-interface HeadInitOutput {
-  readonly head: ControlKnowledgeHead;
-  readonly initialized: boolean;
-}
-
-interface SourceRegisterInput {
-  readonly workspaceId: string;
-  readonly caller: StorageCaller;
-  readonly requestId: string;
-  readonly actor: z.infer<typeof ActorRefSchema>;
-  readonly sourceId: string;
-  readonly originatingThreadId?: string | null | undefined;
-  readonly originatingTurnId?: string | null | undefined;
-  readonly expectedHead?: ControlKnowledgeHead | undefined;
-  readonly nextHead?: ControlKnowledgeHead | undefined;
-  readonly semanticInput: Readonly<Record<string, unknown>>;
-  readonly audits?: readonly KernelAuditEvent[] | undefined;
-}
-
-interface SourceRegisterOutput {
-  readonly sourceId: string;
-  readonly head: ControlKnowledgeHead;
-  readonly committedRevision: string;
+/** What one maintenance request has left. Each member is null when there is no such thing. */
+export interface MaintenanceEffect {
+  /** The revision that the kept Proposal changes, or else the one that the request met. */
   readonly baseRevision: string | null;
-  readonly sourceReferences: readonly string[];
+  /** The revision that the request published. */
+  readonly notebookRevision: string | null;
+  readonly proposalId: string | null;
+  readonly versionNumber?: number | null | undefined;
+  readonly sourceId: string | null;
 }
 
-interface NotebookHeadPublishInput {
-  readonly workspaceId: string;
-  readonly caller: StorageCaller;
-  readonly requestId: string;
-  readonly actor: z.infer<typeof ActorRefSchema>;
-  readonly committedRevision?: string | undefined;
-  readonly expectedHead?: ControlKnowledgeHead | undefined;
-  readonly nextHead?: ControlKnowledgeHead | undefined;
-  readonly semanticInput: Readonly<Record<string, unknown>>;
-  readonly audits?: readonly KernelAuditEvent[] | undefined;
+interface RawHeadRow {
+  readonly knowledge_base_id: string;
+  readonly notebook_commit: string;
+  readonly schema_version: number;
 }
 
-interface NotebookHeadPublishOutput {
-  readonly notebookRevision: string;
-  readonly baseRevision: string | null;
-  readonly sourceReferences: readonly string[];
-  readonly head: ControlKnowledgeHead;
+interface RawProposalRow {
+  readonly proposal_id: string;
+  readonly version_number: number;
+  readonly knowledge_base_id: string;
+  readonly actor_json: string;
+  readonly request_id: string;
+  readonly base_revision: string;
+  readonly proposed_revision: string;
+  readonly kind: string;
+  readonly schema_version: number;
+  readonly created_at: string;
 }
 
-interface ProposalDraftInput {
-  readonly workspaceId: string;
-  readonly caller: StorageCaller;
-  readonly requestId: string;
-  readonly actor: z.infer<typeof ActorRefSchema>;
-  readonly proposalId: string;
-  readonly proposal?: ControlKnowledgeProposal | undefined;
-  readonly semanticInput: Readonly<Record<string, unknown>>;
-  readonly audits?: readonly KernelAuditEvent[] | undefined;
+interface RawDecisionRow {
+  readonly decision_id: string;
+  readonly proposal_id: string;
+  readonly version_number: number;
+  readonly actor_id: string;
+  readonly request_id: string;
+  readonly decision: string;
+  readonly published_revision: string | null;
+  readonly schema_version: number;
+  readonly decided_at: string;
 }
 
-interface ProposalDraftOutput {
-  readonly proposalState: ControlKnowledgeProposalState;
-  readonly head: ControlKnowledgeHead;
-}
-
-interface ProposalReadInput {
-  readonly workspaceId: string;
-  readonly caller: StorageCaller;
-  readonly proposalId: string;
-}
-
-interface ProposalReadOutput {
-  readonly proposalState: ControlKnowledgeProposalState | null;
-  readonly head: ControlKnowledgeHead | null;
-}
-
-interface ProposalListInput {
-  readonly workspaceId: string;
-  readonly caller: StorageCaller;
-}
-
-interface ProposalListOutput {
-  readonly head: ControlKnowledgeHead | null;
-  readonly proposals: readonly ControlKnowledgeProposalState[];
-}
-
-interface ProposalReviewInput {
-  readonly workspaceId: string;
-  readonly caller: StorageCaller;
-  readonly requestId: string;
-  readonly actor: z.infer<typeof ActorRefSchema>;
-  readonly proposalId: string;
-  readonly reviewId: string;
-  readonly review?: KnowledgeProposalReviewRecord | undefined;
-  readonly expectedHead?: ControlKnowledgeHead | undefined;
-  readonly nextHead?: ControlKnowledgeHead | undefined;
-  readonly semanticInput: Readonly<Record<string, unknown>>;
-  readonly audits?: readonly KernelAuditEvent[] | undefined;
-}
-
-interface ProposalReviewOutput {
-  readonly proposalState: ControlKnowledgeProposalState;
-  readonly review: KnowledgeProposalReviewRecord;
-  readonly head: ControlKnowledgeHead;
-  readonly admittedProducer?: ActorRef | undefined;
-  readonly admittedSourceReferences?: readonly string[] | undefined;
-}
-
-function invalidRequest(check: string, stage = 'validate'): never {
-  throw new StorageOperationRefusalError('invalid_request', {
-    owner: 'Knowledge',
-    check,
-    stage,
-  });
-}
-
-function readHeadRowInTx(
-  tx: StorageReadTx,
-  workspaceId: string,
-  knowledgeBaseId?: string
-): ControlKnowledgeHead | null {
-  try {
-    if (knowledgeBaseId !== undefined) {
-      const row = tx.get<RawHeadRow>(
-        `SELECT workspace_id, knowledge_base_id, record_json,
-                ${UNAMBIGUOUS_KNOWLEDGE_HEAD_CORE_SQL} AS unambiguous
-         FROM knowledge_notebook_heads
-         WHERE workspace_id = ? AND knowledge_base_id = ?`,
-        workspaceId,
-        knowledgeBaseId
-      );
-      return decodeControlKnowledgeHeadRow(
-        workspaceId,
-        knowledgeBaseId,
-        row
-          ? {
-              workspaceId: row.workspace_id,
-              knowledgeBaseId: row.knowledge_base_id,
-              recordJson: row.record_json,
-              unambiguous: row.unambiguous,
-            }
-          : null
-      );
-    }
-    const rows = tx.all<RawHeadRow>(
-      `SELECT workspace_id, knowledge_base_id, record_json,
-              ${UNAMBIGUOUS_KNOWLEDGE_HEAD_CORE_SQL} AS unambiguous
-       FROM knowledge_notebook_heads
-       WHERE workspace_id = ?
-       ORDER BY knowledge_base_id`,
-      workspaceId
-    );
-    if (rows.length === 0) return null;
-    if (rows.length > 1) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'head-ambiguous',
-        stage: 'read',
-      });
-    }
-    const row = rows[0]!;
-    return decodeControlKnowledgeHeadRow(workspaceId, undefined, {
-      workspaceId: row.workspace_id,
-      knowledgeBaseId: row.knowledge_base_id,
-      recordJson: row.record_json,
-      unambiguous: row.unambiguous,
-    });
-  } catch (error: unknown) {
-    if (error instanceof StorageOperationRefusalError) throw error;
-    throw new StorageOperationRefusalError(
-      'recovery_required',
-      { owner: 'Knowledge', check: 'head-decode', stage: 'read' },
-      { cause: error }
-    );
-  }
-}
-
-function requireHeadRowInTx(
-  tx: StorageReadTx,
-  workspaceId: string,
-  knowledgeBaseId?: string
-): ControlKnowledgeHead {
-  const head = readHeadRowInTx(tx, workspaceId, knowledgeBaseId);
-  if (!head) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'head-missing',
-      stage: 'read',
-    });
-  }
-  return head;
-}
-
-function casUpdateHeadInTx(
-  tx: StorageWriteTx,
-  expected: ControlKnowledgeHead,
-  next: ControlKnowledgeHead
-): void {
-  if (
-    expected.workspaceId !== next.workspaceId ||
-    expected.knowledgeBaseId !== next.knowledgeBaseId
-  ) {
-    invalidRequest('head-owner-mismatch', 'apply');
-  }
-  const current = readHeadRowInTx(tx, expected.workspaceId, expected.knowledgeBaseId);
-  if (!current || !isDeepStrictEqual(current, expected)) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Knowledge',
-      check: 'head-cas',
-      stage: 'apply',
-    });
-  }
-  const { reference } = expected.schemaContent;
-  const result = tx.run(
-    `UPDATE knowledge_notebook_heads
-     SET record_json = json_set(record_json, '$.notebookCommit', ?, '$.schemaContent', json(?))
-     WHERE workspace_id = ? AND knowledge_base_id = ?
-       AND ${UNAMBIGUOUS_KNOWLEDGE_HEAD_CORE_SQL}
-       AND json_type(record_json, '$.schemaVersion') = 'integer'
-       AND json_extract(record_json, '$.schemaVersion') = 1
-       AND json_type(record_json, '$.requiredFeatures') = 'array'
-       AND json_array_length(record_json, '$.requiredFeatures') = 0
-       AND json_extract(record_json, '$.workspaceId') = ?
-       AND json_extract(record_json, '$.knowledgeBaseId') = ?
-       AND json_extract(record_json, '$.notebookCommit') = ?
-       AND json_extract(record_json, '$.schemaContent.reference.knowledgeBaseId') = ?
-       AND json_extract(record_json, '$.schemaContent.reference.contentDigest') = ?
-       AND json_type(record_json, '$.schemaContent.reference.locator.ownerScope') = 'object'
-       AND NOT EXISTS (
-         SELECT 1 FROM json_each(record_json, '$.schemaContent.reference.locator.ownerScope')
-         WHERE key NOT IN ('kind', 'workspaceId')
-       )
-       AND json_extract(record_json, '$.schemaContent.reference.locator.ownerScope.kind') = 'workspace'
-       AND json_extract(record_json, '$.schemaContent.reference.locator.ownerScope.workspaceId') = ?
-       AND json_extract(record_json, '$.schemaContent.reference.locator.mount') = ?
-       AND json_extract(record_json, '$.schemaContent.reference.locator.path') = ?
-       AND json_type(record_json, '$.schemaContent.reference.range') = 'null'
-       AND json_extract(record_json, '$.schemaContent.reference.availability') = 'available'
-       AND json_type(record_json, '$.schemaContent.byteLength') = 'integer'
-       AND json_extract(record_json, '$.schemaContent.byteLength') = ?
-       AND json_extract(record_json, '$.schemaContent.mediaType') = ?`,
-    next.notebookCommit,
-    JSON.stringify(next.schemaContent),
-    next.workspaceId,
-    next.knowledgeBaseId,
-    expected.workspaceId,
-    expected.knowledgeBaseId,
-    expected.notebookCommit,
-    expected.knowledgeBaseId,
-    reference.contentDigest,
-    expected.workspaceId,
-    reference.locator.mount,
-    reference.locator.path,
-    expected.schemaContent.byteLength,
-    expected.schemaContent.mediaType
-  );
-  if (result.changes !== 1) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Knowledge',
-      check: 'head-cas-update',
-      stage: 'apply',
-    });
-  }
-}
-
-export function decodeRawProposalRow(
-  workspaceId: string,
-  row: RawProposalRow
-): {
-  readonly row: RawProposalRow;
-  readonly state: ControlKnowledgeProposalState;
-  readonly rawReviews: readonly unknown[];
-} {
-  try {
-    const proposal = readRetainedV1(JSON.parse(row.record_json), decodeControlKnowledgeProposal);
-    if (
-      row.workspace_id !== workspaceId ||
-      proposal.workspaceId !== workspaceId ||
-      row.knowledge_base_id !== proposal.knowledgeBaseId ||
-      row.proposal_id !== proposal.proposalId
-    ) {
-      throw new TypeError('Knowledge Proposal physical ownership mismatch.');
-    }
-    const rawReviews: unknown = JSON.parse(row.reviews_json);
-    if (!Array.isArray(rawReviews)) {
-      throw new TypeError('Knowledge Review history is not an array.');
-    }
-    const reviews = validateProposalReviews(
-      proposal,
-      rawReviews.map((record) =>
-        readRetainedV1(record, (value) => {
-          z.array(z.never()).parse((value as { requiredFeatures?: unknown }).requiredFeatures);
-          return value;
-        })
-      )
-    );
-    return { row, state: { proposal, reviews }, rawReviews };
-  } catch (error: unknown) {
-    if (error instanceof StorageOperationRefusalError) throw error;
-    throw new StorageOperationRefusalError(
-      'recovery_required',
-      { owner: 'Knowledge', check: 'proposal-decode', stage: 'read' },
-      { cause: error }
-    );
-  }
-}
-
-function readProposalRowInTx(
-  tx: StorageReadTx,
-  workspaceId: string,
-  proposalId: string
-): ReturnType<typeof decodeRawProposalRow> | null {
-  const row = tx.get<RawProposalRow>(
-    `SELECT workspace_id, knowledge_base_id, proposal_id, record_json, reviews_json
-     FROM knowledge_notebook_proposals
-     WHERE workspace_id = ? AND proposal_id = ?`,
-    workspaceId,
-    proposalId
-  );
-  return row ? decodeRawProposalRow(workspaceId, row) : null;
+interface RawSuppressionRow {
+  readonly suppression_id: string;
+  readonly knowledge_base_id: string;
+  readonly page_id: string;
+  readonly kind: string;
+  readonly last_revision: string;
+  readonly page_digest: string;
+  readonly source_references_json: string;
+  readonly actor_id: string;
+  readonly request_id: string;
+  readonly reason: string | null;
+  readonly created_at: string;
+  readonly lifted_at: string | null;
+  readonly lifted_by: string | null;
+  readonly lifted_request_id: string | null;
+  readonly schema_version: number;
 }
 
 interface RawAuditEvidenceRow {
   readonly action: string;
   readonly resource: string | null;
+  readonly resource_revision: number | null;
   readonly actor_json: string | null;
   readonly notebook_admission_json: string | null;
-  readonly created_at?: string | undefined;
-  readonly occurred_at?: string | undefined;
-  readonly summary?: string | undefined;
-  readonly request_id?: string | null | undefined;
-}
-
-/**
- * Verifies a receipt miss or expiry without relying on the expired row for result derivation (A-PRT-109).
- * Refuses missing live receipts inside the 7-day window, missing receipts before the prune horizon,
- * and expired rows whose identity, input digest, or (when required) creation timestamp contradict
- * the owner's durable records (A-PRT-106).
- */
-function verifyExpiredOrPrunedReceiptInTx(
-  tx: StorageReadTx,
-  input: {
-    readonly commitTimestamp: string;
-    readonly expiredReceipt: StoredIdempotencyReceipt | null;
-    readonly expectedResponseId: string;
-    readonly expectedInputDigest: string;
-    readonly requireTimestampMatchOnExpired?: boolean | undefined;
-    readonly checkPrefix: string;
-  }
-): void {
-  const commitMs = Date.parse(input.commitTimestamp);
-  if (!Number.isFinite(commitMs)) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: `${input.checkPrefix}-invalid-commit-time`,
-      stage: 'replay',
-    });
-  }
-  if (input.expiredReceipt !== null) {
-    if (
-      input.expiredReceipt.responseId !== input.expectedResponseId ||
-      `sha256:${input.expiredReceipt.inputHash}` !== input.expectedInputDigest ||
-      (input.requireTimestampMatchOnExpired &&
-        input.expiredReceipt.createdAt !== input.commitTimestamp)
-    ) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: `${input.checkPrefix}-expired-receipt-contradiction`,
-        stage: 'replay',
-      });
-    }
-    return;
-  }
-  const expiresMs = commitMs + DEFAULT_IDEMPOTENCY_TTL_MS;
-  if (Date.now() < expiresMs) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: `${input.checkPrefix}-live-receipt-missing`,
-      stage: 'replay',
-    });
-  }
-  const horizon = tx.get<{ readonly pruned_through_ms: number }>(
-    'SELECT pruned_through_ms FROM receipt_prune_horizon WHERE id = 1'
-  );
-  if (horizon && horizon.pruned_through_ms < expiresMs) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: `${input.checkPrefix}-receipt-missing-before-prune-horizon`,
-      stage: 'replay',
-    });
-  }
+  readonly created_at: string;
 }
 
 type ExpectedAdmissionAuthority =
@@ -612,35 +183,532 @@ type ExpectedAdmissionAuthority =
       readonly settingDigest: string;
     };
 
+const ExpectedAdmissionAuthoritySchema: z.ZodType<ExpectedAdmissionAuthority> =
+  z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('direct'), instructionReference: z.string().min(1) }),
+    z.strictObject({ kind: z.literal('proposal'), proposalId: ProposalIdSchema }),
+    z.strictObject({
+      kind: z.literal('delegated'),
+      settingReference: z.string().min(1),
+      settingDigest: z.string().min(1),
+    }),
+  ]);
+
+function invalidRequest(check: string, stage = 'validate'): never {
+  throw new StorageOperationRefusalError('invalid_request', {
+    owner: 'Knowledge',
+    check,
+    stage,
+  });
+}
+
+function recoveryRequired(check: string, stage: string, cause?: unknown): never {
+  throw new StorageOperationRefusalError(
+    'recovery_required',
+    { owner: 'Knowledge', check, stage },
+    cause === undefined ? undefined : { cause }
+  );
+}
+
+function conflictRefusal(check: string, stage = 'apply', cause?: unknown): never {
+  throw new StorageOperationRefusalError(
+    'conflict',
+    { owner: 'Knowledge', check, stage },
+    cause === undefined ? undefined : { cause }
+  );
+}
+
 function semanticInputDigest(semanticInput: Readonly<Record<string, unknown>>): string {
   return `sha256:${sha256CanonicalJson(semanticInput)}`;
 }
 
-function parseStoredActorStrict(rawJson: string | null, stage: string): ActorRef {
-  if (!rawJson) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'missing-audit-actor',
-      stage,
+/** Decodes one raw `notebook_heads` SQLite row strictly; fails closed with `recovery_required`. */
+export function decodeNotebookHeadRow(row: RawHeadRow, stage = 'read'): NotebookHeadRecord {
+  try {
+    if (row.schema_version !== 1) {
+      throw new TypeError(`Unsupported notebook_heads schema_version: ${row.schema_version}`);
+    }
+    return NotebookHeadRecordSchema.parse({
+      knowledgeBaseId: row.knowledge_base_id,
+      notebookCommit: row.notebook_commit,
     });
+  } catch (error: unknown) {
+    recoveryRequired('notebook-head-decode', stage, error);
   }
+}
+
+/** Decodes one raw `notebook_proposals` SQLite row strictly; fails closed with `recovery_required`. */
+export function decodeNotebookProposalVersionRow(
+  row: RawProposalRow,
+  scopeKind: NotebookStorageScopeKind,
+  stage = 'read'
+): NotebookProposalVersionRecord {
+  try {
+    if (row.schema_version !== 1) {
+      throw new TypeError(`Unsupported notebook_proposals schema_version: ${row.schema_version}`);
+    }
+    const decoded = NotebookProposalVersionRecordSchema.parse({
+      proposalId: row.proposal_id,
+      versionNumber: row.version_number,
+      knowledgeBaseId: row.knowledge_base_id,
+      actor: ActorRefReaderSchema.parse(JSON.parse(row.actor_json)),
+      requestId: row.request_id,
+      baseRevision: row.base_revision,
+      proposedRevision: row.proposed_revision,
+      kind: row.kind,
+      createdAt: row.created_at,
+    });
+    if (scopeKind !== 'user' && decoded.kind !== 'edit') {
+      throw new TypeError(`Scope ${scopeKind} cannot hold proposal kind ${decoded.kind}.`);
+    }
+    return decoded;
+  } catch (error: unknown) {
+    recoveryRequired('notebook-proposal-decode', stage, error);
+  }
+}
+
+/** Decodes one raw `notebook_decisions` SQLite row strictly; fails closed with `recovery_required`. */
+export function decodeNotebookDecisionRow(
+  row: RawDecisionRow,
+  stage = 'read'
+): NotebookDecisionRecord {
+  try {
+    if (row.schema_version !== 1) {
+      throw new TypeError(`Unsupported notebook_decisions schema_version: ${row.schema_version}`);
+    }
+    return NotebookDecisionRecordSchema.parse({
+      decisionId: row.decision_id,
+      proposalId: row.proposal_id,
+      versionNumber: row.version_number,
+      actorId: row.actor_id,
+      requestId: row.request_id,
+      decision: row.decision,
+      publishedRevision: row.published_revision,
+      decidedAt: row.decided_at,
+    });
+  } catch (error: unknown) {
+    recoveryRequired('notebook-decision-decode', stage, error);
+  }
+}
+
+/** Decodes one raw `notebook_suppressions` SQLite row strictly; fails closed with `recovery_required`. */
+export function decodeNotebookSuppressionRow(
+  row: RawSuppressionRow,
+  scopeKind: NotebookStorageScopeKind,
+  stage = 'read'
+): NotebookSuppressionRecord {
+  try {
+    if (row.schema_version !== 1) {
+      throw new TypeError(
+        `Unsupported notebook_suppressions schema_version: ${row.schema_version}`
+      );
+    }
+    const sourceReferences = z
+      .array(z.string().min(1))
+      .parse(JSON.parse(row.source_references_json));
+    const decoded = NotebookSuppressionRecordSchema.parse({
+      suppressionId: row.suppression_id,
+      knowledgeBaseId: row.knowledge_base_id,
+      pageId: row.page_id,
+      kind: row.kind,
+      lastRevision: row.last_revision,
+      pageDigest: row.page_digest,
+      sourceReferences,
+      actorId: row.actor_id,
+      requestId: row.request_id,
+      reason: row.reason,
+      createdAt: row.created_at,
+      liftedAt: row.lifted_at,
+      liftedBy: row.lifted_by,
+      liftedRequestId: row.lifted_request_id,
+    });
+    if (scopeKind === 'user') {
+      if (
+        decoded.kind !== 'forget' ||
+        decoded.reason !== null ||
+        decoded.liftedAt !== null ||
+        decoded.liftedBy !== null ||
+        decoded.liftedRequestId !== null
+      ) {
+        throw new TypeError('User Memory suppression row violates permanent forget invariants.');
+      }
+    } else {
+      const liftedParts = [decoded.liftedAt, decoded.liftedBy, decoded.liftedRequestId];
+      const allLifted = liftedParts.every((part) => part !== null);
+      const noneLifted = liftedParts.every((part) => part === null);
+      if (decoded.kind !== 'mask' || decoded.reason === null || (!allLifted && !noneLifted)) {
+        throw new TypeError(`Scope ${scopeKind} suppression row violates mask invariants.`);
+      }
+    }
+    return decoded;
+  } catch (error: unknown) {
+    recoveryRequired('notebook-suppression-decode', stage, error);
+  }
+}
+
+/** Reads every row from `notebook_heads` strictly in Knowledge Base order. */
+export function readNotebookHeadsInTx(tx: StorageReadTx, stage = 'read'): NotebookHeadRecord[] {
+  const rows = tx.all<RawHeadRow>(
+    `SELECT knowledge_base_id, notebook_commit, schema_version
+     FROM notebook_heads
+     ORDER BY knowledge_base_id`
+  );
+  return rows.map((row) => decodeNotebookHeadRow(row, stage));
+}
+
+/** Reads the single published notebook head for this database, or null if not yet initialized. */
+export function readSingleNotebookHeadInTx(
+  tx: StorageReadTx,
+  knowledgeBaseId?: string,
+  stage = 'read'
+): NotebookHeadRecord | null {
+  if (knowledgeBaseId !== undefined) {
+    const row = tx.get<RawHeadRow>(
+      `SELECT knowledge_base_id, notebook_commit, schema_version
+       FROM notebook_heads
+       WHERE knowledge_base_id = ?`,
+      knowledgeBaseId
+    );
+    return row ? decodeNotebookHeadRow(row, stage) : null;
+  }
+  const heads = readNotebookHeadsInTx(tx, stage);
+  if (heads.length === 0) return null;
+  if (heads.length > 1) recoveryRequired('head-ambiguous', stage);
+  return heads[0]!;
+}
+
+function requireNotebookHeadInTx(
+  tx: StorageReadTx,
+  knowledgeBaseId?: string,
+  stage = 'read'
+): NotebookHeadRecord {
+  const head = readSingleNotebookHeadInTx(tx, knowledgeBaseId, stage);
+  if (!head) recoveryRequired('head-missing', stage);
+  return head;
+}
+
+const DECISION_PHASE_RANK: Record<NotebookDecisionRecord['decision'], number> = {
+  deferred: 0,
+  accepted: 1,
+  rejected: 1,
+  reversed: 2,
+};
+
+function assembleProposalState(
+  proposalId: string,
+  versionRows: readonly RawProposalRow[],
+  decisionRows: readonly RawDecisionRow[],
+  scopeKind: NotebookStorageScopeKind,
+  stage: string
+): NotebookProposalState {
+  if (versionRows.length === 0) {
+    recoveryRequired('proposal-without-versions', stage);
+  }
+  const versions = versionRows.map((row) =>
+    decodeNotebookProposalVersionRow(row, scopeKind, stage)
+  );
+  versions.sort((left, right) => left.versionNumber - right.versionNumber);
+  const first = versions[0]!;
+  for (let i = 0; i < versions.length; i += 1) {
+    const version = versions[i]!;
+    if (
+      version.proposalId !== proposalId ||
+      version.versionNumber !== i + 1 ||
+      version.knowledgeBaseId !== first.knowledgeBaseId ||
+      version.kind !== first.kind
+    ) {
+      recoveryRequired('proposal-version-sequence-invalid', stage);
+    }
+  }
+  const decisions = decisionRows.map((row) => decodeNotebookDecisionRow(row, stage));
+  const acceptedRows: NotebookDecisionRecord[] = [];
+  const rejectedRows: NotebookDecisionRecord[] = [];
+  const reversedRows: NotebookDecisionRecord[] = [];
+  const deferredRows: NotebookDecisionRecord[] = [];
+  for (const decision of decisions) {
+    if (decision.proposalId !== proposalId || decision.versionNumber > versions.length) {
+      recoveryRequired('proposal-decision-version-invalid', stage);
+    }
+    if (decision.decision === 'accepted') acceptedRows.push(decision);
+    else if (decision.decision === 'rejected') rejectedRows.push(decision);
+    else if (decision.decision === 'reversed') reversedRows.push(decision);
+    else deferredRows.push(decision);
+  }
+  if (acceptedRows.length + rejectedRows.length > 1) {
+    recoveryRequired('proposal-multiple-terminal-decisions', stage);
+  }
+  if (reversedRows.length > 1) {
+    recoveryRequired('proposal-multiple-reversals', stage);
+  }
+  if (reversedRows.length === 1) {
+    if (acceptedRows.length !== 1) {
+      recoveryRequired('proposal-reversal-without-acceptance', stage);
+    }
+    if (reversedRows[0]!.versionNumber !== acceptedRows[0]!.versionNumber) {
+      recoveryRequired('proposal-reversal-version-mismatch', stage);
+    }
+  }
+  const terminal = acceptedRows[0] ?? rejectedRows[0];
+  if (terminal && deferredRows.some((entry) => entry.versionNumber > terminal.versionNumber)) {
+    recoveryRequired('proposal-deferred-after-terminal-version', stage);
+  }
+  decisions.sort(
+    (left, right) =>
+      DECISION_PHASE_RANK[left.decision] - DECISION_PHASE_RANK[right.decision] ||
+      left.versionNumber - right.versionNumber ||
+      compareCodeUnits(left.decidedAt, right.decidedAt) ||
+      compareCodeUnits(left.decisionId, right.decisionId)
+  );
+  return {
+    proposalId,
+    knowledgeBaseId: first.knowledgeBaseId,
+    kind: first.kind,
+    versions,
+    latestVersion: versions[versions.length - 1]!,
+    decisions,
+    status: deriveProposalStatus(decisions),
+  };
+}
+
+/** Verifies A-KNW-11 acceptance Audits for one Proposal so damage stays isolated to that Proposal. */
+function verifyProposalAcceptedAuditsInTx(
+  tx: StorageReadTx,
+  workspaceId: string | null,
+  proposalState: NotebookProposalState,
+  stage: string
+): void {
+  const accepted = proposalState.decisions.find((entry) => entry.decision === 'accepted');
+  if (!accepted) return;
+  if (!accepted.publishedRevision) {
+    recoveryRequired('accepted-proposal-missing-published-revision', stage);
+  }
+  const actor: ActorRef = { kind: 'user', id: accepted.actorId };
+  const decideAudit = requireExactAuditRow(tx, {
+    workspaceId,
+    requestId: accepted.requestId,
+    action: 'knowledge.proposal.decide',
+    resource: `knowledge-proposal:${proposalState.proposalId}`,
+    resourceRevision: accepted.versionNumber,
+    actor,
+    stage,
+  });
+  const admitAudit = requireExactAuditRow(tx, {
+    workspaceId,
+    requestId: accepted.requestId,
+    action: 'knowledge.notebook.admit',
+    resource: `knowledge-notebook:${accepted.publishedRevision}`,
+    actor,
+    stage,
+  });
+  if (
+    decideAudit.created_at !== accepted.decidedAt ||
+    admitAudit.created_at !== accepted.decidedAt
+  ) {
+    recoveryRequired('accepted-proposal-audit-time-mismatch', stage);
+  }
+}
+
+/** Reads one Proposal with all its versions and decisions strictly; throws `recovery_required` on corruption. */
+export function readNotebookProposalInTx(
+  tx: StorageReadTx,
+  proposalId: string,
+  scopeKind: NotebookStorageScopeKind,
+  stage = 'read',
+  workspaceId?: string | null
+): NotebookProposalState | null {
+  const versionRows = tx.all<RawProposalRow>(
+    `SELECT proposal_id, version_number, knowledge_base_id, actor_json, request_id,
+            base_revision, proposed_revision, kind, schema_version, created_at
+     FROM notebook_proposals
+     WHERE proposal_id = ?
+     ORDER BY version_number`,
+    proposalId
+  );
+  const decisionRows = tx.all<RawDecisionRow>(
+    `SELECT decision_id, proposal_id, version_number, actor_id, request_id,
+            decision, published_revision, schema_version, decided_at
+     FROM notebook_decisions
+     WHERE proposal_id = ?
+     ORDER BY version_number, decided_at, decision_id`,
+    proposalId
+  );
+  if (versionRows.length === 0 && decisionRows.length === 0) return null;
+  const state = assembleProposalState(proposalId, versionRows, decisionRows, scopeKind, stage);
+  if (workspaceId !== undefined) {
+    verifyProposalAcceptedAuditsInTx(tx, workspaceId, state, stage);
+  }
+  return state;
+}
+
+/**
+ * Lists all Proposals without letting one damaged Proposal block the rest of the list.
+ * Damaged Proposal IDs are returned separately so administrators see recovery-needed items and
+ * backup verification refuses them cleanly.
+ */
+export function listNotebookProposalsInTx(
+  tx: StorageReadTx,
+  scopeKind: NotebookStorageScopeKind,
+  stage = 'read',
+  workspaceId?: string | null
+): {
+  readonly proposals: readonly NotebookProposalState[];
+  readonly damagedProposalIds: readonly string[];
+} {
+  const versionRows = tx.all<RawProposalRow>(
+    `SELECT proposal_id, version_number, knowledge_base_id, actor_json, request_id,
+            base_revision, proposed_revision, kind, schema_version, created_at
+     FROM notebook_proposals
+     ORDER BY created_at, proposal_id, version_number`
+  );
+  const decisionRows = tx.all<RawDecisionRow>(
+    `SELECT decision_id, proposal_id, version_number, actor_id, request_id,
+            decision, published_revision, schema_version, decided_at
+     FROM notebook_decisions
+     ORDER BY version_number, decided_at, decision_id`
+  );
+  const versionsByProposal = new Map<string, RawProposalRow[]>();
+  const decisionsByProposal = new Map<string, RawDecisionRow[]>();
+  const proposalOrder: string[] = [];
+  const seen = new Set<string>();
+  for (const row of versionRows) {
+    if (!seen.has(row.proposal_id)) {
+      seen.add(row.proposal_id);
+      proposalOrder.push(row.proposal_id);
+    }
+    const list = versionsByProposal.get(row.proposal_id) ?? [];
+    list.push(row);
+    versionsByProposal.set(row.proposal_id, list);
+  }
+  for (const row of decisionRows) {
+    if (!seen.has(row.proposal_id)) {
+      seen.add(row.proposal_id);
+      proposalOrder.push(row.proposal_id);
+    }
+    const list = decisionsByProposal.get(row.proposal_id) ?? [];
+    list.push(row);
+    decisionsByProposal.set(row.proposal_id, list);
+  }
+  const proposals: NotebookProposalState[] = [];
+  const damagedProposalIds: string[] = [];
+  for (const proposalId of proposalOrder) {
+    try {
+      const state = assembleProposalState(
+        proposalId,
+        versionsByProposal.get(proposalId) ?? [],
+        decisionsByProposal.get(proposalId) ?? [],
+        scopeKind,
+        stage
+      );
+      if (workspaceId !== undefined) {
+        verifyProposalAcceptedAuditsInTx(tx, workspaceId, state, stage);
+      }
+      proposals.push(state);
+    } catch (error: unknown) {
+      if (error instanceof StorageOperationRefusalError && error.code === 'recovery_required') {
+        damagedProposalIds.push(proposalId);
+      } else {
+        throw error;
+      }
+    }
+  }
+  return { proposals, damagedProposalIds };
+}
+
+/** Reads forgotten (User) or masked (Workspace/Server) page records strictly. */
+export function readNotebookSuppressionsInTx(
+  tx: StorageReadTx,
+  scopeKind: NotebookStorageScopeKind,
+  options?: { readonly activeOnly?: boolean; readonly stage?: string }
+): NotebookSuppressionRecord[] {
+  const activeOnly = options?.activeOnly ?? true;
+  const stage = options?.stage ?? 'read';
+  const rows = tx.all<RawSuppressionRow>(
+    activeOnly
+      ? `SELECT suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+                source_references_json, actor_id, request_id, reason, created_at,
+                lifted_at, lifted_by, lifted_request_id, schema_version
+         FROM notebook_suppressions
+         WHERE lifted_at IS NULL
+         ORDER BY created_at, suppression_id`
+      : `SELECT suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+                source_references_json, actor_id, request_id, reason, created_at,
+                lifted_at, lifted_by, lifted_request_id, schema_version
+         FROM notebook_suppressions
+         ORDER BY created_at, suppression_id`
+  );
+  return rows.map((row) => decodeNotebookSuppressionRow(row, scopeKind, stage));
+}
+
+function casUpdateHeadInTx(
+  tx: StorageWriteTx,
+  expected: NotebookHeadRecord,
+  next: NotebookHeadRecord
+): void {
+  if (expected.knowledgeBaseId !== next.knowledgeBaseId) {
+    invalidRequest('head-kb-mismatch', 'apply');
+  }
+  const current = readSingleNotebookHeadInTx(tx, expected.knowledgeBaseId, 'apply');
+  if (!current || current.notebookCommit !== expected.notebookCommit) {
+    conflictRefusal('head-cas', 'apply');
+  }
+  const result = tx.run(
+    `UPDATE notebook_heads
+     SET notebook_commit = ?
+     WHERE knowledge_base_id = ? AND notebook_commit = ? AND schema_version = 1`,
+    next.notebookCommit,
+    expected.knowledgeBaseId,
+    expected.notebookCommit
+  );
+  if (result.changes !== 1) {
+    conflictRefusal('head-cas-update', 'apply');
+  }
+}
+
+function verifyExpiredOrPrunedReceiptInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly commitTimestamp: string;
+    readonly expiredReceipt: StoredIdempotencyReceipt | null;
+    readonly expectedResponseId: string;
+    readonly expectedInputDigest?: string | undefined;
+    readonly checkPrefix: string;
+  }
+): void {
+  const commitMs = Date.parse(input.commitTimestamp);
+  if (!Number.isFinite(commitMs)) {
+    recoveryRequired(`${input.checkPrefix}-invalid-commit-time`, 'replay');
+  }
+  if (input.expiredReceipt !== null) {
+    if (
+      input.expiredReceipt.responseId !== input.expectedResponseId ||
+      (input.expectedInputDigest !== undefined &&
+        `sha256:${input.expiredReceipt.inputHash}` !== input.expectedInputDigest)
+    ) {
+      recoveryRequired(`${input.checkPrefix}-expired-receipt-contradiction`, 'replay');
+    }
+    return;
+  }
+  const expiresMs = commitMs + DEFAULT_IDEMPOTENCY_TTL_MS;
+  if (Date.now() < expiresMs) {
+    recoveryRequired(`${input.checkPrefix}-live-receipt-missing`, 'replay');
+  }
+  const horizon = tx.get<{ readonly pruned_through_ms: number }>(
+    'SELECT pruned_through_ms FROM receipt_prune_horizon WHERE id = 1'
+  );
+  if (horizon && horizon.pruned_through_ms < expiresMs) {
+    recoveryRequired(`${input.checkPrefix}-receipt-missing-before-prune-horizon`, 'replay');
+  }
+}
+
+function parseStoredActorStrict(rawJson: string | null, stage: string): ActorRef {
+  if (!rawJson) recoveryRequired('missing-audit-actor', stage);
   try {
     const parsed = ActorRefSchema.safeParse(JSON.parse(rawJson));
-    if (!parsed.success) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'invalid-audit-actor',
-        stage,
-      });
-    }
+    if (!parsed.success) recoveryRequired('invalid-audit-actor', stage);
     return parsed.data;
   } catch (error: unknown) {
     if (error instanceof StorageOperationRefusalError) throw error;
-    throw new StorageOperationRefusalError(
-      'recovery_required',
-      { owner: 'Knowledge', check: 'invalid-audit-actor', stage },
-      { cause: error }
-    );
+    recoveryRequired('invalid-audit-actor', stage, error);
   }
 }
 
@@ -657,31 +725,15 @@ function parseVerifiedNotebookAdmission(
   },
   stage = 'project'
 ): KnowledgeNotebookAdmission {
-  if (!rawJson) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'missing-notebook-admission',
-      stage,
-    });
-  }
+  if (!rawJson) recoveryRequired('missing-notebook-admission', stage);
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);
   } catch (error: unknown) {
-    throw new StorageOperationRefusalError(
-      'recovery_required',
-      { owner: 'Knowledge', check: 'invalid-notebook-admission', stage },
-      { cause: error }
-    );
+    recoveryRequired('invalid-notebook-admission', stage, error);
   }
   const checked = NotebookAdmissionRetainedV1Schema.safeParse(parsed);
-  if (!checked.success) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'invalid-notebook-admission',
-      stage,
-    });
-  }
+  if (!checked.success) recoveryRequired('invalid-notebook-admission', stage);
   const admission = checked.data;
   if (
     (expected.ownerScope !== undefined &&
@@ -695,309 +747,193 @@ function parseVerifiedNotebookAdmission(
     (expected.inputDigest !== undefined && admission.inputDigest !== expected.inputDigest) ||
     (expected.producer !== undefined && !isDeepStrictEqual(admission.producer, expected.producer))
   ) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'notebook-admission-mismatch',
-      stage,
-    });
+    recoveryRequired('notebook-admission-mismatch', stage);
   }
   return admission;
 }
 
-function requireExactWorkspaceAuditRow(
+function queryAuditRows(
+  tx: StorageReadTx,
+  workspaceId: string | null,
+  requestId: string,
+  actions: readonly string[]
+): RawAuditEvidenceRow[] {
+  const placeholders = actions.map(() => '?').join(', ');
+  if (workspaceId === null) {
+    return tx.all<RawAuditEvidenceRow>(
+      `SELECT action, resource, resource_revision, actor_json, notebook_admission_json, created_at
+       FROM audit_events
+       WHERE workspace_id IS NULL AND request_id = ? AND outcome = 'succeeded'
+         AND action IN (${placeholders})`,
+      requestId,
+      ...actions
+    );
+  }
+  return tx.all<RawAuditEvidenceRow>(
+    `SELECT action, resource, resource_revision, actor_json, notebook_admission_json, created_at
+     FROM audit_events
+     WHERE workspace_id = ? AND request_id = ? AND outcome = 'succeeded'
+       AND action IN (${placeholders})`,
+    workspaceId,
+    requestId,
+    ...actions
+  );
+}
+
+function requireExactAuditRow(
   tx: StorageReadTx,
   input: {
-    readonly workspaceId: string;
+    readonly workspaceId: string | null;
     readonly requestId: string;
     readonly action: string;
     readonly resource: string;
+    readonly resourceRevision?: number | null | undefined;
     readonly actor: ActorRef;
+    readonly stage?: string;
   }
 ): RawAuditEvidenceRow {
-  const rows = tx.all<RawAuditEvidenceRow>(
-    `SELECT action, resource, actor_json, notebook_admission_json FROM audit_events
-     WHERE workspace_id = ? AND request_id = ? AND action = ? AND resource = ? AND outcome = 'succeeded'`,
-    input.workspaceId,
-    input.requestId,
-    input.action,
-    input.resource
-  );
-  const matching = rows.filter((row) =>
-    isDeepStrictEqual(parseStoredActorStrict(row.actor_json, 'project'), input.actor)
+  const stage = input.stage ?? 'project';
+  const rows = queryAuditRows(tx, input.workspaceId, input.requestId, [input.action]);
+  const matching = rows.filter(
+    (row) =>
+      row.resource === input.resource &&
+      (input.resourceRevision === undefined || row.resource_revision === input.resourceRevision) &&
+      isDeepStrictEqual(parseStoredActorStrict(row.actor_json, stage), input.actor)
   );
   if (matching.length !== 1) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: `missing-audit-${input.action}`,
-      stage: 'project',
-    });
+    recoveryRequired(`missing-audit-${input.action}`, stage);
   }
   return matching[0]!;
 }
 
-function verifyWorkspaceAdmissionAuditPair(
+/**
+ * Notebook head and prior-admission checks. They name their index, because the planner of SQLite
+ * can prefer `audit_events_workspace_idx`, which reads every Audit event of the Workspace.
+ */
+export const NOTEBOOK_ADMISSION_AUDIT_QUERIES = {
+  headNullWorkspace: `SELECT 1 AS ok FROM audit_events INDEXED BY audit_events_notebook_admit_candidate_idx
+     WHERE action = 'knowledge.notebook.admit'
+       AND workspace_id IS NULL
+       AND json_extract(notebook_admission_json, '$.candidateRevision') = ?
+       AND outcome = 'succeeded'
+       AND (resource = ? OR resource GLOB 'knowledge-source:*')
+     LIMIT 1`,
+  headWorkspace: `SELECT 1 AS ok FROM audit_events INDEXED BY audit_events_notebook_admit_candidate_idx
+     WHERE action = 'knowledge.notebook.admit'
+       AND workspace_id = ?
+       AND json_extract(notebook_admission_json, '$.candidateRevision') = ?
+       AND outcome = 'succeeded'
+       AND (resource = ? OR resource GLOB 'knowledge-source:*')
+     LIMIT 1`,
+  priorNullWorkspace: `SELECT 1 AS ok FROM audit_events INDEXED BY audit_events_notebook_admit_candidate_idx
+     WHERE action = 'knowledge.notebook.admit'
+       AND workspace_id IS NULL
+       AND outcome = 'succeeded'
+     LIMIT 1`,
+  priorWorkspace: `SELECT 1 AS ok FROM audit_events INDEXED BY audit_events_notebook_admit_candidate_idx
+     WHERE action = 'knowledge.notebook.admit'
+       AND workspace_id = ?
+       AND outcome = 'succeeded'
+     LIMIT 1`,
+} as const;
+
+/** Indexed check that the current published head has its `knowledge.notebook.admit` Audit. */
+function hasHeadAdmissionAuditInTx(
+  tx: StorageReadTx,
+  workspaceId: string | null,
+  notebookCommit: string
+): boolean {
+  const resource = `knowledge-notebook:${notebookCommit}`;
+  const row =
+    workspaceId === null
+      ? tx.get<{ readonly ok: number }>(
+          NOTEBOOK_ADMISSION_AUDIT_QUERIES.headNullWorkspace,
+          notebookCommit,
+          resource
+        )
+      : tx.get<{ readonly ok: number }>(
+          NOTEBOOK_ADMISSION_AUDIT_QUERIES.headWorkspace,
+          workspaceId,
+          notebookCommit,
+          resource
+        );
+  return row !== undefined;
+}
+
+/** Single shared verification that admission, completion, and notebook admission payload agree. */
+function verifyAdmissionAuditPairInTx(
   tx: StorageReadTx,
   input: {
-    readonly workspaceId: string;
+    readonly workspaceId: string | null;
+    readonly ownerScope: KnowledgeOwnerScope;
     readonly requestId: string;
-    readonly commandName: string;
     readonly actor: ActorRef;
+    readonly completionAction: string;
     readonly admitResource: string;
     readonly completionResource: string;
+    readonly completionResourceRevision?: number | null | undefined;
     readonly authority: ExpectedAdmissionAuthority;
     readonly candidateRevision?: string | undefined;
-    readonly baseRevision?: string | null | undefined;
-    readonly inputDigest: string;
-    readonly producer?: ActorRef | undefined;
+    readonly inputDigest?: string | undefined;
+    readonly producer: ActorRef;
+    readonly completionHasAdmission?: boolean | undefined;
+    readonly stage: string;
   }
-): KnowledgeNotebookAdmission {
-  const admitRow = requireExactWorkspaceAuditRow(tx, {
+): { readonly admission: KnowledgeNotebookAdmission; readonly createdAt: string } {
+  const admitRow = requireExactAuditRow(tx, {
     workspaceId: input.workspaceId,
     requestId: input.requestId,
     action: 'knowledge.notebook.admit',
     resource: input.admitResource,
     actor: input.actor,
+    stage: input.stage,
   });
-  const completionRow = requireExactWorkspaceAuditRow(tx, {
+  const completionRow = requireExactAuditRow(tx, {
     workspaceId: input.workspaceId,
     requestId: input.requestId,
-    action: input.commandName,
+    action: input.completionAction,
     resource: input.completionResource,
+    ...(input.completionResourceRevision !== undefined
+      ? { resourceRevision: input.completionResourceRevision }
+      : {}),
     actor: input.actor,
+    stage: input.stage,
   });
   const expected = {
-    ownerScope: { kind: 'workspace' as const, workspaceId: input.workspaceId },
+    ownerScope: input.ownerScope,
     requestId: input.requestId,
     authority: input.authority,
     candidateRevision: input.candidateRevision,
-    baseRevision: input.baseRevision,
     inputDigest: input.inputDigest,
     producer: input.producer,
   };
-  const admitAdmission = parseVerifiedNotebookAdmission(
+  const admitParsed = parseVerifiedNotebookAdmission(
     admitRow.notebook_admission_json,
     expected,
-    'project'
+    input.stage
   );
-  const completionAdmission = parseVerifiedNotebookAdmission(
-    completionRow.notebook_admission_json,
-    expected,
-    'project'
-  );
-  if (!isDeepStrictEqual(admitAdmission, completionAdmission)) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'notebook-admission-disagreement',
-      stage: 'project',
-    });
+  if (input.completionHasAdmission !== false) {
+    const completionParsed = parseVerifiedNotebookAdmission(
+      completionRow.notebook_admission_json,
+      expected,
+      input.stage
+    );
+    if (!isDeepStrictEqual(admitParsed, completionParsed)) {
+      recoveryRequired('notebook-admission-disagreement', input.stage);
+    }
   }
-  return admitAdmission;
+  return { admission: admitParsed, createdAt: admitRow.created_at };
 }
 
-function collectScopedWorkspaceAuditRows(
-  tx: StorageReadTx,
-  input: {
-    readonly workspaceId: string;
-    readonly requestId: string;
-    readonly commandName: string;
-    readonly actor: ActorRef;
-    readonly authority?: ExpectedAdmissionAuthority | undefined;
-    readonly expectedCompletionResource?: string | undefined;
-    readonly corruptAdmitResourcePrefix?: string | undefined;
-  }
-): {
-  readonly completionRows: readonly RawAuditEvidenceRow[];
-  readonly admitRows: readonly RawAuditEvidenceRow[];
-} {
-  const actions = input.authority
-    ? [input.commandName, 'knowledge.notebook.admit']
-    : [input.commandName];
-  const rows =
-    actions.length === 2
-      ? tx.all<RawAuditEvidenceRow>(
-          `SELECT action, resource, actor_json, notebook_admission_json FROM audit_events
-           WHERE workspace_id = ? AND request_id = ? AND outcome = 'succeeded'
-             AND action IN (?, 'knowledge.notebook.admit')`,
-          input.workspaceId,
-          input.requestId,
-          input.commandName
-        )
-      : tx.all<RawAuditEvidenceRow>(
-          `SELECT action, resource, actor_json, notebook_admission_json FROM audit_events
-           WHERE workspace_id = ? AND request_id = ? AND outcome = 'succeeded'
-             AND action = ?`,
-          input.workspaceId,
-          input.requestId,
-          input.commandName
+function hasPriorAdmissionAuditInTx(tx: StorageReadTx, workspaceId: string | null): boolean {
+  const row =
+    workspaceId === null
+      ? tx.get<{ readonly ok: number }>(NOTEBOOK_ADMISSION_AUDIT_QUERIES.priorNullWorkspace)
+      : tx.get<{ readonly ok: number }>(
+          NOTEBOOK_ADMISSION_AUDIT_QUERIES.priorWorkspace,
+          workspaceId
         );
-
-  const completionRows: RawAuditEvidenceRow[] = [];
-  const admitRows: RawAuditEvidenceRow[] = [];
-  for (const row of rows) {
-    const storedActor = parseStoredActorStrict(row.actor_json, 'replay');
-    if (!isDeepStrictEqual(storedActor, input.actor)) continue;
-    if (row.action === input.commandName) {
-      if (
-        input.expectedCompletionResource !== undefined &&
-        row.resource !== input.expectedCompletionResource
-      ) {
-        continue;
-      }
-      completionRows.push(row);
-      continue;
-    }
-    if (row.action === 'knowledge.notebook.admit' && input.authority) {
-      if (!row.notebook_admission_json) {
-        if (
-          input.corruptAdmitResourcePrefix === undefined ||
-          row.resource?.startsWith(input.corruptAdmitResourcePrefix)
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'missing-notebook-admission',
-            stage: 'replay',
-          });
-        }
-        continue;
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(row.notebook_admission_json);
-      } catch (error: unknown) {
-        if (
-          input.corruptAdmitResourcePrefix === undefined ||
-          row.resource?.startsWith(input.corruptAdmitResourcePrefix)
-        ) {
-          throw new StorageOperationRefusalError(
-            'recovery_required',
-            { owner: 'Knowledge', check: 'invalid-notebook-admission', stage: 'replay' },
-            { cause: error }
-          );
-        }
-        continue;
-      }
-      const checked = NotebookAdmissionRetainedV1Schema.safeParse(parsed);
-      if (!checked.success) {
-        if (
-          input.corruptAdmitResourcePrefix === undefined ||
-          row.resource?.startsWith(input.corruptAdmitResourcePrefix)
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'invalid-notebook-admission',
-            stage: 'replay',
-          });
-        }
-        continue;
-      }
-      if (isDeepStrictEqual(checked.data.authority, input.authority)) {
-        admitRows.push(row);
-      }
-    }
-  }
-  return { completionRows, admitRows };
-}
-
-function findPriorDirectWorkspaceAdmission(
-  tx: StorageReadTx,
-  input: {
-    readonly workspaceId: string;
-    readonly requestId: string;
-    readonly commandName: string;
-    readonly actor: ActorRef;
-    /** Without it, the request itself is the authority. */
-    readonly authority?: ExpectedAdmissionAuthority | undefined;
-    readonly semanticInput: Readonly<Record<string, unknown>>;
-    readonly expiredReceipt: StoredIdempotencyReceipt | null;
-    readonly resourceKind: 'notebook' | 'source';
-    readonly expectedSourceId?: string | undefined;
-  }
-): EarlierRequest {
-  const authority: ExpectedAdmissionAuthority = input.authority ?? {
-    kind: 'direct',
-    instructionReference: `${input.commandName}:${input.requestId}`,
-  };
-  const { completionRows, admitRows } = collectScopedWorkspaceAuditRows(tx, {
-    workspaceId: input.workspaceId,
-    requestId: input.requestId,
-    commandName: input.commandName,
-    actor: input.actor,
-    authority,
-    corruptAdmitResourcePrefix:
-      input.resourceKind === 'notebook' ? 'knowledge-notebook:' : 'knowledge-source:',
-  });
-  if (completionRows.length === 0 && admitRows.length === 0) {
-    if (input.expiredReceipt !== null) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'expired-receipt-without-audit',
-        stage: 'replay',
-      });
-    }
-    return 'never-happened';
-  }
-  if (input.expiredReceipt === null) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'prior-effect-without-receipt',
-      stage: 'replay',
-    });
-  }
-  if (completionRows.length !== 1 || admitRows.length !== 1) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'incomplete-prior-audit',
-      stage: 'replay',
-    });
-  }
-  const ownerScope: KnowledgeOwnerScope = { kind: 'workspace', workspaceId: input.workspaceId };
-  const expectedBase = {
-    ownerScope,
-    requestId: input.requestId,
-    authority,
-    producer: input.actor,
-  };
-  const admitAdmission = parseVerifiedNotebookAdmission(
-    admitRows[0]!.notebook_admission_json,
-    expectedBase,
-    'replay'
-  );
-  const completionAdmission = parseVerifiedNotebookAdmission(
-    completionRows[0]!.notebook_admission_json,
-    expectedBase,
-    'replay'
-  );
-  if (!isDeepStrictEqual(admitAdmission, completionAdmission)) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'notebook-admission-disagreement',
-      stage: 'replay',
-    });
-  }
-  const priorResponseId =
-    input.resourceKind === 'notebook'
-      ? admitAdmission.candidateRevision
-      : (input.expectedSourceId ?? '');
-  const expectedResource =
-    input.resourceKind === 'notebook'
-      ? `knowledge-notebook:${admitAdmission.candidateRevision}`
-      : `knowledge-source:${priorResponseId}`;
-  if (
-    !priorResponseId ||
-    admitRows[0]!.resource !== expectedResource ||
-    completionRows[0]!.resource !== expectedResource ||
-    input.expiredReceipt.responseId !== priorResponseId ||
-    admitAdmission.inputDigest !== `sha256:${input.expiredReceipt.inputHash}`
-  ) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'prior-audit-receipt-mismatch',
-      stage: 'replay',
-    });
-  }
-  return admitAdmission.inputDigest === semanticInputDigest(input.semanticInput)
-    ? { repeats: priorResponseId }
-    : 'key-used';
+  return row !== undefined;
 }
 
 function checkThreadVisibilityInTx(
@@ -1011,3714 +947,2937 @@ function checkThreadVisibilityInTx(
   return { exists: true, readable: mayReadThreadRecord(row.thread, caller) };
 }
 
-function validateAuditsForWorkspace(
+function assertWorkspaceSourceOriginInTx(
+  tx: StorageReadTx,
   workspaceId: string,
-  audits: readonly KernelAuditEvent[]
+  caller: StorageCaller,
+  originatingThreadId?: string | null,
+  originatingTurnId?: string | null
 ): void {
-  for (const event of audits) {
-    if (event.workspaceId !== workspaceId) {
-      invalidRequest('audit-workspace-mismatch', 'validate');
+  if (originatingThreadId) {
+    const vis = checkThreadVisibilityInTx(tx, workspaceId, originatingThreadId, caller);
+    if (!vis.exists) {
+      throw new StorageOperationRefusalError('not_found', {
+        owner: 'Knowledge',
+        check: 'source-origin-thread',
+        stage: 'apply',
+      });
+    }
+    if (!vis.readable) {
+      throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+        owner: 'Knowledge',
+        check: 'source-origin-thread',
+        stage: 'apply',
+      });
+    }
+  }
+  if (originatingTurnId) {
+    const turnRow = tx.get<{ readonly id: string; readonly thread_id: string }>(
+      'SELECT id, thread_id FROM control_turns WHERE id = ?',
+      originatingTurnId
+    );
+    if (!turnRow) {
+      throw new StorageOperationRefusalError('not_found', {
+        owner: 'Knowledge',
+        check: 'source-origin-turn',
+        stage: 'apply',
+      });
+    }
+    if (originatingThreadId && turnRow.thread_id !== originatingThreadId) {
+      invalidRequest('source-origin-turn-thread-mismatch', 'apply');
+    }
+    const vis = checkThreadVisibilityInTx(tx, workspaceId, turnRow.thread_id, caller);
+    if (!vis.exists || !vis.readable) {
+      throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+        owner: 'Knowledge',
+        check: 'source-origin-turn-thread',
+        stage: 'apply',
+      });
     }
   }
 }
 
-function defineNotebookHeadPublishOp(
-  op: string,
-  commandName: string,
-  /** By default the request itself is the authority. */
-  authorityOf: (input: NotebookHeadPublishInput) => ExpectedAdmissionAuthority = (input) => ({
-    kind: 'direct',
-    instructionReference: `${commandName}:${input.requestId}`,
-  })
-) {
-  return {
-    kind: 'write' as const,
-    op,
-    families: ['workspace'] as const,
-    validateInput: (payload: unknown): NotebookHeadPublishInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = HeadPublishPayloadSchema.safeParse({
-        workspaceId: record?.workspaceId,
-        requestId: record?.requestId,
-        actor: record?.actor,
-        committedRevision: record?.committedRevision,
-        semanticInput: record?.semanticInput,
-        audits: record?.audits,
-      });
-      if (!parsed.success) invalidRequest(`${commandName}-payload`);
-      let expectedHead: ControlKnowledgeHead | undefined;
-      let nextHead: ControlKnowledgeHead | undefined;
-      if (record?.expectedHead !== undefined || record?.nextHead !== undefined) {
-        try {
-          expectedHead = decodeControlKnowledgeHead({
-            ...(record?.expectedHead as Record<string, unknown>),
-            requiredFeatures: [],
-          });
-          nextHead = decodeControlKnowledgeHead({
-            ...(record?.nextHead as Record<string, unknown>),
-            requiredFeatures: [],
-          });
-        } catch {
-          invalidRequest(`${commandName}-head`);
-        }
-        if (
-          expectedHead.workspaceId !== parsed.data.workspaceId ||
-          nextHead.workspaceId !== parsed.data.workspaceId ||
-          expectedHead.knowledgeBaseId !== nextHead.knowledgeBaseId
-        ) {
-          invalidRequest(`${commandName}-head-owner`);
-        }
-      }
-      assertActorIsCaller(parsed.data.actor, caller);
-      if (parsed.data.audits) {
-        validateAuditsForWorkspace(parsed.data.workspaceId, parsed.data.audits);
-      }
-      const committedRevision = parsed.data.committedRevision ?? nextHead?.notebookCommit;
-      return {
-        ...parsed.data,
-        committedRevision,
-        caller,
-        expectedHead,
-        nextHead,
-      };
-    },
-    bindSubject: (input: NotebookHeadPublishInput) => `workspace:${input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, input: NotebookHeadPublishInput) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as NotebookHeadPublishOutput,
-    answer: {
-      requested: (_ctx: StorageReadContext, input: NotebookHeadPublishInput) =>
-        input.committedRevision ?? input.nextHead?.notebookCommit ?? null,
-      key: (result: NotebookHeadPublishOutput) => result.notebookRevision,
-      project: (
-        tx: StorageReadTx,
-        input: NotebookHeadPublishInput,
-        source: { readonly receipt: StoredIdempotencyReceipt | null }
-      ): NotebookHeadPublishOutput => {
-        const revision = source.receipt ? source.receipt.responseId : input.committedRevision;
-        if (!revision) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'missing-revision',
-            stage: 'project',
-          });
-        }
-        const resource = `knowledge-notebook:${revision}`;
-        const admission = verifyWorkspaceAdmissionAuditPair(tx, {
-          workspaceId: input.workspaceId,
-          requestId: input.requestId,
-          commandName,
-          actor: input.actor,
-          admitResource: resource,
-          completionResource: resource,
-          authority: authorityOf(input),
-          candidateRevision: revision,
-          inputDigest: semanticInputDigest(input.semanticInput),
-          producer: input.actor,
-        });
-        return {
-          notebookRevision: revision,
-          baseRevision: admission.baseRevision,
-          sourceReferences: admission.sourceReferences,
-          head: requireHeadRowInTx(tx, input.workspaceId, input.nextHead?.knowledgeBaseId),
-        };
-      },
-    },
-    receipt: {
-      mode: 'required' as const,
-      commandName,
-      allocatedIdField: 'committedRevision' as const,
-      keyFromInput: (input: NotebookHeadPublishInput) => ({
-        requestId: input.requestId,
-        scope: { workspaceId: input.workspaceId, actorId: input.actor.id },
-        semanticInput: input.semanticInput,
-        responseKind: 'knowledge_notebook_revision',
-        responseId: input.committedRevision ?? input.nextHead?.notebookCommit ?? 'replay-probe',
-      }),
-      authorizeReplay: (ctx: StorageReadContext, input: NotebookHeadPublishInput) =>
-        authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-      checkPriorEffectOnMiss: (
-        tx: StorageReadTx,
-        input: NotebookHeadPublishInput,
-        expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest =>
-        findPriorDirectWorkspaceAdmission(tx, {
-          workspaceId: input.workspaceId,
-          requestId: input.requestId,
-          commandName,
-          actor: input.actor,
-          authority: authorityOf(input),
-          semanticInput: input.semanticInput,
-          expiredReceipt,
-          resourceKind: 'notebook',
-        }),
-    },
-    handler: (ctx: StorageWriteContext, input: NotebookHeadPublishInput): { readonly ok: true } => {
-      if (!input.expectedHead || !input.nextHead || !input.audits) {
-        invalidRequest(`${commandName}-commit-required`, 'apply');
-      }
-      casUpdateHeadInTx(ctx.tx, input.expectedHead, input.nextHead);
-      for (const audit of input.audits) {
-        appendAuditEvent(ctx.tx, audit);
-      }
-      return { ok: true };
-    },
-  };
-}
+type ScopeFields<S extends NotebookStorageScopeKind> = S extends 'workspace'
+  ? { readonly workspaceId: string }
+  : S extends 'user'
+    ? { readonly userId: string }
+    : Record<never, never>;
 
-const maintenanceEffectPayload = z.strictObject({
-  workspaceId: z.string().min(1),
-  requestId: z.string().min(1),
-});
-type MaintenanceEffectInput = z.output<typeof maintenanceEffectPayload> & {
+export type NotebookReadInput<S extends NotebookStorageScopeKind> = ScopeFields<S> & {
   readonly caller: StorageCaller;
-};
-
-const memoryMaintenanceEffectPayload = z.strictObject({
-  userId: z.string().min(1),
-  requestId: z.string().min(1),
-});
-type MemoryMaintenanceEffectInput = z.output<typeof memoryMaintenanceEffectPayload> & {
-  readonly caller: StorageCaller;
-};
-
-/** What one maintenance request has left. Each member is null when there is no such thing. */
-export interface MaintenanceEffect {
-  /** The revision that the kept Proposal changes, or else the one that the request met. */
-  readonly baseRevision: string | null;
-  /** The revision that the request published. */
-  readonly notebookRevision: string | null;
-  readonly proposalId: string | null;
-  readonly sourceId: string | null;
-}
-
-const delegatedSetting = z.strictObject({
-  settingReference: z.string().min(1),
-  settingDigest: z.string().min(1),
-});
-
-/** Registered off-Main Knowledge storage operations (Workspace scope). */
-export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledge', {
-  headRead: {
-    kind: 'read',
-    op: 'knowledge.head.read',
-    families: ['workspace'],
-    validateInput: (payload: unknown): HeadReadInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = HeadReadPayloadSchema.safeParse({
-        workspaceId: record?.workspaceId,
-        knowledgeBaseId: record?.knowledgeBaseId,
-        checkThreadIds: record?.checkThreadIds,
-        checkTurnIds: record?.checkTurnIds,
-        checkItemIds: record?.checkItemIds,
-      });
-      if (!parsed.success) invalidRequest('head-read-payload');
-      return { ...parsed.data, caller };
-    },
-    bindSubject: (input: HeadReadInput) => `workspace:${input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, input: HeadReadInput) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as HeadReadOutput,
-    handler: (ctx: StorageReadContext, input: HeadReadInput): HeadReadOutput => {
-      const head = readHeadRowInTx(ctx.tx, input.workspaceId, input.knowledgeBaseId);
-      const threads: Record<string, KnowledgeThreadVisibility> = {};
-      for (const threadId of input.checkThreadIds ?? []) {
-        threads[threadId] = checkThreadVisibilityInTx(
-          ctx.tx,
-          input.workspaceId,
-          threadId,
-          input.caller
-        );
-      }
-      const turns: Record<string, KnowledgeTurnVisibility> = {};
-      for (const turnId of input.checkTurnIds ?? []) {
-        const turnRow = ctx.tx.get<{ readonly id: string; readonly thread_id: string }>(
-          'SELECT id, thread_id FROM control_turns WHERE id = ?',
-          turnId
-        );
-        if (!turnRow) {
-          turns[turnId] = { exists: false, threadId: null, readable: false };
-        } else {
-          const threadVis = checkThreadVisibilityInTx(
-            ctx.tx,
-            input.workspaceId,
-            turnRow.thread_id,
-            input.caller
-          );
-          turns[turnId] = {
-            exists: true,
-            threadId: turnRow.thread_id,
-            readable: threadVis.exists && threadVis.readable,
-          };
-        }
-      }
-      const items: Record<string, KnowledgeItemVisibility> = {};
-      for (const itemId of input.checkItemIds ?? []) {
-        const itemRow = ctx.tx.get<{
-          readonly id: string;
-          readonly turn_id: string;
-          readonly thread_id: string;
-        }>(
-          `SELECT e.id, e.turn_id, t.thread_id
-           FROM control_product_entries e JOIN control_turns t ON t.id = e.turn_id
-           WHERE e.kind = 'item' AND e.is_current = 1 AND e.id = ?`,
-          itemId
-        );
-        if (!itemRow) {
-          items[itemId] = { exists: false, threadId: null, turnId: null, readable: false };
-        } else {
-          const threadVis = checkThreadVisibilityInTx(
-            ctx.tx,
-            input.workspaceId,
-            itemRow.thread_id,
-            input.caller
-          );
-          items[itemId] = {
-            exists: true,
-            threadId: itemRow.thread_id,
-            turnId: itemRow.turn_id,
-            readable: threadVis.exists && threadVis.readable,
-          };
-        }
-      }
-      return {
-        head,
-        workspaceName: null,
-        threads,
-        turns,
-        items,
-      };
-    },
-  },
-
-  headInit: {
-    kind: 'write',
-    op: 'knowledge.head.init',
-    families: ['workspace'],
-    validateInput: (payload: unknown): HeadInitInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = HeadInitPayloadSchema.safeParse({
-        workspaceId: record?.workspaceId,
-        audits: record?.audits,
-      });
-      if (!parsed.success) invalidRequest('head-init-payload');
-      let head: ControlKnowledgeHead;
-      try {
-        head = decodeControlKnowledgeHead({
-          ...(record?.head as Record<string, unknown>),
-          requiredFeatures: [],
-        });
-      } catch {
-        invalidRequest('head-init-head');
-      }
-      if (head.workspaceId !== parsed.data.workspaceId) invalidRequest('head-init-owner');
-      validateAuditsForWorkspace(parsed.data.workspaceId, parsed.data.audits);
-      return { workspaceId: parsed.data.workspaceId, caller, head, audits: parsed.data.audits };
-    },
-    bindSubject: (input: HeadInitInput) => `workspace:${input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, input: HeadInitInput) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as HeadInitOutput,
-    answer: {
-      requested: (_ctx: StorageReadContext, input: HeadInitInput) => input.head.knowledgeBaseId,
-      key: (result: HeadInitOutput) => result.head.knowledgeBaseId,
-    },
-    receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, input: HeadInitInput): HeadInitOutput => {
-      const existing = readHeadRowInTx(ctx.tx, input.workspaceId);
-      if (existing) {
-        if (existing.knowledgeBaseId !== input.head.knowledgeBaseId) {
-          throw new StorageOperationRefusalError('conflict', {
-            owner: 'Knowledge',
-            check: 'head-init-kb-mismatch',
-            stage: 'apply',
-          });
-        }
-        return { head: existing, initialized: false };
-      }
-      const encoded = encodeControlKnowledgeHeadV1(input.head);
-      ctx.tx.run(
-        `INSERT INTO knowledge_notebook_heads (workspace_id, knowledge_base_id, record_json)
-         VALUES (?, ?, ?)`,
-        input.head.workspaceId,
-        input.head.knowledgeBaseId,
-        encoded
-      );
-      for (const audit of input.audits) {
-        appendAuditEvent(ctx.tx, audit);
-      }
-      return { head: input.head, initialized: true };
-    },
-  },
-
-  sourceRegisterCommit: {
-    kind: 'write',
-    op: 'knowledge.source.register-commit',
-    families: ['workspace'],
-    validateInput: (payload: unknown): SourceRegisterInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = SourceRegisterPayloadSchema.safeParse({
-        workspaceId: record?.workspaceId,
-        requestId: record?.requestId,
-        actor: record?.actor,
-        sourceId: record?.sourceId,
-        originatingThreadId: record?.originatingThreadId,
-        originatingTurnId: record?.originatingTurnId,
-        semanticInput: record?.semanticInput,
-        audits: record?.audits,
-      });
-      if (!parsed.success) invalidRequest('source-register-payload');
-      let expectedHead: ControlKnowledgeHead | undefined;
-      let nextHead: ControlKnowledgeHead | undefined;
-      if (record?.expectedHead !== undefined || record?.nextHead !== undefined) {
-        try {
-          expectedHead = decodeControlKnowledgeHead({
-            ...(record?.expectedHead as Record<string, unknown>),
-            requiredFeatures: [],
-          });
-          nextHead = decodeControlKnowledgeHead({
-            ...(record?.nextHead as Record<string, unknown>),
-            requiredFeatures: [],
-          });
-        } catch {
-          invalidRequest('source-register-head');
-        }
-        if (
-          expectedHead.workspaceId !== parsed.data.workspaceId ||
-          nextHead.workspaceId !== parsed.data.workspaceId ||
-          expectedHead.knowledgeBaseId !== nextHead.knowledgeBaseId
-        ) {
-          invalidRequest('source-register-head-owner');
-        }
-      }
-      assertActorIsCaller(parsed.data.actor, caller);
-      if (parsed.data.audits) {
-        validateAuditsForWorkspace(parsed.data.workspaceId, parsed.data.audits);
-      }
-      return { ...parsed.data, caller, expectedHead, nextHead };
-    },
-    bindSubject: (input: SourceRegisterInput) => `workspace:${input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, input: SourceRegisterInput) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as SourceRegisterOutput,
-    answer: {
-      requested: (_ctx: StorageReadContext, input: SourceRegisterInput) => input.sourceId,
-      key: (result: SourceRegisterOutput) => result.sourceId,
-      project: (
-        tx: StorageReadTx,
-        input: SourceRegisterInput,
-        source: { readonly receipt: StoredIdempotencyReceipt | null }
-      ): SourceRegisterOutput => {
-        const sourceId = source.receipt ? source.receipt.responseId : input.sourceId;
-        const resource = `knowledge-source:${sourceId}`;
-        const admission = verifyWorkspaceAdmissionAuditPair(tx, {
-          workspaceId: input.workspaceId,
-          requestId: input.requestId,
-          commandName: 'knowledge.source.register',
-          actor: input.actor,
-          admitResource: resource,
-          completionResource: resource,
-          authority: {
-            kind: 'direct',
-            instructionReference: `knowledge.source.register:${input.requestId}`,
-          },
-          inputDigest: semanticInputDigest(input.semanticInput),
-          producer: input.actor,
-        });
-        return {
-          sourceId,
-          head: requireHeadRowInTx(tx, input.workspaceId, input.nextHead?.knowledgeBaseId),
-          committedRevision: admission.candidateRevision,
-          baseRevision: admission.baseRevision,
-          sourceReferences: admission.sourceReferences,
-        };
-      },
-    },
-    receipt: {
-      mode: 'required',
-      commandName: 'knowledge.source.register',
-      keyFromInput: (input: SourceRegisterInput) => ({
-        requestId: input.requestId,
-        scope: { workspaceId: input.workspaceId, actorId: input.actor.id },
-        semanticInput: input.semanticInput,
-        responseKind: 'knowledge_source',
-        responseId: input.sourceId,
-      }),
-      authorizeReplay: (ctx: StorageReadContext, input: SourceRegisterInput) =>
-        authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-      checkPriorEffectOnMiss: (
-        tx: StorageReadTx,
-        input: SourceRegisterInput,
-        expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest =>
-        findPriorDirectWorkspaceAdmission(tx, {
-          workspaceId: input.workspaceId,
-          requestId: input.requestId,
-          commandName: 'knowledge.source.register',
-          actor: input.actor,
-          semanticInput: input.semanticInput,
-          expiredReceipt,
-          resourceKind: 'source',
-          expectedSourceId: input.sourceId,
-        }),
-    },
-    handler: (ctx: StorageWriteContext, input: SourceRegisterInput): { readonly ok: true } => {
-      if (!input.expectedHead || !input.nextHead || !input.audits) {
-        invalidRequest('source-register-commit-required', 'apply');
-      }
-      if (input.originatingThreadId) {
-        const vis = checkThreadVisibilityInTx(
-          ctx.tx,
-          input.workspaceId,
-          input.originatingThreadId,
-          input.caller
-        );
-        if (!vis.exists) {
-          throw new StorageOperationRefusalError('not_found', {
-            owner: 'Knowledge',
-            check: 'source-origin-thread',
-            stage: 'apply',
-          });
-        }
-        if (!vis.readable) {
-          throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
-            owner: 'Knowledge',
-            check: 'source-origin-thread',
-            stage: 'apply',
-          });
-        }
-      }
-      if (input.originatingTurnId) {
-        const turnRow = ctx.tx.get<{ readonly id: string; readonly thread_id: string }>(
-          'SELECT id, thread_id FROM control_turns WHERE id = ?',
-          input.originatingTurnId
-        );
-        if (!turnRow) {
-          throw new StorageOperationRefusalError('not_found', {
-            owner: 'Knowledge',
-            check: 'source-origin-turn',
-            stage: 'apply',
-          });
-        }
-        if (input.originatingThreadId && turnRow.thread_id !== input.originatingThreadId) {
-          invalidRequest('source-origin-turn-thread-mismatch', 'apply');
-        }
-        const vis = checkThreadVisibilityInTx(
-          ctx.tx,
-          input.workspaceId,
-          turnRow.thread_id,
-          input.caller
-        );
-        if (!vis.exists || !vis.readable) {
-          throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
-            owner: 'Knowledge',
-            check: 'source-origin-turn-thread',
-            stage: 'apply',
-          });
-        }
-      }
-      casUpdateHeadInTx(ctx.tx, input.expectedHead, input.nextHead);
-      for (const audit of input.audits) {
-        appendAuditEvent(ctx.tx, audit);
-      }
-      return { ok: true };
-    },
-  },
-
-  notebookCreateCommit: defineNotebookHeadPublishOp(
-    'knowledge.notebook.create-commit',
-    'knowledge.notebook.create'
-  ),
-  notebookUpdateCommit: defineNotebookHeadPublishOp(
-    'knowledge.notebook.update-commit',
-    'knowledge.notebook.update'
-  ),
-  notebookDeleteCommit: defineNotebookHeadPublishOp(
-    'knowledge.notebook.delete-commit',
-    'knowledge.notebook.delete'
-  ),
-  notebookRestoreCommit: defineNotebookHeadPublishOp(
-    'knowledge.notebook.restore-commit',
-    'knowledge.notebook.restore'
-  ),
-  /** An edit by the Knowledge Manager. The setting of the Workspace that allows it is part of it. */
-  notebookMaintainCommit: defineNotebookHeadPublishOp(
-    'knowledge.notebook.maintain-commit',
-    'knowledge.notebook.maintain',
-    ({ semanticInput }) => ({ kind: 'delegated', ...delegatedSetting.parse(semanticInput.setting) })
-  ),
-  /** What one maintenance request has left in the notebook, whatever became of its Turn. */
-  maintenanceEffect: {
-    kind: 'read',
-    op: 'knowledge.notebook.maintenance-effect',
-    families: ['workspace'],
-    validateInput: (payload: unknown): MaintenanceEffectInput => {
-      const { caller, ...rest } = payload as Record<string, unknown>;
-      return { ...maintenanceEffectPayload.parse(rest), caller: parseStorageCaller(caller) };
-    },
-    bindSubject: (input: MaintenanceEffectInput) => `workspace:${input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, input: MaintenanceEffectInput) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as MaintenanceEffect,
-    handler: ({ tx }: StorageReadContext, input: MaintenanceEffectInput): MaintenanceEffect => {
-      const named = (action: string, prefix: string): string | null => {
-        const row = tx.get<{ readonly resource: string }>(
-          `SELECT resource FROM audit_events
-           WHERE workspace_id = ? AND request_id = ? AND action = ? AND outcome = 'succeeded'`,
-          input.workspaceId,
-          input.requestId,
-          action
-        );
-        return row?.resource.startsWith(prefix) ? row.resource.slice(prefix.length) : null;
-      };
-      const proposalId = named('knowledge.proposal.draft', 'knowledge-proposal:');
-      return {
-        baseRevision: proposalId
-          ? (readProposalRowInTx(tx, input.workspaceId, proposalId)?.state.proposal.baseRevision ??
-            null)
-          : named(MAINTENANCE_ADMITTED, 'knowledge-notebook:'),
-        notebookRevision: named('knowledge.notebook.maintain', 'knowledge-notebook:'),
-        proposalId,
-        sourceId: named('knowledge.source.register', 'knowledge-source:'),
-      };
-    },
-  },
-  proposalReverseCommit: defineNotebookHeadPublishOp(
-    'knowledge.proposal.reverse-commit',
-    'knowledge.proposal.reverse'
-  ),
-  schemaApplyCommit: {
-    kind: 'write',
-    op: 'knowledge.schema.apply-commit',
-    families: ['workspace'],
-    validateInput: (payload: unknown): SchemaApplyInput => {
-      const {
-        caller: rawCaller,
-        expectedHead,
-        nextHead,
-        ...rest
-      } = payload as Record<string, unknown>;
-      const caller = parseStorageCaller(rawCaller);
-      const parsed = SchemaApplyPayloadSchema.safeParse(rest);
-      if (!parsed.success) invalidRequest('schema-apply-payload');
-      if (parsed.data.actor.kind !== 'user') invalidRequest('schema-apply-human-only');
-      assertActorIsCaller(parsed.data.actor, caller);
-      const { workspaceId, audits } = parsed.data;
-      if (audits) validateAuditsForWorkspace(workspaceId, audits);
-      if (expectedHead === undefined || nextHead === undefined) return { ...parsed.data, caller };
-      const head = (value: unknown): ControlKnowledgeHead => {
-        try {
-          return decodeControlKnowledgeHead({ ...(value as object), requiredFeatures: [] });
-        } catch {
-          return invalidRequest('schema-apply-head');
-        }
-      };
-      const expected = head(expectedHead);
-      const next = head(nextHead);
-      if (
-        expected.workspaceId !== workspaceId ||
-        next.workspaceId !== workspaceId ||
-        expected.notebookCommit === next.notebookCommit
-      )
-        invalidRequest('schema-apply-head-must-advance-notebook');
-      return { ...parsed.data, caller, expectedHead: expected, nextHead: next };
-    },
-    bindSubject: (input: SchemaApplyInput) => `workspace:${input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, input: SchemaApplyInput) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as SchemaApplyOutput,
-    answer: {
-      requested: (_ctx: StorageReadContext, input: SchemaApplyInput) => input.reportDigest ?? null,
-      key: (result: SchemaApplyOutput) => result.reportDigest,
-      project: (
-        tx: StorageReadTx,
-        input: SchemaApplyInput,
-        source: { readonly receipt: StoredIdempotencyReceipt | null }
-      ): SchemaApplyOutput => {
-        const reportDigest = source.receipt?.responseId ?? input.reportDigest;
-        if (!reportDigest)
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'missing-schema-report',
-            stage: 'project',
-          });
-        requireExactWorkspaceAuditRow(tx, {
-          workspaceId: input.workspaceId,
-          requestId: input.requestId,
-          action: 'knowledge.schema.apply',
-          resource: `${SCHEMA_REPORT_RESOURCE}${reportDigest}`,
-          actor: input.actor,
-        });
-        return { reportDigest, head: requireHeadRowInTx(tx, input.workspaceId) };
-      },
-    },
-    receipt: {
-      mode: 'required',
-      commandName: 'knowledge.schema.apply',
-      allocatedIdField: 'reportDigest',
-      keyFromInput: (input: SchemaApplyInput) => ({
-        requestId: input.requestId,
-        scope: { workspaceId: input.workspaceId, actorId: input.actor.id },
-        semanticInput: input.semanticInput,
-        responseKind: 'knowledge_schema_report',
-        responseId: input.reportDigest ?? 'replay-probe',
-      }),
-      authorizeReplay: (ctx: StorageReadContext, input: SchemaApplyInput) =>
-        authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-      // Every application leaves one Audit row, which outlives the receipt and names its report.
-      checkPriorEffectOnMiss: (
-        tx: StorageReadTx,
-        input: SchemaApplyInput,
-        expired: StoredIdempotencyReceipt | null
-      ): EarlierRequest => {
-        const { completionRows } = collectScopedWorkspaceAuditRows(tx, {
-          workspaceId: input.workspaceId,
-          requestId: input.requestId,
-          commandName: 'knowledge.schema.apply',
-          actor: input.actor,
-        });
-        if (completionRows.length === 0 && !expired) return 'never-happened';
-        if (
-          !expired ||
-          completionRows.length !== 1 ||
-          completionRows[0]?.resource !== `${SCHEMA_REPORT_RESOURCE}${expired.responseId}`
-        )
-          return 'unknown';
-        return semanticInputDigest(input.semanticInput) === `sha256:${expired.inputHash}`
-          ? { repeats: expired.responseId }
-          : 'key-used';
-      },
-    },
-    handler: (ctx: StorageWriteContext, input: SchemaApplyInput): { readonly ok: true } => {
-      const { expectedHead, nextHead, audits, reportDigest } = input;
-      if (!expectedHead || !nextHead || !audits || !reportDigest)
-        return invalidRequest('schema-apply-commit-required', 'apply');
-      casUpdateHeadInTx(ctx.tx, expectedHead, nextHead);
-      for (const audit of audits) appendAuditEvent(ctx.tx, audit);
-      return { ok: true };
-    },
-  },
-  packageImportCommit: defineNotebookHeadPublishOp(
-    'knowledge.package.import-commit',
-    'knowledge.package.import'
-  ),
-
-  proposalDraftCommit: {
-    kind: 'write',
-    op: 'knowledge.proposal.draft-commit',
-    families: ['workspace'],
-    validateInput: (payload: unknown): ProposalDraftInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = ProposalDraftPayloadSchema.safeParse({
-        workspaceId: record?.workspaceId,
-        requestId: record?.requestId,
-        actor: record?.actor,
-        proposalId:
-          record?.proposalId ??
-          (record?.proposal as { readonly proposalId?: unknown } | undefined)?.proposalId,
-        semanticInput: record?.semanticInput,
-        audits: record?.audits,
-      });
-      if (!parsed.success) invalidRequest('proposal-draft-payload');
-      let proposal: ControlKnowledgeProposal | undefined;
-      if (record?.proposal !== undefined) {
-        try {
-          proposal = decodeControlKnowledgeProposal({
-            ...(record?.proposal as Record<string, unknown>),
-            requiredFeatures: [],
-          });
-        } catch {
-          invalidRequest('proposal-draft-record');
-        }
-        if (
-          proposal.workspaceId !== parsed.data.workspaceId ||
-          proposal.proposalId !== parsed.data.proposalId
-        ) {
-          invalidRequest('proposal-draft-owner');
-        }
-      }
-      assertActorIsCaller(parsed.data.actor, caller);
-      if (parsed.data.audits) {
-        validateAuditsForWorkspace(parsed.data.workspaceId, parsed.data.audits);
-      }
-      return { ...parsed.data, caller, proposal };
-    },
-    bindSubject: (input: ProposalDraftInput) => `workspace:${input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, input: ProposalDraftInput) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as ProposalDraftOutput,
-    answer: {
-      requested: (_ctx: StorageReadContext, input: ProposalDraftInput) => input.proposalId,
-      key: (result: ProposalDraftOutput) => result.proposalState.proposal.proposalId,
-      project: (
-        tx: StorageReadTx,
-        input: ProposalDraftInput,
-        source: { readonly receipt: StoredIdempotencyReceipt | null }
-      ): ProposalDraftOutput => {
-        const proposalId = source.receipt ? source.receipt.responseId : input.proposalId;
-        requireExactWorkspaceAuditRow(tx, {
-          workspaceId: input.workspaceId,
-          requestId: input.requestId,
-          action: 'knowledge.proposal.draft',
-          resource: `knowledge-proposal:${proposalId}`,
-          actor: input.actor,
-        });
-        const stored = readProposalRowInTx(tx, input.workspaceId, proposalId);
-        if (!stored) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'proposal-draft-missing',
-            stage: 'project',
-          });
-        }
-        const storedPageId =
-          'knowledgePageId' in stored.state.proposal.target
-            ? stored.state.proposal.target.knowledgePageId
-            : null;
-        if (
-          stored.state.proposal.baseRevision !== input.semanticInput.baseRevision ||
-          storedPageId !== input.semanticInput.knowledgePageId
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'proposal-draft-mismatch',
-            stage: 'project',
-          });
-        }
-        return {
-          proposalState: stored.state,
-          head: requireHeadRowInTx(tx, input.workspaceId, stored.state.proposal.knowledgeBaseId),
-        };
-      },
-    },
-    receipt: {
-      mode: 'required',
-      commandName: 'knowledge.proposal.draft',
-      keyFromInput: (input: ProposalDraftInput) => ({
-        requestId: input.requestId,
-        scope: { workspaceId: input.workspaceId, actorId: input.actor.id },
-        semanticInput: input.semanticInput,
-        responseKind: 'knowledge_proposal',
-        responseId: input.proposalId,
-      }),
-      authorizeReplay: (ctx: StorageReadContext, input: ProposalDraftInput) =>
-        authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-      checkPriorEffectOnMiss: (
-        tx: StorageReadTx,
-        input: ProposalDraftInput,
-        expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest => {
-        const expectedResource = `knowledge-proposal:${input.proposalId}`;
-        const { completionRows } = collectScopedWorkspaceAuditRows(tx, {
-          workspaceId: input.workspaceId,
-          requestId: input.requestId,
-          commandName: 'knowledge.proposal.draft',
-          actor: input.actor,
-        });
-        const stored = readProposalRowInTx(tx, input.workspaceId, input.proposalId);
-        if (completionRows.length === 0 && stored && expiredReceipt === null) {
-          const otherActorAudit = tx.all<{ readonly actor_json: string | null }>(
-            `SELECT actor_json FROM audit_events
-             WHERE workspace_id = ? AND request_id = ? AND action = 'knowledge.proposal.draft'
-               AND resource = ? AND outcome = 'succeeded'`,
-            input.workspaceId,
-            input.requestId,
-            expectedResource
-          );
-          if (
-            otherActorAudit.some(
-              (row) =>
-                !isDeepStrictEqual(parseStoredActorStrict(row.actor_json, 'replay'), input.actor)
-            )
-          ) {
-            return 'never-happened';
-          }
-        }
-        if (completionRows.length === 0 && !stored) {
-          if (expiredReceipt !== null) {
-            throw new StorageOperationRefusalError('recovery_required', {
-              owner: 'Knowledge',
-              check: 'expired-proposal-draft-without-evidence',
-              stage: 'replay',
-            });
-          }
-          return 'never-happened';
-        }
-        if (expiredReceipt === null) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'prior-proposal-without-receipt',
-            stage: 'replay',
-          });
-        }
-        if (
-          completionRows.length !== 1 ||
-          !stored ||
-          completionRows[0]!.resource !== expectedResource ||
-          expiredReceipt.responseId !== input.proposalId
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'incomplete-prior-proposal-draft',
-            stage: 'replay',
-          });
-        }
-        const storedPageId =
-          'knowledgePageId' in stored.state.proposal.target
-            ? stored.state.proposal.target.knowledgePageId
-            : null;
-        if (
-          stored.state.proposal.baseRevision !== input.semanticInput.baseRevision ||
-          storedPageId !== input.semanticInput.knowledgePageId
-        ) {
-          return 'key-used';
-        }
-        return { repeats: input.proposalId };
-      },
-    },
-    handler: (ctx: StorageWriteContext, input: ProposalDraftInput): { readonly ok: true } => {
-      if (!input.proposal || !input.audits) {
-        invalidRequest('proposal-draft-commit-required', 'apply');
-      }
-      const currentHead = requireHeadRowInTx(
-        ctx.tx,
-        input.workspaceId,
-        input.proposal.knowledgeBaseId
-      );
-      if (currentHead.notebookCommit !== input.proposal.baseRevision) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Knowledge',
-          check: 'proposal-draft-base-stale',
-          stage: 'apply',
-        });
-      }
-      const existing = readProposalRowInTx(ctx.tx, input.workspaceId, input.proposal.proposalId);
-      if (existing) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Knowledge',
-          check: 'proposal-already-exists',
-          stage: 'apply',
-        });
-      }
-      ctx.tx.run(
-        `INSERT INTO knowledge_notebook_proposals
-           (workspace_id, knowledge_base_id, proposal_id, record_json, reviews_json)
-         VALUES (?, ?, ?, ?, '[]')`,
-        input.proposal.workspaceId,
-        input.proposal.knowledgeBaseId,
-        input.proposal.proposalId,
-        encodeControlKnowledgeProposalV1(input.proposal)
-      );
-      for (const audit of input.audits) {
-        appendAuditEvent(ctx.tx, audit);
-      }
-      return { ok: true };
-    },
-  },
-
-  proposalReadRow: {
-    kind: 'read',
-    op: 'knowledge.proposal.read-row',
-    families: ['workspace'],
-    validateInput: (payload: unknown): ProposalReadInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = ProposalReadPayloadSchema.safeParse({
-        workspaceId: record?.workspaceId,
-        proposalId: record?.proposalId,
-      });
-      if (!parsed.success) invalidRequest('proposal-read-payload');
-      return { ...parsed.data, caller };
-    },
-    bindSubject: (input: ProposalReadInput) => `workspace:${input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, input: ProposalReadInput) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as ProposalReadOutput,
-    handler: (ctx: StorageReadContext, input: ProposalReadInput): ProposalReadOutput => {
-      const stored = readProposalRowInTx(ctx.tx, input.workspaceId, input.proposalId);
-      const head = readHeadRowInTx(
-        ctx.tx,
-        input.workspaceId,
-        stored?.state.proposal.knowledgeBaseId
-      );
-      return {
-        proposalState: stored?.state ?? null,
-        head,
-      };
-    },
-  },
-
-  proposalListRows: {
-    kind: 'read',
-    op: 'knowledge.proposal.list-rows',
-    families: ['workspace'],
-    validateInput: (payload: unknown): ProposalListInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = ProposalListPayloadSchema.safeParse({ workspaceId: record?.workspaceId });
-      if (!parsed.success) invalidRequest('proposal-list-payload');
-      return { ...parsed.data, caller };
-    },
-    bindSubject: (input: ProposalListInput) => `workspace:${input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, input: ProposalListInput) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as ProposalListOutput,
-    handler: (ctx: StorageReadContext, input: ProposalListInput): ProposalListOutput => {
-      const head = readHeadRowInTx(ctx.tx, input.workspaceId);
-      const rows = ctx.tx.all<RawProposalRow>(
-        `SELECT workspace_id, knowledge_base_id, proposal_id, record_json, reviews_json
-         FROM knowledge_notebook_proposals
-         WHERE workspace_id = ?
-         ORDER BY proposal_id`,
-        input.workspaceId
-      );
-      return {
-        head,
-        proposals: rows.map((row) => decodeRawProposalRow(input.workspaceId, row).state),
-      };
-    },
-  },
-
-  proposalReviewCommit: {
-    kind: 'write',
-    op: 'knowledge.proposal.review-commit',
-    families: ['workspace'],
-    validateInput: (payload: unknown): ProposalReviewInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = ProposalReviewPayloadSchema.safeParse({
-        workspaceId: record?.workspaceId,
-        requestId: record?.requestId,
-        actor: record?.actor,
-        proposalId: record?.proposalId,
-        reviewId:
-          record?.reviewId ??
-          (record?.review as { readonly reviewId?: unknown } | undefined)?.reviewId,
-        review: record?.review,
-        semanticInput: record?.semanticInput,
-        audits: record?.audits,
-      });
-      if (!parsed.success) invalidRequest('proposal-review-payload');
-      if (parsed.data.actor.kind !== 'user') invalidRequest('proposal-review-human-only');
-      assertActorIsCaller(parsed.data.actor, caller);
-      if (parsed.data.review && parsed.data.review.reviewId !== parsed.data.reviewId) {
-        invalidRequest('proposal-review-id-mismatch');
-      }
-      let expectedHead: ControlKnowledgeHead | undefined;
-      let nextHead: ControlKnowledgeHead | undefined;
-      if (parsed.data.review?.decision === 'accepted') {
-        try {
-          expectedHead = decodeControlKnowledgeHead({
-            ...(record?.expectedHead as Record<string, unknown>),
-            requiredFeatures: [],
-          });
-          nextHead = decodeControlKnowledgeHead({
-            ...(record?.nextHead as Record<string, unknown>),
-            requiredFeatures: [],
-          });
-        } catch {
-          invalidRequest('proposal-review-head');
-        }
-        if (
-          expectedHead.workspaceId !== parsed.data.workspaceId ||
-          nextHead.workspaceId !== parsed.data.workspaceId ||
-          expectedHead.knowledgeBaseId !== nextHead.knowledgeBaseId ||
-          expectedHead.notebookCommit !== parsed.data.review.baseRevision ||
-          nextHead.notebookCommit !== parsed.data.review.candidateRevision
-        ) {
-          invalidRequest('proposal-review-head-mismatch');
-        }
-      }
-      if (parsed.data.audits) {
-        validateAuditsForWorkspace(parsed.data.workspaceId, parsed.data.audits);
-      }
-      return { ...parsed.data, caller, expectedHead, nextHead };
-    },
-    bindSubject: (input: ProposalReviewInput) => `workspace:${input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, input: ProposalReviewInput) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as ProposalReviewOutput,
-    answer: {
-      requested: (_ctx: StorageReadContext, input: ProposalReviewInput) => input.reviewId,
-      key: (result: ProposalReviewOutput) => result.review.reviewId,
-      project: (
-        tx: StorageReadTx,
-        input: ProposalReviewInput,
-        source: { readonly receipt: StoredIdempotencyReceipt | null }
-      ): ProposalReviewOutput => {
-        const reviewId = source.receipt ? source.receipt.responseId : input.reviewId;
-        const stored = readProposalRowInTx(tx, input.workspaceId, input.proposalId);
-        if (!stored) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'proposal-review-missing',
-            stage: 'project',
-          });
-        }
-        const review = stored.state.reviews.find((entry) => entry.reviewId === reviewId);
-        if (
-          !review ||
-          review.requestId !== input.requestId ||
-          !isDeepStrictEqual(review.actor, input.actor)
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'proposal-review-entry-missing',
-            stage: 'project',
-          });
-        }
-        const reviewSemanticInput = {
-          workspaceId: input.workspaceId,
-          proposalId: input.proposalId,
-          decision: review.decision,
-          proposalDigest: review.proposalDigest,
-          baseRevision: review.baseRevision,
-          candidateRevision: review.candidateRevision,
-        };
-        const expectedInputDigest = semanticInputDigest(input.semanticInput);
-        if (semanticInputDigest(reviewSemanticInput) !== expectedInputDigest) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'proposal-review-input-mismatch',
-            stage: 'project',
-          });
-        }
-        let admittedProducer: ActorRef | undefined;
-        let admittedSourceReferences: readonly string[] | undefined;
-        if (review.decision === 'accepted') {
-          const admission = verifyWorkspaceAdmissionAuditPair(tx, {
-            workspaceId: input.workspaceId,
-            requestId: input.requestId,
-            commandName: 'knowledge.proposal.decide',
-            actor: input.actor,
-            admitResource: `knowledge-notebook:${stored.state.proposal.candidateRevision}`,
-            completionResource: `knowledge-proposal:${input.proposalId}`,
-            authority: { kind: 'proposal', proposalId: input.proposalId },
-            candidateRevision: stored.state.proposal.candidateRevision,
-            baseRevision: stored.state.proposal.baseRevision,
-            inputDigest: expectedInputDigest,
-          });
-          admittedProducer = admission.producer;
-          admittedSourceReferences = admission.sourceReferences;
-        } else {
-          requireExactWorkspaceAuditRow(tx, {
-            workspaceId: input.workspaceId,
-            requestId: input.requestId,
-            action: 'knowledge.proposal.decide',
-            resource: `knowledge-proposal:${input.proposalId}`,
-            actor: input.actor,
-          });
-        }
-        return {
-          proposalState: stored.state,
-          review,
-          head: requireHeadRowInTx(tx, input.workspaceId, stored.state.proposal.knowledgeBaseId),
-          admittedProducer,
-          admittedSourceReferences,
-        };
-      },
-    },
-    receipt: {
-      mode: 'required',
-      commandName: 'knowledge.proposal.decide',
-      keyFromInput: (input: ProposalReviewInput) => ({
-        requestId: input.requestId,
-        scope: {
-          workspaceId: input.workspaceId,
-          proposalId: input.proposalId,
-          actorId: input.actor.id,
-        },
-        semanticInput: input.semanticInput,
-        responseKind: 'knowledge_proposal_review',
-        responseId: input.reviewId,
-      }),
-      authorizeReplay: (
-        ctx: StorageReadContext,
-        input: ProposalReviewInput,
-        existing: StoredIdempotencyReceipt | null
-      ) => {
-        const decision = authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller);
-        if (!decision.allowed || existing === null) return decision;
-        const stored = readProposalRowInTx(ctx.tx, input.workspaceId, input.proposalId);
-        const review = stored?.state.reviews.find(
-          (entry) =>
-            entry.reviewId === existing.responseId &&
-            entry.requestId === input.requestId &&
-            isDeepStrictEqual(entry.actor, input.actor)
-        );
-        if (!stored || !review) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'proposal-review-live-receipt-missing-evidence',
-            stage: 'replay',
-          });
-        }
-        const storedInputDigest = semanticInputDigest({
-          workspaceId: input.workspaceId,
-          proposalId: input.proposalId,
-          decision: review.decision,
-          proposalDigest: review.proposalDigest,
-          baseRevision: review.baseRevision,
-          candidateRevision: review.candidateRevision,
-        });
-        if (storedInputDigest !== `sha256:${existing.inputHash}`) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'proposal-review-live-receipt-hash-mismatch',
-            stage: 'replay',
-          });
-        }
-        const authority: ExpectedAdmissionAuthority = {
-          kind: 'proposal',
-          proposalId: input.proposalId,
-        };
-        const { completionRows, admitRows } = collectScopedWorkspaceAuditRows(ctx.tx, {
-          workspaceId: input.workspaceId,
-          requestId: input.requestId,
-          commandName: 'knowledge.proposal.decide',
-          actor: input.actor,
-          authority,
-          expectedCompletionResource: `knowledge-proposal:${input.proposalId}`,
-          corruptAdmitResourcePrefix: 'knowledge-notebook:',
-        });
-        if (completionRows.length !== 1) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'proposal-review-live-receipt-missing-audit',
-            stage: 'replay',
-          });
-        }
-        if (review.decision === 'accepted') {
-          if (admitRows.length !== 1) {
-            throw new StorageOperationRefusalError('recovery_required', {
-              owner: 'Knowledge',
-              check: 'proposal-review-live-receipt-missing-admit',
-              stage: 'replay',
-            });
-          }
-          const expectedAdmit = {
-            ownerScope: { kind: 'workspace' as const, workspaceId: input.workspaceId },
-            requestId: input.requestId,
-            authority,
-            candidateRevision: stored.state.proposal.candidateRevision,
-            baseRevision: stored.state.proposal.baseRevision,
-            inputDigest: storedInputDigest,
-          };
-          const admitAdmission = parseVerifiedNotebookAdmission(
-            admitRows[0]!.notebook_admission_json,
-            expectedAdmit,
-            'replay'
-          );
-          const completionAdmission = parseVerifiedNotebookAdmission(
-            completionRows[0]!.notebook_admission_json,
-            expectedAdmit,
-            'replay'
-          );
-          if (
-            !isDeepStrictEqual(admitAdmission, completionAdmission) ||
-            admitRows[0]!.resource !==
-              `knowledge-notebook:${stored.state.proposal.candidateRevision}`
-          ) {
-            throw new StorageOperationRefusalError('recovery_required', {
-              owner: 'Knowledge',
-              check: 'proposal-review-live-receipt-admission-mismatch',
-              stage: 'replay',
-            });
-          }
-        } else if (admitRows.length !== 0) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'proposal-review-live-receipt-unexpected-admit',
-            stage: 'replay',
-          });
-        }
-        return decision;
-      },
-      checkPriorEffectOnMiss: (
-        tx: StorageReadTx,
-        input: ProposalReviewInput,
-        expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest => {
-        const decisionResource = `knowledge-proposal:${input.proposalId}`;
-        const authority: ExpectedAdmissionAuthority = {
-          kind: 'proposal',
-          proposalId: input.proposalId,
-        };
-        const { completionRows, admitRows } = collectScopedWorkspaceAuditRows(tx, {
-          workspaceId: input.workspaceId,
-          requestId: input.requestId,
-          commandName: 'knowledge.proposal.decide',
-          actor: input.actor,
-          authority,
-          expectedCompletionResource: decisionResource,
-          corruptAdmitResourcePrefix: 'knowledge-notebook:',
-        });
-        const stored = readProposalRowInTx(tx, input.workspaceId, input.proposalId);
-        const priorReview = stored?.state.reviews.find(
-          (entry) =>
-            (entry.reviewId === input.reviewId || entry.requestId === input.requestId) &&
-            isDeepStrictEqual(entry.actor, input.actor)
-        );
-        if (completionRows.length === 0 && admitRows.length === 0 && !priorReview) {
-          if (expiredReceipt !== null) {
-            throw new StorageOperationRefusalError('recovery_required', {
-              owner: 'Knowledge',
-              check: 'expired-proposal-review-without-evidence',
-              stage: 'replay',
-            });
-          }
-          return 'never-happened';
-        }
-        if (
-          !stored ||
-          !priorReview ||
-          priorReview.reviewId !== input.reviewId ||
-          priorReview.requestId !== input.requestId ||
-          completionRows.length !== 1
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'incomplete-prior-proposal-review',
-            stage: 'replay',
-          });
-        }
-        const storedSemanticInput = {
-          workspaceId: input.workspaceId,
-          proposalId: input.proposalId,
-          decision: priorReview.decision,
-          proposalDigest: priorReview.proposalDigest,
-          baseRevision: priorReview.baseRevision,
-          candidateRevision: priorReview.candidateRevision,
-        };
-        const storedInputDigest = semanticInputDigest(storedSemanticInput);
-        verifyExpiredOrPrunedReceiptInTx(tx, {
-          commitTimestamp: priorReview.decidedAt,
-          expiredReceipt,
-          expectedResponseId: priorReview.reviewId,
-          expectedInputDigest: storedInputDigest,
-          checkPrefix: 'proposal-review',
-        });
-        if (priorReview.decision === 'accepted') {
-          if (admitRows.length !== 1) {
-            throw new StorageOperationRefusalError('recovery_required', {
-              owner: 'Knowledge',
-              check: 'incomplete-prior-proposal-admit',
-              stage: 'replay',
-            });
-          }
-          const expectedAdmit = {
-            ownerScope: { kind: 'workspace' as const, workspaceId: input.workspaceId },
-            requestId: input.requestId,
-            authority,
-            candidateRevision: stored.state.proposal.candidateRevision,
-            baseRevision: stored.state.proposal.baseRevision,
-            inputDigest: storedInputDigest,
-          };
-          const admitAdmission = parseVerifiedNotebookAdmission(
-            admitRows[0]!.notebook_admission_json,
-            expectedAdmit,
-            'replay'
-          );
-          const completionAdmission = parseVerifiedNotebookAdmission(
-            completionRows[0]!.notebook_admission_json,
-            expectedAdmit,
-            'replay'
-          );
-          if (
-            !isDeepStrictEqual(admitAdmission, completionAdmission) ||
-            admitRows[0]!.resource !==
-              `knowledge-notebook:${stored.state.proposal.candidateRevision}`
-          ) {
-            throw new StorageOperationRefusalError('recovery_required', {
-              owner: 'Knowledge',
-              check: 'proposal-review-admission-mismatch',
-              stage: 'replay',
-            });
-          }
-        } else if (admitRows.length !== 0) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'unexpected-proposal-admit',
-            stage: 'replay',
-          });
-        }
-        return storedInputDigest === semanticInputDigest(input.semanticInput)
-          ? { repeats: priorReview.reviewId }
-          : 'key-used';
-      },
-    },
-    handler: (ctx: StorageWriteContext, input: ProposalReviewInput): { readonly ok: true } => {
-      if (!input.review || !input.audits) {
-        invalidRequest('proposal-review-commit-required', 'apply');
-      }
-      const stored = readProposalRowInTx(ctx.tx, input.workspaceId, input.proposalId);
-      if (!stored) {
-        throw new StorageOperationRefusalError('not_found', {
-          owner: 'Knowledge',
-          check: 'proposal-not-found',
-          stage: 'apply',
-        });
-      }
-      const latest = stored.state.reviews.at(-1);
-      if (latest && (latest.decision === 'accepted' || latest.decision === 'rejected')) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Knowledge',
-          check: 'proposal-already-decided',
-          stage: 'apply',
-        });
-      }
-      const stampedReview: KnowledgeProposalReviewRecord = {
-        ...input.review,
-        decidedAt: ctx.now,
-      };
-      let nextReviews: KnowledgeProposalReviewRecord[];
-      try {
-        nextReviews = validateProposalReviews(stored.state.proposal, [
-          ...stored.state.reviews,
-          stampedReview,
-        ]);
-      } catch (error: unknown) {
-        throw new StorageOperationRefusalError(
-          'conflict',
-          { owner: 'Knowledge', check: 'proposal-review-validate', stage: 'apply' },
-          { cause: error }
-        );
-      }
-      const appended = nextReviews.at(-1)!;
-      if (stampedReview.decision === 'accepted') {
-        if (!input.expectedHead || !input.nextHead) {
-          invalidRequest('proposal-review-head-required', 'apply');
-        }
-        casUpdateHeadInTx(ctx.tx, input.expectedHead, input.nextHead);
-      }
-      const updated = ctx.tx.run(
-        `UPDATE knowledge_notebook_proposals
-         SET reviews_json = ?
-         WHERE workspace_id = ? AND knowledge_base_id = ? AND proposal_id = ?
-           AND record_json = ? AND reviews_json = ?`,
-        JSON.stringify([
-          ...stored.rawReviews,
-          writeRetainedV1({ ...appended, requiredFeatures: [] }),
-        ]),
-        stored.row.workspace_id,
-        stored.row.knowledge_base_id,
-        stored.row.proposal_id,
-        stored.row.record_json,
-        stored.row.reviews_json
-      );
-      if (updated.changes !== 1) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Knowledge',
-          check: 'proposal-review-cas',
-          stage: 'apply',
-        });
-      }
-      for (const audit of input.audits) {
-        appendAuditEvent(ctx.tx, {
-          ...audit,
-          createdAt: ctx.now,
-          occurredAt: ctx.now,
-        });
-      }
-      return { ok: true };
-    },
-  },
-});
-
-const ProposalIdPattern = /^kp_[a-f0-9]{64}$/;
-const DigestPattern = /^sha256:[a-f0-9]{64}$/;
-
-interface RawUserHeadRow {
-  readonly user_id: string;
-  readonly knowledge_base_id: string;
-  readonly notebook_commit: string;
-  readonly schema_version: number;
-  readonly created_at: string;
-  readonly updated_at: string;
-}
-
-interface RawUserProposalRow {
-  readonly user_id: string;
-  readonly proposal_id: string;
-  readonly proposal_digest: string;
-  readonly base_revision: string;
-  readonly candidate_revision: string;
-  readonly content_digest: string;
-  readonly record_json: string;
-  readonly reviews_json: string;
-  readonly schema_version: number;
-  readonly created_at: string;
-  readonly updated_at: string;
-}
-
-interface RawUserAuditRow {
-  readonly action: string;
-  readonly resource: string | null;
-  readonly request_id: string | null;
-  readonly actor_json: string | null;
-  readonly summary: string;
-  readonly created_at: string;
-  readonly occurred_at: string;
-  readonly notebook_admission_json: string | null;
-}
-
-const UserMemoryEvidenceReadPayloadSchema = z.strictObject({
-  userId: UserIdSchema,
-  priorAdmissionRequestId: RequestIdSchema.optional(),
-  proposalId: z.string().regex(ProposalIdPattern).optional(),
-});
-
-const UserMemoryHeadInitPayloadSchema = z.strictObject({
-  userId: UserIdSchema,
-  knowledgeBaseId: KnowledgeBaseIdSchema,
-  requestId: RequestIdSchema,
-  notebookCommit: KnowledgeNotebookRevisionSchema,
-  instructionReference: z.string().min(1),
-  inputDigest: z.string().regex(DigestPattern),
-});
-
-const UserMemoryProposalReadPayloadSchema = z.strictObject({
-  userId: UserIdSchema,
-  proposalId: z.string().regex(ProposalIdPattern),
-});
-
-const UserMemoryProposalListPayloadSchema = z.strictObject({
-  userId: UserIdSchema,
-});
-
-const UserMemoryProposalDraftPayloadSchema = z.strictObject({
-  userId: UserIdSchema,
-  requestId: RequestIdSchema,
-  actor: ActorRefSchema,
-  proposalId: z.string().regex(ProposalIdPattern),
-  semanticInput: z.record(z.string(), z.unknown()),
-});
-
-const UserMemoryProposalDecidePayloadSchema = z.strictObject({
-  userId: UserIdSchema,
-  requestId: RequestIdSchema,
-  actor: ActorRefSchema,
-  proposalId: z.string().regex(ProposalIdPattern),
-  decision: z.enum(['accepted', 'rejected', 'deferred']),
-  proposalDigest: z.string().regex(DigestPattern),
-  baseRevision: KnowledgeNotebookRevisionSchema,
-  candidateRevision: KnowledgeNotebookRevisionSchema,
-});
-
-const UserMemoryDirectCommitPayloadSchema = z.strictObject({
-  userId: UserIdSchema,
-  requestId: RequestIdSchema,
-  actor: ActorRefSchema,
-  responseId: z.string().min(1).optional(),
-  committedRevision: KnowledgeNotebookRevisionSchema.optional(),
-  knowledgeBaseId: KnowledgeBaseIdSchema.optional(),
-  expectedBaseRevision: KnowledgeNotebookRevisionSchema.nullable().optional(),
-  sourceReferences: z.array(z.string().min(1)).optional(),
-  summary: z.string().min(1).optional(),
-  semanticInput: z.record(z.string(), z.unknown()),
-});
-
-interface UserMemoryEvidenceReadInput {
-  readonly userId: string;
-  readonly caller: StorageCaller;
-  readonly priorAdmissionRequestId?: string | undefined;
+  readonly knowledgeBaseId?: string | undefined;
   readonly proposalId?: string | undefined;
-}
+  readonly includeProposals?: boolean | undefined;
+  readonly includeAllSuppressions?: boolean | undefined;
+  readonly includeAuditEvidence?: boolean | undefined;
+  readonly checkThreadIds?: readonly string[] | undefined;
+  readonly checkTurnIds?: readonly string[] | undefined;
+  readonly checkItemIds?: readonly string[] | undefined;
+};
 
-/** Off-Main User Memory evidence read snapshot from `user.sqlite`. */
-export interface UserMemoryEvidenceReadOutput {
-  readonly initialized: boolean;
-  readonly head: ControlUserMemoryHead | null;
-  readonly headRevision: string | null;
-  readonly acceptedProposalRevisions: readonly string[];
+export interface NotebookReadOutput {
+  readonly head: NotebookHeadRecord | null;
+  readonly proposal: NotebookProposalState | null;
+  readonly proposals: readonly NotebookProposalState[];
+  readonly damagedProposalIds: readonly string[];
+  readonly suppressions: readonly NotebookSuppressionRecord[];
+  readonly hasPriorAdmissionAudit: boolean;
   readonly captures: readonly (string | null)[];
-  readonly priorSourceAdmission: string | null;
-  readonly proposalState: ControlUserMemoryProposalState | null;
+  readonly threads: Readonly<Record<string, KnowledgeThreadVisibility>>;
+  readonly turns: Readonly<Record<string, KnowledgeTurnVisibility>>;
+  readonly items: Readonly<Record<string, KnowledgeItemVisibility>>;
 }
 
-interface UserMemoryHeadInitInput {
-  readonly userId: string;
+export type NotebookInitializeInput<S extends NotebookStorageScopeKind> = ScopeFields<S> & {
   readonly caller: StorageCaller;
-  readonly knowledgeBaseId: string;
-  readonly requestId: string;
-  readonly notebookCommit: string;
-  readonly instructionReference: string;
-  readonly inputDigest: string;
-}
+  readonly head: NotebookHeadRecord;
+  readonly audits: readonly KernelAuditEvent[];
+};
 
-export interface UserMemoryHeadInitOutput {
-  readonly head: ControlUserMemoryHead;
+export interface NotebookInitializeOutput {
+  readonly head: NotebookHeadRecord;
   readonly initialized: boolean;
 }
 
-interface UserMemoryProposalReadInput {
-  readonly userId: string;
-  readonly caller: StorageCaller;
-  readonly proposalId: string;
-}
-
-export interface UserMemoryProposalReadOutput {
-  readonly head: ControlUserMemoryHead | null;
-  readonly proposalState: ControlUserMemoryProposalState | null;
-}
-
-interface UserMemoryProposalListInput {
-  readonly userId: string;
-  readonly caller: StorageCaller;
-}
-
-export interface UserMemoryProposalListOutput {
-  readonly head: ControlUserMemoryHead | null;
-  readonly proposals: readonly ControlUserMemoryProposalState[];
-}
-
-interface UserMemoryProposalDraftInput {
-  readonly userId: string;
+export type NotebookPublishInput<S extends NotebookStorageScopeKind> = ScopeFields<S> & {
   readonly caller: StorageCaller;
   readonly requestId: string;
-  readonly actor: z.infer<typeof ActorRefSchema>;
-  readonly proposalId: string;
-  readonly proposal?: ControlUserMemoryProposal | undefined;
+  readonly actor: ActorRef;
+  readonly commandName: NotebookPublishCommand;
+  readonly responseKind:
+    | 'knowledge_notebook_revision'
+    | 'knowledge_source'
+    | 'knowledge_schema_report';
+  readonly responseId?: string | undefined;
+  readonly sourceId?: string | undefined;
+  readonly reportDigest?: string | undefined;
+  readonly committedRevision?: string | undefined;
+  readonly authority: ExpectedAdmissionAuthority;
+  readonly expectedHead?: NotebookHeadRecord | null | undefined;
+  readonly nextHead?: NotebookHeadRecord | undefined;
+  readonly originatingThreadId?: string | null | undefined;
+  readonly originatingTurnId?: string | null | undefined;
   readonly semanticInput: Readonly<Record<string, unknown>>;
+  readonly audits?: readonly KernelAuditEvent[] | undefined;
+};
+
+export interface NotebookPublishOutput {
+  readonly responseId: string;
+  readonly head: NotebookHeadRecord;
+  readonly notebookRevision: string;
+  readonly baseRevision: string | null;
+  readonly sourceReferences: readonly string[];
+  readonly sourceId?: string | undefined;
+  readonly reportDigest?: string | undefined;
 }
 
-export interface UserMemoryProposalDraftOutput {
-  readonly proposalState: ControlUserMemoryProposalState;
-  readonly head: ControlUserMemoryHead;
-}
-
-interface UserMemoryProposalDecideInput {
-  readonly userId: string;
+export type NotebookProposalDraftInput<S extends NotebookStorageScopeKind> = ScopeFields<S> & {
   readonly caller: StorageCaller;
   readonly requestId: string;
-  readonly actor: z.infer<typeof ActorRefSchema>;
+  readonly actor: ActorRef;
+  readonly delegatedBy?: KernelAuditEvent['delegatedBy'];
   readonly proposalId: string;
-  readonly decision: 'accepted' | 'rejected' | 'deferred';
-  readonly proposalDigest: string;
-  readonly baseRevision: string;
-  readonly candidateRevision: string;
+  readonly versionNumber: number;
+  readonly knowledgeBaseId?: string | undefined;
+  readonly baseRevision?: string | undefined;
+  readonly proposedRevision?: string | undefined;
+  readonly kind: 'edit' | 'forget';
+  readonly requireHeadMatchesBase: boolean;
+  readonly semanticInput: Readonly<Record<string, unknown>>;
+  readonly summary?: string | undefined;
+};
+
+export interface NotebookProposalDraftOutput {
+  readonly responseId: string;
+  readonly proposalState: NotebookProposalState;
+  readonly version: NotebookProposalVersionRecord;
+  readonly head: NotebookHeadRecord;
 }
 
-export interface UserMemoryProposalDecideOutput {
-  readonly responseId: string;
-  readonly proposal: ControlUserMemoryProposal;
-  readonly review: UserMemoryProposalReviewRecord;
-  readonly reviews: readonly UserMemoryProposalReviewRecord[];
-  readonly head: ControlUserMemoryHead | null;
+export type NotebookProposalDecideInput<S extends NotebookStorageScopeKind> = ScopeFields<S> & {
+  readonly caller: StorageCaller;
+  readonly requestId: string;
+  readonly actor: Extract<ActorRef, { readonly kind: 'user' }>;
+  readonly delegatedBy?: KernelAuditEvent['delegatedBy'];
+  readonly proposalId: string;
+  readonly versionNumber: number;
+  readonly baseRevision: string;
+  readonly proposedRevision: string;
+  readonly decision: 'accepted' | 'rejected' | 'deferred';
+  readonly expectedHeadRevision?: string | undefined;
+  readonly publishedRevision?: string | undefined;
+  readonly decidedRevision?: string | undefined;
+  readonly sourceReferences?: readonly string[] | undefined;
+  /** For accepting a User Memory `kind = 'forget'` Proposal: atomic suppression rows. */
+  readonly suppressPages?: readonly NotebookSuppressionPageInput[] | undefined;
+  readonly semanticInput: Readonly<Record<string, unknown>>;
+};
+
+export interface NotebookProposalDecideOutput {
+  readonly decision: NotebookDecisionRecord;
+  readonly proposalState: NotebookProposalState;
+  readonly head: NotebookHeadRecord | null;
   readonly admittedProducer?: ActorRef | undefined;
   readonly sourceReferences: readonly string[];
 }
 
-interface UserMemoryDirectCommitInput {
-  readonly userId: string;
+export type NotebookProposalReverseInput<S extends NotebookStorageScopeKind> = ScopeFields<S> & {
   readonly caller: StorageCaller;
   readonly requestId: string;
-  readonly actor: z.infer<typeof ActorRefSchema>;
-  readonly responseId?: string | undefined;
-  readonly committedRevision?: string | undefined;
-  readonly knowledgeBaseId?: string | undefined;
-  readonly expectedBaseRevision?: string | null | undefined;
+  readonly actor: Extract<ActorRef, { readonly kind: 'user' }>;
+  readonly delegatedBy?: KernelAuditEvent['delegatedBy'];
+  readonly proposalId: string;
+  readonly expectedHeadRevision?: string | undefined;
+  readonly publishedRevision?: string | undefined;
   readonly sourceReferences?: readonly string[] | undefined;
-  readonly summary?: string | undefined;
   readonly semanticInput: Readonly<Record<string, unknown>>;
-}
+};
 
-interface UserMemoryDirectCommitOutput {
-  readonly responseId: string;
-  readonly headRevision: string;
-  readonly committedRevision: string;
+export interface NotebookProposalReverseOutput {
+  readonly decision: NotebookDecisionRecord;
+  readonly proposalState: NotebookProposalState;
+  readonly head: NotebookHeadRecord;
+  readonly notebookRevision: string;
   readonly baseRevision: string | null;
   readonly sourceReferences: readonly string[];
-  readonly admittedProducer: ActorRef;
 }
 
-function authorizeUserMemoryCaller(
-  _ctx: StorageReadContext,
-  input: { readonly userId: string; readonly caller: StorageCaller }
-) {
-  if (input.caller.kind === 'user' && input.caller.userId === input.userId) {
-    return { allowed: true as const, grant: input.caller };
-  }
-  return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
-}
-
-function userProposalDecisionSemanticInput(input: {
-  readonly proposalId: string;
-  readonly proposalDigest: string;
-  readonly baseRevision: string;
-  readonly candidateRevision: string;
-  readonly decision: 'accepted' | 'rejected' | 'deferred';
-}): Readonly<Record<string, unknown>> {
-  return {
-    proposalId: input.proposalId,
-    proposalDigest: input.proposalDigest,
-    baseRevision: input.baseRevision,
-    candidateRevision: input.candidateRevision,
-    decision: input.decision,
-  };
-}
-
-function userProposalDraftSemanticInput(proposal: {
-  readonly userId: string;
-  readonly proposalId: string;
-  readonly proposalDigest: string;
-  readonly baseRevision: string;
-  readonly candidateRevision: string;
-  readonly contentDigest: string;
-  readonly producer: ActorRef;
+export interface NotebookSuppressionPageInput {
+  readonly pageId: string;
+  readonly lastRevision: string;
+  readonly pageDigest: string;
   readonly sourceReferences: readonly string[];
-  readonly rationale: string;
-}): Readonly<Record<string, unknown>> {
-  return {
-    userId: proposal.userId,
-    proposalId: proposal.proposalId,
-    proposalDigest: proposal.proposalDigest,
-    baseRevision: proposal.baseRevision,
-    candidateRevision: proposal.candidateRevision,
-    contentDigest: proposal.contentDigest,
-    producer: proposal.producer,
-    sourceReferences: proposal.sourceReferences,
-    rationale: proposal.rationale,
-  };
 }
 
-function decodeRawUserProposalRow(
-  userId: string,
-  row: RawUserProposalRow,
-  stage: 'read' | 'apply' | 'replay' | 'project'
-): {
-  readonly row: RawUserProposalRow;
-  readonly proposal: ControlUserMemoryProposal;
-  readonly reviews: readonly UserMemoryProposalReviewRecord[];
-  readonly rawReviews: readonly unknown[];
-} {
-  try {
-    if (row.user_id !== userId || row.schema_version !== 1) {
-      throw new TypeError('User Memory Proposal ownership or schema_version mismatch.');
-    }
-    const proposal = readRetainedV1(JSON.parse(row.record_json), decodeControlUserMemoryProposal);
-    if (
-      proposal.userId !== userId ||
-      proposal.proposalId !== row.proposal_id ||
-      proposal.proposalDigest !== row.proposal_digest ||
-      proposal.baseRevision !== row.base_revision ||
-      proposal.candidateRevision !== row.candidate_revision ||
-      proposal.contentDigest !== row.content_digest ||
-      !Number.isFinite(Date.parse(row.created_at)) ||
-      !Number.isFinite(Date.parse(row.updated_at))
-    ) {
-      throw new TypeError('User Memory Proposal columns disagree with immutable record_json.');
-    }
-    const rawReviews: unknown = JSON.parse(row.reviews_json);
-    if (!Array.isArray(rawReviews)) {
-      throw new TypeError('User Memory Review history is not an array.');
-    }
-    const reviews = validateUserMemoryProposalReviews(
-      proposal,
-      rawReviews.map((entry) =>
-        readRetainedV1(entry, (value) => {
-          z.array(z.never()).parse((value as { requiredFeatures?: unknown }).requiredFeatures);
-          return value;
-        })
-      )
-    );
-    return { row, proposal, reviews, rawReviews };
-  } catch (error: unknown) {
-    if (error instanceof StorageOperationRefusalError) throw error;
-    throw new StorageOperationRefusalError(
-      'recovery_required',
-      { owner: 'Knowledge', check: 'user-proposal-decode', stage },
-      { cause: error }
-    );
-  }
-}
+export type NotebookSuppressPagesInput<S extends NotebookStorageScopeKind> = ScopeFields<S> & {
+  readonly caller: StorageCaller;
+  readonly requestId: string;
+  readonly actor: Extract<ActorRef, { readonly kind: 'user' }>;
+  readonly delegatedBy?: KernelAuditEvent['delegatedBy'];
+  readonly responseId?: string | undefined;
+  readonly reason?: string | null | undefined;
+  readonly pages?: readonly NotebookSuppressionPageInput[] | undefined;
+  readonly expectedHead?: NotebookHeadRecord | undefined;
+  readonly nextHead?: NotebookHeadRecord | undefined;
+  readonly semanticInput: Readonly<Record<string, unknown>>;
+};
 
-/**
- * Single authoritative published User Memory head reader (`user_memory_heads`, `A-STO-7`).
- * Verifies the head row against its paired `knowledge.notebook.admit` Audit (and Proposal row
- * when admitted by a Proposal), refusing missing or damaged evidence with `recovery_required`.
- */
-function readUserMemoryHeadInTx(
-  tx: StorageReadTx,
-  userId: string,
-  stage: 'read' | 'apply' | 'replay' | 'project'
-): ControlUserMemoryHead | null {
-  const rows = tx.all<RawUserHeadRow>(
-    `SELECT user_id, knowledge_base_id, notebook_commit, schema_version, created_at, updated_at
-     FROM user_memory_heads`
-  );
-  if (rows.length === 0) {
-    const priorAudit = tx.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok
-       FROM audit_events
-       WHERE workspace_id IS NULL
-         AND outcome = 'succeeded'
-         AND action IN ('knowledge.notebook.admit', 'knowledge.notebook.initialize')
-       LIMIT 1`
-    );
-    if (priorAudit) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-head-missing-with-audit',
-        stage,
-      });
-    }
-    return null;
-  }
-  if (rows.length !== 1) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-head-ambiguous',
-      stage,
-    });
-  }
-  const row = rows[0]!;
-  if (
-    row.user_id !== userId ||
-    row.schema_version !== 1 ||
-    !KnowledgeBaseIdSchema.safeParse(row.knowledge_base_id).success ||
-    !row.notebook_commit ||
-    !Number.isFinite(Date.parse(row.created_at)) ||
-    !Number.isFinite(Date.parse(row.updated_at))
-  ) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-head-corrupt',
-      stage,
-    });
-  }
-  const corruptAdmit = tx.get<{ readonly ok: number }>(
-    `SELECT 1 AS ok
-     FROM audit_events
-     WHERE workspace_id IS NULL
-       AND action = 'knowledge.notebook.admit'
-       AND outcome = 'succeeded'
-       AND (notebook_admission_json IS NULL OR NOT json_valid(notebook_admission_json))
-     LIMIT 1`
-  );
-  if (corruptAdmit) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-head-corrupt-admit-audit',
-      stage,
-    });
-  }
-  const admitRows = tx.all<RawUserAuditRow>(
-    `SELECT action, resource, request_id, actor_json, summary, created_at, occurred_at, notebook_admission_json
-     FROM audit_events
-     WHERE workspace_id IS NULL
-       AND action = 'knowledge.notebook.admit'
-       AND outcome = 'succeeded'
-       AND json_extract(notebook_admission_json, '$.candidateRevision') = ?`,
-    row.notebook_commit
-  );
-  if (admitRows.length !== 1) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-head-missing-admit-audit',
-      stage,
-    });
-  }
-  const admitRow = admitRows[0]!;
-  const admission = parseVerifiedNotebookAdmission(
-    admitRow.notebook_admission_json,
-    {
-      ownerScope: { kind: 'user', userId },
-      candidateRevision: row.notebook_commit,
-    },
-    stage
-  );
-  if (
-    admitRow.created_at !== admitRow.occurred_at ||
-    admitRow.created_at !== row.updated_at ||
-    !admitRow.request_id ||
-    admitRow.request_id !== admission.requestId
-  ) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-head-admit-time-mismatch',
-      stage,
-    });
-  }
-  const acceptedProposalIds = new Set<string>();
-  if (admission.authority.kind === 'proposal') {
-    acceptedProposalIds.add(admission.authority.proposalId);
-  }
-  const proposalRows = tx.all<{
-    readonly user_id: string;
-    readonly proposal_id: string;
-    readonly reviews_json: string;
-  }>(
-    `SELECT user_id, proposal_id, reviews_json
-     FROM user_memory_proposals`
-  );
-  for (const proposalRow of proposalRows) {
-    if (proposalRow.user_id !== userId) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-head-foreign-proposal',
-        stage,
-      });
-    }
-    let parsedReviews: unknown;
-    try {
-      parsedReviews = JSON.parse(proposalRow.reviews_json);
-    } catch (error: unknown) {
-      throw new StorageOperationRefusalError(
-        'recovery_required',
-        { owner: 'Knowledge', check: 'user-head-proposal-reviews-json', stage },
-        { cause: error }
-      );
-    }
-    if (!Array.isArray(parsedReviews)) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-head-proposal-reviews-array',
-        stage,
-      });
-    }
-    if (
-      parsedReviews.some(
-        (entry) =>
-          typeof entry === 'object' &&
-          entry !== null &&
-          (entry as { readonly decision?: unknown }).decision === 'accepted'
-      )
-    ) {
-      acceptedProposalIds.add(proposalRow.proposal_id);
-    }
-  }
-  const proposalAdmitIds = tx.all<{ readonly proposal_id: string | null }>(
-    `SELECT DISTINCT json_extract(notebook_admission_json, '$.authority.proposalId') AS proposal_id
-     FROM audit_events
-     WHERE workspace_id IS NULL
-       AND action = 'knowledge.notebook.admit'
-       AND outcome = 'succeeded'
-       AND json_extract(notebook_admission_json, '$.authority.kind') = 'proposal'`
-  );
-  for (const admitProposal of proposalAdmitIds) {
-    if (!admitProposal.proposal_id) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-head-proposal-admit-id-missing',
-        stage,
-      });
-    }
-    acceptedProposalIds.add(admitProposal.proposal_id);
-  }
-  for (const proposalId of acceptedProposalIds) {
-    const verifiedProposal = verifyUserProposalEvidenceInTx(tx, userId, proposalId, stage);
-    if (!verifiedProposal || !verifiedProposal.acceptedAdmission) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-head-proposal-missing',
-        stage,
-      });
-    }
-    if (admission.authority.kind === 'proposal' && proposalId === admission.authority.proposalId) {
-      const accepted = verifiedProposal.reviews.find(
-        (entry) => entry.decision === 'accepted' && entry.requestId === admitRow.request_id
-      );
-      if (
-        !accepted ||
-        verifiedProposal.proposal.candidateRevision !== row.notebook_commit ||
-        accepted.decidedAt !== row.updated_at ||
-        !isDeepStrictEqual(verifiedProposal.acceptedAdmission, admission)
-      ) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Knowledge',
-          check: 'user-head-proposal-mismatch',
-          stage,
-        });
-      }
-    }
-  }
-  return {
-    userId: row.user_id,
-    knowledgeBaseId: row.knowledge_base_id,
-    notebookCommit: row.notebook_commit,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-function requireUserMemoryHeadInTx(
-  tx: StorageReadTx,
-  userId: string,
-  stage: 'read' | 'apply' | 'replay' | 'project'
-): ControlUserMemoryHead {
-  const head = readUserMemoryHeadInTx(tx, userId, stage);
-  if (!head) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-head-missing',
-      stage,
-    });
-  }
-  return head;
-}
-
-function casUpdateUserMemoryHeadInTx(
-  tx: StorageWriteTx,
-  input: {
-    readonly userId: string;
-    readonly expectedBaseRevision: string;
-    readonly nextRevision: string;
-    readonly now: string;
-  }
-): void {
-  const current = requireUserMemoryHeadInTx(tx, input.userId, 'apply');
-  if (current.notebookCommit !== input.expectedBaseRevision) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Knowledge',
-      check: 'user-head-cas',
-      stage: 'apply',
-    });
-  }
-  const updated = tx.run(
-    `UPDATE user_memory_heads
-     SET notebook_commit = ?, updated_at = ?
-     WHERE user_id = ? AND knowledge_base_id = ? AND notebook_commit = ?`,
-    input.nextRevision,
-    input.now,
-    current.userId,
-    current.knowledgeBaseId,
-    current.notebookCommit
-  );
-  if (updated.changes !== 1) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Knowledge',
-      check: 'user-head-cas-update',
-      stage: 'apply',
-    });
-  }
-}
-
-/**
- * Single authoritative verifier for one User Memory Proposal and all of its SQLite evidence
- * (`user_memory_proposals` + `knowledge.proposal.draft` + `knowledge.proposal.decide` +
- * `knowledge.notebook.admit`), shared across every read, replay, list, and commit path.
- */
-function verifyUserProposalEvidenceInTx(
-  tx: StorageReadTx,
-  userId: string,
-  proposalId: string,
-  stage: 'read' | 'apply' | 'replay' | 'project'
-): {
-  readonly row: RawUserProposalRow;
-  readonly rawReviews: readonly unknown[];
-  readonly proposal: ControlUserMemoryProposal;
-  readonly reviews: readonly UserMemoryProposalReviewRecord[];
-  readonly draftAudit: RawUserAuditRow;
-  readonly acceptedAdmission: KnowledgeNotebookAdmission | null;
-} | null {
-  const resource = `knowledge-proposal:${proposalId}`;
-  const corruptAdmit = tx.get<{ readonly ok: number }>(
-    `SELECT 1 AS ok
-     FROM audit_events
-     WHERE workspace_id IS NULL
-       AND action = 'knowledge.notebook.admit'
-       AND outcome = 'succeeded'
-       AND (notebook_admission_json IS NULL OR NOT json_valid(notebook_admission_json))
-     LIMIT 1`
-  );
-  if (corruptAdmit) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-proposal-corrupt-admit-audit',
-      stage,
-    });
-  }
-  const proposalRow = tx.get<RawUserProposalRow>(
-    `SELECT user_id, proposal_id, proposal_digest, base_revision, candidate_revision,
-            content_digest, record_json, reviews_json, schema_version, created_at, updated_at
-     FROM user_memory_proposals
-     WHERE proposal_id = ?`,
-    proposalId
-  );
-  const proposalAudits = tx.all<RawUserAuditRow>(
-    `SELECT action, resource, request_id, actor_json, summary, created_at, occurred_at, notebook_admission_json
-     FROM audit_events
-     WHERE workspace_id IS NULL
-       AND resource = ?
-       AND outcome = 'succeeded'
-       AND action IN ('knowledge.proposal.draft', 'knowledge.proposal.decide')
-     ORDER BY rowid ASC`,
-    resource
-  );
-  const draftRows = proposalAudits.filter((r) => r.action === 'knowledge.proposal.draft');
-  const decideRows = proposalAudits.filter((r) => r.action === 'knowledge.proposal.decide');
-  const admitRows = tx.all<RawUserAuditRow>(
-    `SELECT action, resource, request_id, actor_json, summary, created_at, occurred_at, notebook_admission_json
-     FROM audit_events
-     WHERE workspace_id IS NULL
-       AND action = 'knowledge.notebook.admit'
-       AND outcome = 'succeeded'
-       AND json_extract(notebook_admission_json, '$.authority.kind') = 'proposal'
-       AND json_extract(notebook_admission_json, '$.authority.proposalId') = ?
-     ORDER BY rowid ASC`,
-    proposalId
-  );
-
-  if (!proposalRow) {
-    if (draftRows.length > 0 || decideRows.length > 0 || admitRows.length > 0) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-proposal-row-missing-with-audit',
-        stage,
-      });
-    }
-    return null;
-  }
-
-  const decoded = decodeRawUserProposalRow(userId, proposalRow, stage);
-  const { proposal, reviews } = decoded;
-  const userActor: ActorRef = { kind: 'user', id: userId };
-
-  if (draftRows.length !== 1) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-proposal-draft-audit-missing',
-      stage,
-    });
-  }
-  const draftAudit = draftRows[0]!;
-  const draftActor = parseStoredActorStrict(draftAudit.actor_json, stage);
-  if (
-    draftAudit.request_id !== proposal.draftRequestId ||
-    draftAudit.created_at !== draftAudit.occurred_at ||
-    draftAudit.created_at !== proposalRow.created_at ||
-    draftAudit.notebook_admission_json !== null ||
-    (!isDeepStrictEqual(draftActor, userActor) && !isDeepStrictEqual(draftActor, proposal.producer))
-  ) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-proposal-draft-audit-mismatch',
-      stage,
-    });
-  }
-
-  if (decideRows.length !== reviews.length) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-proposal-decide-audit-count-mismatch',
-      stage,
-    });
-  }
-
-  const acceptedRequestIds = new Set<string>();
-  let acceptedAdmission: KnowledgeNotebookAdmission | null = null;
-  for (let i = 0; i < reviews.length; i += 1) {
-    const review = reviews[i]!;
-    const decideRow = decideRows[i]!;
-    const storedActor = parseStoredActorStrict(decideRow.actor_json, stage);
-    const expectedSummary = `User Memory Proposal ${review.decision}.`;
-    if (
-      decideRow.request_id !== review.requestId ||
-      decideRow.request_id === proposal.draftRequestId ||
-      !isDeepStrictEqual(storedActor, userActor) ||
-      decideRow.summary !== expectedSummary ||
-      decideRow.created_at !== review.decidedAt ||
-      decideRow.occurred_at !== review.decidedAt
-    ) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-proposal-decide-audit-mismatch',
-        stage,
-      });
-    }
-    const matchingAdmits = admitRows.filter((row) => row.request_id === review.requestId);
-    if (review.decision === 'accepted') {
-      if (matchingAdmits.length !== 1 || !decideRow.notebook_admission_json) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Knowledge',
-          check: 'user-proposal-accepted-missing-admit',
-          stage,
-        });
-      }
-      const admitRow = matchingAdmits[0]!;
-      const admitActor = parseStoredActorStrict(admitRow.actor_json, stage);
-      if (
-        !isDeepStrictEqual(admitActor, userActor) ||
-        admitRow.resource !== `knowledge-notebook:${proposal.candidateRevision}` ||
-        admitRow.created_at !== review.decidedAt ||
-        admitRow.occurred_at !== review.decidedAt
-      ) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Knowledge',
-          check: 'user-proposal-admit-metadata-mismatch',
-          stage,
-        });
-      }
-      const expectedInputDigest = semanticInputDigest(userProposalDecisionSemanticInput(review));
-      const expected = {
-        ownerScope: { kind: 'user' as const, userId },
-        requestId: review.requestId,
-        inputDigest: expectedInputDigest,
-        baseRevision: proposal.baseRevision,
-        candidateRevision: proposal.candidateRevision,
-        producer: proposal.producer,
-        authority: { kind: 'proposal' as const, proposalId },
-      };
-      const admitAdmission = parseVerifiedNotebookAdmission(
-        admitRow.notebook_admission_json,
-        expected,
-        stage
-      );
-      const decideAdmission = parseVerifiedNotebookAdmission(
-        decideRow.notebook_admission_json,
-        expected,
-        stage
-      );
-      if (
-        !isDeepStrictEqual(admitAdmission, decideAdmission) ||
-        !isDeepStrictEqual(admitAdmission.sourceReferences, proposal.sourceReferences)
-      ) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Knowledge',
-          check: 'user-proposal-accepted-admit-mismatch',
-          stage,
-        });
-      }
-      acceptedRequestIds.add(review.requestId);
-      acceptedAdmission = admitAdmission;
-    } else if (matchingAdmits.length !== 0 || decideRow.notebook_admission_json !== null) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-proposal-unexpected-admit',
-        stage,
-      });
-    }
-  }
-
-  if (admitRows.length !== acceptedRequestIds.size) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-proposal-orphaned-admit',
-      stage,
-    });
-  }
-
-  const expectedUpdatedAt = reviews.at(-1)?.decidedAt ?? proposalRow.created_at;
-  if (proposalRow.updated_at !== expectedUpdatedAt) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-proposal-updated-at-mismatch',
-      stage,
-    });
-  }
-
-  return {
-    row: proposalRow,
-    rawReviews: decoded.rawReviews,
-    proposal,
-    reviews,
-    draftAudit,
-    acceptedAdmission,
-  };
-}
-
-function collectScopedUserDirectAuditRows(
-  tx: StorageReadTx,
-  input: {
-    readonly requestId: string;
-    readonly commandName: string;
-    readonly actor: ActorRef;
-    readonly authority: ExpectedAdmissionAuthority;
-    readonly corruptAdmitResourcePrefix: string;
-    readonly stage: 'replay' | 'project';
-  }
-): {
-  readonly completionRows: readonly RawUserAuditRow[];
-  readonly admitRows: readonly RawUserAuditRow[];
-} {
-  const rows = tx.all<RawUserAuditRow>(
-    `SELECT action, resource, request_id, actor_json, summary, created_at, occurred_at, notebook_admission_json
-     FROM audit_events
-     WHERE workspace_id IS NULL AND request_id = ? AND outcome = 'succeeded'
-       AND action IN (?, 'knowledge.notebook.admit')`,
-    input.requestId,
-    input.commandName
-  );
-  const completionRows: RawUserAuditRow[] = [];
-  const admitRows: RawUserAuditRow[] = [];
-  for (const row of rows) {
-    const storedActor = parseStoredActorStrict(row.actor_json, input.stage);
-    if (!isDeepStrictEqual(storedActor, input.actor)) continue;
-    if (row.action === input.commandName) {
-      completionRows.push(row);
-    } else if (row.action === 'knowledge.notebook.admit') {
-      if (!row.notebook_admission_json) {
-        if (row.resource?.startsWith(input.corruptAdmitResourcePrefix)) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-missing-notebook-admission',
-            stage: input.stage,
-          });
-        }
-        continue;
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(row.notebook_admission_json);
-      } catch (error: unknown) {
-        if (row.resource?.startsWith(input.corruptAdmitResourcePrefix)) {
-          throw new StorageOperationRefusalError(
-            'recovery_required',
-            { owner: 'Knowledge', check: 'user-invalid-notebook-admission', stage: input.stage },
-            { cause: error }
-          );
-        }
-        continue;
-      }
-      const checked = NotebookAdmissionRetainedV1Schema.safeParse(parsed);
-      if (!checked.success) {
-        if (row.resource?.startsWith(input.corruptAdmitResourcePrefix)) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-invalid-notebook-admission',
-            stage: input.stage,
-          });
-        }
-        continue;
-      }
-      if (isDeepStrictEqual(checked.data.authority, input.authority)) {
-        admitRows.push(row);
-      }
-    }
-  }
-  return { completionRows, admitRows };
-}
-
-const MEMORY_MAINTAIN = 'knowledge.notebook.maintain';
-
-/** On what authority a request changes the Memory of a person: their own, or what they gave in advance. */
-function memoryEditAuthority(
-  commandName: string,
-  { requestId, semanticInput }: Pick<UserMemoryDirectCommitInput, 'requestId' | 'semanticInput'>
-): ExpectedAdmissionAuthority {
-  return commandName === MEMORY_MAINTAIN
-    ? { kind: 'delegated', ...delegatedSetting.parse(semanticInput.setting) }
-    : { kind: 'direct', instructionReference: `${commandName}:${requestId}` };
-}
-
-function verifyUserDirectAuditPairInTx(
-  tx: StorageReadTx,
-  input: {
-    readonly userId: string;
-    readonly requestId: string;
-    readonly commandName: string;
-    readonly responseKind: 'knowledge_notebook_revision' | 'knowledge_source';
-    readonly actor: ActorRef;
-    readonly authority: ExpectedAdmissionAuthority;
-    readonly expectedResponseId?: string | undefined;
-    readonly expectedInputDigest?: string | undefined;
-    readonly expectedTimestamp?: string | undefined;
-    readonly stage: 'replay' | 'project';
-  }
-): {
+export interface NotebookSuppressPagesOutput {
   readonly responseId: string;
-  readonly admission: KnowledgeNotebookAdmission;
-  readonly commitTimestamp: string;
-} {
-  const { authority } = input;
-  const admitPrefix =
-    input.responseKind === 'knowledge_source' ? 'knowledge-source:' : 'knowledge-notebook:';
-  const { completionRows, admitRows } = collectScopedUserDirectAuditRows(tx, {
-    requestId: input.requestId,
-    commandName: input.commandName,
-    actor: input.actor,
-    authority,
-    corruptAdmitResourcePrefix: admitPrefix,
-    stage: input.stage,
-  });
-  if (completionRows.length !== 1 || admitRows.length !== 1) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: `user-incomplete-direct-audit-${input.commandName}`,
-      stage: input.stage,
-    });
-  }
-  const completionRow = completionRows[0]!;
-  const admitRow = admitRows[0]!;
-  if (
-    completionRow.created_at !== completionRow.occurred_at ||
-    admitRow.created_at !== admitRow.occurred_at ||
-    completionRow.created_at !== admitRow.created_at ||
-    (input.expectedTimestamp !== undefined && completionRow.created_at !== input.expectedTimestamp)
-  ) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-direct-audit-time-mismatch',
-      stage: input.stage,
-    });
-  }
-  const expectedBase = {
-    ownerScope: { kind: 'user' as const, userId: input.userId },
-    requestId: input.requestId,
-    authority,
-    producer: input.actor,
-    ...(input.expectedInputDigest !== undefined ? { inputDigest: input.expectedInputDigest } : {}),
-    ...(input.responseKind === 'knowledge_notebook_revision' &&
-    input.expectedResponseId !== undefined
-      ? { candidateRevision: input.expectedResponseId }
-      : {}),
-  };
-  const admitAdmission = parseVerifiedNotebookAdmission(
-    admitRow.notebook_admission_json,
-    expectedBase,
-    input.stage
-  );
-  const completionAdmission = parseVerifiedNotebookAdmission(
-    completionRow.notebook_admission_json,
-    expectedBase,
-    input.stage
-  );
-  if (!isDeepStrictEqual(admitAdmission, completionAdmission)) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-notebook-admission-disagreement',
-      stage: input.stage,
-    });
-  }
-  const responseId =
-    input.responseKind === 'knowledge_notebook_revision'
-      ? admitAdmission.candidateRevision
-      : admitRow.resource?.startsWith('knowledge-source:')
-        ? admitRow.resource.slice('knowledge-source:'.length)
-        : '';
-  const expectedAdmitResource =
-    input.responseKind === 'knowledge_source'
-      ? `knowledge-source:${responseId}`
-      : `knowledge-notebook:${admitAdmission.candidateRevision}`;
-  const expectedCompletionResource =
-    input.responseKind === 'knowledge_source'
-      ? `knowledge-source:${responseId}`
-      : `knowledge-notebook:user:${input.userId}`;
-  if (
-    !responseId ||
-    admitRow.resource !== expectedAdmitResource ||
-    completionRow.resource !== expectedCompletionResource ||
-    (input.expectedResponseId !== undefined && responseId !== input.expectedResponseId)
-  ) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Knowledge',
-      check: 'user-direct-audit-resource-mismatch',
-      stage: input.stage,
-    });
-  }
-  return {
-    responseId,
-    admission: admitAdmission,
-    commitTimestamp: completionRow.created_at,
-  };
+  readonly head: NotebookHeadRecord;
+  readonly suppressions: readonly NotebookSuppressionRecord[];
+  readonly notebookRevision: string;
 }
 
-function checkPriorUserDirectAuditOnReceiptMiss(
-  tx: StorageReadTx,
-  input: UserMemoryDirectCommitInput,
-  commandName: string,
-  responseKind: 'knowledge_notebook_revision' | 'knowledge_source',
-  expiredReceipt: StoredIdempotencyReceipt | null
-): EarlierRequest {
-  const authority = memoryEditAuthority(commandName, input);
-  const admitPrefix =
-    responseKind === 'knowledge_source' ? 'knowledge-source:' : 'knowledge-notebook:';
-  const { completionRows, admitRows } = collectScopedUserDirectAuditRows(tx, {
-    requestId: input.requestId,
-    commandName,
-    actor: input.actor,
-    authority,
-    corruptAdmitResourcePrefix: admitPrefix,
-    stage: 'replay',
-  });
-  if (completionRows.length === 0 && admitRows.length === 0) {
-    if (expiredReceipt !== null) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Knowledge',
-        check: 'user-expired-receipt-without-audit',
-        stage: 'replay',
-      });
+export type NotebookLiftSuppressionsInput<S extends NotebookStorageScopeKind> = ScopeFields<S> & {
+  readonly caller: StorageCaller;
+  readonly requestId: string;
+  readonly actor: Extract<ActorRef, { readonly kind: 'user' }>;
+  readonly delegatedBy?: KernelAuditEvent['delegatedBy'];
+  readonly pageIds: readonly string[];
+  readonly semanticInput: Readonly<Record<string, unknown>>;
+};
+
+export interface NotebookLiftSuppressionsOutput {
+  readonly responseId: string;
+  readonly lifted: readonly NotebookSuppressionRecord[];
+}
+
+export type NotebookMaintenanceEffectInput<S extends NotebookStorageScopeKind> = ScopeFields<S> & {
+  readonly caller: StorageCaller;
+  readonly requestId: string;
+};
+
+interface ScopeConfig<S extends NotebookStorageScopeKind> {
+  readonly scopeKind: S;
+  readonly opPrefix: string;
+  readonly scopeLabel: string;
+  readonly parseScope: (record: Record<string, unknown>) => ScopeFields<S>;
+  readonly ownerScopeOf: (input: ScopeFields<S>) => KnowledgeOwnerScope;
+  readonly auditWorkspaceIdOf: (input: ScopeFields<S>) => string | null;
+  readonly receiptScopeOf: (input: ScopeFields<S>) => Readonly<Record<string, unknown>>;
+  readonly bindSubject: (input: ScopeFields<S>) => string;
+  readonly authorize: (
+    ctx: StorageReadContext,
+    input: ScopeFields<S> & { readonly caller: StorageCaller }
+  ) => ReturnType<typeof authorizeServerCaller>;
+}
+
+const SuppressionPageInputSchema = z.strictObject({
+  pageId: z.string().min(1),
+  lastRevision: KnowledgeNotebookRevisionSchema,
+  pageDigest: Sha256DigestSchema,
+  sourceReferences: z.array(z.string().min(1)),
+});
+
+const HumanActorSchema = z.strictObject({
+  kind: z.literal('user'),
+  id: UserIdSchema,
+  responsibleUserId: UserIdSchema.nullable().optional(),
+});
+
+function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: ScopeConfig<S>) {
+  const { scopeKind, opPrefix, scopeLabel } = config;
+  const families = [scopeKind] as const;
+
+  const validateAuditsForScope = (
+    workspaceId: string | null,
+    audits: readonly KernelAuditEvent[]
+  ): void => {
+    for (const event of audits) {
+      if (event.workspaceId !== workspaceId) {
+        invalidRequest('audit-scope-mismatch', 'validate');
+      }
     }
-    return 'never-happened';
-  }
-  const verified = verifyUserDirectAuditPairInTx(tx, {
-    userId: input.userId,
-    requestId: input.requestId,
-    commandName,
-    responseKind,
-    actor: input.actor,
-    authority,
-    stage: 'replay',
-  });
-  requireUserMemoryHeadInTx(tx, input.userId, 'replay');
-  verifyExpiredOrPrunedReceiptInTx(tx, {
-    commitTimestamp: verified.commitTimestamp,
-    expiredReceipt,
-    expectedResponseId: verified.responseId,
-    expectedInputDigest: verified.admission.inputDigest,
-    requireTimestampMatchOnExpired: true,
-    checkPrefix: `user-direct-${commandName}`,
-  });
-  return verified.admission.inputDigest === semanticInputDigest(input.semanticInput)
-    ? { repeats: verified.responseId }
-    : 'key-used';
-}
+  };
 
-function defineUserMemoryDirectCommitOp(
-  op: string,
-  commandName: string,
-  responseKind: 'knowledge_notebook_revision' | 'knowledge_source'
-) {
-  return {
-    kind: 'write' as const,
-    op,
-    families: ['user'] as const,
-    validateInput: (payload: unknown): UserMemoryDirectCommitInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = UserMemoryDirectCommitPayloadSchema.safeParse({
-        userId: record?.userId,
-        requestId: record?.requestId,
-        actor: record?.actor,
-        responseId: record?.responseId,
-        committedRevision: record?.committedRevision,
-        knowledgeBaseId: record?.knowledgeBaseId,
-        expectedBaseRevision: record?.expectedBaseRevision,
-        sourceReferences: record?.sourceReferences,
-        summary: record?.summary,
-        semanticInput: record?.semanticInput,
+  const verifyPublishAuditPair = (
+    tx: StorageReadTx,
+    input: NotebookPublishInput<S>,
+    responseId: string,
+    stage: string,
+    expectedInputDigest = semanticInputDigest(input.semanticInput)
+  ): {
+    readonly admission: KnowledgeNotebookAdmission;
+    readonly admitCreatedAt: string;
+  } => {
+    const workspaceId = config.auditWorkspaceIdOf(input);
+    const ownerScope = config.ownerScopeOf(input);
+    if (input.commandName === 'knowledge.schema.apply') {
+      const admitRows = queryAuditRows(tx, workspaceId, input.requestId, [
+        'knowledge.notebook.admit',
+      ]).filter((row) =>
+        isDeepStrictEqual(parseStoredActorStrict(row.actor_json, stage), input.actor)
+      );
+      if (admitRows.length !== 1 || !admitRows[0]!.resource) {
+        recoveryRequired('missing-schema-admit-audit', stage);
+      }
+      const { admission, createdAt } = verifyAdmissionAuditPairInTx(tx, {
+        workspaceId,
+        ownerScope,
+        requestId: input.requestId,
+        actor: input.actor,
+        completionAction: 'knowledge.schema.apply',
+        admitResource: admitRows[0]!.resource,
+        completionResource: `${SCHEMA_REPORT_RESOURCE}${responseId}`,
+        authority: input.authority,
+        inputDigest: expectedInputDigest,
+        producer: input.actor,
+        completionHasAdmission: false,
+        stage,
       });
-      if (!parsed.success) invalidRequest(`${commandName}-user-payload`);
-      const { actor, semanticInput, userId } = parsed.data;
-      // A person edits their own Memory. Only the Knowledge Manager edits it for them, as they allowed.
-      const isAllowed =
-        commandName === MEMORY_MAINTAIN
-          ? actor.kind === 'agent' &&
-            actor.responsibleUserId === userId &&
-            delegatedSetting.safeParse(semanticInput.setting).success
-          : actor.kind === 'user' && actor.id === userId;
-      if (!isAllowed) invalidRequest(`${commandName}-user-actor-self`);
-      assertActorIsCaller(parsed.data.actor, caller);
-      const committedRevision =
-        parsed.data.committedRevision ??
-        (responseKind === 'knowledge_notebook_revision' ? parsed.data.responseId : undefined);
-      const responseId =
-        parsed.data.responseId ??
-        (responseKind === 'knowledge_notebook_revision' ? committedRevision : undefined);
-      return { ...parsed.data, responseId, committedRevision, caller };
-    },
-    bindSubject: (input: UserMemoryDirectCommitInput) => `user:${input.userId}`,
-    authorize: (ctx: StorageReadContext, input: UserMemoryDirectCommitInput) =>
-      authorizeUserMemoryCaller(ctx, input),
-    validateOutput: (value: unknown) => value as UserMemoryDirectCommitOutput,
-    answer: {
-      requested: (_ctx: StorageReadContext, input: UserMemoryDirectCommitInput) =>
-        input.responseId ?? null,
-      key: (result: UserMemoryDirectCommitOutput) => result.responseId,
-      project: (
-        tx: StorageReadTx,
-        input: UserMemoryDirectCommitInput,
-        source: { readonly receipt: StoredIdempotencyReceipt | null }
-      ): UserMemoryDirectCommitOutput => {
-        const responseId = source.receipt ? source.receipt.responseId : input.responseId;
-        if (!responseId) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-missing-response-id',
-            stage: 'project',
+      if (admitRows[0]!.resource !== `knowledge-notebook:${admission.candidateRevision}`) {
+        recoveryRequired('schema-admit-resource-mismatch', stage);
+      }
+      return { admission, admitCreatedAt: createdAt };
+    }
+
+    const resource =
+      input.responseKind === 'knowledge_source'
+        ? `knowledge-source:${responseId}`
+        : `knowledge-notebook:${responseId}`;
+    const { admission, createdAt } = verifyAdmissionAuditPairInTx(tx, {
+      workspaceId,
+      ownerScope,
+      requestId: input.requestId,
+      actor: input.actor,
+      completionAction: input.commandName,
+      admitResource: resource,
+      completionResource: resource,
+      authority: input.authority,
+      candidateRevision:
+        input.responseKind === 'knowledge_notebook_revision' ? responseId : undefined,
+      inputDigest: expectedInputDigest,
+      producer: input.actor,
+      stage,
+    });
+    return { admission, admitCreatedAt: createdAt };
+  };
+
+  return {
+    read: {
+      kind: 'read' as const,
+      op: `${opPrefix}.read`,
+      families,
+      validateInput: (payload: unknown): NotebookReadInput<S> => {
+        const record = (payload ?? {}) as Record<string, unknown>;
+        const caller = parseStorageCaller(record.caller);
+        const scope = config.parseScope(record);
+        const parsed = z
+          .strictObject({
+            knowledgeBaseId: KnowledgeBaseIdSchema.optional(),
+            proposalId: ProposalIdSchema.optional(),
+            includeProposals: z.boolean().optional(),
+            includeAllSuppressions: z.boolean().optional(),
+            includeAuditEvidence: z.boolean().optional(),
+            checkThreadIds: z.array(z.string().min(1)).max(256).optional(),
+            checkTurnIds: z.array(z.string().min(1)).max(256).optional(),
+            checkItemIds: z.array(z.string().min(1)).max(256).optional(),
+          })
+          .safeParse({
+            knowledgeBaseId: record.knowledgeBaseId,
+            proposalId: record.proposalId,
+            includeProposals: record.includeProposals,
+            includeAllSuppressions: record.includeAllSuppressions,
+            includeAuditEvidence: record.includeAuditEvidence,
+            checkThreadIds: record.checkThreadIds,
+            checkTurnIds: record.checkTurnIds,
+            checkItemIds: record.checkItemIds,
           });
-        }
-        const verified = verifyUserDirectAuditPairInTx(tx, {
-          userId: input.userId,
-          requestId: input.requestId,
-          commandName,
-          responseKind,
-          actor: input.actor,
-          authority: memoryEditAuthority(commandName, input),
-          expectedResponseId: responseId,
-          expectedInputDigest: semanticInputDigest(input.semanticInput),
-          stage: 'project',
+        if (!parsed.success) invalidRequest('notebook-read-payload');
+        return { ...scope, ...parsed.data, caller };
+      },
+      bindSubject: (input: NotebookReadInput<S>) => config.bindSubject(input),
+      authorize: (ctx: StorageReadContext, input: NotebookReadInput<S>) =>
+        config.authorize(ctx, input),
+      validateOutput: (value: unknown) => value as NotebookReadOutput,
+      handler: (ctx: StorageReadContext, input: NotebookReadInput<S>): NotebookReadOutput => {
+        const workspaceId = config.auditWorkspaceIdOf(input);
+        const head = readSingleNotebookHeadInTx(ctx.tx, input.knowledgeBaseId, 'read');
+        const proposal = input.proposalId
+          ? readNotebookProposalInTx(ctx.tx, input.proposalId, scopeKind, 'read', workspaceId)
+          : null;
+        const listed = input.includeProposals
+          ? listNotebookProposalsInTx(ctx.tx, scopeKind, 'read', workspaceId)
+          : { proposals: [], damagedProposalIds: [] };
+        const suppressions = readNotebookSuppressionsInTx(ctx.tx, scopeKind, {
+          activeOnly: !input.includeAllSuppressions,
+          stage: 'read',
         });
-        const head = requireUserMemoryHeadInTx(tx, input.userId, 'project');
+        const hasPriorAdmissionAudit =
+          head === null ? hasPriorAdmissionAuditInTx(ctx.tx, workspaceId) : true;
+
+        let captures: (string | null)[] = [];
+        if (input.includeAuditEvidence) {
+          if (head && !hasHeadAdmissionAuditInTx(ctx.tx, workspaceId, head.notebookCommit)) {
+            recoveryRequired('head-missing-admission-audit', 'read');
+          }
+          captures = (
+            workspaceId === null
+              ? ctx.tx.all<{ readonly resource: string | null }>(
+                  `SELECT resource FROM audit_events
+                   WHERE workspace_id IS NULL AND action = 'knowledge.source.register' AND outcome = 'succeeded'`
+                )
+              : ctx.tx.all<{ readonly resource: string | null }>(
+                  `SELECT resource FROM audit_events
+                   WHERE workspace_id = ? AND action = 'knowledge.source.register' AND outcome = 'succeeded'`,
+                  workspaceId
+                )
+          ).map((row) => row.resource);
+        }
+
+        const threads: Record<string, KnowledgeThreadVisibility> = {};
+        const turns: Record<string, KnowledgeTurnVisibility> = {};
+        const items: Record<string, KnowledgeItemVisibility> = {};
+        if (scopeKind === 'workspace' && workspaceId !== null) {
+          for (const threadId of input.checkThreadIds ?? []) {
+            threads[threadId] = checkThreadVisibilityInTx(
+              ctx.tx,
+              workspaceId,
+              threadId,
+              input.caller
+            );
+          }
+          const isCompletedWorkerTurnRow = (status: string, recordJson: string): boolean => {
+            if (status !== 'Completed') return false;
+            try {
+              const parsed = JSON.parse(recordJson) as { readonly internalExecution?: unknown };
+              return parsed.internalExecution === undefined;
+            } catch {
+              return false;
+            }
+          };
+          for (const turnId of input.checkTurnIds ?? []) {
+            const turnRow = ctx.tx.get<{
+              readonly id: string;
+              readonly thread_id: string;
+              readonly status: string;
+              readonly record_json: string;
+            }>('SELECT id, thread_id, status, record_json FROM control_turns WHERE id = ?', turnId);
+            if (!turnRow) {
+              turns[turnId] = { exists: false, threadId: null, readable: false };
+            } else {
+              const vis = checkThreadVisibilityInTx(
+                ctx.tx,
+                workspaceId,
+                turnRow.thread_id,
+                input.caller
+              );
+              const readable = vis.exists && vis.readable;
+              turns[turnId] = {
+                exists: true,
+                threadId: turnRow.thread_id,
+                readable,
+                isCompletedWorkerTurn:
+                  readable && isCompletedWorkerTurnRow(turnRow.status, turnRow.record_json),
+              };
+            }
+          }
+          for (const itemId of input.checkItemIds ?? []) {
+            const itemRow = ctx.tx.get<{
+              readonly id: string;
+              readonly turn_id: string;
+              readonly thread_id: string;
+              readonly status: string;
+              readonly record_json: string;
+            }>(
+              `SELECT e.id, e.turn_id, t.thread_id, t.status, t.record_json
+               FROM control_product_entries e JOIN control_turns t ON t.id = e.turn_id
+               WHERE e.kind = 'item' AND e.is_current = 1 AND e.id = ?`,
+              itemId
+            );
+            if (!itemRow) {
+              items[itemId] = { exists: false, threadId: null, turnId: null, readable: false };
+            } else {
+              const vis = checkThreadVisibilityInTx(
+                ctx.tx,
+                workspaceId,
+                itemRow.thread_id,
+                input.caller
+              );
+              const readable = vis.exists && vis.readable;
+              items[itemId] = {
+                exists: true,
+                threadId: itemRow.thread_id,
+                turnId: itemRow.turn_id,
+                readable,
+                isCompletedWorkerTurn:
+                  readable && isCompletedWorkerTurnRow(itemRow.status, itemRow.record_json),
+              };
+            }
+          }
+        }
+
         return {
-          responseId: verified.responseId,
-          headRevision: head.notebookCommit,
-          committedRevision: verified.admission.candidateRevision,
-          baseRevision: verified.admission.baseRevision,
-          sourceReferences: verified.admission.sourceReferences,
-          admittedProducer: verified.admission.producer,
+          head,
+          proposal,
+          proposals: listed.proposals,
+          damagedProposalIds: listed.damagedProposalIds,
+          suppressions,
+          hasPriorAdmissionAudit,
+          captures,
+          threads,
+          turns,
+          items,
         };
       },
     },
-    receipt: {
-      mode: 'required' as const,
-      commandName,
-      allocatedIdField: 'responseId' as const,
-      keyFromInput: (input: UserMemoryDirectCommitInput) => ({
-        requestId: input.requestId,
-        scope: { userId: input.userId, actorId: input.actor.id },
-        semanticInput: input.semanticInput,
-        responseKind,
-        responseId: input.responseId ?? 'replay-probe',
-      }),
-      authorizeReplay: (
-        ctx: StorageReadContext,
-        input: UserMemoryDirectCommitInput,
-        existing: StoredIdempotencyReceipt | null
-      ) => {
-        const decision = authorizeUserMemoryCaller(ctx, input);
-        if (!decision.allowed || existing === null) return decision;
-        verifyUserDirectAuditPairInTx(ctx.tx, {
-          userId: input.userId,
-          requestId: input.requestId,
-          commandName,
-          responseKind,
-          actor: input.actor,
-          authority: memoryEditAuthority(commandName, input),
-          expectedResponseId: existing.responseId,
-          expectedInputDigest: `sha256:${existing.inputHash}`,
-          expectedTimestamp: existing.createdAt,
-          stage: 'replay',
-        });
-        requireUserMemoryHeadInTx(ctx.tx, input.userId, 'replay');
-        return decision;
-      },
-      checkPriorEffectOnMiss: (
-        tx: StorageReadTx,
-        input: UserMemoryDirectCommitInput,
-        expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest =>
-        checkPriorUserDirectAuditOnReceiptMiss(
-          tx,
-          input,
-          commandName,
-          responseKind,
-          expiredReceipt
-        ),
-    },
-    handler: (
-      ctx: StorageWriteContext,
-      input: UserMemoryDirectCommitInput
-    ): { readonly ok: true } => {
-      if (
-        !input.responseId ||
-        !input.committedRevision ||
-        input.expectedBaseRevision === undefined
-      ) {
-        invalidRequest(`${commandName}-user-commit-required`, 'apply');
-      }
-      const nowDate = new Date(ctx.now);
-      const ownerScope = { kind: 'user' as const, userId: input.userId };
-      const inputDigest = semanticInputDigest(input.semanticInput);
-      const authority = memoryEditAuthority(commandName, input);
-      const admission: KnowledgeNotebookAdmission = {
-        ownerScope,
-        requestId: input.requestId,
-        inputDigest,
-        baseRevision: input.expectedBaseRevision,
-        candidateRevision: input.committedRevision,
-        producer: input.actor,
-        authority,
-        sourceReferences: [...(input.sourceReferences ?? [])],
-      };
 
-      if (commandName === 'knowledge.notebook.create' && input.expectedBaseRevision === null) {
-        if (!input.knowledgeBaseId) {
-          invalidRequest('user-create-initial-kb-required', 'apply');
+    initialize: {
+      kind: 'write' as const,
+      op: `${opPrefix}.initialize`,
+      families,
+      validateInput: (payload: unknown): NotebookInitializeInput<S> => {
+        const record = (payload ?? {}) as Record<string, unknown>;
+        const caller = parseStorageCaller(record.caller);
+        const scope = config.parseScope(record);
+        const headParsed = NotebookHeadRecordSchema.safeParse(record.head);
+        const auditsParsed = z.array(KernelAuditEventSchema).min(1).max(8).safeParse(record.audits);
+        if (!headParsed.success || !auditsParsed.success) {
+          invalidRequest('notebook-initialize-payload');
         }
-        const existingHead = readUserMemoryHeadInTx(ctx.tx, input.userId, 'apply');
-        if (existingHead !== null) {
-          throw new StorageOperationRefusalError('conflict', {
+        validateAuditsForScope(config.auditWorkspaceIdOf(scope), auditsParsed.data);
+        return { ...scope, caller, head: headParsed.data, audits: auditsParsed.data };
+      },
+      bindSubject: (input: NotebookInitializeInput<S>) => config.bindSubject(input),
+      authorize: (ctx: StorageReadContext, input: NotebookInitializeInput<S>) =>
+        config.authorize(ctx, input),
+      validateOutput: (value: unknown) => value as NotebookInitializeOutput,
+      answer: {
+        requested: (_ctx: StorageReadContext, input: NotebookInitializeInput<S>) =>
+          input.head.knowledgeBaseId,
+        key: (result: NotebookInitializeOutput) => result.head.knowledgeBaseId,
+      },
+      receipt: { mode: 'none' as const },
+      handler: (
+        ctx: StorageWriteContext,
+        input: NotebookInitializeInput<S>
+      ): NotebookInitializeOutput => {
+        const existing = readSingleNotebookHeadInTx(ctx.tx, undefined, 'apply');
+        if (existing) {
+          if (existing.knowledgeBaseId !== input.head.knowledgeBaseId) {
+            conflictRefusal('head-init-kb-mismatch', 'apply');
+          }
+          return { head: existing, initialized: false };
+        }
+        const workspaceId = config.auditWorkspaceIdOf(input);
+        if (hasPriorAdmissionAuditInTx(ctx.tx, workspaceId)) {
+          recoveryRequired('head-lost-after-prior-admission', 'apply');
+        }
+        ctx.tx.run(
+          `INSERT INTO notebook_heads (knowledge_base_id, notebook_commit, schema_version)
+           VALUES (?, ?, 1)`,
+          input.head.knowledgeBaseId,
+          input.head.notebookCommit
+        );
+        for (const audit of input.audits) {
+          appendAuditEvent(ctx.tx, audit);
+        }
+        return { head: input.head, initialized: true };
+      },
+    },
+
+    publish: {
+      kind: 'write' as const,
+      op: `${opPrefix}.publish`,
+      families,
+      validateInput: (payload: unknown): NotebookPublishInput<S> => {
+        const record = (payload ?? {}) as Record<string, unknown>;
+        const caller = parseStorageCaller(record.caller);
+        const scope = config.parseScope(record);
+        const parsed = z
+          .strictObject({
+            requestId: RequestIdSchema,
+            actor: ActorRefSchema,
+            commandName: NotebookPublishCommandSchema,
+            responseKind: z.enum([
+              'knowledge_notebook_revision',
+              'knowledge_source',
+              'knowledge_schema_report',
+            ]),
+            responseId: z.string().min(1).optional(),
+            sourceId: KnowledgeSourceIdSchema.optional(),
+            reportDigest: Sha256DigestSchema.optional(),
+            committedRevision: KnowledgeNotebookRevisionSchema.optional(),
+            authority: ExpectedAdmissionAuthoritySchema,
+            expectedHead: NotebookHeadRecordSchema.nullable().optional(),
+            nextHead: NotebookHeadRecordSchema.optional(),
+            originatingThreadId: z.string().min(1).nullable().optional(),
+            originatingTurnId: z.string().min(1).nullable().optional(),
+            semanticInput: z.record(z.string(), z.unknown()),
+            audits: z.array(KernelAuditEventSchema).min(1).max(8).optional(),
+          })
+          .safeParse({
+            requestId: record.requestId,
+            actor: record.actor,
+            commandName: record.commandName,
+            responseKind: record.responseKind,
+            responseId: record.responseId,
+            sourceId: record.sourceId,
+            reportDigest: record.reportDigest,
+            committedRevision: record.committedRevision,
+            authority: record.authority,
+            expectedHead: record.expectedHead,
+            nextHead: record.nextHead,
+            originatingThreadId: record.originatingThreadId,
+            originatingTurnId: record.originatingTurnId,
+            semanticInput: record.semanticInput,
+            audits: record.audits,
+          });
+        if (!parsed.success) invalidRequest('notebook-publish-payload');
+        const data = parsed.data;
+        if (
+          scopeKind !== 'workspace' &&
+          (data.commandName === 'knowledge.schema.apply' ||
+            data.commandName === 'knowledge.package.import')
+        ) {
+          invalidRequest('notebook-publish-command-scope');
+        }
+        if (data.commandName === 'knowledge.schema.apply' && data.actor.kind !== 'user') {
+          invalidRequest('schema-apply-human-only');
+        }
+        if (
+          data.expectedHead &&
+          data.nextHead &&
+          data.expectedHead.knowledgeBaseId !== data.nextHead.knowledgeBaseId
+        ) {
+          invalidRequest('notebook-publish-head-kb-mismatch');
+        }
+        if (
+          data.commandName === 'knowledge.schema.apply' &&
+          data.expectedHead &&
+          data.nextHead &&
+          data.expectedHead.notebookCommit === data.nextHead.notebookCommit
+        ) {
+          invalidRequest('schema-apply-head-must-advance-notebook');
+        }
+        assertActorIsCaller(data.actor, caller);
+        if (data.audits) {
+          validateAuditsForScope(config.auditWorkspaceIdOf(scope), data.audits);
+        }
+        const derivedResponseId =
+          data.responseId ??
+          (data.responseKind === 'knowledge_source'
+            ? data.sourceId
+            : data.responseKind === 'knowledge_schema_report'
+              ? data.reportDigest
+              : (data.committedRevision ?? data.nextHead?.notebookCommit));
+        return {
+          ...scope,
+          ...data,
+          caller,
+          responseId: derivedResponseId,
+        };
+      },
+      bindSubject: (input: NotebookPublishInput<S>) => config.bindSubject(input),
+      authorize: (ctx: StorageReadContext, input: NotebookPublishInput<S>) =>
+        config.authorize(ctx, input),
+      validateOutput: (value: unknown) => value as NotebookPublishOutput,
+      answer: {
+        requested: (_ctx: StorageReadContext, input: NotebookPublishInput<S>) =>
+          input.responseId ?? null,
+        key: (result: NotebookPublishOutput) => result.responseId,
+        project: (
+          tx: StorageReadTx,
+          input: NotebookPublishInput<S>,
+          source: { readonly receipt: StoredIdempotencyReceipt | null }
+        ): NotebookPublishOutput => {
+          const responseId = source.receipt?.responseId ?? input.responseId;
+          if (!responseId) recoveryRequired('publish-missing-response-id', 'project');
+          const { admission } = verifyPublishAuditPair(tx, input, responseId, 'project');
+          const head = requireNotebookHeadInTx(tx, input.nextHead?.knowledgeBaseId, 'project');
+          return {
+            responseId,
+            head,
+            notebookRevision: admission.candidateRevision,
+            baseRevision: admission.baseRevision,
+            sourceReferences: admission.sourceReferences,
+            ...(input.responseKind === 'knowledge_source' ? { sourceId: responseId } : {}),
+            ...(input.responseKind === 'knowledge_schema_report'
+              ? { reportDigest: responseId }
+              : {}),
+          };
+        },
+      },
+      receipt: {
+        mode: 'required' as const,
+        commandName: 'knowledge.notebook.publish',
+        allocatedIdField: 'responseId' as const,
+        keyFromInput: (input: NotebookPublishInput<S>) => ({
+          requestId: input.requestId,
+          scope: {
+            ...config.receiptScopeOf(input),
+            commandName: input.commandName,
+            actorId: input.actor.id,
+          },
+          semanticInput: input.semanticInput,
+          responseKind: input.responseKind,
+          responseId: input.responseId ?? 'replay-probe',
+        }),
+        authorizeReplay: (
+          ctx: StorageReadContext,
+          input: NotebookPublishInput<S>,
+          existing: StoredIdempotencyReceipt | null
+        ) => {
+          const decision = config.authorize(ctx, input);
+          if (!decision.allowed || existing === null) return decision;
+          verifyPublishAuditPair(
+            ctx.tx,
+            input,
+            existing.responseId,
+            'replay',
+            `sha256:${existing.inputHash}`
+          );
+          requireNotebookHeadInTx(ctx.tx, undefined, 'replay');
+          return decision;
+        },
+        checkPriorEffectOnMiss: (
+          tx: StorageReadTx,
+          input: NotebookPublishInput<S>,
+          expiredReceipt: StoredIdempotencyReceipt | null
+        ): EarlierRequest => {
+          const workspaceId = config.auditWorkspaceIdOf(input);
+          const ownerScope = config.ownerScopeOf(input);
+          const rawRows = queryAuditRows(tx, workspaceId, input.requestId, [
+            input.commandName,
+            'knowledge.notebook.admit',
+          ]);
+          const completionRows: RawAuditEvidenceRow[] = [];
+          const admitRows: RawAuditEvidenceRow[] = [];
+          const corruptPrefix =
+            input.responseKind === 'knowledge_source' ? 'knowledge-source:' : 'knowledge-notebook:';
+
+          for (const row of rawRows) {
+            const storedActor = parseStoredActorStrict(row.actor_json, 'replay');
+            if (!isDeepStrictEqual(storedActor, input.actor)) continue;
+            if (row.action === input.commandName) {
+              completionRows.push(row);
+              continue;
+            }
+            if (row.action === 'knowledge.notebook.admit') {
+              if (!row.notebook_admission_json) {
+                if (row.resource?.startsWith(corruptPrefix)) {
+                  recoveryRequired('missing-notebook-admission', 'replay');
+                }
+                continue;
+              }
+              let parsed: unknown;
+              try {
+                parsed = JSON.parse(row.notebook_admission_json);
+              } catch (error: unknown) {
+                if (row.resource?.startsWith(corruptPrefix)) {
+                  recoveryRequired('invalid-notebook-admission', 'replay', error);
+                }
+                continue;
+              }
+              const checked = NotebookAdmissionRetainedV1Schema.safeParse(parsed);
+              if (!checked.success) {
+                if (row.resource?.startsWith(corruptPrefix)) {
+                  recoveryRequired('invalid-notebook-admission', 'replay');
+                }
+                continue;
+              }
+              if (isDeepStrictEqual(checked.data.authority, input.authority)) {
+                admitRows.push(row);
+              }
+            }
+          }
+
+          if (completionRows.length === 0 && admitRows.length === 0) {
+            if (expiredReceipt !== null) {
+              recoveryRequired('expired-receipt-without-audit', 'replay');
+            }
+            return 'never-happened';
+          }
+          if (completionRows.length !== 1 || admitRows.length !== 1) {
+            recoveryRequired('incomplete-prior-audit', 'replay');
+          }
+
+          const admitRow = admitRows[0]!;
+          const completionRow = completionRows[0]!;
+          const expectedBase = {
+            ownerScope,
+            requestId: input.requestId,
+            authority: input.authority,
+            producer: input.actor,
+          };
+          const admitAdmission = parseVerifiedNotebookAdmission(
+            admitRow.notebook_admission_json,
+            expectedBase,
+            'replay'
+          );
+
+          let priorResponseId: string;
+          if (input.commandName === 'knowledge.schema.apply') {
+            if (
+              !completionRow.resource?.startsWith(SCHEMA_REPORT_RESOURCE) ||
+              admitRow.resource !== `knowledge-notebook:${admitAdmission.candidateRevision}`
+            ) {
+              recoveryRequired('prior-schema-audit-mismatch', 'replay');
+            }
+            priorResponseId = completionRow.resource.slice(SCHEMA_REPORT_RESOURCE.length);
+          } else {
+            const completionAdmission = parseVerifiedNotebookAdmission(
+              completionRow.notebook_admission_json,
+              expectedBase,
+              'replay'
+            );
+            if (!isDeepStrictEqual(admitAdmission, completionAdmission)) {
+              recoveryRequired('notebook-admission-disagreement', 'replay');
+            }
+            priorResponseId =
+              input.responseKind === 'knowledge_source'
+                ? (input.sourceId ??
+                  (completionRow.resource?.startsWith('knowledge-source:')
+                    ? completionRow.resource.slice('knowledge-source:'.length)
+                    : ''))
+                : admitAdmission.candidateRevision;
+            const expectedResource =
+              input.responseKind === 'knowledge_source'
+                ? `knowledge-source:${priorResponseId}`
+                : `knowledge-notebook:${priorResponseId}`;
+            if (
+              !priorResponseId ||
+              admitRow.resource !== expectedResource ||
+              completionRow.resource !== expectedResource
+            ) {
+              recoveryRequired('prior-audit-resource-mismatch', 'replay');
+            }
+          }
+
+          verifyExpiredOrPrunedReceiptInTx(tx, {
+            commitTimestamp: admitRow.created_at,
+            expiredReceipt,
+            expectedResponseId: priorResponseId,
+            expectedInputDigest: admitAdmission.inputDigest,
+            checkPrefix: 'publish',
+          });
+          requireNotebookHeadInTx(tx, undefined, 'replay');
+          return admitAdmission.inputDigest === semanticInputDigest(input.semanticInput)
+            ? { repeats: priorResponseId }
+            : 'key-used';
+        },
+      },
+      handler: (
+        ctx: StorageWriteContext,
+        input: NotebookPublishInput<S>
+      ): { readonly ok: true } => {
+        if (input.expectedHead === undefined || !input.nextHead || !input.audits) {
+          invalidRequest('notebook-publish-commit-required', 'apply');
+        }
+        if (scopeKind === 'workspace') {
+          const workspaceId = config.auditWorkspaceIdOf(input)!;
+          if (input.originatingThreadId || input.originatingTurnId) {
+            assertWorkspaceSourceOriginInTx(
+              ctx.tx,
+              workspaceId,
+              input.caller,
+              input.originatingThreadId,
+              input.originatingTurnId
+            );
+          }
+        }
+        if (input.expectedHead === null) {
+          if (readSingleNotebookHeadInTx(ctx.tx, undefined, 'apply') !== null) {
+            conflictRefusal('head-already-exists', 'apply');
+          }
+          if (hasPriorAdmissionAuditInTx(ctx.tx, config.auditWorkspaceIdOf(input))) {
+            recoveryRequired('head-lost-after-prior-admission', 'apply');
+          }
+          ctx.tx.run(
+            `INSERT INTO notebook_heads (knowledge_base_id, notebook_commit, schema_version)
+             VALUES (?, ?, 1)`,
+            input.nextHead.knowledgeBaseId,
+            input.nextHead.notebookCommit
+          );
+        } else {
+          casUpdateHeadInTx(ctx.tx, input.expectedHead, input.nextHead);
+        }
+        for (const audit of input.audits) {
+          appendAuditEvent(ctx.tx, audit);
+        }
+        return { ok: true };
+      },
+    },
+
+    draftProposal: {
+      kind: 'write' as const,
+      op: `${opPrefix}.proposal-draft`,
+      families,
+      validateInput: (payload: unknown): NotebookProposalDraftInput<S> => {
+        const record = (payload ?? {}) as Record<string, unknown>;
+        const caller = parseStorageCaller(record.caller);
+        const scope = config.parseScope(record);
+        const parsed = z
+          .strictObject({
+            requestId: RequestIdSchema,
+            actor: ActorRefSchema,
+            delegatedBy: KernelAuditEventSchema.shape.delegatedBy,
+            proposalId: ProposalIdSchema,
+            versionNumber: z.number().int().min(1).default(1),
+            knowledgeBaseId: KnowledgeBaseIdSchema.optional(),
+            baseRevision: KnowledgeNotebookRevisionSchema.optional(),
+            proposedRevision: KnowledgeNotebookRevisionSchema.optional(),
+            kind: z.enum(['edit', 'forget']).default('edit'),
+            requireHeadMatchesBase: z.boolean().default(true),
+            semanticInput: z.record(z.string(), z.unknown()),
+            summary: z.string().min(1).max(256).optional(),
+          })
+          .safeParse({
+            requestId: record.requestId,
+            actor: record.actor,
+            ...(record.delegatedBy === undefined ? {} : { delegatedBy: record.delegatedBy }),
+            proposalId: record.proposalId,
+            versionNumber: record.versionNumber,
+            knowledgeBaseId: record.knowledgeBaseId,
+            baseRevision: record.baseRevision,
+            proposedRevision: record.proposedRevision,
+            kind: record.kind,
+            requireHeadMatchesBase: record.requireHeadMatchesBase,
+            semanticInput: record.semanticInput,
+            summary: record.summary,
+          });
+        if (!parsed.success) invalidRequest('proposal-draft-payload');
+        if (scopeKind !== 'user' && parsed.data.kind !== 'edit') {
+          invalidRequest('proposal-draft-kind-scope');
+        }
+        assertActorIsCaller(parsed.data.actor, caller);
+        return { ...scope, ...parsed.data, caller };
+      },
+      bindSubject: (input: NotebookProposalDraftInput<S>) => config.bindSubject(input),
+      authorize: (ctx: StorageReadContext, input: NotebookProposalDraftInput<S>) =>
+        config.authorize(ctx, input),
+      validateOutput: (value: unknown) => value as NotebookProposalDraftOutput,
+      answer: {
+        requested: (_ctx: StorageReadContext, input: NotebookProposalDraftInput<S>) =>
+          `${input.proposalId}:v${input.versionNumber}`,
+        key: (result: NotebookProposalDraftOutput) => result.responseId,
+        project: (
+          tx: StorageReadTx,
+          input: NotebookProposalDraftInput<S>,
+          source: { readonly receipt: StoredIdempotencyReceipt | null }
+        ): NotebookProposalDraftOutput => {
+          const proposalState = readNotebookProposalInTx(
+            tx,
+            input.proposalId,
+            scopeKind,
+            'project',
+            config.auditWorkspaceIdOf(input)
+          );
+          if (!proposalState) recoveryRequired('proposal-draft-project-missing', 'project');
+          const version = proposalState.versions.find(
+            (entry) =>
+              entry.versionNumber === input.versionNumber && entry.requestId === input.requestId
+          );
+          if (!version || !isDeepStrictEqual(version.actor, input.actor)) {
+            recoveryRequired('proposal-draft-project-version-missing', 'project');
+          }
+          const expectedId = `${version.proposalId}:v${version.versionNumber}`;
+          if (source.receipt && source.receipt.responseId !== expectedId) {
+            recoveryRequired('proposal-draft-project-receipt-mismatch', 'project');
+          }
+          requireExactAuditRow(tx, {
+            workspaceId: config.auditWorkspaceIdOf(input),
+            requestId: input.requestId,
+            action: 'knowledge.proposal.draft',
+            resource: `knowledge-proposal:${input.proposalId}`,
+            resourceRevision: version.versionNumber,
+            actor: input.actor,
+            stage: 'project',
+          });
+          const head = requireNotebookHeadInTx(tx, version.knowledgeBaseId, 'project');
+          return {
+            responseId: expectedId,
+            proposalState,
+            version,
+            head,
+          };
+        },
+      },
+      receipt: {
+        mode: 'required' as const,
+        commandName: 'knowledge.proposal.draft',
+        keyFromInput: (input: NotebookProposalDraftInput<S>) => ({
+          requestId: input.requestId,
+          scope: {
+            ...config.receiptScopeOf(input),
+            proposalId: input.proposalId,
+            actor: input.actor,
+          },
+          semanticInput: input.semanticInput,
+          responseKind: 'knowledge_proposal',
+          responseId: `${input.proposalId}:v${input.versionNumber}`,
+        }),
+        authorizeReplay: (
+          ctx: StorageReadContext,
+          input: NotebookProposalDraftInput<S>,
+          existing: StoredIdempotencyReceipt | null
+        ) => {
+          const decision = config.authorize(ctx, input);
+          if (!decision.allowed || existing === null) return decision;
+          const proposalState = readNotebookProposalInTx(
+            ctx.tx,
+            input.proposalId,
+            scopeKind,
+            'replay',
+            config.auditWorkspaceIdOf(input)
+          );
+          const version = proposalState?.versions.find(
+            (entry) =>
+              `${entry.proposalId}:v${entry.versionNumber}` === existing.responseId &&
+              entry.requestId === input.requestId
+          );
+          if (!proposalState || !version || !isDeepStrictEqual(version.actor, input.actor)) {
+            recoveryRequired('proposal-draft-live-receipt-missing', 'replay');
+          }
+          if (version.createdAt !== existing.createdAt) {
+            recoveryRequired('proposal-draft-live-receipt-time-mismatch', 'replay');
+          }
+          requireExactAuditRow(ctx.tx, {
+            workspaceId: config.auditWorkspaceIdOf(input),
+            requestId: input.requestId,
+            action: 'knowledge.proposal.draft',
+            resource: `knowledge-proposal:${input.proposalId}`,
+            resourceRevision: version.versionNumber,
+            actor: input.actor,
+            stage: 'replay',
+          });
+          return decision;
+        },
+        checkPriorEffectOnMiss: (
+          tx: StorageReadTx,
+          input: NotebookProposalDraftInput<S>,
+          expiredReceipt: StoredIdempotencyReceipt | null
+        ): EarlierRequest => {
+          const workspaceId = config.auditWorkspaceIdOf(input);
+          const proposalState = readNotebookProposalInTx(
+            tx,
+            input.proposalId,
+            scopeKind,
+            'replay',
+            workspaceId
+          );
+          const version = proposalState?.versions.find(
+            (entry) => entry.requestId === input.requestId
+          );
+          if (!version) {
+            const orphanAudit = queryAuditRows(tx, workspaceId, input.requestId, [
+              'knowledge.proposal.draft',
+            ]).find(
+              (row) =>
+                row.resource === `knowledge-proposal:${input.proposalId}` &&
+                isDeepStrictEqual(parseStoredActorStrict(row.actor_json, 'replay'), input.actor)
+            );
+            if (orphanAudit || expiredReceipt !== null) {
+              recoveryRequired('proposal-draft-expired-without-row', 'replay');
+            }
+            return 'never-happened';
+          }
+          if (!isDeepStrictEqual(version.actor, input.actor)) {
+            return 'key-used';
+          }
+          requireExactAuditRow(tx, {
+            workspaceId,
+            requestId: input.requestId,
+            action: 'knowledge.proposal.draft',
+            resource: `knowledge-proposal:${input.proposalId}`,
+            resourceRevision: version.versionNumber,
+            actor: input.actor,
+            stage: 'replay',
+          });
+          const expectedResponseId = `${version.proposalId}:v${version.versionNumber}`;
+          verifyExpiredOrPrunedReceiptInTx(tx, {
+            commitTimestamp: version.createdAt,
+            expiredReceipt,
+            expectedResponseId,
+            checkPrefix: 'proposal-draft',
+          });
+          const currentDigest = semanticInputDigest(input.semanticInput);
+          if (expiredReceipt !== null) {
+            return `sha256:${expiredReceipt.inputHash}` === currentDigest
+              ? { repeats: expectedResponseId }
+              : 'key-used';
+          }
+          if (
+            version.versionNumber !== input.versionNumber ||
+            version.kind !== input.kind ||
+            (input.baseRevision !== undefined && version.baseRevision !== input.baseRevision) ||
+            (input.proposedRevision !== undefined &&
+              version.proposedRevision !== input.proposedRevision)
+          ) {
+            return 'key-used';
+          }
+          return { repeats: expectedResponseId };
+        },
+      },
+      handler: (
+        ctx: StorageWriteContext,
+        input: NotebookProposalDraftInput<S>
+      ): { readonly ok: true } => {
+        if (!input.knowledgeBaseId || !input.baseRevision || !input.proposedRevision) {
+          invalidRequest('proposal-draft-commit-required', 'apply');
+        }
+        const head = requireNotebookHeadInTx(ctx.tx, input.knowledgeBaseId, 'apply');
+        if (input.requireHeadMatchesBase && head.notebookCommit !== input.baseRevision) {
+          conflictRefusal('proposal-draft-base-stale', 'apply');
+        }
+        const existing = readNotebookProposalInTx(
+          ctx.tx,
+          input.proposalId,
+          scopeKind,
+          'apply',
+          config.auditWorkspaceIdOf(input)
+        );
+        if (input.versionNumber === 1) {
+          if (existing) conflictRefusal('proposal-already-exists', 'apply');
+        } else {
+          if (!existing) {
+            throw new StorageOperationRefusalError('not_found', {
+              owner: 'Knowledge',
+              check: 'proposal-not-found-for-version',
+              stage: 'apply',
+            });
+          }
+          if (
+            existing.knowledgeBaseId !== input.knowledgeBaseId ||
+            existing.kind !== input.kind ||
+            existing.latestVersion.versionNumber + 1 !== input.versionNumber ||
+            existing.status === 'accepted' ||
+            existing.status === 'rejected' ||
+            existing.status === 'reversed'
+          ) {
+            conflictRefusal('proposal-version-conflict', 'apply');
+          }
+          if (existing.versions.some((v) => v.proposedRevision === input.proposedRevision)) {
+            conflictRefusal('proposal-duplicate-revision', 'apply');
+          }
+          if (existing.versions.some((v) => v.requestId === input.requestId)) {
+            conflictRefusal('proposal-duplicate-request', 'apply');
+          }
+        }
+        ctx.tx.run(
+          `INSERT INTO notebook_proposals
+             (proposal_id, version_number, knowledge_base_id, actor_json, request_id,
+              base_revision, proposed_revision, kind, schema_version, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+          input.proposalId,
+          input.versionNumber,
+          input.knowledgeBaseId,
+          JSON.stringify(input.actor),
+          input.requestId,
+          input.baseRevision,
+          input.proposedRevision,
+          input.kind,
+          ctx.now
+        );
+        const ownerScope = config.ownerScopeOf(input);
+        const resource = `knowledge-proposal:${input.proposalId}`;
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            auditEventId: notebookAuditEventId({
+              ownerScope,
+              action: 'knowledge.proposal.draft',
+              resource,
+              actor: input.actor,
+              requestId: input.requestId,
+            }),
+            workspaceId: config.auditWorkspaceIdOf(input),
+            requestId: input.requestId,
+            actor: input.actor,
+            ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
+            category: 'knowledge',
+            action: 'knowledge.proposal.draft',
+            resource,
+            resourceRevision: input.versionNumber,
+            outcome: 'succeeded',
+            summary: input.summary ?? `${scopeLabel} Proposal drafted.`,
+            now: new Date(ctx.now),
+          })
+        );
+        return { ok: true };
+      },
+    },
+
+    decideProposal: {
+      kind: 'write' as const,
+      op: `${opPrefix}.proposal-decide`,
+      families,
+      validateInput: (payload: unknown): NotebookProposalDecideInput<S> => {
+        const record = (payload ?? {}) as Record<string, unknown>;
+        const caller = parseStorageCaller(record.caller);
+        const scope = config.parseScope(record);
+        const parsed = z
+          .strictObject({
+            requestId: RequestIdSchema,
+            actor: HumanActorSchema,
+            delegatedBy: KernelAuditEventSchema.shape.delegatedBy,
+            proposalId: ProposalIdSchema,
+            versionNumber: z.number().int().min(1),
+            baseRevision: KnowledgeNotebookRevisionSchema,
+            proposedRevision: KnowledgeNotebookRevisionSchema,
+            decision: z.enum(['accepted', 'rejected', 'deferred']),
+            expectedHeadRevision: KnowledgeNotebookRevisionSchema.optional(),
+            publishedRevision: KnowledgeNotebookRevisionSchema.optional(),
+            decidedRevision: KnowledgeNotebookRevisionSchema.optional(),
+            sourceReferences: z.array(z.string().min(1)).optional(),
+            suppressPages: z
+              .array(
+                z.strictObject({
+                  pageId: z.string().min(1),
+                  lastRevision: KnowledgeNotebookRevisionSchema,
+                  pageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+                  sourceReferences: z.array(z.string().min(1)),
+                })
+              )
+              .min(1)
+              .max(256)
+              .optional(),
+            semanticInput: z.record(z.string(), z.unknown()),
+          })
+          .safeParse({
+            requestId: record.requestId,
+            actor: record.actor,
+            ...(record.delegatedBy === undefined ? {} : { delegatedBy: record.delegatedBy }),
+            proposalId: record.proposalId,
+            versionNumber: record.versionNumber,
+            baseRevision: record.baseRevision,
+            proposedRevision: record.proposedRevision,
+            decision: record.decision,
+            expectedHeadRevision: record.expectedHeadRevision,
+            publishedRevision: record.publishedRevision,
+            decidedRevision: record.decidedRevision,
+            sourceReferences: record.sourceReferences,
+            suppressPages: record.suppressPages,
+            semanticInput: record.semanticInput,
+          });
+        if (!parsed.success) invalidRequest('proposal-decide-payload');
+        if (parsed.data.suppressPages !== undefined && scopeKind !== 'user') {
+          invalidRequest('proposal-decide-suppress-pages-user-only');
+        }
+        assertActorIsCaller(parsed.data.actor, caller);
+        return { ...scope, ...parsed.data, caller };
+      },
+      bindSubject: (input: NotebookProposalDecideInput<S>) => config.bindSubject(input),
+      authorize: (ctx: StorageReadContext, input: NotebookProposalDecideInput<S>) =>
+        config.authorize(ctx, input),
+      validateOutput: (value: unknown) => value as NotebookProposalDecideOutput,
+      answer: {
+        requested: (_ctx: StorageReadContext, input: NotebookProposalDecideInput<S>) =>
+          notebookDecisionId({
+            ownerScope: config.ownerScopeOf(input),
+            command: 'decide',
+            proposalId: input.proposalId,
+            actorId: input.actor.id,
+            requestId: input.requestId,
+          }),
+        key: (result: NotebookProposalDecideOutput) => result.decision.decisionId,
+        project: (
+          tx: StorageReadTx,
+          input: NotebookProposalDecideInput<S>,
+          source: { readonly receipt: StoredIdempotencyReceipt | null }
+        ): NotebookProposalDecideOutput => {
+          const expectedDecisionId =
+            source.receipt?.responseId ??
+            notebookDecisionId({
+              ownerScope: config.ownerScopeOf(input),
+              command: 'decide',
+              proposalId: input.proposalId,
+              actorId: input.actor.id,
+              requestId: input.requestId,
+            });
+          const workspaceId = config.auditWorkspaceIdOf(input);
+          const proposalState = readNotebookProposalInTx(
+            tx,
+            input.proposalId,
+            scopeKind,
+            'project',
+            workspaceId
+          );
+          if (!proposalState) recoveryRequired('proposal-decide-project-missing', 'project');
+          const decision = proposalState.decisions.find(
+            (entry) => entry.decisionId === expectedDecisionId && entry.decision !== 'reversed'
+          );
+          if (
+            !decision ||
+            decision.requestId !== input.requestId ||
+            decision.actorId !== input.actor.id
+          ) {
+            recoveryRequired('proposal-decide-project-decision-missing', 'project');
+          }
+          const version = proposalState.versions.find(
+            (entry) => entry.versionNumber === decision.versionNumber
+          );
+          if (
+            !version ||
+            decision.versionNumber !== input.versionNumber ||
+            decision.decision !== input.decision ||
+            version.baseRevision !== input.baseRevision ||
+            version.proposedRevision !== input.proposedRevision
+          ) {
+            recoveryRequired('proposal-decide-project-input-mismatch', 'project');
+          }
+          let sourceReferences: readonly string[] = [];
+          if (decision.decision === 'accepted') {
+            if (!decision.publishedRevision) {
+              recoveryRequired('proposal-decide-missing-published-revision', 'project');
+            }
+            const { admission } = verifyAdmissionAuditPairInTx(tx, {
+              workspaceId,
+              ownerScope: config.ownerScopeOf(input),
+              requestId: input.requestId,
+              actor: input.actor,
+              completionAction: 'knowledge.proposal.decide',
+              admitResource: `knowledge-notebook:${decision.publishedRevision}`,
+              completionResource: `knowledge-proposal:${input.proposalId}`,
+              completionResourceRevision: decision.versionNumber,
+              authority: { kind: 'proposal', proposalId: input.proposalId },
+              candidateRevision: decision.publishedRevision,
+              inputDigest: semanticInputDigest(input.semanticInput),
+              producer: version.actor,
+              stage: 'project',
+            });
+            sourceReferences = admission.sourceReferences;
+          } else {
+            requireExactAuditRow(tx, {
+              workspaceId,
+              requestId: input.requestId,
+              action: 'knowledge.proposal.decide',
+              resource: `knowledge-proposal:${input.proposalId}`,
+              resourceRevision: decision.versionNumber,
+              actor: input.actor,
+              stage: 'project',
+            });
+          }
+          const head =
+            decision.decision === 'accepted'
+              ? requireNotebookHeadInTx(tx, proposalState.knowledgeBaseId, 'project')
+              : readSingleNotebookHeadInTx(tx, proposalState.knowledgeBaseId, 'project');
+          return {
+            decision,
+            proposalState,
+            head,
+            admittedProducer: decision.decision === 'accepted' ? version.actor : undefined,
+            sourceReferences,
+          };
+        },
+      },
+      receipt: {
+        mode: 'required' as const,
+        commandName: 'knowledge.proposal.decide',
+        keyFromInput: (input: NotebookProposalDecideInput<S>) => ({
+          requestId: input.requestId,
+          scope: {
+            ...config.receiptScopeOf(input),
+            actorId: input.actor.id,
+          },
+          semanticInput: input.semanticInput,
+          responseKind: 'knowledge_proposal_decision',
+          responseId: notebookDecisionId({
+            ownerScope: config.ownerScopeOf(input),
+            command: 'decide',
+            proposalId: input.proposalId,
+            actorId: input.actor.id,
+            requestId: input.requestId,
+          }),
+        }),
+        authorizeReplay: (
+          ctx: StorageReadContext,
+          input: NotebookProposalDecideInput<S>,
+          existing: StoredIdempotencyReceipt | null
+        ) => {
+          const auth = config.authorize(ctx, input);
+          if (!auth.allowed || existing === null) return auth;
+          const rawDecision = ctx.tx.get<RawDecisionRow>(
+            `SELECT decision_id, proposal_id, version_number, actor_id, request_id, decision,
+                    published_revision, schema_version, decided_at
+             FROM notebook_decisions
+             WHERE decision_id = ?`,
+            existing.responseId
+          );
+          if (!rawDecision) {
+            recoveryRequired('proposal-decide-live-receipt-missing-evidence', 'replay');
+          }
+          const decision = decodeNotebookDecisionRow(rawDecision, 'replay');
+          const workspaceId = config.auditWorkspaceIdOf(input);
+          const proposalState = readNotebookProposalInTx(
+            ctx.tx,
+            decision.proposalId,
+            scopeKind,
+            'replay',
+            workspaceId
+          );
+          if (
+            !proposalState ||
+            decision.requestId !== input.requestId ||
+            decision.actorId !== input.actor.id ||
+            decision.decision === 'reversed'
+          ) {
+            recoveryRequired('proposal-decide-live-receipt-missing-evidence', 'replay');
+          }
+          if (decision.decidedAt !== existing.createdAt) {
+            recoveryRequired('proposal-decide-live-receipt-time-mismatch', 'replay');
+          }
+          if (decision.decision === 'accepted') {
+            if (!decision.publishedRevision) {
+              recoveryRequired('proposal-decide-missing-published-revision', 'replay');
+            }
+            const version = proposalState.versions.find(
+              (entry) => entry.versionNumber === decision.versionNumber
+            );
+            if (!version) recoveryRequired('proposal-decide-version-missing', 'replay');
+            verifyAdmissionAuditPairInTx(ctx.tx, {
+              workspaceId,
+              ownerScope: config.ownerScopeOf(input),
+              requestId: input.requestId,
+              actor: input.actor,
+              completionAction: 'knowledge.proposal.decide',
+              admitResource: `knowledge-notebook:${decision.publishedRevision}`,
+              completionResource: `knowledge-proposal:${decision.proposalId}`,
+              completionResourceRevision: decision.versionNumber,
+              authority: { kind: 'proposal', proposalId: decision.proposalId },
+              candidateRevision: decision.publishedRevision,
+              inputDigest: `sha256:${existing.inputHash}`,
+              producer: version.actor,
+              stage: 'replay',
+            });
+            requireNotebookHeadInTx(ctx.tx, proposalState.knowledgeBaseId, 'replay');
+          } else {
+            requireExactAuditRow(ctx.tx, {
+              workspaceId,
+              requestId: input.requestId,
+              action: 'knowledge.proposal.decide',
+              resource: `knowledge-proposal:${decision.proposalId}`,
+              resourceRevision: decision.versionNumber,
+              actor: input.actor,
+              stage: 'replay',
+            });
+          }
+          return auth;
+        },
+        checkPriorEffectOnMiss: (
+          tx: StorageReadTx,
+          input: NotebookProposalDecideInput<S>,
+          expiredReceipt: StoredIdempotencyReceipt | null
+        ): EarlierRequest => {
+          const workspaceId = config.auditWorkspaceIdOf(input);
+          const matchingDecisionRows = tx.all<RawDecisionRow>(
+            `SELECT decision_id, proposal_id, version_number, actor_id, request_id, decision,
+                    published_revision, schema_version, decided_at
+             FROM notebook_decisions
+             WHERE actor_id = ? AND request_id = ? AND decision <> 'reversed'`,
+            input.actor.id,
+            input.requestId
+          );
+          if (matchingDecisionRows.length > 1) {
+            recoveryRequired('proposal-decide-duplicate-request', 'replay');
+          }
+          const priorDecision =
+            matchingDecisionRows.length === 1
+              ? decodeNotebookDecisionRow(matchingDecisionRows[0]!, 'replay')
+              : null;
+          if (!priorDecision) {
+            const orphanRows = queryAuditRows(tx, workspaceId, input.requestId, [
+              'knowledge.proposal.decide',
+              'knowledge.notebook.admit',
+            ]).filter((row) => {
+              if (!isDeepStrictEqual(parseStoredActorStrict(row.actor_json, 'replay'), input.actor))
+                return false;
+              if (row.action === 'knowledge.proposal.decide') return true;
+              if (row.action === 'knowledge.notebook.admit' && row.notebook_admission_json) {
+                try {
+                  const parsed = NotebookAdmissionRetainedV1Schema.safeParse(
+                    JSON.parse(row.notebook_admission_json)
+                  );
+                  return parsed.success && parsed.data.authority.kind === 'proposal';
+                } catch {
+                  return true;
+                }
+              }
+              return false;
+            });
+            if (orphanRows.length > 0 || expiredReceipt !== null) {
+              recoveryRequired('proposal-decide-expired-without-decision', 'replay');
+            }
+            return 'never-happened';
+          }
+          const actualProposalId = priorDecision.proposalId;
+          const expectedDecisionId = notebookDecisionId({
+            ownerScope: config.ownerScopeOf(input),
+            command: 'decide',
+            proposalId: actualProposalId,
+            actorId: input.actor.id,
+            requestId: input.requestId,
+          });
+          if (
+            priorDecision.decisionId !== expectedDecisionId ||
+            priorDecision.requestId !== input.requestId ||
+            priorDecision.actorId !== input.actor.id
+          ) {
+            recoveryRequired('proposal-decide-prior-identity-mismatch', 'replay');
+          }
+          const proposalState = readNotebookProposalInTx(
+            tx,
+            actualProposalId,
+            scopeKind,
+            'replay',
+            workspaceId
+          );
+          if (!proposalState) recoveryRequired('proposal-decide-proposal-missing', 'replay');
+          const version = proposalState.versions.find(
+            (entry) => entry.versionNumber === priorDecision.versionNumber
+          );
+          if (!version) recoveryRequired('proposal-decide-version-missing', 'replay');
+
+          let priorInputDigest: string | undefined;
+          if (priorDecision.decision === 'accepted') {
+            if (!priorDecision.publishedRevision) {
+              recoveryRequired('proposal-decide-missing-published-revision', 'replay');
+            }
+            const { admission } = verifyAdmissionAuditPairInTx(tx, {
+              workspaceId,
+              ownerScope: config.ownerScopeOf(input),
+              requestId: input.requestId,
+              actor: input.actor,
+              completionAction: 'knowledge.proposal.decide',
+              admitResource: `knowledge-notebook:${priorDecision.publishedRevision}`,
+              completionResource: `knowledge-proposal:${actualProposalId}`,
+              completionResourceRevision: priorDecision.versionNumber,
+              authority: { kind: 'proposal', proposalId: actualProposalId },
+              candidateRevision: priorDecision.publishedRevision,
+              producer: version.actor,
+              stage: 'replay',
+            });
+            priorInputDigest = admission.inputDigest;
+            requireNotebookHeadInTx(tx, proposalState.knowledgeBaseId, 'replay');
+          } else {
+            requireExactAuditRow(tx, {
+              workspaceId,
+              requestId: input.requestId,
+              action: 'knowledge.proposal.decide',
+              resource: `knowledge-proposal:${actualProposalId}`,
+              resourceRevision: priorDecision.versionNumber,
+              actor: input.actor,
+              stage: 'replay',
+            });
+          }
+
+          verifyExpiredOrPrunedReceiptInTx(tx, {
+            commitTimestamp: priorDecision.decidedAt,
+            expiredReceipt,
+            expectedResponseId: priorDecision.decisionId,
+            expectedInputDigest: priorInputDigest,
+            checkPrefix: 'proposal-decide',
+          });
+
+          const sameDecision =
+            actualProposalId === input.proposalId &&
+            priorDecision.versionNumber === input.versionNumber &&
+            priorDecision.decision === input.decision &&
+            version.baseRevision === input.baseRevision &&
+            version.proposedRevision === input.proposedRevision;
+          const currentDigest = semanticInputDigest(input.semanticInput);
+          if (priorInputDigest !== undefined && priorInputDigest !== currentDigest) {
+            return 'key-used';
+          }
+          if (expiredReceipt !== null && `sha256:${expiredReceipt.inputHash}` !== currentDigest) {
+            return 'key-used';
+          }
+          return sameDecision ? { repeats: priorDecision.decisionId } : 'key-used';
+        },
+      },
+      handler: (
+        ctx: StorageWriteContext,
+        input: NotebookProposalDecideInput<S>
+      ): { readonly ok: true } => {
+        const proposalState = readNotebookProposalInTx(
+          ctx.tx,
+          input.proposalId,
+          scopeKind,
+          'apply',
+          config.auditWorkspaceIdOf(input)
+        );
+        if (!proposalState) {
+          throw new StorageOperationRefusalError('not_found', {
             owner: 'Knowledge',
-            check: 'user-head-already-initialized',
+            check: 'proposal-not-found',
             stage: 'apply',
           });
         }
+        const version = proposalState.versions.find(
+          (entry) => entry.versionNumber === input.versionNumber
+        );
+        if (
+          !version ||
+          version.baseRevision !== input.baseRevision ||
+          version.proposedRevision !== input.proposedRevision
+        ) {
+          conflictRefusal('proposal-tuple-mismatch', 'apply');
+        }
+        if (version.versionNumber !== proposalState.latestVersion.versionNumber) {
+          conflictRefusal('proposal-version-superseded', 'apply');
+        }
+        if (
+          proposalState.versions.some(
+            (entry) => entry.requestId === input.requestId && entry.actor.id === input.actor.id
+          )
+        ) {
+          conflictRefusal('proposal-decide-reuses-draft-request-id', 'apply');
+        }
+        if (
+          proposalState.status === 'accepted' ||
+          proposalState.status === 'rejected' ||
+          proposalState.status === 'reversed'
+        ) {
+          conflictRefusal('proposal-already-decided', 'apply');
+        }
+        if (
+          proposalState.decisions.some(
+            (entry) =>
+              entry.decision !== 'reversed' &&
+              entry.actorId === input.actor.id &&
+              entry.requestId === input.requestId
+          )
+        ) {
+          conflictRefusal('proposal-duplicate-request', 'apply');
+        }
+
+        const ownerScope = config.ownerScopeOf(input);
+        const workspaceId = config.auditWorkspaceIdOf(input);
+        const decisionId = notebookDecisionId({
+          ownerScope,
+          command: 'decide',
+          proposalId: input.proposalId,
+          actorId: input.actor.id,
+          requestId: input.requestId,
+        });
+        const nowDate = new Date(ctx.now);
+        const publishedRevision =
+          input.decision === 'accepted'
+            ? (input.publishedRevision ?? version.proposedRevision)
+            : null;
+
+        let acceptedAdmission: KnowledgeNotebookAdmission | undefined;
+        if (input.decision === 'accepted') {
+          const expectedHeadRevision = input.expectedHeadRevision ?? version.baseRevision;
+          casUpdateHeadInTx(
+            ctx.tx,
+            {
+              knowledgeBaseId: proposalState.knowledgeBaseId,
+              notebookCommit: expectedHeadRevision,
+            },
+            {
+              knowledgeBaseId: proposalState.knowledgeBaseId,
+              notebookCommit: publishedRevision!,
+            }
+          );
+          acceptedAdmission = {
+            ownerScope,
+            requestId: input.requestId,
+            inputDigest: semanticInputDigest(input.semanticInput),
+            baseRevision: expectedHeadRevision,
+            candidateRevision: publishedRevision!,
+            ...(input.decidedRevision ? { decidedRevision: input.decidedRevision } : {}),
+            producer: version.actor,
+            authority: { kind: 'proposal', proposalId: input.proposalId },
+            sourceReferences: [...(input.sourceReferences ?? [])],
+          };
+          const admitResource = `knowledge-notebook:${publishedRevision!}`;
+          appendAuditEvent(
+            ctx.tx,
+            prepareAuditEvent({
+              auditEventId: notebookAuditEventId({
+                ownerScope,
+                action: 'knowledge.notebook.admit',
+                resource: admitResource,
+                actor: input.actor,
+                requestId: input.requestId,
+              }),
+              workspaceId,
+              requestId: input.requestId,
+              actor: input.actor,
+              ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
+              category: 'knowledge',
+              action: 'knowledge.notebook.admit',
+              resource: admitResource,
+              outcome: 'succeeded',
+              notebookAdmission: acceptedAdmission,
+              summary: `Reviewed ${scopeLabel} Proposal admitted for publication.`,
+              now: nowDate,
+            })
+          );
+          if (proposalState.kind === 'forget') {
+            if (scopeKind !== 'user' || !input.suppressPages || input.suppressPages.length === 0) {
+              invalidRequest('forget-proposal-suppress-pages-required', 'apply');
+            }
+            const activeIds = new Set(
+              readNotebookSuppressionsInTx(ctx.tx, scopeKind, {
+                activeOnly: true,
+                stage: 'apply',
+              })
+                .filter((row) => row.knowledgeBaseId === proposalState.knowledgeBaseId)
+                .map((row) => row.pageId)
+            );
+            for (const page of input.suppressPages) {
+              if (activeIds.has(page.pageId)) {
+                conflictRefusal('page-already-suppressed', 'apply');
+              }
+              const suppressionId = notebookSuppressionId({
+                ownerScope,
+                knowledgeBaseId: proposalState.knowledgeBaseId,
+                pageId: page.pageId,
+                actorId: input.actor.id,
+                requestId: input.requestId,
+              });
+              ctx.tx.run(
+                `INSERT INTO notebook_suppressions
+                   (suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+                    source_references_json, actor_id, request_id, reason, created_at,
+                    lifted_at, lifted_by, lifted_request_id, schema_version)
+                 VALUES (?, ?, ?, 'forget', ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, 1)`,
+                suppressionId,
+                proposalState.knowledgeBaseId,
+                page.pageId,
+                page.lastRevision,
+                page.pageDigest,
+                JSON.stringify([...page.sourceReferences]),
+                input.actor.id,
+                input.requestId,
+                ctx.now
+              );
+              const forgetResource = `knowledge-suppression:${suppressionId}`;
+              appendAuditEvent(
+                ctx.tx,
+                prepareAuditEvent({
+                  auditEventId: notebookAuditEventId({
+                    ownerScope,
+                    action: 'memory.forget',
+                    resource: forgetResource,
+                    actor: input.actor,
+                    requestId: input.requestId,
+                  }),
+                  workspaceId,
+                  requestId: input.requestId,
+                  actor: input.actor,
+                  ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
+                  category: 'knowledge',
+                  action: 'memory.forget',
+                  resource: forgetResource,
+                  resourceRevision: null,
+                  outcome: 'succeeded',
+                  summary: 'A Memory page was forgotten.',
+                  now: nowDate,
+                })
+              );
+            }
+          }
+        }
+
         ctx.tx.run(
-          `INSERT INTO user_memory_heads
-             (user_id, knowledge_base_id, notebook_commit, schema_version, created_at, updated_at)
-           VALUES (?, ?, ?, 1, ?, ?)`,
-          input.userId,
-          input.knowledgeBaseId,
-          input.committedRevision,
-          ctx.now,
+          `INSERT INTO notebook_decisions
+             (decision_id, proposal_id, version_number, actor_id, request_id,
+              decision, published_revision, schema_version, decided_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+          decisionId,
+          input.proposalId,
+          version.versionNumber,
+          input.actor.id,
+          input.requestId,
+          input.decision,
+          publishedRevision,
           ctx.now
         );
+
+        const decideResource = `knowledge-proposal:${input.proposalId}`;
         appendAuditEvent(
           ctx.tx,
           prepareAuditEvent({
-            workspaceId: null,
+            auditEventId: notebookAuditEventId({
+              ownerScope,
+              action: 'knowledge.proposal.decide',
+              resource: decideResource,
+              actor: input.actor,
+              requestId: input.requestId,
+            }),
+            workspaceId,
             requestId: input.requestId,
             actor: input.actor,
+            ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
             category: 'knowledge',
-            action: 'knowledge.notebook.admit',
-            resource: `knowledge-notebook:${input.committedRevision}`,
+            action: 'knowledge.proposal.decide',
+            resource: decideResource,
+            resourceRevision: version.versionNumber,
             outcome: 'succeeded',
-            notebookAdmission: admission,
-            summary: 'User Memory Notebook initial page admitted.',
-            now: nowDate,
-          })
-        );
-        appendAuditEvent(
-          ctx.tx,
-          prepareAuditEvent({
-            workspaceId: null,
-            requestId: input.requestId,
-            actor: input.actor,
-            category: 'knowledge',
-            action: 'knowledge.notebook.initialize',
-            resource: `knowledge-notebook:user:${input.userId}`,
-            outcome: 'succeeded',
-            notebookAdmission: admission,
-            summary: 'User Memory Notebook initialized on first save.',
-            now: nowDate,
-          })
-        );
-        appendAuditEvent(
-          ctx.tx,
-          prepareAuditEvent({
-            workspaceId: null,
-            requestId: input.requestId,
-            actor: input.actor,
-            category: 'knowledge',
-            action: 'knowledge.notebook.create',
-            resource: `knowledge-notebook:user:${input.userId}`,
-            outcome: 'succeeded',
-            notebookAdmission: admission,
-            summary: input.summary ?? 'User Memory page created.',
+            ...(acceptedAdmission ? { notebookAdmission: acceptedAdmission } : {}),
+            summary: `${scopeLabel} Proposal ${input.decision}.`,
             now: nowDate,
           })
         );
         return { ok: true };
-      }
+      },
+    },
 
-      if (input.expectedBaseRevision === null) {
-        invalidRequest(`${commandName}-base-required`, 'apply');
-      }
-      casUpdateUserMemoryHeadInTx(ctx.tx, {
-        userId: input.userId,
-        expectedBaseRevision: input.expectedBaseRevision,
-        nextRevision: input.committedRevision,
-        now: ctx.now,
-      });
-      const admitResource =
-        responseKind === 'knowledge_source'
-          ? `knowledge-source:${input.responseId}`
-          : `knowledge-notebook:${input.committedRevision}`;
-      const completionResource =
-        responseKind === 'knowledge_source'
-          ? `knowledge-source:${input.responseId}`
-          : `knowledge-notebook:user:${input.userId}`;
-      appendAuditEvent(
-        ctx.tx,
-        prepareAuditEvent({
-          workspaceId: null,
+    reverseProposal: {
+      kind: 'write' as const,
+      op: `${opPrefix}.proposal-reverse`,
+      families,
+      validateInput: (payload: unknown): NotebookProposalReverseInput<S> => {
+        const record = (payload ?? {}) as Record<string, unknown>;
+        const caller = parseStorageCaller(record.caller);
+        const scope = config.parseScope(record);
+        const parsed = z
+          .strictObject({
+            requestId: RequestIdSchema,
+            actor: HumanActorSchema,
+            delegatedBy: KernelAuditEventSchema.shape.delegatedBy,
+            proposalId: ProposalIdSchema,
+            expectedHeadRevision: KnowledgeNotebookRevisionSchema.optional(),
+            publishedRevision: KnowledgeNotebookRevisionSchema.optional(),
+            sourceReferences: z.array(z.string().min(1)).optional(),
+            semanticInput: z.record(z.string(), z.unknown()),
+          })
+          .safeParse({
+            requestId: record.requestId,
+            actor: record.actor,
+            ...(record.delegatedBy === undefined ? {} : { delegatedBy: record.delegatedBy }),
+            proposalId: record.proposalId,
+            expectedHeadRevision: record.expectedHeadRevision,
+            publishedRevision: record.publishedRevision,
+            sourceReferences: record.sourceReferences,
+            semanticInput: record.semanticInput,
+          });
+        if (!parsed.success) invalidRequest('proposal-reverse-payload');
+        assertActorIsCaller(parsed.data.actor, caller);
+        return { ...scope, ...parsed.data, caller };
+      },
+      bindSubject: (input: NotebookProposalReverseInput<S>) => config.bindSubject(input),
+      authorize: (ctx: StorageReadContext, input: NotebookProposalReverseInput<S>) =>
+        config.authorize(ctx, input),
+      validateOutput: (value: unknown) => value as NotebookProposalReverseOutput,
+      answer: {
+        requested: (_ctx: StorageReadContext, input: NotebookProposalReverseInput<S>) =>
+          notebookDecisionId({
+            ownerScope: config.ownerScopeOf(input),
+            command: 'reverse',
+            proposalId: input.proposalId,
+            actorId: input.actor.id,
+            requestId: input.requestId,
+          }),
+        key: (result: NotebookProposalReverseOutput) => result.decision.decisionId,
+        project: (
+          tx: StorageReadTx,
+          input: NotebookProposalReverseInput<S>,
+          source: { readonly receipt: StoredIdempotencyReceipt | null }
+        ): NotebookProposalReverseOutput => {
+          const expectedDecisionId =
+            source.receipt?.responseId ??
+            notebookDecisionId({
+              ownerScope: config.ownerScopeOf(input),
+              command: 'reverse',
+              proposalId: input.proposalId,
+              actorId: input.actor.id,
+              requestId: input.requestId,
+            });
+          const workspaceId = config.auditWorkspaceIdOf(input);
+          const proposalState = readNotebookProposalInTx(
+            tx,
+            input.proposalId,
+            scopeKind,
+            'project',
+            workspaceId
+          );
+          if (!proposalState) recoveryRequired('proposal-reverse-project-missing', 'project');
+          const decision = proposalState.decisions.find(
+            (entry) => entry.decisionId === expectedDecisionId && entry.decision === 'reversed'
+          );
+          if (
+            !decision ||
+            !decision.publishedRevision ||
+            decision.requestId !== input.requestId ||
+            decision.actorId !== input.actor.id
+          ) {
+            recoveryRequired('proposal-reverse-project-decision-missing', 'project');
+          }
+          const resource = `knowledge-notebook:${decision.publishedRevision}`;
+          const { admission } = verifyAdmissionAuditPairInTx(tx, {
+            workspaceId,
+            ownerScope: config.ownerScopeOf(input),
+            requestId: input.requestId,
+            actor: input.actor,
+            completionAction: 'knowledge.proposal.reverse',
+            admitResource: resource,
+            completionResource: resource,
+            authority: {
+              kind: 'direct',
+              instructionReference: `knowledge.proposal.reverse:${input.requestId}`,
+            },
+            candidateRevision: decision.publishedRevision,
+            inputDigest: semanticInputDigest(input.semanticInput),
+            producer: input.actor,
+            stage: 'project',
+          });
+          const head = requireNotebookHeadInTx(tx, proposalState.knowledgeBaseId, 'project');
+          return {
+            decision,
+            proposalState,
+            head,
+            notebookRevision: decision.publishedRevision,
+            baseRevision: admission.baseRevision,
+            sourceReferences: admission.sourceReferences,
+          };
+        },
+      },
+      receipt: {
+        mode: 'required' as const,
+        commandName: 'knowledge.proposal.reverse',
+        keyFromInput: (input: NotebookProposalReverseInput<S>) => ({
           requestId: input.requestId,
-          actor: input.actor,
-          category: 'knowledge',
-          action: 'knowledge.notebook.admit',
-          resource: admitResource,
-          outcome: 'succeeded',
-          notebookAdmission: admission,
-          summary:
-            responseKind === 'knowledge_source'
-              ? 'User Memory Source admitted for publication.'
-              : 'User Memory publication evidence retained.',
-          now: nowDate,
-        })
-      );
-      appendAuditEvent(
-        ctx.tx,
-        prepareAuditEvent({
-          workspaceId: null,
+          scope: {
+            ...config.receiptScopeOf(input),
+            proposalId: input.proposalId,
+            actorId: input.actor.id,
+          },
+          semanticInput: input.semanticInput,
+          responseKind: 'knowledge_proposal_reversal',
+          responseId: notebookDecisionId({
+            ownerScope: config.ownerScopeOf(input),
+            command: 'reverse',
+            proposalId: input.proposalId,
+            actorId: input.actor.id,
+            requestId: input.requestId,
+          }),
+        }),
+        authorizeReplay: (
+          ctx: StorageReadContext,
+          input: NotebookProposalReverseInput<S>,
+          existing: StoredIdempotencyReceipt | null
+        ) => {
+          const auth = config.authorize(ctx, input);
+          if (!auth.allowed || existing === null) return auth;
+          const workspaceId = config.auditWorkspaceIdOf(input);
+          const proposalState = readNotebookProposalInTx(
+            ctx.tx,
+            input.proposalId,
+            scopeKind,
+            'replay',
+            workspaceId
+          );
+          const decision = proposalState?.decisions.find(
+            (entry) =>
+              entry.decisionId === existing.responseId &&
+              entry.decision === 'reversed' &&
+              entry.requestId === input.requestId &&
+              entry.actorId === input.actor.id
+          );
+          if (!proposalState || !decision || !decision.publishedRevision) {
+            recoveryRequired('proposal-reverse-live-receipt-missing', 'replay');
+          }
+          if (decision.decidedAt !== existing.createdAt) {
+            recoveryRequired('proposal-reverse-live-receipt-time-mismatch', 'replay');
+          }
+          const resource = `knowledge-notebook:${decision.publishedRevision}`;
+          verifyAdmissionAuditPairInTx(ctx.tx, {
+            workspaceId,
+            ownerScope: config.ownerScopeOf(input),
+            requestId: input.requestId,
+            actor: input.actor,
+            completionAction: 'knowledge.proposal.reverse',
+            admitResource: resource,
+            completionResource: resource,
+            authority: {
+              kind: 'direct',
+              instructionReference: `knowledge.proposal.reverse:${input.requestId}`,
+            },
+            candidateRevision: decision.publishedRevision,
+            inputDigest: `sha256:${existing.inputHash}`,
+            producer: input.actor,
+            stage: 'replay',
+          });
+          requireNotebookHeadInTx(ctx.tx, proposalState.knowledgeBaseId, 'replay');
+          return auth;
+        },
+        checkPriorEffectOnMiss: (
+          tx: StorageReadTx,
+          input: NotebookProposalReverseInput<S>,
+          expiredReceipt: StoredIdempotencyReceipt | null
+        ): EarlierRequest => {
+          const workspaceId = config.auditWorkspaceIdOf(input);
+          const expectedDecisionId = notebookDecisionId({
+            ownerScope: config.ownerScopeOf(input),
+            command: 'reverse',
+            proposalId: input.proposalId,
+            actorId: input.actor.id,
+            requestId: input.requestId,
+          });
+          const proposalState = readNotebookProposalInTx(
+            tx,
+            input.proposalId,
+            scopeKind,
+            'replay',
+            workspaceId
+          );
+          const prior = proposalState?.decisions.find(
+            (entry) =>
+              entry.decision === 'reversed' &&
+              (entry.decisionId === expectedDecisionId ||
+                (entry.requestId === input.requestId && entry.actorId === input.actor.id))
+          );
+          if (!prior) {
+            const orphanRows = queryAuditRows(tx, workspaceId, input.requestId, [
+              'knowledge.proposal.reverse',
+            ]).filter((row) =>
+              isDeepStrictEqual(parseStoredActorStrict(row.actor_json, 'replay'), input.actor)
+            );
+            if (orphanRows.length > 0 || expiredReceipt !== null) {
+              recoveryRequired('proposal-reverse-expired-without-decision', 'replay');
+            }
+            return 'never-happened';
+          }
+          if (!prior.publishedRevision || prior.decisionId !== expectedDecisionId) {
+            recoveryRequired('proposal-reverse-prior-identity-mismatch', 'replay');
+          }
+          const resource = `knowledge-notebook:${prior.publishedRevision}`;
+          const { admission } = verifyAdmissionAuditPairInTx(tx, {
+            workspaceId,
+            ownerScope: config.ownerScopeOf(input),
+            requestId: input.requestId,
+            actor: input.actor,
+            completionAction: 'knowledge.proposal.reverse',
+            admitResource: resource,
+            completionResource: resource,
+            authority: {
+              kind: 'direct',
+              instructionReference: `knowledge.proposal.reverse:${input.requestId}`,
+            },
+            candidateRevision: prior.publishedRevision,
+            producer: input.actor,
+            stage: 'replay',
+          });
+          verifyExpiredOrPrunedReceiptInTx(tx, {
+            commitTimestamp: prior.decidedAt,
+            expiredReceipt,
+            expectedResponseId: prior.decisionId,
+            expectedInputDigest: admission.inputDigest,
+            checkPrefix: 'proposal-reverse',
+          });
+          requireNotebookHeadInTx(tx, proposalState!.knowledgeBaseId, 'replay');
+          return admission.inputDigest === semanticInputDigest(input.semanticInput)
+            ? { repeats: prior.decisionId }
+            : 'key-used';
+        },
+      },
+      handler: (
+        ctx: StorageWriteContext,
+        input: NotebookProposalReverseInput<S>
+      ): { readonly ok: true } => {
+        if (!input.expectedHeadRevision || !input.publishedRevision) {
+          invalidRequest('proposal-reverse-commit-required', 'apply');
+        }
+        const proposalState = readNotebookProposalInTx(
+          ctx.tx,
+          input.proposalId,
+          scopeKind,
+          'apply',
+          config.auditWorkspaceIdOf(input)
+        );
+        if (!proposalState) {
+          throw new StorageOperationRefusalError('not_found', {
+            owner: 'Knowledge',
+            check: 'proposal-not-found',
+            stage: 'apply',
+          });
+        }
+        const accepted = proposalState.decisions.find((entry) => entry.decision === 'accepted');
+        if (!accepted || proposalState.status !== 'accepted') {
+          conflictRefusal('proposal-not-reversible', 'apply');
+        }
+        casUpdateHeadInTx(
+          ctx.tx,
+          {
+            knowledgeBaseId: proposalState.knowledgeBaseId,
+            notebookCommit: input.expectedHeadRevision,
+          },
+          {
+            knowledgeBaseId: proposalState.knowledgeBaseId,
+            notebookCommit: input.publishedRevision,
+          }
+        );
+        const ownerScope = config.ownerScopeOf(input);
+        const workspaceId = config.auditWorkspaceIdOf(input);
+        const decisionId = notebookDecisionId({
+          ownerScope,
+          command: 'reverse',
+          proposalId: input.proposalId,
+          actorId: input.actor.id,
           requestId: input.requestId,
-          actor: input.actor,
-          category: 'knowledge',
-          action: commandName,
-          resource: completionResource,
-          outcome: 'succeeded',
-          notebookAdmission: admission,
-          summary:
-            input.summary ??
-            (responseKind === 'knowledge_source'
-              ? 'User Memory Source registered.'
-              : `${commandName} committed.`),
-          now: nowDate,
-        })
-      );
-      return { ok: true };
+        });
+        ctx.tx.run(
+          `INSERT INTO notebook_decisions
+             (decision_id, proposal_id, version_number, actor_id, request_id,
+              decision, published_revision, schema_version, decided_at)
+           VALUES (?, ?, ?, ?, ?, 'reversed', ?, 1, ?)`,
+          decisionId,
+          input.proposalId,
+          accepted.versionNumber,
+          input.actor.id,
+          input.requestId,
+          input.publishedRevision,
+          ctx.now
+        );
+
+        const nowDate = new Date(ctx.now);
+        const admission: KnowledgeNotebookAdmission = {
+          ownerScope,
+          requestId: input.requestId,
+          inputDigest: semanticInputDigest(input.semanticInput),
+          baseRevision: input.expectedHeadRevision,
+          candidateRevision: input.publishedRevision,
+          producer: input.actor,
+          authority: {
+            kind: 'direct',
+            instructionReference: `knowledge.proposal.reverse:${input.requestId}`,
+          },
+          sourceReferences: [...(input.sourceReferences ?? [])],
+        };
+        const resource = `knowledge-notebook:${input.publishedRevision}`;
+        for (const action of ['knowledge.notebook.admit', 'knowledge.proposal.reverse'] as const) {
+          appendAuditEvent(
+            ctx.tx,
+            prepareAuditEvent({
+              auditEventId: notebookAuditEventId({
+                ownerScope,
+                action,
+                resource,
+                actor: input.actor,
+                requestId: input.requestId,
+              }),
+              workspaceId,
+              requestId: input.requestId,
+              actor: input.actor,
+              ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
+              category: 'knowledge',
+              action,
+              resource,
+              outcome: 'succeeded',
+              notebookAdmission: admission,
+              summary:
+                action === 'knowledge.notebook.admit'
+                  ? 'Admitted Knowledge notebook reversal.'
+                  : `${scopeLabel} Proposal reversed.`,
+              now: nowDate,
+            })
+          );
+        }
+        return { ok: true };
+      },
+    },
+
+    suppressPages: {
+      kind: 'write' as const,
+      op: `${opPrefix}.suppress-pages`,
+      families,
+      validateInput: (payload: unknown): NotebookSuppressPagesInput<S> => {
+        const record = (payload ?? {}) as Record<string, unknown>;
+        const caller = parseStorageCaller(record.caller);
+        const scope = config.parseScope(record);
+        const parsed = z
+          .strictObject({
+            requestId: RequestIdSchema,
+            actor: HumanActorSchema,
+            delegatedBy: KernelAuditEventSchema.shape.delegatedBy,
+            responseId: KnowledgeNotebookRevisionSchema.optional(),
+            reason: z.string().min(1).max(2048).nullable().optional(),
+            pages: z.array(SuppressionPageInputSchema).min(1).max(256).optional(),
+            expectedHead: NotebookHeadRecordSchema.optional(),
+            nextHead: NotebookHeadRecordSchema.optional(),
+            semanticInput: z.record(z.string(), z.unknown()),
+          })
+          .safeParse({
+            requestId: record.requestId,
+            actor: record.actor,
+            ...(record.delegatedBy === undefined ? {} : { delegatedBy: record.delegatedBy }),
+            responseId: record.responseId,
+            reason: record.reason,
+            pages: record.pages,
+            expectedHead: record.expectedHead,
+            nextHead: record.nextHead,
+            semanticInput: record.semanticInput,
+          });
+        if (!parsed.success) invalidRequest('suppress-pages-payload');
+        if (scopeKind === 'user' && parsed.data.reason != null) {
+          invalidRequest('forget-cannot-carry-reason');
+        }
+        if (scopeKind !== 'user' && !parsed.data.reason) {
+          invalidRequest('mask-requires-reason');
+        }
+        if (parsed.data.pages !== undefined) {
+          const uniqueIds = new Set(parsed.data.pages.map((page) => page.pageId));
+          if (uniqueIds.size !== parsed.data.pages.length) {
+            invalidRequest('suppress-duplicate-page-ids');
+          }
+        }
+        assertActorIsCaller(parsed.data.actor, caller);
+        return { ...scope, ...parsed.data, caller };
+      },
+      bindSubject: (input: NotebookSuppressPagesInput<S>) => config.bindSubject(input),
+      authorize: (ctx: StorageReadContext, input: NotebookSuppressPagesInput<S>) =>
+        config.authorize(ctx, input),
+      validateOutput: (value: unknown) => value as NotebookSuppressPagesOutput,
+      answer: {
+        requested: (_ctx: StorageReadContext, input: NotebookSuppressPagesInput<S>) =>
+          input.responseId ?? input.nextHead?.notebookCommit ?? null,
+        key: (result: NotebookSuppressPagesOutput) => result.responseId,
+        project: (
+          tx: StorageReadTx,
+          input: NotebookSuppressPagesInput<S>,
+          source: { readonly receipt: StoredIdempotencyReceipt | null }
+        ): NotebookSuppressPagesOutput => {
+          const notebookRevision =
+            source.receipt?.responseId ?? input.responseId ?? input.nextHead?.notebookCommit;
+          if (!notebookRevision) recoveryRequired('suppress-missing-revision', 'project');
+          const rows = tx.all<RawSuppressionRow>(
+            `SELECT suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+                    source_references_json, actor_id, request_id, reason, created_at,
+                    lifted_at, lifted_by, lifted_request_id, schema_version
+             FROM notebook_suppressions
+             WHERE actor_id = ? AND request_id = ?
+             ORDER BY page_id`,
+            input.actor.id,
+            input.requestId
+          );
+          const suppressions = rows.map((row) =>
+            decodeNotebookSuppressionRow(row, scopeKind, 'project')
+          );
+          if (
+            suppressions.length === 0 ||
+            (input.pages !== undefined && suppressions.length !== input.pages.length)
+          ) {
+            recoveryRequired('suppress-project-rows-mismatch', 'project');
+          }
+          const action = scopeKind === 'user' ? 'memory.forget' : 'knowledge.notebook.mask';
+          const workspaceId = config.auditWorkspaceIdOf(input);
+          const ownerScope = config.ownerScopeOf(input);
+          for (const entry of suppressions) {
+            verifyAdmissionAuditPairInTx(tx, {
+              workspaceId,
+              ownerScope,
+              requestId: input.requestId,
+              actor: input.actor,
+              completionAction: action,
+              admitResource: `knowledge-notebook:${notebookRevision}`,
+              completionResource: `knowledge-suppression:${entry.suppressionId}`,
+              completionResourceRevision: null,
+              authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
+              candidateRevision: notebookRevision,
+              inputDigest: semanticInputDigest(input.semanticInput),
+              producer: input.actor,
+              completionHasAdmission: false,
+              stage: 'project',
+            });
+          }
+          const head = requireNotebookHeadInTx(tx, suppressions[0]!.knowledgeBaseId, 'project');
+          return {
+            responseId: notebookRevision,
+            head,
+            suppressions,
+            notebookRevision,
+          };
+        },
+      },
+      receipt: {
+        mode: 'required' as const,
+        commandName: scopeKind === 'user' ? 'memory.forget' : 'knowledge.notebook.mask',
+        allocatedIdField: 'responseId' as const,
+        keyFromInput: (input: NotebookSuppressPagesInput<S>) => ({
+          requestId: input.requestId,
+          scope: { ...config.receiptScopeOf(input), actorId: input.actor.id },
+          semanticInput: input.semanticInput,
+          responseKind: 'knowledge_notebook_revision',
+          responseId: input.responseId ?? input.nextHead?.notebookCommit ?? 'replay-probe',
+        }),
+        authorizeReplay: (
+          ctx: StorageReadContext,
+          input: NotebookSuppressPagesInput<S>,
+          existing: StoredIdempotencyReceipt | null
+        ) => {
+          const auth = config.authorize(ctx, input);
+          if (!auth.allowed || existing === null) return auth;
+          const rows = ctx.tx.all<RawSuppressionRow>(
+            `SELECT suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+                    source_references_json, actor_id, request_id, reason, created_at,
+                    lifted_at, lifted_by, lifted_request_id, schema_version
+             FROM notebook_suppressions
+             WHERE actor_id = ? AND request_id = ?
+             ORDER BY page_id`,
+            input.actor.id,
+            input.requestId
+          );
+          if (rows.length === 0) {
+            recoveryRequired('suppress-live-receipt-missing-rows', 'replay');
+          }
+          const suppressions = rows.map((row) =>
+            decodeNotebookSuppressionRow(row, scopeKind, 'replay')
+          );
+          const action = scopeKind === 'user' ? 'memory.forget' : 'knowledge.notebook.mask';
+          const workspaceId = config.auditWorkspaceIdOf(input);
+          const ownerScope = config.ownerScopeOf(input);
+          for (const entry of suppressions) {
+            verifyAdmissionAuditPairInTx(ctx.tx, {
+              workspaceId,
+              ownerScope,
+              requestId: input.requestId,
+              actor: input.actor,
+              completionAction: action,
+              admitResource: `knowledge-notebook:${existing.responseId}`,
+              completionResource: `knowledge-suppression:${entry.suppressionId}`,
+              completionResourceRevision: null,
+              authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
+              candidateRevision: existing.responseId,
+              inputDigest: `sha256:${existing.inputHash}`,
+              producer: input.actor,
+              completionHasAdmission: false,
+              stage: 'replay',
+            });
+          }
+          requireNotebookHeadInTx(ctx.tx, suppressions[0]!.knowledgeBaseId, 'replay');
+          return auth;
+        },
+        checkPriorEffectOnMiss: (
+          tx: StorageReadTx,
+          input: NotebookSuppressPagesInput<S>,
+          expiredReceipt: StoredIdempotencyReceipt | null
+        ): EarlierRequest => {
+          const workspaceId = config.auditWorkspaceIdOf(input);
+          const rows = tx.all<RawSuppressionRow>(
+            `SELECT suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+                    source_references_json, actor_id, request_id, reason, created_at,
+                    lifted_at, lifted_by, lifted_request_id, schema_version
+             FROM notebook_suppressions
+             WHERE actor_id = ? AND request_id = ?`,
+            input.actor.id,
+            input.requestId
+          );
+          if (rows.length === 0) {
+            if (expiredReceipt !== null) {
+              recoveryRequired('suppress-expired-without-rows', 'replay');
+            }
+            return 'never-happened';
+          }
+          const suppressions = rows.map((row) =>
+            decodeNotebookSuppressionRow(row, scopeKind, 'replay')
+          );
+          const action = scopeKind === 'user' ? 'memory.forget' : 'knowledge.notebook.mask';
+          const ownerScope = config.ownerScopeOf(input);
+          const admitRows = queryAuditRows(tx, workspaceId, input.requestId, [
+            'knowledge.notebook.admit',
+          ]).filter((row) =>
+            isDeepStrictEqual(parseStoredActorStrict(row.actor_json, 'replay'), input.actor)
+          );
+          if (admitRows.length !== 1 || !admitRows[0]!.resource) {
+            recoveryRequired('suppress-missing-admit-audit', 'replay');
+          }
+          let admission: KnowledgeNotebookAdmission | null = null;
+          for (const entry of suppressions) {
+            admission = verifyAdmissionAuditPairInTx(tx, {
+              workspaceId,
+              ownerScope,
+              requestId: input.requestId,
+              actor: input.actor,
+              completionAction: action,
+              admitResource: admitRows[0]!.resource,
+              completionResource: `knowledge-suppression:${entry.suppressionId}`,
+              completionResourceRevision: null,
+              authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
+              producer: input.actor,
+              completionHasAdmission: false,
+              stage: 'replay',
+            }).admission;
+          }
+          if (
+            !admission ||
+            admitRows[0]!.resource !== `knowledge-notebook:${admission.candidateRevision}`
+          ) {
+            recoveryRequired('suppress-admit-resource-mismatch', 'replay');
+          }
+          verifyExpiredOrPrunedReceiptInTx(tx, {
+            commitTimestamp: suppressions[0]!.createdAt,
+            expiredReceipt,
+            expectedResponseId: admission.candidateRevision,
+            expectedInputDigest: admission.inputDigest,
+            checkPrefix: 'suppress-pages',
+          });
+          return admission.inputDigest === semanticInputDigest(input.semanticInput)
+            ? { repeats: admission.candidateRevision }
+            : 'key-used';
+        },
+      },
+      handler: (
+        ctx: StorageWriteContext,
+        input: NotebookSuppressPagesInput<S>
+      ): { readonly ok: true } => {
+        if (!input.expectedHead || !input.nextHead || !input.pages || input.pages.length === 0) {
+          invalidRequest('suppress-commit-required', 'apply');
+        }
+        const activeSuppressions = readNotebookSuppressionsInTx(ctx.tx, scopeKind, {
+          activeOnly: true,
+          stage: 'apply',
+        });
+        const activePageIds = new Set(
+          activeSuppressions
+            .filter((row) => row.knowledgeBaseId === input.expectedHead!.knowledgeBaseId)
+            .map((row) => row.pageId)
+        );
+        for (const page of input.pages) {
+          if (activePageIds.has(page.pageId)) {
+            conflictRefusal('page-already-suppressed', 'apply');
+          }
+        }
+        const ownerScope = config.ownerScopeOf(input);
+        const workspaceId = config.auditWorkspaceIdOf(input);
+        const kind = scopeKind === 'user' ? 'forget' : 'mask';
+        const action = scopeKind === 'user' ? 'memory.forget' : 'knowledge.notebook.mask';
+        const nowDate = new Date(ctx.now);
+        const headAdvances = input.nextHead.notebookCommit !== input.expectedHead.notebookCommit;
+        if (headAdvances) {
+          casUpdateHeadInTx(ctx.tx, input.expectedHead, input.nextHead);
+        } else {
+          const currentHead = requireNotebookHeadInTx(
+            ctx.tx,
+            input.expectedHead.knowledgeBaseId,
+            'apply'
+          );
+          if (currentHead.notebookCommit !== input.expectedHead.notebookCommit) {
+            conflictRefusal('head-cas-mismatch', 'apply');
+          }
+        }
+        const admission: KnowledgeNotebookAdmission = {
+          ownerScope,
+          requestId: input.requestId,
+          inputDigest: semanticInputDigest(input.semanticInput),
+          baseRevision: input.expectedHead.notebookCommit,
+          candidateRevision: input.nextHead.notebookCommit,
+          producer: input.actor,
+          authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
+          sourceReferences: [],
+        };
+        const admitResource = `knowledge-notebook:${input.nextHead.notebookCommit}`;
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            auditEventId: notebookAuditEventId({
+              ownerScope,
+              action: 'knowledge.notebook.admit',
+              resource: admitResource,
+              actor: input.actor,
+              requestId: input.requestId,
+            }),
+            workspaceId,
+            requestId: input.requestId,
+            actor: input.actor,
+            ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
+            category: 'knowledge',
+            action: 'knowledge.notebook.admit',
+            resource: admitResource,
+            outcome: 'succeeded',
+            notebookAdmission: admission,
+            summary:
+              kind === 'forget'
+                ? 'Admitted notebook revision after forgetting pages.'
+                : 'Admitted notebook revision after masking pages.',
+            now: nowDate,
+          })
+        );
+        for (const page of input.pages) {
+          const suppressionId = notebookSuppressionId({
+            ownerScope,
+            knowledgeBaseId: input.expectedHead.knowledgeBaseId,
+            pageId: page.pageId,
+            actorId: input.actor.id,
+            requestId: input.requestId,
+          });
+          ctx.tx.run(
+            `INSERT INTO notebook_suppressions
+               (suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+                source_references_json, actor_id, request_id, reason, created_at,
+                lifted_at, lifted_by, lifted_request_id, schema_version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 1)`,
+            suppressionId,
+            input.expectedHead.knowledgeBaseId,
+            page.pageId,
+            kind,
+            page.lastRevision,
+            page.pageDigest,
+            JSON.stringify([...page.sourceReferences]),
+            input.actor.id,
+            input.requestId,
+            kind === 'forget' ? null : (input.reason ?? null),
+            ctx.now
+          );
+          const resource = `knowledge-suppression:${suppressionId}`;
+          appendAuditEvent(
+            ctx.tx,
+            prepareAuditEvent({
+              auditEventId: notebookAuditEventId({
+                ownerScope,
+                action,
+                resource,
+                actor: input.actor,
+                requestId: input.requestId,
+              }),
+              workspaceId,
+              requestId: input.requestId,
+              actor: input.actor,
+              ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
+              category: 'knowledge',
+              action,
+              resource,
+              resourceRevision: null,
+              outcome: 'succeeded',
+              summary:
+                kind === 'forget'
+                  ? 'A Memory page was forgotten.'
+                  : `A ${scopeLabel} page was masked.`,
+              now: nowDate,
+            })
+          );
+        }
+        return { ok: true };
+      },
+    },
+
+    liftSuppressions: {
+      kind: 'write' as const,
+      op: `${opPrefix}.lift-suppressions`,
+      families,
+      validateInput: (payload: unknown): NotebookLiftSuppressionsInput<S> => {
+        if (scopeKind === 'user') invalidRequest('memory-forget-is-permanent');
+        const record = (payload ?? {}) as Record<string, unknown>;
+        const caller = parseStorageCaller(record.caller);
+        const scope = config.parseScope(record);
+        const parsed = z
+          .strictObject({
+            requestId: RequestIdSchema,
+            actor: HumanActorSchema,
+            delegatedBy: KernelAuditEventSchema.shape.delegatedBy,
+            pageIds: z.array(z.string().min(1)).min(1).max(256),
+            semanticInput: z.record(z.string(), z.unknown()),
+          })
+          .safeParse({
+            requestId: record.requestId,
+            actor: record.actor,
+            ...(record.delegatedBy === undefined ? {} : { delegatedBy: record.delegatedBy }),
+            pageIds: record.pageIds,
+            semanticInput: record.semanticInput,
+          });
+        if (!parsed.success) invalidRequest('lift-suppressions-payload');
+        const uniqueIds = new Set(parsed.data.pageIds);
+        if (uniqueIds.size !== parsed.data.pageIds.length) {
+          invalidRequest('lift-suppressions-duplicate-page-ids');
+        }
+        assertActorIsCaller(parsed.data.actor, caller);
+        return { ...scope, ...parsed.data, caller };
+      },
+      bindSubject: (input: NotebookLiftSuppressionsInput<S>) => config.bindSubject(input),
+      authorize: (ctx: StorageReadContext, input: NotebookLiftSuppressionsInput<S>) =>
+        config.authorize(ctx, input),
+      validateOutput: (value: unknown) => value as NotebookLiftSuppressionsOutput,
+      answer: {
+        requested: (_ctx: StorageReadContext, input: NotebookLiftSuppressionsInput<S>) =>
+          input.requestId,
+        key: (result: NotebookLiftSuppressionsOutput) => result.responseId,
+        project: (
+          tx: StorageReadTx,
+          input: NotebookLiftSuppressionsInput<S>
+        ): NotebookLiftSuppressionsOutput => {
+          const rows = tx.all<RawSuppressionRow>(
+            `SELECT suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+                    source_references_json, actor_id, request_id, reason, created_at,
+                    lifted_at, lifted_by, lifted_request_id, schema_version
+             FROM notebook_suppressions
+             WHERE lifted_by = ? AND lifted_request_id = ?
+             ORDER BY page_id`,
+            input.actor.id,
+            input.requestId
+          );
+          const lifted = rows.map((row) => decodeNotebookSuppressionRow(row, scopeKind, 'project'));
+          if (lifted.length !== input.pageIds.length) {
+            recoveryRequired('lift-suppressions-project-mismatch', 'project');
+          }
+          return { responseId: input.requestId, lifted };
+        },
+      },
+      receipt: {
+        mode: 'required' as const,
+        commandName: 'knowledge.notebook.unmask',
+        keyFromInput: (input: NotebookLiftSuppressionsInput<S>) => ({
+          requestId: input.requestId,
+          scope: { ...config.receiptScopeOf(input), actorId: input.actor.id },
+          semanticInput: input.semanticInput,
+          responseKind: 'knowledge_suppression_lift',
+          responseId: input.requestId,
+        }),
+        authorizeReplay: (ctx: StorageReadContext, input: NotebookLiftSuppressionsInput<S>) =>
+          config.authorize(ctx, input),
+        checkPriorEffectOnMiss: (
+          tx: StorageReadTx,
+          input: NotebookLiftSuppressionsInput<S>,
+          expiredReceipt: StoredIdempotencyReceipt | null
+        ): EarlierRequest => {
+          const rows = tx.all<RawSuppressionRow>(
+            `SELECT suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+                    source_references_json, actor_id, request_id, reason, created_at,
+                    lifted_at, lifted_by, lifted_request_id, schema_version
+             FROM notebook_suppressions
+             WHERE lifted_by = ? AND lifted_request_id = ?
+             ORDER BY page_id`,
+            input.actor.id,
+            input.requestId
+          );
+          if (rows.length === 0) {
+            if (expiredReceipt !== null) {
+              recoveryRequired('lift-suppressions-expired-without-rows', 'replay');
+            }
+            return 'never-happened';
+          }
+          const lifted = rows.map((row) => decodeNotebookSuppressionRow(row, scopeKind, 'replay'));
+          verifyExpiredOrPrunedReceiptInTx(tx, {
+            commitTimestamp: lifted[0]!.liftedAt!,
+            expiredReceipt,
+            expectedResponseId: input.requestId,
+            checkPrefix: 'lift-suppressions',
+          });
+          if (
+            expiredReceipt !== null &&
+            `sha256:${expiredReceipt.inputHash}` !== semanticInputDigest(input.semanticInput)
+          ) {
+            return 'key-used';
+          }
+          const liftedIds = lifted.map((entry) => entry.pageId).sort();
+          const requestedIds = [...input.pageIds].sort();
+          return isDeepStrictEqual(liftedIds, requestedIds)
+            ? { repeats: input.requestId }
+            : 'key-used';
+        },
+      },
+      handler: (
+        ctx: StorageWriteContext,
+        input: NotebookLiftSuppressionsInput<S>
+      ): { readonly ok: true } => {
+        const ownerScope = config.ownerScopeOf(input);
+        const workspaceId = config.auditWorkspaceIdOf(input);
+        const nowDate = new Date(ctx.now);
+        const active = readNotebookSuppressionsInTx(ctx.tx, scopeKind, {
+          activeOnly: true,
+          stage: 'apply',
+        });
+        const activeByPage = new Map(active.map((entry) => [entry.pageId, entry]));
+        for (const pageId of input.pageIds) {
+          if (!activeByPage.has(pageId)) {
+            throw new StorageOperationRefusalError('not_found', {
+              owner: 'Knowledge',
+              check: 'mask-not-active',
+              stage: 'apply',
+            });
+          }
+        }
+        for (const pageId of input.pageIds) {
+          const entry = activeByPage.get(pageId)!;
+          const updated = ctx.tx.run(
+            `UPDATE notebook_suppressions
+             SET lifted_at = ?, lifted_by = ?, lifted_request_id = ?
+             WHERE suppression_id = ? AND lifted_at IS NULL`,
+            ctx.now,
+            input.actor.id,
+            input.requestId,
+            entry.suppressionId
+          );
+          if (updated.changes !== 1) {
+            conflictRefusal('lift-suppression-cas', 'apply');
+          }
+          const resource = `knowledge-suppression:${entry.suppressionId}`;
+          appendAuditEvent(
+            ctx.tx,
+            prepareAuditEvent({
+              auditEventId: notebookAuditEventId({
+                ownerScope,
+                action: 'knowledge.notebook.unmask',
+                resource,
+                actor: input.actor,
+                requestId: input.requestId,
+              }),
+              workspaceId,
+              requestId: input.requestId,
+              actor: input.actor,
+              ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
+              category: 'knowledge',
+              action: 'knowledge.notebook.unmask',
+              resource,
+              resourceRevision: null,
+              outcome: 'succeeded',
+              summary: `A ${scopeLabel} page mask was lifted.`,
+              now: nowDate,
+            })
+          );
+        }
+        return { ok: true };
+      },
+    },
+
+    maintenanceEffect: {
+      kind: 'read' as const,
+      op: `${opPrefix}.maintenance-effect`,
+      families,
+      validateInput: (payload: unknown): NotebookMaintenanceEffectInput<S> => {
+        const record = (payload ?? {}) as Record<string, unknown>;
+        const caller = parseStorageCaller(record.caller);
+        const scope = config.parseScope(record);
+        const parsed = z.strictObject({ requestId: z.string().min(1) }).safeParse({
+          requestId: record.requestId,
+        });
+        if (!parsed.success) invalidRequest('maintenance-effect-payload');
+        return { ...scope, ...parsed.data, caller };
+      },
+      bindSubject: (input: NotebookMaintenanceEffectInput<S>) => config.bindSubject(input),
+      authorize: (ctx: StorageReadContext, input: NotebookMaintenanceEffectInput<S>) =>
+        config.authorize(ctx, input),
+      validateOutput: (value: unknown) => value as MaintenanceEffect,
+      handler: (
+        ctx: StorageReadContext,
+        input: NotebookMaintenanceEffectInput<S>
+      ): MaintenanceEffect => {
+        const workspaceId = config.auditWorkspaceIdOf(input);
+        const named = (action: string, prefix: string): string | null => {
+          const row =
+            workspaceId === null
+              ? ctx.tx.get<{ readonly resource: string }>(
+                  `SELECT resource FROM audit_events
+                   WHERE workspace_id IS NULL AND request_id = ? AND action = ? AND outcome = 'succeeded'`,
+                  input.requestId,
+                  action
+                )
+              : ctx.tx.get<{ readonly resource: string }>(
+                  `SELECT resource FROM audit_events
+                   WHERE workspace_id = ? AND request_id = ? AND action = ? AND outcome = 'succeeded'`,
+                  workspaceId,
+                  input.requestId,
+                  action
+                );
+          return row?.resource.startsWith(prefix) ? row.resource.slice(prefix.length) : null;
+        };
+        const proposalId = named('knowledge.proposal.draft', 'knowledge-proposal:');
+        const proposalState = proposalId
+          ? readNotebookProposalInTx(ctx.tx, proposalId, scopeKind, 'read', workspaceId)
+          : null;
+        const matchedVersion =
+          proposalState?.versions.find((entry) => entry.requestId === input.requestId) ??
+          proposalState?.latestVersion ??
+          null;
+        return {
+          baseRevision: proposalId
+            ? (matchedVersion?.baseRevision ?? null)
+            : named(MAINTENANCE_ADMITTED, 'knowledge-notebook:'),
+          notebookRevision: named('knowledge.notebook.maintain', 'knowledge-notebook:'),
+          proposalId,
+          versionNumber: matchedVersion?.versionNumber ?? null,
+          sourceId: named('knowledge.source.register', 'knowledge-source:'),
+        };
+      },
     },
   };
 }
 
-/** Registered off-Main User Memory storage operations (`user.sqlite`, strict self-only authority). */
-export const userMemoryStorageOperations = defineOwnerStorageOperations('Knowledge', {
-  evidenceRead: {
+/** Unified Knowledge storage operations for Workspace notebooks (`workspace.sqlite`). */
+export const workspaceNotebookStorageOperations = defineOwnerStorageOperations(
+  'Knowledge',
+  createNotebookStorageOps({
+    scopeKind: 'workspace',
+    opPrefix: 'knowledge.workspace',
+    scopeLabel: 'Workspace Knowledge',
+    parseScope: (record) => {
+      const parsed = WorkspaceIdSchema.safeParse(record.workspaceId);
+      if (!parsed.success) invalidRequest('workspace-id');
+      return { workspaceId: parsed.data };
+    },
+    ownerScopeOf: ({ workspaceId }) => ({ kind: 'workspace', workspaceId }),
+    auditWorkspaceIdOf: ({ workspaceId }) => workspaceId,
+    receiptScopeOf: ({ workspaceId }) => ({ workspaceId }),
+    bindSubject: ({ workspaceId }) => `workspace:${workspaceId}`,
+    authorize: (ctx, { workspaceId, caller }) => authorizeWorkspaceCaller(ctx, workspaceId, caller),
+  })
+);
+
+/** Unified Knowledge storage operations for User Memory (`user.sqlite`). */
+export const userNotebookStorageOperations = defineOwnerStorageOperations(
+  'Knowledge',
+  createNotebookStorageOps({
+    scopeKind: 'user',
+    opPrefix: 'knowledge.memory',
+    scopeLabel: 'User Memory',
+    parseScope: (record) => {
+      const parsed = UserIdSchema.safeParse(record.userId);
+      if (!parsed.success) invalidRequest('user-id');
+      return { userId: parsed.data };
+    },
+    ownerScopeOf: ({ userId }) => ({ kind: 'user', userId }),
+    auditWorkspaceIdOf: () => null,
+    receiptScopeOf: ({ userId }) => ({ userId }),
+    bindSubject: ({ userId }) => `user:${userId}`,
+    authorize: (_ctx, { userId, caller }) =>
+      caller.kind === 'user' && caller.userId === userId
+        ? { allowed: true as const, grant: caller }
+        : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code },
+  })
+);
+
+const serverNotebookOps = createNotebookStorageOps({
+  scopeKind: 'server-knowledge',
+  opPrefix: 'knowledge.server',
+  scopeLabel: 'Server Knowledge',
+  parseScope: () => ({}),
+  ownerScopeOf: () => SERVER_SCOPE,
+  auditWorkspaceIdOf: () => null,
+  receiptScopeOf: () => ({ scope: 'server' }),
+  bindSubject: () => 'server-knowledge',
+  authorize: (_ctx, { caller }) => authorizeServerCaller(caller),
+});
+
+/** Unified Knowledge storage operations for Server Knowledge (`server/knowledge/knowledge.sqlite`). */
+export const serverNotebookStorageOperations = defineOwnerStorageOperations('Knowledge', {
+  ...serverNotebookOps,
+  /** Reads the maintenance base revision recorded with the Server Turn in `core.sqlite`. */
+  coreMaintenanceBase: {
     kind: 'read',
-    op: 'knowledge.memory.evidence-read',
-    families: ['user'],
-    validateInput: (payload: unknown): UserMemoryEvidenceReadInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = UserMemoryEvidenceReadPayloadSchema.safeParse({
-        userId: record?.userId,
-        priorAdmissionRequestId: record?.priorAdmissionRequestId,
-        proposalId: record?.proposalId,
+    op: 'knowledge.server.core-maintenance-base',
+    families: ['core'],
+    validateInput: (payload: unknown) => {
+      const record = (payload ?? {}) as Record<string, unknown>;
+      const caller = parseStorageCaller(record.caller);
+      const parsed = z.strictObject({ requestId: z.string().min(1) }).safeParse({
+        requestId: record.requestId,
       });
-      if (!parsed.success) invalidRequest('user-evidence-read-payload');
+      if (!parsed.success) invalidRequest('server-core-maintenance-base-payload');
       return { ...parsed.data, caller };
     },
-    bindSubject: (input: UserMemoryEvidenceReadInput) => `user:${input.userId}`,
-    authorize: (ctx: StorageReadContext, input: UserMemoryEvidenceReadInput) =>
-      authorizeUserMemoryCaller(ctx, input),
-    validateOutput: (value: unknown) => value as UserMemoryEvidenceReadOutput,
-    handler: (
-      ctx: StorageReadContext,
-      input: UserMemoryEvidenceReadInput
-    ): UserMemoryEvidenceReadOutput => {
-      const head = readUserMemoryHeadInTx(ctx.tx, input.userId, 'read');
-      const captureRows = ctx.tx.all<{ readonly resource: string | null }>(
+    bindSubject: () => 'core',
+    authorize: (_ctx: StorageReadContext, input: { readonly caller: StorageCaller }) =>
+      authorizeServerCaller(input.caller),
+    validateOutput: (value: unknown) => value as string | null,
+    handler: ({ tx }: StorageReadContext, input: { readonly requestId: string }): string | null => {
+      const row = tx.get<{ readonly resource: string }>(
         `SELECT resource FROM audit_events
-         WHERE workspace_id IS NULL AND action = 'knowledge.source.register' AND outcome = 'succeeded'`
+         WHERE workspace_id IS NULL AND request_id = ? AND action = ? AND outcome = 'succeeded'`,
+        input.requestId,
+        MAINTENANCE_ADMITTED
       );
-      const priorSourceRow = input.priorAdmissionRequestId
-        ? ctx.tx.get<{ readonly notebook_admission_json: string | null }>(
-            `SELECT notebook_admission_json FROM audit_events
-             WHERE workspace_id IS NULL AND request_id = ?
-               AND action = 'knowledge.notebook.admit'
-               AND resource LIKE 'knowledge-source:%'
-               AND outcome = 'succeeded'
-             LIMIT 1`,
-            input.priorAdmissionRequestId
-          )
-        : undefined;
-      const verifiedProposal = input.proposalId
-        ? verifyUserProposalEvidenceInTx(ctx.tx, input.userId, input.proposalId, 'read')
-        : null;
-      const acceptedProposalRevisions = head
-        ? ctx.tx
-            .all<{ readonly candidate_revision: string }>(
-              `SELECT DISTINCT json_extract(notebook_admission_json, '$.candidateRevision') AS candidate_revision
-               FROM audit_events
-               WHERE workspace_id IS NULL
-                 AND action = 'knowledge.notebook.admit'
-                 AND outcome = 'succeeded'
-                 AND json_extract(notebook_admission_json, '$.authority.kind') = 'proposal'`
-            )
-            .map((entry) => entry.candidate_revision)
-        : [];
-      return {
-        initialized: head !== null,
-        head,
-        headRevision: head?.notebookCommit ?? null,
-        acceptedProposalRevisions,
-        captures: captureRows.map((row) => row.resource),
-        priorSourceAdmission: priorSourceRow?.notebook_admission_json ?? null,
-        proposalState: verifiedProposal
-          ? { proposal: verifiedProposal.proposal, reviews: verifiedProposal.reviews }
-          : null,
-      };
+      const prefix = 'knowledge-notebook:';
+      return row?.resource.startsWith(prefix) ? row.resource.slice(prefix.length) : null;
     },
   },
-
-  headInit: {
-    kind: 'write',
-    op: 'knowledge.memory.head-init',
-    families: ['user'],
-    validateInput: (payload: unknown): UserMemoryHeadInitInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = UserMemoryHeadInitPayloadSchema.safeParse({
-        userId: record?.userId,
-        knowledgeBaseId: record?.knowledgeBaseId,
-        requestId: record?.requestId,
-        notebookCommit: record?.notebookCommit,
-        instructionReference: record?.instructionReference,
-        inputDigest: record?.inputDigest,
-      });
-      if (!parsed.success) invalidRequest('user-head-init-payload');
-      return { ...parsed.data, caller };
-    },
-    bindSubject: (input: UserMemoryHeadInitInput) => `user:${input.userId}`,
-    authorize: (ctx: StorageReadContext, input: UserMemoryHeadInitInput) =>
-      authorizeUserMemoryCaller(ctx, input),
-    validateOutput: (value: unknown) => value as UserMemoryHeadInitOutput,
-    answer: {
-      requested: (_ctx: StorageReadContext, input: UserMemoryHeadInitInput) =>
-        input.knowledgeBaseId,
-      key: (result: UserMemoryHeadInitOutput) => result.head.knowledgeBaseId,
-    },
-    receipt: { mode: 'none' },
-    handler: (
-      ctx: StorageWriteContext,
-      input: UserMemoryHeadInitInput
-    ): UserMemoryHeadInitOutput => {
-      const existing = readUserMemoryHeadInTx(ctx.tx, input.userId, 'apply');
-      if (existing) {
-        if (existing.knowledgeBaseId !== input.knowledgeBaseId) {
-          throw new StorageOperationRefusalError('conflict', {
-            owner: 'Knowledge',
-            check: 'user-head-init-kb-mismatch',
-            stage: 'apply',
-          });
-        }
-        return { head: existing, initialized: false };
-      }
-      ctx.tx.run(
-        `INSERT INTO user_memory_heads
-           (user_id, knowledge_base_id, notebook_commit, schema_version, created_at, updated_at)
-         VALUES (?, ?, ?, 1, ?, ?)`,
-        input.userId,
-        input.knowledgeBaseId,
-        input.notebookCommit,
-        ctx.now,
-        ctx.now
-      );
-      const actor: ActorRef = { kind: 'user', id: input.userId };
-      const admission: KnowledgeNotebookAdmission = {
-        ownerScope: { kind: 'user', userId: input.userId },
-        requestId: input.requestId,
-        inputDigest: input.inputDigest,
-        baseRevision: null,
-        candidateRevision: input.notebookCommit,
-        producer: actor,
-        authority: { kind: 'direct', instructionReference: input.instructionReference },
-        sourceReferences: [],
-      };
-      const nowDate = new Date(ctx.now);
-      appendAuditEvent(
-        ctx.tx,
-        prepareAuditEvent({
-          workspaceId: null,
-          requestId: input.requestId,
-          actor,
-          category: 'knowledge',
-          action: 'knowledge.notebook.admit',
-          resource: `knowledge-notebook:${input.notebookCommit}`,
-          outcome: 'succeeded',
-          notebookAdmission: admission,
-          summary: 'User Memory Notebook initialization admitted.',
-          now: nowDate,
-        })
-      );
-      appendAuditEvent(
-        ctx.tx,
-        prepareAuditEvent({
-          workspaceId: null,
-          requestId: input.requestId,
-          actor,
-          category: 'knowledge',
-          action: 'knowledge.notebook.initialize',
-          resource: `knowledge-notebook:user:${input.userId}`,
-          outcome: 'succeeded',
-          notebookAdmission: admission,
-          summary: 'User Memory Notebook initialized.',
-          now: nowDate,
-        })
-      );
-      return {
-        head: {
-          userId: input.userId,
-          knowledgeBaseId: input.knowledgeBaseId,
-          notebookCommit: input.notebookCommit,
-          createdAt: ctx.now,
-          updatedAt: ctx.now,
-        },
-        initialized: true,
-      };
-    },
-  },
-
-  proposalRead: {
-    kind: 'read',
-    op: 'knowledge.memory.proposal-read',
-    families: ['user'],
-    validateInput: (payload: unknown): UserMemoryProposalReadInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = UserMemoryProposalReadPayloadSchema.safeParse({
-        userId: record?.userId,
-        proposalId: record?.proposalId,
-      });
-      if (!parsed.success) invalidRequest('user-proposal-read-payload');
-      return { ...parsed.data, caller };
-    },
-    bindSubject: (input: UserMemoryProposalReadInput) => `user:${input.userId}`,
-    authorize: (ctx: StorageReadContext, input: UserMemoryProposalReadInput) =>
-      authorizeUserMemoryCaller(ctx, input),
-    validateOutput: (value: unknown) => value as UserMemoryProposalReadOutput,
-    handler: (
-      ctx: StorageReadContext,
-      input: UserMemoryProposalReadInput
-    ): UserMemoryProposalReadOutput => {
-      const head = readUserMemoryHeadInTx(ctx.tx, input.userId, 'read');
-      const verified = verifyUserProposalEvidenceInTx(
-        ctx.tx,
-        input.userId,
-        input.proposalId,
-        'read'
-      );
-      return {
-        head,
-        proposalState: verified ? { proposal: verified.proposal, reviews: verified.reviews } : null,
-      };
-    },
-  },
-
-  proposalList: {
-    kind: 'read',
-    op: 'knowledge.memory.proposal-list',
-    families: ['user'],
-    validateInput: (payload: unknown): UserMemoryProposalListInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = UserMemoryProposalListPayloadSchema.safeParse({
-        userId: record?.userId,
-      });
-      if (!parsed.success) invalidRequest('user-proposal-list-payload');
-      return { ...parsed.data, caller };
-    },
-    bindSubject: (input: UserMemoryProposalListInput) => `user:${input.userId}`,
-    authorize: (ctx: StorageReadContext, input: UserMemoryProposalListInput) =>
-      authorizeUserMemoryCaller(ctx, input),
-    validateOutput: (value: unknown) => value as UserMemoryProposalListOutput,
-    handler: (
-      ctx: StorageReadContext,
-      input: UserMemoryProposalListInput
-    ): UserMemoryProposalListOutput => {
-      const head = readUserMemoryHeadInTx(ctx.tx, input.userId, 'read');
-      const rows = ctx.tx.all<{ readonly user_id: string; readonly proposal_id: string }>(
-        `SELECT user_id, proposal_id
-         FROM user_memory_proposals
-         ORDER BY created_at ASC, proposal_id ASC`
-      );
-      const presentIds = new Set<string>();
-      const proposals: ControlUserMemoryProposalState[] = [];
-      for (const row of rows) {
-        if (row.user_id !== input.userId) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-proposal-list-foreign-owner',
-            stage: 'read',
-          });
-        }
-        presentIds.add(row.proposal_id);
-        const verified = verifyUserProposalEvidenceInTx(
-          ctx.tx,
-          input.userId,
-          row.proposal_id,
-          'read'
-        );
-        if (!verified) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-proposal-list-missing',
-            stage: 'read',
-          });
-        }
-        proposals.push({ proposal: verified.proposal, reviews: verified.reviews });
-      }
-      const auditProposalRows = ctx.tx.all<{ readonly resource: string | null }>(
-        `SELECT DISTINCT resource
-         FROM audit_events
-         WHERE workspace_id IS NULL
-           AND outcome = 'succeeded'
-           AND action IN ('knowledge.proposal.draft', 'knowledge.proposal.decide')
-           AND resource LIKE 'knowledge-proposal:%'`
-      );
-      for (const auditRow of auditProposalRows) {
-        const id = auditRow.resource?.slice('knowledge-proposal:'.length) ?? '';
-        if (!presentIds.has(id)) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-proposal-list-orphaned-audit',
-            stage: 'read',
-          });
-        }
-      }
-      return { head, proposals };
-    },
-  },
-
-  proposalDraftCommit: {
-    kind: 'write',
-    op: 'knowledge.memory.proposal-draft-commit',
-    families: ['user'],
-    validateInput: (payload: unknown): UserMemoryProposalDraftInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = UserMemoryProposalDraftPayloadSchema.safeParse({
-        userId: record?.userId,
-        requestId: record?.requestId,
-        actor: record?.actor,
-        proposalId:
-          record?.proposalId ??
-          (record?.proposal as { readonly proposalId?: unknown } | undefined)?.proposalId,
-        semanticInput: record?.semanticInput,
-      });
-      if (!parsed.success) invalidRequest('user-proposal-draft-payload');
-      if (parsed.data.actor.kind !== 'user' || parsed.data.actor.id !== parsed.data.userId) {
-        invalidRequest('user-proposal-draft-actor-self');
-      }
-      assertActorIsCaller(parsed.data.actor, caller);
-      let proposal: ControlUserMemoryProposal | undefined;
-      if (record?.proposal !== undefined) {
-        try {
-          proposal = decodeControlUserMemoryProposal({
-            ...(record.proposal as Record<string, unknown>),
-            requiredFeatures: [],
-          });
-        } catch {
-          invalidRequest('user-proposal-draft-record');
-        }
-        if (
-          proposal.userId !== parsed.data.userId ||
-          proposal.proposalId !== parsed.data.proposalId ||
-          proposal.draftRequestId !== parsed.data.requestId
-        ) {
-          invalidRequest('user-proposal-draft-owner');
-        }
-      }
-      return { ...parsed.data, caller, proposal };
-    },
-    bindSubject: (input: UserMemoryProposalDraftInput) => `user:${input.userId}`,
-    authorize: (ctx: StorageReadContext, input: UserMemoryProposalDraftInput) =>
-      authorizeUserMemoryCaller(ctx, input),
-    validateOutput: (value: unknown) => value as UserMemoryProposalDraftOutput,
-    answer: {
-      requested: (_ctx: StorageReadContext, input: UserMemoryProposalDraftInput) =>
-        input.proposalId,
-      key: (result: UserMemoryProposalDraftOutput) => result.proposalState.proposal.proposalId,
-      project: (
-        tx: StorageReadTx,
-        input: UserMemoryProposalDraftInput,
-        source: { readonly receipt: StoredIdempotencyReceipt | null }
-      ): UserMemoryProposalDraftOutput => {
-        const proposalId = source.receipt ? source.receipt.responseId : input.proposalId;
-        const verified = verifyUserProposalEvidenceInTx(tx, input.userId, proposalId, 'project');
-        if (!verified || verified.proposal.draftRequestId !== input.requestId) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-proposal-draft-project-missing',
-            stage: 'project',
-          });
-        }
-        if (
-          semanticInputDigest(userProposalDraftSemanticInput(verified.proposal)) !==
-          semanticInputDigest(input.semanticInput)
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-proposal-draft-project-mismatch',
-            stage: 'project',
-          });
-        }
-        return {
-          proposalState: { proposal: verified.proposal, reviews: verified.reviews },
-          head: requireUserMemoryHeadInTx(tx, input.userId, 'project'),
-        };
-      },
-    },
-    receipt: {
-      mode: 'required',
-      commandName: 'knowledge.proposal.draft',
-      keyFromInput: (input: UserMemoryProposalDraftInput) => ({
-        requestId: input.requestId,
-        scope: { userId: input.userId, actorId: input.actor.id },
-        semanticInput: input.semanticInput,
-        responseKind: 'knowledge_proposal',
-        responseId: input.proposalId,
-      }),
-      authorizeReplay: (
-        ctx: StorageReadContext,
-        input: UserMemoryProposalDraftInput,
-        existing: StoredIdempotencyReceipt | null
-      ) => {
-        const decision = authorizeUserMemoryCaller(ctx, input);
-        if (!decision.allowed || existing === null) return decision;
-        const verified = verifyUserProposalEvidenceInTx(
-          ctx.tx,
-          input.userId,
-          existing.responseId,
-          'replay'
-        );
-        if (
-          !verified ||
-          verified.proposal.draftRequestId !== input.requestId ||
-          verified.draftAudit.created_at !== existing.createdAt ||
-          semanticInputDigest(userProposalDraftSemanticInput(verified.proposal)) !==
-            `sha256:${existing.inputHash}`
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-proposal-draft-live-receipt-mismatch',
-            stage: 'replay',
-          });
-        }
-        requireUserMemoryHeadInTx(ctx.tx, input.userId, 'replay');
-        return decision;
-      },
-      checkPriorEffectOnMiss: (
-        tx: StorageReadTx,
-        input: UserMemoryProposalDraftInput,
-        expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest => {
-        const verified = verifyUserProposalEvidenceInTx(
-          tx,
-          input.userId,
-          input.proposalId,
-          'replay'
-        );
-        if (!verified) {
-          if (expiredReceipt !== null) {
-            throw new StorageOperationRefusalError('recovery_required', {
-              owner: 'Knowledge',
-              check: 'user-proposal-draft-expired-without-row',
-              stage: 'replay',
-            });
-          }
-          return 'never-happened';
-        }
-        if (verified.proposal.draftRequestId !== input.requestId) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-proposal-draft-request-mismatch',
-            stage: 'replay',
-          });
-        }
-        const storedDigest = semanticInputDigest(userProposalDraftSemanticInput(verified.proposal));
-        requireUserMemoryHeadInTx(tx, input.userId, 'replay');
-        verifyExpiredOrPrunedReceiptInTx(tx, {
-          commitTimestamp: verified.draftAudit.created_at,
-          expiredReceipt,
-          expectedResponseId: verified.proposal.proposalId,
-          expectedInputDigest: storedDigest,
-          requireTimestampMatchOnExpired: true,
-          checkPrefix: 'user-proposal-draft',
-        });
-        return storedDigest === semanticInputDigest(input.semanticInput)
-          ? { repeats: verified.proposal.proposalId }
-          : 'key-used';
-      },
-    },
-    handler: (
-      ctx: StorageWriteContext,
-      input: UserMemoryProposalDraftInput
-    ): { readonly ok: true } => {
-      if (!input.proposal) {
-        invalidRequest('user-proposal-draft-commit-required', 'apply');
-      }
-      const currentHead = requireUserMemoryHeadInTx(ctx.tx, input.userId, 'apply');
-      if (currentHead.notebookCommit !== input.proposal.baseRevision) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Knowledge',
-          check: 'user-proposal-draft-base-stale',
-          stage: 'apply',
-        });
-      }
-      const existing = verifyUserProposalEvidenceInTx(
-        ctx.tx,
-        input.userId,
-        input.proposal.proposalId,
-        'apply'
-      );
-      if (existing) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Knowledge',
-          check: 'user-proposal-already-exists',
-          stage: 'apply',
-        });
-      }
-      ctx.tx.run(
-        `INSERT INTO user_memory_proposals
-           (user_id, proposal_id, proposal_digest, base_revision, candidate_revision,
-            content_digest, record_json, reviews_json, schema_version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 1, ?, ?)`,
-        input.proposal.userId,
-        input.proposal.proposalId,
-        input.proposal.proposalDigest,
-        input.proposal.baseRevision,
-        input.proposal.candidateRevision,
-        input.proposal.contentDigest,
-        encodeControlUserMemoryProposalV1(input.proposal),
-        ctx.now,
-        ctx.now
-      );
-      appendAuditEvent(
-        ctx.tx,
-        prepareAuditEvent({
-          workspaceId: null,
-          requestId: input.requestId,
-          actor: input.proposal.producer,
-          category: 'knowledge',
-          action: 'knowledge.proposal.draft',
-          resource: `knowledge-proposal:${input.proposal.proposalId}`,
-          outcome: 'succeeded',
-          summary: 'User Memory Proposal drafted.',
-          now: new Date(ctx.now),
-        })
-      );
-      return { ok: true };
-    },
-  },
-
-  proposalDecideCommit: {
-    kind: 'write',
-    op: 'knowledge.memory.proposal-decide-commit',
-    families: ['user'],
-    validateInput: (payload: unknown): UserMemoryProposalDecideInput => {
-      const record = payload as Record<string, unknown> | null;
-      const caller = parseStorageCaller(record?.caller);
-      const parsed = UserMemoryProposalDecidePayloadSchema.safeParse({
-        userId: record?.userId,
-        requestId: record?.requestId,
-        actor: record?.actor,
-        proposalId: record?.proposalId,
-        decision: record?.decision,
-        proposalDigest: record?.proposalDigest,
-        baseRevision: record?.baseRevision,
-        candidateRevision: record?.candidateRevision,
-      });
-      if (!parsed.success) invalidRequest('user-proposal-decide-payload');
-      if (parsed.data.actor.kind !== 'user' || parsed.data.actor.id !== parsed.data.userId) {
-        invalidRequest('user-proposal-decide-human-only');
-      }
-      assertActorIsCaller(parsed.data.actor, caller);
-      return { ...parsed.data, caller };
-    },
-    bindSubject: (input: UserMemoryProposalDecideInput) => `user:${input.userId}`,
-    authorize: (ctx: StorageReadContext, input: UserMemoryProposalDecideInput) =>
-      authorizeUserMemoryCaller(ctx, input),
-    validateOutput: (value: unknown) => value as UserMemoryProposalDecideOutput,
-    answer: {
-      requested: (_ctx: StorageReadContext, input: UserMemoryProposalDecideInput) =>
-        deriveUserMemoryReviewId(input.userId, input.proposalId, input.requestId),
-      key: (result: UserMemoryProposalDecideOutput) => result.responseId,
-      project: (
-        tx: StorageReadTx,
-        input: UserMemoryProposalDecideInput,
-        source: { readonly receipt: StoredIdempotencyReceipt | null }
-      ): UserMemoryProposalDecideOutput => {
-        const expectedReviewId =
-          source.receipt?.responseId ??
-          deriveUserMemoryReviewId(input.userId, input.proposalId, input.requestId);
-        const verified = verifyUserProposalEvidenceInTx(
-          tx,
-          input.userId,
-          input.proposalId,
-          'project'
-        );
-        if (!verified) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-proposal-project-missing',
-            stage: 'project',
-          });
-        }
-        const review = verified.reviews.find((entry) => entry.reviewId === expectedReviewId);
-        if (!review || review.requestId !== input.requestId) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-proposal-project-review-missing',
-            stage: 'project',
-          });
-        }
-        const expectedDigest = semanticInputDigest(userProposalDecisionSemanticInput(input));
-        if (semanticInputDigest(userProposalDecisionSemanticInput(review)) !== expectedDigest) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-proposal-project-input-mismatch',
-            stage: 'project',
-          });
-        }
-        const head =
-          review.decision === 'accepted'
-            ? requireUserMemoryHeadInTx(tx, input.userId, 'project')
-            : readUserMemoryHeadInTx(tx, input.userId, 'project');
-        return {
-          responseId: review.reviewId,
-          proposal: verified.proposal,
-          review,
-          reviews: verified.reviews,
-          head,
-          admittedProducer: review.decision === 'accepted' ? verified.proposal.producer : undefined,
-          sourceReferences:
-            review.decision === 'accepted' ? [...verified.proposal.sourceReferences] : [],
-        };
-      },
-    },
-    receipt: {
-      mode: 'required',
-      commandName: 'knowledge.proposal.decide',
-      keyFromInput: (input: UserMemoryProposalDecideInput) => ({
-        requestId: input.requestId,
-        scope: {
-          userId: input.userId,
-          proposalId: input.proposalId,
-          actorId: input.actor.id,
-        },
-        semanticInput: userProposalDecisionSemanticInput(input),
-        responseKind: 'knowledge_proposal_review',
-        responseId: deriveUserMemoryReviewId(input.userId, input.proposalId, input.requestId),
-      }),
-      authorizeReplay: (
-        ctx: StorageReadContext,
-        input: UserMemoryProposalDecideInput,
-        existing: StoredIdempotencyReceipt | null
-      ) => {
-        // Check current caller authority FIRST, then verify original committed evidence BEFORE
-        // the runner compares inputHash (A-PRT-106 / CR-MEMORY-DECISION-1222).
-        const decision = authorizeUserMemoryCaller(ctx, input);
-        if (!decision.allowed || existing === null) return decision;
-        const verified = verifyUserProposalEvidenceInTx(
-          ctx.tx,
-          input.userId,
-          input.proposalId,
-          'replay'
-        );
-        const review = verified?.reviews.find(
-          (entry) => entry.reviewId === existing.responseId && entry.requestId === input.requestId
-        );
-        if (!verified || !review) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-proposal-live-receipt-missing-evidence',
-            stage: 'replay',
-          });
-        }
-        const storedDigest = semanticInputDigest(userProposalDecisionSemanticInput(review));
-        if (
-          review.decidedAt !== existing.createdAt ||
-          storedDigest !== `sha256:${existing.inputHash}`
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-proposal-live-receipt-mismatch',
-            stage: 'replay',
-          });
-        }
-        if (review.decision === 'accepted') {
-          requireUserMemoryHeadInTx(ctx.tx, input.userId, 'replay');
-        }
-        return decision;
-      },
-      checkPriorEffectOnMiss: (
-        tx: StorageReadTx,
-        input: UserMemoryProposalDecideInput,
-        expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest => {
-        const expectedReviewId = deriveUserMemoryReviewId(
-          input.userId,
-          input.proposalId,
-          input.requestId
-        );
-        const verified = verifyUserProposalEvidenceInTx(
-          tx,
-          input.userId,
-          input.proposalId,
-          'replay'
-        );
-        const priorReview = verified?.reviews.find(
-          (entry) => entry.requestId === input.requestId || entry.reviewId === expectedReviewId
-        );
-        if (!priorReview) {
-          const orphanForRequest = tx.get<{ readonly ok: number }>(
-            `SELECT 1 AS ok
-             FROM audit_events
-             WHERE workspace_id IS NULL
-               AND request_id = ?
-               AND outcome = 'succeeded'
-               AND (
-                 (action = 'knowledge.proposal.decide' AND resource = ?)
-                 OR (
-                   action = 'knowledge.notebook.admit'
-                   AND json_valid(notebook_admission_json)
-                   AND json_extract(notebook_admission_json, '$.authority.kind') = 'proposal'
-                   AND json_extract(notebook_admission_json, '$.authority.proposalId') = ?
-                 )
-               )
-             LIMIT 1`,
-            input.requestId,
-            `knowledge-proposal:${input.proposalId}`,
-            input.proposalId
-          );
-          if (orphanForRequest || expiredReceipt !== null) {
-            throw new StorageOperationRefusalError('recovery_required', {
-              owner: 'Knowledge',
-              check: 'user-proposal-expired-without-review',
-              stage: 'replay',
-            });
-          }
-          return 'never-happened';
-        }
-        if (
-          priorReview.reviewId !== expectedReviewId ||
-          priorReview.requestId !== input.requestId
-        ) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Knowledge',
-            check: 'user-proposal-prior-review-identity-mismatch',
-            stage: 'replay',
-          });
-        }
-        const storedDigest = semanticInputDigest(userProposalDecisionSemanticInput(priorReview));
-        if (priorReview.decision === 'accepted') {
-          requireUserMemoryHeadInTx(tx, input.userId, 'replay');
-        }
-        verifyExpiredOrPrunedReceiptInTx(tx, {
-          commitTimestamp: priorReview.decidedAt,
-          expiredReceipt,
-          expectedResponseId: priorReview.reviewId,
-          expectedInputDigest: storedDigest,
-          requireTimestampMatchOnExpired: true,
-          checkPrefix: 'user-proposal-decide',
-        });
-        const currentDigest = semanticInputDigest(userProposalDecisionSemanticInput(input));
-        return storedDigest === currentDigest ? { repeats: priorReview.reviewId } : 'key-used';
-      },
-    },
-    handler: (
-      ctx: StorageWriteContext,
-      input: UserMemoryProposalDecideInput
-    ): { readonly ok: true } => {
-      const verified = verifyUserProposalEvidenceInTx(
-        ctx.tx,
-        input.userId,
-        input.proposalId,
-        'apply'
-      );
-      if (!verified) {
-        throw new StorageOperationRefusalError('not_found', {
-          owner: 'Knowledge',
-          check: 'user-proposal-not-found',
-          stage: 'apply',
-        });
-      }
-      const { proposal, reviews } = verified;
-      if (input.requestId === proposal.draftRequestId) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Knowledge',
-          check: 'user-proposal-decide-reuses-draft-request-id',
-          stage: 'apply',
-        });
-      }
-      if (
-        proposal.proposalDigest !== input.proposalDigest ||
-        proposal.baseRevision !== input.baseRevision ||
-        proposal.candidateRevision !== input.candidateRevision
-      ) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Knowledge',
-          check: 'user-proposal-tuple-mismatch',
-          stage: 'apply',
-        });
-      }
-      if (reviews.some((entry) => entry.decision === 'accepted' || entry.decision === 'rejected')) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Knowledge',
-          check: 'user-proposal-already-decided',
-          stage: 'apply',
-        });
-      }
-      if (reviews.some((entry) => entry.requestId === input.requestId)) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Knowledge',
-          check: 'user-proposal-duplicate-request',
-          stage: 'apply',
-        });
-      }
-
-      const ownerScope = { kind: 'user' as const, userId: input.userId };
-      const reviewId = deriveUserMemoryReviewId(input.userId, input.proposalId, input.requestId);
-      const review: UserMemoryProposalReviewRecord = {
-        reviewId,
-        proposalId: proposal.proposalId,
-        ownerScope,
-        requestId: input.requestId,
-        decision: input.decision,
-        actor: input.actor,
-        proposalDigest: proposal.proposalDigest,
-        baseRevision: proposal.baseRevision,
-        candidateRevision: proposal.candidateRevision,
-        changedPageIds: [...proposal.changedPageIds],
-        contentDigest: proposal.contentDigest,
-        targetAbsentAtDecision: proposal.targetAbsentAtDecision,
-        decidedAt: ctx.now,
-      };
-      let nextReviews: UserMemoryProposalReviewRecord[];
-      try {
-        nextReviews = validateUserMemoryProposalReviews(proposal, [...reviews, review]);
-      } catch (error: unknown) {
-        throw new StorageOperationRefusalError(
-          'conflict',
-          { owner: 'Knowledge', check: 'user-proposal-review-validate', stage: 'apply' },
-          { cause: error }
-        );
-      }
-      const appended = nextReviews.at(-1)!;
-
-      if (input.decision === 'accepted') {
-        casUpdateUserMemoryHeadInTx(ctx.tx, {
-          userId: input.userId,
-          expectedBaseRevision: proposal.baseRevision,
-          nextRevision: proposal.candidateRevision,
-          now: ctx.now,
-        });
-      }
-
-      const updated = ctx.tx.run(
-        `UPDATE user_memory_proposals
-         SET reviews_json = ?, updated_at = ?
-         WHERE user_id = ? AND proposal_id = ? AND record_json = ? AND reviews_json = ?`,
-        JSON.stringify([
-          ...verified.rawReviews,
-          writeRetainedV1({ ...appended, requiredFeatures: [] }),
-        ]),
-        ctx.now,
-        verified.row.user_id,
-        verified.row.proposal_id,
-        verified.row.record_json,
-        verified.row.reviews_json
-      );
-      if (updated.changes !== 1) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Knowledge',
-          check: 'user-proposal-review-cas',
-          stage: 'apply',
-        });
-      }
-
-      const nowDate = new Date(ctx.now);
-      let acceptedAdmission: KnowledgeNotebookAdmission | undefined;
-      if (input.decision === 'accepted') {
-        acceptedAdmission = {
-          ownerScope,
-          requestId: input.requestId,
-          inputDigest: semanticInputDigest(userProposalDecisionSemanticInput(input)),
-          baseRevision: proposal.baseRevision,
-          candidateRevision: proposal.candidateRevision,
-          producer: proposal.producer,
-          authority: { kind: 'proposal', proposalId: proposal.proposalId },
-          sourceReferences: [...proposal.sourceReferences],
-        };
-        appendAuditEvent(
-          ctx.tx,
-          prepareAuditEvent({
-            workspaceId: null,
-            requestId: input.requestId,
-            actor: input.actor,
-            category: 'knowledge',
-            action: 'knowledge.notebook.admit',
-            resource: `knowledge-notebook:${proposal.candidateRevision}`,
-            outcome: 'succeeded',
-            notebookAdmission: acceptedAdmission,
-            summary: 'Reviewed User Memory Proposal admitted for publication.',
-            now: nowDate,
-          })
-        );
-      }
-      appendAuditEvent(
-        ctx.tx,
-        prepareAuditEvent({
-          workspaceId: null,
-          requestId: input.requestId,
-          actor: input.actor,
-          category: 'knowledge',
-          action: 'knowledge.proposal.decide',
-          resource: `knowledge-proposal:${proposal.proposalId}`,
-          outcome: 'succeeded',
-          ...(acceptedAdmission ? { notebookAdmission: acceptedAdmission } : {}),
-          summary: `User Memory Proposal ${input.decision}.`,
-          now: nowDate,
-        })
-      );
-      return { ok: true };
-    },
-  },
-
-  createCommit: defineUserMemoryDirectCommitOp(
-    'knowledge.memory.create-commit',
-    'knowledge.notebook.create',
-    'knowledge_notebook_revision'
-  ),
-
-  updateCommit: defineUserMemoryDirectCommitOp(
-    'knowledge.memory.update-commit',
-    'knowledge.notebook.update',
-    'knowledge_notebook_revision'
-  ),
-
-  restoreCommit: defineUserMemoryDirectCommitOp(
-    'knowledge.memory.restore-commit',
-    'knowledge.notebook.restore',
-    'knowledge_notebook_revision'
-  ),
-
-  deleteCommit: defineUserMemoryDirectCommitOp(
-    'knowledge.memory.delete-commit',
-    'knowledge.notebook.delete',
-    'knowledge_notebook_revision'
-  ),
-
-  /** Publishes an edit of the Knowledge Manager on the authority that the person gave in advance. */
-  maintainCommit: defineUserMemoryDirectCommitOp(
-    'knowledge.memory.maintain-commit',
-    MEMORY_MAINTAIN,
-    'knowledge_notebook_revision'
-  ),
-
-  /** What one maintenance request has left in the Memory of a person, whatever became of its Turn. */
-  maintenanceEffect: {
-    kind: 'read',
-    op: 'knowledge.memory.maintenance-effect',
-    families: ['user'],
-    validateInput: (payload: unknown): MemoryMaintenanceEffectInput => {
-      const { caller, ...rest } = payload as Record<string, unknown>;
-      return { ...memoryMaintenanceEffectPayload.parse(rest), caller: parseStorageCaller(caller) };
-    },
-    bindSubject: (input: MemoryMaintenanceEffectInput) => `user:${input.userId}`,
-    authorize: (ctx: StorageReadContext, input: MemoryMaintenanceEffectInput) =>
-      authorizeUserMemoryCaller(ctx, input),
-    validateOutput: (value: unknown) => value as MaintenanceEffect,
-    handler: ({ tx }: StorageReadContext, input: MemoryMaintenanceEffectInput) => {
-      const left = (action: string) =>
-        tx.get<{ readonly resource: string; readonly revision: string | null }>(
-          `SELECT resource, json_extract(notebook_admission_json, '$.candidateRevision') AS revision
-           FROM audit_events
-           WHERE workspace_id IS NULL AND request_id = ? AND action = ? AND outcome = 'succeeded'`,
-          input.requestId,
-          action
-        );
-      const after = (prefix: string, row: { readonly resource: string } | undefined) =>
-        row?.resource.startsWith(prefix) ? row.resource.slice(prefix.length) : null;
-      const proposalId = after('knowledge-proposal:', left('knowledge.proposal.draft'));
-      return {
-        baseRevision: proposalId
-          ? (verifyUserProposalEvidenceInTx(tx, input.userId, proposalId, 'read')?.proposal
-              .baseRevision ?? null)
-          : null,
-        notebookRevision: left(MEMORY_MAINTAIN)?.revision ?? null,
-        proposalId,
-        sourceId: after('knowledge-source:', left('knowledge.source.register')),
-      };
-    },
-  },
-
-  sourceRegisterCommit: defineUserMemoryDirectCommitOp(
-    'knowledge.memory.source-register-commit',
-    'knowledge.source.register',
-    'knowledge_source'
-  ),
 });
 
 /** Storage operation bundles that Knowledge registers in the storage worker. */
 export const knowledgeStorageBundles: readonly SealedStorageOperationBundle[] = [
-  knowledgeStorageOperations,
-  userMemoryStorageOperations,
+  workspaceNotebookStorageOperations,
+  userNotebookStorageOperations,
+  serverNotebookStorageOperations,
 ];
+
+/** Inserts one validated suppression row in a staged Workspace restore transaction. */
+export function insertNotebookSuppressionRowInTx(tx: StorageWriteTx, row: RawSuppressionRow): void {
+  tx.run(
+    `INSERT INTO notebook_suppressions (
+       suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+       source_references_json, actor_id, request_id, reason, created_at,
+       lifted_at, lifted_by, lifted_request_id, schema_version
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    row.suppression_id,
+    row.knowledge_base_id,
+    row.page_id,
+    row.kind,
+    row.last_revision,
+    row.page_digest,
+    row.source_references_json,
+    row.actor_id,
+    row.request_id,
+    row.reason,
+    row.created_at,
+    row.lifted_at,
+    row.lifted_by,
+    row.lifted_request_id,
+    row.schema_version
+  );
+}
+
+/** Lifts one superseded active suppression row during a staged Workspace restore transaction. */
+export function liftNotebookSuppressionRowInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly suppressionId: string;
+    readonly liftedAt: string;
+    readonly liftedBy: string;
+    readonly liftedRequestId: string;
+  }
+): void {
+  tx.run(
+    `UPDATE notebook_suppressions
+     SET lifted_at = ?, lifted_by = ?, lifted_request_id = ?
+     WHERE suppression_id = ?`,
+    input.liftedAt,
+    input.liftedBy,
+    input.liftedRequestId,
+    input.suppressionId
+  );
+}
+
+/** Advances one notebook head commit during a staged Workspace restore transaction. */
+export function updateNotebookHeadCommitInTx(
+  tx: StorageWriteTx,
+  knowledgeBaseId: string,
+  notebookCommit: string
+): void {
+  tx.run(
+    'UPDATE notebook_heads SET notebook_commit = ? WHERE knowledge_base_id = ?',
+    notebookCommit,
+    knowledgeBaseId
+  );
+}

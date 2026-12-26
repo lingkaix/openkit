@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { AutomationHiddenRecord } from '@openkit/app-api-schemas';
 import {
   type AuditEvent,
   allocateEntityId,
@@ -16,6 +17,12 @@ import {
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
+import type { Actor } from '../auth/identity.js';
+import {
+  isCredentialUsableInTx,
+  isCurrentDeploymentAdministratorInTx,
+  presentControlFacts,
+} from '../auth/identity-tx.js';
 import {
   nextRecurringNominal,
   recurringNominalMatches,
@@ -49,13 +56,60 @@ import { readSchedulerAdmissionForOccurrenceInTx } from './scheduler-storage-ops
 import {
   authorizeWorkspaceCaller,
   CORE_CALLER,
+  mayReadThreadRecord,
   parseStorageCaller,
   readActiveMemberRevision,
   type StorageCaller,
 } from './storage-caller.js';
+import { ControlCoreSharingActorSchema } from './workspace-sharing-codecs.js';
 
-/** Narrowed admitted person caller after live Workspace membership verification. */
+/** Narrowed admitted person caller after live Workspace membership or administrator verification. */
 export type UserStorageCaller = Extract<StorageCaller, { readonly kind: 'user' }>;
+
+/** Schedule returned by storage reads and writes, redacted when an administrator cannot read a limited shared Thread. */
+export type VisibleSchedule =
+  | (Schedule & {
+      readonly runsForUserId: string | null;
+      readonly detailsHidden?: false | undefined;
+    })
+  | AutomationHiddenRecord;
+
+/** Active run actor for one schedule: uses the active starter (`authorization.userId`) when active, else the author. */
+export function activeScheduleActor(schedule: Schedule): Schedule['actor'] {
+  return schedule.authorization
+    ? { kind: 'automation', id: schedule.id, responsibleUserId: schedule.authorization.userId }
+    : schedule.actor;
+}
+
+/** Projects a schedule for its caller, omitting hidden Thread and instruction fields for unreadable limited Threads. */
+export function projectScheduleForCaller(
+  schedule: Schedule,
+  visibility: 'open' | 'limited-admin'
+): VisibleSchedule {
+  const runsForUserId =
+    schedule.status === 'active' && schedule.authorization ? schedule.authorization.userId : null;
+  if (visibility === 'limited-admin') {
+    return {
+      id: schedule.id,
+      workspaceId: schedule.workspaceId,
+      ...(schedule.intervalSeconds !== undefined
+        ? { intervalSeconds: schedule.intervalSeconds }
+        : {}),
+      ...(schedule.monthlyUtc !== undefined ? { monthlyUtc: schedule.monthlyUtc } : {}),
+      responsibleUserId: schedule.responsibleUserId,
+      runsForUserId,
+      status: schedule.status,
+      revision: schedule.revision,
+      nextScheduledAt: schedule.nextScheduledAt,
+      greatestAccountedScheduledAt: schedule.greatestAccountedScheduledAt,
+      createdAt: schedule.createdAt,
+      updatedAt: schedule.updatedAt,
+      deletedAt: schedule.deletedAt,
+      detailsHidden: true,
+    };
+  }
+  return { ...schedule, runsForUserId };
+}
 
 /** Raised when an Automation definition edit conflicts with current state or revision. */
 export class AutomationMutationError extends Error {
@@ -114,10 +168,34 @@ interface GetSchedulePayload extends WorkspaceScopedPayload {
   readonly id: string;
 }
 
+interface ScheduleRow {
+  readonly schemaVersion: number;
+  readonly record_json: string;
+  readonly threadId: string | null;
+  readonly responsibleUserId: string;
+}
+
+const SELECT_SCHEDULE = `
+  SELECT schema_version AS schemaVersion, record_json, responsible_user_id AS responsibleUserId,
+    CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.threadId') END AS threadId
+  FROM recurring_schedules`;
+
+/** Entries that one read of the history takes from storage at once. */
+const HISTORY_STEP = 128;
+
+interface HistoryRow {
+  readonly id: string;
+  readonly kind: string;
+  readonly scheduled_at: number;
+  readonly schemaVersion: number;
+  readonly record_json: string;
+  readonly threadId: string | null;
+}
+
 interface HistoryPayload extends WorkspaceScopedPayload {
   readonly id: string;
   readonly limit: number;
-  readonly before?: string | undefined;
+  readonly before?: number | undefined;
 }
 
 interface FindOccurrencePayload extends WorkspaceScopedPayload {
@@ -130,6 +208,11 @@ interface DefineSchedulePayload extends WorkspaceScopedPayload {
   readonly timestamp: string;
   readonly mutation: AutomationDefinitionMutation;
   readonly authentication?: AuditEvent['authentication'] | undefined;
+  readonly credential?: Actor | undefined;
+}
+
+interface AuthorizedScheduleWriter extends UserStorageCaller {
+  readonly isActiveMember: boolean;
 }
 
 interface ScanPayload extends WorkspaceScopedPayload {
@@ -204,6 +287,7 @@ const DEFINE_ENVELOPE_KEYS = new Set([
   'timestamp',
   'mutation',
   'authentication',
+  'credential',
 ]);
 const DEFINE_MUTATION_WITH_INPUT_KEYS = new Set(['action', 'id', 'input']);
 const DEFINE_DELETE_MUTATION_KEYS = new Set(['action', 'id']);
@@ -254,16 +338,14 @@ function scheduleHasAuthoritativeBindingInTx(
   ) {
     return false;
   }
-  if (
-    schedule.authorization.userId !== schedule.responsibleUserId ||
-    schedule.authorization.revision !== schedule.revision
-  ) {
+  if (schedule.authorization.revision !== schedule.revision) {
     return false;
   }
-  if (!isCanonicalUserActiveInTx(coreTx, schedule.responsibleUserId)) {
+  const starterUserId = schedule.authorization.userId;
+  if (!isCanonicalUserActiveInTx(coreTx, starterUserId)) {
     return false;
   }
-  return readActiveMemberRevision(tx, workspaceId, schedule.responsibleUserId) !== null;
+  return readActiveMemberRevision(tx, workspaceId, starterUserId) !== null;
 }
 
 function parseWorkspaceScope(
@@ -280,15 +362,100 @@ function parseWorkspaceScope(
   };
 }
 
-function readScheduleRow(tx: StorageReadTx, workspaceId: string, id: string): Schedule | null {
-  const row = tx.get<{ readonly schemaVersion: number; readonly record_json: string }>(
-    `SELECT schema_version AS schemaVersion, record_json
-     FROM recurring_schedules
-     WHERE id = ? AND workspace_id = ?`,
+interface ScheduleThreadAccess {
+  readonly visibility: 'open' | 'limited-admin' | 'denied';
+  readonly isShared: boolean;
+}
+
+/**
+ * Classifies one schedule's Thread for its caller.
+ *
+ * A private or missing Thread stays under existing private-Thread visibility. A shared Thread that a
+ * resource Policy closes to a deployment administrator (when Workspace Policy itself is readable)
+ * yields `limited-admin` so the administrator can manage the schedule without reading Thread text.
+ */
+function classifierOfScheduleThreads(
+  tx: StorageReadTx,
+  workspaceId: string,
+  caller: StorageCaller
+): (threadId: string | null, responsibleUserId: string) => ScheduleThreadAccess {
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const answers = new Map<string, ScheduleThreadAccess>();
+  return (threadId, responsibleUserId) => {
+    if (caller.kind === 'core') return { visibility: 'open', isShared: true };
+    const key = JSON.stringify([threadId, responsibleUserId]);
+    let answer = answers.get(key);
+    if (answer === undefined) {
+      const existing =
+        threadId === null ? null : (readThreadRow(tx, owner, threadId)?.thread ?? null);
+      if (!existing || existing.visibility === 'private') {
+        const thread = existing ?? {
+          id: threadId ?? '',
+          owner,
+          visibility: 'private',
+          privateOwnerUserId: responsibleUserId,
+        };
+        answer = {
+          visibility: mayReadThreadRecord(thread, caller) ? 'open' : 'denied',
+          isShared: false,
+        };
+      } else if (caller.closed?.workspaceIds.includes(workspaceId)) {
+        answer = { visibility: 'denied', isShared: true };
+      } else if (mayReadThreadRecord(existing, caller)) {
+        answer = { visibility: 'open', isShared: true };
+      } else if (caller.isDeploymentAdministrator) {
+        answer = { visibility: 'limited-admin', isShared: true };
+      } else {
+        answer = { visibility: 'denied', isShared: true };
+      }
+      answers.set(key, answer);
+    }
+    return answer;
+  };
+}
+
+/** Whether the Thread of one schedule or run, named by its id and the responsible person, is readable. */
+type MayReadScheduleThread = (threadId: string | null, responsibleUserId: string) => boolean;
+
+/**
+ * Says for each Thread whether a caller may read the schedules and runs that belong to it.
+ *
+ * A Thread without a record counts as a private Thread of the person responsible for the schedule, so
+ * that person and an administrator can still end the schedule.
+ */
+function readerOfScheduleThreads(
+  tx: StorageReadTx,
+  workspaceId: string,
+  caller: StorageCaller
+): MayReadScheduleThread {
+  const classify = classifierOfScheduleThreads(tx, workspaceId, caller);
+  return (threadId, responsibleUserId) =>
+    classify(threadId, responsibleUserId).visibility === 'open';
+}
+
+/** The answer for a schedule of an unreadable Thread. Admission gives it for an unknown schedule too. */
+function unknownSchedule(): StorageOperationRefusalError {
+  return new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+    owner: 'Execution',
+    check: 'schedule-thread',
+    stage: 'execute',
+  });
+}
+
+/** Reads one schedule. An unreadable one is refused before its record is decoded, also a damaged one. */
+function readScheduleRow(
+  tx: StorageReadTx,
+  workspaceId: string,
+  id: string,
+  mayRead: MayReadScheduleThread
+): Schedule | null {
+  const row = tx.get<ScheduleRow>(
+    `${SELECT_SCHEDULE} WHERE id = ? AND workspace_id = ?`,
     id,
     workspaceId
   );
   if (!row) return null;
+  if (!mayRead(row.threadId, row.responsibleUserId)) throw unknownSchedule();
   return readRetainedV1(row, () => readRecurringSchedule(row.record_json));
 }
 
@@ -780,7 +947,7 @@ function buildSnapshotFromSchedule(
 ): RecurringOccurrence['snapshot'] {
   return {
     threadId: overrides?.threadId ?? schedule.threadId,
-    actor: schedule.actor,
+    actor: activeScheduleActor(schedule),
     prompt: overrides?.prompt ?? schedule.prompt,
     ...(schedule.agentId !== undefined ? { agentId: schedule.agentId } : {}),
     ...(schedule.profileId !== undefined ? { profileId: schedule.profileId } : {}),
@@ -792,12 +959,13 @@ function buildSnapshotFromSchedule(
 function defineScheduleInTx(
   tx: StorageWriteTx,
   payload: DefineSchedulePayload,
-  grant: UserStorageCaller
-): Schedule | null {
+  grant: AuthorizedScheduleWriter
+): VisibleSchedule | null {
   const { workspaceId, timestamp, mutation, authentication } = payload;
   const actingUserId = grant.userId;
   const auditActor = { kind: 'user', id: actingUserId } as const;
   const auditNow = Number.isFinite(Date.parse(timestamp)) ? new Date(timestamp) : undefined;
+  const owner = { kind: 'workspace' as const, workspaceId };
 
   if (mutation.action === 'create') {
     const input = CreateAutomationRequestSchema.strict().parse(mutation.input);
@@ -848,11 +1016,33 @@ function defineScheduleInTx(
         ...(auditNow ? { now: auditNow } : {}),
       })
     );
-    return schedule;
+    return projectScheduleForCaller(schedule, 'open');
   }
 
-  const existing = readScheduleRow(tx, workspaceId, mutation.id);
-  if (!existing || existing.status === 'deleted') {
+  const row = tx.get<ScheduleRow>(
+    `${SELECT_SCHEDULE} WHERE id = ? AND workspace_id = ?`,
+    mutation.id,
+    workspaceId
+  );
+  if (!row) {
+    throw new StorageOperationRefusalError('automation_not_found', {
+      owner: 'Execution',
+      check: 'schedule-present',
+      stage: 'execute',
+    });
+  }
+  const classify = classifierOfScheduleThreads(tx, workspaceId, grant);
+  const access = classify(row.threadId, row.responsibleUserId);
+  const canAuthorDeleteClosed =
+    mutation.action === 'delete' && row.responsibleUserId === actingUserId;
+  if (
+    (!access.isShared && !grant.isActiveMember) ||
+    (access.visibility === 'denied' && !canAuthorDeleteClosed)
+  ) {
+    throw unknownSchedule();
+  }
+  const existing = readRetainedV1(row, () => readRecurringSchedule(row.record_json));
+  if (existing.status === 'deleted') {
     throw new StorageOperationRefusalError('automation_not_found', {
       owner: 'Execution',
       check: 'schedule-present',
@@ -860,7 +1050,17 @@ function defineScheduleInTx(
     });
   }
 
+  const isAuthor = actingUserId === existing.responsibleUserId;
+  const isAdmin = grant.isDeploymentAdministrator;
+
   if (mutation.action === 'delete') {
+    if (!isAuthor && !isAdmin) {
+      throw new StorageOperationRefusalError('forbidden', {
+        owner: 'Execution',
+        check: 'delete-author-or-admin',
+        stage: 'execute',
+      });
+    }
     const deleted: Schedule = {
       ...existing,
       status: 'deleted',
@@ -888,28 +1088,41 @@ function defineScheduleInTx(
         ...(auditNow ? { now: auditNow } : {}),
       })
     );
-    return deleted;
+    return projectScheduleForCaller(
+      deleted,
+      access.visibility === 'limited-admin' ? 'limited-admin' : 'open'
+    );
   }
 
   const input = UpdateAutomationRequestSchema.strict().parse(mutation.input);
-  const hasContentEdit =
+  const timingEdited = input.intervalSeconds !== undefined || input.monthlyUtc !== undefined;
+  const detailsEdited =
     input.name !== undefined ||
     input.threadId !== undefined ||
-    input.intervalSeconds !== undefined ||
-    input.monthlyUtc !== undefined ||
     input.prompt !== undefined ||
     input.agentId !== undefined ||
     input.profileId !== undefined ||
-    input.modelId !== undefined ||
-    input.scheduledAt !== undefined;
-  const isPurePause = input.status === 'paused' && !hasContentEdit;
-  if (!isPurePause && actingUserId !== existing.responsibleUserId) {
+    input.modelId !== undefined;
+  const starts = input.status === 'active';
+  const edited = timingEdited || detailsEdited || (!starts && input.scheduledAt !== undefined);
+  const isPurePause = input.status === 'paused' && !edited;
+
+  if (access.visibility === 'limited-admin') {
+    if (starts || detailsEdited || input.scheduledAt !== undefined) {
+      throw new StorageOperationRefusalError('automation_limited_thread_forbidden', {
+        owner: 'Execution',
+        check: 'limited-thread-edit',
+        stage: 'execute',
+      });
+    }
+  } else if (!isPurePause && !isAuthor && !(access.isShared && isAdmin)) {
     throw new StorageOperationRefusalError('forbidden', {
       owner: 'Execution',
-      check: 'responsible-user-only',
+      check: 'author-or-admin-only',
       stage: 'execute',
     });
   }
+
   if (input.expectedRevision !== existing.revision) {
     throw new StorageOperationRefusalError('automation_conflict', {
       owner: 'Execution',
@@ -918,9 +1131,25 @@ function defineScheduleInTx(
     });
   }
 
+  // Only the current starter, or the author of a paused schedule, may edit and start together.
+  const separateStart =
+    edited && (existing.authorization?.userId ?? existing.responsibleUserId) !== actingUserId;
+  if (separateStart && starts) {
+    throw new StorageOperationRefusalError(
+      existing.authorization ? 'automation_running_for_other_person' : 'automation_conflict',
+      {
+        owner: 'Execution',
+        check: 'active-starter-pause-required',
+        stage: 'execute',
+      }
+    );
+  }
+
   const nextRevision = existing.revision + 1;
-  const nextStatus = input.status ?? existing.status;
-  const timingEdited = input.intervalSeconds !== undefined || input.monthlyUtc !== undefined;
+  const nextStatus =
+    separateStart || access.visibility === 'limited-admin'
+      ? 'paused'
+      : (input.status ?? existing.status);
   const nextInterval = timingEdited ? input.intervalSeconds : existing.intervalSeconds;
   const nextMonthly = timingEdited ? input.monthlyUtc : existing.monthlyUtc;
 
@@ -928,6 +1157,7 @@ function defineScheduleInTx(
   const nextProfileId =
     input.profileId === null ? undefined : (input.profileId ?? existing.profileId);
   const nextModelId = input.modelId === null ? undefined : (input.modelId ?? existing.modelId);
+  const nextThreadId = input.threadId ?? existing.threadId;
 
   let nextScheduledAt: string | null = existing.nextScheduledAt;
   let authorization = existing.authorization;
@@ -936,7 +1166,43 @@ function defineScheduleInTx(
     nextScheduledAt = null;
     authorization = null;
   } else {
-    authorization = { userId: actingUserId, revision: nextRevision };
+    if (!grant.isActiveMember) {
+      throw new StorageOperationRefusalError('automation_member_required_to_start', {
+        owner: 'Execution',
+        check: 'member-required-to-start',
+        stage: 'execute',
+      });
+    }
+    const existingTargetThread = readThreadRow(tx, owner, nextThreadId)?.thread ?? null;
+    const targetThread = existingTargetThread ?? {
+      id: nextThreadId,
+      owner,
+      visibility: 'private',
+      privateOwnerUserId: existing.responsibleUserId,
+    };
+    const ordinaryCaller: UserStorageCaller = { ...grant, isDeploymentAdministrator: false };
+    if (!mayReadThreadRecord(targetThread, ordinaryCaller)) {
+      if (
+        existingTargetThread &&
+        existingTargetThread.visibility !== 'private' &&
+        grant.isDeploymentAdministrator
+      ) {
+        throw new StorageOperationRefusalError('automation_limited_thread_forbidden', {
+          owner: 'Execution',
+          check: 'limited-thread-start',
+          stage: 'execute',
+        });
+      }
+      throw new StorageOperationRefusalError('forbidden', {
+        owner: 'Execution',
+        check: 'ordinary-thread-start-required',
+        stage: 'execute',
+      });
+    }
+    authorization = {
+      userId: starts ? actingUserId : existing.authorization!.userId,
+      revision: nextRevision,
+    };
     if (input.scheduledAt !== undefined) {
       const scheduledMs = Date.parse(input.scheduledAt);
       if (
@@ -971,7 +1237,7 @@ function defineScheduleInTx(
     id: existing.id,
     workspaceId: existing.workspaceId,
     name: input.name ?? existing.name,
-    threadId: input.threadId ?? existing.threadId,
+    threadId: nextThreadId,
     ...(nextInterval !== undefined ? { intervalSeconds: nextInterval } : {}),
     ...(nextMonthly !== undefined ? { monthlyUtc: nextMonthly } : {}),
     prompt: input.prompt ?? existing.prompt,
@@ -1007,7 +1273,10 @@ function defineScheduleInTx(
       ...(auditNow ? { now: auditNow } : {}),
     })
   );
-  return updated;
+  return projectScheduleForCaller(
+    updated,
+    access.visibility === 'limited-admin' ? 'limited-admin' : 'open'
+  );
 }
 
 const SCAN_PAGE_LIMIT = 64;
@@ -1294,7 +1563,7 @@ function recordEventOccurrenceInTx(
     });
   }
 
-  const schedule = readScheduleRow(tx, payload.workspaceId, payload.scheduleId);
+  const schedule = readScheduleRow(tx, payload.workspaceId, payload.scheduleId, () => true);
   if (!schedule || schedule.status !== 'active' || !schedule.authorization) {
     throw new StorageOperationRefusalError('automation_not_found', {
       owner: 'Execution',
@@ -1305,7 +1574,7 @@ function recordEventOccurrenceInTx(
   if (
     schedule.revision !== poll.definitionRevision ||
     schedule.authorization.userId !== poll.initiatedBy ||
-    !isDeepStrictEqual(schedule.actor, poll.snapshot.actor)
+    !isDeepStrictEqual(activeScheduleActor(schedule), poll.snapshot.actor)
   ) {
     throw new StorageOperationRefusalError('automation_conflict', {
       owner: 'Execution',
@@ -1489,16 +1758,22 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
     bindSubject: (p: WorkspaceScopedPayload) => `workspace:${p.workspaceId}`,
     authorize: (ctx, p: WorkspaceScopedPayload) =>
       authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
-    validateOutput: (value: unknown): Schedule[] => value as Schedule[],
-    handler: (ctx, p: WorkspaceScopedPayload): Schedule[] => {
-      const rows = ctx.tx.all<{ readonly schemaVersion: number; readonly record_json: string }>(
-        `SELECT schema_version AS schemaVersion, record_json
-         FROM recurring_schedules
-         WHERE workspace_id = ? AND status != 'deleted'
-         ORDER BY id`,
+    validateOutput: (value: unknown): VisibleSchedule[] => value as VisibleSchedule[],
+    handler: (ctx, p: WorkspaceScopedPayload): VisibleSchedule[] => {
+      const rows = ctx.tx.all<ScheduleRow>(
+        `${SELECT_SCHEDULE} WHERE workspace_id = ? AND status != 'deleted' ORDER BY id`,
         p.workspaceId
       );
-      return rows.map((row) => readRetainedV1(row, () => readRecurringSchedule(row.record_json)));
+      const classify = classifierOfScheduleThreads(ctx.tx, p.workspaceId, p.caller);
+      // A damaged record fails only the list of a person who may see it.
+      const visible: VisibleSchedule[] = [];
+      for (const row of rows) {
+        const access = classify(row.threadId, row.responsibleUserId);
+        if (access.visibility === 'denied') continue;
+        const schedule = readRetainedV1(row, () => readRecurringSchedule(row.record_json));
+        visible.push(projectScheduleForCaller(schedule, access.visibility));
+      }
+      return visible;
     },
   },
 
@@ -1517,9 +1792,23 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
     bindSubject: (p: GetSchedulePayload) => `workspace:${p.workspaceId}`,
     authorize: (ctx, p: GetSchedulePayload) =>
       authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
-    validateOutput: (value: unknown): Schedule | null => value as Schedule | null,
-    handler: (ctx, p: GetSchedulePayload): Schedule | null =>
-      readScheduleRow(ctx.tx, p.workspaceId, p.id),
+    validateOutput: (value: unknown): VisibleSchedule | null => value as VisibleSchedule | null,
+    handler: (ctx, p: GetSchedulePayload): VisibleSchedule | null => {
+      const row = ctx.tx.get<ScheduleRow>(
+        `${SELECT_SCHEDULE} WHERE id = ? AND workspace_id = ?`,
+        p.id,
+        p.workspaceId
+      );
+      if (!row) return null;
+      const access = classifierOfScheduleThreads(
+        ctx.tx,
+        p.workspaceId,
+        p.caller
+      )(row.threadId, row.responsibleUserId);
+      if (access.visibility === 'denied') throw unknownSchedule();
+      const schedule = readRetainedV1(row, () => readRecurringSchedule(row.record_json));
+      return projectScheduleForCaller(schedule, access.visibility);
+    },
   },
 
   wake: {
@@ -1573,12 +1862,20 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
           stage: 'validate',
         });
       }
+      const { before } = raw;
+      if (before !== undefined && (typeof before !== 'number' || !Number.isSafeInteger(before))) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'history-before',
+          stage: 'validate',
+        });
+      }
       return {
         workspaceId,
         caller,
         id: assertNonEmptyString(raw.id, 'id'),
         limit,
-        ...(typeof raw.before === 'string' && raw.before.length > 0 ? { before: raw.before } : {}),
+        ...(before === undefined ? {} : { before }),
       };
     },
     bindSubject: (p: HistoryPayload) => `workspace:${p.workspaceId}`,
@@ -1591,7 +1888,8 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
       ctx,
       p: HistoryPayload
     ): { readonly items: AutomationHistoryEntry[]; readonly nextBefore: string | null } => {
-      const schedule = readScheduleRow(ctx.tx, p.workspaceId, p.id);
+      const mayRead = readerOfScheduleThreads(ctx.tx, p.workspaceId, p.caller);
+      const schedule = readScheduleRow(ctx.tx, p.workspaceId, p.id, mayRead);
       if (!schedule) {
         throw new StorageOperationRefusalError('automation_not_found', {
           owner: 'Execution',
@@ -1599,57 +1897,37 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
           stage: 'execute',
         });
       }
-      let beforeAt: number | null = null;
-      let beforeId: string | null = null;
-      if (p.before) {
-        const sep = p.before.indexOf(':');
-        if (sep > 0) {
-          const parsedAt = Number(p.before.slice(0, sep));
-          if (Number.isSafeInteger(parsedAt)) {
-            beforeAt = parsedAt;
-            beforeId = p.before.slice(sep + 1);
+      // A schedule can move to another Thread. Each entry stays with the Thread that it was for.
+      const page: HistoryRow[] = [];
+      let nextBefore: string | null = null;
+      let position = { at: p.before ?? Number.MAX_SAFE_INTEGER, id: '' };
+      for (;;) {
+        const rows = ctx.tx.all<HistoryRow>(
+          `SELECT id, kind, scheduled_at, schema_version AS schemaVersion, record_json,
+             CASE WHEN json_valid(record_json)
+               THEN json_extract(record_json, '$.snapshot.threadId') END AS threadId
+           FROM recurring_occurrences
+           WHERE schedule_id = ? AND (scheduled_at, id) < (?, ?)
+           ORDER BY scheduled_at DESC, id DESC
+           LIMIT ${HISTORY_STEP}`,
+          p.id,
+          position.at,
+          position.id
+        );
+        for (const row of rows) {
+          if (!mayRead(row.threadId, schedule.responsibleUserId)) continue;
+          const tail = page.at(-1);
+          // The next page starts before an instant, so entries of one instant stay on one page.
+          if (tail && page.length >= p.limit && tail.scheduled_at !== row.scheduled_at) {
+            nextBefore = new Date(tail.scheduled_at).toISOString();
+            break;
           }
+          page.push(row);
         }
+        const last = rows.at(-1);
+        if (nextBefore || !last || rows.length < HISTORY_STEP) break;
+        position = { at: last.scheduled_at, id: last.id };
       }
-      const rows =
-        beforeAt !== null && beforeId !== null
-          ? ctx.tx.all<{
-              readonly id: string;
-              readonly kind: string;
-              readonly scheduled_at: number;
-              readonly schemaVersion: number;
-              readonly record_json: string;
-            }>(
-              `SELECT id, kind, scheduled_at, schema_version AS schemaVersion, record_json
-               FROM recurring_occurrences
-               WHERE schedule_id = ?
-                 AND (scheduled_at < ? OR (scheduled_at = ? AND id < ?))
-               ORDER BY scheduled_at DESC, id DESC
-               LIMIT ?`,
-              p.id,
-              beforeAt,
-              beforeAt,
-              beforeId,
-              p.limit + 1
-            )
-          : ctx.tx.all<{
-              readonly id: string;
-              readonly kind: string;
-              readonly scheduled_at: number;
-              readonly schemaVersion: number;
-              readonly record_json: string;
-            }>(
-              `SELECT id, kind, scheduled_at, schema_version AS schemaVersion, record_json
-               FROM recurring_occurrences
-               WHERE schedule_id = ?
-               ORDER BY scheduled_at DESC, id DESC
-               LIMIT ?`,
-              p.id,
-              p.limit + 1
-            );
-
-      const hasMore = rows.length > p.limit;
-      const page = hasMore ? rows.slice(0, p.limit) : rows;
       const items: AutomationHistoryEntry[] = page.map((row) => {
         if (row.kind === 'range') {
           const record = readRetainedV1(row, () =>
@@ -1673,11 +1951,7 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
           decision: evaluated.decision,
         };
       });
-      const tail = page[page.length - 1];
-      return {
-        items,
-        nextBefore: hasMore && tail ? `${tail.scheduled_at}:${tail.id}` : null,
-      };
+      return { items, nextBefore };
     },
   },
 
@@ -1764,35 +2038,67 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
         }
         authentication = authObj as AuditEvent['authentication'];
       }
+      let credential: Actor | undefined;
+      if (raw.credential !== undefined) {
+        const parsed = ControlCoreSharingActorSchema.safeParse(raw.credential);
+        if (!parsed.success || caller.kind !== 'user' || parsed.data.userId !== caller.userId) {
+          throw new StorageOperationRefusalError('invalid_request', {
+            owner: 'Execution',
+            check: 'credential-caller',
+            stage: 'validate',
+          });
+        }
+        credential = presentControlFacts(parsed.data);
+      }
       return {
         workspaceId,
         caller,
         timestamp: assertNonEmptyString(raw.timestamp, 'timestamp'),
         mutation,
         ...(authentication ? { authentication } : {}),
+        ...(credential ? { credential } : {}),
       };
     },
     bindSubject: (p: DefineSchedulePayload) => `workspace:${p.workspaceId}`,
-    authorize: (ctx, p: DefineSchedulePayload): StorageAuthorityDecision<UserStorageCaller> => {
+    authorize: (
+      ctx,
+      p: DefineSchedulePayload
+    ): StorageAuthorityDecision<AuthorizedScheduleWriter> => {
       if (p.caller.kind !== 'user') {
         return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
       }
       if (!isCanonicalUserActiveInTx(ctx.coreTx!, p.caller.userId)) {
         return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
       }
-      if (readActiveMemberRevision(ctx.tx, p.workspaceId, p.caller.userId) === null) {
+      const now = new Date();
+      if (
+        (p.credential && !isCredentialUsableInTx(ctx.coreTx!, p.credential, now)) ||
+        (p.caller.isDeploymentAdministrator &&
+          (!p.credential || !isCurrentDeploymentAdministratorInTx(ctx.coreTx!, p.credential, now)))
+      ) {
         return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
       }
-      return { allowed: true, grant: p.caller };
+      const isActiveMember =
+        readActiveMemberRevision(ctx.tx, p.workspaceId, p.caller.userId) !== null;
+      if (
+        !isActiveMember &&
+        !(p.caller.isDeploymentAdministrator && p.mutation.action !== 'create')
+      ) {
+        return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true, grant: { ...p.caller, isActiveMember } };
     },
-    validateOutput: (value: unknown): Schedule | null => value as Schedule | null,
+    validateOutput: (value: unknown): VisibleSchedule | null => value as VisibleSchedule | null,
     answer: {
       requested: (_ctx, p: DefineSchedulePayload) => p.mutation.id,
-      key: (schedule: Schedule | null) => schedule?.id ?? null,
+      key: (schedule: VisibleSchedule | null) => schedule?.id ?? null,
     },
     receipt: { mode: 'none' },
-    handler: (ctx, p: DefineSchedulePayload, grant: UserStorageCaller): Schedule | null =>
-      defineScheduleInTx(ctx.tx, p, grant),
+    handler: (
+      ctx,
+      p: DefineSchedulePayload,
+      grant: AuthorizedScheduleWriter
+    ): VisibleSchedule | null => defineScheduleInTx(ctx.tx, p, grant),
   },
 
   scan: {

@@ -100,6 +100,7 @@ it('Internal Role Tool Identity And Admission: the Coordinator prompt names Tool
   await expect.poll(() => provider.requests.length, patient).toBe(1);
   expectPromptToolAgreement(provider.requests[0]!, [
     'goal.plan.propose',
+    'agent.list',
     'goal.task.dispatch',
     'goal.completion.accept',
     'knowledge.ask',

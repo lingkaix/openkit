@@ -205,3 +205,51 @@ test('reviews a structured Knowledge page from the phone sections bar', async ({
   );
   expect(page.viewportSize()).toEqual({ width: 360, height: 800 });
 });
+
+test('keeps the Knowledge page row with the Mask button within a 390px phone viewport', async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 390, height: 800 });
+  stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+  await page.goto(stack.webUrl);
+  await expect(page.getByRole('main', { name: 'Workspace' })).toBeVisible();
+
+  const sections = page.getByRole('navigation', { name: 'Sections', exact: true });
+  await sections.getByRole('button', { name: 'Knowledge', exact: true }).click();
+  await expect(page).toHaveURL(/\/knowledge$/);
+
+  const phoneTitle = 'Phone mask layout page';
+  const phoneBody = 'Verifies all row controls fit inside 390px width.';
+
+  await page.getByRole('button', { name: 'Add knowledge', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Title', exact: true }).fill(phoneTitle);
+  await page.getByRole('textbox', { name: 'Content', exact: true }).fill(phoneBody);
+  const created = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === '/api/app/operations/knowledge.notebook.create' &&
+      response.request().method() === 'POST'
+  );
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  expect((await created).status()).toBe(200);
+
+  const maskButton = page.getByRole('button', { name: `Mask ${phoneTitle}`, exact: true });
+  await expect(maskButton).toBeVisible();
+
+  const horizontalOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth
+  );
+  expect(horizontalOverflow).toBeLessThanOrEqual(0);
+
+  for (const label of [
+    `Edit ${phoneTitle}`,
+    `Remove ${phoneTitle}`,
+    `Details for ${phoneTitle}`,
+    `Mask ${phoneTitle}`,
+  ]) {
+    const box = await page.getByRole('button', { name: label, exact: true }).boundingBox();
+    expect(box, `Expected bounding box for ${label}`).not.toBeNull();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(390);
+  }
+});

@@ -6,12 +6,18 @@ import {
   type GatewayConfig,
   type GatewayLogicalModel,
   type GatewayRoutingStrategy,
+  type GatewayShippedTierId,
   isGatewayConcreteRouteMember,
   isGatewayLogicalRouteMember,
+  isGatewayShippedTierId,
   resolveProviderSubscriptionFamily,
 } from '@openkit/config-schema';
 import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '@openkit/protocol';
 import type { ProviderProfile } from '../config/providers-loader.js';
+import {
+  modelOutputReserveTokens,
+  UNSTATED_MODEL_OUTPUT_TOKENS,
+} from '../context/model-request-admission.js';
 import { type LocalBackendId, probeLocalSupply } from '../local-ai/supply.js';
 import {
   gatewayCapabilitiesForProfile,
@@ -20,6 +26,7 @@ import {
 } from '../providers/profile-capabilities.js';
 import type { ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
 import type { ProviderSubscriptionAccountManager } from './provider-subscription-accounts.js';
+import { expandShippedTierRoutes, type ShippedTierExpansion } from './shipped-tier-expansion.js';
 
 interface ModelsDevModel {
   readonly family?: string;
@@ -172,6 +179,12 @@ export interface ResolvedLogicalModel {
   readonly reasoningEffortLevels?: readonly ReasoningEffort[];
   /** Direct ordered route members of this layer (concrete targets or nested logical references). */
   readonly routes: readonly ResolvedLogicalModelRoute[];
+  /** Present when this logical model uses `routes: "shipped"`, holding read-time tier metadata. */
+  readonly shipped?: {
+    readonly tierId: GatewayShippedTierId;
+    readonly lookedForProviders: readonly string[];
+    readonly emptyReason?: string | undefined;
+  };
 }
 
 /** Returns true when a resolved logical model has at least one selectable available concrete leaf. */
@@ -214,6 +227,72 @@ export function hasSelectableAvailableLeaf(
   return false;
 }
 
+/**
+ * Collects deduplicated human-readable empty shipped-tier explanations reachable from one
+ * resolved logical model (directly or transitively behind a nested logical model member).
+ */
+export function collectEmptyShippedReasons(
+  model: ResolvedLogicalModel,
+  isLogicalModelAllowed?: (logicalModelId: string) => boolean,
+  visiting: ReadonlySet<string> = new Set()
+): string[] {
+  if (visiting.has(model.id)) return [];
+  if (isLogicalModelAllowed && !isLogicalModelAllowed(model.id)) return [];
+  const nextVisiting = new Set(visiting);
+  nextVisiting.add(model.id);
+
+  const reasons: string[] = [];
+  const seen = new Set<string>();
+  const push = (reason: string | undefined) => {
+    if (reason && reason.length > 0 && !seen.has(reason)) {
+      seen.add(reason);
+      reasons.push(reason);
+    }
+  };
+  push(model.shipped?.emptyReason);
+
+  const candidates =
+    model.routing.strategy === 'manual'
+      ? (() => {
+          const picked =
+            model.routing.pick !== undefined
+              ? model.routes.find((route) => route.id === model.routing.pick)
+              : model.routes[0];
+          return picked ? [picked] : [];
+        })()
+      : model.routes;
+
+  for (const member of candidates) {
+    if (isResolvedLogicalModelNestedRoute(member)) {
+      for (const reason of collectEmptyShippedReasons(
+        member.target,
+        isLogicalModelAllowed,
+        nextVisiting
+      )) {
+        push(reason);
+      }
+    }
+  }
+  return reasons;
+}
+
+/**
+ * Checks whether a logical model's compaction threshold fits inside a leaf's context limits,
+ * sharing the single output-reserve rule owned by `modelOutputReserveTokens`.
+ */
+function fitsContextManagement(
+  limit: {
+    readonly context?: number | null | undefined;
+    readonly output?: number | null | undefined;
+  },
+  compactThreshold: number
+): boolean {
+  const contextLimit = limit.context ?? null;
+  if (contextLimit === null) return true;
+  const reserve = modelOutputReserveTokens(contextLimit, limit.output) ?? 0;
+  return compactThreshold + reserve <= contextLimit;
+}
+
 /** Resolves retained logical IDs, authored contracts, ordered supply and the available-member effort intersection. */
 export function resolveLogicalModelCatalog(
   config: GatewayConfig,
@@ -242,7 +321,14 @@ export function resolveHarnessLogicalModelCatalog(
   providers: ProviderRegistry,
   logicalModelIds: 'all' | readonly string[]
 ): ResolvedLogicalModel[] {
-  return resolveLogicalModelCatalogForConnection('harness', config, providers, logicalModelIds);
+  return resolveLogicalModelCatalogForConnection(
+    'harness',
+    config,
+    providers,
+    logicalModelIds,
+    undefined,
+    undefined
+  );
 }
 
 interface LeafContract {
@@ -259,18 +345,37 @@ interface LeafContract {
 function collectReachableConcreteLeaves(
   logicalModel: GatewayLogicalModel,
   byId: ReadonlyMap<string, GatewayLogicalModel>,
+  expandShipped: (
+    tierId: GatewayShippedTierId,
+    compactThreshold: number | undefined
+  ) => ShippedTierExpansion,
   visiting: ReadonlySet<string> = new Set()
-): { id: string; providerProfileId: string; providerModel: string }[] {
+): { id: string; providerProfileId: string; providerModel: string; fromShipped: boolean }[] {
   if (visiting.has(logicalModel.id)) {
     throw new Error(`Cyclic logical model reference: ${logicalModel.id}.`);
   }
   const nextVisiting = new Set(visiting);
   nextVisiting.add(logicalModel.id);
 
-  const leaves: { id: string; providerProfileId: string; providerModel: string }[] = [];
+  if (logicalModel.routes === 'shipped') {
+    if (!isGatewayShippedTierId(logicalModel.id)) {
+      throw new Error(`Shipped routes are not permitted for logical model: ${logicalModel.id}.`);
+    }
+    return expandShipped(
+      logicalModel.id,
+      logicalModel.contextManagement?.[0]?.compactThreshold
+    ).members.map((member) => ({ ...member, fromShipped: true }));
+  }
+
+  const leaves: {
+    id: string;
+    providerProfileId: string;
+    providerModel: string;
+    fromShipped: boolean;
+  }[] = [];
   for (const member of logicalModel.routes) {
     if (isGatewayConcreteRouteMember(member)) {
-      leaves.push(member);
+      leaves.push({ ...member, fromShipped: false });
       continue;
     }
     const target = byId.get(member.logicalModelId);
@@ -279,7 +384,7 @@ function collectReachableConcreteLeaves(
         `Logical model ${logicalModel.id} references missing logical model: ${member.logicalModelId}.`
       );
     }
-    leaves.push(...collectReachableConcreteLeaves(target, byId, nextVisiting));
+    leaves.push(...collectReachableConcreteLeaves(target, byId, expandShipped, nextVisiting));
   }
   return leaves;
 }
@@ -322,6 +427,42 @@ function resolveLogicalModelCatalogForConnection(
     byId.set(logicalModel.id, logicalModel);
   }
 
+  const shippedCache = new Map<string, ShippedTierExpansion>();
+  const expandShipped = (
+    tierId: GatewayShippedTierId,
+    compactThreshold: number | undefined
+  ): ShippedTierExpansion => {
+    const cacheKey = `${tierId}:${compactThreshold ?? 'none'}`;
+    const cached = shippedCache.get(cacheKey);
+    if (cached) return cached;
+    const expanded = expandShippedTierRoutes({
+      tierId,
+      providers,
+      requireSubscriptionAccountSlot: mode !== 'harness',
+      isProfileConnected: (profile) =>
+        mode === 'harness'
+          ? profile.kind === 'oauth' && resolveSubscriptionFamily(profile) === 'openai-codex'
+          : credentialUnavailableReason(
+              profile,
+              subscriptionAccounts,
+              providerCredentialConfigured
+            ) === null,
+      isModelDispatchable: (profile, providerModel) =>
+        hasKnownContext(resolveEffectiveModelMetadata(profile, providerModel)),
+      ...(compactThreshold === undefined
+        ? {}
+        : {
+            doesModelFit: (profile, providerModel) =>
+              fitsContextManagement(
+                resolveEffectiveModelMetadata(profile, providerModel).limit ?? {},
+                compactThreshold
+              ),
+          }),
+    });
+    shippedCache.set(cacheKey, expanded);
+    return expanded;
+  };
+
   const resolvedCache = new Map<string, ResolvedLogicalModel>();
 
   const resolveOne = (
@@ -336,9 +477,14 @@ function resolveLogicalModelCatalogForConnection(
     const nextVisiting = new Set(visiting);
     nextVisiting.add(logicalModel.id);
 
-    const leaves = collectReachableConcreteLeaves(logicalModel, byId);
+    const leaves = collectReachableConcreteLeaves(logicalModel, byId, expandShipped);
     if (mode === 'harness') {
       if (leaves.length === 0) {
+        if (logicalModel.routes === 'shipped') {
+          throw new Error(
+            `Shipped logical model ${logicalModel.id} has no OpenAI Codex profile that matches its shipped tier.`
+          );
+        }
         throw new Error(`Logical model has no admitted Codex native mapping: ${logicalModel.id}.`);
       }
       const nativeIds = new Set<string>();
@@ -374,20 +520,20 @@ function resolveLogicalModelCatalogForConnection(
       if (!profile || !profile.models.includes(leaf.providerModel)) continue;
       const effective = resolveEffectiveModelMetadata(profile, leaf.providerModel);
       if (!hasKnownContext(effective)) continue;
-      knownContracts.push(modelContract(profile, leaf.providerModel));
-    }
-
-    for (const contract of knownContracts) {
-      if (contract.contextLimit === null) continue;
+      const contract = modelContract(profile, leaf.providerModel);
       if (
-        contextManagement.compactThreshold > contract.contextLimit ||
-        (contract.outputLimit !== null &&
-          contextManagement.compactThreshold + contract.outputLimit > contract.contextLimit)
+        !fitsContextManagement(
+          { context: contract.contextLimit, output: contract.outputLimit },
+          contextManagement.compactThreshold
+        )
       ) {
+        // Computed shipped candidates that cannot fit a compaction policy never take down other members or models.
+        if (leaf.fromShipped) continue;
         throw new Error(
           `Logical model context management exceeds a route limit: ${logicalModel.id}.`
         );
       }
+      knownContracts.push(contract);
     }
 
     const families = knownContracts.map((contract) => contract.modelFamilyId);
@@ -396,9 +542,10 @@ function resolveLogicalModelCatalogForConnection(
       knownContracts.every((contract) => contract.inputModalities !== undefined)
         ? intersectCapabilities(knownContracts.map((contract) => contract.inputModalities!))
         : undefined;
+    const limits = combineMemberLimits(knownContracts, contextManagement.compactThreshold);
     const modelParameters = AgentEnvironmentLlmModelParametersSchema.safeParse({
-      contextWindow: minimumKnownLimit(knownContracts.map((contract) => contract.contextLimit)),
-      maxOutputTokens: minimumKnownLimit(knownContracts.map((contract) => contract.outputLimit)),
+      contextWindow: limits.context,
+      maxOutputTokens: limits.output,
       inputModalities,
       reasoning:
         knownContracts.length > 0 &&
@@ -408,68 +555,99 @@ function resolveLogicalModelCatalogForConnection(
       throw new Error(`Logical model has incomplete Codex native metadata: ${logicalModel.id}.`);
     }
 
-    const routes: ResolvedLogicalModelRoute[] = logicalModel.routes.map((member) => {
-      if (isGatewayLogicalRouteMember(member)) {
-        const child = byId.get(member.logicalModelId);
-        if (!child) {
-          throw new Error(
-            `Logical model ${logicalModel.id} references missing logical model: ${member.logicalModelId}.`
-          );
-        }
-        const target = resolveOne(child, nextVisiting);
-        if (mode === 'harness') {
+    let shippedMeta: ResolvedLogicalModel['shipped'];
+    let routes: ResolvedLogicalModelRoute[];
+    if (logicalModel.routes === 'shipped') {
+      if (!isGatewayShippedTierId(logicalModel.id)) {
+        throw new Error(`Shipped routes are not permitted for logical model: ${logicalModel.id}.`);
+      }
+      const expanded = expandShipped(logicalModel.id, contextManagement.compactThreshold);
+      shippedMeta = {
+        tierId: expanded.tierId,
+        lookedForProviders: expanded.lookedForProviders,
+        ...(expanded.emptyReason === undefined ? {} : { emptyReason: expanded.emptyReason }),
+      };
+      routes = expanded.members.map((member) =>
+        mode === 'harness'
+          ? {
+              id: member.id,
+              providerProfileId: member.providerProfileId,
+              providerModel: member.providerModel,
+              available: false,
+              unavailableReason: 'harness_login_authority_pending',
+            }
+          : {
+              id: member.id,
+              providerProfileId: member.providerProfileId,
+              providerModel: member.providerModel,
+              available: true,
+              unavailableReason: null,
+            }
+      );
+    } else {
+      routes = logicalModel.routes.map((member) => {
+        if (isGatewayLogicalRouteMember(member)) {
+          const child = byId.get(member.logicalModelId);
+          if (!child) {
+            throw new Error(
+              `Logical model ${logicalModel.id} references missing logical model: ${member.logicalModelId}.`
+            );
+          }
+          const target = resolveOne(child, nextVisiting);
+          if (mode === 'harness') {
+            return {
+              id: member.id,
+              logicalModelId: member.logicalModelId,
+              target,
+              available: false,
+              unavailableReason: 'harness_login_authority_pending',
+            };
+          }
+          const available = hasSelectableAvailableLeaf(target);
           return {
             id: member.id,
             logicalModelId: member.logicalModelId,
             target,
+            available,
+            unavailableReason: available ? null : 'logical_model_unavailable',
+          };
+        }
+
+        if (mode === 'harness') {
+          return {
+            id: member.id,
+            providerProfileId: member.providerProfileId,
+            providerModel: member.providerModel,
             available: false,
             unavailableReason: 'harness_login_authority_pending',
           };
         }
-        const available = hasSelectableAvailableLeaf(target);
-        return {
-          id: member.id,
-          logicalModelId: member.logicalModelId,
-          target,
-          available,
-          unavailableReason: available ? null : 'logical_model_unavailable',
-        };
-      }
 
-      if (mode === 'harness') {
+        const profile = providers.get(member.providerProfileId);
+        const unavailableReason =
+          profile === null
+            ? 'provider_profile_absent'
+            : !profile.models.includes(member.providerModel)
+              ? 'provider_model_delisted'
+              : !isProviderProfileDispatchable(profile) ||
+                  !hasKnownContext(resolveEffectiveModelMetadata(profile, member.providerModel))
+                ? 'provider_not_dispatchable'
+                : afterLocalSupply(localSupplyReason(profile, member.providerModel), () =>
+                    credentialUnavailableReason(
+                      profile,
+                      subscriptionAccounts,
+                      providerCredentialConfigured
+                    )
+                  );
         return {
           id: member.id,
           providerProfileId: member.providerProfileId,
           providerModel: member.providerModel,
-          available: false,
-          unavailableReason: 'harness_login_authority_pending',
+          available: unavailableReason === null,
+          unavailableReason,
         };
-      }
-
-      const profile = providers.get(member.providerProfileId);
-      const unavailableReason =
-        profile === null
-          ? 'provider_profile_absent'
-          : !profile.models.includes(member.providerModel)
-            ? 'provider_model_delisted'
-            : !isProviderProfileDispatchable(profile) ||
-                !hasKnownContext(resolveEffectiveModelMetadata(profile, member.providerModel))
-              ? 'provider_not_dispatchable'
-              : afterLocalSupply(localSupplyReason(profile, member.providerModel), () =>
-                  credentialUnavailableReason(
-                    profile,
-                    subscriptionAccounts,
-                    providerCredentialConfigured
-                  )
-                );
-      return {
-        id: member.id,
-        providerProfileId: member.providerProfileId,
-        providerModel: member.providerModel,
-        available: unavailableReason === null,
-        unavailableReason,
-      };
-    });
+      });
+    }
 
     const routing: ResolvedLogicalModelRouting = {
       strategy: logicalModel.routing?.strategy ?? 'order',
@@ -482,8 +660,8 @@ function resolveLogicalModelCatalogForConnection(
       capabilities: intersectCapabilities(knownContracts.map((contract) => contract.capabilities)),
       contextManagement,
       contract: {
-        context: minimumKnownLimit(knownContracts.map((contract) => contract.contextLimit)) ?? null,
-        output: minimumKnownLimit(knownContracts.map((contract) => contract.outputLimit)) ?? null,
+        context: limits.context ?? null,
+        output: limits.output ?? null,
         inputModalities: inputModalities ?? null,
         reasoning:
           knownContracts.length > 0 &&
@@ -498,6 +676,7 @@ function resolveLogicalModelCatalogForConnection(
       ...(modelParameters.success ? { modelParameters: modelParameters.data } : {}),
       routing,
       routes,
+      ...(shippedMeta === undefined ? {} : { shipped: shippedMeta }),
     };
 
     const availableLeafContracts =
@@ -558,6 +737,48 @@ function resolveLogicalModelCatalogForConnection(
 export interface LogicalModelSupply {
   readonly logicalModel: ResolvedLogicalModel;
   readonly registry: ProviderRegistry;
+}
+
+/** Summarizes whether Gateway logical models have live supply and explains empty shipped tiers. */
+export function summarizeGatewayModelSupply(
+  snapshot: { gatewayConfig: GatewayConfig; providerRegistry: ProviderRegistry },
+  subscriptionAccounts?: Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>,
+  providerCredentialConfigured?: ProviderCredentialConfigured
+): { readonly available: boolean; readonly unavailableReason?: string | undefined } {
+  try {
+    const models = resolveLogicalModelCatalog(
+      snapshot.gatewayConfig,
+      snapshot.providerRegistry,
+      subscriptionAccounts,
+      providerCredentialConfigured
+    );
+    const available =
+      snapshot.gatewayConfig.enabled &&
+      models.some((model) =>
+        hasSelectableAvailableLeaf(
+          model,
+          undefined,
+          (route) =>
+            snapshot.providerRegistry.get(route.providerProfileId)?.readiness?.status !== 'degraded'
+        )
+      );
+    if (available || !snapshot.gatewayConfig.enabled) {
+      return { available };
+    }
+    const emptyShippedReasons = [
+      ...new Set(models.flatMap((model) => collectEmptyShippedReasons(model))),
+    ];
+    return {
+      available: false,
+      ...(emptyShippedReasons.length > 0
+        ? {
+            unavailableReason: `Gateway supply is unavailable: ${emptyShippedReasons.join(' ')}`,
+          }
+        : {}),
+    };
+  } catch {
+    return { available: false };
+  }
 }
 
 /** Resolves one logical model and retains the exact registry for every attempt. */
@@ -691,7 +912,12 @@ export function resolveEffectiveModelMetadata(
 
   const limit: { context?: number; output?: number } = {};
   assignLeaf(limit, 'context', pickLeaf(authored?.limit?.context, catalogModel?.limit?.context));
-  assignLeaf(limit, 'output', pickLeaf(authored?.limit?.output, catalogModel?.limit?.output));
+  // The catalog writes 0 where it knows no output limit; authored limits are positive.
+  assignLeaf(
+    limit,
+    'output',
+    pickLeaf(authored?.limit?.output, catalogModel?.limit?.output || undefined)
+  );
   if (limit.context !== undefined || limit.output !== undefined) {
     effective.limit = limit;
   }
@@ -965,6 +1191,7 @@ function transcriptionOnlyModelKeys(
 ): Set<string> {
   const chat = new Set<string>();
   for (const model of gateway?.logicalModels ?? []) {
+    if (!Array.isArray(model.routes)) continue;
     for (const route of model.routes) {
       if (!isGatewayConcreteRouteMember(route)) continue;
       chat.add(`${route.providerProfileId}\0${route.providerModel}`);
@@ -1098,6 +1325,55 @@ function credentialUnavailableReason(
   return accounts
     ? accounts.gatewayUnavailableReason({ subscriptionProviderId: family, accountSlotId: slot })
     : null;
+}
+
+/**
+ * Derives the one context and output contract that every member can serve.
+ *
+ * A single member keeps its own limits. Of several, context is the smallest one. A member whose output
+ * limit reaches its own context window shares that window between input and output, so its limit says
+ * nothing about a separate answer size. When every member shares its window and
+ * reserves the same, the contract shares its window too. Otherwise output is the smallest separate limit,
+ * or the adapter's default when no such limit is stated.
+ * It yields only when it would take the input room of the member with the smallest window: input keeps the
+ * compaction threshold and three quarters of that window, but no more than every member keeps alone.
+ */
+function combineMemberLimits(
+  members: readonly Pick<LeafContract, 'contextLimit' | 'outputLimit'>[],
+  compactThreshold: number
+): { readonly context: number | undefined; readonly output: number | undefined } {
+  const context = minimumKnownLimit(members.map((member) => member.contextLimit));
+  const output = minimumKnownLimit(members.map((member) => member.outputLimit));
+  if (context === undefined || members.length === 1) return { context, output };
+  const separate = members.filter(
+    ({ contextLimit, outputLimit }) =>
+      contextLimit === null || outputLimit === null || outputLimit < contextLimit
+  );
+  const sharedReserve = modelOutputReserveTokens(context, context) ?? 0;
+  // A larger shared window can reserve more than a small one has; then the contract needs a number too.
+  if (
+    separate.length === 0 &&
+    members.every(
+      ({ contextLimit }) =>
+        contextLimit === null ||
+        modelOutputReserveTokens(contextLimit, contextLimit) === sharedReserve
+    )
+  )
+    return { context, output: context };
+  const separateOutput =
+    minimumKnownLimit(separate.map((member) => member.outputLimit)) ?? UNSTATED_MODEL_OUTPUT_TOKENS;
+  const inputOfEachMember = members.flatMap(({ contextLimit, outputLimit }) =>
+    contextLimit === null
+      ? []
+      : [contextLimit - (modelOutputReserveTokens(contextLimit, outputLimit) ?? 0)]
+  );
+  // Some output always remains, also when a member that states no output limit has a threshold as large as its window.
+  const input = Math.min(
+    ...inputOfEachMember,
+    context - sharedReserve,
+    Math.max(compactThreshold, context - Math.floor(context / 4))
+  );
+  return { context, output: Math.min(separateOutput, context - input) };
 }
 
 /** Returns the minimum sourced limit without inventing values for missing supply. */

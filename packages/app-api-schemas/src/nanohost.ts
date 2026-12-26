@@ -10,6 +10,9 @@ import { addRawSecretIssues } from './raw-secrets.js';
 /** Closed NanoHost transport Token type. */
 export const NanoHostTransportTokenTypeSchema = z.enum(['nanohost-transport']);
 
+/** Stable identifier of one execution Host (`nanohost.identityId`). */
+export const HostIdSchema = z.string().min(1).max(256);
+
 /** Closed NanoHost transport Token scope. */
 export const NanoHostTransportTokenScopeSchema = z.enum(['nanohost-transport']);
 
@@ -79,10 +82,13 @@ export const NanoHostTransportTokenRecordSchema = z
  * Server-admin NanoHost enrollment request.
  *
  * Creates the configured NanoHost identity and first `nanohost-transport` Token,
- * naming only which configured execution-host slot receives the first secret.
+ * naming the configured Host identity and which execution-host slot receives the first secret.
  */
 export const EnrollNanoHostRequestSchema = z
   .object({
+    hostId: HostIdSchema.describe(
+      'Configured NanoHost identity to enroll (`nanohost.identityId` in the server configuration).'
+    ),
     targetSlot: NanoHostCredentialSlotSchema.default('A'),
     expiresAt: z.string().datetime(),
   })
@@ -115,6 +121,9 @@ export const EnrollNanoHostResponseSchema = z
  */
 export const IssueNanoHostTransportTokenRequestSchema = z
   .object({
+    hostId: HostIdSchema.describe(
+      'Identity of the enrolled NanoHost to issue a Token for (as shown in the Host list or `nanohost.runtime-target`).'
+    ),
     targetSlot: NanoHostCredentialSlotSchema,
     expiresAt: z.string().datetime(),
   })
@@ -177,6 +186,15 @@ export const AbortNanoHostTransportRotationResponseSchema = z
     addRawSecretIssues(value, ctx, []);
   });
 
+/** Server-admin NanoHost decommission (sign-out) request. */
+export const DecommissionNanoHostRequestSchema = z
+  .object({
+    hostId: HostIdSchema.describe(
+      'Identity of the enrolled NanoHost to sign out (as shown in the Host list or `nanohost.runtime-target`).'
+    ),
+  })
+  .strict();
+
 /** Redacted response after decommissioning the configured NanoHost identity. */
 export const DecommissionNanoHostResponseSchema = z
   .object({
@@ -226,5 +244,7 @@ export type RotateNanoHostTransportTokenResponse = z.infer<
 export type AbortNanoHostTransportRotationResponse = z.infer<
   typeof AbortNanoHostTransportRotationResponseSchema
 >;
+/** Configured NanoHost decommission request. */
+export type DecommissionNanoHostRequest = z.infer<typeof DecommissionNanoHostRequestSchema>;
 /** Configured NanoHost decommission response. */
 export type DecommissionNanoHostResponse = z.infer<typeof DecommissionNanoHostResponseSchema>;

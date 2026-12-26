@@ -61,9 +61,9 @@ import type {
 } from '../storage/knowledge-package/format.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { knowledgeStorageOperations } from '../storage-operations/knowledge.js';
+import { workspaceNotebookStorageOperations } from '../storage-operations/knowledge.js';
 import type { PackageOriginal } from './knowledge-package-remint.js';
-import type { ControlKnowledgeHead } from './knowledge-records.js';
+import type { NotebookHeadRecord } from './knowledge-records.js';
 import {
   DEFAULT_NOTEBOOK_INDEX,
   type KnowledgeNotebook,
@@ -71,6 +71,7 @@ import {
   NotebookError,
 } from './notebook.js';
 import { mayRead, originsAtRevision } from './notebook-audience.js';
+import { indexActiveSuppressions, suppressedPageConflictError } from './notebook-suppressions.js';
 import { isDefaultScopeKnowledgeSchema, parseScopeKnowledgeSchema } from './okf.js';
 import {
   assertNoReviewRequired,
@@ -83,7 +84,6 @@ import {
   verifyPublishedGitRevisionAsync,
   viewOf,
   withWorkspaceKnowledgeWrite,
-  writeImmutableContentFileAsync,
 } from './workspace-knowledge-service.js';
 
 const FILE_ADMISSION_STATUS = {
@@ -243,7 +243,7 @@ async function verifyExportDisclosureOffMain(input: {
   readonly dataRoot: string;
   readonly workspaceId: string;
   readonly caller: StorageCaller;
-  readonly expectedHead: ControlKnowledgeHead;
+  readonly expectedHead: NotebookHeadRecord;
   readonly expectedMounts: readonly KnowledgeMount[];
   /** The work that the pages and Sources of the package came from. */
   readonly origins: readonly (WorkSources | null)[];
@@ -314,7 +314,6 @@ export async function exportKnowledgePackageOffMain(input: {
           dataRoot,
           workspaceId,
           caller,
-          recheck.workspaceName,
           signal,
           admission,
           writeTarget
@@ -325,13 +324,14 @@ export async function exportKnowledgePackageOffMain(input: {
   const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
   const knowledgeRoot = join(workspaceRoot, 'knowledge');
   await fileWorkerAssertCanonicalDirs([knowledgeRoot], signal);
-  const loaded = await loadNotebookForHead(workspaceRoot, head, signal);
+  const loaded = await loadNotebookForHead(workspaceId, workspaceRoot, head, signal);
   const ownerScope = { kind: 'workspace' as const, workspaceId };
   const mounts = await fileWorkerReadWorkspaceKnowledgeMounts({ dataRoot, workspaceId }, signal);
   const revision = loaded.head.notebookCommit;
   const snapshot = await loaded.notebook.readRevisionAsync(revision);
   const rawPointers = await loaded.notebook.readSourcePointersAsync(revision);
-  const pages = snapshot.files;
+  const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+  const pages = suppressions.filterVisibleFiles(snapshot.files);
   const schema = loaded.scopeSchemaText;
   const pointers = await decodeWorkspaceSourcePointers(
     workspaceId,
@@ -442,7 +442,7 @@ async function requireBootstrapSeedOffMain(input: {
   readonly dataRoot: string;
   readonly workspaceId: string;
   readonly caller: StorageCaller;
-  readonly head: ControlKnowledgeHead;
+  readonly head: NotebookHeadRecord;
   readonly scopeSchemaText: string;
   readonly notebook: KnowledgeNotebook;
   readonly knowledgeRoot: string;
@@ -459,8 +459,8 @@ async function requireBootstrapSeedOffMain(input: {
       access: 'read',
       signal: input.signal,
     }),
-    knowledgeStorageOperations.ops.proposalListRows,
-    { workspaceId: input.workspaceId, caller: input.caller },
+    workspaceNotebookStorageOperations.ops.read,
+    { workspaceId: input.workspaceId, caller: input.caller, includeProposals: true },
     { signal: input.signal }
   );
   const parsedSchema = parseScopeKnowledgeSchema(input.scopeSchemaText);
@@ -484,7 +484,7 @@ async function requireBootstrapSeedOffMain(input: {
   if (Object.keys(rawPointers).length > 0) {
     failures.push('the initial revision must not have Source pointers');
   }
-  if (proposalRows.proposals.length > 0) {
+  if (proposalRows.proposals.length > 0 || proposalRows.damagedProposalIds.length > 0) {
     failures.push('the Workspace must not have Knowledge proposals');
   }
   if (!defaultSchema) {
@@ -575,31 +575,37 @@ export async function importKnowledgePackageOffMain(input: {
       signal,
     });
     const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
+    const authority = {
+      kind: 'direct' as const,
+      instructionReference: `knowledge.package.import:${requestId}`,
+    };
     const replay = await getCoreStorageClient(dataRoot).findReplay(
       writeTarget,
-      knowledgeStorageOperations.ops.packageImportCommit,
+      workspaceNotebookStorageOperations.ops.publish,
       {
         workspaceId,
         caller,
         requestId,
         actor,
+        commandName: 'knowledge.package.import',
+        responseKind: 'knowledge_notebook_revision',
+        authority,
         semanticInput,
       },
       { signal }
     );
     if (replay) {
-      const loadedReplay = await loadNotebookForHead(workspaceRoot, replay.value.head, signal);
-      await loadedReplay.notebook
-        .syncPublishedRefAsync(replay.value.head.notebookCommit)
-        .catch(() => undefined);
+      const loadedReplay = await loadNotebookForHead(
+        workspaceId,
+        workspaceRoot,
+        replay.value.head,
+        signal
+      );
       await verifyPublishedGitRevisionAsync(loadedReplay.notebook, replay.value.notebookRevision, {
         requestId,
         inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
         producer: actor,
-        authority: {
-          kind: 'direct',
-          instructionReference: `knowledge.package.import:${requestId}`,
-        },
+        authority,
         baseRevision: replay.value.baseRevision,
         sourceReferences: replay.value.sourceReferences,
       });
@@ -620,13 +626,12 @@ export async function importKnowledgePackageOffMain(input: {
         dataRoot,
         workspaceId,
         caller,
-        readRes.workspaceName,
         signal,
         admission,
         writeTarget
       ));
     const knowledgeRoot = join(workspaceRoot, 'knowledge');
-    const loaded = await loadNotebookForHead(workspaceRoot, head, signal);
+    const loaded = await loadNotebookForHead(workspaceId, workspaceRoot, head, signal);
     const knowledgeBaseId = loaded.head.knowledgeBaseId;
 
     const seed = await requireBootstrapSeedOffMain({
@@ -665,6 +670,9 @@ export async function importKnowledgePackageOffMain(input: {
         WORKSPACE_ACCESS_DENIED.status
       );
     }
+    // Callers who may not change the schema keep the notebook's own schema text rather than
+    // adopting comments or formatting from an imported package.
+    const effectiveSchema = mayChangeSchema ? schema : loaded.scopeSchemaText;
 
     const pageFiles: Record<string, string> = Object.create(null);
     const sourceFiles = new Map<string, string>();
@@ -693,7 +701,7 @@ export async function importKnowledgePackageOffMain(input: {
       {
         from: { workspaceId: sourceWorkspaceId, knowledgeBaseId: manifest.knowledgeBaseId },
         to: { workspaceId, knowledgeBaseId },
-        scopeSchemaText: schema,
+        scopeSchemaText: effectiveSchema,
         mounts: manifest.mounts.map((mount) => ({
           ...mount,
           root: mount.default ? 'raw' : mount.root,
@@ -708,6 +716,16 @@ export async function importKnowledgePackageOffMain(input: {
     );
     if ('refused' in reminted) throw new NotebookError(reminted.refused);
     const { installItems, files: finalFiles, validation } = reminted;
+    const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+    const blockedImportPages: string[] = [];
+    for (const [path, content] of Object.entries(finalFiles)) {
+      if (suppressions.blocksWrite(path, content)) {
+        blockedImportPages.push(path.slice(0, -'.md'.length));
+      }
+    }
+    if (blockedImportPages.length > 0) {
+      throw suppressedPageConflictError(blockedImportPages);
+    }
     await assertPackageOriginals(installItems, signal);
     if (validation.errors.length > 0) {
       throw new NotebookError(
@@ -747,17 +765,8 @@ export async function importKnowledgePackageOffMain(input: {
     }
     parseJsoncObject(nextConfig);
 
-    const schemaProjectionPath = join(knowledgeRoot, 'schema', 'scope-schema.yaml');
-    const existingSchemaProjection = await fileWorkerReadText(schemaProjectionPath, {
-      optional: true,
-      signal,
-    });
-    const oldSchemaProjection = existingSchemaProjection.exists
-      ? (existingSchemaProjection.text ?? loaded.scopeSchemaText)
-      : loaded.scopeSchemaText;
     const copied: string[] = [];
     const createdDirectories: string[] = [];
-    let schemaProjectionWritten = false;
     let configWritten = false;
     let commitSubmitted = false;
 
@@ -791,24 +800,10 @@ export async function importKnowledgePackageOffMain(input: {
         }
         signal?.throwIfAborted();
       }
-      const nextSchemaContent = await writeImmutableContentFileAsync(
-        workspaceRoot,
-        knowledgeBaseId,
-        workspaceId,
-        Buffer.from(schema, 'utf8'),
-        'text/yaml',
-        signal
-      );
-      schemaProjectionWritten = true;
-      await fileWorkerWriteAtomic(schemaProjectionPath, schema, { signal });
       configWritten = true;
       await fileWorkerWriteAtomic(configPath, nextConfig, { signal });
 
       const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
-      const authority: NotebookCommitMetadata['authority'] = {
-        kind: 'direct',
-        instructionReference: `knowledge.package.import:${requestId}`,
-      };
       // Imported packages carry no trusted source context proving clear ancestry (A-KNW-23).
       const metadata: NotebookCommitMetadata = {
         summary: 'Import Knowledge package',
@@ -831,7 +826,7 @@ export async function importKnowledgePackageOffMain(input: {
         changes,
         metadata,
         sourcePointers: reminted.pointers,
-        scopeSchemaText: schema,
+        scopeSchemaText: effectiveSchema,
       });
       await loaded.notebook.verifyCandidateForPublishAsync({
         baseRevision: seed.revision,
@@ -839,11 +834,9 @@ export async function importKnowledgePackageOffMain(input: {
       });
       await fileWorkerSyncTree(join(knowledgeRoot, 'notebook.git'), signal);
 
-      const nextHead: ControlKnowledgeHead = {
-        workspaceId,
+      const nextHead: NotebookHeadRecord = {
         knowledgeBaseId,
         notebookCommit: candidateRevision,
-        schemaContent: nextSchemaContent,
       };
       const evidence: KnowledgeNotebookAdmission = {
         ownerScope: { kind: 'workspace', workspaceId },
@@ -877,13 +870,17 @@ export async function importKnowledgePackageOffMain(input: {
       commitSubmitted = true;
       const committed = await getCoreStorageClient(dataRoot).write(
         writeTarget,
-        knowledgeStorageOperations.ops.packageImportCommit,
+        workspaceNotebookStorageOperations.ops.publish,
         {
           workspaceId,
           caller,
           requestId,
           actor,
+          commandName: 'knowledge.package.import',
+          responseKind: 'knowledge_notebook_revision',
+          responseId: candidateRevision,
           committedRevision: candidateRevision,
+          authority,
           expectedHead: loaded.head,
           nextHead,
           semanticInput,
@@ -891,9 +888,11 @@ export async function importKnowledgePackageOffMain(input: {
         },
         { signal }
       );
-      await loaded.notebook
-        .syncPublishedRefAsync(committed.value.head.notebookCommit)
-        .catch(() => undefined);
+      if (!committed.replayed) {
+        await loaded.notebook
+          .syncPublishedRefAsync(committed.value.head.notebookCommit)
+          .catch(() => undefined);
+      }
 
       return KnowledgePackageImportResponseSchema.parse({
         workspaceId,
@@ -924,11 +923,6 @@ export async function importKnowledgePackageOffMain(input: {
       try {
         if (configWritten) {
           await fileWorkerWriteAtomic(configPath, currentConfig, { signal: cleanupSignal });
-        }
-        if (schemaProjectionWritten) {
-          await fileWorkerWriteAtomic(schemaProjectionPath, oldSchemaProjection, {
-            signal: cleanupSignal,
-          });
         }
         if (copied.length > 0 || createdDirectories.length > 0) {
           await fileWorkerRemovePackageFiles({ copied, createdDirectories }, cleanupSignal);

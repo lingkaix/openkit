@@ -16,7 +16,7 @@ What a Worker, a Sandbox and a Worker incarnation promise is defined in [Sandbox
 
 - `src/bin/openkit-worker-shim.ts`: the image entry. It takes no arguments and runs the Harness.
 - `src/harness.ts`: the shared command poll loop (running independent per-Harness execution and result acknowledgement concurrently so a slow or refused Harness never blocks siblings) and the resident sessions (`WorkerHarness`). The same file holds `WorkerShim`, the desired-state supervisor behind `src/worker-shim-port.ts`; its tests run it, and the image entry does not run it yet.
-- `src/turn.ts`, `src/turn-timeline.ts`: one Turn from input checks to final status, with its bounded failure diagnostics.
+- `src/turn.ts`, `src/turn-timeline.ts`: one Turn from input checks to final status, with its bounded failure diagnostics. Any damaged, unsupported, missing, digest-mismatched, or unloadable supplied Skill stops the start before native work and reports the Skill ID without paths or runtime text.
 - `src/integration-client.ts`: the loopback listeners, session credentials and Turn-bound routes.
 - `src/control-client.ts`, `src/transcript.ts`: control events, heartbeats and the transcript.
 - `src/workspace-git.ts`: Git checkout and empty work slots. An existing work slot keeps its bytes.

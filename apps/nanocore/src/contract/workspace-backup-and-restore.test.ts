@@ -1,7 +1,11 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
-import { open, readdir, rm, stat } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Caller,
@@ -13,6 +17,7 @@ import {
   type Reply,
   seedTeam,
   startCore,
+  walkLiveTree,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
@@ -386,15 +391,110 @@ describe('a Workspace backup', () => {
       expect(await readContent(core)).toEqual(original);
     }
   );
+
+  it('refuses a backup made by an earlier version with a plain message before any change, keeping the backup intact', async () => {
+    const { workspaceId, administrator, owner } = team;
+    const { backupId, later } = captured;
+    const core = await resume(false);
+    const backupsDir = join(core.dataRoot, 'server', 'backups', 'workspaces', workspaceId);
+    const bundleDir = join(backupsDir, backupId);
+    const dbPath = join(bundleDir, 'db', 'workspace.sqlite');
+    const manifestPath = join(bundleDir, 'manifest.json');
+    const sealPath = join(bundleDir, 'seal.json');
+    const expectedMessage =
+      'This backup was made by a different version of OpenKit and this version cannot restore it.';
+
+    const resealPortableDb = async (nextBytes: Buffer) => {
+      // A portable backup created via VACUUM INTO uses rollback journal mode (SQLite header bytes
+      // 18-19 = 1) rather than WAL (2), so readonly verification never creates a -shm sidecar.
+      const portableDbBytes = Buffer.from(nextBytes);
+      portableDbBytes[18] = 1;
+      portableDbBytes[19] = 1;
+      await writeFile(dbPath, portableDbBytes);
+      const dbSha = `sha256:${createHash('sha256').update(portableDbBytes).digest('hex')}`;
+      const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+        inventory: Array<{ path: string; bytes: number; sha256: string }>;
+      };
+      const dbEntry = manifest.inventory.find((entry) => entry.path === 'db/workspace.sqlite');
+      expect(dbEntry).toBeDefined();
+      dbEntry!.bytes = portableDbBytes.byteLength;
+      dbEntry!.sha256 = dbSha;
+      await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+      const seal = JSON.parse(await readFile(sealPath, 'utf8')) as { manifestDigest: string };
+      seal.manifestDigest = `sha256:${sha256CanonicalJson(manifest)}`;
+      await writeFile(sealPath, `${JSON.stringify(seal, null, 2)}\n`, 'utf8');
+    };
+
+    // Earlier version backup (rc.4 SQLite ledger).
+    const archive = fileURLToPath(
+      new URL('../test-support/older-data-roots/v0.2.0-rc.4.tar.gz', import.meta.url)
+    );
+    const { stdout: dbBytes } = await promisify(execFile)(
+      'tar',
+      [
+        '-xOzf',
+        archive,
+        './workspaces/ws_01a29d52-7d12-7481-8082-ddd55d5d2e5b/db/ws_ws_01a29d52-7d12-7481-8082-ddd55d5d2e5b.gen_1.sqlite',
+      ],
+      { encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 }
+    );
+    await resealPortableDb(dbBytes);
+
+    const manifestBefore = await readFile(manifestPath);
+    const dbBefore = await readFile(dbPath);
+
+    const verified = await call(
+      core,
+      'workspace.backup-verify',
+      { workspaceId, backupId },
+      administrator.session
+    );
+    expect(verified.status).toBe(409);
+    expect(verified.body.code).toBe('recovery_required');
+    expect(verified.body.message).toBe(expectedMessage);
+    expect(verified.body.message).not.toContain('The Knowledge of this Workspace cannot be read');
+
+    // Refused on an active Workspace BEFORE freezing or making a preservation backup,
+    // keeping pages, schema, and live work untouched.
+    const activeBackupsBefore = await readdir(backupsDir);
+    const activeRefused = await restore(core);
+    expect(activeRefused.status, activeRefused.raw).toBe(409);
+    expect(activeRefused.body.code).toBe('recovery_required');
+    expect(activeRefused.body.message).toBe(expectedMessage);
+    expect(await readdir(backupsDir)).toEqual(activeBackupsBefore);
+    expect(await readContent(core, knowledge().reads)).toEqual(knowledge().texts);
+    const listBefore = ok(
+      await call(core, 'knowledge.notebook.list', { workspaceId }, owner.session)
+    );
+
+    ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
+    const backupsBefore = await readdir(backupsDir);
+    const refused = await restore(core);
+    expect(refused.status, refused.raw).toBe(409);
+    expect(refused.body.code).toBe('recovery_required');
+    expect(refused.body.message).toBe(expectedMessage);
+    // Refusal happened before preservation capture or any change; backup files stay intact.
+    expect(await readdir(backupsDir)).toEqual(backupsBefore);
+    expect((await readFile(manifestPath)).equals(manifestBefore)).toBe(true);
+    expect((await readFile(dbPath)).equals(dbBefore)).toBe(true);
+
+    ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
+    expect(await threadNames(core)).toContain(later);
+    expect(await readContent(core)).toEqual(original);
+    expect(await readContent(core, knowledge().reads)).toEqual(knowledge().texts);
+    expect(
+      ok(await call(core, 'knowledge.notebook.list', { workspaceId }, owner.session))
+        .notebookRevision
+    ).toBe(listBefore.notebookRevision);
+  });
 });
 
 /** The largest file that this backup keeps on disk. */
 async function largestFile(dataRoot: string, backupId: string): Promise<string> {
   const files: { readonly path: string; readonly size: number }[] = [];
-  for (const entry of await readdir(dataRoot, { recursive: true, withFileTypes: true })) {
-    const path = join(entry.parentPath, entry.name);
-    if (entry.isFile() && path.includes(backupId))
-      files.push({ path, size: (await stat(path)).size });
+  for (const entry of await walkLiveTree(dataRoot)) {
+    if (entry.kind === 'file' && entry.path.includes(backupId))
+      files.push({ path: entry.path, size: (await stat(entry.path)).size });
   }
   const largest = files.sort((left, right) => right.size - left.size)[0];
   if (!largest) throw new Error('The Data Root names no file of this backup.');

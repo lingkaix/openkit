@@ -16,6 +16,7 @@ What the records mean is defined in [Protocol](../../docs/core/protocol.md) and 
 - `.`: records, commands, events, errors, entity ids, references, canonical JSON and the lifecycle contract.
 - `./digest`: SHA-256 over canonical JSON, exact text or bytes.
 - `./operations`: static metadata of every operation, without schemas. Policy and Vault code uses it so that it does not load the App API package.
+- The `mcp` group in `./operations` covers discovery, client registration, browser decisions, code exchange and the remote MCP entry.
 - `./retained`: the codecs of retained records that storage reads and writes.
 - `./operator-cause-log`: the redacted cause log for operators.
 

@@ -572,7 +572,7 @@ describe('knowledge package off-Main export and import', () => {
     const rawDirB = join(fixtureB.dataRoot, 'workspaces', fixtureB.workspaceId, 'knowledge', 'raw');
     expect(!existsSync(rawDirB) || readdirSync(rawDirB).length === 0).toBe(true);
 
-    // 2. Also fail BETWEEN scope-schema.yaml and workspace.jsonc projection writes -> restores schema + removes originals!
+    // 2. Also fail on workspace.jsonc projection write -> restores config + removes originals (no disk scope-schema.yaml written).
     const origWriteAtomic = fileWorkerClient.fileWorkerWriteAtomic;
     let failedSecondProjection = false;
     const writeSpy = vi
@@ -583,7 +583,7 @@ describe('knowledge package off-Main export and import', () => {
           return Promise.reject(
             new fileWorkerClient.FileWorkerError(
               'io_error',
-              'Simulated failure between projections'
+              'Simulated failure on config projection'
             )
           );
         }
@@ -596,16 +596,7 @@ describe('knowledge package off-Main export and import', () => {
       'config',
       'workspace.jsonc'
     );
-    const schemaPathB = join(
-      fixtureB.dataRoot,
-      'workspaces',
-      fixtureB.workspaceId,
-      'knowledge',
-      'schema',
-      'scope-schema.yaml'
-    );
     const configBefore = readFileSync(configPathB, 'utf8');
-    const schemaBefore = readFileSync(schemaPathB, 'utf8');
     await expect(
       importKnowledgePackageOffMain({
         reviewRequiredPageIds: () => [],
@@ -621,7 +612,6 @@ describe('knowledge package off-Main export and import', () => {
     writeSpy.mockRestore();
     expect(failedSecondProjection).toBe(true);
     expect(readFileSync(configPathB, 'utf8')).toBe(configBefore);
-    expect(readFileSync(schemaPathB, 'utf8')).toBe(schemaBefore);
     expect(!existsSync(rawDirB) || readdirSync(rawDirB).length === 0).toBe(true);
 
     // 3. Clean retry with the SAME requestId and a fresh signal MUST succeed cleanly!
@@ -818,7 +808,7 @@ describe('knowledge package off-Main export and import', () => {
     tarPack.entry({ name: 'manifest.json' }, '{}');
     tarPack.finalize();
     for await (const chunk of tarPack) {
-      validTarChunks.push(Buffer.from(chunk));
+      validTarChunks.push(Buffer.from(chunk as Uint8Array));
     }
     const enospc = Object.assign(new Error('No space left on device'), {
       code: 'ENOSPC',
@@ -906,7 +896,7 @@ describe('knowledge package off-Main export and import', () => {
     noManifestPack.entry({ name: 'pages/index.md' }, '# Orphan');
     noManifestPack.finalize();
     for await (const chunk of noManifestPack) {
-      noManifestChunks.push(Buffer.from(chunk));
+      noManifestChunks.push(Buffer.from(chunk as Uint8Array));
     }
     const noManifestRes = await app.request(
       new Request(url, {
@@ -957,7 +947,7 @@ describe('knowledge package off-Main export and import', () => {
     tarPack.finalize();
     const chunks: Buffer[] = [];
     for await (const chunk of tarPack) {
-      chunks.push(Buffer.from(chunk));
+      chunks.push(Buffer.from(chunk as Uint8Array));
     }
     const res = await app.request(
       new Request(url, {
@@ -1140,16 +1130,16 @@ describe('knowledge package off-Main export and import', () => {
     const rawDirB = join(fixtureB.dataRoot, 'workspaces', fixtureB.workspaceId, 'knowledge', 'raw');
     expect(!existsSync(rawDirB) || readdirSync(rawDirB).length === 0).toBe(true);
 
-    // 5. R2-A3 (case 1): Failed schema projection read leaves ZERO stranded reservation on tightAdmission.
-    const realReadText = fileWorkerClient.fileWorkerReadText;
-    const readTextSpy = vi
-      .spyOn(fileWorkerClient, 'fileWorkerReadText')
-      .mockImplementation(async (path, opts) => {
-        if (path.endsWith('scope-schema.yaml') && path.includes(fixtureB.workspaceId)) {
-          readTextSpy.mockRestore();
-          throw new fileWorkerClient.FileWorkerError('io_error', 'Simulated schema read failure');
+    // 5. R2-A3 (case 1): Failed workspace.jsonc projection write after reserve leaves ZERO stranded reservation on tightAdmission.
+    const realWriteAtomic = fileWorkerClient.fileWorkerWriteAtomic;
+    const writeAtomicSpy = vi
+      .spyOn(fileWorkerClient, 'fileWorkerWriteAtomic')
+      .mockImplementation(async (path, bytes, opts) => {
+        if (path.endsWith('workspace.jsonc') && path.includes(fixtureB.workspaceId)) {
+          writeAtomicSpy.mockRestore();
+          throw new fileWorkerClient.FileWorkerError('io_error', 'Simulated config write failure');
         }
-        return realReadText(path, opts);
+        return realWriteAtomic(path, bytes, opts);
       });
     await expect(
       importKnowledgePackageOffMain({
@@ -1162,8 +1152,8 @@ describe('knowledge package off-Main export and import', () => {
         directory: importDir,
         fileAdmission: tightAdmission,
       })
-    ).rejects.toThrow('Simulated schema read failure');
-    readTextSpy.mockRestore();
+    ).rejects.toThrow('Simulated config write failure');
+    writeAtomicSpy.mockRestore();
 
     // 6. R2-A3 (case 2, exact reviewer probe): Abort immediately upon return from real reserveAsync.
     const abortController = new AbortController();
@@ -1674,7 +1664,8 @@ describe('knowledge package off-Main export and import', () => {
       );
       expect(untouched.pages).toEqual([]);
 
-      // 2. Same Agent Token + semantically default schema (different created_at & comment) -> succeeds.
+      // 2. Same Agent Token + semantically default schema (different created_at & comment) -> succeeds
+      //    and keeps the target notebook's own schema bytes.
       const agentDefaultOk = await core.send(
         `${routeDef.path}?workspaceId=${encodeURIComponent(targetForAgentDefault)}`,
         {
@@ -1688,6 +1679,18 @@ describe('knowledge package off-Main export and import', () => {
         agentHeaders
       );
       expect(agentDefaultOk.status).toBe(200);
+      const agentDefaultBody = (await agentDefaultOk.json()) as { notebookRevision: string };
+      const agentSchema = await new KnowledgeNotebook({
+        repositoryPath: join(
+          team.dataRoot,
+          'workspaces',
+          targetForAgentDefault,
+          'knowledge',
+          'notebook.git'
+        ),
+        selectedRevision: agentDefaultBody.notebookRevision,
+      }).readScopeSchemaAsync(agentDefaultBody.notebookRevision);
+      expect(agentSchema).not.toContain('# Exported default schema variant');
       const listedAgentDefault = ok(
         await core.call(
           'knowledge.notebook.list',
@@ -1723,6 +1726,99 @@ describe('knowledge package off-Main export and import', () => {
         selectedRevision: personBody.notebookRevision,
       }).readScopeSchemaAsync(personBody.notebookRevision);
       expect(personSchema).toContain('"Runbook"');
+
+      // 4. Package containing a page with a carried-over active mask is refused with 409 conflict.
+      const maskedWorkspace = ok(
+        await core.call(
+          'workspace.create',
+          { name: `masked-import-${randomUUID()}` },
+          team.owner.session
+        )
+      ).id;
+      const backupB0 = `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
+      ok(
+        await core.call(
+          'workspace.backup-capture',
+          { workspaceId: maskedWorkspace, backupId: backupB0, purpose: 'backup' },
+          team.administrator.session
+        )
+      );
+      const maskedList0 = ok(
+        await core.call(
+          'knowledge.notebook.list',
+          { workspaceId: maskedWorkspace },
+          team.owner.session
+        )
+      );
+      ok(
+        await core.call(
+          'knowledge.notebook.create',
+          {
+            workspaceId: maskedWorkspace,
+            baseRevision: maskedList0.notebookRevision,
+            path: 'guide.md',
+            summary: 'Add guide before masking',
+            content: knowledgePage(maskedWorkspace, 'Guide', 'Sensitive guide content to mask.'),
+          },
+          team.owner.session
+        )
+      );
+      const maskedList1 = ok(
+        await core.call(
+          'knowledge.notebook.list',
+          { workspaceId: maskedWorkspace },
+          team.owner.session
+        )
+      );
+      const maskPreview = await core.call(
+        'knowledge.notebook.mask',
+        {
+          workspaceId: maskedWorkspace,
+          pageId: 'guide',
+          baseRevision: maskedList1.notebookRevision,
+          reason: 'Masked before pre-notebook restore.',
+        },
+        team.administrator.session
+      );
+      expect(maskPreview.status).toBe(409);
+      ok(
+        await core.call(
+          'knowledge.notebook.mask',
+          {
+            workspaceId: maskedWorkspace,
+            pageId: 'guide',
+            baseRevision: maskedList1.notebookRevision,
+            reason: 'Masked before pre-notebook restore.',
+            confirmationDigest: maskPreview.body.details.confirmationDigest,
+          },
+          team.administrator.session
+        )
+      );
+      const archived = async () =>
+        (await core.call('workspace.archive', { workspaceId: maskedWorkspace }, team.owner.session))
+          .body?.state;
+      await expect.poll(archived, { timeout: 30_000 }).toBe('archived');
+      ok(
+        await core.call(
+          'workspace.backup-restore',
+          { workspaceId: maskedWorkspace, backupId: backupB0, acknowledgeLostSafety: true },
+          team.administrator.session
+        )
+      );
+      const blockedImport = await core.send(
+        `${routeDef.path}?workspaceId=${encodeURIComponent(maskedWorkspace)}`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+            'x-openkit-request-id': randomUUID(),
+          },
+          body: defaultTar,
+        },
+        team.owner.session
+      );
+      expect(blockedImport.status).toBe(409);
+      expect(await blockedImport.text()).toContain('suppressed_page_conflict');
     } finally {
       await core.stop();
       await disposeCores();

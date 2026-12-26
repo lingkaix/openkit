@@ -1,11 +1,11 @@
 import { ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
+import { HostIdSchema } from './nanohost.js';
 import type { OperationDefinition } from './operation-contract.js';
 
 /** How many entries of one kind an answer names. The count beside a list covers all of them. */
 export const HOST_FENCE_LIST_LIMIT = 100;
 
-const HostIdSchema = z.string().min(1).max(256);
 const CountSchema = z.number().int().nonnegative();
 
 /** Entries with the number of all of them, because an answer names only some. */

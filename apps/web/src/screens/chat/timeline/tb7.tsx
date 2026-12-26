@@ -6,20 +6,26 @@ import type { ThreadItem } from '../data';
 import { ItemView } from '../ItemView';
 import { fillCopy, timelineCopy } from './copy';
 import { finishedIntervalView } from './interval-members';
+import { hrefOf, resolve } from './resolve';
 import type { TimelineEntry } from './source';
 import { useRunItemWindow } from './use-timeline-window';
 
 type RecordedPlan = NonNullable<TimelineRunEntry['planSegments']>;
 
 /** Full-lens tool-call badge. A missing or null policy renders nothing. */
-export function PolicyBadge({ policy }: { policy: TimelineItem['policy'] }) {
-  if (!policy) return null;
-  const params = new URLSearchParams({
-    capabilityCallId: policy.capabilityCallId,
-    decision: policy.permissionDecisionId,
-  });
+export function PolicyBadge({
+  policy,
+  workspaceId,
+}: {
+  policy: TimelineItem['policy'];
+  workspaceId: string | null;
+}) {
+  if (!policy || !workspaceId) return null;
+  const href = hrefOf(
+    resolve({ kind: 'decision', workspaceId, decisionId: policy.permissionDecisionId })
+  );
   return (
-    <Link to={`/workspace/usage?${params}`} className="text-accent-content underline">
+    <Link to={href ?? ''} className="text-accent-content underline">
       {policy.outcome === 'allowed' ? timelineCopy.allowedByPolicy : timelineCopy.deniedByPolicy}
     </Link>
   );

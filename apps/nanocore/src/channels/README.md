@@ -4,7 +4,7 @@ This directory lets a person see and answer their waiting requests in Discord. [
 
 ## A message from Discord
 
-`../discord-interaction-routes.ts` serves `/api/channels/discord/interactions`. `discord-interaction.ts` checks the signature, the time and the application of the exact body. Only a private message to the bot can carry a command. Discord needs an answer within three seconds; Core answers after two that the work goes on, and does not stop or repeat it.
+`discord-interaction-routes.ts` serves `/api/channels/discord/interactions`, and `channel-services.ts` exposes the Discord pairing read and revoke bridge to Identity. `discord-interaction.ts` checks the signature, the time and the application of the exact body. Only a private message to the bot can carry a command. Discord needs an answer within three seconds; Core answers after two that the work goes on, and does not stop or repeat it.
 
 `discord-command.ts` holds the definition of the command `/openkit`; an operator registers it at Discord:
 

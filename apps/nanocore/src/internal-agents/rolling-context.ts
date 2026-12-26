@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { operationToolName } from '@openkit/app-api-schemas';
 import type { Item, Thread, Turn } from '@openkit/protocol';
 import { compareCodeUnits, deriveEntityId } from '@openkit/protocol';
+import { modelOutputReserveTokens } from '../context/model-request-admission.js';
 import type { PageChange, TurnKnowledge } from '../knowledge/knowledge-given.js';
 import type { PiAiFailure } from '../llm/pi-ai-failure.js';
 import type { TurnMetadata } from '../runtime/history-records.js';
@@ -250,11 +251,15 @@ export async function prepareInternalAgentContext(
       'internal_agent_context_deadline',
       'Internal Agent deadline elapsed.'
     );
+  const outputReserve =
+    input.bounds.context != null
+      ? modelOutputReserveTokens(input.bounds.context, input.bounds.output)
+      : (input.bounds.output ?? undefined);
   const assertFits = (messages: readonly AgentMessage[]) =>
     assertInternalAgentContextFits(
       { systemPrompt, messages, tools: providerTools },
       input.bounds.context ?? undefined,
-      input.bounds.output ?? undefined
+      outputReserve
     );
   const fits = (messages: readonly AgentMessage[]) => {
     try {
@@ -296,7 +301,7 @@ export async function prepareInternalAgentContext(
     roleId: turn.agentId ?? '',
     logicalModelId: model.logicalModelId,
     contextStrategy: 'rolling' as const,
-    threshold: (input.bounds.context ?? 0) - (input.bounds.output ?? 0),
+    threshold: (input.bounds.context ?? 0) - (outputReserve ?? 0),
     ...(input.knowledge ? { knowledge: input.knowledge } : {}),
   };
   const core = { ...history, caller: CORE_CALLER };

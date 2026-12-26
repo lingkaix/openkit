@@ -1,5 +1,4 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
@@ -153,17 +152,22 @@ it('Personal Memory: the Assistant asks it in the private conversation of the pe
   expect(turn.items.at(-1).text).toBe('You like Jasmine.');
 });
 
-/** Forgets one page, with the consent that the person gives for it. */
+/** Forgets one page directly through the two-step cascade confirmation contract. */
 async function forget(pageId: string) {
-  const { pages, notebookRevision } = ok(await core.call('memory.list', {}, team.owner.session));
-  const { digest } = pages.find(({ id }: Any) => id === pageId);
-  const requestId = randomUUID();
-  const target = { pageId, notebookRevision, digest };
-  const asked = ok(await call('memory.forget.prepare', target, team.owner, requestId));
-  const { pendingRequestId, threadId, turnId } = asked;
-  const decision = { threadId, turnId, approvalRequestId: pendingRequestId, decision: 'granted' };
-  ok(await call('approval.respond', decision));
-  ok(await call('memory.forget', { threadId, pendingRequestId }, team.owner, requestId));
+  const { notebookRevision: baseRevision } = ok(
+    await core.call('memory.list', {}, team.owner.session)
+  );
+  const preview = await core.call('memory.forget', { pageId, baseRevision }, team.owner.session);
+  expect(preview.status).toBe(409);
+  expect(preview.body.code).toBe('cascade_confirmation_required');
+  const confirmationDigest = preview.body.details.confirmationDigest as string;
+  ok(
+    await core.call(
+      'memory.forget',
+      { pageId, baseRevision, confirmationDigest },
+      team.owner.session
+    )
+  );
 }
 
 it('A-POL-59: what the person forgot reaches no model', async () => {

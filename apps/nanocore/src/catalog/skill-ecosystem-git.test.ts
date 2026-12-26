@@ -121,6 +121,8 @@ async function serve(fixture: { parent: string }, ref?: string): Promise<{ locat
       `--port=${port}`,
     ],
     {
+      // Give git and its spawned git-daemon child their own process group so stopDaemon kills both.
+      detached: true,
       env: {
         PATH: process.env.PATH,
         LANG: 'C',
@@ -135,23 +137,69 @@ async function serve(fixture: { parent: string }, ref?: string): Promise<{ locat
   return { locator: `git://127.0.0.1:${port}/repo${ref === undefined ? '' : `#${ref}`}` };
 }
 
-/** Stops one daemon before its fixture directory is removed. */
+/** Reports whether any process in the spawned daemon's process group still exists. */
+function processGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ESRCH') return false;
+    throw error;
+  }
+}
+
+/** Stops the spawned git wrapper and its git-daemon child group before removing the fixture root. */
 async function stopDaemon(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const exited = new Promise<void>((resolve) => {
-    child.once('exit', () => resolve());
-    child.once('error', () => resolve());
-  });
-  child.kill('SIGKILL');
-  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 5_000))]);
+  const pid = child.pid;
+  const exited =
+    child.exitCode !== null || child.signalCode !== null
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          child.once('exit', () => resolve());
+          child.once('error', () => resolve());
+        });
+  const signalGroup = (signal: NodeJS.Signals) => {
+    if (pid !== undefined) {
+      try {
+        process.kill(-pid, signal);
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error;
+      }
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill(signal);
+      } catch {
+        // Already exited.
+      }
+    }
+  };
+  signalGroup('SIGTERM');
+  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 1_000))]);
+  if (pid !== undefined && processGroupAlive(pid)) {
+    signalGroup('SIGKILL');
+  }
+  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 4_000))]);
+  if (pid !== undefined) {
+    const deadline = Date.now() + 4_000;
+    while (processGroupAlive(pid) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    if (processGroupAlive(pid)) {
+      throw new Error(`git daemon process group ${pid} remained alive after stop.`);
+    }
+  }
 }
 
 /** Records real scratch allocation because the acquisition result cannot reveal cleanup. */
 function observeScratchDirectories(): string[] {
   const directories: string[] = [];
   const createDirectory = fsPromises.mkdtemp.bind(fsPromises);
-  vi.spyOn(fsPromises, 'mkdtemp').mockImplementation((async (prefix, options) => {
-    const directory = await createDirectory(prefix, options);
+  vi.spyOn(fsPromises, 'mkdtemp').mockImplementation((async (prefix: string, options?: unknown) => {
+    const directory =
+      options === undefined
+        ? await createDirectory(prefix)
+        : await createDirectory(prefix, options as Parameters<typeof fsPromises.mkdtemp>[1]);
     directories.push(directory.toString());
     roots.push(directory.toString());
     return directory;

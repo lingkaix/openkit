@@ -9,7 +9,7 @@ export const APPROVED_STORAGE_REFUSALS = {
   invalid_request: { status: 400, message: 'Invalid request.' },
   cascade_confirmation_required: {
     status: 409,
-    message: 'Confirmation is required before stopping running work.',
+    message: 'This also affects other work or pages. Look at what is affected and confirm.',
   },
   goal_closed: { status: 409, message: 'The Goal is stopping or has ended.' },
   goal_not_active: {
@@ -49,6 +49,11 @@ export const APPROVED_STORAGE_REFUSALS = {
     message: 'The Goal changed, so this request can no longer be approved. Nothing was approved.',
   },
   card_cancelled: { status: 409, message: 'The Goal card is stopping or cancelled.' },
+  goal_task_not_allowed: {
+    status: 403,
+    message:
+      'Only the person responsible for this Goal can continue its Task. You can start a Task of your own.',
+  },
   agent_start_conflict: { status: 409, message: 'Chat Agent cannot start at this revision.' },
   workspace_access_denied: { status: 403, message: 'Workspace access denied.' },
   pending_request_forbidden: { status: 403, message: 'Pending request access denied.' },
@@ -286,6 +291,21 @@ export const APPROVED_STORAGE_REFUSALS = {
   automation_conflict: {
     status: 409,
     message: 'Automation mutation conflict.',
+  },
+  automation_limited_thread_forbidden: {
+    status: 403,
+    message:
+      'You cannot start this schedule or change its instruction or its Thread, because you cannot read its Thread. You can pause it, change its times, or delete it.',
+  },
+  automation_member_required_to_start: {
+    status: 403,
+    message:
+      'Only an active member of this Workspace can start a schedule, because its runs use the rights of that member.',
+  },
+  automation_running_for_other_person: {
+    status: 409,
+    message:
+      'This schedule runs for another person. Pause it first, then change it, and then start it again.',
   },
   automation_unavailable: {
     status: 503,

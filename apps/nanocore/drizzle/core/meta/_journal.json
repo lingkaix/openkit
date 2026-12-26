@@ -5,50 +5,22 @@
     {
       "idx": 0,
       "version": "6",
-      "when": 1794664200000,
+      "when": 1798200000000,
       "tag": "0000_baseline",
       "breakpoints": true
     },
     {
       "idx": 1,
       "version": "6",
-      "when": 1797974400000,
-      "tag": "0001_supply_publication_audit",
+      "when": 1798300000000,
+      "tag": "0001_scope_owner_guards",
       "breakpoints": true
     },
     {
       "idx": 2,
       "version": "6",
-      "when": 1798000000000,
-      "tag": "0002_observation_content",
-      "breakpoints": true
-    },
-    {
-      "idx": 3,
-      "version": "6",
-      "when": 1798010000000,
-      "tag": "0003_server_knowledge",
-      "breakpoints": true
-    },
-    {
-      "idx": 4,
-      "version": "6",
-      "when": 1798020000000,
-      "tag": "0004_attempt_input_obligations",
-      "breakpoints": true
-    },
-    {
-      "idx": 5,
-      "version": "6",
-      "when": 1798030000000,
-      "tag": "0005_attempt_loopback_digests",
-      "breakpoints": true
-    },
-    {
-      "idx": 6,
-      "version": "6",
-      "when": 1798100000000,
-      "tag": "0006_audit_delegated_by",
+      "when": 1798350000000,
+      "tag": "0002_vault_use_stop_requested_at",
       "breakpoints": true
     }
   ]

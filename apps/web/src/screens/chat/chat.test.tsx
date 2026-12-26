@@ -2098,6 +2098,75 @@ describe('chat thread (boards 02/03)', () => {
     expect(await screen.findByRole('button', { name: 'Approve' })).toBeEnabled();
   });
 
+  it('tells why an approval ended with its Turn and hides decision controls', async () => {
+    renderApp(
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      makeClient(
+        { 'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }) },
+        {
+          'thread.dashboard': vi.fn().mockResolvedValue({
+            pendingRequests: [
+              {
+                requestId: 'ap1',
+                canRespond: false,
+                state: 'ended',
+                resolution: 'denied',
+                ending: 'invalidated',
+                invalidatingEvent: 'turn_ended',
+                disposition: 'denied-not-executed',
+              },
+            ],
+            turns: [COMPLETED_TURN],
+          }),
+        }
+      )
+    );
+    expect(await screen.findByText('This request ended with its Turn.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Deny' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Withdraw' })).not.toBeInTheDocument();
+  });
+
+  it('shows why an ended approval ended from its published status Item on a later run', async () => {
+    const ending = ItemSchema.parse({
+      id: 'it_00000000-0000-7999-a3e2-be317d999ead',
+      owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' },
+      threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
+      turnId: 'tu_00000000-0000-7e19-a9ee-94030e5f5d04',
+      type: 'status',
+      level: 'info',
+      status: 'completed',
+      causationId: ITEMS[2].id,
+      title: 'Request ended',
+      summary:
+        'Approve $5 spend: Its Turn ended before it was answered. Ended by system system:turn-ending at 2026-07-21T00:00:05.000Z.',
+      createdAt: '2026-07-21T00:00:06.000Z',
+      completedAt: '2026-07-21T00:00:06.000Z',
+    });
+    renderApp(
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      makeClient(
+        {
+          'thread.items': vi
+            .fn()
+            .mockResolvedValue({ items: [...ITEMS, ending], nextCursor: null }),
+        },
+        {
+          'thread.dashboard': vi.fn().mockResolvedValue({
+            pendingRequests: [],
+            turns: [{ ...COMPLETED_TURN, id: 'tu_00000000-0000-7e19-a9ee-94030e5f5d04' }],
+          }),
+        }
+      )
+    );
+    expect(await screen.findAllByText(/Its Turn ended before it was answered\./)).not.toHaveLength(
+      0
+    );
+    expect(screen.queryByText(/Request status is unavailable/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Deny' })).not.toBeInTheDocument();
+  });
+
   it('shows pending approval and retries a failed decision with the same request identity', async () => {
     const pending = createDeferred<unknown>();
     const respondApproval = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue({});

@@ -50,6 +50,7 @@ import {
   NANOHOST_OBJECT_EXCHANGE_PATH,
 } from '@openkit/worker-protocol';
 import { describe, it, onTestFailed, onTestFinished } from 'vitest';
+import { releaseHostPorts, reserveHostPort } from '../src/test-support/host-port.js';
 import { createMcpHttpStub, type McpHttpStub } from '../src/test-support/mcp-http-stub.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
@@ -288,7 +289,11 @@ async function runPublicWorkerMcpLifecycle() {
     if (errors.length === 0) console.error(suffix);
   });
   onTestFinished(async () => {
-    await cleanupLifecycleCaseResources(resources, !resources.bodySettled);
+    try {
+      await cleanupLifecycleCaseResources(resources, !resources.bodySettled);
+    } finally {
+      releaseHostPorts();
+    }
   });
   try {
     await runPublicWorkerMcpLifecycleBody(resources);
@@ -300,7 +305,7 @@ async function runPublicWorkerMcpLifecycle() {
 }
 
 async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources) {
-  const nanoHostPort = await findOpenPort();
+  const nanoHostPort = await reserveHostPort();
   const dataRoot = await mkdtemp(join(tmpdir(), 'openkit-public-worker-mcp-'));
   resources.dataRoot = dataRoot;
   const fixtureRoot = await mkdtemp(join(tmpdir(), 'openkit-public-worker-mcp-fixture-'));
@@ -383,6 +388,7 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       app,
       'nanohost.enroll',
       {
+        hostId: 'nanohost-worker-mcp-smoke',
         targetSlot: 'A',
         expiresAt: '2999-01-01T00:00:00.000Z',
       },
@@ -468,7 +474,11 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
           publicOperation<{ code: string }>(
             app,
             'nanohost.enroll',
-            { targetSlot: 'B', expiresAt: '2999-01-01T00:00:00.000Z' },
+            {
+              hostId: 'nanohost-worker-mcp-smoke',
+              targetSlot: 'B',
+              expiresAt: '2999-01-01T00:00:00.000Z',
+            },
             409
           ),
           publicOperation<{ readiness: { executionHost: { state: string } } }>(

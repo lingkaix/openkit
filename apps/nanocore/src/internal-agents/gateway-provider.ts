@@ -12,12 +12,17 @@ import {
 import {
   admitModelRequest,
   ModelRequestAdmissionError,
+  modelOutputReserveTokens,
 } from '../context/model-request-admission.js';
 import {
   GatewayAttemptFailure,
   LogicalModelRoutesExhaustedError,
 } from '../llm/gateway-execution.js';
-import { dispatchLogicalModel, projectGatewayFailure } from '../llm/gateway-routes.js';
+import {
+  bindGatewayProvider,
+  dispatchLogicalModel,
+  projectGatewayFailure,
+} from '../llm/gateway-routes.js';
 import { openServerGatewayCall, type ServerGatewayCallLedger } from '../llm/gateway-server-work.js';
 import { recordInternalLlmGatewayUsage } from '../llm/gateway-usage.js';
 import {
@@ -36,6 +41,8 @@ import type { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { TurnStartValidationError } from '../operation-error.js';
 import type { RegistryGatewayProviderResolver } from '../providers/llm-config.js';
+import type { ProviderRegistry } from '../providers/registry.js';
+import type { ProviderCredentialAuthorityChecker } from '../providers/vault-credential-resolver.js';
 import type {
   AgentAssistantMessage,
   AgentMessage,
@@ -73,6 +80,8 @@ export interface InternalAgentGatewayProviderOptions {
   /** Entry-validated command context for audit only; never a call-start request key. */
   readonly auditLineage?: CapabilityAuditLineage;
   readonly dispatcher: Pick<LLMGatewayProviderDispatcher, 'createResponses'>;
+  readonly getLiveProviderRegistry?: () => ProviderRegistry;
+  readonly providerCredentialAuthority?: ProviderCredentialAuthorityChecker;
   readonly resolveGatewayProvider: RegistryGatewayProviderResolver;
   readonly providerSubscriptionAccountManager?: ProviderSubscriptionAccountManager;
   readonly promptCacheScope: {
@@ -177,8 +186,14 @@ export function createInternalAgentGatewayProvider(
           observedTransportCause = undefined;
           dispatchCorrelation = correlation;
         },
-        resolveGatewayProvider: (id, model, context) =>
-          options.resolveGatewayProvider(id, model, context, registry),
+        ...bindGatewayProvider(
+          registry,
+          options.resolveGatewayProvider,
+          options.getLiveProviderRegistry ?? (() => registry)
+        ),
+        ...(options.providerCredentialAuthority
+          ? { providerCredentialAuthority: options.providerCredentialAuthority }
+          : {}),
         ...(options.providerSubscriptionAccountManager
           ? { providerSubscriptionAccountManager: options.providerSubscriptionAccountManager }
           : {}),
@@ -202,15 +217,27 @@ export function createInternalAgentGatewayProvider(
             },
             providerModel
           ).limit;
-          const maxOutputTokens = options.logicalModel.contract?.output ?? limits?.output;
+          const rawOutputLimit = options.logicalModel.contract?.output ?? limits?.output;
           const contextWindowTokens =
             limits?.context === undefined
               ? undefined
               : Math.min(limits.context, options.logicalModel.contract?.context ?? limits.context);
+          const outputReserveTokens =
+            contextWindowTokens === undefined
+              ? rawOutputLimit
+              : modelOutputReserveTokens(contextWindowTokens, rawOutputLimit);
+          // Models whose output limit equals their context window report a shared window ceiling:
+          // omitting max_output_tokens keeps the upstream request valid alongside non-empty input.
+          const requestMaxOutputTokens =
+            rawOutputLimit !== undefined &&
+            contextWindowTokens !== undefined &&
+            rawOutputLimit >= contextWindowTokens
+              ? undefined
+              : rawOutputLimit;
           assertPhysicalContextFits(
             { instructions: request.systemPrompt, input: providerInput, tools: providerTools },
             contextWindowTokens,
-            maxOutputTokens
+            outputReserveTokens
           );
           let admissionFailure:
             | InternalAgentProviderError
@@ -233,7 +260,9 @@ export function createInternalAgentGatewayProvider(
                 ...(effectiveEffort === undefined
                   ? {}
                   : { reasoning: { effort: effectiveEffort } }),
-                ...(maxOutputTokens === undefined ? {} : { max_output_tokens: maxOutputTokens }),
+                ...(requestMaxOutputTokens === undefined
+                  ? {}
+                  : { max_output_tokens: requestMaxOutputTokens }),
               },
               {
                 ...(subscriptionModels ? { models: subscriptionModels } : {}),
@@ -360,6 +389,7 @@ export function createInternalAgentGatewayProvider(
             );
           execution.observeUsage(response.usage);
           execution.commit();
+          await execution.assertAuthority?.();
           return { providerId: provider.id, response, message };
         },
       });

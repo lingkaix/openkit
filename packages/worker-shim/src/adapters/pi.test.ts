@@ -134,6 +134,7 @@ import {
   createPiResidentAdapter,
   createPiResidentAdapterWithClock,
   PI_RUNTIME_HOST_EXECUTABLE,
+  PiAdapterError,
   PiResidentBinding,
   piAgentDirectory,
   piResidentAdapter,
@@ -246,17 +247,67 @@ afterEach(async () => {
     await session.exited;
   }
   for (const child of spawnControl.children.splice(0)) {
-    if (child.exitCode !== null || child.signalCode !== null || typeof child.pid !== 'number') {
-      continue;
-    }
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, 2_000);
-      child.once('exit', () => {
-        clearTimeout(timer);
-        resolve();
+    const reportedPid = /^([1-9]\d*)\n/u.exec(child.custodyReport)?.[1];
+    const hostPid = reportedPid ? Number(reportedPid) : null;
+    if (child.exitCode === null && child.signalCode === null && typeof child.pid === 'number') {
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          clearTimeout(escalateTimer);
+          clearTimeout(hardTimer);
+          resolve();
+        };
+        const escalateTimer = setTimeout(() => {
+          // A synthetic exit event can detach the custody reader; close fd 4 and kill the host directly before SIGKILLing the reaper.
+          const custody = child.stdio[4] as Duplex | null | undefined;
+          custody?.destroy();
+          if (hostPid !== null) {
+            try {
+              process.kill(-hostPid, 'SIGKILL');
+            } catch {
+              // Process group already exited.
+            }
+            try {
+              process.kill(hostPid, 'SIGKILL');
+            } catch {
+              // Host already exited.
+            }
+          }
+          child.kill('SIGKILL');
+        }, 500);
+        const hardTimer = setTimeout(finish, 2_000);
+        child.once('exit', finish);
+        // Ask the binding subreaper to SIGKILL and reap its supervised host before exiting.
+        child.kill(hostPid !== null ? 'SIGUSR2' : 'SIGKILL');
       });
-      child.kill('SIGKILL');
-    });
+    }
+    if (hostPid !== null) {
+      const isGone = () => {
+        try {
+          process.kill(hostPid, 0);
+          return false;
+        } catch (error) {
+          if (error instanceof Error && 'code' in error && error.code === 'ESRCH') return true;
+          throw error;
+        }
+      };
+      const deadline = Date.now() + 2_000;
+      while (!isGone() && Date.now() < deadline) {
+        try {
+          process.kill(-hostPid, 'SIGKILL');
+        } catch {
+          // Already exited.
+        }
+        try {
+          process.kill(hostPid, 'SIGKILL');
+        } catch {
+          // Already exited.
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      if (!isGone()) {
+        throw new Error(`Supervised Pi host process ${hostPid} remained alive after test cleanup.`);
+      }
+    }
   }
   for (const stop of stops.splice(0).reverse()) await stop();
   spawnCalls.length = 0;
@@ -426,7 +477,7 @@ function turnInput(
         overrides.turnId ?? 'tu_00000000-0000-7e49-8268-e35715b55d0c'
       ).streamManifestPath,
     },
-    skillTargetPaths: [{ id: 'greeting', targetPath: join(dirs.workingDirectory, 'skills') }],
+    skillTargetPaths: [],
     turnDirectory: dirs.turnDirectory,
     turnId: overrides.turnId ?? 'tu_00000000-0000-7e49-8268-e35715b55d0c',
     turnInput: overrides.prompt ?? 'prompt',
@@ -3858,6 +3909,120 @@ describe('M native configuration', () => {
         })
       ).rejects.toThrow('Pi Skill supply changed');
       expect(f.inference.requests).toHaveLength(1);
+      await session.close();
+    },
+    TIMEOUT
+  );
+
+  it(
+    'updates and removes managed Skills across exact successor resumes while preserving native Skills',
+    async () => {
+      const f = await fixture(() => ({ text: 'skill supply proved' }));
+      const local = join(piAgentDirectory(f.dirs.stateRoot), 'skills', 'native-stays');
+      const v1 = join(f.dirs.root, 'house-rules-v1');
+      const v2 = join(f.dirs.root, 'house-rules-v2');
+      await Promise.all([
+        mkdir(local, { recursive: true }),
+        mkdir(v1, { recursive: true }),
+        mkdir(v2, { recursive: true }),
+      ]);
+      const nativeBytes =
+        '---\nname: native-stays\ndescription: NATIVE_LOCAL_STAYS\n---\nKeep native Skill.\n';
+      await writeFile(join(local, 'SKILL.md'), nativeBytes);
+      await writeFile(
+        join(v1, 'SKILL.md'),
+        '---\nname: house-rules\ndescription: MANAGED_VERSION_ONE\n---\nVersion 1.\n'
+      );
+      await writeFile(
+        join(v2, 'SKILL.md'),
+        '---\nname: house-rules\ndescription: MANAGED_VERSION_TWO\n---\nVersion 2.\n'
+      );
+      f.capability.bound = true;
+
+      const first = await f.open();
+      expect(
+        await (
+          await first.startTurn({
+            ...turnInput(f.dirs, { turnId: 'tu_01890f3e-0000-7000-8000-000000000101' }),
+            skillTargetPaths: [{ id: 'house-rules', targetPath: v1 }],
+          })
+        ).settled
+      ).toMatchObject({ status: 'completed' });
+      const firstText = requestTexts(f.inference.requests[0]!).join('\n');
+      expect(firstText).toContain('NATIVE_LOCAL_STAYS');
+      expect(firstText).toContain('MANAGED_VERSION_ONE');
+      expect(firstText).not.toContain('MANAGED_VERSION_TWO');
+      const handle = await first.nativeHandle();
+      if (handle.state !== 'ready') throw new Error('Expected exact ready reference.');
+      await first.close();
+
+      const updated = await f.open(handle.reference);
+      expect(
+        await (
+          await updated.startTurn({
+            ...turnInput(f.dirs, { turnId: 'tu_01890f3e-0000-7000-8000-000000000102' }),
+            skillTargetPaths: [{ id: 'house-rules', targetPath: v2 }],
+          })
+        ).settled
+      ).toMatchObject({ status: 'completed' });
+      const secondText = requestTexts(f.inference.requests[1]!).join('\n');
+      expect(secondText).toContain('NATIVE_LOCAL_STAYS');
+      expect(secondText).toContain('MANAGED_VERSION_TWO');
+      expect(secondText).not.toContain('MANAGED_VERSION_ONE');
+      expect(await updated.nativeHandle()).toEqual(handle);
+      await updated.close();
+
+      const cleared = await f.open(handle.reference);
+      expect(
+        await (
+          await cleared.startTurn({
+            ...turnInput(f.dirs, { turnId: 'tu_01890f3e-0000-7000-8000-000000000103' }),
+            skillTargetPaths: [],
+          })
+        ).settled
+      ).toMatchObject({ status: 'completed' });
+      const thirdText = requestTexts(f.inference.requests[2]!).join('\n');
+      expect(thirdText).toContain('NATIVE_LOCAL_STAYS');
+      expect(thirdText).not.toContain('MANAGED_VERSION_ONE');
+      expect(thirdText).not.toContain('MANAGED_VERSION_TWO');
+      expect(await cleared.nativeHandle()).toEqual(handle);
+      expect(await readFile(join(local, 'SKILL.md'), 'utf8')).toBe(nativeBytes);
+      await cleared.close();
+    },
+    TIMEOUT
+  );
+
+  it(
+    'refuses to start and names the Skill when Pi cannot load a managed Skill',
+    async () => {
+      const f = await fixture(() => ({ text: 'unexpected' }));
+      const good = join(f.dirs.root, 'good-skill');
+      const broken = join(f.dirs.root, 'broken-skill');
+      await Promise.all([mkdir(good, { recursive: true }), mkdir(broken, { recursive: true })]);
+      await writeFile(
+        join(good, 'SKILL.md'),
+        '---\nname: good-skill\ndescription: Good managed Skill.\n---\nGood.\n'
+      );
+      await writeFile(join(broken, 'SKILL.md'), '---\nname: broken-skill\n---\nNo description.\n');
+      f.capability.bound = true;
+
+      const session = await f.open();
+      const failure = await session
+        .startTurn({
+          ...turnInput(f.dirs),
+          skillTargetPaths: [
+            { id: 'good-skill', targetPath: good },
+            { id: 'broken-skill', targetPath: broken },
+          ],
+        })
+        .catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(PiAdapterError);
+      expect((failure as Error).message).toContain('broken-skill');
+      expect((failure as { skillSupply?: unknown }).skillSupply).toEqual({
+        entry: 'broken-skill',
+        problem: 'runtime_load_failed',
+      });
+      expect(f.inference.requests).toHaveLength(0);
       await session.close();
     },
     TIMEOUT

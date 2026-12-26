@@ -41,7 +41,8 @@ export function readNotebookPage(
   id: string,
   content: string,
   owner: KnowledgeOwnerScope['kind'],
-  scopeSchema?: ParseScopeKnowledgeSchemaResult
+  scopeSchema?: ParseScopeKnowledgeSchemaResult,
+  expectedOwnerScope?: KnowledgeOwnerScope
 ): {
   readonly id: string;
   readonly content: string;
@@ -64,6 +65,7 @@ export function readNotebookPage(
     content,
     ...(parsed ? { document: parsed } : {}),
     ...(scopeSchema ? { scopeSchema } : {}),
+    ...(expectedOwnerScope ? { expectedOwnerScope } : {}),
   });
   return {
     id,

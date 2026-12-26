@@ -1,4 +1,8 @@
 import {
+  type SuppressionConfirmationDetails,
+  SuppressionConfirmationDetailsSchema,
+} from '@openkit/app-api-schemas';
+import {
   ApiCallError,
   type CoreClient,
   createRequestId,
@@ -99,6 +103,7 @@ export const workspaceKeys = {
   agents: (workspaceId: string) => ['agents', workspaceId] as const,
   workers: (workspaceId: string) => ['workspace-workers', workspaceId] as const,
   knowledge: (workspaceId: string) => ['knowledge', workspaceId] as const,
+  knowledgeMasks: (workspaceId: string) => ['knowledge-masks', workspaceId] as const,
   knowledgeSources: (workspaceId: string) => ['knowledge-sources', workspaceId] as const,
   knowledgeIndexes: (workspaceId: string) => ['knowledge-indexes', workspaceId] as const,
   catalog: (workspaceId: string) => ['catalog', workspaceId] as const,
@@ -137,6 +142,96 @@ export type KnowledgeProposalDecisionInput = {
   source: Extract<AttentionRow['source'], { type: 'knowledge' }>;
   decision: KnowledgeProposalDecision;
 };
+/** Unified Proposal preview payload returned by Workspace, Memory, and Server proposal readers. */
+export type KnowledgeProposalPreview = Awaited<
+  ReturnType<CoreClient['operations']['knowledge.proposal.read']>
+>;
+
+type KnowledgeProposalSource = KnowledgeProposalDecisionInput['source'];
+
+/** Whether a Knowledge attention source belongs to the given Workspace notebook. */
+export function isWorkspaceKnowledgeProposalSource(
+  source: KnowledgeProposalSource,
+  workspaceId: string
+): boolean {
+  const scope = source.ownerScope as
+    | { readonly kind?: unknown; readonly workspaceId?: unknown }
+    | undefined;
+  return scope?.kind === 'workspace' && scope.workspaceId === workspaceId;
+}
+
+/** Whether the Web knows how to read and decide a Knowledge attention source's owning notebook. */
+export function isSupportedKnowledgeProposalOwnerScope(source: KnowledgeProposalSource): boolean {
+  const scope = source.ownerScope as
+    | { readonly kind?: unknown; readonly workspaceId?: unknown; readonly userId?: unknown }
+    | undefined;
+  if (!scope) return false;
+  if (scope.kind === 'workspace') return scope.workspaceId === source.workspaceId;
+  if (scope.kind === 'user') return typeof scope.userId === 'string' && scope.userId.length > 0;
+  return scope.kind === 'server';
+}
+
+/** Stable cache key segment distinguishing Workspace, User Memory, and Server Knowledge owners. */
+export function knowledgeProposalOwnerScopeKey(
+  ownerScope: KnowledgeProposalSource['ownerScope']
+): string {
+  const scope = ownerScope as
+    | { readonly kind?: unknown; readonly workspaceId?: unknown; readonly userId?: unknown }
+    | undefined;
+  if (scope?.kind === 'workspace' && typeof scope.workspaceId === 'string') {
+    return `workspace:${scope.workspaceId}`;
+  }
+  if (scope?.kind === 'user' && typeof scope.userId === 'string') {
+    return `user:${scope.userId}`;
+  }
+  if (scope?.kind === 'server') return 'server';
+  return 'unknown';
+}
+
+/** Plain label identifying non-Workspace Knowledge Proposals in Needs you and review rows. */
+export function knowledgeProposalOwnerLabel(
+  ownerScope: KnowledgeProposalSource['ownerScope']
+): string | null {
+  const scope = ownerScope as { readonly kind?: unknown } | undefined;
+  if (scope?.kind === 'workspace') return null;
+  if (scope?.kind === 'user') return 'Personal Memory';
+  if (scope?.kind === 'server') return 'Server Knowledge';
+  return 'Unsupported notebook';
+}
+
+/** Reads one Knowledge Proposal preview from its exact owning notebook operation. */
+export function readKnowledgeProposal(
+  client: CoreClient,
+  source: KnowledgeProposalSource,
+  options?: { readonly path?: string; readonly offset?: number }
+): Promise<KnowledgeProposalPreview> {
+  const scope = source.ownerScope as
+    | { readonly kind?: unknown; readonly workspaceId?: unknown; readonly userId?: unknown }
+    | undefined;
+  if (scope?.kind === 'workspace' && scope.workspaceId === source.workspaceId) {
+    return client.operations['knowledge.proposal.read']({
+      workspaceId: source.workspaceId,
+      proposalId: source.knowledgeProposalId,
+      ...(options?.path !== undefined ? { path: options.path } : {}),
+      ...(options?.offset !== undefined ? { offset: options.offset } : {}),
+    });
+  }
+  if (scope?.kind === 'user' && typeof scope.userId === 'string' && scope.userId.length > 0) {
+    return client.operations['memory.proposal.read']({
+      proposalId: source.knowledgeProposalId,
+      ...(options?.path !== undefined ? { path: options.path } : {}),
+      ...(options?.offset !== undefined ? { offset: options.offset } : {}),
+    });
+  }
+  if (scope?.kind === 'server') {
+    return client.operations['knowledge.server.proposal.read']({
+      proposalId: source.knowledgeProposalId,
+      ...(options?.path !== undefined ? { path: options.path } : {}),
+      ...(options?.offset !== undefined ? { offset: options.offset } : {}),
+    });
+  }
+  throw new Error('This Knowledge Proposal belongs to an unsupported notebook.');
+}
 /** Exact replayable Notebook page create bound to one Workspace. */
 export type CreateKnowledgeCommand = {
   workspaceId: string;
@@ -151,6 +246,25 @@ export type UpdateKnowledgeCommand = {
 export type DeleteKnowledgeCommand = {
   workspaceId: string;
   input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.delete']>[0], 'workspaceId'>;
+};
+/** Active or lifted Notebook mask metadata returned by `knowledge.notebook.masks`. */
+export type WorkspaceNotebookMask = Awaited<
+  ReturnType<CoreClient['operations']['knowledge.notebook.masks']>
+>['masks'][number];
+/** Exact replayable Workspace Knowledge mask command. */
+export type MaskKnowledgePageCommand = {
+  workspaceId: string;
+  input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.mask']>[0], 'workspaceId'>;
+};
+/** Exact replayable Workspace Knowledge bulk unmask command. */
+export type UnmaskKnowledgePagesCommand = {
+  workspaceId: string;
+  input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.unmask']>[0], 'workspaceId'>;
+};
+/** Exact replayable Workspace Knowledge restore command. */
+export type RestoreKnowledgeNotebookCommand = {
+  workspaceId: string;
+  input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.restore']>[0], 'workspaceId'>;
 };
 /** Exact replayable Knowledge Source registration bound to one Workspace. */
 export type RegisterKnowledgeSourceCommand = {
@@ -190,7 +304,11 @@ export type CheckKnowledgeHealthCommand = {
 
 /** Sort Needs-you rows longest-waiting first (oldest `createdAt` first). */
 export function sortByWaitingTime(rows: AttentionRow[]): AttentionRow[] {
-  return rows.toSorted((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  return rows.toSorted(
+    (a, b) =>
+      (a.createdAt ? new Date(a.createdAt).getTime() : 0) -
+      (b.createdAt ? new Date(b.createdAt).getTime() : 0)
+  );
 }
 
 /** The one Needs-you attention read of a Workspace, shared by every observer of that Workspace. */
@@ -532,6 +650,115 @@ export function knowledgeActionErrorMessage(error: unknown, fallback: string): s
     : fallback;
 }
 
+/**
+ * Extracts Core's structured `cascade_confirmation_required` details for a forget or mask preview.
+ * Returns null for any other error or malformed details.
+ */
+export function parseSuppressionConfirmation(
+  error: unknown
+): SuppressionConfirmationDetails | null {
+  if (
+    !(error instanceof ApiCallError) ||
+    error.status !== 409 ||
+    error.code !== 'cascade_confirmation_required'
+  ) {
+    return null;
+  }
+  const parsed = SuppressionConfirmationDetailsSchema.safeParse(error.details);
+  return parsed.success ? parsed.data : null;
+}
+
+/**
+ * Maps a Knowledge Proposal decision failure to plain copy and whether Core's write outcome is
+ * uncertain (network, 5xx, or 409 recovery_required on acceptance) versus a definitive pre-commit
+ * refusal (4xx conflict or validation/auth refusal).
+ */
+export function knowledgeProposalDecisionErrorMessage(
+  error: unknown,
+  decision: KnowledgeProposalDecision
+): { readonly message: string; readonly uncertain: boolean } {
+  if (decision === 'accepted') {
+    if (error instanceof ApiCallError && error.status === 409) {
+      if (error.code === 'conflict') {
+        const reason =
+          error.details && typeof error.details === 'object' && 'reason' in error.details
+            ? (error.details as { readonly reason?: unknown }).reason
+            : undefined;
+        if (reason === 'changed_page_conflict') {
+          return {
+            message:
+              'Another change updated this page before your decision. Refresh to inspect the latest version.',
+            uncertain: false,
+          };
+        }
+        if (reason === 'suppressed_page_conflict') {
+          return {
+            message: 'A page in this proposal is masked and cannot be accepted.',
+            uncertain: false,
+          };
+        }
+        if (reason === 'head_check_failed') {
+          return {
+            message: 'This proposal could not be published on the current notebook revision.',
+            uncertain: false,
+          };
+        }
+        return {
+          message: 'This proposal could not be accepted on the current notebook revision.',
+          uncertain: false,
+        };
+      }
+      return {
+        message: "We couldn't confirm the change. Check the proposal before deciding again.",
+        uncertain: true,
+      };
+    }
+    if (error instanceof ApiCallError && error.status < 500 && error.code !== 'recovery_required') {
+      return {
+        message: knowledgeActionErrorMessage(error, "Couldn't submit that proposal decision."),
+        uncertain: false,
+      };
+    }
+    return {
+      message: "We couldn't confirm the change. Check the proposal before deciding again.",
+      uncertain: true,
+    };
+  }
+  return { message: "Couldn't submit that proposal decision.", uncertain: false };
+}
+
+/** List Workspace Knowledge masks (active and lifted) across all pages when the caller holds mask access. */
+export function useWorkspaceNotebookMasks(workspaceId: string | null) {
+  const client = useCoreClient();
+  const operation = client.operations['knowledge.notebook.masks'];
+  return useQuery({
+    queryKey: workspaceKeys.knowledgeMasks(workspaceId ?? ''),
+    queryFn: async ({ signal }) => {
+      const masks: WorkspaceNotebookMask[] = [];
+      let cursor: string | undefined;
+      let resolvedWorkspaceId = workspaceId as string;
+      const seenCursors = new Set<string>();
+      for (;;) {
+        signal.throwIfAborted();
+        const page = await operation({
+          workspaceId: workspaceId as string,
+          includeLifted: true,
+          limit: 200,
+          ...(cursor ? { cursor } : {}),
+        });
+        resolvedWorkspaceId = page.workspaceId;
+        masks.push(...page.masks);
+        if (!page.nextCursor || seenCursors.has(page.nextCursor)) break;
+        seenCursors.add(page.nextCursor);
+        cursor = page.nextCursor;
+      }
+      return { workspaceId: resolvedWorkspaceId, masks, nextCursor: null };
+    },
+    enabled: Boolean(workspaceId && typeof operation === 'function'),
+    ...knowledgeListQuery,
+  });
+}
+
 const knowledgeListQuery = {
   retry: false,
   refetchOnMount: 'always' as const,
@@ -649,20 +876,46 @@ export function useCheckKnowledgeHealth() {
   });
 }
 
-/** Submit one Knowledge Proposal decision without claiming read-model settlement. */
+/** Submit one Knowledge Proposal decision to its exact owning notebook without claiming settlement. */
 export function useSubmitKnowledgeProposalDecision() {
   const client = useCoreClient();
   return useMutation({
-    mutationFn: (input: KnowledgeProposalDecisionInput) =>
-      client.operations['knowledge.proposal.decide']({
-        workspaceId: input.source.workspaceId,
-        proposalId: input.source.knowledgeProposalId,
-        proposalDigest: input.source.proposalDigest,
-        baseRevision: input.source.baseRevision,
-        candidateRevision: input.source.candidateRevision,
-        decision: input.decision,
-        requestId: createRequestId(),
-      }),
+    mutationFn: async (input: KnowledgeProposalDecisionInput): Promise<unknown> => {
+      const { candidateRevision } = input.source;
+      if (!candidateRevision) {
+        throw new Error('This Knowledge Proposal requires recovery and cannot be decided.');
+      }
+      const scope = input.source.ownerScope as
+        | { readonly kind?: unknown; readonly workspaceId?: unknown; readonly userId?: unknown }
+        | undefined;
+      const requestId = createRequestId();
+      if (scope?.kind === 'workspace' && scope.workspaceId === input.source.workspaceId) {
+        return client.operations['knowledge.proposal.decide']({
+          workspaceId: input.source.workspaceId,
+          proposalId: input.source.knowledgeProposalId,
+          candidateRevision,
+          decision: input.decision,
+          requestId,
+        });
+      }
+      if (scope?.kind === 'user' && typeof scope.userId === 'string' && scope.userId.length > 0) {
+        return client.operations['memory.proposal.decide']({
+          proposalId: input.source.knowledgeProposalId,
+          candidateRevision,
+          decision: input.decision,
+          requestId,
+        });
+      }
+      if (scope?.kind === 'server') {
+        return client.operations['knowledge.server.proposal.decide']({
+          proposalId: input.source.knowledgeProposalId,
+          candidateRevision,
+          decision: input.decision,
+          requestId,
+        });
+      }
+      throw new Error('This Knowledge Proposal belongs to an unsupported notebook.');
+    },
     retry: false,
   });
 }
@@ -712,6 +965,58 @@ export function useDeleteKnowledge() {
   });
 }
 
+/** @returns Mutation that masks one Workspace Knowledge page (preview or confirmed write). */
+export function useMaskKnowledgePage() {
+  const client = useCoreClient();
+  return useMutation({
+    mutationFn: (command: MaskKnowledgePageCommand) =>
+      client.operations['knowledge.notebook.mask']({
+        workspaceId: command.workspaceId,
+        ...command.input,
+      }),
+    retry: false,
+  });
+}
+
+/** @returns Mutation that lifts one or more active Workspace Knowledge masks. */
+export function useUnmaskKnowledgePages() {
+  const client = useCoreClient();
+  return useMutation({
+    mutationFn: (command: UnmaskKnowledgePagesCommand) =>
+      client.operations['knowledge.notebook.unmask']({
+        workspaceId: command.workspaceId,
+        ...command.input,
+      }),
+    retry: false,
+  });
+}
+
+/** @returns Mutation that restores selected historical Workspace Knowledge pages. */
+export function useRestoreKnowledgeNotebook() {
+  const client = useCoreClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (command: RestoreKnowledgeNotebookCommand) =>
+      client.operations['knowledge.notebook.restore']({
+        workspaceId: command.workspaceId,
+        ...command.input,
+      }),
+    retry: false,
+    onSuccess: async (_result, command) => {
+      await Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: workspaceKeys.knowledge(command.workspaceId) }),
+        queryClient.invalidateQueries({
+          queryKey: workspaceKeys.knowledgeMasks(command.workspaceId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: workspaceKeys.knowledgeIndexes(command.workspaceId),
+        }),
+        queryClient.invalidateQueries({ queryKey: workspaceKeys.attention(command.workspaceId) }),
+      ]);
+    },
+  });
+}
+
 /** Create a workspace from the first-run / new-workspace form. */
 export function useCreateWorkspace() {
   const client = useCoreClient();
@@ -737,6 +1042,8 @@ function acceptsAttentionAnchor(path: string): boolean {
 
 /** Open the owning workspace-change, thread, goal, or artifact surface for a Needs-you row. */
 export function openHrefForRow(row: AttentionRow): string | null {
+  // Knowledge rows open inline or via Open in Knowledge (Workspace-owned only), never via Open.
+  if (row.source.type === 'knowledge') return null;
   const resolved = resolve(attentionRefFromRow(row));
   if (!('path' in resolved)) return null;
   // Knowledge and agent readiness had no Open link.
@@ -1132,7 +1439,8 @@ export function completionLabel(completedAt: string, now = Date.now()): string {
 }
 
 /** Human-readable waiting label from an ISO timestamp. */
-export function waitingLabel(createdAt: string, now = Date.now()): string {
+export function waitingLabel(createdAt: string | undefined, now = Date.now()): string | null {
+  if (!createdAt) return null;
   const ms = Math.max(0, now - new Date(createdAt).getTime());
   const minutes = Math.floor(ms / 60_000);
   if (minutes < 1) return 'Waiting just now';

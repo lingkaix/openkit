@@ -181,8 +181,8 @@ export interface VaultBackend {
   store(input: VaultStoreInput, commit: CommitVaultVersion): Promise<VaultReferenceRecord>;
   /** Gives a reference a new current version when `commit` stores it, with the same failures. */
   rotate(input: VaultRotateInput, commit: CommitVaultVersion): Promise<VaultReferenceRecord>;
-  /** Destroys the material of a reference that Core has withdrawn. It never fails the withdrawal. */
-  erase(input: VaultEraseInput): Promise<void>;
+  /** Destroys the material of a reference that Core has withdrawn. Returns true when erased or absent, false when not erased yet. */
+  erase(input: VaultEraseInput): Promise<boolean>;
   /** Lists non-secret inventory metadata of the asked references, each proven by its files. */
   listReferences(input?: VaultListReferencesInput): Promise<VaultReferenceInventoryEntry[]>;
   /**
@@ -378,7 +378,9 @@ class LockedVaultBackend implements VaultBackend {
   }
 
   /** The next unlock erases it. */
-  public async erase(): Promise<void> {}
+  public async erase(): Promise<boolean> {
+    return false;
+  }
 
   public async listReferences(): Promise<never> {
     throw this.lockedError();

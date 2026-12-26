@@ -55,9 +55,10 @@ function open({
         summary: 'Update notes',
         source: {
           workspaceId: WS,
+          ownerScope: { kind: 'workspace', workspaceId: WS },
           type: 'knowledge',
           knowledgeProposalId: 'draft',
-          proposalDigest: 'digest',
+          versionNumber: 1,
           baseRevision: 'base',
           candidateRevision: 'candidate',
           status: 'pending',
@@ -164,8 +165,6 @@ describe('Needs you decisions', () => {
       expect(proposalDecision).toHaveBeenCalledExactlyOnceWith({
         workspaceId: WS,
         proposalId: 'draft',
-        proposalDigest: 'digest',
-        baseRevision: 'base',
         candidateRevision: 'candidate',
         decision: 'rejected',
         requestId: expect.any(String),

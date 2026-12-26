@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { KnowledgeRetrievalResponseSchema } from './models/knowledge-records.js';
 import {
   ADMINISTRATOR_CLEANUP_MAX_BYTES,
   ADMINISTRATOR_CLEANUP_MAX_ENTRIES,
@@ -7,8 +8,6 @@ import {
   ApplyKnowledgeSchemaRequestSchema,
   ArtifactReviewViewSchema,
   AuthorizedWorkspaceSummarySchema,
-  BackendWorkspaceHandleReaderSchema,
-  BackendWorkspaceHandleSchema,
   CandidateSetRecordReaderSchema,
   CandidateSetRecordSchema,
   ConsumeOpenKitBootstrapTokenRequestSchema,
@@ -77,6 +76,7 @@ import {
   WorkspaceReconciliationRecordReaderSchema,
   WorkspaceReconciliationRecordSchema,
   WorkspaceRecoveryDecisionSchema,
+  WorkspaceRestoreKnowledgeSchemaChangeSchema,
   WorkspaceRetirementResponseSchema,
   WorkspaceSnapshotReportSchema,
   WorkspaceSyncReviewPatchPayloadSchema,
@@ -138,22 +138,6 @@ describe('@openkit/protocol/retained U08 cohort', () => {
     expect(
       WorkspaceMaterializationRecordReaderSchema.parse({ ...materialization, additive: 'drop' })
     ).toEqual(materialization);
-
-    const handle = {
-      id: 'h-1',
-      workspaceId: wsId,
-      materializationRecordId: 'mat-1',
-      backendKind: 'docker' as const,
-      packageSnapshotId: 'pkg-1',
-      workerSessionId: 'sess-1',
-      transportRefs: [{ kind: 'volume', ref: 'v-1' }],
-      cleanupStatus: 'pending' as const,
-      retention: 'until-reconciliation' as const,
-      createdAt: ts,
-      updatedAt: ts,
-    };
-    expect(BackendWorkspaceHandleSchema.parse(handle)).toEqual(handle);
-    expect(BackendWorkspaceHandleReaderSchema.parse({ ...handle, extra: 1 })).toEqual(handle);
 
     const manifest = {
       id: 'm-1',
@@ -318,6 +302,25 @@ describe('@openkit/protocol/retained U08 cohort', () => {
         nextAction: 'none',
       }).disposition
     ).toBe('verified');
+    expect(
+      WorkspaceRestoreKnowledgeSchemaChangeSchema.parse({
+        status: 'changed',
+        restoredSchemaVersion: 'openkit-scope-knowledge-schema-v2',
+        restoredSchemaDigest: `sha256:${'a'.repeat(64)}`,
+        replacedSchemaVersion: 'openkit-scope-knowledge-schema-v2',
+        replacedSchemaDigest: `sha256:${'b'.repeat(64)}`,
+      }).status
+    ).toBe('changed');
+    expect(
+      WorkspaceRestoreKnowledgeSchemaChangeSchema.safeParse({
+        status: 'changed',
+        restoredSchemaVersion: 'openkit-scope-knowledge-schema-v2',
+        restoredSchemaDigest: `sha256:${'a'.repeat(64)}`,
+        replacedSchemaVersion: null,
+        replacedSchemaDigest: null,
+        schemaText: 'must-not-be-stored',
+      }).success
+    ).toBe(false);
   });
 
   it('validates runtime-evidence, workspace-membership, and access-scope retained codecs strictly', () => {
@@ -665,6 +668,39 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
     const given = { ...trace, selected: [{ reference: overview, ...page }] };
     expect(KnowledgeRetrievalTraceSchema.parse(given)).toEqual(given);
     expect(KnowledgeRetrievalTraceReaderSchema.parse(given)).toEqual(given);
+
+    // Literal stored JSON traces with delivery: 'navigation-overview', without delivery, and with an unknown delivery value.
+    const navTrace = JSON.parse(
+      JSON.stringify({
+        ...trace,
+        selected: [{ reference: pageRef, ...page, delivery: 'navigation-overview' }],
+      })
+    );
+    const fullTrace = JSON.parse(
+      JSON.stringify({
+        ...trace,
+        selected: [{ reference: pageRef, ...page }],
+      })
+    );
+    const unknownDeliveryTrace = JSON.parse(
+      JSON.stringify({
+        ...trace,
+        selected: [{ reference: pageRef, ...page, delivery: 'summary-only' }],
+      })
+    );
+    expect(KnowledgeRetrievalTraceSchema.parse(navTrace)).toEqual(navTrace);
+    expect(KnowledgeRetrievalTraceReaderSchema.parse(navTrace)).toEqual(navTrace);
+    expect(KnowledgeRetrievalTraceSchema.parse(fullTrace)).toEqual(fullTrace);
+    expect(KnowledgeRetrievalTraceReaderSchema.parse(fullTrace)).toEqual(fullTrace);
+    expect(KnowledgeRetrievalTraceSchema.safeParse(unknownDeliveryTrace).success).toBe(false);
+    expect(KnowledgeRetrievalTraceReaderSchema.safeParse(unknownDeliveryTrace).success).toBe(false);
+    expect(
+      KnowledgeRetrievalResponseSchema.safeParse({
+        ...trace,
+        workspaceId: wsId,
+        selected: [{ reference: pageRef, ...page, score: 1, delivery: 'navigation-overview' }],
+      }).success
+    ).toBe(false);
     const log = { ...overview, objectId: 'log' };
     for (const refused of [
       { ...trace, selected: [{ reference: log, ...page }] },
@@ -689,6 +725,7 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
     expect(
       KnowledgeManagerDraftedProposalSchema.parse({
         id: 'prop-1',
+        versionNumber: 1,
         workspaceId: wsId,
         operation: 'notebook-change',
         ownerScope: { kind: 'workspace', workspaceId: wsId },
@@ -706,6 +743,7 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
     expect(
       KnowledgeProposalReviewSchema.parse({
         proposalId: 'prop-1',
+        versionNumber: 1,
         workspaceId: wsId,
         ownerScope: { kind: 'workspace', workspaceId: wsId },
         baseRevision: rev1,
@@ -714,7 +752,6 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
         requestId: reqId,
         decision: 'accepted',
         actor: { kind: 'user', id: usrId },
-        proposalDigest: digest,
         changedPageIds: ['notes'],
         contentDigest: digest,
         targetAbsentAtDecision: null,

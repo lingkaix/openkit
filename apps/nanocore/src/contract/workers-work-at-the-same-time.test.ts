@@ -9,6 +9,7 @@ import {
   endOfTask,
   firstRun,
   type OutsideHost,
+  oneWorkerPerSandbox,
   openWorkers,
   readTask,
   scheduleWork,
@@ -37,7 +38,7 @@ const startOfAWorker = () => new Promise((resolve) => setTimeout(resolve, 15_000
 
 /** Opens a Host with room for two Workers, whose Workers work until the case lets them end. */
 async function openTwoPlaces() {
-  const { core, host } = await openWorkers(seed);
+  const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
   await host.disconnect();
   host.capacity = 2;
   const ends = new Map<string, () => void>();

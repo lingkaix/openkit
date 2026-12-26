@@ -524,28 +524,38 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
     }
     await stopCores();
 
-    // (B) Goal Plan WITHOUT vault.use: Worker does NOT receive the secret.
+    // (B) Goal Plan WITHOUT vault.use: Coordinator dispatch is refused before any Task starts.
     const rootWithoutVault = await copyRoot(seed.team.dataRoot);
     await wireAgents(rootWithoutVault, workspaceId, secret.grantId, false);
     const seedWithoutVault: WorkerSeed = {
       ...seed,
       team: { ...seed.team, dataRoot: rootWithoutVault },
     };
+    const dispatchRefusals: unknown[] = [];
     const goalWithoutVault = await openGoal(seedWithoutVault, provider, (view: CoordinatorView) => {
       const planning = planFirst(view);
       if (planning) return planning;
-      return view.record.tasks.length + view.results.length === 0
-        ? dispatchFor(view.record, 'Try without vault.use.')
-        : { text: 'Given.' };
+      if (view.results.length > 0) {
+        dispatchRefusals.push(...view.results);
+        return { text: 'Refused at dispatch.' };
+      }
+      return dispatchFor(view.record, 'Try without vault.use.');
     });
     await goalWithoutVault.decide('goal.plan.approve');
-    const [task] = await goalWithoutVault.shows('the dispatched Goal Task', ({ tasks }) =>
-      tasks.length > 0 ? tasks : null
-    );
-    const [turn] = task.turns;
     await expect
-      .poll(async () => (await goalWithoutVault.turn(task.threadId, turn.turnId)).status, PATIENCE)
-      .toBe('failed');
+      .poll(
+        async () => (await goalWithoutVault.items(goalWithoutVault.address.threadId)).at(-1)?.text,
+        PATIENCE
+      )
+      .toBe('Refused at dispatch.');
+    expect(dispatchRefusals).toEqual([
+      {
+        code: 'goal_task_not_allowed',
+        message:
+          'The chosen Agent needs the right vault.use on this Workspace, and the approved Plan does not grant it. Propose a new Plan that grants vault.use on this Workspace container, and wait for approval.',
+      },
+    ]);
+    expect((await goalWithoutVault.read()).tasks).toEqual([]);
     expect(goalWithoutVault.host.turns).toEqual([]);
     const receipts = ok(
       await goalWithoutVault

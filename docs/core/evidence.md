@@ -71,13 +71,13 @@ An execution substrate's private epoch identity, process identifiers, roots, soc
 
 Audit should store references, summaries, hashes, stable IDs, or redacted excerpts where needed.
 
-An audit actor uses the `ActorRef` semantics from `docs/core/identity.md`. Display names and email addresses may appear only as redacted point-in-time summaries; they are not durable actor identifiers. The record also names the kind of the presented credential and, when the credential has a record, its identity. Actor identity does not replace credential identity: incident review must still find the actions that were made through a revoked credential. This record of the credential contains no entry channel, secret material, header, cookie, Token hash or invitation secret. A credential identity in the history grants no authority, also after a Workspace export and import.
+An audit actor uses the `ActorRef` semantics from `docs/core/identity.md`. Display names and email addresses may appear only as redacted point-in-time summaries; they are not durable actor identifiers. The record also names the kind of the presented credential and, when the credential has a record, its identity. Actor identity does not replace credential identity: incident review must still find the actions that were made through a revoked credential. This record of the credential contains no entry name, secret material, header, cookie, Token hash or invitation secret. A credential identity in the history grants no authority, also after a Workspace export and import.
 
 ### Audit Source Of Truth
 
 `docs/core/storage.md` owns persistence and source-of-truth placement. Audit owns the semantic projection, query, filtering, and retention requirements independently of the storage mechanism.
 
-The start of the Server, its readiness and the administration of the Vault are recorded in the Audit of the kernel, which survives the loss of the other stores. A pairing of a channel account, or its end, commits together with its Audit record.
+The start of the Server, its readiness and the administration of the Vault are recorded in the Audit of the kernel, which survives the loss of the other stores. The issue or revocation of a [Channel Token](identity.md#inbound-credentials) commits together with its Audit record. The record identifies the integration, the responsible User and whether that User administered the deployment at the time of the binding change, even when another actor revokes the Token. The history survives closure of the Channel.
 
 For a [governed repair call](mediation.md#governed-repair-calls), record admission through the existing `permission.decision` event and link its PermissionDecision. The kernel `reserve` step records the committed repair-call reservation under the original repair entry. Keep a Policy allow, a refusal for insufficient allowance, and a Provider call distinct.
 

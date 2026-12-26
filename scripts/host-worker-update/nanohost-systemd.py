@@ -199,7 +199,9 @@ class SystemdMaintenance:
 
     def _guard_bytes(self):
         """Bind persistent inhibition to a volatile permit consumed before execution."""
+        permit_dir = str(Path(self.permit).parent)
         return ("[Unit]\nConditionPathExists=" + self.permit + "\n[Service]\nRestart=no\n"
+                "BindPaths=-" + permit_dir + "\n"
                 "ExecStartPre=/usr/bin/rm -- " + self.permit + "\n").encode()
 
     def _guard(self):

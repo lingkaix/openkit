@@ -2181,6 +2181,48 @@ describe('Gateway dependency and routing completion', () => {
     }
   );
 
+  it('shows the shipped tier note, hides manual pick, and saves routes: "shipped" cleanly', async () => {
+    const user = userEvent.setup();
+    const original = {
+      schemaVersion: 1,
+      enabled: true,
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'tier',
+          displayName: 'Tier',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
+          routes: 'shipped',
+          routing: { strategy: 'manual', pick: 'stale-member' },
+        },
+      ],
+    };
+    const updateFile = vi.fn().mockResolvedValue({ file: { revision: 'shipped-saved' } });
+    const client = makeClient({
+      operations: {
+        'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+        'runtime.file-read': vi.fn().mockResolvedValue({
+          file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'shipped-read' },
+          content: JSON.stringify(original),
+        }),
+        'runtime.file-update': updateFile,
+      },
+    });
+    renderScreen(client);
+    await user.click(await screen.findByRole('button', { name: 'Edit route' }));
+    expect(
+      await screen.findByText(
+        /OpenKit chooses the models for this name from the providers you connected/i
+      )
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText('Pinned direct member id (optional)')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save routes' }));
+    await waitFor(() => expect(updateFile).toHaveBeenCalled());
+    const saved = JSON.parse(updateFile.mock.calls[0]![0].content).logicalModels[0];
+    expect(saved.routes).toBe('shipped');
+    expect(saved.routing).toEqual({ strategy: 'manual' });
+  });
+
   it('retains the exact draft and original revision after conflict until explicit source reload', async () => {
     const user = userEvent.setup();
     const read = vi.fn().mockResolvedValue({

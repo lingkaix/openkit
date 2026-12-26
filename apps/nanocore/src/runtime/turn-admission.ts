@@ -1,4 +1,5 @@
 import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
+import type { PolicyDecision } from '@openkit/policy-kernel';
 import type { InterruptTurnRequestSchema, SubmitTurnInputRequestSchema } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { z } from 'zod';
@@ -7,19 +8,27 @@ import { agentNotReadyMessage, computeReadiness, isAgentLaunchable } from '../ag
 import { selectAgent } from '../agents/selector.js';
 import {
   type AgentSetupResolverDependencies,
+  agentRequiredPlanRights,
   resolveAgentSetup,
 } from '../agents/setup-resolver.js';
 import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
-import { authorizeWorkspace } from '../auth/operation-authorizer.js';
+import { authorizeWorkspace, currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { captureCoverageOf, resolveDefaultAgentId } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import { workspaceAuthority } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { goalTaskOperations } from './goal-task-operations.js';
+import { whyGoalTaskEnvelopeRefuses } from './goal-task-plan.js';
 import type { TurnMetadata } from './history-records.js';
 import {
   type StartCommand,
@@ -259,9 +268,63 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       .catch((error: unknown) => logRedactedErrorCause('turn_not_stopped', error));
   }
 
+  /**
+   * Refuses a human continuation on a Goal Task Thread when the caller is not the Goal's
+   * responsible person, the Card or Task has ended, or the current approved Plan no longer grants
+   * the chosen Agent, its setup rights, or the Task's declared resources.
+   */
+  async function checkGoalTaskContinuation(
+    actor: Actor,
+    workspaceId: string,
+    threadId: string,
+    agentId: string
+  ): Promise<void> {
+    const task = await getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+      goalTaskOperations.ops.scope,
+      { workspaceId, threadId, turnId: null, caller: CORE_CALLER }
+    );
+    if (!task) return;
+    const humanKernel = await withWorkerWorkspaceMembership(
+      admission,
+      workspaceAuthority(admission, actor, workspaceId),
+      () => {
+        let kernel: PolicyDecision | undefined;
+        currentWorkspaceAuthority(
+          admission,
+          workspaceId,
+          { kind: 'user', id: actor.userId },
+          'turn.run',
+          true,
+          actor,
+          {
+            onEvaluation: ({ decision }) => {
+              kernel = decision;
+            },
+          }
+        );
+        if (!kernel) {
+          const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+          throw new OperationError(code, message, status);
+        }
+        return kernel;
+      }
+    );
+    const refusal = whyGoalTaskEnvelopeRefuses(task, {
+      workspaceId,
+      agentId,
+      responsibleUserId: actor.userId,
+      humanKernel,
+      requiredRights: agentRequiredPlanRights(runtimeConfig.current(), workspaceId, agentId),
+      isGiven: false,
+    });
+    if (refusal) throw new OperationError(refusal.code, refusal.message, refusal.status);
+  }
+
   return {
     hasRoom,
     checkWorkerTurn,
+    checkGoalTaskContinuation,
     checkSetup,
     begin,
     stopWorker,
@@ -291,6 +354,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         ? factsOf(workspaceId, request, { agentId: earlier.agentId })
         : checkWorkerTurn(command, actor, workspaceId, request);
       if (!earlier) {
+        await checkGoalTaskContinuation(actor, workspaceId, threadId, facts.agentId);
         resolveDelegatedBy({
           kind: 'handover',
           actor: { kind: 'agent', id: facts.agentId, responsibleUserId: actor.userId },

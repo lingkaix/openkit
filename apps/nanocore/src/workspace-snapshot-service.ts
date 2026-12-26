@@ -4,6 +4,7 @@ import { createZstdCompress } from 'node:zlib';
 import { allocateEntityId, RequestIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
+  type WorkspaceRestoreKnowledgeSchemaChange,
   type WorkspaceSnapshotReport,
   WorkspaceSnapshotReportSchema,
 } from '@openkit/protocol/retained';
@@ -33,11 +34,13 @@ import {
   workspaceArchiveHeader,
 } from './storage/workspace-archive.js';
 import {
+  DATABASE_CHECK,
   lostWorkerFilesOf,
   type ServerWorkspaceBackupManifest,
   type ServerWorkspaceBackupPurpose,
   type ServerWorkspaceBackupRequestBinding,
 } from './storage/workspace-backup-bundle.js';
+import { collectRestoreWarnings } from './storage/workspace-copy.js';
 import { coreTarget } from './storage/workspace-target.js';
 import {
   type CoreWorkspaceRegistryRecord,
@@ -46,6 +49,7 @@ import {
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
 import { throwWorkspaceError, withWorkspaceMembershipGate } from './workspace-provisioning.js';
+import { WORKSPACE_RECORDS } from './workspace-record-families.js';
 import {
   openRestored,
   placeRestore,
@@ -131,6 +135,7 @@ export function buildSnapshotReport(input: {
   readonly manifestDigest: string;
   readonly currentRevision?: number | undefined;
   readonly interruptedTurnIds?: readonly string[] | undefined;
+  readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
 }): WorkspaceSnapshotReport {
   const totalBytes = input.manifest.inventory.reduce((sum, entry) => sum + entry.bytes, 0);
   const topRoots = new Set<string>(['db']);
@@ -193,6 +198,9 @@ export function buildSnapshotReport(input: {
       source: { kind: 'live-workspace' },
       interruptedTurnIds: [...(input.interruptedTurnIds ?? [])],
       unknownEffectTurnIds: [],
+      ...(input.knowledgeSchemaChange !== undefined
+        ? { knowledgeSchemaChange: input.knowledgeSchemaChange }
+        : {}),
     },
     droppedSourceMemberIds: [],
     restrictedRecovery: false,
@@ -574,7 +582,7 @@ async function keepReplacedWorkspace(
     readonly withinFreeze: WorkspaceFreeze;
     readonly signal: AbortSignal;
   }
-): Promise<{ readonly manifestDigest: string; readonly peopleReadable: boolean }> {
+): Promise<{ readonly manifestDigest: string; readonly failedChecks: readonly string[] }> {
   const { replaced, backupId, request, signal } = input;
   const { workspaceId } = replaced;
   let captureError: unknown;
@@ -589,7 +597,7 @@ async function keepReplacedWorkspace(
       withinFreeze: input.withinFreeze,
       signal,
     });
-    if (capture) return { manifestDigest: capture.manifestDigest, peopleReadable: true };
+    if (capture) return { manifestDigest: capture.manifestDigest, failedChecks: [] };
   } catch (error) {
     captureError = error;
   }
@@ -597,14 +605,14 @@ async function keepReplacedWorkspace(
   const place = { dataRoot, workspaceId, sourceGeneration: replaced.activeDbGeneration! };
   const damage = await fileWorkerFindWorkspaceDamage(place, signal);
   if (!damage) throw captureError;
-  const { damageDigest, failedChecks, peopleReadable } = damage;
+  const { damageDigest, failedChecks } = damage;
   if (input.acceptDamagedState !== damageDigest) {
     throw new OperationError(
       'workspace_damaged',
       [
         'This Workspace is damaged.',
         'Core can replace it with the backup, and keeps the damaged state only as it was found: nobody can restore, open or download it.',
-        ...(peopleReadable ? [] : ['Its members cannot be read, so only its owner keeps access.']),
+        ...collectRestoreWarnings(WORKSPACE_RECORDS, failedChecks, DATABASE_CHECK),
         ...(input.legalHoldsReadable ? [] : ['Core cannot tell whether a legal hold protects it.']),
         'To go on, repeat the restore and accept this damage.',
       ].join(' '),
@@ -638,7 +646,7 @@ async function keepReplacedWorkspace(
       signal
     );
     reservation?.recordWritten(kept.bytes);
-    return { manifestDigest: kept.manifestDigest, peopleReadable };
+    return { manifestDigest: kept.manifestDigest, failedChecks };
   } finally {
     reservation?.release();
   }
@@ -739,6 +747,7 @@ export async function restoreWorkspaceBackupOffMain(
             manifestDigest: verified.manifestDigest,
             currentRevision: existingReceipt.record.registryRevision,
             interruptedTurnIds: existingReceipt.interruptedTurnIds,
+            knowledgeSchemaChange: existingReceipt.knowledgeSchemaChange,
           });
         }
         return null;
@@ -748,7 +757,20 @@ export async function restoreWorkspaceBackupOffMain(
       const earlyReplay = await lookupAndReplayRestoreReceipt();
       if (earlyReplay) return earlyReplay;
 
-      // 2. Run preflight, W7, preservation backup, staging, whole-root swap, W1 (or deterministic
+      // 2. Verify the entire source backup off-Main BEFORE freezing the Workspace or making any
+      //    preservation backup (rejects incompatible-version, damaged, or non-restorable bundles
+      //    without disturbing the live Workspace).
+      const verified = await fileWorkerVerifyWorkspaceBackup(
+        {
+          dataRoot,
+          workspaceId: input.workspaceId,
+          backupId: input.backupId,
+          expectedPurposes: ['backup', 'preservation'],
+        },
+        input.signal
+      );
+
+      // 3. Run preflight, W7, preservation backup, staging, whole-root swap, W1 (or deterministic
       //    three-layout reversal + W2) inside ONE uninterrupted Workspace freeze.
       const report = await client.withWorkspaceFreeze(
         input.workspaceId,
@@ -774,17 +796,6 @@ export async function restoreWorkspaceBackupOffMain(
             );
           }
 
-          // Verify the entire source backup off-Main BEFORE entering W7 (rejecting MOVE/final bundles).
-          const verified = await fileWorkerVerifyWorkspaceBackup(
-            {
-              dataRoot,
-              workspaceId: input.workspaceId,
-              backupId: input.backupId,
-              expectedPurposes: ['backup', 'preservation'],
-            },
-            input.signal
-          );
-
           const preservationBackupId = allocateEntityId('wsbak');
           const restoreOriginalKey = workspaceRestoreW7OriginalKey(
             input.workspaceId,
@@ -800,10 +811,11 @@ export async function restoreWorkspaceBackupOffMain(
             readonly committedW7Rev: number;
             readonly currentRevision: number;
             readonly interruptedTurnIds: readonly string[];
+            readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
           };
           try {
             // The replaced Workspace is kept before anything about it changes.
-            const { manifestDigest: preservationManifestDigest, peopleReadable } =
+            const { manifestDigest: preservationManifestDigest, failedChecks } =
               await keepReplacedWorkspace(dataRoot, {
                 caller: CORE_CALLER,
                 replaced: preflight.record,
@@ -850,7 +862,7 @@ export async function restoreWorkspaceBackupOffMain(
               verified,
               preservationBackupId,
               preservationManifestDigest,
-              peopleReadable,
+              failedChecks,
               fileAdmission: input.fileAdmission,
               budget,
             });
@@ -881,6 +893,7 @@ export async function restoreWorkspaceBackupOffMain(
                     w7Revision ?? inspection.w7?.toRevision ?? inspection.w1.toRevision - 1,
                   currentRevision: inspection.record?.registryRevision ?? inspection.w1.toRevision,
                   interruptedTurnIds: inspection.w1.interruptedTurnIds,
+                  knowledgeSchemaChange: inspection.w1.knowledgeSchemaChange,
                 };
               } else {
                 // If our exact W7 committed and is still current in Core, reverse it LIVE under this freeze!
@@ -920,9 +933,10 @@ export async function restoreWorkspaceBackupOffMain(
             manifestDigest: verified.manifestDigest,
             currentRevision: committedW1.currentRevision,
             interruptedTurnIds: committedW1.interruptedTurnIds,
+            knowledgeSchemaChange: committedW1.knowledgeSchemaChange,
           });
         },
-        { ...(input.signal ? { signal: input.signal } : {}) }
+        { ...(input.signal ? { signal: input.signal } : {}), tolerateCorruptCold: true }
       );
       return report;
     } catch (error) {

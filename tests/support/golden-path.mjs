@@ -642,6 +642,7 @@ async function install(providerPort) {
   assert.match(bearer ?? '', /^okt_/);
   secrets.push(bearer);
   await operation('nanohost.enroll', {
+    hostId: 'golden-path',
     targetSlot: 'A',
     expiresAt: new Date(Date.now() + 3600_000).toISOString(),
   });

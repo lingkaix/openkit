@@ -198,3 +198,46 @@ it('keeps the byte bound per object when the full selected batch exceeds 33 MiB'
   });
   expect(notebook.readRevision(revision).files).toMatchObject(changes);
 });
+
+it('distinguishes missing or unpublished revisions from repository damage in assertPublishedAncestryAsync', async () => {
+  const f = fixture(1);
+  const metadata = f.notebook.inspectRevision(f.revision).metadata;
+  const second = f.notebook.prepareAndPublishSync({
+    baseRevision: f.revision,
+    changes: { 'page-0.md': '# Updated\n' },
+    metadata: {
+      ...metadata,
+      changeRequest: { requestId: 'ancestry-2', inputDigest: `sha256:${'2'.repeat(64)}` },
+    },
+  });
+  const unpublished = await f.notebook.prepareAsync({
+    baseRevision: second,
+    changes: { 'page-0.md': '# Draft\n' },
+    metadata: {
+      ...metadata,
+      changeRequest: { requestId: 'ancestry-draft', inputDigest: `sha256:${'3'.repeat(64)}` },
+    },
+  });
+
+  // Published head and published ancestor both pass.
+  await expect(f.notebook.assertPublishedAncestryAsync(second)).resolves.toBeUndefined();
+  await expect(f.notebook.assertPublishedAncestryAsync(f.revision)).resolves.toBeUndefined();
+
+  // Missing 64-hex revision and unpublished commit are caller mistakes (`invalid_request`).
+  await expect(f.notebook.assertPublishedAncestryAsync('a'.repeat(64))).rejects.toMatchObject({
+    code: 'invalid_request',
+  });
+  await expect(f.notebook.assertPublishedAncestryAsync(unpublished)).rejects.toMatchObject({
+    code: 'invalid_request',
+  });
+
+  // Missing parent object during ancestry walk stays `recovery_required`, never `invalid_request`.
+  const selected = new KnowledgeNotebook({
+    repositoryPath: f.repositoryPath,
+    selectedRevision: second,
+  });
+  unlinkSync(join(f.repositoryPath, 'objects', f.revision.slice(0, 2), f.revision.slice(2)));
+  await expect(selected.assertPublishedAncestryAsync(f.revision)).rejects.toMatchObject({
+    code: 'recovery_required',
+  });
+});

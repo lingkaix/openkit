@@ -31,6 +31,7 @@ export const ControlAccessTokenLifecycleSchema = z.discriminatedUnion('kind', [
       workspaceIds: CreateOpenKitAccessTokenRequestSchema.shape.workspaceIds,
       expiresAt: CreateOpenKitAccessTokenRequestSchema.shape.expiresAt,
       forMcpClient: z.boolean().optional(),
+      selfMcpOAuth: z.literal(true).optional(),
       token: preparedToken,
     })
     .strict(),

@@ -1,5 +1,8 @@
-import type { AppSearchResult } from '@openkit/app-api-schemas';
-import type { SearchSource } from '../app-search.js';
+import {
+  APP_SEARCH_RESULT_LIMIT,
+  type SearchSource,
+  type SearchSourceResult,
+} from '../app-search.js';
 import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { fileWorkerSearchKnowledgePages } from '../storage/file-worker-client.js';
@@ -18,7 +21,7 @@ import {
  * Policy, and everything that the page came from through every page that it cites.
  */
 export function searchWorkspaceKnowledge(dataRoot: string): SearchSource {
-  return async ({ workspaceId, query, context }): Promise<AppSearchResult[]> => {
+  return async ({ workspaceId, query, context }): Promise<SearchSourceResult> => {
     try {
       if (context.kind === 'public') {
         const actor = publicOperationActor(context);
@@ -26,15 +29,16 @@ export function searchWorkspaceKnowledge(dataRoot: string): SearchSource {
           mutating: false,
           policyOperation: 'knowledge.read',
         });
-        if (!allowed) return [];
+        if (!allowed) return { items: [] };
       }
 
       const headRes = await readHeadOffMain(dataRoot, workspaceId, context.caller, {
         signal: context.signal,
       });
-      if (!headRes.head) return [];
+      if (!headRes.head) return { items: [] };
 
       const loaded = await loadNotebookForHead(
+        workspaceId,
         resolveDataRootPath(dataRoot, 'workspaces', workspaceId),
         headRes.head,
         context.signal
@@ -49,9 +53,14 @@ export function searchWorkspaceKnowledge(dataRoot: string): SearchSource {
         view,
         matches.map(({ id }) => ({ before: null, after: revision, paths: [`${id}.md`] }))
       );
-      return matches
-        .filter((_, index) => compared[index]?.isVisible)
-        .map(({ id, title }) => ({ kind: 'knowledge', id, title, workspaceId }));
+      const visible = matches.filter((_, index) => compared[index]?.isVisible);
+      const truncated = visible.length > APP_SEARCH_RESULT_LIMIT;
+      return {
+        items: visible
+          .slice(0, APP_SEARCH_RESULT_LIMIT)
+          .map(({ id, title }) => ({ kind: 'knowledge', id, title, workspaceId })),
+        ...(truncated ? { truncated: true } : {}),
+      };
     } catch (error) {
       mapKnowledgeError(error);
     }

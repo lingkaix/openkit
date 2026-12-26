@@ -6,7 +6,8 @@ import {
 
 const tuple = {
   proposalId: `kp_${'a'.repeat(64)}`,
-  proposalDigest: `sha256:${'b'.repeat(64)}`,
+  versionNumber: 1,
+  kind: 'edit' as const,
   baseRevision: '1'.repeat(64),
   candidateRevision: '2'.repeat(64),
   paths: ['note.md'],
@@ -36,9 +37,28 @@ describe('exact Proposal preview contract', () => {
         nextOffset: null,
       })
     ).toMatchObject({ before: null, after: '' });
+    expect(
+      ReadKnowledgeProposalResponseSchema.parse({
+        ...tuple,
+        versionNumber: 2,
+        previousVersion: {
+          versionNumber: 1,
+          baseRevision: '0'.repeat(64),
+          candidateRevision: '3'.repeat(64),
+        },
+        path: 'note.md',
+        previousBase: 'A',
+        before: 'B',
+        after: 'C',
+        nextOffset: null,
+      })
+    ).toMatchObject({ previousBase: 'A', before: 'B', after: 'C' });
     for (const invalid of [
+      { ...tuple, paths: [] },
+      { ...tuple, paths: [], path: 'note.md', before: null, after: '', nextOffset: null },
       { ...tuple, path: 'other.md', before: null, after: '', nextOffset: null },
       { ...tuple, before: '' },
+      { ...tuple, previousBase: 'A' },
       { ...tuple, path: 'note.md', before: '', after: 'x'.repeat(4097), nextOffset: 4096 },
       { ...tuple, baseRevision: 'x'.repeat(65536) },
     ])

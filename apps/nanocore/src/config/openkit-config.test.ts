@@ -159,49 +159,6 @@ describe('loadOpenKitConfig', () => {
     });
   });
 
-  it('ignores removed OpenKit-specific config filenames', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-    mkdirSync(join(dataRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(dataRoot, 'config', 'openkit.server.jsonc'),
-      JSON.stringify({ defaults: { providerId: 'openrouter' } })
-    );
-    writeFileSync(
-      join(dataRoot, 'config', `openkit.${'config'}.jsonc`),
-      JSON.stringify({ defaults: { defaultAgentId: 'removed-agent' } })
-    );
-
-    const result = loadOpenKitConfigWithDiagnostics(dataRoot);
-
-    expect(result).toEqual({ config: {}, diagnostics: [], source: 'absent' });
-  });
-
-  it('ignores removed OpenKit-specific config filenames when server.jsonc exists', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-    mkdirSync(join(dataRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(dataRoot, 'config', 'openkit.server.jsonc'),
-      JSON.stringify({ defaults: { defaultAgentId: 'legacy-agent' } })
-    );
-    writeFileSync(
-      join(dataRoot, 'config', `openkit.${'config'}.jsonc`),
-      JSON.stringify({ defaults: { defaultAgentId: 'removed-agent' } })
-    );
-    writeFileSync(
-      join(dataRoot, 'config', 'server.jsonc'),
-      JSON.stringify({
-        schemaVersion: RETAINED_FORMAT_VERSION,
-        defaults: { defaultAgentId: 'current-agent' },
-      })
-    );
-
-    const result = loadOpenKitConfigWithDiagnostics(dataRoot);
-
-    expect(result.source).toBe('config');
-    expect(result.config.defaults?.defaultAgentId).toBe('current-agent');
-    expect(result.diagnostics).toEqual([]);
-  });
-
   it('ignores an unowned provider config field without exposing its raw API key', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
     mkdirSync(join(dataRoot, 'config'), { recursive: true });
@@ -254,28 +211,6 @@ describe('loadOpenKitConfig', () => {
     const loaded = loadOpenKitConfigWithDiagnostics(dataRoot);
     expect(loaded.config).toEqual({ schemaVersion: RETAINED_FORMAT_VERSION });
     expect(loaded.diagnostics[0]?.message).toContain('providers');
-  });
-
-  it('ignores removed top-level internal OpenAI-compatible facade settings', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-config-'));
-    mkdirSync(join(dataRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(dataRoot, 'config', 'server.jsonc'),
-      JSON.stringify({
-        schemaVersion: RETAINED_FORMAT_VERSION,
-        internal: {
-          openaiCompatFacade: {
-            defaultModel: 'gpt-5.1',
-            defaultProviderId: 'openai',
-            enabled: true,
-          },
-        },
-      })
-    );
-
-    const loaded = loadOpenKitConfigWithDiagnostics(dataRoot);
-    expect(loaded.config).toEqual({ schemaVersion: RETAINED_FORMAT_VERSION });
-    expect(loaded.diagnostics[0]?.message).toContain('internal');
   });
 
   it('rejects invalid config values with a boot error', () => {

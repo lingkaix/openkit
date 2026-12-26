@@ -2,7 +2,14 @@
 import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { recordGivenPages } from '../knowledge/knowledge-given.js';
+import { conversationAnswerId, conversationMessageId } from '../runtime/core-run-turns.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createTurn, endTurn } from '../runtime/work-history-writes.js';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
@@ -89,6 +96,29 @@ const deletePage = async (id: string) =>
     expectedContentDigest: await digestOf(id),
     confirmRemoval: true,
   });
+const maskPage = async (pageId: string) => {
+  const { notebookRevision: baseRevision } = ok(await call('knowledge.notebook.list', {}));
+  const ask = await core.call(
+    'knowledge.notebook.mask',
+    { workspaceId, pageId, baseRevision, reason: 'Sensitive partner detail.' },
+    team.administrator.session
+  );
+  expect(ask.status, ask.raw).toBe(409);
+  const confirmationDigest = ask.body.details.confirmationDigest as string;
+  ok(
+    await core.call(
+      'knowledge.notebook.mask',
+      {
+        workspaceId,
+        pageId,
+        baseRevision,
+        reason: 'Sensitive partner detail.',
+        confirmationDigest,
+      },
+      team.administrator.session
+    )
+  );
+};
 const editPage = (id: string, body: string) =>
   change('update', { changes: [{ path: `${id}.md`, content: written('Violet lantern', body) }] });
 const writeOverview = (...lines: string[]) =>
@@ -221,6 +251,15 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
         pages: [{ ...lantern, state: 'withdrawn' }],
       };
     },
+    'an administrator masked the Workspace page': async () => {
+      await addPage('lantern', LANTERN);
+      await answerFrom(FOUND);
+      return {
+        change: () => maskPage('lantern'),
+        pages: [{ ...lantern, state: 'withdrawn' }],
+        overviewWithdrawn: true,
+      };
+    },
     'the conversation that the page rests on was closed': async () => {
       const { owner } = team;
       const { id: source } = ok(
@@ -234,6 +273,7 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
       return {
         change: () => restrictThread(core, workspaceId, owner, { target: source, readers: [] }),
         pages: [{ ...lantern, state: 'withdrawn' }],
+        overviewWithdrawn: true,
       };
     },
     'the person forgot the page of their Memory': async () => {
@@ -243,30 +283,19 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
       await remember(pageId, LANTERN);
       await answerFrom(FOUND, 'memory_ask');
       const change = async () => {
-        const { notebookRevision, pages } = await memory();
-        const { digest } = pages.find(({ id }: Any) => id === pageId);
-        const requestId = randomUUID();
-        const target = { pageId, notebookRevision, digest };
-        const asked = ok(await call('memory.forget.prepare', target, requestId));
-        const { pendingRequestId } = asked;
-        ok(
-          await call('approval.respond', {
-            threadId: asked.threadId,
-            turnId: asked.turnId,
-            approvalRequestId: pendingRequestId,
-            decision: 'granted',
-          })
-        );
-        ok(await call('memory.forget', { threadId: asked.threadId, pendingRequestId }, requestId));
+        const { notebookRevision: baseRevision } = await memory();
+        const preview = await core.call('memory.forget', { pageId, baseRevision }, session);
+        expect(preview.status).toBe(409);
+        expect(preview.body.code).toBe('cascade_confirmation_required');
+        const confirmationDigest = preview.body.details.confirmationDigest as string;
+        ok(await core.call('memory.forget', { pageId, baseRevision, confirmationDigest }, session));
       };
-      // The overview of a Memory is written anew without the page.
+      // The overview stays readable and drops only links to the forgotten page; the forgotten page itself is withdrawn.
       const gone = { notebook: 'user', state: 'withdrawn' };
       return {
         change,
-        pages: [
-          { ...gone, pageId: 'index' },
-          { ...gone, pageId },
-        ],
+        pages: [{ ...gone, pageId }],
+        overviewWithdrawn: true,
       };
     },
     'the page has another text': async () => {
@@ -297,7 +326,11 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
   };
 
   it.each(Object.entries(cases))('%s', async (_name, arrange) => {
-    const { change, pages } = await arrange();
+    const { change, pages, overviewWithdrawn } = (await arrange()) as {
+      change: () => Promise<unknown>;
+      pages: { notebook: string; pageId: string; state: string }[];
+      overviewWithdrawn?: boolean;
+    };
     const before = await say('Say it again.', 'As I said.');
     expect(toldOf(before.seen)).toBeNull();
     await change();
@@ -311,8 +344,17 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
     });
     expect(ok(next.response).turn.status).toBe('completed');
     expect(next.seen).toContain(ANSWER);
+    // An intervening Turn also saw the page in its per-Turn navigation overview, so masking,
+    // forgetting, or closing marks both answers withdrawn, while edits and ordinary deletion mark
+    // only the answer that read the page directly.
+    const expectedNextAnswers = overviewWithdrawn
+      ? [
+          { answerBeginsWith: 'As I said.', pages },
+          { answerBeginsWith: ANSWER, pages },
+        ]
+      : [{ answerBeginsWith: ANSWER, pages }];
     expect(toldOf(next.seen)).toMatchObject({
-      answers: [{ answerBeginsWith: ANSWER, pages }],
+      answers: expectedNextAnswers,
       isComplete: true,
     });
     const answer = { text: ANSWER, knowledge: { pages } };
@@ -325,7 +367,7 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
     const later = await say('Go on.', 'Done.');
     expect(toldOf(later.seen).answers).toMatchObject([
       { answerBeginsWith: 'I look again.', pages },
-      { answerBeginsWith: ANSWER, pages },
+      ...expectedNextAnswers,
     ]);
     expect(await publishedWith(MARKER)).toHaveLength(1);
   });
@@ -458,6 +500,15 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
   it('refuses the answer at once when the page is gone, and answers the next message', async () => {
     await addPage('lantern', LANTERN);
     const { response, seen } = await answerWhile(() => deletePage('lantern'), [{ text: ANSWER }]);
+    expect(response).toMatchObject(REFUSED);
+    expect(seen).toHaveLength(1);
+    expect(await publishedWith(MARKER)).toEqual([]);
+    ok((await say('And now?', 'I have to look again.')).response);
+  });
+
+  it('refuses the answer at once when an administrator masks the page while the Turn still writes', async () => {
+    await addPage('lantern', LANTERN);
+    const { response, seen } = await answerWhile(() => maskPage('lantern'), [{ text: ANSWER }]);
     expect(response).toMatchObject(REFUSED);
     expect(seen).toHaveLength(1);
     expect(await publishedWith(MARKER)).toEqual([]);
@@ -622,5 +673,231 @@ describe('A-POL-123: a run is told nothing while the Knowledge behind the answer
     ok((await say('Hello.', ANSWER)).response);
     await writeOverview('The violet lantern is lost.');
     await holds();
+  });
+});
+
+it('tells the model when a Server Knowledge page behind an earlier Turn changed or was masked', async () => {
+  const admin = team.administrator;
+  const adminWorkspaceId = ok(
+    await core.call('workspace.create', { name: `srv-${randomUUID()}` }, admin.session)
+  ).id;
+  const adminThreadId = ok(
+    await core.call(
+      'thread.create',
+      { workspaceId: adminWorkspaceId, name: 'Admin talk', visibility: 'private' },
+      admin.session
+    )
+  ).id;
+  const publishServerPage = async (body: string) => {
+    let unread: string[] | undefined;
+    const steps = [
+      () => ({
+        toolCalls: [
+          {
+            name: 'knowledge_notebook_edit',
+            arguments: {
+              changes: [
+                {
+                  path: 'server-lantern.md',
+                  content: page('Server lantern', body, { kind: 'server' }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      () => ({
+        toolCalls: [{ name: 'knowledge_notebook_update', arguments: { summary: 'Server update' } }],
+      }),
+    ];
+    provider.answer = (request) => {
+      unread ??= taskOf(request)
+        .pages.filter((entry: Any) => entry.path === 'server-lantern.md')
+        .map((entry: Any) => entry.pageId);
+      const nextRead = unread!.shift();
+      if (nextRead !== undefined) return use('knowledge_page_read', { pageId: nextRead });
+      return steps.shift()!() as Any;
+    };
+    const drafted = ok(
+      await core.call(
+        'knowledge.server.maintain',
+        { instruction: 'Update server-lantern' },
+        admin.session
+      )
+    );
+    const shown = ok(
+      await core.call(
+        'knowledge.server.proposal.read',
+        { proposalId: drafted.proposalId },
+        admin.session
+      )
+    );
+    return ok(
+      await core.call(
+        'knowledge.server.proposal.decide',
+        {
+          proposalId: drafted.proposalId,
+          candidateRevision: shown.candidateRevision,
+          decision: 'accepted',
+        },
+        admin.session
+      )
+    ).notebookRevision as string;
+  };
+
+  const rev1 = await publishServerPage(LANTERN);
+  const { selected } = ok(
+    await core.call(
+      'knowledge.retrieval',
+      { workspaceId: adminWorkspaceId, sourceScope: 'server', query: 'violet lantern' },
+      admin.session
+    )
+  );
+  expect(selected).toHaveLength(1);
+  const hit = selected[0]!;
+
+  const askAdmin = async (input: string, reply: string) => {
+    const seen: string[] = [];
+    provider.answer = (request) => {
+      seen.push(request.raw);
+      return { text: reply };
+    };
+    const response = ok(
+      await core.call(
+        'conversation.submit',
+        {
+          workspaceId: adminWorkspaceId,
+          threadId: adminThreadId,
+          targetRef: 'internal-role:assistant',
+          input,
+        },
+        admin.session
+      )
+    );
+    return { response, seen: seen.join('\n') };
+  };
+
+  // Stop Core briefly to record a completed Turn with the real Server Knowledge page trace through
+  // the storage owner (`createTurn` -> `recordGivenPages` -> `endTurn`), then restart Core.
+  await core.stop();
+  try {
+    const scope = workspaceHistory(team.dataRoot, adminWorkspaceId, CORE_CALLER);
+    const turnId = allocateEntityId('tu');
+    const now = new Date().toISOString();
+    await createTurn(scope, {
+      turn: {
+        id: turnId,
+        owner: scope.owner,
+        threadId: adminThreadId,
+        triggerActor: { kind: 'user', id: admin.userId },
+        error: null,
+        configVersion: null,
+        startedAt: now,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Note the server lantern.',
+      start: true,
+    });
+    await recordGivenPages(
+      {
+        scope,
+        actor: { kind: 'user', id: admin.userId },
+        caller: 'assistant',
+        serverId: 'dep_test',
+        work: { threadId: adminThreadId, turnId },
+      },
+      'violet lantern',
+      [
+        {
+          ownerKind: 'server',
+          pageScopeId: hit.reference.scopeId,
+          id: hit.reference.objectId,
+          revision: rev1,
+          contentDigest: hit.contentDigest,
+          sourceReferences: hit.sourceReferences,
+        },
+      ]
+    );
+    const userItem: Item = {
+      id: conversationMessageId(turnId),
+      owner: scope.owner,
+      threadId: adminThreadId,
+      turnId,
+      type: 'user-message',
+      status: 'completed',
+      ingress: 'api',
+      actor: { kind: 'user', id: admin.userId },
+      text: 'Note the server lantern.',
+      createdAt: now,
+      completedAt: now,
+    };
+    const answerItem: Item = {
+      id: conversationAnswerId(turnId),
+      owner: scope.owner,
+      threadId: adminThreadId,
+      turnId,
+      type: 'assistant-message',
+      status: 'completed',
+      ingress: 'provider',
+      text: ANSWER,
+      createdAt: now,
+      completedAt: now,
+    };
+    await endTurn(scope, turnId, {
+      outcome: 'completed',
+      completedAt: now,
+      items: [userItem, answerItem],
+    });
+  } finally {
+    await shutdownAllCoreStorageClients();
+  }
+  core = await start();
+
+  // Changing the Server Knowledge page reports `changed` on the next administrator Turn.
+  const rev2 = await publishServerPage('The server lantern was moved.');
+  const afterEdit = await askAdmin('Where is the server lantern now?', 'Checking again.');
+  expect(toldOf(afterEdit.seen)).toMatchObject({
+    answers: [
+      {
+        answerBeginsWith: ANSWER,
+        pages: [{ notebook: 'server', pageId: 'server-lantern', state: 'changed' }],
+      },
+    ],
+    isComplete: true,
+  });
+
+  // Masking the Server Knowledge page reports `withdrawn` on the next administrator Turn.
+  const maskPreview = await core.call(
+    'knowledge.server.mask',
+    { pageId: 'server-lantern', baseRevision: rev2, reason: 'Retired server fact.' },
+    admin.session
+  );
+  expect(maskPreview.status).toBe(409);
+  ok(
+    await core.call(
+      'knowledge.server.mask',
+      {
+        pageId: 'server-lantern',
+        baseRevision: rev2,
+        reason: 'Retired server fact.',
+        confirmationDigest: maskPreview.body.details.confirmationDigest,
+      },
+      admin.session
+    )
+  );
+  const afterMask = await askAdmin('And after masking?', 'Noted.');
+  expect(toldOf(afterMask.seen)).toMatchObject({
+    answers: [
+      {
+        answerBeginsWith: 'Checking again.',
+        pages: [{ notebook: 'server', pageId: 'server-lantern', state: 'withdrawn' }],
+      },
+      {
+        answerBeginsWith: ANSWER,
+        pages: [{ notebook: 'server', pageId: 'server-lantern', state: 'withdrawn' }],
+      },
+    ],
+    isComplete: true,
   });
 });

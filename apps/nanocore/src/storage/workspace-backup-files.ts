@@ -22,6 +22,7 @@ import {
   workspaceGenerationPath,
 } from './fs-layout.js';
 import {
+  backupVersionMismatchMessage,
   isProvenSqliteSidecarPath,
   PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
   readWorkspaceCopyDatabase,
@@ -383,20 +384,30 @@ export async function requireReadableCopy(
 export async function verifyReadableBackup(
   input: Omit<Parameters<typeof verifyServerWorkspaceBackupBundleSync>[0], 'verifySqlite'>
 ): Promise<ReturnType<typeof verifyServerWorkspaceBackupBundleSync>> {
-  const verified = verifyServerWorkspaceBackupBundleSync({
-    ...input,
-    verifySqlite: verifyPortableSqliteIntegrity,
-  });
-  const { inventory, omissions } = verified.manifest;
-  await requireReadableCopy(
-    portableCopy(
-      input.expectedWorkspaceId,
-      verified.bundleDir,
-      inventory.map(({ path }) => path)
-    ),
-    omissions
-  );
-  return verified;
+  try {
+    const verified = verifyServerWorkspaceBackupBundleSync({
+      ...input,
+      verifySqlite: verifyPortableSqliteIntegrity,
+    });
+    const { inventory, omissions } = verified.manifest;
+    await requireReadableCopy(
+      portableCopy(
+        input.expectedWorkspaceId,
+        verified.bundleDir,
+        inventory.map(({ path }) => path)
+      ),
+      omissions
+    );
+    return verified;
+  } catch (error) {
+    const versionMessage = backupVersionMismatchMessage(error);
+    if (versionMessage) {
+      throw new WorkerTaskError('recovery_required', versionMessage, {
+        cause: error,
+      });
+    }
+    throw error;
+  }
 }
 
 /** What identifies a copy in its manifest. */

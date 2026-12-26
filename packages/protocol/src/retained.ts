@@ -10,6 +10,7 @@ export {
   HumanCreationPasswordInputLimitSchema,
   HumanDisplayNameInputLimitSchema,
   HumanEmailInputLimitSchema,
+  handsOutSecretValue,
   type InjectionVisibility,
   InjectionVisibilitySchema,
   type MonthlyUtcSchedule,
@@ -311,10 +312,6 @@ export {
   WorkspaceRevisionSchema,
 } from './models/workspace-membership.js';
 export {
-  type BackendWorkspaceHandle,
-  BackendWorkspaceHandleReaderSchema,
-  BackendWorkspaceHandleSchema,
-  BackendWorkspaceTransportRefSchema,
   type MaterializedWorkspaceRoot,
   MaterializedWorkspaceRootSchema,
   type StagedWorkspaceReview,
@@ -368,6 +365,8 @@ export {
   WorkspaceRecoveryDecisionSchema,
   type WorkspaceRelativePath,
   WorkspaceRelativePathSchema,
+  type WorkspaceRestoreKnowledgeSchemaChange,
+  WorkspaceRestoreKnowledgeSchemaChangeSchema,
   type WorkspaceSnapshotReport,
   WorkspaceSnapshotReportSchema,
   WorkspaceSnapshotSelectionSchema,

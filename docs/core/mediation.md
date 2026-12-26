@@ -167,7 +167,9 @@ NanoCore-managed supply and the upward interface remain Gateway-mediated; separa
 
 `Provider Profile` is one authored supply entry for one model Provider. It holds the explicit model list. An endpoint, a credential reference, or an account binding depends on the Provider kind. Keyless profiles and subscription-bound profiles exist. [Core Concepts](core-concepts.md#coreserver) owns the scope that supplies it.
 
-`Model Route` is the ordered set of route members that can serve one Logical Model. Each member names either one Provider Profile and one provider-native model, or another Logical Model. A Logical Model carries its stable ID, display name, ordered members, and routing strategy. Each invocation fixes one configuration snapshot, and each owning internal-role run or worker Turn fixes its root Logical Model ID and capability contract.
+`Model Route` is the ordered set of route members that can serve one Logical Model, or a shipped tier selection computed on read from connected official Providers without rewriting authored configuration. Each explicit member names either one Provider Profile and one provider-native model, or another Logical Model. A Logical Model carries its stable ID, display name, ordered members, and routing strategy. Each invocation fixes one configuration snapshot, and each owning internal-role run or worker Turn fixes its root Logical Model ID and capability contract.
+
+- A shipped tier selection MUST use only connected Provider Profiles at their official endpoint. A custom or local address MUST be reached only through an authored route member. (`A-MED-41`; tier 1; enforced by: `apps/nanocore/src/llm/gateway-shipped-routes.test.ts` case "never expands a custom, local, or non-official baseUrl profile into a shipped tier", review)
 
 The Gateway owns member selection, retry, and failover for a Logical Model. The capability mediation component in a worker environment does not own them. The Logical Model and its contract stay fixed for the owning internal-role run or worker Turn.
 

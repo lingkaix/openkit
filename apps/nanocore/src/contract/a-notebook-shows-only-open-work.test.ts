@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -51,9 +51,14 @@ async function writeChain(name: string) {
 
 /** What the schema in force would do to everything that this person may see. */
 async function previewSchema(person: typeof team.owner) {
-  const kept = ['workspaces', team.workspaceId, 'knowledge', 'schema', 'scope-schema.yaml'];
-  const schemaText = await readFile(join(team.dataRoot, ...kept), 'utf8');
-  const asked = { requestId: randomUUID(), baseRevision: await notebook.revision(), schemaText };
+  const baseRevision = await notebook.revision();
+  const repoPath = join(team.dataRoot, 'workspaces', team.workspaceId, 'knowledge', 'notebook.git');
+  const schemaText = execFileSync(
+    'git',
+    ['--git-dir', repoPath, 'cat-file', '-p', `${baseRevision}:schema/scope-schema.yaml`],
+    { encoding: 'utf8' }
+  );
+  const asked = { requestId: randomUUID(), baseRevision, schemaText };
   return ok(await notebook.call('knowledge.schema.preview', asked, person));
 }
 
@@ -96,6 +101,18 @@ describe('Proposal Review, Application, And Reversal: what enters the notebook o
     expect(await notebook.revision()).toBe(before);
   });
 
+  it('is changed by every Proposal: one that leaves its page as it is says so and is not kept', async () => {
+    const source = await notebook.source(await notebook.thread('workspace'));
+    const text = notebook.text('cay', 'Coral and sand.');
+    ok(await notebook.create('cay', text));
+    const waiting = async (): Promise<string[]> =>
+      ok(await notebook.call('attention.list', {})).items.map(({ id }: { id: string }) => id);
+    const before = await waiting();
+    const reply = await notebook.propose('cay', text, [source]);
+    expect(reply, reply.raw).toMatchObject({ status: 400, body: { code: 'invalid_request' } });
+    expect(await waiting()).toEqual(before);
+  });
+
   it('is asked again when a Proposal is accepted or reversed, and when a page is restored', async () => {
     const accepted = async (id: string, content: string, cites: readonly string[]) => {
       const { proposal } = ok(await notebook.propose(id, content, cites));
@@ -124,6 +141,8 @@ describe('Proposal Review, Application, And Reversal: what enters the notebook o
     ])
       expect(refusal(reply), reply.raw).toEqual(REFUSED);
     expect(await notebook.revision()).toBe(before);
+    // Close the pending closed-origin Proposal so it does not remain acceptable under A-KNW-26 in later tests.
+    ok(await notebook.decide(pending, 'rejected'));
   });
 });
 
@@ -223,6 +242,8 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
     ok(await read(team.owner));
     const { items } = ok(await notebook.call('attention.list', {}, team.member));
     expect(JSON.stringify(items)).not.toContain('coral');
+    // Close the pending closed-origin Proposal so it does not remain acceptable under A-KNW-26 in later tests.
+    ok(await notebook.decide(ok(await read(team.owner)), 'rejected'));
   });
 
   it('stays closed when only its accepted Proposal named that origin, also through other pages', async () => {
@@ -265,14 +286,14 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
     expect(refusal(await notebook.restore('atoll-near', accepted))).toEqual(REFUSED);
   });
 
-  it('is not told by a Proposal that names it beside a text that stays the same', async () => {
+  it('is not told by a Proposal that names it only beside its text', async () => {
     const threadId = await notebook.thread('workspace');
     const source = await notebook.source(threadId);
     const open = await notebook.source(await notebook.thread('workspace'));
-    const same = notebook.text('shoal', 'Sand and shells.');
-    ok(await notebook.create('shoal', same));
-    const read = await notebook.readProposal(await notebook.propose('shoal', same, [source]));
-    const other = await notebook.readProposal(await notebook.propose('shoal', same, [open]));
+    ok(await notebook.create('shoal', notebook.text('shoal', 'Sand and shells.')));
+    const text = notebook.text('shoal', 'Sand, shells and weed.');
+    const read = await notebook.readProposal(await notebook.propose('shoal', text, [source]));
+    const other = await notebook.readProposal(await notebook.propose('shoal', text, [open]));
     const seenBy = async (person: typeof team.owner) => {
       const attention = ok(await notebook.call('attention.list', {}, person)).items;
       const schema = await previewSchema(person);
@@ -309,12 +330,12 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
     expect(await notebook.ids(team.member)).toContain('shoal');
   });
 
-  it('is not told by the history of a Proposal that changed no text', async () => {
+  it('is not told by the history of a Proposal that names it only beside its text', async () => {
     const threadId = await notebook.thread('workspace');
     const source = await notebook.source(threadId);
-    const same = notebook.text('spit', 'A long bank.');
-    ok(await notebook.create('spit', same));
-    const drafted = await notebook.propose('spit', same, [source]);
+    ok(await notebook.create('spit', notebook.text('spit', 'A long bank.')));
+    const text = notebook.text('spit', 'A long and low bank.');
+    const drafted = await notebook.propose('spit', text, [source]);
     ok(await notebook.accept(await notebook.readProposal(drafted)));
     const last = async (person: typeof team.owner) =>
       ok(await notebook.call('knowledge.notebook.history', { limit: 1 }, person)).revisions[0];
@@ -322,8 +343,8 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
     await close(threadId);
     expect(await last(team.member)).toMatchObject({ availability: 'unavailable' });
     expect(await last(team.owner)).toMatchObject({ availability: 'available' });
-    // The text was there before anybody named the conversation.
-    expect(await notebook.ids(team.member)).toContain('spit');
+    // The text of today was made from the conversation.
+    expect(await notebook.ids(team.member)).not.toContain('spit');
   });
 
   it('answers each decision on such a Proposal as if there was none', async () => {
@@ -340,7 +361,7 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
         { proposalId: proposal.proposalId },
         team.member
       );
-      const decided = [];
+      const decided: Reply[] = [];
       for (const decision of ['accepted', 'rejected', 'deferred'] as const)
         decided.push(await notebook.decide(proposal, decision, team.member));
       return [shown, ...decided].map((reply) => ({
@@ -383,10 +404,10 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
       ...{ contentDigest: contentDigest(content), sourceReferences: [source] },
       ...{ rationale: 'Why fjord', confidence: 0.9 },
     });
-    const { proposalId, proposalDigest, candidateRevision } = ok(
+    const { proposalId, candidateRevision } = ok(
       await notebook.call('knowledge.proposal.read', { proposalId: draft.first.proposal.id })
     );
-    const read = { proposalId, proposalDigest, baseRevision, candidateRevision };
+    const read = { proposalId, candidateRevision };
     const deferred = await request('decide', { ...read, decision: 'deferred' });
     const accepted = await request('decide', { ...read, decision: 'accepted' });
     const reversed = await request('reverse', {

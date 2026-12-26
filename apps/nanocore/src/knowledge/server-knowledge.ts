@@ -1,3 +1,9 @@
+import {
+  ListServerNotebookMasksResponseSchema,
+  MaskServerNotebookPageResponseSchema,
+  RestoreServerKnowledgeNotebookResponseSchema,
+  UnmaskServerNotebookPagesResponseSchema,
+} from '@openkit/app-api-schemas';
 import type { CoreServices } from '../composition/core-module.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import {
@@ -14,16 +20,22 @@ import type {
   MaintainNotebook,
   MaintenanceTask,
 } from './knowledge-maintenance.js';
-import { SERVER_SCOPE } from './server-knowledge-records.js';
+import { SERVER_SCOPE } from './knowledge-records.js';
+import { projectNotebookMaskRecord } from './notebook-suppressions.js';
 import {
   decideServerProposal,
   keepServerSource,
+  listServerNotebookMasksAsync,
+  maskServerNotebookPageAsync,
   proposeMaintainedServerNotebook,
   publishMaintainedServerNotebook,
   readServerMaintenanceEffect,
   readServerNotebookPages,
   readServerNotebookRevision,
   readServerProposal,
+  readServerProposalForRevisionAsync,
+  restoreServerNotebookPagesAsync,
+  unmaskServerNotebookPagesAsync,
 } from './server-knowledge-service.js';
 import { mapKnowledgeError } from './workspace-knowledge-service.js';
 
@@ -40,6 +52,10 @@ type ServerKnowledgeOperation =
   | 'knowledge.server.maintain'
   | 'knowledge.server.proposal.read'
   | 'knowledge.server.proposal.decide'
+  | 'knowledge.server.mask'
+  | 'knowledge.server.unmask'
+  | 'knowledge.server.masks'
+  | 'knowledge.server.restore'
   | 'turn.server.interrupt';
 
 /** Creates the operations with which administrators care for the notebook of the server. */
@@ -70,6 +86,8 @@ export function createServerKnowledgeOperations(
       keepSource: (information, given) => keepServerSource(dataRoot, information, given),
       publish: (copy, delegation) => publishMaintainedServerNotebook(dataRoot, copy, delegation),
       propose: (copy) => proposeMaintainedServerNotebook(dataRoot, copy),
+      readProposal: (proposalId, _outputThreadId, during) =>
+        readServerProposalForRevisionAsync({ dataRoot, caller, signal: during }, proposalId),
       effect: (requestId) => readServerMaintenanceEffect({ dataRoot, caller }, requestId),
       mapError: mapKnowledgeError,
     };
@@ -83,14 +101,39 @@ export function createServerKnowledgeOperations(
       request({ kind: 'maintain', input }, context).catch(mapKnowledgeError),
     'knowledge.server.proposal.read': (input, context) =>
       readServerProposal(scopeOf(context), input).catch(mapKnowledgeError),
-    'knowledge.server.proposal.decide': async (input, context) => {
-      if (context.delivery === 'model')
-        throw new OperationError(
-          'human_review_required',
-          'A person must decide this Knowledge Proposal.',
-          403
-        );
-      return decideServerProposal(dataRoot, input, context).catch(mapKnowledgeError);
+    'knowledge.server.proposal.decide': async (input, context) =>
+      decideServerProposal(dataRoot, input, context).catch(mapKnowledgeError),
+    'knowledge.server.mask': async (input, context) => {
+      const result = await maskServerNotebookPageAsync(dataRoot, input, context).catch(
+        mapKnowledgeError
+      );
+      return MaskServerNotebookPageResponseSchema.parse({
+        notebookRevision: result.notebookRevision,
+        mask: projectNotebookMaskRecord(result.suppression),
+      });
+    },
+    'knowledge.server.unmask': async (input, context) => {
+      const result = await unmaskServerNotebookPagesAsync(dataRoot, input, context).catch(
+        mapKnowledgeError
+      );
+      return UnmaskServerNotebookPagesResponseSchema.parse({
+        lifted: result.lifted.map(projectNotebookMaskRecord),
+      });
+    },
+    'knowledge.server.masks': async (input, context) => {
+      const result = await listServerNotebookMasksAsync(dataRoot, input, context).catch(
+        mapKnowledgeError
+      );
+      return ListServerNotebookMasksResponseSchema.parse({
+        masks: result.masks,
+        nextCursor: result.nextCursor,
+      });
+    },
+    'knowledge.server.restore': async (input, context) => {
+      const result = await restoreServerNotebookPagesAsync(dataRoot, input, context).catch(
+        mapKnowledgeError
+      );
+      return RestoreServerKnowledgeNotebookResponseSchema.parse(result);
     },
     'turn.server.interrupt': async ({ turnId }, { caller }) => {
       // Only a Turn of the server is stopped here, and only for somebody who reads it.

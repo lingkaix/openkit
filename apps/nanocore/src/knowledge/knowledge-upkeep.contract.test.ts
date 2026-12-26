@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
@@ -77,11 +78,18 @@ async function workspace(person: Person = team.owner) {
         content,
       })
     );
-  /** The text of the schema in force, as Core keeps it for people. */
-  const schema = () =>
-    readFile(
-      join(core.dataRoot, 'workspaces', workspaceId, 'knowledge', 'schema', 'scope-schema.yaml'),
-      'utf8'
+  /** The text of the schema in force, read from the published Git tree. */
+  const schema = async () =>
+    execFileSync(
+      'git',
+      [
+        '--git-dir',
+        join(core.dataRoot, 'workspaces', workspaceId, 'knowledge', 'notebook.git'),
+        'cat-file',
+        '-p',
+        'refs/heads/published:schema/scope-schema.yaml',
+      ],
+      { encoding: 'utf8' }
     );
   const preview = async (schemaText: string) =>
     ok(await call('knowledge.schema.preview', { baseRevision: await revision(), schemaText }));
@@ -216,9 +224,16 @@ it('Scope And Relationships: a page is absent for the people to whom its convers
 
   // The report says that something is missing, and not what. Nobody can apply a schema on it.
   const { notebookRevision: baseRevision } = ok(await call('knowledge.notebook.list', {}));
-  const schemaText = await readFile(
-    join(core.dataRoot, 'workspaces', team.workspaceId, 'knowledge/schema/scope-schema.yaml'),
-    'utf8'
+  const schemaText = execFileSync(
+    'git',
+    [
+      '--git-dir',
+      join(core.dataRoot, 'workspaces', team.workspaceId, 'knowledge', 'notebook.git'),
+      'cat-file',
+      '-p',
+      `${baseRevision}:schema/scope-schema.yaml`,
+    ],
+    { encoding: 'utf8' }
   );
   const partial = ok(
     await call('knowledge.schema.preview', { baseRevision, schemaText }, team.member)
@@ -296,7 +311,8 @@ it('knowledge.schema.preview: checks pages, Sources, indexes and pending Proposa
       })
     ).proposal.id;
   };
-  await propose('stale', 'Observation');
+  const moved = await propose('harbour', 'Observation');
+  const earlierOpen = await propose('beacon', 'Observation');
   await write('harbour', text('Harbour', 'It opens at six.'));
   const pending = await propose('tide', 'Observation');
   const current = await schema();
@@ -311,10 +327,13 @@ it('knowledge.schema.preview: checks pages, Sources, indexes and pending Proposa
       diagnostics: [],
     }))
   );
-  // Nobody can accept a Proposal for an earlier revision, so only the other one counts.
+  // Under A-KNW-26, a Proposal whose page moved cannot be accepted, while an earlier Proposal on an
+  // untouched page can still be accepted and must be checked against the candidate schema.
+  const expectedOpenIds = [earlierOpen, pending];
+  expect(moved).toMatch(/^kp_[a-f0-9]{64}$/);
   expect(family(same, 'proposals')).toMatchObject({
     complete: true,
-    records: [{ id: pending, status: 'valid' }],
+    records: expectedOpenIds.map((id) => ({ id, status: 'valid' })),
   });
   // Work selected the page before. That record is history, also when the schema would refuse the page.
   const { id: threadId } = ok(await call('thread.create', { name: 'Trip' }));
@@ -353,7 +372,7 @@ it('knowledge.schema.preview: checks pages, Sources, indexes and pending Proposa
   const refused = [{ code: 'scope_schema.type_not_allowed', field: 'type' }];
   const narrower = await preview(withoutType(current, 'Observation'));
   expect(family(narrower, 'proposals')).toMatchObject({
-    records: [{ id: pending, status: 'needs-review', diagnostics: refused }],
+    records: expectedOpenIds.map((id) => ({ id, status: 'needs-review', diagnostics: refused })),
   });
   const fewer = await preview(withoutType(current, 'KnowledgePage'));
   expect(fewer.records[1]).toEqual({
@@ -413,10 +432,22 @@ it('knowledge.schema.apply: puts a reviewed schema in force once, also when the 
   });
   expect(await schema()).toBe(schemaText);
   expect((await addRecipe()).status).toBe(200);
-  // The earlier schema and both reports stay.
+  // The earlier schema stays in Git history and both reports stay in content storage.
+  expect(
+    execFileSync(
+      'git',
+      [
+        '--git-dir',
+        join(core.dataRoot, 'workspaces', workspaceId, 'knowledge', 'notebook.git'),
+        'cat-file',
+        '-p',
+        `${applied.notebookRevision}^:schema/scope-schema.yaml`,
+      ],
+      { encoding: 'utf8' }
+    )
+  ).toBe(before);
   const content = join(core.dataRoot, 'workspaces', workspaceId, 'knowledge/content/sha256');
   const stored = (digest: string) => readFile(join(content, digest.slice(7)), 'utf8');
-  expect(await stored(applied.baseSchemaDigest)).toBe(before);
   expect(JSON.parse(await stored(applied.reportDigest))).toMatchObject({
     reviewedReport,
     actualReport: { notebookRevision: applied.notebookRevision },
@@ -527,18 +558,9 @@ it('knowledge.schema.apply: refuses a wrong request and names what is wrong', as
   expect(await schema()).toBe(other);
 });
 
-it('the schema in force decides, and not the copy of it that people read', async () => {
-  const { workspaceId, call, text, write, schema, preview } = await workspace();
+it('a repeated schema request answers as before and does not bring its older schema back', async () => {
+  const { call, text, write, schema, preview } = await workspace();
   await write('ferry', text('Ferry', 'It leaves at nine.'));
-  const before = await schema();
-  const copy = join(core.dataRoot, 'workspaces', workspaceId, 'knowledge/schema/scope-schema.yaml');
-  await writeFile(copy, withoutType(before, 'KnowledgePage'));
-  expect((await preview(before)).baseSchemaDigest).toBe(contentDigest(before));
-  expect(ok(await call('knowledge.indexes')).validation.records[0].indexed).toBe(true);
-
-  // A copy that cannot be written does not turn an applied schema into a failure.
-  await rm(copy);
-  await mkdir(copy);
   const apply = async (
     schemaText: string,
     reviewedReport: { readonly notebookRevision: string },
@@ -551,7 +573,7 @@ it('the schema in force decides, and not the copy of it that people read', async
         requestId
       )
     );
-  const first = `${before}# First.\n`;
+  const first = `${await schema()}# First.\n`;
   const firstReport = await preview(first);
   const requestId = randomUUID();
   const applied = await apply(first, firstReport, requestId);
@@ -559,8 +581,61 @@ it('the schema in force decides, and not the copy of it that people read', async
   const secondReport = await preview(second);
   expect(secondReport.baseSchemaDigest).toBe(contentDigest(first));
   await apply(second, secondReport, randomUUID());
-  // A repeat of the older request brings the copy up to date, and not back to its own text.
-  await rmdir(copy);
   expect(await apply(first, firstReport, requestId)).toEqual(applied);
   expect(await schema()).toBe(second);
+});
+
+it('knowledge.schema.preview: omits masked pages and open Proposals targeting masked pages', async () => {
+  const { workspaceId, call, revision, text, write, schema, preview } = await workspace();
+  const { source } = ok(
+    await call('knowledge.source.register', { kind: 'document', title: 'Notes', content: 'Notes.' })
+  );
+  await write('visible', text('Visible', 'Everyone reads this.'));
+  await write('hidden', text('Hidden', 'Masked secret page.'));
+  const reference = `source:${source.id}@${source.contentDigest}`;
+  const draftBytes = text('Hidden', 'Updated masked secret.', (page) =>
+    cites(reference)(set('x-openkit-review-state', 'accepted')(page))
+  );
+  const hiddenProposalId = ok(
+    await call('knowledge.proposal.draft', {
+      baseRevision: await revision(),
+      knowledgePageId: 'hidden',
+      canonicalPageBytes: draftBytes,
+      contentDigest: contentDigest(draftBytes),
+      sourceReferences: [reference],
+      rationale: 'Touches hidden page',
+      confidence: 0.9,
+    })
+  ).proposal.id;
+
+  const baseRevision = await revision();
+  const askMask = await core.call(
+    'knowledge.notebook.mask',
+    { workspaceId, pageId: 'hidden', baseRevision, reason: 'Sensitive detail.' },
+    team.administrator.session
+  );
+  expect(askMask.status).toBe(409);
+  ok(
+    await core.call(
+      'knowledge.notebook.mask',
+      {
+        workspaceId,
+        pageId: 'hidden',
+        baseRevision,
+        reason: 'Sensitive detail.',
+        confirmationDigest: askMask.body.details.confirmationDigest,
+      },
+      team.administrator.session
+    )
+  );
+
+  const report = await preview(await schema());
+  expect(report.inventoryComplete).toBe(true);
+  expect(report.records.map((entry: { path: string }) => entry.path)).not.toContain('hidden.md');
+  expect(report.records.map((entry: { path: string }) => entry.path)).toContain('visible.md');
+  const proposalFamily = family(report, 'proposals') as unknown as {
+    readonly records: readonly { readonly id: string }[];
+  };
+  const proposalIds = proposalFamily.records.map((entry) => entry.id);
+  expect(proposalIds).not.toContain(hiddenProposalId);
 });

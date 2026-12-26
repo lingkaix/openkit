@@ -1,22 +1,24 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { SUPPRESSION_QUOTED_TEXT_NOTICE } from '../knowledge/notebook-suppressions.js';
 import {
   type Core,
   disposeCores,
   ok,
   type Person,
+  readLiveFile,
   seedTeam,
   startCore,
+  walkLiveTree,
 } from '../test-support/core-process.js';
 import { page } from '../test-support/workspace-content.js';
 
 /*
- * Forgetting a Memory page leaves no copy of that page in the Workspace that asked.
- * The person still reads the exact page from their own notebook before they confirm.
+ * Forgetting a Memory page directly leaves no copy of that page in any Workspace store or export.
+ * The first call shows what the act would touch, without the text of the page, and changes nothing.
  */
 
 const MARKER = 'forget-copy-marker-1224';
@@ -55,10 +57,10 @@ afterAll(disposeCores);
 async function copiesOf(workspaceId: string, words: string): Promise<string[]> {
   const found: string[] = [];
   const root = join(core.dataRoot, 'workspaces', workspaceId);
-  for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
-    if (!entry.isFile()) continue;
-    const path = join(entry.parentPath, entry.name);
-    if ((await readFile(path, 'latin1')).includes(words)) found.push(path.slice(root.length + 1));
+  for (const entry of await walkLiveTree(root)) {
+    if (entry.kind !== 'file') continue;
+    if ((await readLiveFile(entry.path, 'latin1'))?.includes(words))
+      found.push(entry.path.slice(root.length + 1));
   }
   const { exportId } = ok(
     await core.call('workspace.export', { workspaceId }, team.administrator.session)
@@ -74,179 +76,36 @@ async function copiesOf(workspaceId: string, words: string): Promise<string[]> {
   return found;
 }
 
-it('A-POL-59: a forget request and its confirmation leave the page text out of the Workspace store and its export', async () => {
+it('A-POL-59: direct forget preview and confirmation leave the page text out of the Workspace store and its export', async () => {
   const shown = ok(await call('memory.read', { pageId: PAGE }));
   expect(shown.page.content).toContain(MARKER);
 
-  const { pages, notebookRevision } = ok(await call('memory.list', {}));
-  const { digest } = pages.find(({ id }: { id: string }) => id === PAGE);
-  const requestId = randomUUID();
-  const asked = ok(
-    await core.call(
-      'memory.forget.prepare',
-      { workspaceId: personalId, pageId: PAGE, notebookRevision, digest },
-      team.owner.session,
-      requestId
-    )
-  );
-  expect(JSON.stringify(asked)).not.toContain(MARKER);
-  expect(ok(await call('memory.read', { pageId: PAGE })).page.content).toContain(MARKER);
-
-  expect(await copiesOf(personalId, MARKER)).toEqual([]);
-
-  const { pendingRequestId, threadId, turnId } = asked;
-  const waiting = ok(
-    await core.call('thread.dashboard', { workspaceId: personalId, threadId }, team.owner.session)
-  );
-  const preview = waiting.pendingRequests.find(
-    ({ requestId }: { requestId: string }) => requestId === pendingRequestId
-  );
-  expect(preview.canRespond).toBe(true);
-  expect(preview.approvalEffect.status).toBe('available');
-  expect(preview.approvalEffect.detail).toContain(MARKER);
-  ok(
-    await core.call(
-      'approval.respond',
-      {
-        workspaceId: personalId,
-        threadId,
-        turnId,
-        approvalRequestId: pendingRequestId,
-        decision: 'granted',
-      },
-      team.owner.session
-    )
-  );
-  ok(
-    await core.call(
-      'memory.forget',
-      { workspaceId: personalId, threadId, pendingRequestId },
-      team.owner.session,
-      requestId
-    )
-  );
-
-  expect(await copiesOf(personalId, MARKER)).toEqual([]);
-  const finished = ok(
-    await core.call('thread.dashboard', { workspaceId: personalId, threadId }, team.owner.session)
-  );
-  expect(JSON.stringify(finished)).not.toContain(MARKER);
-});
-
-it('A-POL-59: confirm refuses when the page is no longer the one that was shown', async () => {
-  ok(
-    await call('memory.create', {
-      baseRevision: ok(await call('memory.list', {})).notebookRevision,
-      pageId: 'compass',
-      summary: 'Remember the compass',
-      content: page('Compass', 'The compass points north.', {
-        kind: 'user',
-        userId: team.owner.userId,
-      }),
-    })
-  );
-  const { pages, notebookRevision } = ok(await call('memory.list', {}));
-  const { digest } = pages.find(({ id }: { id: string }) => id === 'compass');
-  const requestId = randomUUID();
-  const asked = ok(
-    await core.call(
-      'memory.forget.prepare',
-      { workspaceId: personalId, pageId: 'compass', notebookRevision, digest },
-      team.owner.session,
-      requestId
-    )
-  );
-  ok(
-    await call('memory.update', {
-      baseRevision: notebookRevision,
-      pageId: 'compass',
-      summary: 'Change the compass',
-      content: page('Compass', 'The compass points east.', {
-        kind: 'user',
-        userId: team.owner.userId,
-      }),
-    })
-  );
-  const { pendingRequestId, threadId, turnId } = asked;
-  const grant = await core.call(
-    'approval.respond',
-    {
-      workspaceId: personalId,
-      threadId,
-      turnId,
-      approvalRequestId: pendingRequestId,
-      decision: 'granted',
+  const { notebookRevision: baseRevision } = ok(await call('memory.list', {}));
+  const preview = await call('memory.forget', { pageId: PAGE, baseRevision });
+  expect(preview.status).toBe(409);
+  expect(preview.body).toMatchObject({
+    code: 'cascade_confirmation_required',
+    details: {
+      action: 'memory.forget',
+      notice: SUPPRESSION_QUOTED_TEXT_NOTICE,
+      affected: { citingPageIds: [], overviewEntriesRemoved: 0, logEntriesRemoved: 0 },
     },
-    team.owner.session
-  );
-  expect(grant.status).toBe(409);
-  expect(grant.body).toMatchObject({ code: 'approval_preview_unavailable' });
-  const refused = await core.call(
-    'memory.forget',
-    { workspaceId: personalId, threadId, pendingRequestId },
-    team.owner.session,
-    requestId
-  );
-  expect(refused.status).toBe(409);
-  expect(refused.body).toMatchObject({ code: 'approval_required' });
-  expect(ok(await call('memory.read', { pageId: 'compass' })).page.content).toContain('east');
-});
+  });
+  expect(JSON.stringify(preview.body)).not.toContain(MARKER);
+  expect(ok(await call('memory.read', { pageId: PAGE })).page.content).toContain(MARKER);
+  expect(await copiesOf(personalId, MARKER)).toEqual([]);
 
-it('A-POL-59: a page that changes after the grant is refused when the forget runs', async () => {
-  ok(
-    await call('memory.create', {
-      baseRevision: ok(await call('memory.list', {})).notebookRevision,
-      pageId: 'beacon',
-      summary: 'Remember the beacon',
-      content: page('Beacon', 'The beacon is lit.', {
-        kind: 'user',
-        userId: team.owner.userId,
-      }),
-    })
-  );
-  const { pages, notebookRevision } = ok(await call('memory.list', {}));
-  const { digest } = pages.find(({ id }: { id: string }) => id === 'beacon');
+  const confirmationDigest = preview.body.details.confirmationDigest as string;
   const requestId = randomUUID();
-  const asked = ok(
-    await core.call(
-      'memory.forget.prepare',
-      { workspaceId: personalId, pageId: 'beacon', notebookRevision, digest },
-      team.owner.session,
+  const forgotten = ok(
+    await call(
+      'memory.forget',
+      { pageId: PAGE, baseRevision, confirmationDigest },
+      team.owner,
       requestId
     )
   );
-  const { pendingRequestId, threadId, turnId } = asked;
-  ok(
-    await core.call(
-      'approval.respond',
-      {
-        workspaceId: personalId,
-        threadId,
-        turnId,
-        approvalRequestId: pendingRequestId,
-        decision: 'granted',
-      },
-      team.owner.session
-    )
-  );
-  ok(
-    await call('memory.update', {
-      baseRevision: ok(await call('memory.list', {})).notebookRevision,
-      pageId: 'beacon',
-      summary: 'Change the beacon',
-      content: page('Beacon', 'The beacon is dark.', {
-        kind: 'user',
-        userId: team.owner.userId,
-      }),
-    })
-  );
-  const refused = await core.call(
-    'memory.forget',
-    { workspaceId: personalId, threadId, pendingRequestId },
-    team.owner.session,
-    requestId
-  );
-  expect(refused.status).toBe(409);
-  expect(refused.body).toMatchObject({ code: 'grant_conflict' });
-  expect(ok(await call('memory.read', { pageId: 'beacon' })).page.content).toContain('dark');
+  expect(forgotten.receiptRef.operation).toBe('memory.forget');
+  expect(await copiesOf(personalId, MARKER)).toEqual([]);
+  expect(ok(await call('memory.read', { pageId: PAGE })).page).toBeNull();
 });

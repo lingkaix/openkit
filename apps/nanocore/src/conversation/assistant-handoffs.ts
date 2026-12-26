@@ -4,7 +4,6 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import type { CoreServices } from '../composition/core-module.js';
-import { createHandoffTools } from '../internal-agents/handoff-tools.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import type { NameNewThread } from '../llm/title-generation.js';
 import { admitRequest } from '../operation-admission.js';
@@ -270,18 +269,21 @@ export function createAssistantHandoffs(
 
   let stopListening = () => {};
   return {
-    /** The Tools of one run of the Assistant for this person, and what the run proposed. */
-    toolsFor: (actor: Actor, workspaceId: string) =>
-      createHandoffTools(workspaceId, async (handoff, signal) => {
-        await whenAdmitted(actor, handoff, async () => {});
-        const { targetWorkspaceId } = handoff;
-        const receiving = await invoke(
-          'workspace.read',
-          { workspaceId: targetWorkspaceId },
-          { kind: 'public', actor, delivery: 'model', signal }
-        );
-        return receiving.name;
-      }),
+    /** Checks whether this person may propose this work now, and returns its Workspace name. */
+    admitProposal: async (
+      actor: Actor,
+      handoff: AssistantHandoff,
+      signal: AbortSignal
+    ): Promise<string> => {
+      await whenAdmitted(actor, handoff, async () => {});
+      const { targetWorkspaceId } = handoff;
+      const receiving = await invoke(
+        'workspace.read',
+        { workspaceId: targetWorkspaceId },
+        { kind: 'public', actor, delivery: 'model', signal }
+      );
+      return receiving.name;
+    },
     /** Listens from now on, and starts what was confirmed before an earlier process stopped. */
     start: async (): Promise<void> => {
       stopListening = onThreadSettled(dataRoot, settled);

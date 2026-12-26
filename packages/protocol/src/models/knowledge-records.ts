@@ -196,8 +196,9 @@ const RetrievalSelectionMetadataSchema = z.object({
   createdAt: z.string().min(1),
 });
 
-/** Fresh selection result; threadless calls carry no trace id or reference. */
+/** Fresh selection result; threadless calls and unused notebooks carry no trace id or reference. */
 export const KnowledgeRetrievalResponseSchema = RetrievalSelectionMetadataSchema.extend({
+  sourceScope: PageReferenceSchema.shape.scopeId.nullable(),
   workspaceId: WorkspaceIdSchema,
   selected: z.array(KnowledgeRetrievalCandidateSchema),
   excluded: z.array(KnowledgeRetrievalExclusionSchema),
@@ -216,6 +217,11 @@ export const KnowledgeRetrievalTraceSchema = RetrievalSelectionMetadataSchema.ex
   selected: z.array(
     KnowledgeRetrievalCandidateSchema.omit({ score: true }).extend({
       reference: GivenKnowledgePageReferenceSchema,
+      /**
+       * Omitted when the page was delivered in full; `'navigation-overview'` when only its
+       * Assistant navigation-overview entry was shown. Unknown values fail closed.
+       */
+      delivery: z.literal('navigation-overview').optional(),
     })
   ),
   excluded: z.array(KnowledgeRetrievalExclusionSchema),
@@ -314,6 +320,7 @@ export function validKnowledgeProposalShape(value: {
 export const KnowledgeManagerDraftedProposalSchema = z
   .object({
     id: z.string().min(1),
+    versionNumber: z.number().int().min(1),
     workspaceId: WorkspaceIdSchema,
     operation: z.literal('notebook-change'),
     ownerScope: KnowledgeOwnerScopeSchema,
@@ -343,6 +350,7 @@ export const KnowledgeProposalDecisionSchema = z.enum(['accepted', 'rejected', '
 export const KnowledgeProposalReviewSchema = z
   .object({
     proposalId: z.string().min(1),
+    versionNumber: z.number().int().min(1),
     workspaceId: WorkspaceIdSchema,
     ownerScope: KnowledgeOwnerScopeSchema,
     baseRevision: KnowledgeNotebookRevisionSchema,
@@ -351,7 +359,6 @@ export const KnowledgeProposalReviewSchema = z
     requestId: RequestIdSchema,
     decision: KnowledgeProposalDecisionSchema,
     actor: ActorRefSchema,
-    proposalDigest: KnowledgeProposalContentDigestSchema,
     knowledgePageId: KnowledgeProposalPageIdSchema.optional(),
     changedPageIds: z.array(z.string().min(1)).min(1).max(256).optional(),
     contentDigest: KnowledgeProposalContentDigestSchema,

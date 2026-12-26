@@ -1,7 +1,10 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import type { StartWaitReason, TurnStartWait } from '@openkit/app-api-schemas';
-import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import {
+  type AgentEnvironmentPackage,
+  NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS,
+} from '@openkit/config-schema';
 import {
   allocateEntityId,
   type Item,
@@ -14,6 +17,7 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { removePrivateTree } from '@openkit/storage';
 import {
   HarnessSuccessBodySchemas,
+  type WorkerLineage,
   workerSessionInputPaths,
   workerTurnCapturePaths,
 } from '@openkit/worker-protocol';
@@ -30,6 +34,7 @@ import {
   verifyAutomationQueueEntryForDispatch,
 } from '../lib/automation-store.js';
 import { OperationError } from '../operation-error.js';
+import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import {
   type AbsoluteMonotonicDeadline,
@@ -46,10 +51,13 @@ import {
   listOpenWorkerAttemptsOffMain,
   listUnfinishedWorkerTurnsOffMain,
   listUnsettledStoppedSandboxesOffMain,
+  MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS,
   mutateExecutionSandboxLifecycleOffMain,
   type OpenExecutionSandboxMember,
   type OpenExecutionSandboxSummary,
+  openSandboxLaunchesOf,
   readEffectiveLaunchOffMain,
+  readSandboxTokenFenceOffMain,
   updateWorkerAttemptOffMain,
   type WorkerTurnClaim,
   type WorkerTurnClaimResult,
@@ -80,6 +88,17 @@ import {
   withLifecycleStageTelemetry,
 } from '../telemetry.js';
 import { VaultChangeUnknownError } from '../vault/vault-backend.js';
+import type {
+  PendingStopWishMark,
+  StopWorkerOutcome,
+  StopWorkersOfOptions,
+} from '../vault/vault-operation-implementations.js';
+import { settleProvedStopWishesOffMain } from '../vault/vault-stop-wishes.js';
+import {
+  listOpenStopRequestedUsesOffMain,
+  listVaultHomesOffMain,
+  markReferenceStopRequestedOffMain,
+} from '../vault/vault-storage.js';
 import type { ReplaceSecretFile, SecretFileReplacement } from '../vault/worker-secret-bindings.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { readWorkerEnvironmentAudienceAndWorkOffMain } from '../worker-environments/worker-environment-storage-ops.js';
@@ -90,7 +109,7 @@ import {
 } from './aep-snapshot-store.js';
 import type { TurnEnding } from './history-turns.js';
 import { settleHostFencesOffMain } from './host-fence-storage.js';
-import { whyLaunchIsRefused } from './launch-permission.js';
+import { checkLaunchPermission, type LaunchRefusal } from './launch-permission.js';
 import {
   createNanoHostEffectRequest,
   deriveNanoHostSandboxDeleteRequestId,
@@ -105,6 +124,17 @@ import {
 } from './nanohost-sandbox-objects.js';
 import { executeTurnTransferObject } from './nanohost-transfer-objects.js';
 import { createReportedTurns } from './reported-turns.js';
+import {
+  computeSandboxCompatibilityKeyV2,
+  evaluateCreatorSharingEnvelope,
+  evaluateSandboxSharingAdmission,
+  evaluateSharedSandboxCallParity,
+  isRestrictedPlacement,
+  type OpenSharingWorkerContext,
+  type SandboxStaticManifest,
+  SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
+  SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE,
+} from './sandbox-sharing-admission.js';
 import type { ReadToolGrant } from './team-tools.js';
 import type { ToolGrants } from './tool-definition-review.js';
 import { readWorkerInput, submittedInput, type WorkerInput } from './turn-commands.js';
@@ -161,6 +191,7 @@ import {
 import { WorkerStartRefusedError } from './worker-startup-refusal.js';
 import {
   type WorkerStorageBinding,
+  WorkerStorageBindingError,
   type WorkerStorageCarriage,
   type WorkerStorageContributor,
   type WorkerStorageLayout,
@@ -169,6 +200,7 @@ import {
 } from './worker-storage-binding-records.js';
 import {
   activateWorkerStorageAttachment,
+  admitWorkerStorageContributor,
   createAndReserveWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
 } from './worker-storage-bindings.js';
@@ -211,9 +243,16 @@ function createDeferred<T>(): {
 
 const DEFAULT_SUPPORTED_FEATURES = ['turn.steer'] as const;
 const SLOT_POLL_INTERVAL_MS = 100;
+const LAUNCH_AUTHORITY_RETRY_INTERVAL_MS = 500;
+/** How long a waiting Turn retries unreadable authority facts before holding a Host place. */
+const BEFORE_PLACE_AUTHORITY_RETRY_BUDGET_MS = 15_000;
+/** Short fixed bound for retrying unreadable authority facts while a Host place or Sandbox is held. */
+const HELD_PLACE_AUTHORITY_RETRY_BUDGET_MS = 3_000;
 const HOST_END_TEXT = { replaced: 'The Host restarted', lost: 'The Host was lost' } as const;
 const RECONCILE_RETRY_MS = 200;
 const SESSION_CLOSE_TIMEOUT_MS = 3_000;
+/** Maximum time a candidate Turn coalesces on an allocating Sandbox before falling back. */
+const ALLOCATING_JOIN_WAIT_MS = 5_000;
 /** A Harness asks for its next command every 250 ms, and then has to end its Worker. */
 const HARNESS_END_MAX_MS = 5_000;
 /** The Host accepts exactly this limit for a file of an ended Turn (`FILE_EFFECT_MAX_BYTES`). */
@@ -238,6 +277,8 @@ const STEER_SETTLE_MS = 10_000;
 /** How long the withdrawal of a credential waits for the proof that no Worker has it any more. */
 const WITHDRAWAL_PROOF_MS = 60_000;
 const WITHDRAWAL_POLL_MS = 250;
+const WITHDRAWAL_BACKOFF_INITIAL_MS = 1_000;
+const WITHDRAWAL_BACKOFF_MAX_MS = 60_000;
 /** How long Core waits until the Host proves the new version of a secret file. */
 const SECRET_FILE_ANSWER_MS = 20_000;
 /** How long a stop of Core waits until the last endings of Turns are stored. */
@@ -255,21 +296,41 @@ const CREDENTIAL_UNKNOWN = {
 } as const;
 
 /** Why a Worker may not go on with a credential that it has. */
-type CredentialEnd = typeof CREDENTIAL_WITHDRAWN | typeof CREDENTIAL_UNKNOWN;
+type CredentialEnd =
+  | typeof CREDENTIAL_WITHDRAWN
+  | typeof CREDENTIAL_UNKNOWN
+  | { readonly code: 'shared_sandbox_access_changed'; readonly message: string };
+
+const SHARED_SANDBOX_ACCESS_CHANGED_END: CredentialEnd = {
+  code: 'shared_sandbox_access_changed',
+  message: SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
+};
 
 /** Whether the Worker of a Sandbox is done while its files are still mounted, so Core can ask for them. */
 function isHeldForItsFiles(sandbox: OpenExecutionSandboxSummary): boolean {
-  return sandbox.lifecycleState === 'open' && sandbox.workerDoneAt !== null;
+  if (sandbox.lifecycleState !== 'open') return false;
+  if (sandbox.tokenFenced || sandbox.recoveryRequired) return false;
+  if (
+    sandbox.drainState === 'draining' &&
+    (sandbox.drainCutoffAt === null || Date.parse(sandbox.drainCutoffAt) <= Date.now())
+  ) {
+    return false;
+  }
+  return sandbox.workerDoneAt !== null;
 }
 
-/** The launches whose Workers ran in a Sandbox, or were about to. */
-function launchesOf({ launchId, members }: OpenExecutionSandboxSummary): string[] {
-  return [...(launchId ? [launchId] : []), ...members.map((member) => member.launchId)];
-}
+/** The launches whose Workers ran in a Sandbox, or were about to (including disposed bringers). */
+const launchesOf = openSandboxLaunchesOf;
 
 /** The Turns whose Workers ran in a Sandbox, or were about to. */
-function turnsOf({ turnId, members }: OpenExecutionSandboxSummary): string[] {
-  return [...(turnId ? [turnId] : []), ...members.map((member) => member.turnId)];
+function turnsOf({ turnId, members, participants }: OpenExecutionSandboxSummary): string[] {
+  return [
+    ...new Set([
+      ...(turnId ? [turnId] : []),
+      ...members.map((member) => member.turnId),
+      ...participants.map((participant) => participant.turnId),
+    ]),
+  ];
 }
 
 /** The facts under which the files of one member are collected, or null when one of them is missing. */
@@ -327,6 +388,7 @@ interface ActiveWorkerRun {
   readonly sandboxBindingRef: string;
   readonly sandboxRuntimeId: string;
   readonly launchId: string;
+  readonly harnessInstanceId: string;
   readonly harnessHandleId: string;
   readonly turnSequence: number;
   readonly identity: { readonly backendSessionId: string; readonly packageSnapshotId: string };
@@ -334,6 +396,8 @@ interface ActiveWorkerRun {
   readonly secrets: string[];
   /** When the Turn has no time left. It is unset until the Turn is about to start. */
   executionDeadline?: AbsoluteMonotonicDeadline | undefined;
+  /** ISO-8601 deadline persisted for this Turn; used for Draining cutoff derivation. */
+  executionDeadlineIso?: string | undefined;
   /** What the Turn may use of its tool servers, from the write that started it. */
   toolGrants?: ToolGrants | undefined;
   turnStartSubmitted: boolean;
@@ -347,6 +411,8 @@ interface ActiveWorkerRun {
   interruptedByStop: boolean;
   /** Whether the Worker can take instructions: not yet, now, or no more. */
   instructions: 'starting' | 'open' | 'closed';
+  /** Set immediately when this Worker's turn exits so its SSH agent and credential helpers refuse further calls. */
+  credentialsClosed: boolean;
   /** The one instruction that is on its way. The Worker takes one at a time. */
   steer: { readonly takeBack: AbortController; readonly settled: Promise<void> } | null;
   armInterruptDeadline?: (() => void) | undefined;
@@ -368,6 +434,177 @@ interface WaitingEnding {
   stored: Promise<void>;
 }
 
+/** Pending durable Draining decision retained on a live Sandbox until persisted or superseded. */
+export interface PendingSandboxDrainState {
+  reason: 'member-stop-unproved' | 'sharing-parity-broken' | 'credential-withdrawn';
+  readonly triggerParticipantId?: string | null | undefined;
+  readonly firstRequestedAtMs: number;
+  /** First captured per-participant deadlines; reused across retries so a deadline is never extended. */
+  readonly capturedDeadlines: Record<string, string | null>;
+  /** First captured missing-deadline fallback timestamp; reused across retries. */
+  missingDeadlineFallbackAt?: string | undefined;
+}
+
+const DRAIN_COMMIT_RETRY_BUDGET_MS = 15_000;
+
+/**
+ * Executes one durable `begin-drain` persistence attempt for a live Sandbox, reusing the first
+ * captured deadlines across retries, recognizing already-stored decisions (including after a lost
+ * acknowledgement), scheduling strictly from the stored cutoff, and scheduling bounded retry on
+ * transient storage failures without falling back to an unstored local cutoff.
+ */
+export async function flushPendingSandboxDrainAttempt(input: {
+  readonly sandboxRuntimeId: string;
+  readonly workspaceId: string;
+  readonly pending: PendingSandboxDrainState;
+  readonly preloadedSandbox?: OpenExecutionSandboxSummary | undefined;
+  readonly isWholeStopping: () => boolean;
+  readonly readDeadlineForParticipant: (participantId: string, turnId: string) => string | null;
+  readonly listOpenSandboxes: () => Promise<readonly OpenExecutionSandboxSummary[]>;
+  readonly commitBeginDrain: (drainInput: {
+    readonly kind: 'begin-drain';
+    readonly sandboxRuntimeId: string;
+    readonly workspaceId: string;
+    readonly reason: 'member-stop-unproved' | 'sharing-parity-broken' | 'credential-withdrawn';
+    readonly triggerParticipantId?: string | null | undefined;
+    readonly admittedDeadlines: Readonly<Record<string, string | null>>;
+    readonly missingDeadlineFallbackAt?: string | undefined;
+  }) => Promise<unknown>;
+  readonly scheduleCutoff: (sandboxRuntimeId: string, cutoffIso: string) => void;
+  readonly scheduleRetry: () => void;
+  readonly onBudgetExhausted: () => void;
+  readonly onProblem: (error: unknown) => void;
+  readonly nowMs?: (() => number) | undefined;
+  readonly retryBudgetMs?: number | undefined;
+}): Promise<{ readonly settled: boolean; readonly cutoffIso: string | null }> {
+  const { pending, sandboxRuntimeId, workspaceId } = input;
+  const nowMs = input.nowMs ?? Date.now;
+  const retryBudgetMs = input.retryBudgetMs ?? DRAIN_COMMIT_RETRY_BUDGET_MS;
+  if (input.isWholeStopping()) return { settled: true, cutoffIso: null };
+  const activeReason = pending.reason;
+  const needsTokenFence =
+    activeReason === 'sharing-parity-broken' || activeReason === 'credential-withdrawn';
+  try {
+    const stored =
+      input.preloadedSandbox ??
+      (await input.listOpenSandboxes()).find((row) => row.sandboxRuntimeId === sandboxRuntimeId);
+    if (!stored || stored.lifecycleState === 'stopped') {
+      return { settled: true, cutoffIso: null };
+    }
+    // Already durably committed (including after a lost acknowledgement): adopt the exact stored
+    // cutoff without another write or any deadline extension.
+    if (stored.drainState === 'draining' && (!needsTokenFence || stored.tokenFenced)) {
+      if (stored.drainCutoffAt !== null) {
+        input.scheduleCutoff(sandboxRuntimeId, stored.drainCutoffAt);
+      }
+      const escalatedMidFlight = pending.reason !== activeReason;
+      if (escalatedMidFlight) input.scheduleRetry();
+      return { settled: !escalatedMidFlight, cutoffIso: stored.drainCutoffAt };
+    }
+    const claimedParticipants = stored.participants.filter((row) => row.state === 'claimed');
+    const admittedDeadlines: Record<string, string | null> = {};
+    let hasMissingDeadline = false;
+    for (const participant of claimedParticipants) {
+      if (!(participant.participantId in pending.capturedDeadlines)) {
+        pending.capturedDeadlines[participant.participantId] = input.readDeadlineForParticipant(
+          participant.participantId,
+          participant.turnId
+        );
+      }
+      const deadline = pending.capturedDeadlines[participant.participantId] ?? null;
+      admittedDeadlines[participant.participantId] = deadline;
+      if (deadline === null) {
+        hasMissingDeadline = true;
+      }
+    }
+    if (hasMissingDeadline && !pending.missingDeadlineFallbackAt) {
+      pending.missingDeadlineFallbackAt = new Date(
+        nowMs() + MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS - 5_000
+      ).toISOString();
+    }
+    await input.commitBeginDrain({
+      kind: 'begin-drain',
+      sandboxRuntimeId,
+      workspaceId,
+      reason: activeReason,
+      ...(pending.triggerParticipantId !== undefined
+        ? { triggerParticipantId: pending.triggerParticipantId }
+        : {}),
+      admittedDeadlines,
+      ...(hasMissingDeadline && pending.missingDeadlineFallbackAt
+        ? { missingDeadlineFallbackAt: pending.missingDeadlineFallbackAt }
+        : {}),
+    });
+    const refreshed = (await input.listOpenSandboxes()).find(
+      (row) => row.sandboxRuntimeId === sandboxRuntimeId
+    );
+    if (!refreshed || refreshed.lifecycleState === 'stopped') {
+      return { settled: true, cutoffIso: null };
+    }
+    if (refreshed.drainState === 'draining' && (!needsTokenFence || refreshed.tokenFenced)) {
+      if (refreshed.drainCutoffAt !== null) {
+        input.scheduleCutoff(sandboxRuntimeId, refreshed.drainCutoffAt);
+      }
+      const escalatedMidFlight = pending.reason !== activeReason;
+      if (escalatedMidFlight) input.scheduleRetry();
+      return { settled: !escalatedMidFlight, cutoffIso: refreshed.drainCutoffAt };
+    }
+    if (nowMs() - pending.firstRequestedAtMs >= retryBudgetMs) {
+      input.onBudgetExhausted();
+    }
+    input.scheduleRetry();
+    return { settled: false, cutoffIso: null };
+  } catch (error) {
+    input.onProblem(error);
+    if (nowMs() - pending.firstRequestedAtMs >= retryBudgetMs) {
+      input.onBudgetExhausted();
+    }
+    input.scheduleRetry();
+    return { settled: false, cutoffIso: null };
+  }
+}
+
+interface LiveSharedSandbox {
+  readonly sandboxRuntimeId: string;
+  readonly sandboxBindingRef: string;
+  readonly sandboxIntegrationBindingRef: string;
+  readonly runtimeTargetId: string;
+  readonly deploymentId: string;
+  readonly originPhysicalEpoch: string;
+  readonly receiptStoreId: string;
+  readonly workspaceId: string;
+  readonly imageDigest: string;
+  readonly storageRef: string;
+  readonly scopeDigest: string;
+  readonly attachmentGeneration: number;
+  readonly sandboxCompatibilityKey: string;
+  readonly maxActiveTurns: number;
+  readonly staticManifest: SandboxStaticManifest;
+  readonly creatorIdentity: {
+    readonly backendSessionId: string;
+    readonly packageSnapshotId: string;
+  };
+  readonly creatorAttemptId: string;
+  /** Every participant known to this Sandbox from join-start until dispose-participant succeeds or whole stop. */
+  readonly knownParticipants: Map<string, OpenSharingWorkerContext>;
+  /** Participants whose stored row is currently open (claimed or closing), keyed by participantId. */
+  readonly storedOpenParticipants: Map<string, OpenSharingWorkerContext>;
+  /** Participant IDs whose `join-participant` write is currently in flight on SQLite. */
+  readonly joiningParticipantIds: Set<string>;
+  /** In-flight join-attempt promises awaited before whole-Sandbox `begin-stop`. */
+  readonly joiningPromises: Set<Promise<unknown>>;
+  readonly activeTurnIds: Set<string>;
+  readonly allLaunchIds: Set<string>;
+  readonly closingPromises: Set<Promise<unknown>>;
+  readonly becameReady: ReturnType<typeof createDeferred<void>>;
+  ready: boolean;
+  draining: boolean;
+  fenced: boolean;
+  wholeStopping: boolean;
+  pendingDrain: PendingSandboxDrainState | null;
+  drainFlushInFlight: Promise<string | null> | null;
+}
+
 /** Public Execution runtime controls wired into `composition/execution.ts`. */
 export interface WorkerTurnRunner {
   readonly turnExecution: TurnExecution;
@@ -378,6 +615,20 @@ export interface WorkerTurnRunner {
     readonly turnId: string;
     readonly queueEntryId: string;
   }): Promise<void>;
+  /** Evaluates call-time sharing parity for mediated Worker-token routes on shared Sandboxes. */
+  checkSharedSandboxParity(input: {
+    readonly lineage: WorkerLineage;
+    readonly sandboxBindingRef: string;
+    readonly route: string;
+  }): Promise<
+    | { readonly allowed: true }
+    | {
+        readonly allowed: false;
+        readonly status: 403 | 503;
+        readonly code: string;
+        readonly message: string;
+      }
+  >;
   /** Copies one file that a running Worker finished, or answers null when it does not exist. */
   readonly captureFile: WorkerToolPorts['captureFile'];
   readonly secretsOf: WorkerToolPorts['secretsOf'];
@@ -386,11 +637,15 @@ export interface WorkerTurnRunner {
   /** The run whose credential programs can ask now. */
   readonly helperRunOf: (turnId: string) => WorkerHelperRun | null;
   /**
-   * Stops the Workers of these launches, because a credential that they got was withdrawn. It returns
-   * when the Sandbox of each of them is proved to have ended, and fails when the time for that is over.
-   * The stop goes on after a failure.
+   * Stops the Workers of these launches, because a credential that they got was withdrawn. Returns
+   * per-launch proof outcomes (`'proved'` once its Sandbox ended, or `'unproved'` when the wait
+   * ends or the Host is offline); durable `stop_requested_at` wishes continue stopping unproved
+   * holders when the Host reconnects and across restarts.
    */
-  stopWorkersOf(launchIds: readonly string[]): Promise<void>;
+  stopWorkersOf(
+    launchIds: readonly string[],
+    options?: StopWorkersOfOptions
+  ): Promise<ReadonlyMap<string, StopWorkerOutcome>>;
   readonly replaceSecretFile: ReplaceSecretFile;
   /** Looks again at the Sandboxes that no Turn uses, because something about them has just changed. */
   releaseSandboxes(): void;
@@ -467,6 +722,13 @@ const threadHeld = {
   code: 'recovery_required',
   message: 'The Worker of an earlier Turn of this Thread did not end yet. Try again when it ended.',
 } as const;
+
+/** Marks a proved launch-permission refusal so a concurrent Core stop still records it. */
+class LaunchPermissionRefusedError extends OperationError {
+  constructor(refusal: LaunchRefusal) {
+    super(refusal.code, refusal.message, 403);
+  }
+}
 
 /** Creates the off-Main Worker Turn execution runner and `TurnExecution` seam. */
 export function createWorkerTurnRunner(deps: {
@@ -560,6 +822,8 @@ export function createWorkerTurnRunner(deps: {
   }
   /** Whether the job that left the queue last still waits for capacity on the Host. */
   let waitsForCapacity = false;
+  /** Whether the job being placed waits for an earlier Turn's Thread storage to finish releasing. */
+  let waitsForStorageRelease = false;
   /** How many Turns wait until the one before them in their Thread gave everything back. */
   let turnsBeforeClaim = 0;
   /** Whether a Turn left the queue and has no place yet. */
@@ -569,11 +833,448 @@ export function createWorkerTurnRunner(deps: {
   const waitingTurns = () =>
     queue.length + turnsBeforeClaim + turnsBeingAdmitted + (isPlacing ? 1 : 0);
   const canWait = () => waitingTurns() < WAITING_TURN_LIMIT;
-  /** The launches that may not go on with a credential that they have, while their Sandbox is still open. */
-  const credentialEnds = new Map<string, CredentialEnd>();
+  /** Shared-Sandbox launches stopped because live sharing parity broke for their Sandbox. */
+  const sharedSandboxParityEnds = new Map<string, CredentialEnd>();
+  /** In-process registry of open Sandboxes owned by this Core process, keyed by sandboxRuntimeId. */
+  const liveSandboxes = new Map<string, LiveSharedSandbox>();
+  const liveSandboxByBindingRef = new Map<string, LiveSharedSandbox>();
+  /** Per-Sandbox timers enforcing automatic recycle at Draining cutoff (`A-SBX-37`). */
+  const drainCutoffTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Waiters waiting for a Sandbox slot or for a same-Workspace Sandbox to become ready. */
+  const slotWaiters = new Set<() => void>();
+  function notifySlotWaiters(): void {
+    for (const wake of [...slotWaiters]) wake();
+    slotWaiters.clear();
+  }
+  function clearDrainCutoffTimer(sandboxRuntimeId: string): void {
+    const existing = drainCutoffTimers.get(sandboxRuntimeId);
+    if (existing !== undefined) {
+      cancelMonotonicTimer(existing);
+      drainCutoffTimers.delete(sandboxRuntimeId);
+    }
+  }
+  function scheduleDrainCutoff(sandboxRuntimeId: string, drainCutoffAt: string | null): void {
+    if (shutdown.aborted) return;
+    clearDrainCutoffTimer(sandboxRuntimeId);
+    const parsedMs = drainCutoffAt ? Date.parse(drainCutoffAt) : Number.NaN;
+    const waitMs = Number.isFinite(parsedMs) ? Math.max(0, parsedMs - Date.now()) : 0;
+    const fire = () => {
+      drainCutoffTimers.delete(sandboxRuntimeId);
+      if (shutdown.aborted) return;
+      const live = liveSandboxes.get(sandboxRuntimeId);
+      if (live) {
+        live.draining = true;
+        live.ready = false;
+        for (const tid of live.activeTurnIds) {
+          const run = activeRuns.get(tid);
+          if (run && run.instructions !== 'closed') {
+            run.interruptedByStop = true;
+            run.armInterruptDeadline?.();
+            interruptRun(run);
+          }
+        }
+      }
+      void triggerReconcileUnreleasedSandboxes();
+    };
+    const timer = scheduleMonotonicTimer(fire, waitMs);
+    drainCutoffTimers.set(sandboxRuntimeId, timer);
+  }
+  function removeLiveSandbox(sandboxRuntimeId: string): void {
+    clearDrainCutoffTimer(sandboxRuntimeId);
+    const live = liveSandboxes.get(sandboxRuntimeId);
+    if (!live) return;
+    live.pendingDrain = null;
+    live.ready = false;
+    live.becameReady.resolve();
+    liveSandboxes.delete(sandboxRuntimeId);
+    liveSandboxByBindingRef.delete(live.sandboxBindingRef);
+    notifySlotWaiters();
+  }
+  /** Launches that must end because a file replacement outcome was unknown. */
+  const fileReplacementUnknownEnds = new Set<string>();
+  /** Known open durable stop-wish launches grouped by store key ('server' | 'workspace:<id>'). */
+  const storedStopWishLaunchesByStore = new Map<string, Set<string>>();
+  /** Launches with an open durable `vault_use_records.stop_requested_at` wish (single source of truth). */
+  const storedStopWishLaunches = new Set<string>();
+  /** Launches whose stop request could not be stored yet, kept live until persisted or proved stopped. */
+  const unstoredStopWishLaunches = new Set<string>();
+  /** Failed stop-wish mark writes retried by the existing watcher once storage recovers. */
+  const pendingStopWishMarks = new Map<
+    string,
+    PendingStopWishMark & { readonly launchIds: Set<string> }
+  >();
+  /** Store keys whose last open-wish read failed ('server' | 'workspaces' | 'workspace:<id>'). */
+  const unreadStopWishStores = new Set<string>();
+  /** Launches currently awaited inside a synchronous `stopWorkersOf` call. */
+  const activeStopWaits = new Set<string>();
+  /** Active runs whose interrupt failed while the Host was offline and must be re-sent on reconnect. */
+  const needsInterruptRetry = new Set<string>();
+  let stopWishSyncTail: Promise<void> = Promise.resolve();
+  let stopWishWatcher: Promise<void> | null = null;
+  let stopWishRetryPending = false;
+  let stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+  let stopWishWake: (() => void) | null = null;
+  const hasPendingStopWishes = () =>
+    storedStopWishLaunches.size > 0 ||
+    unstoredStopWishLaunches.size > 0 ||
+    pendingStopWishMarks.size > 0 ||
+    stopWishRetryPending ||
+    unreadStopWishStores.size > 0;
+  function pendingStopWishMarkKey(mark: PendingStopWishMark): string {
+    return mark.ownerScope === 'workspace'
+      ? `workspace:${mark.workspaceId ?? ''}:${mark.referenceId}`
+      : `all-workspaces:${mark.referenceId}`;
+  }
+  function registerPendingStopWishMarks(
+    launchIds: readonly string[],
+    marks: readonly PendingStopWishMark[]
+  ): void {
+    if (marks.length === 0) return;
+    for (const launchId of launchIds) unstoredStopWishLaunches.add(launchId);
+    for (const mark of marks) {
+      const key = pendingStopWishMarkKey(mark);
+      const existing = pendingStopWishMarks.get(key);
+      if (existing) {
+        for (const launchId of launchIds) existing.launchIds.add(launchId);
+      } else {
+        pendingStopWishMarks.set(key, { ...mark, launchIds: new Set(launchIds) });
+      }
+    }
+  }
+  async function flushPendingStopWishMarks(
+    openSandboxes: readonly OpenExecutionSandboxSummary[]
+  ): Promise<{
+    readonly flushedAny: boolean;
+    readonly flushedByStore: ReadonlyMap<string, ReadonlySet<string>>;
+  }> {
+    const openSandboxLaunches = new Set(openSandboxes.flatMap(launchesOf));
+    for (const launchId of [...unstoredStopWishLaunches]) {
+      if (!openSandboxLaunches.has(launchId)) unstoredStopWishLaunches.delete(launchId);
+    }
+    const flushedByStore = new Map<string, Set<string>>();
+    if (pendingStopWishMarks.size === 0) return { flushedAny: false, flushedByStore };
+    let flushedAny = false;
+    const openWorkspaceIds = new Set<string>();
+    for (const sandbox of openSandboxes) {
+      if (sandbox.workspaceId) openWorkspaceIds.add(sandbox.workspaceId);
+      for (const member of sandbox.members) openWorkspaceIds.add(member.workspaceId);
+    }
+    const noteFlushed = (storeKey: string, launchIds: ReadonlySet<string>) => {
+      let set = flushedByStore.get(storeKey);
+      if (!set) {
+        set = new Set<string>();
+        flushedByStore.set(storeKey, set);
+      }
+      for (const launchId of launchIds) set.add(launchId);
+    };
+    for (const [key, mark] of [...pendingStopWishMarks]) {
+      const scopeStillOpen =
+        mark.ownerScope === 'workspace'
+          ? Boolean(mark.workspaceId && openWorkspaceIds.has(mark.workspaceId))
+          : openSandboxes.length > 0;
+      if (!scopeStillOpen) {
+        for (const launchId of mark.launchIds) unstoredStopWishLaunches.delete(launchId);
+        pendingStopWishMarks.delete(key);
+        loggedProblems.delete(`stop_wish_backfill:${key}`);
+        continue;
+      }
+      const payload = {
+        referenceId: mark.referenceId,
+        requestedAt: mark.requestedAt,
+        ...(mark.excludePlans !== undefined ? { excludePlans: mark.excludePlans } : {}),
+        ...(mark.openLaunchIds !== undefined ? { openLaunchIds: mark.openLaunchIds } : {}),
+        ...(mark.markUsedAtOrAfter !== undefined
+          ? { markUsedAtOrAfter: mark.markUsedAtOrAfter }
+          : {}),
+      };
+      if (mark.ownerScope === 'workspace' && mark.workspaceId) {
+        try {
+          await markReferenceStopRequestedOffMain(
+            dataRoot,
+            { ownerScope: 'workspace', workspaceId: mark.workspaceId },
+            payload
+          );
+          pendingStopWishMarks.delete(key);
+          noteFlushed(`workspace:${mark.workspaceId}`, mark.launchIds);
+          loggedProblems.delete(`stop_wish_backfill:${key}`);
+          flushedAny = true;
+        } catch (error) {
+          logProblemOnce('worker.stop_wish_backfill_failed', `stop_wish_backfill:${key}`, error, {
+            referenceId: mark.referenceId,
+            workspaceId: mark.workspaceId,
+          });
+        }
+      } else {
+        try {
+          const homes = await listVaultHomesOffMain(dataRoot);
+          const failedWorkspaces: string[] = [];
+          for (const { workspaceId } of homes.workspaces) {
+            if (!openWorkspaceIds.has(workspaceId)) continue;
+            try {
+              await markReferenceStopRequestedOffMain(
+                dataRoot,
+                { ownerScope: 'workspace', workspaceId },
+                payload
+              );
+            } catch (error) {
+              failedWorkspaces.push(workspaceId);
+              logProblemOnce(
+                'worker.stop_wish_backfill_failed',
+                `stop_wish_backfill:workspace:${workspaceId}:${mark.referenceId}`,
+                error,
+                { referenceId: mark.referenceId, workspaceId }
+              );
+            }
+          }
+          pendingStopWishMarks.delete(key);
+          loggedProblems.delete(`stop_wish_backfill:${key}`);
+          if (failedWorkspaces.length === 0) {
+            noteFlushed('workspaces', mark.launchIds);
+            flushedAny = true;
+          } else {
+            for (const workspaceId of failedWorkspaces) {
+              const wsKey = `workspace:${workspaceId}:${mark.referenceId}`;
+              if (!pendingStopWishMarks.has(wsKey)) {
+                pendingStopWishMarks.set(wsKey, {
+                  ...mark,
+                  ownerScope: 'workspace',
+                  workspaceId,
+                  launchIds: new Set(mark.launchIds),
+                });
+              }
+            }
+          }
+        } catch (error) {
+          logProblemOnce('worker.stop_wish_backfill_failed', `stop_wish_backfill:${key}`, error, {
+            referenceId: mark.referenceId,
+          });
+        }
+      }
+    }
+    return { flushedAny, flushedByStore };
+  }
+  function wakeStopWishWatcher(resetBackoff = true): void {
+    if (resetBackoff) stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+    const wake = stopWishWake;
+    stopWishWake = null;
+    wake?.();
+  }
+  function credentialEndOf(launchId: string): CredentialEnd | undefined {
+    const sharedEnd = sharedSandboxParityEnds.get(launchId);
+    if (sharedEnd) return sharedEnd;
+    if (fileReplacementUnknownEnds.has(launchId)) return CREDENTIAL_UNKNOWN;
+    if (
+      storedStopWishLaunches.has(launchId) ||
+      unstoredStopWishLaunches.has(launchId) ||
+      activeStopWaits.has(launchId)
+    )
+      return CREDENTIAL_WITHDRAWN;
+    return undefined;
+  }
+  function driveOpenStopLaunches(openLaunches: ReadonlySet<string>): void {
+    const isHostGone = hosts.readCurrentReadiness() === null;
+    for (const [turnId, { launchId, placement }] of sandboxOfJob) {
+      if (!openLaunches.has(launchId)) continue;
+      const run = activeRuns.get(turnId);
+      if (!run?.turnStartSubmitted) placement.abort();
+      if (!run) continue;
+      if (run.instructions !== 'closed') {
+        if (isHostGone && run.isStarted) needsInterruptRetry.add(launchId);
+        interruptRun(run);
+      } else if (!isHostGone && needsInterruptRetry.has(launchId) && run.isStarted) {
+        needsInterruptRetry.delete(launchId);
+        run.interruptSent = false;
+        interruptRun(run);
+      }
+    }
+  }
+  async function waitForNextStopWishPass(): Promise<void> {
+    if (shutdown.aborted) return;
+    const wakeController = new AbortController();
+    const onShutdown = () => wakeController.abort();
+    shutdown.addEventListener('abort', onShutdown, { once: true });
+    let woken = false;
+    stopWishWake = () => {
+      woken = true;
+      wakeController.abort();
+    };
+    try {
+      const hostGone = hosts.readCurrentReadiness() === null;
+      const needsLocalRetry =
+        stopWishRetryPending || unreadStopWishStores.size > 0 || pendingStopWishMarks.size > 0;
+      if (hostGone && !needsLocalRetry) {
+        await hosts.objectExchange.waitForSessionReady(wakeController.signal).catch(() => {});
+        stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+        return;
+      }
+      if (activeStopWaits.size > 0) {
+        stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+        await delay(WITHDRAWAL_POLL_MS, wakeController.signal).catch(() => {});
+        return;
+      }
+      const pauseMs = stopWishBackoffMs;
+      if (hostGone) {
+        const reason = await Promise.race([
+          delay(pauseMs, wakeController.signal)
+            .then(() => 'timer' as const)
+            .catch(() => 'woken' as const),
+          hosts.objectExchange
+            .waitForSessionReady(wakeController.signal)
+            .then(() => 'host-ready' as const)
+            .catch(() => 'woken' as const),
+        ]);
+        wakeController.abort();
+        if (reason === 'host-ready' || woken) {
+          stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+        } else {
+          stopWishBackoffMs = Math.min(pauseMs * 2, WITHDRAWAL_BACKOFF_MAX_MS);
+        }
+        return;
+      }
+      await delay(pauseMs, wakeController.signal).catch(() => {});
+      if (woken) {
+        stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+      } else {
+        stopWishBackoffMs = Math.min(pauseMs * 2, WITHDRAWAL_BACKOFF_MAX_MS);
+      }
+    } finally {
+      stopWishWake = null;
+      shutdown.removeEventListener('abort', onShutdown);
+    }
+  }
+  function ensureStopWishHostWatcher(): void {
+    if (stopWishWatcher || shutdown.aborted || !hasPendingStopWishes()) return;
+    stopWishWatcher = (async () => {
+      try {
+        while (!shutdown.aborted && hasPendingStopWishes()) {
+          await waitForNextStopWishPass();
+          if (shutdown.aborted) return;
+          try {
+            await syncStoredStopWishes(shutdown);
+            loggedProblems.delete('stop_wish_sync');
+          } catch (error) {
+            stopWishRetryPending = true;
+            logProblemOnce('worker.stop_wish_sync_failed', 'stop_wish_sync', error, {});
+          }
+          if (storedStopWishLaunches.size > 0 || unstoredStopWishLaunches.size > 0)
+            void triggerReconcileUnreleasedSandboxes();
+        }
+      } catch (error) {
+        logProblemOnce('worker.stop_wish_watcher_failed', 'stop_wish_watcher', error, {});
+      } finally {
+        stopWishWatcher = null;
+        if (!shutdown.aborted && hasPendingStopWishes()) ensureStopWishHostWatcher();
+      }
+    })();
+  }
+  function syncStoredStopWishes(signal: AbortSignal): Promise<void> {
+    const step = async () => {
+      if (signal.aborted) return;
+      const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, signal);
+      const { flushedAny, flushedByStore } = await flushPendingStopWishMarks(openSandboxes);
+      const { uses, unread } = await listOpenStopRequestedUsesOffMain(dataRoot);
+      const unreadKeys = new Set<string>();
+      for (const entry of unread) {
+        unreadKeys.add(entry.storeKey);
+        logProblemOnce(
+          'worker.stop_wish_read_failed',
+          `stop_wish_read:${entry.storeKey}`,
+          entry.error,
+          { storeKey: entry.storeKey }
+        );
+      }
+      let recoveredUnreadStore = false;
+      for (const previousKey of unreadStopWishStores) {
+        if (!unreadKeys.has(previousKey)) {
+          loggedProblems.delete(`stop_wish_read:${previousKey}`);
+          recoveredUnreadStore = true;
+        }
+      }
+      const openSandboxLaunches = new Set(openSandboxes.flatMap(launchesOf));
+      const settled = await settleProvedStopWishesOffMain(dataRoot, {
+        openUses: uses,
+        openSandboxLaunches,
+        activeStopWaits,
+        emitDelayedAudit: true,
+        logProblem: (key, event, error, facts) => logProblemOnce(event, key, error, facts),
+        clearProblem: (key) => loggedProblems.delete(key),
+      });
+      stopWishRetryPending = settled.retryPendingLaunchIds.length > 0;
+      const freshByStore = new Map<string, Set<string>>();
+      for (const use of uses) {
+        if (!use.launchId || !openSandboxLaunches.has(use.launchId)) continue;
+        const key =
+          use.ownerScope === 'workspace' && use.workspaceId
+            ? `workspace:${use.workspaceId}`
+            : 'server';
+        let set = freshByStore.get(key);
+        if (!set) {
+          set = new Set<string>();
+          freshByStore.set(key, set);
+        }
+        set.add(use.launchId);
+      }
+      const workspacesListingFailed = unreadKeys.has('workspaces');
+      for (const existingKey of [...storedStopWishLaunchesByStore.keys()]) {
+        const isUnread =
+          unreadKeys.has(existingKey) ||
+          (workspacesListingFailed && existingKey.startsWith('workspace:'));
+        if (isUnread) continue;
+        const fresh = freshByStore.get(existingKey);
+        if (fresh && fresh.size > 0) storedStopWishLaunchesByStore.set(existingKey, fresh);
+        else storedStopWishLaunchesByStore.delete(existingKey);
+      }
+      for (const [storeKey, fresh] of freshByStore) {
+        if (fresh.size > 0) storedStopWishLaunchesByStore.set(storeKey, fresh);
+      }
+      storedStopWishLaunches.clear();
+      for (const launches of storedStopWishLaunchesByStore.values()) {
+        for (const launchId of launches) storedStopWishLaunches.add(launchId);
+      }
+      for (const [storeKey, flushedLaunches] of flushedByStore) {
+        const storeWasUnread =
+          unreadKeys.has(storeKey) ||
+          (workspacesListingFailed &&
+            (storeKey === 'workspaces' || storeKey.startsWith('workspace:')));
+        if (storeWasUnread) continue;
+        for (const launchId of flushedLaunches) {
+          const stillPendingInOtherMark = [...pendingStopWishMarks.values()].some((mark) =>
+            mark.launchIds.has(launchId)
+          );
+          if (!stillPendingInOtherMark) unstoredStopWishLaunches.delete(launchId);
+        }
+      }
+      unreadStopWishStores.clear();
+      for (const key of unreadKeys) unreadStopWishStores.add(key);
+      if (settled.settledLaunchIds.length > 0 || recoveredUnreadStore || flushedAny) {
+        stopWishBackoffMs = WITHDRAWAL_BACKOFF_INITIAL_MS;
+      }
+      const activeStopLaunches = new Set<string>([
+        ...storedStopWishLaunches,
+        ...unstoredStopWishLaunches,
+      ]);
+      if (activeStopLaunches.size > 0) {
+        driveOpenStopLaunches(activeStopLaunches);
+        const hasUnownedWish = openSandboxes.some(
+          (sandbox) =>
+            !isSandboxOwnedByActiveRun(sandbox.sandboxRuntimeId) &&
+            launchesOf(sandbox).some((id) => activeStopLaunches.has(id))
+        );
+        if (hasUnownedWish) void triggerReconcileUnreleasedSandboxes();
+      }
+      if (hasPendingStopWishes()) ensureStopWishHostWatcher();
+    };
+    const next = stopWishSyncTail.then(step, step);
+    stopWishSyncTail = next.catch(() => {});
+    return next;
+  }
   /** Whether a Sandbox has to end without more attempts to collect the files of its Worker. */
   const mustEndNow = (isCredentialEnded: boolean) =>
-    waitsForCapacity || queue.length > 0 || turnsBeforeClaim > 0 || isCredentialEnded;
+    waitsForCapacity ||
+    waitsForStorageRelease ||
+    queue.length > 0 ||
+    turnsBeforeClaim > 0 ||
+    isCredentialEnded;
   const activeRuns = new Map<string, ActiveWorkerRun>();
   const interruptRequested = new Set<string>();
   /** The Turns that are over while the storage does not take their ending: since when, and the attempts. */
@@ -673,7 +1374,382 @@ export function createWorkerTurnRunner(deps: {
     }
   >();
   function isSandboxOwnedByActiveRun(sandboxRuntimeId: string): boolean {
+    const live = liveSandboxes.get(sandboxRuntimeId);
+    if (
+      live &&
+      (live.activeTurnIds.size > 0 ||
+        live.closingPromises.size > 0 ||
+        live.joiningPromises.size > 0 ||
+        live.wholeStopping)
+    )
+      return true;
     return [...sandboxOfJob.values()].some((job) => job.sandboxRuntimeId === sandboxRuntimeId);
+  }
+
+  function interruptLiveSandboxActiveTurns(live: LiveSharedSandbox): void {
+    for (const tid of live.activeTurnIds) {
+      const run = activeRuns.get(tid);
+      if (run) {
+        if (run.instructions !== 'closed') {
+          run.interruptedByStop = true;
+          run.armInterruptDeadline?.();
+          interruptRun(run);
+        }
+      } else {
+        interruptRequested.add(tid);
+        sandboxOfJob.get(tid)?.placement.abort();
+      }
+    }
+  }
+
+  /**
+   * Enforces the bounded drain-commit retry budget across live Sandboxes that still hold an
+   * unresolved Draining decision and reports whether any pending drain still requires retry.
+   */
+  function enforceExpiredPendingDrainBudgets(nowMs: number = Date.now()): boolean {
+    let anyPending = false;
+    for (const live of liveSandboxes.values()) {
+      const pending = live.pendingDrain;
+      if (!pending || live.wholeStopping) continue;
+      anyPending = true;
+      if (nowMs - pending.firstRequestedAtMs >= DRAIN_COMMIT_RETRY_BUDGET_MS) {
+        interruptLiveSandboxActiveTurns(live);
+      }
+    }
+    return anyPending;
+  }
+
+  function flushPendingSandboxDrain(
+    live: LiveSharedSandbox,
+    preloadedSandbox?: OpenExecutionSandboxSummary
+  ): Promise<string | null> {
+    if (live.drainFlushInFlight) return live.drainFlushInFlight;
+    const run = (async (): Promise<string | null> => {
+      const pending = live.pendingDrain;
+      if (!pending || live.wholeStopping || shutdown.aborted) return null;
+      const result = await flushPendingSandboxDrainAttempt({
+        sandboxRuntimeId: live.sandboxRuntimeId,
+        workspaceId: live.workspaceId,
+        pending,
+        preloadedSandbox,
+        isWholeStopping: () => live.wholeStopping || shutdown.aborted,
+        readDeadlineForParticipant: (_participantId, turnId) =>
+          activeRuns.get(turnId)?.executionDeadlineIso ?? null,
+        listOpenSandboxes: () => listOpenExecutionSandboxesOffMain(dataRoot, shutdown),
+        commitBeginDrain: (drainInput) =>
+          mutateExecutionSandboxLifecycleOffMain(dataRoot, drainInput, shutdown),
+        scheduleCutoff: (sandboxRuntimeId, cutoffIso) =>
+          scheduleDrainCutoff(sandboxRuntimeId, cutoffIso),
+        scheduleRetry: () => scheduleReconcileRetry(),
+        onBudgetExhausted: () => interruptLiveSandboxActiveTurns(live),
+        onProblem: (error) => {
+          if (!shutdown.aborted) {
+            logProblemOnce('sandbox_begin_drain_failed', `drain:${live.sandboxRuntimeId}`, error, {
+              sandboxRuntimeId: live.sandboxRuntimeId,
+              workspaceId: live.workspaceId,
+              reason: pending.reason,
+            });
+          }
+        },
+      });
+      if (result.settled && live.pendingDrain === pending) {
+        live.pendingDrain = null;
+      }
+      return result.cutoffIso;
+    })().finally(() => {
+      if (live.drainFlushInFlight === run) {
+        live.drainFlushInFlight = null;
+      }
+    });
+    live.drainFlushInFlight = run;
+    return run;
+  }
+
+  async function commitSandboxDrain(input: {
+    readonly sandboxRuntimeId: string;
+    readonly workspaceId: string;
+    readonly reason: 'member-stop-unproved' | 'sharing-parity-broken' | 'credential-withdrawn';
+    readonly triggerParticipantId?: string | null | undefined;
+    readonly storedSandbox?: OpenExecutionSandboxSummary | undefined;
+  }): Promise<string | null> {
+    const live = liveSandboxes.get(input.sandboxRuntimeId);
+    if (!live || live.wholeStopping || shutdown.aborted) return null;
+    live.draining = true;
+    live.ready = false;
+    if (input.reason === 'sharing-parity-broken' || input.reason === 'credential-withdrawn') {
+      live.fenced = true;
+    }
+    if (!live.pendingDrain) {
+      live.pendingDrain = {
+        reason: input.reason,
+        triggerParticipantId: input.triggerParticipantId,
+        firstRequestedAtMs: Date.now(),
+        capturedDeadlines: {},
+      };
+    } else if (
+      (input.reason === 'sharing-parity-broken' || input.reason === 'credential-withdrawn') &&
+      live.pendingDrain.reason === 'member-stop-unproved'
+    ) {
+      live.pendingDrain.reason = input.reason;
+    }
+    // Capture original deadlines for all known participants before any await so retries never extend them.
+    for (const [pid, ctx] of live.knownParticipants) {
+      if (!(pid in live.pendingDrain.capturedDeadlines)) {
+        live.pendingDrain.capturedDeadlines[pid] =
+          activeRuns.get(ctx.turnId)?.executionDeadlineIso ?? null;
+      }
+    }
+    if (live.drainFlushInFlight) {
+      await live.drainFlushInFlight;
+      if (!live.pendingDrain) return null;
+    }
+    return flushPendingSandboxDrain(live, input.storedSandbox);
+  }
+
+  /**
+   * Drives whole-Sandbox stop (`begin-stop -> sandbox.delete -> releaseSandbox`) when a refused
+   * joiner discovers it is the last active member in an open shared Sandbox. Caller MUST set
+   * `target.wholeStopping = true; target.ready = false;` synchronously before calling.
+   */
+  async function stopWholeLiveSandbox(
+    target: LiveSharedSandbox,
+    options?: { readonly excludeAttemptId?: string | undefined }
+  ): Promise<void> {
+    target.pendingDrain = null;
+    clearDrainCutoffTimer(target.sandboxRuntimeId);
+    await Promise.allSettled([...target.closingPromises, ...target.joiningPromises]);
+    const stopRequestId = deriveNanoHostSandboxDeleteRequestId(
+      target.creatorIdentity,
+      target.creatorAttemptId,
+      target.sandboxRuntimeId
+    );
+    let needsReconcile = false;
+    try {
+      await mutateExecutionSandboxLifecycleOffMain(
+        dataRoot,
+        {
+          kind: 'begin-stop',
+          sandboxRuntimeId: target.sandboxRuntimeId,
+          stopRequestId,
+          stopDeadlineAt: new Date(Date.now() + STOP_DEADLINE_MS).toISOString(),
+        },
+        shutdown
+      );
+      await withdrawClosedSandboxDesiredObjectsOffMain(dataRoot, target.runtimeTargetId, {
+        signal: shutdown,
+      }).catch(() => {});
+      const proofOf = (stopped: Readonly<Record<string, unknown>>) =>
+        stopProofOf(stopped, target.originPhysicalEpoch, target.sandboxRuntimeId, stopRequestId);
+      const stopSignal = AbortSignal.any([shutdown, AbortSignal.timeout(STOP_DEADLINE_MS)]);
+      const deleteResult = await executeTurnSandboxObject(
+        hosts.objectExchange,
+        NANOHOST_SANDBOX_DELETE_OPERATION,
+        {
+          identity: target.creatorIdentity,
+          attemptId: target.creatorAttemptId,
+          originPhysicalEpoch: target.originPhysicalEpoch,
+          requestId: stopRequestId,
+          signal: stopSignal,
+        }
+      );
+      const stopProof = proofOf(deleteResult);
+      if (!stopProof) {
+        throw new OperationError(
+          'recovery_required',
+          'Host did not return exact same-Epoch stop proof for Sandbox deletion.',
+          409
+        );
+      }
+      const postReadiness = hosts.readCurrentReadiness();
+      const stopEpoch = postReadiness?.physicalEpoch ?? target.originPhysicalEpoch;
+      const stopStoreId = postReadiness?.receiptStoreId ?? target.receiptStoreId;
+      const releaseLaunches = new Set<string>(target.allLaunchIds);
+      const releaseWorkers: WorkerWithFiles[] = [];
+      const unsettledMembers: OpenExecutionSandboxMember[] = [];
+      const currentSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown).catch(
+        () => [] as readonly OpenExecutionSandboxSummary[]
+      );
+      const stored = currentSandboxes.find((s) => s.sandboxRuntimeId === target.sandboxRuntimeId);
+      if (stored) {
+        for (const l of launchesOf(stored)) releaseLaunches.add(l);
+        for (const member of stored.members) {
+          if (
+            member.participantState === 'disposed' ||
+            member.attemptId === options?.excludeAttemptId
+          ) {
+            continue;
+          }
+          unsettledMembers.push(member);
+          if (member.requiresCollection) {
+            const w = collectedWorkerOf(stored, member);
+            if (w) releaseWorkers.push({ worker: w, expectedDbGeneration: member.dbGeneration });
+          }
+        }
+      }
+      await releaseSandbox(
+        [...releaseLaunches],
+        releaseWorkers,
+        target.originPhysicalEpoch,
+        {
+          sandboxRuntimeId: target.sandboxRuntimeId,
+          physicalEpoch: stopEpoch,
+          receiptStoreId: stopStoreId,
+          stopProof,
+        },
+        shutdown
+      );
+      const settledAttempts = new Set<string>(
+        options?.excludeAttemptId ? [options.excludeAttemptId] : []
+      );
+      for (const member of unsettledMembers) {
+        if (settledAttempts.has(member.attemptId)) continue;
+        settledAttempts.add(member.attemptId);
+        if (member.backendState !== null && member.backendState !== 'cleaned') {
+          await advanceBackendSessionToCleaned(member.attemptId, member.backendState).catch(
+            () => {}
+          );
+        }
+        if (member.attemptPhase !== null && member.attemptPhase !== 'closed') {
+          await updateWorkerAttemptOffMain(
+            dataRoot,
+            {
+              kind: 'close',
+              attemptId: member.attemptId,
+              terminalCause: 'sandbox_release_recovered',
+            },
+            shutdown
+          ).catch(() => {});
+        }
+      }
+    } catch (error) {
+      needsReconcile = true;
+      if (!shutdown.aborted) {
+        logRedactedErrorCause('worker_shared_sandbox_stop_failed', error, {
+          sandboxRuntimeId: target.sandboxRuntimeId,
+        });
+      }
+    } finally {
+      removeLiveSandbox(target.sandboxRuntimeId);
+      broker.unregisterHarness(target.sandboxBindingRef);
+      if (needsReconcile && !shutdown.aborted) {
+        scheduleReconcileRetry();
+      }
+    }
+  }
+
+  /**
+   * Projects the stored non-disposed participants onto live Worker contexts so stored rows—not an
+   * under-populated in-memory map—always decide who is compared at call time or pre-T1.
+   */
+  function workersForStoredOpenParticipants(
+    live: LiveSharedSandbox,
+    storedOpenParticipants: readonly { readonly participantId: string }[]
+  ): OpenSharingWorkerContext[] {
+    const matched: OpenSharingWorkerContext[] = [];
+    for (const row of storedOpenParticipants) {
+      const ctx = live.knownParticipants.get(row.participantId);
+      if (ctx) matched.push(ctx);
+    }
+    return matched;
+  }
+
+  async function checkSharedSandboxParity(input: {
+    readonly lineage: WorkerLineage;
+    readonly sandboxBindingRef: string;
+    readonly route: string;
+  }): Promise<
+    | { readonly allowed: true }
+    | {
+        readonly allowed: false;
+        readonly status: 403 | 503;
+        readonly code: string;
+        readonly message: string;
+      }
+  > {
+    const live = liveSandboxByBindingRef.get(input.sandboxBindingRef);
+    if (!live) {
+      return {
+        allowed: false,
+        status: 503,
+        code: 'shared_sandbox_parity_unavailable',
+        message: SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE,
+      };
+    }
+    // Once fenced in this process, never allow another Worker-token call even if the durable write failed.
+    if (live.fenced) {
+      return {
+        allowed: false,
+        status: 403,
+        code: 'shared_sandbox_access_changed',
+        message: SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
+      };
+    }
+    // Zero-cost fast path ONLY for an unfenced, non-draining Sandbox with at most one non-disposed
+    // participant and no join currently in flight. An unproved/closing neighbour remains in
+    // `storedOpenParticipants`, so a lone surviving Worker never bypasses comparison.
+    if (
+      !live.draining &&
+      live.storedOpenParticipants.size <= 1 &&
+      live.joiningParticipantIds.size === 0
+    ) {
+      return { allowed: true };
+    }
+    let stored: Awaited<ReturnType<typeof readSandboxTokenFenceOffMain>>;
+    try {
+      stored = await readSandboxTokenFenceOffMain(dataRoot, live.sandboxRuntimeId);
+    } catch {
+      return {
+        allowed: false,
+        status: 503,
+        code: 'shared_sandbox_parity_unavailable',
+        message: SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE,
+      };
+    }
+    const openWorkers = workersForStoredOpenParticipants(live, stored.openParticipants);
+    const decision = await evaluateSharedSandboxCallParity({
+      owner: { dataRoot, runtimeConfig },
+      sandboxRuntimeId: live.sandboxRuntimeId,
+      storedState: stored,
+      openWorkers,
+    });
+    if (decision.allowed) return { allowed: true };
+    if (decision.action === 'refuse-call-only') {
+      // Transient storage read failure, missing fact, or membership race refuses ONLY this call
+      // without fencing or stopping healthy siblings.
+      return {
+        allowed: false,
+        status: 503,
+        code: 'shared_sandbox_parity_unavailable',
+        message: SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE,
+      };
+    }
+    // Proven rights loss, authority loss, durable fence, or recoveryRequired: fence durably & stop whole Sandbox.
+    live.draining = true;
+    live.fenced = true;
+    live.ready = false;
+    await commitSandboxDrain({
+      sandboxRuntimeId: live.sandboxRuntimeId,
+      workspaceId: live.workspaceId,
+      reason: 'sharing-parity-broken',
+    });
+    for (const worker of live.knownParticipants.values()) {
+      sharedSandboxParityEnds.set(worker.launchId, SHARED_SANDBOX_ACCESS_CHANGED_END);
+    }
+    for (const turnId of live.activeTurnIds) {
+      const run = activeRuns.get(turnId);
+      if (run && run.instructions !== 'closed') {
+        sharedSandboxParityEnds.set(run.launchId, SHARED_SANDBOX_ACCESS_CHANGED_END);
+        run.interruptedByStop = true;
+        run.armInterruptDeadline?.();
+        interruptRun(run);
+      }
+    }
+    return {
+      allowed: false,
+      status: 403,
+      code: 'shared_sandbox_access_changed',
+      message: decision.neighbourMessage,
+    };
   }
   function endRun(turnId: string): void {
     activeRuns.delete(turnId);
@@ -830,36 +1906,99 @@ export function createWorkerTurnRunner(deps: {
           purpose: 'interrupt',
           turnId: run.turn.turnId,
         },
-        shutdown
+        shutdown,
+        { harnessInstanceId: run.harnessInstanceId }
       )
       .catch(() => {});
   }
 
-  async function stopWorkersOf(launchIds: readonly string[]): Promise<void> {
+  async function settleProvedStopLaunches(
+    proved: readonly string[],
+    stillOpen: ReadonlySet<string>
+  ): Promise<void> {
+    if (proved.length === 0) return;
+    const { uses, unread } = await listOpenStopRequestedUsesOffMain(dataRoot).catch((error) => ({
+      uses: [] as const,
+      unread: [{ storeKey: 'workspaces', workspaceId: null, error }] as const,
+    }));
+    for (const entry of unread) unreadStopWishStores.add(entry.storeKey);
+    const provedSet = new Set(proved);
+    const relevantUses = uses.filter((use) => use.launchId !== null && provedSet.has(use.launchId));
+    if (relevantUses.length === 0) return;
+    const settled = await settleProvedStopWishesOffMain(dataRoot, {
+      openUses: relevantUses,
+      openSandboxLaunches: stillOpen,
+      activeStopWaits: new Set(),
+      emitDelayedAudit: false,
+      logProblem: (key, event, error, facts) => logProblemOnce(event, key, error, facts),
+      clearProblem: (key) => loggedProblems.delete(key),
+    });
+    if (settled.retryPendingLaunchIds.length > 0) stopWishRetryPending = true;
+  }
+
+  async function stopWorkersOf(
+    launchIds: readonly string[],
+    options?: StopWorkersOfOptions
+  ): Promise<ReadonlyMap<string, StopWorkerOutcome>> {
+    registerPendingStopWishMarks(launchIds, options?.pendingMarks ?? []);
     const affected = new Set(launchIds);
-    const deadline = deadlineFromTimeoutMs(WITHDRAWAL_PROOF_MS);
-    for (;;) {
-      const open = (await listOpenExecutionSandboxesOffMain(dataRoot, shutdown))
-        .flatMap(launchesOf)
-        .filter((launchId) => affected.has(launchId));
-      if (open.length === 0) return;
-      for (const launchId of open) credentialEnds.set(launchId, CREDENTIAL_WITHDRAWN);
-      for (const [turnId, { launchId, placement }] of sandboxOfJob) {
-        if (!affected.has(launchId)) continue;
-        const run = activeRuns.get(turnId);
-        if (!run?.turnStartSubmitted) placement.abort();
-        // A Worker that is done, or was asked to end, needs no other request.
-        if (run && run.instructions !== 'closed') interruptRun(run);
+    const outcomes = new Map<string, StopWorkerOutcome>();
+    if (affected.size === 0) {
+      if (hasPendingStopWishes()) {
+        wakeStopWishWatcher(true);
+        ensureStopWishHostWatcher();
       }
-      // Without its Host nobody can prove the end of a Sandbox. The next Host that connects does.
-      const isHostGone = hosts.readCurrentReadiness() === null;
-      if (isHostGone || remainingTimeMs(deadline) <= 0 || shutdown.aborted)
-        throw new OperationError(
-          'credential_containment_unresolved',
-          `OpenKit has no proof yet that every Worker that already had it is stopped${isHostGone ? ', because the Host is not connected' : ''}. The stop goes on.`,
-          409
+      return outcomes;
+    }
+    for (const launchId of affected) activeStopWaits.add(launchId);
+    wakeStopWishWatcher(true);
+    const deadline = deadlineFromTimeoutMs(WITHDRAWAL_PROOF_MS);
+    try {
+      for (;;) {
+        await syncStoredStopWishes(shutdown).catch((error) => {
+          stopWishRetryPending = true;
+          logRedactedErrorCause('worker.stop_wish_sync_failed', error);
+        });
+        const open = new Set(
+          (await listOpenExecutionSandboxesOffMain(dataRoot, shutdown))
+            .flatMap(launchesOf)
+            .filter((launchId) => affected.has(launchId))
         );
-      await delay(WITHDRAWAL_POLL_MS, shutdown);
+        if (open.size === 0) {
+          for (const launchId of affected) outcomes.set(launchId, 'proved');
+          await settleProvedStopLaunches([...affected], open).catch((error) => {
+            stopWishRetryPending = true;
+            logProblemOnce('worker.stop_wish_settle_failed', 'stop_wish_settle', error, {});
+          });
+          return outcomes;
+        }
+        driveOpenStopLaunches(open);
+        // Without its Host nobody can prove the end of a Sandbox; durable stop wishes continue when the Host returns.
+        const isHostGone = hosts.readCurrentReadiness() === null;
+        if (isHostGone || remainingTimeMs(deadline) <= 0 || shutdown.aborted) {
+          const proved: string[] = [];
+          for (const launchId of affected) {
+            const state = open.has(launchId) ? 'unproved' : 'proved';
+            outcomes.set(launchId, state);
+            if (state === 'proved') proved.push(launchId);
+          }
+          if (proved.length > 0) {
+            await settleProvedStopLaunches(proved, open).catch((error) => {
+              stopWishRetryPending = true;
+              logProblemOnce('worker.stop_wish_settle_failed', 'stop_wish_settle', error, {});
+            });
+          }
+          ensureStopWishHostWatcher();
+          return outcomes;
+        }
+        await delay(WITHDRAWAL_POLL_MS, shutdown);
+      }
+    } catch (error) {
+      stopWishRetryPending = true;
+      throw error;
+    } finally {
+      for (const launchId of affected) activeStopWaits.delete(launchId);
+      if (hasPendingStopWishes()) ensureStopWishHostWatcher();
     }
   }
 
@@ -884,7 +2023,7 @@ export function createWorkerTurnRunner(deps: {
     } catch (error) {
       // A Worker that is done, or was asked to end, needs no other request.
       if (error instanceof VaultChangeUnknownError && isAtWork(run)) {
-        credentialEnds.set(run.launchId, CREDENTIAL_UNKNOWN);
+        fileReplacementUnknownEnds.add(run.launchId);
         interruptRun(run);
       }
       throw error;
@@ -902,9 +2041,11 @@ export function createWorkerTurnRunner(deps: {
       return 'unavailable';
     // What the Worker can do is known when it has started.
     if (run.instructions === 'starting') return 'busy';
-    if (!broker.hasFeature(run.sandboxBindingRef, 'turn.steer')) return 'unsupported';
+    if (!broker.hasFeature(run.sandboxBindingRef, 'turn.steer', run.harnessInstanceId))
+      return 'unsupported';
     // Core can have stopped waiting while the Harness still has the last one or its report.
-    return run.steer || broker.isWorkingOn(run.sandboxBindingRef, 'turn.steer')
+    return run.steer ||
+      broker.isWorkingOn(run.sandboxBindingRef, 'turn.steer', run.harnessInstanceId)
       ? 'busy'
       : 'available';
   }
@@ -1009,6 +2150,7 @@ export function createWorkerTurnRunner(deps: {
         },
         AbortSignal.any([shutdown, AbortSignal.timeout(STEER_ANSWER_MS)]),
         {
+          harnessInstanceId: run.harnessInstanceId,
           operationId,
           whileQueued: AbortSignal.any([takeBack, AbortSignal.timeout(STEER_SEND_MS)]),
           record: recordReport,
@@ -1138,7 +2280,18 @@ export function createWorkerTurnRunner(deps: {
       { kind: 'complete-stop', ...stop },
       signal
     );
-    for (const launchId of launchIds) credentialEnds.delete(launchId);
+    for (const launchId of launchIds) {
+      sharedSandboxParityEnds.delete(launchId);
+      fileReplacementUnknownEnds.delete(launchId);
+      needsInterruptRetry.delete(launchId);
+      unstoredStopWishLaunches.delete(launchId);
+    }
+    if (hasPendingStopWishes()) {
+      wakeStopWishWatcher(true);
+      void syncStoredStopWishes(shutdown).catch((error) =>
+        logProblemOnce('worker.stop_wish_release_sync_failed', 'stop_wish_release_sync', error, {})
+      );
+    }
   }
 
   /**
@@ -1176,7 +2329,7 @@ export function createWorkerTurnRunner(deps: {
     let waitsForFiles = false;
     const workers: WorkerWithFiles[] = [];
     const mustEnd = () =>
-      mustEndNow(launchesOf(sandbox).some((launchId) => credentialEnds.has(launchId)));
+      mustEndNow(launchesOf(sandbox).some((launchId) => credentialEndOf(launchId) !== undefined));
 
     // 1. Collect the files of every Worker of this Sandbox, or decide that they are not collected.
     for (const member of requiredMembers) {
@@ -1229,7 +2382,12 @@ export function createWorkerTurnRunner(deps: {
     };
 
     // The mount stays while the Host can still give the files inside their bound.
-    if (waitsForFiles && isHeld) return keepClaim();
+    if (waitsForFiles && isHeld) {
+      if (sandbox.drainState === 'draining' && sandbox.drainCutoffAt !== null) {
+        scheduleDrainCutoff(sandbox.sandboxRuntimeId, sandbox.drainCutoffAt);
+      }
+      return keepClaim();
+    }
 
     // 2. Drive the physical stop. The files of each Worker are settled or can only be recorded after it.
     const backendSessionId = sandbox.backendSessionId ?? sandbox.sandboxRuntimeId;
@@ -1237,6 +2395,7 @@ export function createWorkerTurnRunner(deps: {
     const attemptId = sandbox.attemptId ?? sandbox.sandboxRuntimeId;
     const stopRequestId =
       sandbox.stopRequestId ??
+      sandbox.desiredDeleteRequestId ??
       deriveNanoHostSandboxDeleteRequestId(
         { backendSessionId, packageSnapshotId },
         attemptId,
@@ -1385,6 +2544,7 @@ export function createWorkerTurnRunner(deps: {
     // 4. Settle the backend sessions and close the attempts. A failure here must not look like success.
     const settledAttempts = new Set<string>();
     for (const member of sandbox.members) {
+      if (member.participantState === 'disposed') continue;
       if (settledAttempts.has(member.attemptId)) continue;
       settledAttempts.add(member.attemptId);
       if (member.backendState !== null && member.backendState !== 'cleaned') {
@@ -1419,6 +2579,7 @@ export function createWorkerTurnRunner(deps: {
       }
     }
     loggedProblems.delete(sandboxRuntimeId);
+    removeLiveSandbox(sandboxRuntimeId);
     notifyPump();
     return false;
   }
@@ -1448,9 +2609,25 @@ export function createWorkerTurnRunner(deps: {
     const run = (async () => {
       let hasPending = false;
       try {
+        const knownBeforeScan = new Set(liveSandboxes.keys());
         const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown);
+        const openSandboxIds = new Set(openSandboxes.map((s) => s.sandboxRuntimeId));
+        for (const live of liveSandboxes.values()) {
+          if (
+            live.pendingDrain &&
+            knownBeforeScan.has(live.sandboxRuntimeId) &&
+            !openSandboxIds.has(live.sandboxRuntimeId)
+          ) {
+            live.pendingDrain = null;
+          }
+        }
         for (const sandbox of openSandboxes) {
           if (shutdown.aborted) return;
+          const live = liveSandboxes.get(sandbox.sandboxRuntimeId);
+          if (live?.pendingDrain && !live.wholeStopping) {
+            await flushPendingSandboxDrain(live, sandbox);
+            if (live.pendingDrain) hasPending = true;
+          }
           if (isSandboxOwnedByActiveRun(sandbox.sandboxRuntimeId)) continue;
           try {
             if (await reconcileOneSandbox(sandbox.sandboxRuntimeId, shutdown)) hasPending = true;
@@ -1478,8 +2655,10 @@ export function createWorkerTurnRunner(deps: {
         }
         const tailPending = await settlePostStoppedTailItems(shutdown);
         if (tailPending) hasPending = true;
+        if (enforceExpiredPendingDrainBudgets()) hasPending = true;
       } catch (error) {
         hasPending = true;
+        enforceExpiredPendingDrainBudgets();
         if (!shutdown.aborted) {
           logRedactedErrorCause('worker_sandbox_reconcile_scan_failed', error);
         }
@@ -1524,16 +2703,23 @@ export function createWorkerTurnRunner(deps: {
       );
   }
 
-  /** Waits until the Host has room for one more Sandbox. Fails when the signal ends the wait. */
+  /** Waits until the Host has room for one more Sandbox or a compatible shared Sandbox. Fails when the signal ends the wait. */
   async function waitForAvailableHostSlot(
     turnId: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    shareCheck?: {
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly imageDigest: string;
+      readonly allowSharing: boolean;
+    }
   ): Promise<{
     readonly targetId: string;
     readonly deploymentId: string;
     readonly physicalEpoch: string;
     readonly receiptStoreId: string;
     readonly slotCount: number;
+    readonly hasFreeSlot: boolean;
   }> {
     try {
       for (;;) {
@@ -1564,7 +2750,35 @@ export function createWorkerTurnRunner(deps: {
             physicalEpoch: readiness.physicalEpoch,
             receiptStoreId: readiness.receiptStoreId,
             slotCount,
+            hasFreeSlot: true,
           };
+        }
+        if (shareCheck?.allowSharing) {
+          const hasJoinable = [...liveSandboxes.values()].some(
+            (live) =>
+              live.ready &&
+              live.runtimeTargetId === readiness.targetId &&
+              live.workspaceId === shareCheck.workspaceId &&
+              live.imageDigest === shareCheck.imageDigest &&
+              !live.draining &&
+              !live.fenced &&
+              !live.wholeStopping &&
+              Math.max(live.activeTurnIds.size, live.storedOpenParticipants.size) <
+                live.maxActiveTurns &&
+              ![...live.storedOpenParticipants.values()].some(
+                (w) => w.threadId === shareCheck.threadId
+              )
+          );
+          if (hasJoinable) {
+            return {
+              targetId: readiness.targetId,
+              deploymentId: readiness.deploymentId,
+              physicalEpoch: readiness.physicalEpoch,
+              receiptStoreId: readiness.receiptStoreId,
+              slotCount,
+              hasFreeSlot: false,
+            };
+          }
         }
         noteStartWait(turnId, 'host_places_in_use');
         // Only a Turn that found no place asks a Sandbox to end without its files.
@@ -1575,9 +2789,22 @@ export function createWorkerTurnRunner(deps: {
         if (hasUnowned) {
           void triggerReconcileUnreleasedSandboxes();
         }
-        // While Turns at work have every place, only the end of one of them, or another Host, gives one.
+        // While Turns at work have every place, only the end of one of them, a Sandbox becoming ready, or another Host gives one.
+        let wakeSlot!: () => void;
+        const slotWoken = new Promise<void>((resolve) => {
+          wakeSlot = resolve;
+        });
+        slotWaiters.add(wakeSlot);
         const ends = hasUnowned ? [] : [...threadHolds].map(({ end }) => end);
-        await Promise.race([delay(ends.length ? 1_000 : SLOT_POLL_INTERVAL_MS, signal), ...ends]);
+        try {
+          await Promise.race([
+            delay(ends.length ? 1_000 : SLOT_POLL_INTERVAL_MS, signal),
+            slotWoken,
+            ...ends,
+          ]);
+        } finally {
+          slotWaiters.delete(wakeSlot);
+        }
       }
     } finally {
       waitsForCapacity = false;
@@ -1594,12 +2821,12 @@ export function createWorkerTurnRunner(deps: {
     return async () => {
       if (remainingTimeMs(deadline) <= 0) return false;
       noteStartWait(turnId, 'earlier_worker_ending');
-      waitsForCapacity = true;
+      waitsForStorageRelease = true;
       try {
         void triggerReconcileUnreleasedSandboxes();
         await delay(SLOT_POLL_INTERVAL_MS, signal);
       } finally {
-        waitsForCapacity = false;
+        waitsForStorageRelease = false;
       }
       return true;
     };
@@ -1614,16 +2841,16 @@ export function createWorkerTurnRunner(deps: {
   async function executeJob(job: QueuedWorkerJob, placed: () => void): Promise<void> {
     const { turn, start, workerInput, claim, storedTurn } = job;
     const { workspaceId, threadId, turnId } = turn;
-    const { attemptId, launchId, packageSnapshotId } = claim;
+    let { attemptId, launchId, packageSnapshotId } = claim;
     // Known before anything waits, so that a person can stop the Turn while it is prepared.
-    const backendSessionId = allocateEntityId('sbxi');
-    const incarnationId = nanoHostIncarnationIdFromBackendSessionId(backendSessionId);
+    let backendSessionId: string = allocateEntityId('sbxi');
+    let incarnationId: string = nanoHostIncarnationIdFromBackendSessionId(backendSessionId);
     const placementController = new AbortController();
     sandboxOfJob.set(turnId, {
       ...{ sandboxRuntimeId: incarnationId, launchId, placement: placementController },
     });
     const inputText = workerInput.text;
-    const deliveredInputText = submittedInput(workerInput, { launchId, leaseId: attemptId });
+    let deliveredInputText = submittedInput(workerInput, { launchId, leaseId: attemptId });
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
     let workerKind = 'unknown';
     /** Records for an operator how long one stage of this Turn took and how it ended. */
@@ -1685,40 +2912,133 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
-    const whyRefused = () =>
-      whyLaunchIsRefused(
-        { dataRoot, automationStore },
+    const readLaunchPermission = () =>
+      checkLaunchPermission(
+        { dataRoot, runtimeConfig, automationStore },
         {
           ...{ turn, storedTurn, start },
           queueEntryId: job.automationQueueEntryId ?? claim.queueEntryId,
         }
       );
+
+    /**
+     * Checks current launch authority. Facts that cannot be read keep the Turn waiting and are
+     * retried until they recover, the Turn is stopped, or the retry bound expires.
+     */
+    async function awaitLaunchPermission(
+      signal: AbortSignal,
+      budgetMs: number
+    ): Promise<
+      | { readonly kind: 'allowed' }
+      | { readonly kind: 'refused'; readonly refusal: LaunchRefusal }
+      | { readonly kind: 'unavailable' }
+      | { readonly kind: 'stopped' }
+    > {
+      const deadline = deadlineFromTimeoutMs(budgetMs);
+      for (;;) {
+        const result = await readLaunchPermission();
+        // A proved refusal still counts as a refusal even if Core began stopping concurrently.
+        if (result.kind === 'refused') return result;
+        if (shutdown.aborted || signal.aborted) return { kind: 'stopped' };
+        if (result.kind === 'allowed') return result;
+        if (await hasTurnEnded()) return { kind: 'stopped' };
+        const leftMs = remainingTimeMs(deadline);
+        if (leftMs <= 0) {
+          logRedactedErrorCause('worker_launch_authority_unavailable', result.cause, {
+            workspaceId,
+            threadId,
+            turnId,
+          });
+          return { kind: 'unavailable' };
+        }
+        await delay(Math.min(LAUNCH_AUTHORITY_RETRY_INTERVAL_MS, leftMs), signal);
+        if (shutdown.aborted || signal.aborted) return { kind: 'stopped' };
+        if (await hasTurnEnded()) return { kind: 'stopped' };
+      }
+    }
+
     /** Ends a job that holds nothing yet, when what admitted its Turn does not allow it any more. */
     async function closeIfRefused(): Promise<boolean> {
-      const refusal = await whyRefused();
+      const permission = await awaitLaunchPermission(
+        untilStopped,
+        BEFORE_PLACE_AUTHORITY_RETRY_BUDGET_MS
+      );
+      if (permission.kind === 'refused') {
+        job.queueWait.finish('rejected');
+        // Preserve an accepted Automation occurrence's 'admitted' reservation so automation.history
+        // retains the acceptance and terminal failed Turn link rather than projecting pending (9f9083994 A2).
+        await updateWorkerAttemptOffMain(dataRoot, {
+          kind: 'close',
+          attemptId,
+          terminalCause: 'authority_denied',
+          ...(storedTurn.triggerActor.kind === 'automation'
+            ? {}
+            : { admissionStatus: 'denied' as const, denialReason: 'authority-denied' as const }),
+        }).catch(() => {});
+        await safeEndTurn(workspaceId, turnId, {
+          outcome: 'failed',
+          completedAt: new Date().toISOString(),
+          error: permission.refusal,
+          requestId: start.requestId,
+        });
+        return true;
+      }
       if (shutdown.aborted) {
         job.queueWait.finish('unknown');
         return true;
       }
-      if (!refusal) return false;
-      job.queueWait.finish('rejected');
-      // Preserve an accepted Automation occurrence's 'admitted' reservation so automation.history
-      // retains the acceptance and terminal failed Turn link rather than projecting pending (9f9083994 A2).
+      if (permission.kind === 'stopped') {
+        if (await closeIfTurnAlreadyEnded()) return true;
+        job.queueWait.finish('cancelled');
+        return true;
+      }
+      if (permission.kind === 'allowed') return false;
+      job.queueWait.finish('failure');
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
         attemptId,
-        terminalCause: 'authority_denied',
-        ...(storedTurn.triggerActor.kind === 'automation'
-          ? {}
-          : { admissionStatus: 'denied' as const, denialReason: 'authority-denied' as const }),
+        terminalCause: 'authority_unavailable',
       }).catch(() => {});
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
-        error: refusal,
+        error: {
+          code: 'operation_unavailable',
+          message: 'Core could not verify current access for this Turn. Try again.',
+        },
         requestId: start.requestId,
       });
       return true;
+    }
+
+    /** Throws unless current launch authority is proved allowed; never falls through on stop. */
+    async function requireLaunchAllowed(): Promise<void> {
+      const permission = await awaitLaunchPermission(
+        placementController.signal,
+        HELD_PLACE_AUTHORITY_RETRY_BUDGET_MS
+      );
+      if (permission.kind === 'allowed') return;
+      if (permission.kind === 'refused') {
+        throw new LaunchPermissionRefusedError(permission.refusal);
+      }
+      if (permission.kind === 'unavailable') {
+        throw new OperationError(
+          'operation_unavailable',
+          'Core could not verify current access for this Turn. Try again.',
+          503
+        );
+      }
+      if (shutdown.aborted) {
+        throw new OperationError('core_stopping', 'Core is stopping before launch.', 503);
+      }
+      if (await hasTurnEnded()) {
+        throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
+      }
+      throw new OperationError(
+        'worker_deadline_exceeded',
+        'Worker startup did not complete within its placement budget.',
+        409
+      );
     }
 
     // 1. Wait for the end of a pause, then recheck what admitted the Turn before claiming Host resources.
@@ -1837,10 +3157,29 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
-    // 3. Wait for an available Host slot (never launches a second Worker while the slot is occupied).
+    const imageDefaults = imageEnv.defaults;
+    // 3. Wait for an available Host slot or a compatible shared Sandbox in this Workspace.
+    const maxActiveTurnsPerSandbox = Math.max(
+      1,
+      snapshot.openKitConfig.nanohost?.maxActiveTurnsPerSandbox ??
+        NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS
+    );
+    const allowSharingCandidate =
+      maxActiveTurnsPerSandbox > 1 &&
+      storedTurn.triggerActor.kind !== 'automation' &&
+      start.storageChoice?.kind !== 'fresh' &&
+      !(
+        start.storageChoice?.kind === 'selected' &&
+        start.storageChoice.purpose === 'independent-review'
+      );
     let slot: Awaited<ReturnType<typeof waitForAvailableHostSlot>>;
     try {
-      slot = await waitForAvailableHostSlot(turnId, untilStopped);
+      slot = await waitForAvailableHostSlot(turnId, untilStopped, {
+        workspaceId,
+        threadId,
+        imageDigest,
+        allowSharing: allowSharingCandidate,
+      });
     } catch (error) {
       if (shutdown.aborted) {
         job.queueWait.finish('unknown');
@@ -1918,13 +3257,13 @@ export function createWorkerTurnRunner(deps: {
 
     const storageLayout: WorkerStorageLayout = inspected.layout;
 
-    const credentialEnd = () => credentialEnds.get(launchId);
-    const sandboxBindingRef = `sbind_${incarnationId}`;
-    const sandboxIntegrationBindingRef = `sibind_${incarnationId}`;
-    const harnessInstanceId = `hinst_${randomUUID()}`;
-    const harnessHandleId = `hnd_${randomUUID()}`;
-    const participantId = allocateEntityId('sp');
-    const identity = { backendSessionId, packageSnapshotId };
+    const credentialEnd = () => credentialEndOf(launchId);
+    let sandboxBindingRef = `sbind_${incarnationId}`;
+    let sandboxIntegrationBindingRef = `sibind_${incarnationId}`;
+    let harnessInstanceId = `hinst_${randomUUID()}`;
+    let harnessHandleId = `hnd_${randomUUID()}`;
+    let participantId = allocateEntityId('sp');
+    let identity = { backendSessionId, packageSnapshotId };
     const adapterKind = agent.runtime.adapter ?? agent.runtime.kind;
     workerKind = adapterKind;
     const contributorUserId = responsibleUserId ?? 'usr_system';
@@ -1933,12 +3272,25 @@ export function createWorkerTurnRunner(deps: {
     //     again, and the repository in it.
     const readSource = () =>
       readWorkerSource(runtimeConfig.current(), agent, history, { workspaceId, threadId });
-    let place: WorkerWorkPlace;
-    let source: WorkerSource | null;
-    try {
-      source = await readSource();
-      assertAdmittedSource(claim.workspaceRootsJson, source);
-      place = await selectWorkerPlace(
+    const canShareAttachedStorage = (storageRef: string, attachedBindRef: string): boolean => {
+      if (!allowSharingCandidate) return false;
+      const live = liveSandboxByBindingRef.get(attachedBindRef);
+      return Boolean(
+        live &&
+          live.runtimeTargetId === slot.targetId &&
+          live.workspaceId === workspaceId &&
+          live.imageDigest === imageDigest &&
+          live.storageRef === storageRef &&
+          !live.draining &&
+          !live.fenced &&
+          !live.wholeStopping &&
+          Math.max(live.activeTurnIds.size, live.storedOpenParticipants.size) <
+            live.maxActiveTurns &&
+          ![...live.storedOpenParticipants.values()].some((w) => w.threadId === threadId)
+      );
+    };
+    const selectPlace = (allowAttachedShare: boolean) =>
+      selectWorkerPlace(
         dataRoot,
         {
           workspaceId,
@@ -1952,9 +3304,16 @@ export function createWorkerTurnRunner(deps: {
           // Nobody chose for a scheduled run, so it goes on with the conversation of its Thread.
           choice: storedTurn.triggerActor.kind === 'automation' ? null : start.storageChoice,
           mayLookAgain: storageRelease(turnId, untilStopped),
+          ...(allowAttachedShare ? { canShareAttachedStorage } : {}),
         },
         shutdown
       );
+    let place: WorkerWorkPlace;
+    let source: WorkerSource | null;
+    try {
+      source = await readSource();
+      assertAdmittedSource(claim.workspaceRootsJson, source);
+      place = await selectPlace(allowSharingCandidate);
       clearActiveWaitReason(turnId, 'earlier_worker_ending');
       assertSourceFitsFiles(source, place.cursor, place);
     } catch (error) {
@@ -2057,12 +3416,14 @@ export function createWorkerTurnRunner(deps: {
 
     // 4b. Enter Workspace exclusion (B1), resolve target inside it, and durably persist what the Worker
     //     gets to read and the redacted AEP snapshot off-Main inside the file worker (A4). Fail closed before launch on error (A3).
+    let workspaceDbGeneration = 1;
     try {
       await inWorkspace(dataRoot, workspaceId, async () => {
         const wsTarget = await workspaceTarget(dataRoot, workspaceId, {
           access: 'write',
           signal: shutdown,
         });
+        workspaceDbGeneration = wsTarget.generation;
         await workerContext.keep();
         await recordAgentEnvironmentPackageSnapshotOffMain(
           { workspaceId, databasePath: wsTarget.dbPath },
@@ -2147,27 +3508,61 @@ export function createWorkerTurnRunner(deps: {
     }).catch(() => {});
 
     /** What the Sandbox is made from, next to the storage that its reservation chooses. */
-    const sandboxSetup = {
+    let sandboxSetup = {
       imageDigest,
       policyIntent: workerSupply.policy.intent,
       credentialBindings: workerSupply.secretFiles,
     };
+    const candidateManifest: SandboxStaticManifest = {
+      workspaceId,
+      dbGeneration: workspaceDbGeneration,
+      imageDigest,
+      environmentClass: 'default',
+      layoutDigest: workerStorageLayoutDigest(storageLayout),
+      targets: storageLayout.targets.map(({ target }) => ({
+        target,
+        volumeRef: target,
+        active: true,
+        initialized: true,
+      })),
+      ownerUid: storageLayout.uid,
+      ownerGid: storageLayout.gid,
+      workingDirectory: storageLayout.workingDirectory,
+      platformOs: storageLayout.platform.os,
+      platformArchitecture: storageLayout.platform.architecture,
+      policyIntent: workerSupply.policy.intent,
+      createCredentialBindings: workerSupply.secretFiles,
+    };
+    const candidateCompatibilityKey = computeSandboxCompatibilityKeyV2(candidateManifest);
+    let launchSpecDigest = `sha256:${sha256CanonicalJson({
+      agentId: agent.id,
+      adapterId: adapterKind,
+      imageDigest,
+      workSlotRef: place.workSlotRef,
+      packageSnapshotId,
+    })}`;
+    const candidateAdmission: SchedulerAdmissionAuthorityRecord = {
+      workspaceId,
+      threadId,
+      turnId,
+      triggerActor: storedTurn.triggerActor,
+      serverAdminTokenId: start.serverAdminTokenId,
+      credentialRef: start.credential,
+    };
+    let candidateContext: OpenSharingWorkerContext = {
+      participantId,
+      workspaceId,
+      threadId,
+      turnId,
+      attemptId,
+      launchId,
+      agentId: agent.id,
+      packageSnapshotId,
+      admission: candidateAdmission,
+      environmentPackage,
+    };
     const nameCreate = (storage: WorkerStorageCarriage) =>
       deriveTurnSandboxCreate(identity, attemptId, { ...sandboxSetup, storage }).requestId;
-    const sandboxAllocation = {
-      sandboxRuntimeId: incarnationId,
-      sandboxBindingRef,
-      sandboxIntegrationBindingRef,
-      sandboxCompatibilityKey: sha256CanonicalJson({
-        imageDigest,
-        layoutDigest: workerStorageLayoutDigest(storageLayout),
-      }),
-      originPhysicalEpoch: slot.physicalEpoch,
-      imageDigest,
-      requestCreate: nameCreate,
-      allocDeadlineAt: new Date(Date.now() + ALLOC_DEADLINE_MS).toISOString(),
-      maxActiveTurns: 1,
-    };
 
     /**
      * The files of a storage come from every Thread that worked in it. So new work gets them only while
@@ -2204,60 +3599,6 @@ export function createWorkerTurnRunner(deps: {
       };
     };
 
-    let binding: WorkerStorageBinding;
-    try {
-      const reservation = {
-        runtimeTargetId: slot.targetId,
-        workspaceId,
-        layout: storageLayout,
-        responsibleUserId: contributorUserId,
-        threadId,
-        launchId,
-        sandboxBindingRef,
-        authorizeContributors,
-        sandboxAllocation,
-      };
-      binding = place.storage
-        ? await reserveWorkerStorageAttachment(
-            { dataRoot },
-            {
-              ...reservation,
-              ...place.storage,
-              inspect: (stored) =>
-                inspectWorkerStorageForReuse(stored, runtimeEffects.inspectStorage, {
-                  requestId: attemptId,
-                  authorize: () => !shutdown.aborted,
-                  signal: AbortSignal.any([untilStopped, AbortSignal.timeout(STORAGE_ANSWER_MS)]),
-                }),
-            }
-          )
-        : await createAndReserveWorkerStorageAttachment(
-            { dataRoot },
-            { ...reservation, deploymentId: slot.deploymentId, purpose: 'work' }
-          );
-    } catch (error) {
-      if (shutdown.aborted) return;
-      if (await closeIfTurnAlreadyEnded()) return;
-      logRedactedErrorCause('worker_storage_not_reserved', error, { workspaceId, turnId });
-      await updateWorkerAttemptOffMain(dataRoot, {
-        kind: 'close',
-        attemptId,
-        terminalCause: 'storage_reservation_failed',
-      }).catch(() => {});
-      await safeEndTurn(workspaceId, turnId, {
-        outcome: 'failed',
-        completedAt: new Date().toISOString(),
-        error: {
-          code: 'worker_storage_unavailable',
-          message: errorMessageOf(error, 'Worker storage could not be reserved.'),
-        },
-        requestId: start.requestId,
-      });
-      return;
-    }
-    clearStartWait(turnId);
-    placed();
-
     let backendSessionState:
       | 'none'
       | 'materializing'
@@ -2267,11 +3608,830 @@ export function createWorkerTurnRunner(deps: {
       | 'physical-cleaned'
       | 'cleaned' = 'none';
 
+    let binding!: WorkerStorageBinding;
+    let joinedSandbox: LiveSharedSandbox | null = null;
+    let liveSandbox!: LiveSharedSandbox;
+    let creatorSharing: Awaited<ReturnType<typeof evaluateCreatorSharingEnvelope>> = null;
+    let effectiveMaxActiveTurns = 1;
     let sandboxCreateAdmitted = false;
     /** True only after the Host proved this Sandbox was created, so the ending may name its package. */
     let sandboxPlaced = false;
-    let sessionOpened = false;
+    /** True once `session.open` was sent (unless explicitly refused before opening). */
+    let sessionOpenSent = false;
+    /** True while a sent `session.open` still needs a `session.close` attempt on exit. */
+    let sessionNeedsClose = false;
+    let memberCloseProved = false;
     let participantJoined = false;
+    let waitedInStep5a = false;
+
+    const allowSharingForPackage =
+      allowSharingCandidate && !isRestrictedPlacement(environmentPackage);
+
+    /**
+     * Releases a stored joiner participant that was rejected before T1 (same-tick race, pre-T1
+     * parity drift, own-Turn refusal, or post-join contributor refusal). If this joiner is the
+     * last active member in the Sandbox, drives whole-Sandbox stop so no empty Sandbox lingers.
+     * Never awaits `stopWholeLiveSandbox` while its own promise is still in `closingPromises` or
+     * `joiningPromises`.
+     */
+    const releaseRefusedJoiner = async (
+      target: LiveSharedSandbox,
+      rejectedParticipantId: string,
+      wasInActiveTurnIds: boolean
+    ): Promise<void> => {
+      if (wasInActiveTurnIds) {
+        target.activeTurnIds.delete(turnId);
+      }
+      const isLast = target.activeTurnIds.size === 0 && !target.wholeStopping;
+      if (isLast) {
+        target.wholeStopping = true;
+        target.ready = false;
+        await stopWholeLiveSandbox(target, { excludeAttemptId: attemptId });
+        return;
+      }
+      let escalateWholeStop = false;
+      const closeWork = (async () => {
+        const preT1CloseRef = `pre-t1:${rejectedParticipantId}:${attemptId}`;
+        try {
+          await mutateExecutionSandboxLifecycleOffMain(
+            dataRoot,
+            {
+              kind: 'close-participant',
+              sandboxRuntimeId: target.sandboxRuntimeId,
+              participantId: rejectedParticipantId,
+              closeRef: preT1CloseRef,
+              closeDeadlineAt: new Date(Date.now() + STOP_DEADLINE_MS).toISOString(),
+            },
+            shutdown
+          );
+          await mutateExecutionSandboxLifecycleOffMain(
+            dataRoot,
+            {
+              kind: 'dispose-participant',
+              sandboxRuntimeId: target.sandboxRuntimeId,
+              participantId: rejectedParticipantId,
+              closeRef: preT1CloseRef,
+              proof: { kind: 'never-sent-pre-t1' },
+            },
+            shutdown
+          );
+          // Only remove from storedOpenParticipants / knownParticipants once DB disposal succeeded.
+          target.storedOpenParticipants.delete(rejectedParticipantId);
+          target.knownParticipants.delete(rejectedParticipantId);
+        } catch (error) {
+          // If the last sibling ended concurrently, escalate to whole-Sandbox stop AFTER removing
+          // `closeWork` from `closingPromises` (avoids awaiting ourselves). Otherwise keep this
+          // participant tracked and enter Draining so siblings never see a membership mismatch.
+          if (target.activeTurnIds.size === 0 && !target.wholeStopping) {
+            escalateWholeStop = true;
+            return;
+          }
+          if (!target.wholeStopping) {
+            target.draining = true;
+            target.ready = false;
+            await commitSandboxDrain({
+              sandboxRuntimeId: target.sandboxRuntimeId,
+              workspaceId,
+              reason: 'member-stop-unproved',
+              triggerParticipantId: rejectedParticipantId,
+            });
+          }
+          if (!shutdown.aborted) {
+            logRedactedErrorCause('worker_refused_joiner_dispose_failed', error, {
+              workspaceId,
+              turnId,
+              sandboxRuntimeId: target.sandboxRuntimeId,
+              participantId: rejectedParticipantId,
+            });
+          }
+        }
+      })();
+      target.closingPromises.add(closeWork);
+      try {
+        await closeWork;
+      } finally {
+        target.closingPromises.delete(closeWork);
+      }
+      if (escalateWholeStop && !target.wholeStopping) {
+        target.wholeStopping = true;
+        target.ready = false;
+        await stopWholeLiveSandbox(target, { excludeAttemptId: attemptId });
+      }
+    };
+
+    /**
+     * Replaces an unsubmitted pre-T1 attempt after a committed `join-participant` was disposed on
+     * another Sandbox, so each Sandbox launch retains a globally unique `(attemptId, launchId,
+     * packageSnapshotId)` without ever reusing `original_launch_ref`.
+     */
+    const replacePreT1AttemptForFallback = async (): Promise<boolean> => {
+      const nextAttemptId = allocateEntityId('attempt');
+      const nextLaunchId = allocateEntityId('launch');
+      const nextPackageSnapshotId = `aep_${randomUUID()}`;
+      try {
+        await updateWorkerAttemptOffMain(
+          dataRoot,
+          {
+            kind: 'replace-pre-t1',
+            attemptId,
+            nextAttemptId,
+            nextLaunchId,
+            nextPackageSnapshotId,
+          },
+          shutdown
+        );
+        attemptId = nextAttemptId;
+        launchId = nextLaunchId;
+        packageSnapshotId = nextPackageSnapshotId;
+        deliveredInputText = submittedInput(workerInput, { launchId, leaseId: attemptId });
+        workerSupply = await readWorkerSupply(
+          { dataRoot, runtimeConfig },
+          {
+            workspaceId,
+            turn: storedTurn,
+            launchId,
+            packageSnapshotId,
+            requestId: start.requestId,
+            authority: launchAuthority,
+          },
+          setup,
+          imageDefaults,
+          shutdown
+        );
+        workerContext = await timed('preparation', () =>
+          prepareWorkerContext(
+            { dataRoot, serverId: slot.deploymentId, runtimeConfig },
+            {
+              workspaceId,
+              turn: storedTurn,
+              input: workerInput,
+              agentId: agent.id,
+              launchId,
+              packageSnapshotId,
+              requestId: start.requestId,
+              authority: launchAuthority,
+            },
+            shutdown
+          )
+        );
+        const replacedAt = new Date().toISOString();
+        environmentPackage = await timed('validation', async () =>
+          buildWorkerEnvironmentPackage({
+            snapshotId: packageSnapshotId,
+            launchId,
+            requestId: start.requestId,
+            turn: storedTurn,
+            inputText: deliveredInputText,
+            setup,
+            supply: workerSupply,
+            imageDigest,
+            workSlotRef: place.workSlotRef,
+            source,
+            context: workerContext.workspaceInput,
+            now: replacedAt,
+          })
+        );
+        await inWorkspace(dataRoot, workspaceId, async () => {
+          const wsTarget = await workspaceTarget(dataRoot, workspaceId, {
+            access: 'write',
+            signal: shutdown,
+          });
+          workspaceDbGeneration = wsTarget.generation;
+          await workerContext.keep();
+          await recordAgentEnvironmentPackageSnapshotOffMain(
+            { workspaceId, databasePath: wsTarget.dbPath },
+            { environmentPackage, createdAt: replacedAt },
+            shutdown
+          );
+        });
+        sandboxSetup = {
+          imageDigest,
+          policyIntent: workerSupply.policy.intent,
+          credentialBindings: workerSupply.secretFiles,
+        };
+        identity = { backendSessionId, packageSnapshotId };
+        launchSpecDigest = `sha256:${sha256CanonicalJson({
+          agentId: agent.id,
+          adapterId: adapterKind,
+          imageDigest,
+          workSlotRef: place.workSlotRef,
+          packageSnapshotId,
+        })}`;
+        candidateContext = {
+          participantId,
+          workspaceId,
+          threadId,
+          turnId,
+          attemptId,
+          launchId,
+          agentId: agent.id,
+          packageSnapshotId,
+          admission: candidateAdmission,
+          environmentPackage,
+        };
+        sandboxOfJob.set(turnId, {
+          sandboxRuntimeId: incarnationId,
+          launchId,
+          placement: placementController,
+        });
+        return true;
+      } catch (error) {
+        if (!shutdown.aborted) {
+          logRedactedErrorCause('worker_pre_t1_attempt_replace_failed', error, {
+            workspaceId,
+            turnId,
+            attemptId,
+          });
+        }
+        return false;
+      }
+    };
+
+    // 5a. If sharing is allowed for this package (A-VLT-21 closed value-secret check passed),
+    //     coalesce briefly with any compatible allocating Sandbox in this Workspace and attempt
+    //     to join an open accepting Sandbox with identical static & live reach before allocating
+    //     a new Sandbox (A-SBX-14, A-SBX-18).
+    if (allowSharingForPackage) {
+      const allocatingDeadline = deadlineFromTimeoutMs(ALLOCATING_JOIN_WAIT_MS);
+      const coalescingAbort = new AbortController();
+      const endCoalescingEpochWatch = hosts.watchEpochEnd(slot.targetId, slot.physicalEpoch, () => {
+        coalescingAbort.abort();
+      });
+      const coalescingSignal = AbortSignal.any([untilStopped, coalescingAbort.signal]);
+      try {
+        for (const candidate of [...liveSandboxes.values()]) {
+          const remaining = remainingTimeMs(allocatingDeadline);
+          if (remaining <= 0 || coalescingSignal.aborted) break;
+          if (
+            candidate.runtimeTargetId === slot.targetId &&
+            candidate.workspaceId === workspaceId &&
+            candidate.sandboxCompatibilityKey === candidateCompatibilityKey &&
+            !candidate.ready &&
+            !candidate.draining &&
+            !candidate.fenced &&
+            !candidate.wholeStopping &&
+            Math.max(candidate.activeTurnIds.size, candidate.storedOpenParticipants.size) <
+              candidate.maxActiveTurns &&
+            (place.storage === null || place.storage.storageRef === candidate.storageRef)
+          ) {
+            waitedInStep5a = true;
+            if (!slot.hasFreeSlot) {
+              noteStartWait(turnId, 'host_places_in_use');
+            }
+            await Promise.race([candidate.becameReady.promise, delay(remaining, coalescingSignal)]);
+          }
+        }
+      } finally {
+        endCoalescingEpochWatch();
+        if (!slot.hasFreeSlot) {
+          clearActiveWaitReason(turnId, 'host_places_in_use');
+        }
+      }
+      if (await closeIfTurnAlreadyEnded()) return;
+
+      const readinessAfterWait = hosts.readCurrentReadiness();
+      const slotStillCurrent =
+        readinessAfterWait !== null &&
+        readinessAfterWait.targetId === slot.targetId &&
+        readinessAfterWait.physicalEpoch === slot.physicalEpoch &&
+        readinessAfterWait.receiptStoreId === slot.receiptStoreId;
+
+      if (slotStillCurrent) {
+        const selectedStorageRevision =
+          start.storageChoice?.kind === 'selected' ? place.storage?.expectedRevision : undefined;
+        let storageRevisionStale = false;
+        // Scan open shared Sandboxes; retry once on a transient membership-revision conflict
+        // rather than immediately falling through to a full-Host slot wait.
+        for (
+          let joinScanAttempt = 0;
+          joinScanAttempt < 2 && !joinedSandbox && !storageRevisionStale;
+          joinScanAttempt += 1
+        ) {
+          let sawRevisionConflict = false;
+          const openSandboxes = await listOpenExecutionSandboxesOffMain(
+            dataRoot,
+            untilStopped
+          ).catch(() => [] as readonly OpenExecutionSandboxSummary[]);
+          const openById = new Map(openSandboxes.map((s) => [s.sandboxRuntimeId, s]));
+          for (const candidate of [...liveSandboxes.values()]) {
+            if (
+              !candidate.ready ||
+              candidate.draining ||
+              candidate.fenced ||
+              candidate.wholeStopping ||
+              candidate.runtimeTargetId !== slot.targetId ||
+              candidate.workspaceId !== workspaceId ||
+              candidate.imageDigest !== imageDigest ||
+              Math.max(candidate.activeTurnIds.size, candidate.storedOpenParticipants.size) >=
+                candidate.maxActiveTurns
+            ) {
+              continue;
+            }
+            if (place.storage !== null && place.storage.storageRef !== candidate.storageRef) {
+              continue;
+            }
+            if (
+              [...candidate.storedOpenParticipants.values()].some((w) => w.threadId === threadId)
+            ) {
+              continue;
+            }
+            const storedSandbox = openById.get(candidate.sandboxRuntimeId);
+            if (!storedSandbox) continue;
+            if (
+              storedSandbox.participants.some(
+                (p) => p.state !== 'disposed' && p.workSlotRef === place.workSlotRef
+              )
+            ) {
+              continue;
+            }
+
+            // Fresh participant, Harness instance, and handle IDs per join attempt so a refused
+            // join NEVER collides with a subsequent join or creator Sandbox allocation.
+            const joinParticipantId = allocateEntityId('sp');
+            const joinHarnessInstanceId = `hinst_${randomUUID()}`;
+            const joinHarnessHandleId = `hnd_${randomUUID()}`;
+            const joinCandidateContext: OpenSharingWorkerContext = {
+              ...candidateContext,
+              participantId: joinParticipantId,
+            };
+
+            const admission = await evaluateSandboxSharingAdmission({
+              owner: { dataRoot, runtimeConfig },
+              candidate: joinCandidateContext,
+              candidateManifest,
+              sandbox: storedSandbox,
+              sandboxManifest: candidate.staticManifest,
+              openResidents: [...candidate.storedOpenParticipants.values()],
+            });
+            if (admission.decision !== 'admit') continue;
+
+            // Commit atomic join-participant FIRST (without writing worker_backend_sessions or
+            // worker_storage_contributors yet) so any refusal falls back cleanly with zero residue.
+            let joinAcceptedInProcess = false;
+            let needsPostJoinRelease = false;
+            const joinAttemptWork = (async () => {
+              candidate.joiningParticipantIds.add(joinParticipantId);
+              candidate.knownParticipants.set(joinParticipantId, joinCandidateContext);
+              try {
+                await mutateExecutionSandboxLifecycleOffMain(
+                  dataRoot,
+                  {
+                    kind: 'join-participant',
+                    sandboxRuntimeId: candidate.sandboxRuntimeId,
+                    sandboxBindingRef: candidate.sandboxBindingRef,
+                    workspaceId,
+                    threadId,
+                    turnId,
+                    attemptId,
+                    launchId,
+                    agentId: agent.id,
+                    principalId: contributorUserId,
+                    adapterId: adapterKind,
+                    adapterVersion: agent.runtime.version ?? '1.0.0',
+                    runtimeFamily: agent.runtime.kind,
+                    imageDigest,
+                    storageRef: candidate.storageRef,
+                    attachmentGeneration: candidate.attachmentGeneration,
+                    ...(selectedStorageRevision !== undefined
+                      ? { expectedStorageRevision: selectedStorageRevision }
+                      : {}),
+                    workSlotRef: place.workSlotRef,
+                    harnessInstanceId: joinHarnessInstanceId,
+                    harnessHandleId: joinHarnessHandleId,
+                    participantId: joinParticipantId,
+                    sharing: {
+                      expectedMembershipRevision: storedSandbox.membershipRevision,
+                      expectedCompatibilityKey: candidate.sandboxCompatibilityKey,
+                      sharingGroup: admission.sharingGroup,
+                      exposureDigest: admission.exposureDigest,
+                      exposureVersion: admission.exposureVersion,
+                      launchSpecDigest,
+                    },
+                  },
+                  shutdown
+                );
+              } catch (error) {
+                candidate.joiningParticipantIds.delete(joinParticipantId);
+                candidate.knownParticipants.delete(joinParticipantId);
+                if (error instanceof OperationError && error.code === 'revision_conflict') {
+                  sawRevisionConflict = true;
+                } else if (
+                  error instanceof OperationError &&
+                  error.code === 'worker_storage_conflict' &&
+                  selectedStorageRevision !== undefined
+                ) {
+                  storageRevisionStale = true;
+                }
+                return;
+              }
+
+              // Same synchronous tick as entering `storedOpenParticipants` / `activeTurnIds`:
+              // verify this Sandbox is still the registered, ready, non-stopping incarnation.
+              candidate.joiningParticipantIds.delete(joinParticipantId);
+              candidate.storedOpenParticipants.set(joinParticipantId, joinCandidateContext);
+              const stillAcceptingInProcess =
+                liveSandboxes.get(candidate.sandboxRuntimeId) === candidate &&
+                candidate.ready &&
+                !candidate.wholeStopping &&
+                !candidate.draining &&
+                !candidate.fenced &&
+                candidate.activeTurnIds.size < candidate.maxActiveTurns;
+              if (!stillAcceptingInProcess) {
+                needsPostJoinRelease = true;
+                return;
+              }
+              candidate.activeTurnIds.add(turnId);
+              joinAcceptedInProcess = true;
+            })();
+            candidate.joiningPromises.add(joinAttemptWork);
+            try {
+              await joinAttemptWork;
+            } finally {
+              candidate.joiningPromises.delete(joinAttemptWork);
+            }
+            if (needsPostJoinRelease) {
+              waitedInStep5a = true;
+              await releaseRefusedJoiner(candidate, joinParticipantId, false);
+              if (!(await replacePreT1AttemptForFallback())) {
+                await safeEndTurn(workspaceId, turnId, {
+                  outcome: 'failed',
+                  completedAt: new Date().toISOString(),
+                  error: {
+                    code: 'worker_placement_unavailable',
+                    message: 'Worker placement could not be reassigned cleanly. Try again.',
+                  },
+                  requestId: start.requestId,
+                });
+                return;
+              }
+              continue;
+            }
+            if (!joinAcceptedInProcess) {
+              waitedInStep5a = true;
+              if (storageRevisionStale) break;
+              continue;
+            }
+
+            // Post-join / pre-T1 live TOCTOU recheck BEFORE admitting contributor, writing backend
+            // session, importing files, opening a session, or delivering bearer tokens.
+            let preT1ParityAllowed = false;
+            try {
+              const storedFence = await readSandboxTokenFenceOffMain(
+                dataRoot,
+                candidate.sandboxRuntimeId
+              );
+              const parity = await evaluateSharedSandboxCallParity({
+                owner: { dataRoot, runtimeConfig },
+                sandboxRuntimeId: candidate.sandboxRuntimeId,
+                storedState: storedFence,
+                openWorkers: workersForStoredOpenParticipants(
+                  candidate,
+                  storedFence.openParticipants
+                ),
+              });
+              preT1ParityAllowed = parity.allowed;
+            } catch {
+              preT1ParityAllowed = false;
+            }
+            const preT1Permission = await awaitLaunchPermission(
+              placementController.signal,
+              HELD_PLACE_AUTHORITY_RETRY_BUDGET_MS
+            );
+            let preT1Readable = true;
+            if (preT1Permission.kind === 'allowed' && preT1ParityAllowed) {
+              try {
+                await workerContext.assertReadable();
+              } catch {
+                preT1Readable = false;
+              }
+            }
+            const preT1TurnEnded = await hasTurnEnded();
+            if (
+              !preT1ParityAllowed ||
+              preT1Permission.kind !== 'allowed' ||
+              !preT1Readable ||
+              preT1TurnEnded
+            ) {
+              waitedInStep5a = true;
+              await releaseRefusedJoiner(candidate, joinParticipantId, true);
+              if (preT1Permission.kind === 'stopped' || preT1TurnEnded) {
+                if (await closeIfTurnAlreadyEnded()) return;
+                if (!shutdown.aborted) {
+                  await updateWorkerAttemptOffMain(dataRoot, {
+                    kind: 'close',
+                    attemptId,
+                    terminalCause: 'worker_deadline_exceeded',
+                  }).catch(() => {});
+                  await safeEndTurn(workspaceId, turnId, {
+                    outcome: 'failed',
+                    completedAt: new Date().toISOString(),
+                    error: {
+                      code: 'worker_deadline_exceeded',
+                      message: 'Worker startup did not complete within its placement budget.',
+                    },
+                    requestId: start.requestId,
+                  });
+                }
+                return;
+              }
+              if (
+                preT1Permission.kind === 'refused' ||
+                preT1Permission.kind === 'unavailable' ||
+                !preT1Readable
+              ) {
+                if (await closeIfTurnAlreadyEnded()) return;
+                const unavailable = preT1Permission.kind === 'unavailable';
+                await updateWorkerAttemptOffMain(dataRoot, {
+                  kind: 'close',
+                  attemptId,
+                  terminalCause: unavailable
+                    ? 'authority_unavailable'
+                    : preT1Permission.kind === 'refused'
+                      ? 'authority_denied'
+                      : 'work_place_refused',
+                  ...(unavailable || storedTurn.triggerActor.kind === 'automation'
+                    ? {}
+                    : {
+                        admissionStatus: 'denied' as const,
+                        denialReason: 'authority-denied' as const,
+                      }),
+                }).catch(() => {});
+                await safeEndTurn(workspaceId, turnId, {
+                  outcome: 'failed',
+                  completedAt: new Date().toISOString(),
+                  error: unavailable
+                    ? {
+                        code: 'operation_unavailable',
+                        message: 'Core could not verify current access for this Turn. Try again.',
+                      }
+                    : preT1Permission.kind === 'refused'
+                      ? preT1Permission.refusal
+                      : {
+                          code: 'access_denied',
+                          message:
+                            'Access to the work of this Turn changed before the Worker started.',
+                        },
+                  requestId: start.requestId,
+                });
+                return;
+              }
+              // Parity drifted between join and start while candidate itself remains authorized:
+              // obtain a fresh attempt/launch and fall through to another shared Sandbox or a
+              // separate Sandbox of its own.
+              if (!(await replacePreT1AttemptForFallback())) {
+                await safeEndTurn(workspaceId, turnId, {
+                  outcome: 'failed',
+                  completedAt: new Date().toISOString(),
+                  error: {
+                    code: 'worker_placement_unavailable',
+                    message: 'Worker placement could not be reassigned cleanly. Try again.',
+                  },
+                  requestId: start.requestId,
+                });
+                return;
+              }
+              continue;
+            }
+
+            // Only admit contributor to the shared Volume AFTER join + pre-T1 are confirmed so a
+            // refused join never leaves a stale contributor entry on a storage it never used.
+            let admittedBinding: WorkerStorageBinding;
+            try {
+              admittedBinding = await admitWorkerStorageContributor(
+                { dataRoot },
+                {
+                  storageRef: candidate.storageRef,
+                  workspaceId,
+                  layout: storageLayout,
+                  responsibleUserId: contributorUserId,
+                  threadId,
+                  purpose: place.storage?.purpose ?? 'work',
+                  ...(selectedStorageRevision !== undefined
+                    ? { expectedRevision: selectedStorageRevision }
+                    : {}),
+                  ...(place.storage?.reuseWorkSlotRef
+                    ? { reuseWorkSlotRef: place.storage.reuseWorkSlotRef }
+                    : {}),
+                  ...(place.storage?.adjudicatedThreadIds
+                    ? { adjudicatedThreadIds: place.storage.adjudicatedThreadIds }
+                    : {}),
+                  authorizeContributors,
+                }
+              );
+            } catch (error) {
+              waitedInStep5a = true;
+              await releaseRefusedJoiner(candidate, joinParticipantId, true);
+              if (
+                selectedStorageRevision !== undefined &&
+                error instanceof WorkerStorageBindingError &&
+                error.code === 'revision_conflict'
+              ) {
+                storageRevisionStale = true;
+                break;
+              }
+              if (!(await replacePreT1AttemptForFallback())) {
+                await safeEndTurn(workspaceId, turnId, {
+                  outcome: 'failed',
+                  completedAt: new Date().toISOString(),
+                  error: {
+                    code: 'worker_placement_unavailable',
+                    message: 'Worker placement could not be reassigned cleanly. Try again.',
+                  },
+                  requestId: start.requestId,
+                });
+                return;
+              }
+              continue;
+            }
+
+            // Successfully joined an existing open shared Sandbox!
+            participantId = joinParticipantId;
+            harnessInstanceId = joinHarnessInstanceId;
+            harnessHandleId = joinHarnessHandleId;
+            backendSessionId = candidate.sandboxRuntimeId;
+            incarnationId = candidate.sandboxRuntimeId;
+            sandboxBindingRef = candidate.sandboxBindingRef;
+            sandboxIntegrationBindingRef = candidate.sandboxIntegrationBindingRef;
+            identity = { backendSessionId, packageSnapshotId };
+            binding = admittedBinding;
+            joinedSandbox = candidate;
+            liveSandbox = candidate;
+            candidate.allLaunchIds.add(launchId);
+            effectiveMaxActiveTurns = candidate.maxActiveTurns;
+            sandboxCreateAdmitted = true;
+            sandboxPlaced = true;
+            participantJoined = true;
+            sandboxOfJob.set(turnId, {
+              sandboxRuntimeId: incarnationId,
+              launchId,
+              placement: placementController,
+            });
+            break;
+          }
+          if (!sawRevisionConflict) break;
+        }
+      }
+    }
+
+    // 5b. Separate Sandbox path (creator): if no open Sandbox admitted this Turn, refresh live Host
+    //     readiness & slot capacity (so we never allocate against a stale Host epoch after 5a), and
+    //     allocate a new Sandbox with v2 compatibility key and configured cap.
+    if (!joinedSandbox) {
+      if (place.attachedSandboxBindingRef) {
+        try {
+          place = await selectPlace(false);
+          clearActiveWaitReason(turnId, 'earlier_worker_ending');
+          assertSourceFitsFiles(source, place.cursor, place);
+        } catch (error) {
+          clearActiveWaitReason(turnId, 'earlier_worker_ending');
+          if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
+          logRedactedErrorCause('worker_place_refused', error, { workspaceId, turnId, launchId });
+          await updateWorkerAttemptOffMain(dataRoot, {
+            kind: 'close',
+            attemptId,
+            terminalCause: 'work_place_refused',
+          }).catch(() => {});
+          await safeEndTurn(workspaceId, turnId, {
+            outcome: 'failed',
+            completedAt: new Date().toISOString(),
+            error: {
+              code: error instanceof OperationError ? error.code : 'worker_storage_unavailable',
+              message: errorMessageOf(error, 'The storage of this Thread could not be read.'),
+            },
+            requestId: start.requestId,
+          });
+          return;
+        }
+      }
+      const liveReadinessForCreator = hosts.readCurrentReadiness();
+      const needsFreshSlot =
+        !slot.hasFreeSlot ||
+        waitedInStep5a ||
+        !liveReadinessForCreator ||
+        liveReadinessForCreator.targetId !== slot.targetId ||
+        liveReadinessForCreator.physicalEpoch !== slot.physicalEpoch ||
+        liveReadinessForCreator.receiptStoreId !== slot.receiptStoreId;
+      if (needsFreshSlot) {
+        try {
+          slot = await waitForAvailableHostSlot(turnId, untilStopped);
+        } catch (error) {
+          if (shutdown.aborted) return;
+          if (await closeIfTurnAlreadyEnded()) return;
+          throw error;
+        }
+        if (await closeIfTurnAlreadyEnded()) return;
+        if (await closeIfRefused()) return;
+      }
+
+      creatorSharing = allowSharingForPackage
+        ? await evaluateCreatorSharingEnvelope({
+            owner: { dataRoot, runtimeConfig },
+            creator: candidateContext,
+          })
+        : null;
+      effectiveMaxActiveTurns = creatorSharing ? maxActiveTurnsPerSandbox : 1;
+
+      const sandboxAllocation = {
+        sandboxRuntimeId: incarnationId,
+        sandboxBindingRef,
+        sandboxIntegrationBindingRef,
+        sandboxCompatibilityKey: candidateCompatibilityKey,
+        originPhysicalEpoch: slot.physicalEpoch,
+        imageDigest,
+        requestCreate: nameCreate,
+        allocDeadlineAt: new Date(Date.now() + ALLOC_DEADLINE_MS).toISOString(),
+        maxActiveTurns: effectiveMaxActiveTurns,
+      };
+
+      try {
+        const reservation = {
+          runtimeTargetId: slot.targetId,
+          workspaceId,
+          layout: storageLayout,
+          responsibleUserId: contributorUserId,
+          threadId,
+          launchId,
+          sandboxBindingRef,
+          authorizeContributors,
+          sandboxAllocation,
+        };
+        binding = place.storage
+          ? await reserveWorkerStorageAttachment(
+              { dataRoot },
+              {
+                ...reservation,
+                ...place.storage,
+                inspect: (stored) =>
+                  inspectWorkerStorageForReuse(stored, runtimeEffects.inspectStorage, {
+                    requestId: attemptId,
+                    authorize: () => !shutdown.aborted,
+                    signal: AbortSignal.any([untilStopped, AbortSignal.timeout(STORAGE_ANSWER_MS)]),
+                  }),
+              }
+            )
+          : await createAndReserveWorkerStorageAttachment(
+              { dataRoot },
+              { ...reservation, deploymentId: slot.deploymentId, purpose: 'work' }
+            );
+      } catch (error) {
+        if (shutdown.aborted) return;
+        if (await closeIfTurnAlreadyEnded()) return;
+        logRedactedErrorCause('worker_storage_not_reserved', error, { workspaceId, turnId });
+        await updateWorkerAttemptOffMain(dataRoot, {
+          kind: 'close',
+          attemptId,
+          terminalCause: 'storage_reservation_failed',
+        }).catch(() => {});
+        await safeEndTurn(workspaceId, turnId, {
+          outcome: 'failed',
+          completedAt: new Date().toISOString(),
+          error: {
+            code: 'worker_storage_unavailable',
+            message: errorMessageOf(error, 'Worker storage could not be reserved.'),
+          },
+          requestId: start.requestId,
+        });
+        return;
+      }
+
+      liveSandbox = {
+        sandboxRuntimeId: incarnationId,
+        sandboxBindingRef,
+        sandboxIntegrationBindingRef,
+        runtimeTargetId: slot.targetId,
+        deploymentId: slot.deploymentId,
+        originPhysicalEpoch: slot.physicalEpoch,
+        receiptStoreId: slot.receiptStoreId,
+        workspaceId,
+        imageDigest,
+        storageRef: binding.storageRef,
+        scopeDigest: binding.scopeDigest,
+        attachmentGeneration: binding.attachmentGeneration,
+        sandboxCompatibilityKey: candidateCompatibilityKey,
+        maxActiveTurns: effectiveMaxActiveTurns,
+        staticManifest: candidateManifest,
+        creatorIdentity: identity,
+        creatorAttemptId: attemptId,
+        knownParticipants: new Map(),
+        storedOpenParticipants: new Map(),
+        joiningParticipantIds: new Set(),
+        joiningPromises: new Set(),
+        activeTurnIds: new Set([turnId]),
+        allLaunchIds: new Set([launchId]),
+        closingPromises: new Set(),
+        becameReady: createDeferred<void>(),
+        ready: false,
+        draining: false,
+        fenced: false,
+        wholeStopping: false,
+        pendingDrain: null,
+        drainFlushInFlight: null,
+      };
+      liveSandboxes.set(incarnationId, liveSandbox);
+      liveSandboxByBindingRef.set(sandboxBindingRef, liveSandbox);
+    }
+    clearStartWait(turnId);
+    placed();
     let turnStartDispatched = false;
     let turnStartAcknowledged = false;
     let finalStatusAccepted = false;
@@ -2405,7 +4565,9 @@ export function createWorkerTurnRunner(deps: {
       if (await hasTurnEnded())
         throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
 
-      // Durably record backend materialization BEFORE any Host Sandbox effect (A1: never swallow).
+      // Persist backend materialization AFTER Sandbox placement is committed (for joiners, after
+      // join + pre-T1 + contributor admission succeeded, so a refused join never leaves a
+      // conflicting `worker_backend_sessions` row for this `attemptId`).
       await mutateWorkerBackendSessionOffMain(dataRoot, {
         kind: 'materializing',
         attemptId,
@@ -2413,9 +4575,9 @@ export function createWorkerTurnRunner(deps: {
           launchId,
           backendKind: 'openshell',
           backendSessionId,
-          deploymentId: slot.deploymentId,
+          deploymentId: joinedSandbox ? joinedSandbox.deploymentId : slot.deploymentId,
           packageSnapshotId,
-          runtimeTargetId: slot.targetId,
+          runtimeTargetId: joinedSandbox ? joinedSandbox.runtimeTargetId : slot.targetId,
           stagingDirectoryRef: `/tmp/openkit-staging/${launchId}`,
           transientProviderInstanceId: null,
         },
@@ -2425,8 +4587,18 @@ export function createWorkerTurnRunner(deps: {
         sandboxBindingRef,
       });
       backendSessionState = 'materializing';
+      if (joinedSandbox) {
+        await mutateWorkerBackendSessionOffMain(dataRoot, {
+          kind: 'transition',
+          attemptId,
+          fromState: 'materializing',
+          toState: 'materialized',
+        });
+        backendSessionState = 'materialized';
+      }
 
-      // Register Harness BEFORE sandbox.create because the Host begins polling as soon as bridge.open runs.
+      // Register Harness BEFORE sandbox.create (or before joiner imports/session.open) so the Host
+      // can poll for this Harness instance immediately.
       broker.registerHarness({
         harnessInstanceId,
         sandboxBindingRef,
@@ -2446,98 +4618,100 @@ export function createWorkerTurnRunner(deps: {
       let executionDeadlineAt: number;
       let executionDeadline: ReturnType<typeof deadlineFromTimeoutMs>;
       try {
-        // 6. Open Sandbox on Host and verify initialized storage outcomeDigest.
-        const storage = workerStorageCarriage(binding);
-        // Mark admitted BEFORE executeTurnSandboxObject so an unknown creation outcome ALWAYS requires
-        // an authenticated exact_stop proof before releasing the Sandbox or Volume (A1). If admission
-        // proves no desired-object row was enqueued (NanoHostEffectNotEnqueuedError), reset the flag so
-        // cleanup closes the Sandbox directly via never-admitted without sending a spurious delete.
-        sandboxCreateAdmitted = true;
-        let createResult: Record<string, unknown>;
-        try {
-          createResult = await timed('materialization', () =>
-            createTurnSandbox(hosts.objectExchange, {
-              ...{ identity, attemptId },
-              originPhysicalEpoch: slot.physicalEpoch,
-              targetId: slot.targetId,
-              create: { ...sandboxSetup, storage },
-              binding: { sandboxBindingRef, sandboxIntegrationBindingRef },
-              signal: placementController.signal,
-            })
-          );
-        } catch (error) {
-          if (error instanceof NanoHostEffectNotEnqueuedError) sandboxCreateAdmitted = false;
-          throw error;
-        }
-
-        // The Host proves the whole storage, also a directory that a former image used.
-        const initializedTargets = binding.targets.map((target) => ({
-          ...target,
-          initialized: target.initialized || target.active,
-        }));
-        const expectedDigest = `sha256:${sha256CanonicalJson({
-          sandboxId: incarnationId,
-          state: 'created',
-          storage: {
-            ...storage,
-            targets: initializedTargets
-              .map(({ target, volumeRef, initialized }) => ({ target, volumeRef, initialized }))
-              .sort((left, right) => (left.target < right.target ? -1 : 1)),
-          },
-        })}`;
-        if (
-          createResult.state !== 'created' ||
-          (typeof createResult.outcomeDigest === 'string' &&
-            createResult.outcomeDigest !== expectedDigest)
-        ) {
-          throw new OperationError(
-            'sandbox_create_mismatch',
-            'Host Sandbox creation proof did not match expected storage targets.',
-            409
-          );
-        }
-        sandboxPlaced = true;
-
-        await activateWorkerStorageAttachment(
-          { dataRoot },
-          {
-            storageRef: binding.storageRef,
-            expectedRevision: binding.revision,
-            attachmentGeneration: binding.attachmentGeneration,
-            sandboxBindingRef,
-            targets: initializedTargets.filter(({ active }) => active),
-            createOriginPhysicalEpoch: slot.physicalEpoch,
+        if (!joinedSandbox) {
+          // 6. Open Sandbox on Host and verify initialized storage outcomeDigest.
+          const storage = workerStorageCarriage(binding);
+          // Mark admitted BEFORE executeTurnSandboxObject so an unknown creation outcome ALWAYS requires
+          // an authenticated exact_stop proof before releasing the Sandbox or Volume (A1). If admission
+          // proves no desired-object row was enqueued (NanoHostEffectNotEnqueuedError), reset the flag so
+          // cleanup closes the Sandbox directly via never-admitted without sending a spurious delete.
+          sandboxCreateAdmitted = true;
+          let createResult: Record<string, unknown>;
+          try {
+            createResult = await timed('materialization', () =>
+              createTurnSandbox(hosts.objectExchange, {
+                ...{ identity, attemptId },
+                originPhysicalEpoch: slot.physicalEpoch,
+                targetId: slot.targetId,
+                create: { ...sandboxSetup, storage },
+                binding: { sandboxBindingRef, sandboxIntegrationBindingRef },
+                signal: placementController.signal,
+              })
+            );
+          } catch (error) {
+            if (error instanceof NanoHostEffectNotEnqueuedError) sandboxCreateAdmitted = false;
+            throw error;
           }
-        );
-        await mutateExecutionSandboxLifecycleOffMain(
-          dataRoot,
-          {
-            kind: 'sandbox-ready',
-            sandboxRuntimeId: incarnationId,
-            physicalEpoch: slot.physicalEpoch,
-            receiptStoreId: slot.receiptStoreId,
-            createRequestId: nameCreate(storage),
-          },
-          shutdown
-        );
-        await mutateWorkerBackendSessionOffMain(dataRoot, {
-          kind: 'transition',
-          attemptId,
-          fromState: 'materializing',
-          toState: 'materialized',
-        });
-        backendSessionState = 'materialized';
 
-        // 7. Open Sandbox bridge.
-        await executeTurnSandboxObject(hosts.objectExchange, 'bridge.open', {
-          identity,
-          attemptId,
-          originPhysicalEpoch: slot.physicalEpoch,
-          requestId: createNanoHostEffectRequest(identity, attemptId, 'bridge.open', {
-            incarnationId,
-          }).requestId,
-          signal: placementController.signal,
-        });
+          // The Host proves the whole storage, also a directory that a former image used.
+          const initializedTargets = binding.targets.map((target) => ({
+            ...target,
+            initialized: target.initialized || target.active,
+          }));
+          const expectedDigest = `sha256:${sha256CanonicalJson({
+            sandboxId: incarnationId,
+            state: 'created',
+            storage: {
+              ...storage,
+              targets: initializedTargets
+                .map(({ target, volumeRef, initialized }) => ({ target, volumeRef, initialized }))
+                .sort((left, right) => (left.target < right.target ? -1 : 1)),
+            },
+          })}`;
+          if (
+            createResult.state !== 'created' ||
+            (typeof createResult.outcomeDigest === 'string' &&
+              createResult.outcomeDigest !== expectedDigest)
+          ) {
+            throw new OperationError(
+              'sandbox_create_mismatch',
+              'Host Sandbox creation proof did not match expected storage targets.',
+              409
+            );
+          }
+          sandboxPlaced = true;
+
+          await activateWorkerStorageAttachment(
+            { dataRoot },
+            {
+              storageRef: binding.storageRef,
+              expectedRevision: binding.revision,
+              attachmentGeneration: binding.attachmentGeneration,
+              sandboxBindingRef,
+              targets: initializedTargets.filter(({ active }) => active),
+              createOriginPhysicalEpoch: slot.physicalEpoch,
+            }
+          );
+          await mutateExecutionSandboxLifecycleOffMain(
+            dataRoot,
+            {
+              kind: 'sandbox-ready',
+              sandboxRuntimeId: incarnationId,
+              physicalEpoch: slot.physicalEpoch,
+              receiptStoreId: slot.receiptStoreId,
+              createRequestId: nameCreate(storage),
+            },
+            shutdown
+          );
+          await mutateWorkerBackendSessionOffMain(dataRoot, {
+            kind: 'transition',
+            attemptId,
+            fromState: 'materializing',
+            toState: 'materialized',
+          });
+          backendSessionState = 'materialized';
+
+          // 7. Open Sandbox bridge.
+          await executeTurnSandboxObject(hosts.objectExchange, 'bridge.open', {
+            identity,
+            attemptId,
+            originPhysicalEpoch: slot.physicalEpoch,
+            requestId: createNanoHostEffectRequest(identity, attemptId, 'bridge.open', {
+              incarnationId,
+            }).requestId,
+            signal: placementController.signal,
+          });
+        }
 
         // 8. Import Agent Environment Package JSON.
         const sessionPaths = workerSessionInputPaths(launchId);
@@ -2588,7 +4762,12 @@ export function createWorkerTurnRunner(deps: {
         }
 
         // 9. Register Worker session and wait for openkit-worker-v2 contract check (bounded by placement allowance)!
-        await planWorkerLogin(dataRoot, environmentPackage);
+        await requireLaunchAllowed();
+        await planWorkerLogin(dataRoot, environmentPackage, {
+          admission: { dataRoot },
+          runtimeConfig,
+          record: { ...launchAuthority, threadId, turnId },
+        });
         const workerSecrets = await openWorkerSecrets(
           { dataRoot, runtimeConfig, vault },
           environmentPackage,
@@ -2666,6 +4845,7 @@ export function createWorkerTurnRunner(deps: {
           sandboxBindingRef,
           sandboxRuntimeId: incarnationId,
           launchId,
+          harnessInstanceId,
           harnessHandleId,
           turnSequence: 0,
           identity,
@@ -2677,6 +4857,7 @@ export function createWorkerTurnRunner(deps: {
           interruptSent: false,
           interruptedByStop: interruptRequested.has(turnId) || credentialEnd() !== undefined,
           instructions: 'starting',
+          credentialsClosed: false,
           steer: null,
           replaceSecretFile: (replacement, beforeSubmit) =>
             workerSecrets.replaceFile(
@@ -2707,7 +4888,9 @@ export function createWorkerTurnRunner(deps: {
           throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
         }
 
-        await broker.waitForCompatiblePoll(sandboxBindingRef, placementController.signal);
+        await broker.waitForCompatiblePoll(sandboxBindingRef, placementController.signal, {
+          harnessInstanceId,
+        });
         if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
           throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
         }
@@ -2723,6 +4906,11 @@ export function createWorkerTurnRunner(deps: {
         );
         requireNoPause();
         const openAllowanceMs = Math.max(1, placementDeadlineAt - Date.now());
+        // Once `session.open` is sent, a Worker process may already be running inside the Sandbox;
+        // only an explicit pre-open refusal clears this requirement, otherwise individual disposal
+        // requires a proved `session.close` (otherwise Draining).
+        sessionOpenSent = true;
+        sessionNeedsClose = true;
         const sessionOpen = await timed(
           'session.open.inspect',
           () =>
@@ -2733,8 +4921,12 @@ export function createWorkerTurnRunner(deps: {
                 launchId,
                 harnessHandleId,
                 adapterId: adapterKind,
-                maxActiveTurns: 1,
-                bindingCompatibilityKey: sandboxAllocation.sandboxCompatibilityKey,
+                maxActiveTurns: effectiveMaxActiveTurns,
+                bindingCompatibilityKey: liveSandbox.sandboxCompatibilityKey.startsWith(
+                  'compat-v2:'
+                )
+                  ? liveSandbox.sandboxCompatibilityKey.slice('compat-v2:'.length)
+                  : sha256HexText(liveSandbox.sandboxCompatibilityKey),
                 effectiveSetupGeneration: 1,
                 resume: place.resume,
                 threadId,
@@ -2747,14 +4939,21 @@ export function createWorkerTurnRunner(deps: {
                   ? { runtimeEnvironment: workerSecrets.environment }
                   : {}),
               },
-              placementController.signal
+              placementController.signal,
+              { harnessInstanceId }
             ),
           ({ disposition }) => outcomeOf(disposition),
           'unknown'
         );
         if (sessionOpen.disposition !== 'succeeded') {
-          // What is wrong in the configuration of the person says nothing about the earlier conversation.
-          throw place.resume && !sessionOpen.body.nativeConfiguration
+          if (sessionOpen.disposition === 'refused') {
+            sessionOpenSent = false;
+            sessionNeedsClose = false;
+          }
+          // What is wrong in the configuration of the person or the Skill supply says nothing about the earlier conversation.
+          throw place.resume &&
+            !sessionOpen.body.nativeConfiguration &&
+            !sessionOpen.body.skillSupply
             ? new WorkerStartRefusedError(
                 'recovery_required',
                 'The Worker could not open the earlier conversation of this Thread. Try again, or start a new Task.',
@@ -2768,7 +4967,6 @@ export function createWorkerTurnRunner(deps: {
                 sessionOpen.body
               );
         }
-        sessionOpened = true;
         await workerSecrets.delivered();
         const opened = HarnessSuccessBodySchemas['session.open'].parse(sessionOpen.body);
         if (place.resume && opened.nativeHandleDigest !== place.resume.digest) {
@@ -2841,8 +5039,7 @@ export function createWorkerTurnRunner(deps: {
 
         await workerContext.assertReadable();
         // The place can take minutes. A Turn that is refused now has no record that its Worker got anything.
-        const refusal = await whyRefused();
-        if (refusal) throw new OperationError(refusal.code, refusal.message, 403);
+        await requireLaunchAllowed();
         requireNoPause();
 
         // Single monotonic execution + collection deadline started BEFORE turn.start handover (CR-PLACE-RELEASE-1222 / A3).
@@ -2851,6 +5048,7 @@ export function createWorkerTurnRunner(deps: {
         activeRunRecord.executionDeadline = executionDeadline;
         executionDeadlineAt = Date.now() + EXECUTION_ATTEMPT_BUDGET_MS;
         const deadline = new Date(executionDeadlineAt).toISOString();
+        activeRunRecord.executionDeadlineIso = deadline;
         runWaitController = new AbortController();
         // What ended the placement since its last step also ends the wait for the Worker.
         if (placementController.signal.aborted) runWaitController.abort();
@@ -2903,34 +5101,70 @@ export function createWorkerTurnRunner(deps: {
         });
         backendSessionState = 'launching';
 
-        // Join SandboxParticipant (S4 + Claimed), mark Attempt accepted, start Turn in History.
-        await mutateExecutionSandboxLifecycleOffMain(
-          dataRoot,
-          {
-            kind: 'join-participant',
-            sandboxRuntimeId: incarnationId,
-            sandboxBindingRef,
-            workspaceId,
-            threadId,
-            turnId,
-            attemptId,
-            launchId,
-            agentId: agent.id,
-            principalId: contributorUserId,
-            adapterId: adapterKind,
-            adapterVersion: agent.runtime.version ?? '1.0.0',
-            runtimeFamily: agent.runtime.kind,
-            imageDigest,
-            storageRef: binding.storageRef,
-            attachmentGeneration: binding.attachmentGeneration,
-            workSlotRef: workSlot,
-            harnessInstanceId,
-            harnessHandleId,
-            participantId,
-          },
-          shutdown
-        );
-        participantJoined = true;
+        // Creator joins SandboxParticipant (S4 + Claimed) here; joiners already committed atomically before imports.
+        if (!participantJoined) {
+          liveSandbox.joiningParticipantIds.add(participantId);
+          liveSandbox.knownParticipants.set(participantId, candidateContext);
+          try {
+            await mutateExecutionSandboxLifecycleOffMain(
+              dataRoot,
+              {
+                kind: 'join-participant',
+                sandboxRuntimeId: incarnationId,
+                sandboxBindingRef,
+                workspaceId,
+                threadId,
+                turnId,
+                attemptId,
+                launchId,
+                agentId: agent.id,
+                principalId: contributorUserId,
+                adapterId: adapterKind,
+                adapterVersion: agent.runtime.version ?? '1.0.0',
+                runtimeFamily: agent.runtime.kind,
+                imageDigest,
+                storageRef: binding.storageRef,
+                attachmentGeneration: binding.attachmentGeneration,
+                workSlotRef: workSlot,
+                harnessInstanceId,
+                harnessHandleId,
+                participantId,
+                ...(creatorSharing
+                  ? {
+                      sharing: {
+                        expectedMembershipRevision: 1,
+                        expectedCompatibilityKey: liveSandbox.sandboxCompatibilityKey,
+                        sharingGroup: creatorSharing.sharingGroup,
+                        exposureDigest: creatorSharing.exposureDigest,
+                        exposureVersion: creatorSharing.exposureVersion,
+                        launchSpecDigest,
+                      },
+                    }
+                  : {}),
+              },
+              shutdown
+            );
+          } catch (error) {
+            liveSandbox.joiningParticipantIds.delete(participantId);
+            liveSandbox.knownParticipants.delete(participantId);
+            throw error;
+          }
+          participantJoined = true;
+          liveSandbox.joiningParticipantIds.delete(participantId);
+          liveSandbox.storedOpenParticipants.set(participantId, candidateContext);
+          if (
+            creatorSharing &&
+            !liveSandbox.draining &&
+            !liveSandbox.fenced &&
+            !liveSandbox.wholeStopping
+          ) {
+            liveSandbox.ready = true;
+            liveSandbox.becameReady.resolve();
+            notifySlotWaiters();
+          } else {
+            liveSandbox.becameReady.resolve();
+          }
+        }
         await keepConversation(opened.nativeHandleDigest);
 
         await updateWorkerAttemptOffMain(
@@ -2967,13 +5201,37 @@ export function createWorkerTurnRunner(deps: {
         }).catch((error) => logRedactedErrorCause('worker_context_unbound', error));
 
         // The last moment before the Worker gets the message. A stop that arrives meanwhile still counts.
-        const lastRefusal = await whyRefused();
-        if (lastRefusal) throw new OperationError(lastRefusal.code, lastRefusal.message, 403);
+        await requireLaunchAllowed();
         requireNoPause();
 
-        // Final pre-submission stop check right before crossing the Harness boundary (review2-n2-a98d26c4b B1).
+        // Final pre-submission stop and shared-Sandbox parity check right before crossing the Harness boundary (B1).
         if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
           throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
+        }
+        if (
+          liveSandbox.storedOpenParticipants.size > 1 ||
+          liveSandbox.fenced ||
+          liveSandbox.draining
+        ) {
+          const preStartParity = await checkSharedSandboxParity({
+            lineage: {
+              workspaceId,
+              threadId,
+              turnId,
+              launchId,
+              packageSnapshotId,
+              requestId: start.requestId,
+            },
+            sandboxBindingRef,
+            route: 'turn.start',
+          });
+          if (!preStartParity.allowed) {
+            throw new OperationError(
+              preStartParity.code,
+              preStartParity.message,
+              preStartParity.status
+            );
+          }
         }
 
         // 12. Start the Turn on the Worker Harness (delivers the 3 live bearer tokens).
@@ -3011,7 +5269,7 @@ export function createWorkerTurnRunner(deps: {
                 inferenceToken: registration.workerInferenceToken,
               },
               startWaitSignal,
-              { whileQueued: run.withdrawStart.signal }
+              { harnessInstanceId, whileQueued: run.withdrawStart.signal }
             ),
           ({ disposition }) => outcomeOf(disposition),
           'unknown'
@@ -3059,6 +5317,9 @@ export function createWorkerTurnRunner(deps: {
       } finally {
         clearTimeout(placementTimer);
         endPlacementWithCore();
+        if (!joinedSandbox) {
+          liveSandbox.becameReady.resolve();
+        }
       }
 
       // 13. Carry the SAME remaining execution allowance across final-status wait, transcript export, and capture (A3).
@@ -3081,7 +5342,8 @@ export function createWorkerTurnRunner(deps: {
                 purpose: 'interrupt',
                 turnId,
               },
-              shutdown
+              shutdown,
+              { harnessInstanceId }
             )
             .catch(() => {});
         }
@@ -3185,7 +5447,8 @@ export function createWorkerTurnRunner(deps: {
             sandboxBindingRef,
             'session.inspect',
             { launchId, harnessHandleId },
-            AbortSignal.any([resultsOver.signal, AbortSignal.timeout(SESSION_CLOSE_TIMEOUT_MS)])
+            AbortSignal.any([resultsOver.signal, AbortSignal.timeout(SESSION_CLOSE_TIMEOUT_MS)]),
+            { harnessInstanceId }
           );
           const { nativeHandleDigest, nativeHandleState } = HarnessSuccessBodySchemas[
             'session.inspect'
@@ -3199,20 +5462,25 @@ export function createWorkerTurnRunner(deps: {
         }
       }
 
-      // Close Harness session (bounded best-effort before Sandbox stop).
+      // Close Harness session and record whether the Harness proved exact per-member absence.
       const closeTimeout = AbortSignal.any([
         shutdown,
         AbortSignal.timeout(SESSION_CLOSE_TIMEOUT_MS),
       ]);
-      await broker
+      const closeRes = await broker
         .sendHarnessCommand(
           sandboxBindingRef,
           'session.close',
           { launchId, harnessHandleId },
-          closeTimeout
+          closeTimeout,
+          { harnessInstanceId }
         )
-        .catch(() => {});
-      sessionOpened = false;
+        .catch(() => null);
+      memberCloseProved =
+        closeRes?.disposition === 'succeeded' &&
+        closeRes.body.childState === 'absent' &&
+        closeRes.body.privateState === 'absent';
+      sessionNeedsClose = false;
 
       const ended = endOfReportedTurn({
         report: finalStatus,
@@ -3229,12 +5497,15 @@ export function createWorkerTurnRunner(deps: {
         // Core is shutting down; leave durable state for boot recovery. No later Core gets the answer again.
         broker.unregisterWorkerSession(packageSnapshotId);
         broker.unregisterHarness(sandboxBindingRef);
-        if (hasAnswer())
+        if (error instanceof LaunchPermissionRefusedError && !turnStartDispatched) {
+          await storeEnding('failed', { code: error.code, message: error.message });
+        } else if (hasAnswer()) {
           await storeEnding('interrupted', {
             code: 'worker_outcome_unknown',
             message:
               'Core stopped before it stored everything that the Worker left. The answer of the Worker is here. Its other results are not confirmed.',
           });
+        }
         endRun(turnId);
         runDone.resolve();
         return;
@@ -3324,24 +5595,36 @@ export function createWorkerTurnRunner(deps: {
       interruptTimer = undefined;
       endRunWithCore?.();
       endRunWithCore = null;
+      if (activeRunRecord) activeRunRecord.credentialsClosed = true;
       broker.unregisterWorkerSession(packageSnapshotId);
     }
 
     if (shutdown.aborted) {
-      broker.unregisterHarness(sandboxBindingRef);
+      liveSandbox.activeTurnIds.delete(turnId);
+      if (liveSandbox.activeTurnIds.size === 0) {
+        removeLiveSandbox(incarnationId);
+        broker.unregisterHarness(sandboxBindingRef);
+      } else {
+        broker.unregisterHarnessInstance(sandboxBindingRef, harnessInstanceId);
+      }
       if (hasAnswer()) await storeEnding(finalOutcome, finalError);
       endRun(turnId);
       runDone.resolve();
       return;
     }
 
-    // 15. Settle the files of the Worker, stop the Sandbox on its Host and give it back. The Turn ends
-    //     with its own outcome, whatever becomes of the files. A Worker that never got its Turn left none.
-    const stopRequestId = deriveNanoHostSandboxDeleteRequestId(identity, attemptId, incarnationId);
+    // 15. Settle the files of the Worker, then decide between exact per-Worker close (when healthy
+    //     siblings remain), Draining (when member stop is unproved and siblings remain), or whole-
+    //     Sandbox stop (when this is the last active Worker or the Host ended).
+    const stopRequestId = deriveNanoHostSandboxDeleteRequestId(
+      liveSandbox.creatorIdentity,
+      liveSandbox.creatorAttemptId,
+      incarnationId
+    );
     // CR-PLACE-RELEASE-1222 §2.3: When no final_status arrived after turn.start was acknowledged,
     // first ask Harness to quiesce (turn.interrupt + session.close). If Harness proves childState='absent'
     // and privateState='absent' while the Sandbox mount is still intact, perform read-only workspace.collect
-    // BEFORE unmount (without file.export!). If uncontrollable or silent, proceed immediately to whole stop.
+    // BEFORE unmount (without file.export!). If uncontrollable or silent, proceed immediately to Draining / whole stop.
     let noFinalQuiescedCleanly = false;
     if (turnStartDispatched && !finalStatusAccepted && !hostEnd) {
       let interruptProvedStopped = Boolean(activeRunRecord?.interruptSent);
@@ -3363,7 +5646,8 @@ export function createWorkerTurnRunner(deps: {
               purpose: 'interrupt',
               turnId,
             },
-            interruptSignal
+            interruptSignal,
+            { harnessInstanceId }
           )
           .catch(() => {
             harnessResponsive = false;
@@ -3372,14 +5656,15 @@ export function createWorkerTurnRunner(deps: {
         interruptProvedStopped =
           interruptRes?.disposition === 'succeeded' && interruptRes.body.childState === 'absent';
       }
-      if (sessionOpened && harnessResponsive) {
+      if (sessionNeedsClose && harnessResponsive) {
         const closeTimeout = AbortSignal.any([shutdown, AbortSignal.timeout(HARNESS_END_MAX_MS)]);
         const closeRes = await broker
           .sendHarnessCommand(
             sandboxBindingRef,
             'session.close',
             { launchId, harnessHandleId },
-            closeTimeout
+            closeTimeout,
+            { harnessInstanceId }
           )
           .catch(() => null);
         if (
@@ -3389,12 +5674,13 @@ export function createWorkerTurnRunner(deps: {
           closeRes.body.childState === 'absent' &&
           closeRes.body.privateState === 'absent'
         ) {
-          sessionOpened = false;
+          sessionNeedsClose = false;
+          memberCloseProved = true;
           noFinalQuiescedCleanly = true;
         }
       }
       // One that did not answer gets no second request to close.
-      sessionOpened = false;
+      sessionNeedsClose = false;
       if (noFinalQuiescedCleanly) {
         const { problem } = await settleFiles(
           AbortSignal.any([shutdown, AbortSignal.timeout(STOP_DEADLINE_MS)])
@@ -3410,8 +5696,186 @@ export function createWorkerTurnRunner(deps: {
       turnStartDispatched &&
       (finalStatusAccepted || noFinalQuiescedCleanly) &&
       ((settledFiles as FilesSettlement | null)?.canCollectLater ?? true);
-    // The next look at the unreleased Sandboxes also gives back the one of a Host process that is gone.
-    if (waitsForFiles || hostEnd) {
+
+    // Atomically claim either per-Worker close or last-member whole-Sandbox stop (synchronous before await!).
+    // Keep this participant in `storedOpenParticipants` / `knownParticipants` UNTIL `dispose-participant`
+    // succeeds (or whole-Sandbox stop finishes) so healthy siblings never observe a mismatch and unproved
+    // closing neighbours stay in parity comparison until their stop is proved.
+    liveSandbox.activeTurnIds.delete(turnId);
+    const isLastActiveInSandbox = liveSandbox.activeTurnIds.size === 0;
+
+    if (!isLastActiveInSandbox && !hostEnd) {
+      // Other siblings are still running in this shared Sandbox: close ONLY this participant or enter Draining!
+      const closeWork = (async () => {
+        try {
+          if (sessionNeedsClose) {
+            const closeTimeout = AbortSignal.any([
+              shutdown,
+              AbortSignal.timeout(SESSION_CLOSE_TIMEOUT_MS),
+            ]);
+            const closeRes = await broker
+              .sendHarnessCommand(
+                sandboxBindingRef,
+                'session.close',
+                { launchId, harnessHandleId },
+                closeTimeout,
+                { harnessInstanceId }
+              )
+              .catch(() => null);
+            memberCloseProved =
+              closeRes?.disposition === 'succeeded' &&
+              closeRes.body.childState === 'absent' &&
+              closeRes.body.privateState === 'absent';
+            sessionNeedsClose = false;
+          }
+          const requiresProvedClose = sessionOpenSent || turnStartDispatched;
+          const canDisposeIndividually =
+            !liveSandbox.fenced &&
+            !liveSandbox.wholeStopping &&
+            participantJoined &&
+            !waitsForFiles &&
+            (!requiresProvedClose || memberCloseProved);
+          if (canDisposeIndividually) {
+            // Exact per-Worker close (J1 -> J2): preserve shared Sandbox and all siblings!
+            const closeRef = `member-close:${participantId}:${attemptId}`;
+            await mutateExecutionSandboxLifecycleOffMain(
+              dataRoot,
+              {
+                kind: 'close-participant',
+                sandboxRuntimeId: incarnationId,
+                participantId,
+                closeRef,
+                closeDeadlineAt: new Date(Date.now() + STOP_DEADLINE_MS).toISOString(),
+              },
+              shutdown
+            );
+            const postReadiness = hosts.readCurrentReadiness();
+            await mutateExecutionSandboxLifecycleOffMain(
+              dataRoot,
+              {
+                kind: 'dispose-participant',
+                sandboxRuntimeId: incarnationId,
+                participantId,
+                closeRef,
+                proof: requiresProvedClose
+                  ? {
+                      kind: 'member-stopped',
+                      physicalEpoch: postReadiness?.physicalEpoch ?? slot.physicalEpoch,
+                      receiptStoreId: postReadiness?.receiptStoreId ?? slot.receiptStoreId,
+                    }
+                  : { kind: 'never-sent-pre-t1' },
+              },
+              shutdown
+            );
+            // Only remove from live open-participant tracking once DB disposal committed!
+            liveSandbox.storedOpenParticipants.delete(participantId);
+            liveSandbox.knownParticipants.delete(participantId);
+            if (backendSessionState !== 'none') {
+              await advanceBackendSessionToCleaned(attemptId, backendSessionState);
+              backendSessionState = 'cleaned';
+            }
+            await updateWorkerAttemptOffMain(
+              dataRoot,
+              {
+                kind: 'close',
+                attemptId,
+                terminalCause: finalError?.code ?? finalOutcome,
+              },
+              shutdown
+            );
+            notifySlotWaiters();
+            notifyPump();
+          } else {
+            // Unproved member stop, file-wait, or already-fenced Sandbox: close participant J1 and
+            // enter Draining (never killing healthy siblings on unproved member stop, A-SBX-34..37).
+            liveSandbox.draining = true;
+            liveSandbox.ready = false;
+            if (participantJoined) {
+              await mutateExecutionSandboxLifecycleOffMain(
+                dataRoot,
+                {
+                  kind: 'close-participant',
+                  sandboxRuntimeId: incarnationId,
+                  participantId,
+                  closeRef: `drain-close:${participantId}:${attemptId}`,
+                  closeDeadlineAt: new Date(Date.now() + STOP_DEADLINE_MS).toISOString(),
+                },
+                shutdown
+              ).catch(() => {});
+            }
+            if (!liveSandbox.fenced) {
+              await commitSandboxDrain({
+                sandboxRuntimeId: incarnationId,
+                workspaceId,
+                reason: 'member-stop-unproved',
+                triggerParticipantId: participantJoined ? participantId : null,
+              });
+            } else {
+              for (const siblingTurnId of liveSandbox.activeTurnIds) {
+                const siblingRun = activeRuns.get(siblingTurnId);
+                if (siblingRun && siblingRun.instructions !== 'closed') {
+                  siblingRun.interruptedByStop = true;
+                  siblingRun.armInterruptDeadline?.();
+                  interruptRun(siblingRun);
+                }
+              }
+            }
+            await updateWorkerAttemptOffMain(
+              dataRoot,
+              {
+                kind: 'closing',
+                attemptId,
+                disposition: turnStartDispatched ? 'unknown' : 'not_accepted',
+                terminalCause: finalError?.code ?? 'member_stop_unproved',
+              },
+              shutdown
+            ).catch(() => {});
+          }
+        } catch (error) {
+          // If individual close failed mid-flight, transition to Draining so whole-Sandbox stop
+          // covers this participant when the last sibling exits.
+          liveSandbox.draining = true;
+          liveSandbox.ready = false;
+          await commitSandboxDrain({
+            sandboxRuntimeId: incarnationId,
+            workspaceId,
+            reason: 'member-stop-unproved',
+            triggerParticipantId: participantJoined ? participantId : null,
+          });
+          await updateWorkerAttemptOffMain(
+            dataRoot,
+            {
+              kind: 'closing',
+              attemptId,
+              disposition: turnStartDispatched ? 'unknown' : 'not_accepted',
+              terminalCause: finalError?.code ?? 'member_stop_unproved',
+            },
+            shutdown
+          ).catch(() => {});
+          if (!shutdown.aborted) {
+            logRedactedErrorCause('worker_participant_close_failed', error, {
+              workspaceId,
+              turnId,
+              attemptId,
+              sandboxRuntimeId: incarnationId,
+            });
+          }
+        } finally {
+          broker.unregisterHarnessInstance(sandboxBindingRef, harnessInstanceId);
+        }
+      })();
+      liveSandbox.closingPromises.add(closeWork);
+      try {
+        await closeWork;
+      } finally {
+        liveSandbox.closingPromises.delete(closeWork);
+      }
+    } else if (waitsForFiles || hostEnd) {
+      // Wait for any in-flight sibling closes or joins before handing this Sandbox to the reconciler.
+      if (isLastActiveInSandbox) {
+        liveSandbox.ready = false;
+        await Promise.allSettled([...liveSandbox.closingPromises, ...liveSandbox.joiningPromises]);
+      }
       cleanupNeedsReconcile = true;
       await updateWorkerAttemptOffMain(
         dataRoot,
@@ -3423,10 +5887,20 @@ export function createWorkerTurnRunner(deps: {
         },
         shutdown
       ).catch(() => {});
-      broker.unregisterHarness(sandboxBindingRef);
+      if (isLastActiveInSandbox) {
+        removeLiveSandbox(incarnationId);
+        broker.unregisterHarness(sandboxBindingRef);
+      } else {
+        broker.unregisterHarnessInstance(sandboxBindingRef, harnessInstanceId);
+      }
     } else {
+      // Last active Worker exiting: wait for any concurrent sibling closes or joins, then drive whole-Sandbox stop!
+      liveSandbox.wholeStopping = true;
+      liveSandbox.ready = false;
+      clearDrainCutoffTimer(incarnationId);
+      await Promise.allSettled([...liveSandbox.closingPromises, ...liveSandbox.joiningPromises]);
       try {
-        if (sessionOpened) {
+        if (sessionNeedsClose) {
           const closeTimeout = AbortSignal.any([
             shutdown,
             AbortSignal.timeout(SESSION_CLOSE_TIMEOUT_MS),
@@ -3436,10 +5910,11 @@ export function createWorkerTurnRunner(deps: {
               sandboxBindingRef,
               'session.close',
               { launchId, harnessHandleId },
-              closeTimeout
+              closeTimeout,
+              { harnessInstanceId }
             )
             .catch(() => {});
-          sessionOpened = false;
+          sessionNeedsClose = false;
         }
         // The attempt was accepted before the start was sent. Without the start there are no files.
         if (participantJoined && !turnStartDispatched)
@@ -3492,8 +5967,8 @@ export function createWorkerTurnRunner(deps: {
             'cleanup.release',
             () =>
               executeTurnSandboxObject(hosts.objectExchange, NANOHOST_SANDBOX_DELETE_OPERATION, {
-                identity,
-                attemptId,
+                identity: liveSandbox.creatorIdentity,
+                attemptId: liveSandbox.creatorAttemptId,
                 originPhysicalEpoch: slot.physicalEpoch,
                 requestId: stopRequestId,
                 signal: stopSignal,
@@ -3512,9 +5987,37 @@ export function createWorkerTurnRunner(deps: {
         const postReadiness = hosts.readCurrentReadiness();
         const stopEpoch = postReadiness?.physicalEpoch ?? slot.physicalEpoch;
         const stopStoreId = postReadiness?.receiptStoreId ?? slot.receiptStoreId;
+
+        // Collect all launches and any earlier unrecorded member files when releasing a shared Sandbox.
+        const releaseLaunches = new Set<string>([launchId, ...liveSandbox.allLaunchIds]);
+        const releaseWorkers: WorkerWithFiles[] = turnStartDispatched
+          ? [{ worker: collectedWorker }]
+          : [];
+        const unsettledMembers: OpenExecutionSandboxMember[] = [];
+        if (liveSandbox.allLaunchIds.size > 1 || liveSandbox.draining || liveSandbox.fenced) {
+          const currentSandboxes = await listOpenExecutionSandboxesOffMain(
+            dataRoot,
+            shutdown
+          ).catch(() => [] as readonly OpenExecutionSandboxSummary[]);
+          const stored = currentSandboxes.find((s) => s.sandboxRuntimeId === incarnationId);
+          if (stored) {
+            for (const l of launchesOf(stored)) releaseLaunches.add(l);
+            for (const member of stored.members) {
+              if (member.attemptId === attemptId || member.participantState === 'disposed')
+                continue;
+              unsettledMembers.push(member);
+              if (member.requiresCollection) {
+                const w = collectedWorkerOf(stored, member);
+                if (w)
+                  releaseWorkers.push({ worker: w, expectedDbGeneration: member.dbGeneration });
+              }
+            }
+          }
+        }
+
         await releaseSandbox(
-          [launchId],
-          turnStartDispatched ? [{ worker: collectedWorker }] : [],
+          [...releaseLaunches],
+          releaseWorkers,
           slot.physicalEpoch,
           {
             sandboxRuntimeId: incarnationId,
@@ -3550,6 +6053,28 @@ export function createWorkerTurnRunner(deps: {
           },
           shutdown
         );
+        // Settle any earlier closing sibling backend sessions and attempts that remained open for whole stop.
+        const settledSiblings = new Set<string>([attemptId]);
+        for (const member of unsettledMembers) {
+          if (settledSiblings.has(member.attemptId)) continue;
+          settledSiblings.add(member.attemptId);
+          if (member.backendState !== null && member.backendState !== 'cleaned') {
+            await advanceBackendSessionToCleaned(member.attemptId, member.backendState).catch(
+              () => {}
+            );
+          }
+          if (member.attemptPhase !== null && member.attemptPhase !== 'closed') {
+            await updateWorkerAttemptOffMain(
+              dataRoot,
+              {
+                kind: 'close',
+                attemptId: member.attemptId,
+                terminalCause: 'sandbox_release_recovered',
+              },
+              shutdown
+            ).catch(() => {});
+          }
+        }
       } catch (error) {
         cleanupNeedsReconcile = true;
         if (backendSessionState === 'cleanup-pending') {
@@ -3582,6 +6107,7 @@ export function createWorkerTurnRunner(deps: {
           });
         }
       } finally {
+        removeLiveSandbox(incarnationId);
         broker.unregisterHarness(sandboxBindingRef);
       }
     }
@@ -3996,7 +6522,7 @@ export function createWorkerTurnRunner(deps: {
 
     loginRunOf(turnId) {
       const run = activeRuns.get(turnId);
-      if (!run?.executionDeadline) return null;
+      if (!run?.executionDeadline || run.credentialsClosed) return null;
       return {
         ...run,
         deadline: run.executionDeadline,
@@ -4006,7 +6532,9 @@ export function createWorkerTurnRunner(deps: {
 
     helperRunOf(turnId) {
       const run = activeRuns.get(turnId);
-      return run?.executionDeadline ? { ...run, deadline: run.executionDeadline } : null;
+      return run?.executionDeadline && !run.credentialsClosed
+        ? { ...run, deadline: run.executionDeadline }
+        : null;
     },
 
     toolGrantOf({ scope: { turnId, launchId }, snapshotId }, serverId) {
@@ -4018,6 +6546,7 @@ export function createWorkerTurnRunner(deps: {
 
     stopWorkersOf,
     replaceSecretFile,
+    checkSharedSandboxParity,
 
     async captureFile({ turnId, requestId, relativePath, maxByteLength, signal }) {
       const run = activeRuns.get(turnId);
@@ -4070,6 +6599,7 @@ export function createWorkerTurnRunner(deps: {
     releaseSandboxes() {
       // A pass that runs now can have read the Sandboxes before the change.
       void Promise.resolve(reconcileAllInFlight).then(triggerReconcileUnreleasedSandboxes);
+      if (hasPendingStopWishes()) wakeStopWishWatcher(true);
     },
 
     async recover() {
@@ -4084,9 +6614,7 @@ export function createWorkerTurnRunner(deps: {
         if (isBusyRefusalAttemptRow(openAttempt)) continue;
         attemptByTurnId.set(openAttempt.turnId, openAttempt);
       }
-      const sandboxTurnIds = new Set(
-        openSandboxes.map((s) => s.turnId).filter((id): id is string => id !== null)
-      );
+      const sandboxTurnIds = new Set(openSandboxes.flatMap(turnsOf));
 
       await recoverWorkspaces(
         dataRoot,
@@ -4298,7 +6826,30 @@ export function createWorkerTurnRunner(deps: {
       const postTurnSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown);
       for (const sandbox of postTurnSandboxes) {
         if (isSandboxOwnedByActiveRun(sandbox.sandboxRuntimeId)) continue;
-        if (sandbox.attemptId && sandbox.attemptPhase === 'open') {
+        const closedAttempts = new Set<string>();
+        for (const member of sandbox.members) {
+          if (member.participantState === 'disposed') continue;
+          if (member.attemptPhase !== 'open' || closedAttempts.has(member.attemptId)) continue;
+          closedAttempts.add(member.attemptId);
+          await updateWorkerAttemptOffMain(
+            dataRoot,
+            {
+              kind: 'closing',
+              attemptId: member.attemptId,
+              ...(member.attemptDisposition === 'not_accepted'
+                ? { terminalCause: 'core_restarted_before_launch' }
+                : reportedTurns.has(member.turnId)
+                  ? { terminalCause: 'core_restarted_after_the_report' }
+                  : { disposition: 'unknown', terminalCause: 'core_restarted_during_execution' }),
+            },
+            shutdown
+          ).catch(() => {});
+        }
+        if (
+          sandbox.attemptId &&
+          sandbox.attemptPhase === 'open' &&
+          !closedAttempts.has(sandbox.attemptId)
+        ) {
           await updateWorkerAttemptOffMain(
             dataRoot,
             {
@@ -4313,13 +6864,19 @@ export function createWorkerTurnRunner(deps: {
             shutdown
           ).catch(() => {});
         }
-        if (isHeldForItsFiles(sandbox)) continue;
+        if (isHeldForItsFiles(sandbox)) {
+          if (sandbox.drainState === 'draining' && sandbox.drainCutoffAt !== null) {
+            scheduleDrainCutoff(sandbox.sandboxRuntimeId, sandbox.drainCutoffAt);
+          }
+          continue;
+        }
         if (sandbox.lifecycleState === 'allocating' || sandbox.lifecycleState === 'open') {
           const backendSessionId = sandbox.backendSessionId ?? sandbox.sandboxRuntimeId;
           const packageSnapshotId = sandbox.packageSnapshotId ?? sandbox.sandboxRuntimeId;
           const attemptId = sandbox.attemptId ?? sandbox.sandboxRuntimeId;
           const stopRequestId =
             sandbox.stopRequestId ??
+            sandbox.desiredDeleteRequestId ??
             deriveNanoHostSandboxDeleteRequestId(
               { backendSessionId, packageSnapshotId },
               attemptId,
@@ -4343,16 +6900,21 @@ export function createWorkerTurnRunner(deps: {
         signal: shutdown,
       });
       await settlePostStoppedTailItems(shutdown);
+      await syncStoredStopWishes(shutdown);
     },
 
     start() {
       isRecovered = true;
       if (queue.length > 0) notifyPump();
       void triggerReconcileUnreleasedSandboxes();
+      if (hasPendingStopWishes()) ensureStopWishHostWatcher();
     },
 
     async stop() {
       clearReconcileRetry();
+      for (const id of [...drainCutoffTimers.keys()]) clearDrainCutoffTimer(id);
+      for (const live of liveSandboxes.values()) live.becameReady.resolve();
+      notifySlotWaiters();
       wakeWaiter?.();
       wakeWaiter = null;
       const deadline = deadlineFromTimeoutMs(LAST_ENDINGS_MS);

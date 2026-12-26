@@ -1,7 +1,6 @@
 import { relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { listArtifactReviewRecords } from '../artifact-review-storage-operations.js';
-import { parseCandidateSetRow } from '../evaluation/evaluation-storage.js';
 import {
   listArtifactVersions,
   listCurrentArtifacts,
@@ -330,20 +329,6 @@ const artifacts: WorkspaceRecords = {
   },
 };
 
-const evaluations: WorkspaceRecords = {
-  name: 'evaluations',
-  tables: ['evaluation_candidate_sets'],
-  paths: [],
-  verify: (copy) => {
-    for (const row of copy.rows<{ readonly candidateSetId: string; readonly payloadJson: string }>(
-      'evaluation_candidate_sets',
-      'candidate_set_id AS candidateSetId, payload_json AS payloadJson'
-    ))
-      parseCandidateSetRow(copy.workspaceId, row);
-  },
-  exports: { rows: ['evaluation_candidate_sets'] },
-};
-
 /**
  * What Core keeps to prove what a Worker did. The kinds that keep files of their own describe them
  * in different ways, so each is read as its producer wrote it.
@@ -398,10 +383,4 @@ const evidence: WorkspaceRecords = {
   },
 };
 
-export const historyCopy: readonly WorkspaceRecords[] = [
-  conversations,
-  goals,
-  artifacts,
-  evaluations,
-  evidence,
-];
+export const historyCopy: readonly WorkspaceRecords[] = [conversations, goals, artifacts, evidence];

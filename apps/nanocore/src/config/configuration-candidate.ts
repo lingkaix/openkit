@@ -273,7 +273,9 @@ export async function prepareConfigurationCandidate(
     provider ? (await sourceAsync(owner, 'gateway', 'gateway')).value : merged
   );
   // The loader accepts a route without its provider and reports it; a candidate may not make one.
-  for (const member of gateway.logicalModels.flatMap(({ routes }) => routes)) {
+  for (const member of gateway.logicalModels.flatMap(({ routes }) =>
+    Array.isArray(routes) ? routes : []
+  )) {
     if (!isGatewayConcreteRouteMember(member)) continue;
     const { providerProfileId, providerModel } = member;
     const { models } =

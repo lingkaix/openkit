@@ -3,7 +3,6 @@ import { join, resolve } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  type HumanAttentionRow,
   KNOWLEDGE_NOTEBOOK_DIFF_TEXT_LIMIT_BYTES,
   type KNOWLEDGE_NOTEBOOK_OPERATION_DEFINITIONS,
   type KNOWLEDGE_OPERATION_DEFINITIONS,
@@ -12,11 +11,14 @@ import {
   KnowledgeNotebookHistoryResponseSchema,
   ListKnowledgeNotebookResponseSchema,
   ListKnowledgeSourcesResponseSchema,
+  ListWorkspaceNotebookMasksResponseSchema,
+  MaskWorkspaceNotebookPageResponseSchema,
   ReadKnowledgeSourceResponseSchema,
   RegisterKnowledgeSourceResponseSchema,
   RestoreKnowledgeNotebookResponseSchema,
   ReverseKnowledgeProposalResponseSchema,
   SubmitKnowledgeProposalDecisionResponseSchema,
+  UnmaskWorkspaceNotebookPagesResponseSchema,
   UpdateKnowledgeNotebookResponseSchema,
 } from '@openkit/app-api-schemas';
 import {
@@ -26,6 +28,7 @@ import {
   type KnowledgeNotebookAdmission,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { KnowledgeProposalPageIdSchema } from '@openkit/protocol/retained';
 import { STORAGE_LIMITS, type StorageContent } from '@openkit/storage';
 import { z } from 'zod';
 import type { AttentionSource } from '../attention.js';
@@ -39,6 +42,8 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
 import { workspaceHistory } from '../runtime/work-history.js';
+import { readTakenContext } from '../runtime/worker-context-record.js';
+import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
@@ -48,35 +53,40 @@ import {
   fileWorkerExists,
   fileWorkerListNotebookPages,
   fileWorkerParseScopeSchema,
-  fileWorkerReadVerifiedText,
   fileWorkerSyncTree,
   fileWorkerWriteAtomic,
   fileWorkerWriteContentVerified,
 } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
+import {
+  coreTarget,
+  workspaceTarget,
+  workspaceTargetOperations,
+} from '../storage/workspace-target.js';
 import {
   type KnowledgeThreadVisibility,
   type KnowledgeTurnVisibility,
-  knowledgeStorageOperations,
+  workspaceNotebookStorageOperations,
 } from '../storage-operations/knowledge.js';
 import {
-  type ControlKnowledgeHead,
-  type ControlKnowledgeProposal,
-  deriveKnowledgeReviewId,
   deriveKnowledgeSourceId,
   type KnowledgeProposalRecord,
   type KnowledgeProposalReviewRecord,
   knowledgeProposalId,
-  parseKnowledgeProposalDocumentMetadata,
-  serializeKnowledgeProposalRecord,
+  type NotebookDecisionRecord,
+  type NotebookHeadRecord,
+  type NotebookProposalState,
+  type NotebookProposalVersionRecord,
+  type NotebookSuppressionRecord,
+  notebookAuditEventId,
 } from './knowledge-records.js';
 import {
   DEFAULT_NOTEBOOK_INDEX,
   KnowledgeNotebook,
   type NotebookCommitMetadata,
   NotebookError,
+  validateNotebookFiles,
 } from './notebook.js';
 import {
   assertPublishable,
@@ -91,13 +101,39 @@ import {
   type CheckedNotebookEdit,
   checkNotebookEdit,
   extractPageSourceRefs,
+  pageScopeOf,
   type ReadableWork,
   resolveReferenceChecks,
   validateNotebookOffMain,
 } from './notebook-edit.js';
 import { withNotebookGate } from './notebook-gate.js';
+import {
+  assertTouchedPathsUnchanged,
+  filterStaleOpenProposalsAsync,
+  filterVisibleProposalRevisionFilesAsync,
+  headCheckFailedError,
+  type RevisingProposalContext,
+  rebaseProposalChangesOntoHead,
+  resolveEditBaseAsync,
+  resolveProposalDraftTarget,
+} from './notebook-rebase.js';
+import {
+  assertValidMaskReason,
+  decidingHumanActor,
+  expandSuppressionSourceRefs,
+  findProposalSuppressedPageIds,
+  indexActiveSuppressions,
+  isNavigationFile,
+  navigationLinksSuppressedPage,
+  paginateNotebookMasks,
+  projectNotebookMaskRecord,
+  suppressedPageConflictError,
+  suppressNotebookPageAsync,
+} from './notebook-suppressions.js';
 import { pageDigest } from './notebook-validation.js';
 import { attributedNotebookPageBytes, createDefaultScopeKnowledgeSchemaText } from './okf.js';
+import type { SourceRegistrationContext } from './pending-tells.js';
+import { buildProposalAttentionRows } from './proposal-attention.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
 import {
   decodeSourcePointer,
@@ -125,6 +161,9 @@ type CoreKnowledgeHandlers = Pick<
     | 'knowledge.notebook.history'
     | 'knowledge.notebook.diff'
     | 'knowledge.notebook.restore'
+    | 'knowledge.notebook.mask'
+    | 'knowledge.notebook.unmask'
+    | 'knowledge.notebook.masks'
   >;
 
 /** Proof token showing the caller is already in the Workspace and has the Knowledge write gate. */
@@ -304,27 +343,6 @@ export function mapKnowledgeError(error: unknown): never {
   });
 }
 
-async function readVerifiedContentFileAsync(
-  workspaceRoot: string,
-  content: StorageContent,
-  signal?: AbortSignal
-): Promise<string> {
-  const contentRoot = resolve(join(knowledgeRootPath(workspaceRoot), 'content'));
-  try {
-    return await fileWorkerReadVerifiedText(
-      {
-        root: contentRoot,
-        relativePath: content.reference.locator.path,
-        expectedByteLength: content.byteLength,
-        expectedDigest: content.reference.contentDigest,
-      },
-      signal
-    );
-  } catch (error) {
-    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause: error });
-  }
-}
-
 export async function writeImmutableContentFileAsync(
   workspaceRoot: string,
   knowledgeBaseId: string,
@@ -370,6 +388,8 @@ export async function readHeadOffMain(
   options?: {
     readonly target?: StorageDbTarget<'workspace'> | undefined;
     readonly knowledgeBaseId?: string | undefined;
+    readonly proposalId?: string | undefined;
+    readonly includeProposals?: boolean | undefined;
     readonly checkThreadIds?: readonly string[] | undefined;
     readonly checkTurnIds?: readonly string[] | undefined;
     readonly checkItemIds?: readonly string[] | undefined;
@@ -384,11 +404,13 @@ export async function readHeadOffMain(
     }));
   return getCoreStorageClient(dataRoot).read(
     target,
-    knowledgeStorageOperations.ops.headRead,
+    workspaceNotebookStorageOperations.ops.read,
     {
       workspaceId,
       caller,
       ...(options?.knowledgeBaseId ? { knowledgeBaseId: options.knowledgeBaseId } : {}),
+      ...(options?.proposalId ? { proposalId: options.proposalId } : {}),
+      ...(options?.includeProposals ? { includeProposals: true } : {}),
       ...(options?.checkThreadIds?.length ? { checkThreadIds: [...options.checkThreadIds] } : {}),
       ...(options?.checkTurnIds?.length ? { checkTurnIds: [...options.checkTurnIds] } : {}),
       ...(options?.checkItemIds?.length ? { checkItemIds: [...options.checkItemIds] } : {}),
@@ -432,6 +454,7 @@ export async function verifyPublishedGitRevisionAsync(
     readonly authority?: NotebookCommitMetadata['authority'] | undefined;
     readonly proposalId?: string | undefined;
     readonly baseRevision?: string | null | undefined;
+    readonly decidedRevision?: string | undefined;
     readonly sourceReferences?: readonly string[] | undefined;
   }
 ): Promise<void> {
@@ -473,6 +496,12 @@ export async function verifyPublishedGitRevisionAsync(
       throw new NotebookError('recovery_required');
     }
     if (
+      expected.decidedRevision !== undefined &&
+      inspected.metadata.decidedRevision !== expected.decidedRevision
+    ) {
+      throw new NotebookError('recovery_required');
+    }
+    if (
       expected.sourceReferences !== undefined &&
       !isDeepStrictEqual(inspected.metadata.sourceReferences, [...expected.sourceReferences])
     ) {
@@ -488,10 +517,9 @@ async function initializeWorkspaceKnowledgeInsideWrite(
   dataRoot: string,
   workspaceId: string,
   caller: StorageCaller,
-  workspaceName: string | null,
   signal?: AbortSignal,
   writeTarget?: StorageDbTarget<'workspace'>
-): Promise<ControlKnowledgeHead> {
+): Promise<NotebookHeadRecord> {
   const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
   const repoPath = notebookRepoPath(workspaceRoot);
   const notebook = new KnowledgeNotebook({ repositoryPath: repoPath });
@@ -499,26 +527,23 @@ async function initializeWorkspaceKnowledgeInsideWrite(
   if (!(await notebook.isUnfinishedStart())) throw new NotebookError('recovery_required');
   const target =
     writeTarget ?? (await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }));
+  const existingNotebookState = await getCoreStorageClient(dataRoot).read(
+    target,
+    workspaceNotebookStorageOperations.ops.read,
+    { workspaceId, caller, includeAllSuppressions: true },
+    { signal }
+  );
+  const preferredKnowledgeBaseId = existingNotebookState.suppressions[0]?.knowledgeBaseId;
   const { knowledgeBaseId } = await fileWorkerEnsureWorkspaceKnowledgeConfig(
-    { workspaceRoot, workspaceId, workspaceName },
+    {
+      workspaceRoot,
+      workspaceId,
+      ...(preferredKnowledgeBaseId !== undefined ? { preferredKnowledgeBaseId } : {}),
+    },
     signal
   );
   const now = new Date().toISOString();
   const scopeSchemaText = createDefaultScopeKnowledgeSchemaText(now);
-  const schemaContent = await writeImmutableContentFileAsync(
-    workspaceRoot,
-    knowledgeBaseId,
-    workspaceId,
-    Buffer.from(scopeSchemaText, 'utf8'),
-    'text/yaml',
-    signal
-  );
-  const schemaProjectionPath = join(
-    knowledgeRootPath(workspaceRoot),
-    'schema',
-    'scope-schema.yaml'
-  );
-  await fileWorkerWriteAtomic(schemaProjectionPath, scopeSchemaText, { signal });
 
   const requestId = randomUUID();
   const ownerScope = { kind: 'workspace' as const, workspaceId };
@@ -550,11 +575,9 @@ async function initializeWorkspaceKnowledgeInsideWrite(
   );
   await fileWorkerSyncTree(repoPath, signal);
 
-  const initialHead: ControlKnowledgeHead = {
-    workspaceId,
+  const initialHead: NotebookHeadRecord = {
     knowledgeBaseId,
     notebookCommit: initialRevision,
-    schemaContent,
   };
   const evidence: KnowledgeNotebookAdmission = {
     ownerScope,
@@ -566,22 +589,31 @@ async function initializeWorkspaceKnowledgeInsideWrite(
     authority,
     sourceReferences: [],
   };
-  const audits = ['knowledge.notebook.admit', 'knowledge.notebook.initialize'].map((action) =>
-    prepareAuditEvent({
-      workspaceId,
-      requestId,
-      actor: producer,
-      category: 'knowledge',
-      action,
-      outcome: 'succeeded',
-      resource: `knowledge-notebook:${initialRevision}`,
-      notebookAdmission: evidence,
-      summary: 'Initial notebook publication evidence retained.',
-    })
+  const resource = `knowledge-notebook:${initialRevision}`;
+  const audits = (['knowledge.notebook.admit', 'knowledge.notebook.initialize'] as const).map(
+    (action) =>
+      prepareAuditEvent({
+        auditEventId: notebookAuditEventId({
+          ownerScope,
+          action,
+          resource,
+          actor: producer,
+          requestId,
+        }),
+        workspaceId,
+        requestId,
+        actor: producer,
+        category: 'knowledge',
+        action,
+        outcome: 'succeeded',
+        resource,
+        notebookAdmission: evidence,
+        summary: 'Initial notebook publication evidence retained.',
+      })
   );
   const committed = await getCoreStorageClient(dataRoot).write(
     target,
-    knowledgeStorageOperations.ops.headInit,
+    workspaceNotebookStorageOperations.ops.initialize,
     {
       workspaceId,
       caller,
@@ -590,13 +622,15 @@ async function initializeWorkspaceKnowledgeInsideWrite(
     },
     { signal }
   );
-  const finalNotebook = new KnowledgeNotebook({
-    repositoryPath: repoPath,
-    selectedRevision: committed.value.head.notebookCommit,
-  });
-  await finalNotebook
-    .syncPublishedRefAsync(committed.value.head.notebookCommit)
-    .catch(() => undefined);
+  if (committed.value.initialized) {
+    const finalNotebook = new KnowledgeNotebook({
+      repositoryPath: repoPath,
+      selectedRevision: committed.value.head.notebookCommit,
+    });
+    await finalNotebook
+      .syncPublishedRefAsync(committed.value.head.notebookCommit)
+      .catch(() => undefined);
+  }
   return committed.value.head;
 }
 
@@ -608,36 +642,36 @@ export async function ensureWorkspaceKnowledgeInitialized(
   dataRoot: string,
   workspaceId: string,
   caller: StorageCaller,
-  workspaceName: string | null,
   signal?: AbortSignal,
   admission?: WorkspaceKnowledgeWriteAdmission,
   writeTarget?: StorageDbTarget<'workspace'>
-): Promise<ControlKnowledgeHead> {
+): Promise<NotebookHeadRecord> {
   if (admission?.workspaceId === workspaceId) {
     return initializeWorkspaceKnowledgeInsideWrite(
       dataRoot,
       workspaceId,
       caller,
-      workspaceName,
       signal,
       writeTarget
     );
   }
   return withWorkspaceKnowledgeWrite(dataRoot, workspaceId, () =>
-    initializeWorkspaceKnowledgeInsideWrite(dataRoot, workspaceId, caller, workspaceName, signal)
+    initializeWorkspaceKnowledgeInsideWrite(dataRoot, workspaceId, caller, signal)
   );
 }
 
 export interface LoadedWorkspaceNotebook {
+  readonly workspaceId: string;
   readonly workspaceRoot: string;
-  readonly head: ControlKnowledgeHead;
+  readonly head: NotebookHeadRecord;
   readonly scopeSchemaText: string;
   readonly notebook: KnowledgeNotebook;
 }
 
 export async function loadNotebookForHead(
+  workspaceId: string,
   workspaceRoot: string,
-  head: ControlKnowledgeHead,
+  head: NotebookHeadRecord,
   signal?: AbortSignal
 ): Promise<LoadedWorkspaceNotebook> {
   const notebook = new KnowledgeNotebook({
@@ -647,16 +681,22 @@ export async function loadNotebookForHead(
   const scopeSchemaText = await notebook.readScopeSchemaAsync(head.notebookCommit);
   const parsedSchema = await fileWorkerParseScopeSchema(scopeSchemaText, signal);
   if (!parsedSchema.ok) throw new NotebookError('recovery_required');
-  return { workspaceRoot, head, scopeSchemaText, notebook };
+  return {
+    workspaceId,
+    workspaceRoot,
+    head,
+    scopeSchemaText,
+    notebook,
+  };
 }
 
 /** The notebook as this person reads and changes it. */
 export function viewOf(
   dataRoot: string,
-  { head, notebook, scopeSchemaText }: LoadedWorkspaceNotebook,
+  { workspaceId, head, notebook, scopeSchemaText }: LoadedWorkspaceNotebook,
   { caller, signal }: { readonly caller: StorageCaller; readonly signal?: AbortSignal | undefined }
 ): NotebookView {
-  const { knowledgeBaseId, workspaceId } = head;
+  const { knowledgeBaseId } = head;
   return {
     scope: { ...workspaceHistory(dataRoot, workspaceId, caller), signal },
     repoPath: notebook.path,
@@ -695,7 +735,7 @@ const SOURCES_PER_STEP = 4;
 /** Decodes every Source of one revision. A Source that does not fit its owner refuses them all. */
 export async function decodeWorkspaceSourcePointers(
   workspaceId: string,
-  head: ControlKnowledgeHead,
+  head: NotebookHeadRecord,
   scopeSchemaText: string,
   rawPointers: Readonly<Record<string, string>>
 ): Promise<Map<string, SourcePointer>> {
@@ -832,10 +872,11 @@ interface NotebookEdit {
     | { readonly delegation: NotebookDelegation }
     | { readonly reviewRequiredPageIds: () => readonly string[] };
   readonly computeChanges: (loaded: {
-    readonly head: ControlKnowledgeHead;
+    readonly head: NotebookHeadRecord;
     readonly scopeSchemaText: string;
     readonly notebook: KnowledgeNotebook;
     readonly baseFiles: Readonly<Record<string, string>>;
+    readonly headFiles: Readonly<Record<string, string>>;
     readonly readableSourcePointers: ReadonlyMap<string, SourcePointer>;
   }) => Promise<Readonly<Record<string, string | null>>>;
 }
@@ -843,6 +884,48 @@ interface NotebookEdit {
 /** One checked edit of the current notebook. Nothing of it is stored yet. */
 interface PreparedNotebookEdit extends CheckedNotebookEdit {
   readonly loaded: LoadedWorkspaceNotebook;
+  readonly commitBaseRevision: string;
+}
+
+/**
+ * Proves whether at least one referenced Turn or Item belongs to a completed non-imported Worker
+ * Turn with an accepted local Worker delivery trace (`A-KNW-8`).
+ */
+async function hasCompletedWorkerDeliveryProofAsync(
+  dataRoot: string,
+  workspaceId: string,
+  caller: StorageCaller,
+  references: readonly string[],
+  signal?: AbortSignal
+): Promise<boolean> {
+  const turnIds = [
+    ...new Set(references.filter((ref) => ref.startsWith('turn:')).map((ref) => ref.slice(5))),
+  ];
+  const itemIds = [
+    ...new Set(references.filter((ref) => ref.startsWith('item:')).map((ref) => ref.slice(5))),
+  ];
+  if (turnIds.length === 0 && itemIds.length === 0) return false;
+  const checked = await readHeadOffMain(dataRoot, workspaceId, caller, {
+    checkTurnIds: turnIds,
+    checkItemIds: itemIds,
+    signal,
+  });
+  const candidateTurns = new Map<string, string>();
+  for (const [turnId, info] of Object.entries(checked.turns)) {
+    if (info.isCompletedWorkerTurn && info.threadId) candidateTurns.set(turnId, info.threadId);
+  }
+  for (const info of Object.values(checked.items)) {
+    if (info.isCompletedWorkerTurn && info.turnId && info.threadId) {
+      candidateTurns.set(info.turnId, info.threadId);
+    }
+  }
+  if (candidateTurns.size === 0) return false;
+  const history = { ...workspaceHistory(dataRoot, workspaceId, caller), signal };
+  for (const [turnId, threadId] of candidateTurns) {
+    const taken = await readTakenContext(history, { threadId, turnId }).catch(() => null);
+    if (taken !== null) return true;
+  }
+  return false;
 }
 
 /** Tells which of the Turns and Items that pages cite the caller may read. */
@@ -879,13 +962,23 @@ async function prepareNotebookEdit(
     target,
     signal: context.signal,
   });
-  if (!readRes.head || readRes.head.notebookCommit !== baseRevision) {
-    throw new NotebookError('conflict', readRes.head?.notebookCommit);
+  if (!readRes.head) {
+    throw new NotebookError('conflict');
   }
+  const headCommit = readRes.head.notebookCommit;
 
-  const loaded = await loadNotebookForHead(workspaceRoot, readRes.head, context.signal);
-  const baseFiles = await loaded.notebook.readContentAsync(baseRevision);
-  const rawSources = await loaded.notebook.readSourcePointersAsync(baseRevision);
+  const loaded = await loadNotebookForHead(
+    workspaceId,
+    workspaceRoot,
+    readRes.head,
+    context.signal
+  );
+  const { seenFiles, headFiles } = await resolveEditBaseAsync(
+    loaded.notebook,
+    baseRevision,
+    headCommit
+  );
+  const rawSources = await loaded.notebook.readSourcePointersAsync(headCommit);
   const allPointers = await decodeWorkspaceSourcePointers(
     workspaceId,
     loaded.head,
@@ -910,14 +1003,29 @@ async function prepareNotebookEdit(
     head: loaded.head,
     scopeSchemaText: loaded.scopeSchemaText,
     notebook: loaded.notebook,
-    baseFiles,
+    baseFiles: seenFiles,
+    headFiles,
     readableSourcePointers: readablePointers,
   });
   const paths = Object.keys(changes);
+  assertTouchedPathsUnchanged(seenFiles, headFiles, paths);
+  const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+  if (suppressions.records.length > 0) {
+    const blockedIds: string[] = [];
+    for (const [path, content] of Object.entries(changes)) {
+      if (path.startsWith('@sources/')) continue;
+      if (suppressions.blocksWrite(path, content)) {
+        blockedIds.push(path.slice(0, -'.md'.length));
+      }
+    }
+    if (blockedIds.length > 0) {
+      throw suppressedPageConflictError(blockedIds);
+    }
+  }
   assertNoReviewRequired(input.reviewRequiredPageIds?.() ?? [], paths);
   await assertPublishable(viewOf(dataRoot, loaded, context), {
-    before: baseRevision,
-    after: baseRevision,
+    before: headCommit,
+    after: headCommit,
     edit: changes,
     paths,
   });
@@ -925,14 +1033,23 @@ async function prepareNotebookEdit(
     ownerScope: { kind: 'workspace', workspaceId },
     knowledgeBaseId: loaded.head.knowledgeBaseId,
     scopeSchemaText: loaded.scopeSchemaText,
-    baseFiles,
+    baseFiles: headFiles,
     changes,
     sources: readablePointers,
     reviewState,
     ...(stampGenerated ? { editActor: context.actorRef } : {}),
     readableWork: workReadableIn(dataRoot, workspaceId, context),
+    suppressedPageIds: [...suppressions.suppressedPageIds],
   });
-  return { loaded, ...checked };
+  if (
+    context.actorRef.kind !== 'user' &&
+    suppressions.requiresPersonForSourceRefs(
+      expandSuppressionSourceRefs(checked.sourceReferences, readablePointers)
+    )
+  ) {
+    throw new NotebookError('review_required');
+  }
+  return { loaded, commitBaseRevision: headCommit, ...checked };
 }
 
 async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
@@ -940,14 +1057,7 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
     input;
   const actor = context.actorRef;
   const ownerScope = { kind: 'workspace' as const, workspaceId };
-  const { ops } = knowledgeStorageOperations;
-  const writeOp = {
-    'knowledge.notebook.create': ops.notebookCreateCommit,
-    'knowledge.notebook.update': ops.notebookUpdateCommit,
-    'knowledge.notebook.delete': ops.notebookDeleteCommit,
-    'knowledge.notebook.restore': ops.notebookRestoreCommit,
-    'knowledge.notebook.maintain': ops.notebookMaintainCommit,
-  }[operation];
+  const { publish } = workspaceNotebookStorageOperations.ops;
   const delegation = 'delegation' in input.authority ? input.authority.delegation : null;
   const reviewRequiredPageIds =
     'delegation' in input.authority ? undefined : input.authority.reviewRequiredPageIds;
@@ -964,21 +1074,26 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
     const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
     const replay = await getCoreStorageClient(dataRoot).findReplay(
       writeTarget,
-      writeOp,
+      publish,
       {
         workspaceId,
         caller: context.caller,
         requestId,
         actor,
+        commandName: operation,
+        responseKind: 'knowledge_notebook_revision',
+        authority,
         semanticInput,
       },
       { signal: context.signal }
     );
     if (replay) {
-      const loaded = await loadNotebookForHead(workspaceRoot, replay.value.head, context.signal);
-      await loaded.notebook
-        .syncPublishedRefAsync(replay.value.head.notebookCommit)
-        .catch(() => undefined);
+      const loaded = await loadNotebookForHead(
+        workspaceId,
+        workspaceRoot,
+        replay.value.head,
+        context.signal
+      );
       await verifyPublishedGitRevisionAsync(loaded.notebook, replay.value.notebookRevision, {
         requestId,
         inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
@@ -997,19 +1112,26 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
       });
     }
 
-    const { loaded, changes, sourceReferences } = await prepareNotebookEdit(dataRoot, {
-      ...input,
-      target: writeTarget,
-      reviewState: delegation ? 'delegated' : 'user-authored',
-      stampGenerated: operation !== 'knowledge.notebook.restore',
-      reviewRequiredPageIds,
-    });
+    const { loaded, commitBaseRevision, changes, sourceReferences } = await prepareNotebookEdit(
+      dataRoot,
+      {
+        ...input,
+        target: writeTarget,
+        reviewState: delegation ? 'delegated' : 'user-authored',
+        stampGenerated: operation !== 'knowledge.notebook.restore',
+        reviewRequiredPageIds,
+      }
+    );
     const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
+    const extraInfluence = [
+      ...(commitBaseRevision !== baseRevision ? [baseRevision] : []),
+      ...(input.extraInfluenceRevisions ?? []),
+    ];
     const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
       loaded.notebook,
-      baseRevision,
+      commitBaseRevision,
       context,
-      input.extraInfluenceRevisions
+      extraInfluence
     );
     const metadata: NotebookCommitMetadata = {
       summary,
@@ -1021,14 +1143,17 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
     };
 
     const candidateRevision = await loaded.notebook.prepareAsync({
-      baseRevision,
+      baseRevision: commitBaseRevision,
       changes,
       metadata,
     });
-    await loaded.notebook.verifyCandidateForPublishAsync({ baseRevision, candidateRevision });
+    await loaded.notebook.verifyCandidateForPublishAsync({
+      baseRevision: commitBaseRevision,
+      candidateRevision,
+    });
     await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), context.signal);
 
-    const nextHead: ControlKnowledgeHead = {
+    const nextHead: NotebookHeadRecord = {
       ...loaded.head,
       notebookCommit: candidateRevision,
     };
@@ -1036,14 +1161,22 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
       ownerScope,
       requestId,
       inputDigest,
-      baseRevision,
+      baseRevision: commitBaseRevision,
       candidateRevision,
       producer: actor,
       authority,
       sourceReferences: [...sourceReferences],
     };
-    const audits = ['knowledge.notebook.admit', operation].map((action) =>
+    const resource = `knowledge-notebook:${candidateRevision}`;
+    const audits = (['knowledge.notebook.admit', operation] as const).map((action) =>
       prepareAuditEvent({
+        auditEventId: notebookAuditEventId({
+          ownerScope,
+          action,
+          resource,
+          actor,
+          requestId,
+        }),
         workspaceId,
         requestId,
         actor,
@@ -1051,23 +1184,28 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
         category: 'knowledge',
         action,
         outcome: 'succeeded',
-        resource: `knowledge-notebook:${candidateRevision}`,
+        resource,
         notebookAdmission: evidence,
         summary: 'Notebook publication evidence retained.',
       })
     );
 
+    if (delegation) await context.recheckAdmission?.();
     delegation?.assertCurrent();
     assertNoReviewRequired(reviewRequiredPageIds?.() ?? [], Object.keys(changes));
     const committed = await getCoreStorageClient(dataRoot).write(
       writeTarget,
-      writeOp,
+      publish,
       {
         workspaceId,
         caller: context.caller,
         requestId,
         actor,
+        commandName: operation,
+        responseKind: 'knowledge_notebook_revision',
+        responseId: candidateRevision,
         committedRevision: candidateRevision,
+        authority,
         expectedHead: loaded.head,
         nextHead,
         semanticInput,
@@ -1075,9 +1213,11 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
       },
       { signal: context.signal }
     );
-    await loaded.notebook
-      .syncPublishedRefAsync(committed.value.head.notebookCommit)
-      .catch(() => undefined);
+    if (!committed.replayed) {
+      await loaded.notebook
+        .syncPublishedRefAsync(committed.value.head.notebookCommit)
+        .catch(() => undefined);
+    }
 
     return projectCommittedNotebookPublication({
       notebook: new KnowledgeNotebook({
@@ -1098,6 +1238,7 @@ export interface MaintainedNotebookEdit {
   readonly workspaceId: string;
   /** The same for each attempt of one run, so that the run changes the notebook at most once. */
   readonly requestId: string;
+  readonly proposalId?: string | undefined;
   readonly baseRevision: string;
   readonly summary: string;
   readonly changes: Readonly<Record<string, string | null>>;
@@ -1138,32 +1279,77 @@ const inPathOrder = (changes: Readonly<Record<string, string | null>>) =>
 export async function proposeMaintainedNotebook(
   dataRoot: string,
   edit: MaintainedNotebookEdit
-): Promise<{ readonly proposalId: string; readonly candidateRevision: string }> {
+): Promise<{
+  readonly proposalId: string;
+  readonly versionNumber: number;
+  readonly candidateRevision: string;
+}> {
   const { workspaceId, requestId, baseRevision, summary, context } = edit;
   const { actorRef: actor, caller, signal } = context;
   const ownerScope = { kind: 'workspace' as const, workspaceId };
-  const proposalId = knowledgeProposalId(ownerScope, requestId);
   return withWorkspaceKnowledgeWrite(dataRoot, workspaceId, async () => {
     const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
-    const { loaded, changes, sourceReferences } = await prepareNotebookEdit(dataRoot, {
-      ...edit,
+    const headRow = await readHeadOffMain(dataRoot, workspaceId, caller, {
       target,
-      reviewState: 'delegated',
-      computeChanges: async () => edit.changes,
+      ...(edit.proposalId ? { proposalId: edit.proposalId } : {}),
+      signal,
     });
-    const changed = inPathOrder(changes);
-    const contentDigest = pageDigest(JSON.stringify(changed));
+    if (!headRow.head) throw new NotebookError('conflict');
+    const { knowledgeBaseId } = headRow.head;
+    const { proposalId, versionNumber } = resolveProposalDraftTarget({
+      requestedProposalId: edit.proposalId,
+      derivedProposalId: knowledgeProposalId(ownerScope, knowledgeBaseId, actor, requestId),
+      existing: headRow.proposal,
+      knowledgeBaseId,
+      kind: 'edit',
+      actor,
+      requestId,
+    });
     const submittedContentDigest = pageDigest(JSON.stringify(inPathOrder(edit.changes)));
     const semanticInput = {
       workspaceId,
+      ...(edit.proposalId ? { proposalId: edit.proposalId } : {}),
       baseRevision,
       knowledgePageId: null,
       contentDigest: submittedContentDigest,
-      sourceReferences: [...sourceReferences],
       rationale: summary,
     };
+    const replay = await getCoreStorageClient(dataRoot).findReplay(
+      target,
+      workspaceNotebookStorageOperations.ops.draftProposal,
+      {
+        workspaceId,
+        caller,
+        requestId,
+        actor,
+        proposalId,
+        versionNumber,
+        baseRevision,
+        kind: 'edit',
+        requireHeadMatchesBase: true,
+        semanticInput,
+      },
+      { signal }
+    );
+    if (replay) {
+      return {
+        proposalId: replay.value.version.proposalId,
+        versionNumber: replay.value.version.versionNumber,
+        candidateRevision: replay.value.version.proposedRevision,
+      };
+    }
+
+    const { loaded, commitBaseRevision, changes, sourceReferences } = await prepareNotebookEdit(
+      dataRoot,
+      {
+        ...edit,
+        target,
+        reviewState: 'delegated',
+        computeChanges: async () => edit.changes,
+      }
+    );
     const candidateRevision = await loaded.notebook.prepareAsync({
-      baseRevision,
+      baseRevision: commitBaseRevision,
       changes,
       metadata: {
         summary,
@@ -1173,90 +1359,302 @@ export async function proposeMaintainedNotebook(
         sourceReferences: [...sourceReferences],
         externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
           loaded.notebook,
-          baseRevision,
-          context
+          commitBaseRevision,
+          context,
+          commitBaseRevision === baseRevision ? [] : [baseRevision]
         ),
       },
     });
-    await loaded.notebook.retainCandidateAsync({ proposalId, candidateRevision });
+    if (
+      (await loaded.notebook.changedPagePathsAsync(commitBaseRevision, candidateRevision))
+        .length === 0
+    ) {
+      throw new OperationError(
+        'invalid_request',
+        'A Knowledge Proposal must change at least one page.',
+        400
+      );
+    }
     const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
     await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), signal);
-    const { knowledgeBaseId } = loaded.head;
-    const documentContent = await writeImmutableContentFileAsync(
-      workspaceRoot,
-      knowledgeBaseId,
-      workspaceId,
-      Buffer.from(
-        serializeKnowledgeProposalRecord({
-          id: proposalId,
-          workspaceId,
-          operation: 'notebook-change',
-          ownerScope,
-          baseRevision,
-          candidateRevision,
-          changes: changed,
-          contentDigest,
-          sourceReferences: [...sourceReferences],
-          rationale: summary,
-          producer: actor,
-          createdAt: new Date().toISOString(),
-        })
-      ),
-      'text/markdown',
-      signal
-    );
-    await getCoreStorageClient(dataRoot).write(
+    await context.recheckAdmission?.();
+    const committed = await getCoreStorageClient(dataRoot).write(
       target,
-      knowledgeStorageOperations.ops.proposalDraftCommit,
+      workspaceNotebookStorageOperations.ops.draftProposal,
       {
         workspaceId,
         caller,
         requestId,
         actor,
+        ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
         proposalId,
-        proposal: {
-          workspaceId,
-          knowledgeBaseId,
-          proposalId,
-          baseRevision,
-          candidateRevision,
-          contentDigest,
-          documentContent,
-          target: { changedPageIds: changed.map(({ path }) => path.slice(0, -'.md'.length)) },
-        },
+        versionNumber,
+        knowledgeBaseId: loaded.head.knowledgeBaseId,
+        baseRevision: commitBaseRevision,
+        proposedRevision: candidateRevision,
+        kind: 'edit',
+        requireHeadMatchesBase: true,
         semanticInput,
-        audits: [
-          prepareAuditEvent({
-            workspaceId,
-            requestId,
-            actor,
-            ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-            category: 'knowledge',
-            action: 'knowledge.proposal.draft',
-            outcome: 'succeeded',
-            resource: `knowledge-proposal:${proposalId}`,
-            summary: 'Knowledge Proposal drafted for human review.',
-          }),
-        ],
+        summary: 'Knowledge Proposal drafted for human review.',
       },
       { signal }
     );
-    return { proposalId, candidateRevision };
+    if (!committed.replayed) {
+      await loaded.notebook
+        .syncProposalRefAsync({
+          proposalId,
+          versionNumber: committed.value.version.versionNumber,
+          proposedRevision: candidateRevision,
+        })
+        .catch(() => undefined);
+    }
+    return {
+      proposalId: committed.value.version.proposalId,
+      versionNumber: committed.value.version.versionNumber,
+      candidateRevision: committed.value.version.proposedRevision,
+    };
   });
 }
 
-function projectProposalApplication(
-  proposal: ControlKnowledgeProposal,
-  review: KnowledgeProposalReviewRecord
-) {
-  if (review.decision !== 'accepted') return null;
+/** Reads an open Workspace Proposal for revision onto the current head. */
+export async function readWorkspaceProposalForRevisionAsync(
+  dataRoot: string,
+  workspaceId: string,
+  proposalId: string,
+  context: AdmittedOperationContext,
+  outputThreadId: string | null = null
+): Promise<RevisingProposalContext> {
+  const target = await workspaceTarget(dataRoot, workspaceId, {
+    access: 'read',
+    signal: context.signal,
+  });
+  const opened = await openProposal(dataRoot, { workspaceId, proposalId }, context, target);
+  if (!opened) throw unknownProposal();
+  const { loaded, proposal, suppressions } = opened;
+  if (
+    proposal.status === 'accepted' ||
+    proposal.status === 'rejected' ||
+    proposal.status === 'reversed'
+  ) {
+    throw new OperationError(
+      'conflict',
+      'Cannot revise a Knowledge Proposal that is already decided.',
+      409
+    );
+  }
+  const version = proposal.latestVersion;
+  const inspected = await inspectProposalVersionInGit(loaded.notebook, version);
+  const view = viewOf(dataRoot, loaded, context);
+  const [visible] = await compareForReader(view, [inspected.comparison], outputThreadId);
+  if (!visible?.isVisible) throw unknownProposal();
+  const [rawBefore, rawAfter] = await Promise.all([
+    loaded.notebook.readContentAsync(version.baseRevision),
+    loaded.notebook.readContentAsync(version.proposedRevision),
+  ]);
+  const pageScopeId = pageScopeOf({ kind: 'workspace', workspaceId }, loaded.head.knowledgeBaseId);
+  if (
+    suppressions.records.length > 0 &&
+    findProposalSuppressedPageIds({
+      suppressions,
+      pageScopeId,
+      changedPaths: inspected.changedPaths,
+      afterFiles: rawAfter,
+      sourceReferences: inspected.metadata.sourceReferences,
+    }).length > 0
+  ) {
+    throw unknownProposal();
+  }
+  const [beforeAll, afterAll] = await Promise.all([
+    filterVisibleProposalRevisionFilesAsync({
+      revision: version.baseRevision,
+      files: rawBefore,
+      suppressions,
+      view,
+      outputThreadId,
+    }),
+    filterVisibleProposalRevisionFilesAsync({
+      revision: version.proposedRevision,
+      files: rawAfter,
+      suppressions,
+      view,
+      outputThreadId,
+    }),
+  ]);
   return {
-    ...('knowledgePageId' in proposal.target
-      ? { knowledgePageId: proposal.target.knowledgePageId }
-      : { changedPageIds: [...proposal.target.changedPageIds] }),
-    contentDigest: proposal.contentDigest,
+    proposalId: version.proposalId,
+    versionNumber: version.versionNumber,
+    baseRevision: version.baseRevision,
+    candidateRevision: version.proposedRevision,
+    summary: inspected.metadata.summary,
+    externallyInfluenced: contextIsExternallyInfluenced(inspected.metadata),
+    changedPaths: [...inspected.changedPaths],
+    changes: inspected.changedPaths.map((path) => ({
+      path,
+      previousBase: beforeAll[path] ?? null,
+      proposed: afterAll[path] ?? null,
+    })),
+  };
+}
+
+/** Lists open Workspace Proposals whose touched pages moved since their latest version's base. */
+export async function listStaleOpenWorkspaceProposalsAsync(
+  dataRoot: string,
+  workspaceId: string,
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<readonly { readonly proposalId: string; readonly versionNumber: number }[]> {
+  const readRes = await readHeadOffMain(dataRoot, workspaceId, caller, {
+    includeProposals: true,
+    signal,
+  });
+  if (!readRes.head) return [];
+  const loaded = await loadNotebookForHead(
+    workspaceId,
+    workspaceRootPath(dataRoot, workspaceId),
+    readRes.head,
+    signal
+  );
+  const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+  return filterStaleOpenProposalsAsync(
+    loaded.notebook,
+    readRes.head.notebookCommit,
+    readRes.proposals,
+    suppressions
+  );
+}
+
+interface InspectedProposalVersion {
+  readonly version: NotebookProposalVersionRecord;
+  readonly metadata: NotebookCommitMetadata;
+  readonly changedPaths: readonly string[];
+  readonly entries: Readonly<Record<string, string>>;
+  readonly target:
+    | { readonly knowledgePageId: string }
+    | { readonly changedPageIds: readonly string[] };
+  readonly comparison: ReturnType<typeof comparisonOfProposal>;
+}
+
+interface InspectedProposalVersionWithDigest extends InspectedProposalVersion {
+  readonly contentDigest: string;
+}
+
+/** Reads a Proposal version's diff, metadata, and target directly from its immutable Git commit. */
+async function inspectProposalVersionInGit(
+  notebook: KnowledgeNotebook,
+  version: NotebookProposalVersionRecord
+): Promise<InspectedProposalVersion> {
+  const inspected = await notebook.inspectRevisionAsync(version.proposedRevision);
+  if (
+    inspected.parentRevision !== version.baseRevision ||
+    inspected.metadata.authority.kind !== 'proposal' ||
+    inspected.metadata.authority.proposalId !== version.proposalId
+  ) {
+    throw new NotebookError('recovery_required');
+  }
+  const changedPaths = await notebook.changedPagePathsAsync(
+    version.baseRevision,
+    version.proposedRevision
+  );
+  if (changedPaths.length === 0) {
+    throw new NotebookError('recovery_required');
+  }
+  const singlePageId = changedPaths.length === 1 ? changedPaths[0]!.slice(0, -'.md'.length) : null;
+  const target: { readonly knowledgePageId: string } | { readonly changedPageIds: string[] } =
+    singlePageId !== null && KnowledgeProposalPageIdSchema.safeParse(singlePageId).success
+      ? { knowledgePageId: singlePageId }
+      : { changedPageIds: changedPaths.map((path) => path.slice(0, -'.md'.length)) };
+  const comparison = comparisonOfProposal(
+    {
+      baseRevision: version.baseRevision,
+      proposedRevision: version.proposedRevision,
+      changedPaths,
+    },
+    { sourceReferences: inspected.metadata.sourceReferences }
+  );
+  return {
+    version,
+    metadata: inspected.metadata,
+    changedPaths,
+    entries: inspected.entries,
+    target,
+    comparison,
+  };
+}
+
+/** Reads a Proposal version together with the content digest of its changed pages. */
+async function inspectProposalVersionWithDigestInGit(
+  notebook: KnowledgeNotebook,
+  version: NotebookProposalVersionRecord
+): Promise<InspectedProposalVersionWithDigest> {
+  const inspected = await inspectProposalVersionInGit(notebook, version);
+  const presentChangedPaths = inspected.changedPaths.filter((path) =>
+    Object.hasOwn(inspected.entries, path)
+  );
+  const afterFiles =
+    presentChangedPaths.length > 0
+      ? await notebook.readContentAsync(version.proposedRevision, presentChangedPaths)
+      : {};
+  const contentDigest =
+    inspected.changedPaths.length === 1
+      ? pageDigest(afterFiles[inspected.changedPaths[0]!] ?? '')
+      : pageDigest(
+          JSON.stringify(
+            inspected.changedPaths.map((path) => ({ path, content: afterFiles[path] ?? null }))
+          )
+        );
+  return {
+    ...inspected,
+    contentDigest,
+  };
+}
+
+function projectWorkspaceReview(
+  workspaceId: string,
+  inspected: InspectedProposalVersionWithDigest,
+  decision: NotebookDecisionRecord,
+  targetAbsentAtDecision: boolean | null
+): KnowledgeProposalReviewRecord {
+  if (decision.decision === 'reversed') {
+    throw new NotebookError('recovery_required');
+  }
+  return {
+    proposalId: inspected.version.proposalId,
+    versionNumber: inspected.version.versionNumber,
+    workspaceId,
+    ownerScope: { kind: 'workspace', workspaceId },
+    baseRevision: inspected.version.baseRevision,
+    candidateRevision: inspected.version.proposedRevision,
+    reviewId: decision.decisionId,
+    requestId: decision.requestId,
+    decision: decision.decision,
+    actor: {
+      kind: 'user',
+      id: decision.actorId,
+    },
+    ...('knowledgePageId' in inspected.target
+      ? { knowledgePageId: inspected.target.knowledgePageId }
+      : { changedPageIds: [...inspected.target.changedPageIds] }),
+    contentDigest: inspected.contentDigest,
+    targetAbsentAtDecision,
+    decidedAt: decision.decidedAt,
+  };
+}
+
+function projectProposalApplication(
+  inspected: InspectedProposalVersion & { readonly contentDigest: string },
+  decision: NotebookDecisionRecord
+) {
+  if (decision.decision !== 'accepted' || !decision.publishedRevision) return null;
+  return {
+    ...('knowledgePageId' in inspected.target
+      ? { knowledgePageId: inspected.target.knowledgePageId }
+      : { changedPageIds: [...inspected.target.changedPageIds] }),
+    contentDigest: inspected.contentDigest,
     present: true,
-    notebookRevision: proposal.candidateRevision,
+    notebookRevision: decision.publishedRevision,
+    ...(decision.publishedRevision !== inspected.version.proposedRevision
+      ? { decidedRevision: inspected.version.proposedRevision }
+      : {}),
   };
 }
 
@@ -1272,7 +1670,8 @@ export function createKnowledgeOperationImplementations(dependencies: {
   });
 
   return {
-    'knowledge.source.register': async (input, context) => {
+    'knowledge.source.register': async (input, context: SourceRegistrationContext) => {
+      const { busyTell } = context;
       try {
         const { workspaceId, requestId } = input;
         const actor = context.actorRef;
@@ -1290,6 +1689,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
         const contentDigest = sha256Digest(rawBytes);
         const sourceId = deriveKnowledgeSourceId(workspaceId, requestId);
         const semanticInput: Record<string, unknown> = {
+          ...(busyTell && { busyTell }),
           workspaceId,
           kind: input.kind,
           title: input.title,
@@ -1299,21 +1699,29 @@ export function createKnowledgeOperationImplementations(dependencies: {
           originatingTurnId: input.originatingTurnId ?? null,
           originatingFileId: input.originatingFileId ?? null,
         };
-        return await withWorkspaceKnowledgeWrite(dataRoot, workspaceId, async (admission) => {
+        const capture = async (admission: WorkspaceKnowledgeWriteAdmission) => {
           const writeTarget = await workspaceTarget(dataRoot, workspaceId, {
             access: 'write',
             signal: context.signal,
           });
           const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
+          const authority = {
+            kind: 'direct' as const,
+            instructionReference: `knowledge.source.register:${requestId}`,
+          };
           const replay = await getCoreStorageClient(dataRoot).findReplay(
             writeTarget,
-            knowledgeStorageOperations.ops.sourceRegisterCommit,
+            workspaceNotebookStorageOperations.ops.publish,
             {
               workspaceId,
               caller: context.caller,
               requestId,
               actor,
+              commandName: 'knowledge.source.register',
+              responseKind: 'knowledge_source',
+              responseId: sourceId,
               sourceId,
+              authority,
               originatingThreadId: input.originatingThreadId ?? null,
               originatingTurnId: input.originatingTurnId ?? null,
               semanticInput,
@@ -1322,34 +1730,30 @@ export function createKnowledgeOperationImplementations(dependencies: {
           );
           if (replay) {
             const loaded = await loadNotebookForHead(
+              workspaceId,
               workspaceRoot,
               replay.value.head,
               context.signal
             );
-            await loaded.notebook
-              .syncPublishedRefAsync(replay.value.head.notebookCommit)
-              .catch(() => undefined);
-            await verifyPublishedGitRevisionAsync(loaded.notebook, replay.value.committedRevision, {
+            await verifyPublishedGitRevisionAsync(loaded.notebook, replay.value.notebookRevision, {
               requestId,
               inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
               producer: actor,
-              authority: {
-                kind: 'direct',
-                instructionReference: `knowledge.source.register:${requestId}`,
-              },
+              authority,
               baseRevision: replay.value.baseRevision,
               sourceReferences: replay.value.sourceReferences,
             });
+            const replayedSourceId = replay.value.sourceId ?? sourceId;
             const rawPointers = await loaded.notebook.readSourcePointersAsync(
-              replay.value.committedRevision
+              replay.value.notebookRevision
             );
-            const existingRaw = rawPointers[replay.value.sourceId];
+            const existingRaw = rawPointers[replayedSourceId];
             if (!existingRaw) throw new NotebookError('recovery_required');
             const pointer = decodeSourcePointer({
               ownerScope: { kind: 'workspace', workspaceId },
               knowledgeBaseId: loaded.head.knowledgeBaseId,
               scopeSchemaText: loaded.scopeSchemaText,
-              id: replay.value.sourceId,
+              id: replayedSourceId,
               content: existingRaw,
             });
             const vis = await checkSourcesLineageVisibility(
@@ -1419,12 +1823,16 @@ export function createKnowledgeOperationImplementations(dependencies: {
               dataRoot,
               workspaceId,
               context.caller,
-              readRes.workspaceName,
               context.signal,
               admission,
               writeTarget
             ));
-          const loaded = await loadNotebookForHead(workspaceRoot, head, context.signal);
+          const loaded = await loadNotebookForHead(
+            workspaceId,
+            workspaceRoot,
+            head,
+            context.signal
+          );
           const existingSources = await loaded.notebook.readSourcePointersAsync(
             loaded.head.notebookCommit
           );
@@ -1463,6 +1871,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             updatedAt: now,
           };
           const pointerContent = serializeSourcePointer({
+            ...(busyTell && { summary: JSON.stringify(busyTell.references) }),
             ownerScope,
             knowledgeBaseId: loaded.head.knowledgeBaseId,
             scopeSchemaText: loaded.scopeSchemaText,
@@ -1474,7 +1883,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               sourceKind: input.kind,
               uri: input.uri ?? null,
               capturedAt: now,
-              captureChannel: 'knowledge.source.register',
+              captureChannel: busyTell?.command ?? 'knowledge.source.register',
               originatingThreadId: input.originatingThreadId ?? null,
               originatingTurnId: input.originatingTurnId ?? null,
               originatingFileId: input.originatingFileId ?? null,
@@ -1482,10 +1891,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
           });
 
           const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
-          const authority: NotebookCommitMetadata['authority'] = {
-            kind: 'direct',
-            instructionReference: `knowledge.source.register:${requestId}`,
-          };
           const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
             loaded.notebook,
             loaded.head.notebookCommit,
@@ -1509,7 +1914,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           });
           await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), context.signal);
 
-          const nextHead: ControlKnowledgeHead = {
+          const nextHead: NotebookHeadRecord = {
             ...loaded.head,
             notebookCommit: candidateRevision,
           };
@@ -1523,30 +1928,45 @@ export function createKnowledgeOperationImplementations(dependencies: {
             authority,
             sourceReferences: [],
           };
-          const audits = ['knowledge.notebook.admit', 'knowledge.source.register'].map((action) =>
-            prepareAuditEvent({
-              workspaceId,
-              requestId,
-              actor,
-              ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-              category: 'knowledge',
-              action,
-              resource: `knowledge-source:${sourceId}`,
-              outcome: 'succeeded',
-              summary: 'Source captured under current Knowledge authority.',
-              notebookAdmission: evidence,
-            })
+          const resource = `knowledge-source:${sourceId}`;
+          const audits = (['knowledge.notebook.admit', 'knowledge.source.register'] as const).map(
+            (action) =>
+              prepareAuditEvent({
+                auditEventId: notebookAuditEventId({
+                  ownerScope,
+                  action,
+                  resource,
+                  actor,
+                  requestId,
+                }),
+                workspaceId,
+                requestId,
+                actor,
+                ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+                ...(context.authentication ? { authentication: context.authentication } : {}),
+                category: 'knowledge',
+                action,
+                resource,
+                outcome: 'succeeded',
+                summary: 'Source captured under current Knowledge authority.',
+                notebookAdmission: evidence,
+              })
           );
 
           const committed = await getCoreStorageClient(dataRoot).write(
             writeTarget,
-            knowledgeStorageOperations.ops.sourceRegisterCommit,
+            workspaceNotebookStorageOperations.ops.publish,
             {
               workspaceId,
               caller: context.caller,
               requestId,
               actor,
+              commandName: 'knowledge.source.register',
+              responseKind: 'knowledge_source',
+              responseId: sourceId,
               sourceId,
+              committedRevision: candidateRevision,
+              authority,
               originatingThreadId: input.originatingThreadId ?? null,
               originatingTurnId: input.originatingTurnId ?? null,
               expectedHead: loaded.head,
@@ -1556,28 +1976,34 @@ export function createKnowledgeOperationImplementations(dependencies: {
             },
             { signal: context.signal }
           );
-          await loaded.notebook
-            .syncPublishedRefAsync(committed.value.head.notebookCommit)
-            .catch(() => undefined);
+          if (!committed.replayed) {
+            await loaded.notebook
+              .syncPublishedRefAsync(committed.value.head.notebookCommit)
+              .catch(() => undefined);
+          }
 
+          const finalSourceId = committed.value.sourceId ?? sourceId;
           const finalPointers = await new KnowledgeNotebook({
             repositoryPath: notebookRepoPath(workspaceRoot),
             selectedRevision: committed.value.head.notebookCommit,
-          }).readSourcePointersAsync(committed.value.committedRevision);
-          const storedRaw = finalPointers[committed.value.sourceId];
+          }).readSourcePointersAsync(committed.value.notebookRevision);
+          const storedRaw = finalPointers[finalSourceId];
           if (!storedRaw) throw new NotebookError('recovery_required');
           const storedPointer = decodeSourcePointer({
             ownerScope,
             knowledgeBaseId: committed.value.head.knowledgeBaseId,
             scopeSchemaText: loaded.scopeSchemaText,
-            id: committed.value.sourceId,
+            id: finalSourceId,
             content: storedRaw,
           });
           return RegisterKnowledgeSourceResponseSchema.parse({
             source: projectPublicSource(workspaceId, storedPointer),
             derivedRepresentations: [],
           });
-        });
+        };
+        return await (busyTell
+          ? capture({ workspaceId })
+          : withWorkspaceKnowledgeWrite(dataRoot, workspaceId, capture));
       } catch (error) {
         mapKnowledgeError(error);
       }
@@ -1600,6 +2026,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           return ListKnowledgeSourcesResponseSchema.parse({ items: [] });
         }
         const loaded = await loadNotebookForHead(
+          input.workspaceId,
           workspaceRootPath(dataRoot, input.workspaceId),
           readRes.head,
           context.signal
@@ -1648,6 +2075,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           throw new OperationError('not_found', 'Knowledge Source not found.', 404);
         }
         const loaded = await loadNotebookForHead(
+          input.workspaceId,
           workspaceRootPath(dataRoot, input.workspaceId),
           readRes.head,
           context.signal
@@ -1714,7 +2142,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
                   dataRoot,
                   input.workspaceId,
                   context.caller,
-                  recheck.workspaceName,
                   context.signal,
                   admission,
                   writeTarget
@@ -1724,6 +2151,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           );
         }
         const loaded = await loadNotebookForHead(
+          input.workspaceId,
           workspaceRootPath(dataRoot, input.workspaceId),
           head,
           context.signal
@@ -1741,8 +2169,9 @@ export function createKnowledgeOperationImplementations(dependencies: {
           view.scope,
           allPages.map(({ origins }) => origins)
         );
+        const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
         const visible = allPages.flatMap(({ origins: _, ...page }, index) =>
-          readable[index] ? [page] : []
+          readable[index] && !suppressions.hidesPage(page.id, page.content) ? [page] : []
         );
         const filtered = input.cursor
           ? visible.filter((entry) => entry.id > input.cursor!)
@@ -1865,6 +2294,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           throw new OperationError('not_found', 'Knowledge Notebook is not initialized.', 404);
         }
         const loaded = await loadNotebookForHead(
+          input.workspaceId,
           workspaceRootPath(dataRoot, input.workspaceId),
           readRes.head
         );
@@ -1881,19 +2311,41 @@ export function createKnowledgeOperationImplementations(dependencies: {
             references: metadata.authority.kind === 'proposal' ? metadata.sourceReferences : [],
           }))
         );
-        const revisions = history.revisions.map(({ metadata, parentRevision, revision }, index) => {
+        const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+        const revisions = [];
+        for (const [index, { metadata, parentRevision, revision }] of history.revisions.entries()) {
           const change = compared[index];
           const identity = { revision, parentRevision };
-          return change?.isVisible
-            ? {
-                ...identity,
-                availability: 'available' as const,
-                summary: metadata.summary,
-                producer: metadata.producer,
-                changedPaths: [...change.changedPaths],
+          let hiddenByMask = false;
+          if (change?.isVisible && suppressions.records.length > 0) {
+            if (change.changedPaths.some((path) => suppressions.suppressedPaths.has(path))) {
+              hiddenByMask = true;
+            } else {
+              const navPaths = change.changedPaths.filter((path) => isNavigationFile(path));
+              if (navPaths.length > 0) {
+                const navAtRev = await loaded.notebook.readContentAsync(revision, navPaths);
+                hiddenByMask = navPaths.some((path) => {
+                  const text = navAtRev[path];
+                  return (
+                    text !== undefined &&
+                    navigationLinksSuppressedPage(path, text, suppressions.suppressedPageIds)
+                  );
+                });
               }
-            : { ...identity, availability: 'unavailable' as const };
-        });
+            }
+          }
+          revisions.push(
+            change?.isVisible && !hiddenByMask
+              ? {
+                  ...identity,
+                  availability: 'available' as const,
+                  summary: metadata.summary,
+                  producer: metadata.producer,
+                  changedPaths: [...change.changedPaths],
+                }
+              : { ...identity, availability: 'unavailable' as const }
+          );
+        }
         return KnowledgeNotebookHistoryResponseSchema.parse({
           notebookRevision: loaded.head.notebookCommit,
           revisions,
@@ -1913,6 +2365,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           throw new OperationError('not_found', 'Knowledge Notebook is not initialized.', 404);
         }
         const loaded = await loadNotebookForHead(
+          input.workspaceId,
           workspaceRootPath(dataRoot, input.workspaceId),
           readRes.head
         );
@@ -1922,11 +2375,28 @@ export function createKnowledgeOperationImplementations(dependencies: {
           loaded.notebook.readContentAsync(input.baseRevision),
           loaded.notebook.readContentAsync(input.fromRevision),
         ]);
+        const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+        const isSuppressedDiffPath = (path: string): boolean => {
+          if (suppressions.records.length === 0) return false;
+          if (suppressions.suppressedPaths.has(path)) return true;
+          if (!isNavigationFile(path)) return false;
+          const b = before[path];
+          const a = after[path];
+          return (
+            (b !== undefined &&
+              navigationLinksSuppressedPage(path, b, suppressions.suppressedPageIds)) ||
+            (a !== undefined &&
+              navigationLinksSuppressedPage(path, a, suppressions.suppressedPageIds))
+          );
+        };
         const selectedPaths = input.pageIds?.map((id) => `${id}.md`);
+        if (selectedPaths?.some((path) => isSuppressedDiffPath(path))) {
+          throw pageUnavailable();
+        }
         const paths =
           selectedPaths ??
           [...new Set([...Object.keys(before), ...Object.keys(after)])]
-            .filter((path) => before[path] !== after[path])
+            .filter((path) => before[path] !== after[path] && !isSuppressedDiffPath(path))
             .sort();
         if (paths.length > 256) throw new NotebookError('invalid_request');
         if (paths.some((path) => !Object.hasOwn(before, path) && !Object.hasOwn(after, path)))
@@ -1965,13 +2435,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
 
     'knowledge.notebook.restore': async (input, context) => {
       try {
-        if (context.actorRef.kind !== 'user') {
-          throw new OperationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            'Notebook restore requires human authority.',
-            WORKSPACE_ACCESS_DENIED.status
-          );
-        }
+        decidingHumanActor(context);
         const result = await publishNotebookEdit(dataRoot, {
           workspaceId: input.workspaceId,
           requestId: input.requestId,
@@ -1989,11 +2453,27 @@ export function createKnowledgeOperationImplementations(dependencies: {
           },
           context,
           authority: directly(input.workspaceId),
-          computeChanges: async ({ notebook, baseFiles }) => {
-            await notebook.assertPublishedAncestryAsync(input.baseRevision);
+          computeChanges: async ({ notebook, baseFiles, headFiles }) => {
             await notebook.assertPublishedAncestryAsync(input.fromRevision);
+            const selectedPaths = input.pageIds.map((id) => `${id}.md`);
+            assertTouchedPathsUnchanged(baseFiles, headFiles, selectedPaths);
             const fromFiles = await notebook.readContentAsync(input.fromRevision);
             const ownerScope = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+            const currentSuppressions = indexActiveSuppressions(
+              'workspace',
+              (
+                await readHeadOffMain(dataRoot, input.workspaceId, context.caller, {
+                  signal: context.signal,
+                })
+              ).suppressions
+            );
+            const blockedRestoreIds = input.pageIds.filter((id) => {
+              const path = `${id}.md`;
+              return currentSuppressions.blocksWrite(path, fromFiles[path] ?? null);
+            });
+            if (blockedRestoreIds.length > 0) {
+              throw suppressedPageConflictError(blockedRestoreIds);
+            }
             const selectedChanges = input.pageIds
               .map((id) => `${id}.md`)
               .map((path) => {
@@ -2039,6 +2519,32 @@ export function createKnowledgeOperationImplementations(dependencies: {
       }
     },
 
+    'knowledge.notebook.mask': async (input, context) => {
+      const result = await maskWorkspaceNotebookPageAsync(dataRoot, input, context);
+      return MaskWorkspaceNotebookPageResponseSchema.parse({
+        workspaceId: result.workspaceId,
+        notebookRevision: result.notebookRevision,
+        mask: projectNotebookMaskRecord(result.suppression),
+      });
+    },
+
+    'knowledge.notebook.unmask': async (input, context) => {
+      const result = await unmaskWorkspaceNotebookPagesAsync(dataRoot, input, context);
+      return UnmaskWorkspaceNotebookPagesResponseSchema.parse({
+        workspaceId: result.workspaceId,
+        lifted: result.lifted.map(projectNotebookMaskRecord),
+      });
+    },
+
+    'knowledge.notebook.masks': async (input, context) => {
+      const result = await listWorkspaceNotebookMasksAsync(dataRoot, input, context);
+      return ListWorkspaceNotebookMasksResponseSchema.parse({
+        workspaceId: result.workspaceId,
+        masks: result.masks,
+        nextCursor: result.nextCursor,
+      });
+    },
+
     'knowledge.proposal.draft': async (input, context) => {
       try {
         const { workspaceId, requestId } = input;
@@ -2051,9 +2557,9 @@ export function createKnowledgeOperationImplementations(dependencies: {
             400
           );
         }
-        const proposalId = knowledgeProposalId(ownerScope, requestId);
         const semanticInput: Record<string, unknown> = {
           workspaceId,
+          ...(input.proposalId === undefined ? {} : { proposalId: input.proposalId }),
           baseRevision: input.baseRevision,
           knowledgePageId: input.knowledgePageId,
           contentDigest: input.contentDigest,
@@ -2067,107 +2573,128 @@ export function createKnowledgeOperationImplementations(dependencies: {
             signal: context.signal,
           });
           const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
+          const readRes = await readHeadOffMain(dataRoot, workspaceId, context.caller, {
+            target: writeTarget,
+            ...(input.proposalId ? { proposalId: input.proposalId } : {}),
+            signal: context.signal,
+          });
+          if (!readRes.head) {
+            throw new NotebookError('conflict');
+          }
+          const { proposalId, versionNumber } = resolveProposalDraftTarget({
+            requestedProposalId: input.proposalId,
+            derivedProposalId: knowledgeProposalId(
+              ownerScope,
+              readRes.head.knowledgeBaseId,
+              actor,
+              requestId
+            ),
+            existing: readRes.proposal,
+            knowledgeBaseId: readRes.head.knowledgeBaseId,
+            kind: 'edit',
+            actor,
+            requestId,
+          });
+          const draftOperationId = (ver: number) =>
+            `kmop_${sha256Hex(JSON.stringify([workspaceId, proposalId, ver, requestId])).slice(0, 32)}`;
           const replay = await getCoreStorageClient(dataRoot).findReplay(
             writeTarget,
-            knowledgeStorageOperations.ops.proposalDraftCommit,
+            workspaceNotebookStorageOperations.ops.draftProposal,
             {
               workspaceId,
               caller: context.caller,
               requestId,
               actor,
               proposalId,
+              versionNumber,
+              baseRevision: input.baseRevision,
+              kind: 'edit',
+              requireHeadMatchesBase: true,
               semanticInput,
             },
             { signal: context.signal }
           );
           if (replay) {
-            const stored = replay.value.proposalState.proposal;
-            const docText = await readVerifiedContentFileAsync(
-              workspaceRoot,
-              stored.documentContent,
-              context.signal
-            );
-            const meta = parseKnowledgeProposalDocumentMetadata(docText);
+            const { version } = replay.value;
             const loaded = await loadNotebookForHead(
+              workspaceId,
               workspaceRoot,
               replay.value.head,
               context.signal
             );
-            await assertVisible(
-              viewOf(dataRoot, loaded, context),
-              comparisonOfProposal(stored, meta)
-            );
-            const retained = await loaded.notebook
-              .retainedCandidateAsync(stored.proposalId)
-              .catch(() => null);
+            const inspected = await inspectProposalVersionInGit(loaded.notebook, version);
+            await assertVisible(viewOf(dataRoot, loaded, context), inspected.comparison);
+            const expectedInputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
             if (
-              !retained ||
-              retained.revision !== stored.candidateRevision ||
-              retained.parentRevision !== stored.baseRevision ||
-              retained.metadata.changeRequest.requestId !== requestId ||
-              !isDeepStrictEqual(retained.metadata.producer, actor) ||
-              !isDeepStrictEqual(retained.metadata.authority, { kind: 'proposal', proposalId })
+              inspected.metadata.changeRequest.requestId !== requestId ||
+              !isDeepStrictEqual(inspected.metadata.producer, actor) ||
+              !isDeepStrictEqual(inspected.metadata.authority, { kind: 'proposal', proposalId })
             ) {
               throw new NotebookError('recovery_required');
             }
-            const expectedInputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
-            if (retained.metadata.changeRequest.inputDigest !== expectedInputDigest) {
+            if (inspected.metadata.changeRequest.inputDigest !== expectedInputDigest) {
               throw new IdempotencyKeyConflictError();
             }
-            const candidateFiles = await loaded.notebook.readContentAsync(stored.candidateRevision);
             const pagePath =
-              'knowledgePageId' in stored.target ? `${stored.target.knowledgePageId}.md` : null;
+              'knowledgePageId' in inspected.target
+                ? `${inspected.target.knowledgePageId}.md`
+                : null;
+            const candidateFiles = pagePath
+              ? await loaded.notebook.readContentAsync(version.proposedRevision, [pagePath])
+              : {};
             const pageBytes = pagePath ? candidateFiles[pagePath] : undefined;
-            if (
-              !pagePath ||
-              pageBytes === undefined ||
-              pageDigest(pageBytes) !== stored.contentDigest
-            )
+            if (!pagePath || pageBytes === undefined) {
               throw new NotebookError('recovery_required');
+            }
             return KnowledgeManagerDraftProposalResponseSchema.parse({
-              operationId: `kmop_${randomUUID()}`,
+              operationId: draftOperationId(version.versionNumber),
               operation: 'draft-proposal',
               workspaceId,
               caller: managerCallerKind(context),
               proposal: {
-                id: stored.proposalId,
+                id: version.proposalId,
+                versionNumber: version.versionNumber,
                 workspaceId,
                 operation: 'notebook-change',
                 ownerScope,
-                baseRevision: stored.baseRevision,
-                candidateRevision: stored.candidateRevision,
+                baseRevision: version.baseRevision,
+                candidateRevision: version.proposedRevision,
                 knowledgePageId:
-                  'knowledgePageId' in stored.target ? stored.target.knowledgePageId : undefined,
+                  'knowledgePageId' in inspected.target
+                    ? inspected.target.knowledgePageId
+                    : undefined,
                 canonicalPageBytes: pageBytes,
-                contentDigest: stored.contentDigest,
-                sourceReferences: [...meta.sourceReferences],
-                rationale: meta.rationale,
-                confidence: meta.confidence,
-                producer: meta.producer,
+                contentDigest: pageDigest(pageBytes),
+                sourceReferences: [...inspected.metadata.sourceReferences],
+                rationale: inspected.metadata.summary,
+                ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
+                producer: version.actor,
                 status: 'pending',
-                createdAt: meta.createdAt,
+                createdAt: version.createdAt,
               },
               validation: {
                 conformance: 'scope-schema-valid',
-                generatedFromCompletedWorkHistory: meta.sourceReferences.some(
-                  (ref) =>
-                    ref.startsWith('turn:') ||
-                    ref.startsWith('item:') ||
-                    ref.startsWith('context-package:')
+                generatedFromCompletedWorkHistory: await hasCompletedWorkerDeliveryProofAsync(
+                  dataRoot,
+                  workspaceId,
+                  context.caller,
+                  inspected.metadata.sourceReferences,
+                  context.signal
                 ),
               },
             });
           }
 
-          const readRes = await readHeadOffMain(dataRoot, workspaceId, context.caller, {
-            target: writeTarget,
-            signal: context.signal,
-          });
-          if (!readRes.head || readRes.head.notebookCommit !== input.baseRevision) {
-            throw new NotebookError('conflict', readRes.head?.notebookCommit);
+          if (readRes.head.notebookCommit !== input.baseRevision) {
+            throw new NotebookError('conflict', readRes.head.notebookCommit);
           }
 
-          const loaded = await loadNotebookForHead(workspaceRoot, readRes.head, context.signal);
+          const loaded = await loadNotebookForHead(
+            workspaceId,
+            workspaceRoot,
+            readRes.head,
+            context.signal
+          );
           const baseFiles = await loaded.notebook.readContentAsync(input.baseRevision);
           const rawSources = await loaded.notebook.readSourcePointersAsync(input.baseRevision);
           const allPointers = await decodeWorkspaceSourcePointers(
@@ -2199,6 +2726,13 @@ export function createKnowledgeOperationImplementations(dependencies: {
             'accepted',
             { actor, at: createdAt, previousContent: baseFiles[pagePath] ?? null }
           );
+          if (attributedPageBytes === baseFiles[pagePath]) {
+            throw new OperationError(
+              'invalid_request',
+              'A Knowledge Proposal must change its page; the submitted page matches the base revision.',
+              400
+            );
+          }
           const attributedContentDigest = pageDigest(attributedPageBytes);
           const candidateFiles: Record<string, string> = {
             ...baseFiles,
@@ -2218,6 +2752,19 @@ export function createKnowledgeOperationImplementations(dependencies: {
               ...extractPageSourceRefs(pagePath, attributedPageBytes),
             ]),
           ];
+          const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+          if (suppressions.records.length > 0) {
+            const blockedIds = findProposalSuppressedPageIds({
+              suppressions,
+              pageScopeId,
+              changedPaths: [pagePath],
+              afterFiles: { [pagePath]: attributedPageBytes },
+              sourceReferences: pageSourceRefs,
+            });
+            if (blockedIds.length > 0) {
+              throw suppressedPageConflictError(blockedIds);
+            }
+          }
           const refCheck = await resolveReferenceChecks({
             ownerScope,
             pageScopeId,
@@ -2243,6 +2790,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               scopeSchemaText: loaded.scopeSchemaText,
               registeredSources: readableSourceDigests,
               resolvedReferences: refCheck.resolvedReferences,
+              suppressedPageIds: [...suppressions.suppressedPageIds],
             },
             context.signal
           );
@@ -2276,26 +2824,42 @@ export function createKnowledgeOperationImplementations(dependencies: {
               externallyInfluenced,
             },
           });
-          try {
-            await loaded.notebook.retainCandidateAsync({ proposalId, candidateRevision });
-          } catch (error) {
-            const retained = await loaded.notebook
-              .retainedCandidateAsync(proposalId)
-              .catch(() => null);
-            if (
-              !retained ||
-              retained.revision !== candidateRevision ||
-              retained.parentRevision !== input.baseRevision
-            ) {
-              throw new NotebookError('recovery_required', undefined, undefined, undefined, {
-                cause: error,
-              });
-            }
-          }
           await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), context.signal);
+
+          const committed = await getCoreStorageClient(dataRoot).write(
+            writeTarget,
+            workspaceNotebookStorageOperations.ops.draftProposal,
+            {
+              workspaceId,
+              caller: context.caller,
+              requestId,
+              actor,
+              ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+              proposalId,
+              versionNumber,
+              knowledgeBaseId: loaded.head.knowledgeBaseId,
+              baseRevision: input.baseRevision,
+              proposedRevision: candidateRevision,
+              kind: 'edit',
+              requireHeadMatchesBase: true,
+              semanticInput,
+              summary: 'Knowledge Proposal drafted for human review.',
+            },
+            { signal: context.signal }
+          );
+          if (!committed.replayed) {
+            await loaded.notebook
+              .syncProposalRefAsync({
+                proposalId,
+                versionNumber: committed.value.version.versionNumber,
+                proposedRevision: candidateRevision,
+              })
+              .catch(() => undefined);
+          }
 
           const proposalRecord: KnowledgeProposalRecord = {
             id: proposalId,
+            versionNumber: committed.value.version.versionNumber,
             workspaceId,
             operation: 'notebook-change',
             ownerScope,
@@ -2308,66 +2872,23 @@ export function createKnowledgeOperationImplementations(dependencies: {
             rationale: input.rationale,
             confidence: input.confidence,
             producer: actor,
-            createdAt,
+            createdAt: committed.value.version.createdAt,
           };
-          const documentText = serializeKnowledgeProposalRecord(proposalRecord);
-          const documentContent = await writeImmutableContentFileAsync(
-            workspaceRoot,
-            loaded.head.knowledgeBaseId,
-            workspaceId,
-            Buffer.from(documentText, 'utf8'),
-            'text/markdown',
-            context.signal
-          );
-          const controlProposal: ControlKnowledgeProposal = {
-            workspaceId,
-            knowledgeBaseId: loaded.head.knowledgeBaseId,
-            proposalId,
-            baseRevision: input.baseRevision,
-            candidateRevision,
-            contentDigest: attributedContentDigest,
-            documentContent,
-            target: { knowledgePageId: input.knowledgePageId },
-          };
-          const audits = [
-            prepareAuditEvent({
-              workspaceId,
-              requestId,
-              actor,
-              ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-              category: 'knowledge',
-              action: 'knowledge.proposal.draft',
-              outcome: 'succeeded',
-              resource: `knowledge-proposal:${proposalId}`,
-              summary: 'Knowledge Proposal drafted for human review.',
-            }),
-          ];
-
-          await getCoreStorageClient(dataRoot).write(
-            writeTarget,
-            knowledgeStorageOperations.ops.proposalDraftCommit,
-            {
-              workspaceId,
-              caller: context.caller,
-              requestId,
-              actor,
-              proposalId,
-              proposal: controlProposal,
-              semanticInput,
-              audits,
-            },
-            { signal: context.signal }
-          );
-
           return KnowledgeManagerDraftProposalResponseSchema.parse({
-            operationId: `kmop_${randomUUID()}`,
+            operationId: draftOperationId(committed.value.version.versionNumber),
             operation: 'draft-proposal',
             workspaceId,
             caller: managerCallerKind(context),
             proposal: { ...proposalRecord, status: 'pending' },
             validation: {
               conformance: 'scope-schema-valid',
-              generatedFromCompletedWorkHistory: refCheck.hasWorkHistoryRefs,
+              generatedFromCompletedWorkHistory: await hasCompletedWorkerDeliveryProofAsync(
+                dataRoot,
+                workspaceId,
+                context.caller,
+                input.sourceReferences,
+                context.signal
+              ),
             },
           });
         });
@@ -2392,31 +2913,83 @@ export function createKnowledgeOperationImplementations(dependencies: {
         // Nothing else tells of the Proposal before this check, also not that its base is old.
         const opened = await openProposal(dataRoot, input, context, target);
         if (!opened) throw pageUnavailable();
-        const { comparison, loaded, proposal, reviews } = opened;
-        const isAccepted = reviews.at(-1)?.decision === 'accepted';
-        if (!isAccepted && loaded.head.notebookCommit !== proposal.baseRevision) {
-          throw new OperationError(
-            'conflict',
-            'Saved Proposal base is stale. Create a new Proposal.',
-            409
-          );
-        }
-        const [before, after] = await Promise.all([
-          loaded.notebook.readContentAsync(proposal.baseRevision),
-          loaded.notebook.readContentAsync(proposal.candidateRevision),
+        const { inspected, loaded, proposal, suppressions } = opened;
+        const view = viewOf(dataRoot, loaded, context);
+        const [rawBefore, rawAfter] = await Promise.all([
+          loaded.notebook.readContentAsync(inspected.version.baseRevision),
+          loaded.notebook.readContentAsync(inspected.version.proposedRevision),
         ]);
-        const { paths } = comparison;
+        if (
+          findProposalSuppressedPageIds({
+            suppressions,
+            pageScopeId: pageScopeOf(
+              { kind: 'workspace', workspaceId: input.workspaceId },
+              loaded.head.knowledgeBaseId
+            ),
+            changedPaths: inspected.changedPaths,
+            afterFiles: rawAfter,
+            sourceReferences: inspected.metadata.sourceReferences,
+          }).length > 0
+        ) {
+          throw pageUnavailable();
+        }
+        const previousVersionRow =
+          inspected.version.versionNumber > 1
+            ? proposal.versions.find(
+                (entry) => entry.versionNumber === inspected.version.versionNumber - 1
+              )
+            : undefined;
+        const [before, after, previousBaseFiles] = await Promise.all([
+          filterVisibleProposalRevisionFilesAsync({
+            revision: inspected.version.baseRevision,
+            files: rawBefore,
+            suppressions,
+            view,
+          }),
+          filterVisibleProposalRevisionFilesAsync({
+            revision: inspected.version.proposedRevision,
+            files: rawAfter,
+            suppressions,
+            view,
+          }),
+          previousVersionRow
+            ? loaded.notebook.readContentAsync(previousVersionRow.baseRevision).then((files) =>
+                filterVisibleProposalRevisionFilesAsync({
+                  revision: previousVersionRow.baseRevision,
+                  files,
+                  suppressions,
+                  view,
+                })
+              )
+            : Promise.resolve(undefined),
+        ]);
         const tuple = {
           proposalId: proposal.proposalId,
-          proposalDigest: proposal.documentContent.reference.contentDigest,
-          baseRevision: proposal.baseRevision,
-          candidateRevision: proposal.candidateRevision,
-          paths,
+          versionNumber: inspected.version.versionNumber,
+          kind: proposal.kind,
+          baseRevision: inspected.version.baseRevision,
+          candidateRevision: inspected.version.proposedRevision,
+          ...(previousVersionRow
+            ? {
+                previousVersion: {
+                  versionNumber: previousVersionRow.versionNumber,
+                  baseRevision: previousVersionRow.baseRevision,
+                  candidateRevision: previousVersionRow.proposedRevision,
+                },
+              }
+            : {}),
+          paths: [...inspected.changedPaths],
         };
-        return projectKnowledgeProposalPreview(tuple, before, after, {
-          path: input.path,
-          offset: input.offset,
-        });
+        return projectKnowledgeProposalPreview(
+          tuple,
+          before,
+          after,
+          {
+            path: input.path,
+            offset: input.offset,
+          },
+          previousBaseFiles
+        );
       } catch (error) {
         mapKnowledgeError(error);
       }
@@ -2424,23 +2997,12 @@ export function createKnowledgeOperationImplementations(dependencies: {
 
     'knowledge.proposal.decide': async (input, context) => {
       try {
-        const actor = context.actorRef;
-        if (actor.kind !== 'user') {
-          throw new OperationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            'Knowledge Proposal decision requires human authority.',
-            WORKSPACE_ACCESS_DENIED.status
-          );
-        }
+        const actor = decidingHumanActor(context);
         const { workspaceId, proposalId, requestId } = input;
-        const ownerScope = { kind: 'workspace' as const, workspaceId };
-        const reviewId = deriveKnowledgeReviewId(workspaceId, proposalId, requestId);
         const semanticInput: Record<string, unknown> = {
           workspaceId,
           proposalId,
           decision: input.decision,
-          proposalDigest: input.proposalDigest,
-          baseRevision: input.baseRevision,
           candidateRevision: input.candidateRevision,
         };
 
@@ -2452,61 +3014,75 @@ export function createKnowledgeOperationImplementations(dependencies: {
           // A repeat shows the stored decision, so it asks for the same right as a new one.
           const opened = await openProposal(dataRoot, input, context, writeTarget);
           if (!opened) throw unknownProposal();
-          const { comparison, loaded, proposal, reviews, view } = opened;
+          const { loaded, proposal, view, suppressions } = opened;
+          const matchedVersion = proposal.versions.find(
+            (entry) => entry.proposedRevision === input.candidateRevision
+          );
+          const inspectedVersion = matchedVersion ?? proposal.latestVersion;
+          const targetInspected = await inspectProposalVersionWithDigestInGit(
+            loaded.notebook,
+            inspectedVersion
+          );
+
+          const baseCommand = {
+            workspaceId,
+            caller: context.caller,
+            requestId,
+            actor,
+            ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+            proposalId,
+            versionNumber: inspectedVersion.versionNumber,
+            baseRevision: inspectedVersion.baseRevision,
+            proposedRevision: input.candidateRevision,
+            decision: input.decision,
+            semanticInput,
+          };
           const replay = await getCoreStorageClient(dataRoot).findReplay(
             writeTarget,
-            knowledgeStorageOperations.ops.proposalReviewCommit,
-            {
-              workspaceId,
-              caller: context.caller,
-              requestId,
-              actor,
-              proposalId,
-              reviewId,
-              semanticInput,
-            },
+            workspaceNotebookStorageOperations.ops.decideProposal,
+            baseCommand,
             { signal: context.signal }
           );
           if (replay) {
-            if (replay.value.review.decision === 'accepted') {
-              const storedProposal = replay.value.proposalState.proposal;
-              await loaded.notebook
-                .syncPublishedRefAsync(replay.value.head.notebookCommit)
-                .catch(() => undefined);
-              await verifyPublishedGitRevisionAsync(
-                loaded.notebook,
-                storedProposal.candidateRevision,
-                {
-                  proposalId,
-                  baseRevision: storedProposal.baseRevision,
-                  producer: replay.value.admittedProducer,
-                  sourceReferences: replay.value.admittedSourceReferences,
-                }
-              );
-              if ('knowledgePageId' in storedProposal.target) {
-                const publishedFiles = await loaded.notebook.readContentAsync(
-                  storedProposal.candidateRevision
+            const { decision } = replay.value;
+            let targetAbsentAtDecision: boolean | null = null;
+            if (decision.decision === 'accepted' && decision.publishedRevision) {
+              const wasRebased = decision.publishedRevision !== inspectedVersion.proposedRevision;
+              await verifyPublishedGitRevisionAsync(loaded.notebook, decision.publishedRevision, {
+                proposalId,
+                ...(wasRebased
+                  ? { decidedRevision: inspectedVersion.proposedRevision }
+                  : { baseRevision: inspectedVersion.baseRevision }),
+                producer: replay.value.admittedProducer,
+                sourceReferences: replay.value.sourceReferences,
+              });
+              if ('knowledgePageId' in targetInspected.target) {
+                const baseFiles = await loaded.notebook.readContentAsync(
+                  inspectedVersion.baseRevision
                 );
-                const pageBytes = publishedFiles[`${storedProposal.target.knowledgePageId}.md`];
-                if (
-                  pageBytes === undefined ||
-                  pageDigest(pageBytes) !== storedProposal.contentDigest
-                ) {
-                  throw new NotebookError('recovery_required');
-                }
+                targetAbsentAtDecision = !Object.hasOwn(
+                  baseFiles,
+                  `${targetInspected.target.knowledgePageId}.md`
+                );
               }
             }
+            const review = projectWorkspaceReview(
+              workspaceId,
+              targetInspected,
+              decision,
+              targetAbsentAtDecision
+            );
             return SubmitKnowledgeProposalDecisionResponseSchema.parse({
-              review: replay.value.review,
-              application: projectProposalApplication(
-                replay.value.proposalState.proposal,
-                replay.value.review
-              ),
+              review,
+              application: projectProposalApplication(targetInspected, decision),
             });
           }
 
-          const latest = reviews.at(-1);
-          if (latest && (latest.decision === 'accepted' || latest.decision === 'rejected')) {
+          if (
+            proposal.status === 'accepted' ||
+            proposal.status === 'rejected' ||
+            proposal.status === 'reversed'
+          ) {
             throw new OperationError(
               'conflict',
               'Knowledge Proposal has already been decided.',
@@ -2514,137 +3090,218 @@ export function createKnowledgeOperationImplementations(dependencies: {
             );
           }
           if (
-            proposal.documentContent.reference.contentDigest !== input.proposalDigest ||
-            proposal.baseRevision !== input.baseRevision ||
-            proposal.candidateRevision !== input.candidateRevision
+            !matchedVersion ||
+            matchedVersion.versionNumber !== proposal.latestVersion.versionNumber
           ) {
             throw new OperationError(
               'conflict',
-              'Proposal decision parameters do not match the stored Proposal.',
+              'Proposal decision parameters do not match the latest stored Proposal version.',
               409
             );
           }
 
-          const retained = await loaded.notebook.retainedCandidateAsync(proposalId);
-          if (
-            retained.revision !== proposal.candidateRevision ||
-            retained.parentRevision !== proposal.baseRevision
-          ) {
-            throw new NotebookError('conflict');
-          }
-
           let targetAbsentAtDecision: boolean | null = null;
-          let expectedHead: ControlKnowledgeHead | undefined;
-          let nextHead: ControlKnowledgeHead | undefined;
-          let acceptedEvidence: KnowledgeNotebookAdmission | undefined;
-          const audits = [];
-
-          if (input.decision === 'accepted') {
-            if (loaded.head.notebookCommit !== proposal.baseRevision) {
-              throw new NotebookError('conflict', loaded.head.notebookCommit);
-            }
-            await assertPublishable(view, comparison);
-            await loaded.notebook.verifyCandidateForPublishAsync({
-              baseRevision: proposal.baseRevision,
-              candidateRevision: proposal.candidateRevision,
+          let expectedHeadRevision = targetInspected.version.baseRevision;
+          let publishedRevision = targetInspected.version.proposedRevision;
+          let decidedRevision: string | undefined;
+          if (input.decision !== 'rejected' && suppressions.records.length > 0) {
+            const candidatePaths = targetInspected.changedPaths.filter(
+              (path) => !path.startsWith('@sources/')
+            );
+            const afterFiles =
+              candidatePaths.length > 0
+                ? await readExistingContentAsync(
+                    loaded.notebook,
+                    targetInspected.version.proposedRevision,
+                    candidatePaths
+                  )
+                : {};
+            const blockedIds = findProposalSuppressedPageIds({
+              suppressions,
+              pageScopeId: pageScopeOf(
+                { kind: 'workspace', workspaceId },
+                loaded.head.knowledgeBaseId
+              ),
+              changedPaths: targetInspected.changedPaths,
+              afterFiles,
+              sourceReferences: targetInspected.metadata.sourceReferences,
             });
-            if ('knowledgePageId' in proposal.target) {
-              const baseFiles = await loaded.notebook.readContentAsync(proposal.baseRevision);
+            if (blockedIds.length > 0) {
+              throw suppressedPageConflictError(blockedIds);
+            }
+          }
+          if (input.decision === 'accepted') {
+            const headCommit = loaded.head.notebookCommit;
+            const versionBase = targetInspected.version.baseRevision;
+            const versionCandidate = targetInspected.version.proposedRevision;
+            const [seenFiles, candidateFiles] = await Promise.all([
+              loaded.notebook.readContentAsync(versionBase),
+              loaded.notebook.readContentAsync(versionCandidate),
+            ]);
+            if ('knowledgePageId' in targetInspected.target) {
               targetAbsentAtDecision = !Object.hasOwn(
-                baseFiles,
-                `${proposal.target.knowledgePageId}.md`
+                seenFiles,
+                `${targetInspected.target.knowledgePageId}.md`
               );
             }
-            expectedHead = loaded.head;
-            nextHead = { ...loaded.head, notebookCommit: proposal.candidateRevision };
-            const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
-            acceptedEvidence = {
-              ownerScope,
-              requestId,
-              inputDigest,
-              baseRevision: proposal.baseRevision,
-              candidateRevision: proposal.candidateRevision,
-              producer: retained.metadata.producer,
-              authority: { kind: 'proposal', proposalId },
-              sourceReferences: [...retained.metadata.sourceReferences],
-            };
-            audits.push(
-              prepareAuditEvent({
+            expectedHeadRevision = headCommit;
+            if (headCommit === versionBase) {
+              await assertPublishable(view, targetInspected.comparison);
+              await loaded.notebook.verifyCandidateForPublishAsync({
+                baseRevision: versionBase,
+                candidateRevision: versionCandidate,
+              });
+              publishedRevision = versionCandidate;
+            } else {
+              const headFiles = await loaded.notebook.readContentAsync(headCommit);
+              const { patch, files: rebasedFiles } = rebaseProposalChangesOntoHead({
+                seenFiles,
+                headFiles,
+                candidateFiles,
+                changedPaths: targetInspected.changedPaths,
+              });
+              await assertPublishable(view, {
+                before: headCommit,
+                after: versionCandidate,
+                edit: patch,
+                paths: [...targetInspected.changedPaths],
+                references: targetInspected.metadata.sourceReferences,
+              });
+              const rawSources = await loaded.notebook.readSourcePointersAsync(headCommit);
+              const allPointers = await decodeWorkspaceSourcePointers(
                 workspaceId,
-                requestId,
-                actor,
-                ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-                category: 'knowledge',
-                action: 'knowledge.notebook.admit',
-                outcome: 'succeeded',
-                resource: `knowledge-notebook:${proposal.candidateRevision}`,
-                notebookAdmission: acceptedEvidence,
-                summary: 'Reviewed Knowledge Proposal admitted for publication.',
-              })
-            );
+                loaded.head,
+                loaded.scopeSchemaText,
+                rawSources
+              );
+              const lineage = await checkSourcesLineageVisibility(
+                dataRoot,
+                workspaceId,
+                context.caller,
+                allPointers.values(),
+                context.signal
+              );
+              const readableSourceDigests = new Map<string, string>();
+              for (const [id, pointer] of allPointers) {
+                if (isSourceLineageReadable(pointer, lineage.threads, lineage.turns)) {
+                  readableSourceDigests.set(id, pointer.source.contentDigest);
+                }
+              }
+              const pageScopeId = pageScopeOf(
+                { kind: 'workspace', workspaceId },
+                loaded.head.knowledgeBaseId
+              );
+              const referencesByPage = new Map<string, readonly string[]>();
+              for (const path of targetInspected.changedPaths) {
+                if (path.startsWith('@sources/')) continue;
+                const text = rebasedFiles[path];
+                if (text !== undefined) {
+                  referencesByPage.set(
+                    path.slice(0, -'.md'.length),
+                    extractPageSourceRefs(path, text)
+                  );
+                }
+              }
+              const refCheck = await resolveReferenceChecks({
+                ownerScope: { kind: 'workspace', workspaceId },
+                pageScopeId,
+                filesForPins: rebasedFiles,
+                readableSources: readableSourceDigests,
+                referencesByPage,
+                readableWork: workReadableIn(dataRoot, workspaceId, context),
+              });
+              if (refCheck.invalidReferences.length > 0) {
+                throw headCheckFailedError(
+                  'Proposal cannot be published on the current notebook revision because a referenced source is no longer available.'
+                );
+              }
+              const validation = await validateNotebookOffMain(
+                {
+                  ownerScope: { kind: 'workspace', workspaceId },
+                  pageScopeId,
+                  baseFiles: headFiles,
+                  candidateFiles: rebasedFiles,
+                  scopeSchemaText: loaded.scopeSchemaText,
+                  registeredSources: readableSourceDigests,
+                  resolvedReferences: refCheck.resolvedReferences,
+                  suppressedPageIds: [...suppressions.suppressedPageIds],
+                },
+                context.signal
+              );
+              if (validation.errors.length > 0) {
+                const codes = [...new Set(validation.errors.map(({ code }) => code))];
+                throw headCheckFailedError(
+                  `Proposal cannot be published on the current notebook revision: ${codes.join(', ')}.`
+                );
+              }
+              const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
+                loaded.notebook,
+                headCommit,
+                { actorRef: targetInspected.version.actor },
+                [versionCandidate]
+              );
+              publishedRevision = await loaded.notebook.prepareAsync({
+                baseRevision: headCommit,
+                changes: patch,
+                metadata: {
+                  summary: targetInspected.metadata.summary,
+                  changeRequest: {
+                    requestId,
+                    inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
+                  },
+                  producer: targetInspected.version.actor,
+                  authority: { kind: 'proposal', proposalId },
+                  decidedRevision: versionCandidate,
+                  sourceReferences: [...targetInspected.metadata.sourceReferences],
+                  externallyInfluenced,
+                },
+              });
+              await loaded.notebook.verifyCandidateForPublishAsync({
+                baseRevision: headCommit,
+                candidateRevision: publishedRevision,
+              });
+              await fileWorkerSyncTree(
+                notebookRepoPath(workspaceRootPath(dataRoot, workspaceId)),
+                context.signal
+              );
+              decidedRevision = versionCandidate;
+            }
           }
-
-          const review: KnowledgeProposalReviewRecord = {
-            proposalId,
-            workspaceId,
-            ownerScope,
-            baseRevision: proposal.baseRevision,
-            candidateRevision: proposal.candidateRevision,
-            reviewId,
-            requestId,
-            decision: input.decision,
-            actor,
-            proposalDigest: input.proposalDigest,
-            ...('knowledgePageId' in proposal.target
-              ? { knowledgePageId: proposal.target.knowledgePageId }
-              : { changedPageIds: [...proposal.target.changedPageIds] }),
-            contentDigest: proposal.contentDigest,
-            targetAbsentAtDecision,
-            decidedAt: new Date().toISOString(),
-          };
-          audits.push(
-            prepareAuditEvent({
-              workspaceId,
-              requestId,
-              actor,
-              ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-              category: 'knowledge',
-              action: 'knowledge.proposal.decide',
-              outcome: 'succeeded',
-              resource: `knowledge-proposal:${proposalId}`,
-              ...(acceptedEvidence ? { notebookAdmission: acceptedEvidence } : {}),
-              summary: `Knowledge Proposal ${input.decision}.`,
-            })
-          );
 
           const committed = await getCoreStorageClient(dataRoot).write(
             writeTarget,
-            knowledgeStorageOperations.ops.proposalReviewCommit,
+            workspaceNotebookStorageOperations.ops.decideProposal,
             {
-              workspaceId,
-              caller: context.caller,
-              requestId,
-              actor,
-              proposalId,
-              reviewId,
-              review,
-              ...(expectedHead && nextHead ? { expectedHead, nextHead } : {}),
-              semanticInput,
-              audits,
+              ...baseCommand,
+              ...(input.decision === 'accepted'
+                ? {
+                    expectedHeadRevision,
+                    publishedRevision,
+                    ...(decidedRevision ? { decidedRevision } : {}),
+                    sourceReferences: [...targetInspected.metadata.sourceReferences],
+                  }
+                : {}),
             },
             { signal: context.signal }
           );
-          if (committed.value.review.decision === 'accepted') {
+          if (
+            !committed.replayed &&
+            committed.value.decision.decision === 'accepted' &&
+            committed.value.head
+          ) {
             await loaded.notebook
               .syncPublishedRefAsync(committed.value.head.notebookCommit)
               .catch(() => undefined);
           }
+          const review = projectWorkspaceReview(
+            workspaceId,
+            targetInspected,
+            committed.value.decision,
+            targetAbsentAtDecision
+          );
           return SubmitKnowledgeProposalDecisionResponseSchema.parse({
-            review: committed.value.review,
-            application: projectProposalApplication(
-              committed.value.proposalState.proposal,
-              committed.value.review
-            ),
+            review,
+            application: projectProposalApplication(targetInspected, committed.value.decision),
           });
         });
       } catch (error) {
@@ -2654,14 +3311,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
 
     'knowledge.proposal.reverse': async (input, context) => {
       try {
-        const actor = context.actorRef;
-        if (actor.kind !== 'user') {
-          throw new OperationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            'Knowledge Proposal reversal requires human authority.',
-            WORKSPACE_ACCESS_DENIED.status
-          );
-        }
+        const actor = decidingHumanActor(context);
         const { workspaceId, proposalId, requestId } = input;
         const ownerScope = { kind: 'workspace' as const, workspaceId };
         const semanticInput: Record<string, unknown> = {
@@ -2683,23 +3333,25 @@ export function createKnowledgeOperationImplementations(dependencies: {
           const pagePath = `${input.knowledgePageId}.md`;
           const opened = await openProposal(dataRoot, input, context, writeTarget);
           if (!opened) throw unknownProposal();
-          const { loaded, proposal, reviews } = opened;
+          const { loaded, proposal, suppressions } = opened;
+          const inspected = await inspectProposalVersionWithDigestInGit(
+            loaded.notebook,
+            proposal.latestVersion
+          );
           const replay = await getCoreStorageClient(dataRoot).findReplay(
             writeTarget,
-            knowledgeStorageOperations.ops.proposalReverseCommit,
+            workspaceNotebookStorageOperations.ops.reverseProposal,
             {
               workspaceId,
               caller: context.caller,
               requestId,
               actor,
+              proposalId,
               semanticInput,
             },
             { signal: context.signal }
           );
           if (replay) {
-            await loaded.notebook
-              .syncPublishedRefAsync(replay.value.head.notebookCommit)
-              .catch(() => undefined);
             await verifyPublishedGitRevisionAsync(loaded.notebook, replay.value.notebookRevision, {
               requestId,
               inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
@@ -2730,13 +3382,15 @@ export function createKnowledgeOperationImplementations(dependencies: {
             });
           }
 
-          const acceptedReview = reviews.find(
-            (entry) => entry.reviewId === input.reviewId && entry.decision === 'accepted'
+          const acceptedDecision = proposal.decisions.find(
+            (entry) => entry.decisionId === input.reviewId && entry.decision === 'accepted'
           );
           if (
-            !acceptedReview ||
-            !('knowledgePageId' in proposal.target) ||
-            proposal.target.knowledgePageId !== input.knowledgePageId
+            !acceptedDecision ||
+            proposal.status !== 'accepted' ||
+            !acceptedDecision.publishedRevision ||
+            !('knowledgePageId' in inspected.target) ||
+            inspected.target.knowledgePageId !== input.knowledgePageId
           ) {
             throw new OperationError(
               'conflict',
@@ -2745,33 +3399,48 @@ export function createKnowledgeOperationImplementations(dependencies: {
             );
           }
 
-          if (loaded.head.notebookCommit !== input.baseRevision) {
-            throw new NotebookError('conflict', loaded.head.notebookCommit);
-          }
-          await verifyPublishedGitRevisionAsync(loaded.notebook, proposal.candidateRevision, {
-            proposalId,
-            baseRevision: proposal.baseRevision,
-          });
-          const [currentFiles, acceptedFiles] = await Promise.all([
-            loaded.notebook.readContentAsync(input.baseRevision),
-            loaded.notebook.readContentAsync(proposal.candidateRevision),
-          ]);
+          const headCommit = loaded.head.notebookCommit;
+          const { seenFiles, headFiles } = await resolveEditBaseAsync(
+            loaded.notebook,
+            input.baseRevision,
+            headCommit
+          );
+          assertTouchedPathsUnchanged(seenFiles, headFiles, [pagePath]);
+          const acceptedWasRebased =
+            acceptedDecision.publishedRevision !== inspected.version.proposedRevision;
+          await verifyPublishedGitRevisionAsync(
+            loaded.notebook,
+            acceptedDecision.publishedRevision,
+            {
+              proposalId,
+              ...(acceptedWasRebased
+                ? { decidedRevision: inspected.version.proposedRevision }
+                : { baseRevision: inspected.version.baseRevision }),
+            }
+          );
+          const acceptedFiles = await loaded.notebook.readContentAsync(
+            acceptedDecision.publishedRevision
+          );
           const acceptedBytes = acceptedFiles[pagePath];
           if (acceptedBytes === undefined) {
             throw new NotebookError('recovery_required');
           }
-          const currentBytes = currentFiles[pagePath];
+          const currentBytes = headFiles[pagePath];
           if (
             currentBytes === undefined ||
             currentBytes !== acceptedBytes ||
-            pageDigest(currentBytes) !== acceptedReview.contentDigest ||
-            pageDigest(currentBytes) !== proposal.contentDigest ||
+            pageDigest(currentBytes) !== inspected.contentDigest ||
             pageDigest(currentBytes) !== input.expectedContentDigest
           ) {
-            throw new NotebookError('conflict', loaded.head.notebookCommit);
+            throw new NotebookError('conflict', headCommit);
           }
-          const preProposalFiles = await loaded.notebook.readContentAsync(proposal.baseRevision);
+          const preProposalFiles = await loaded.notebook.readContentAsync(
+            inspected.version.baseRevision
+          );
           const preProposalBytes = preProposalFiles[pagePath];
+          if (suppressions.blocksWrite(pagePath, preProposalBytes ?? null)) {
+            throw suppressedPageConflictError([input.knowledgePageId]);
+          }
           if (preProposalBytes === undefined && !input.confirmRemoval) {
             throw new OperationError(
               'invalid_request',
@@ -2792,16 +3461,16 @@ export function createKnowledgeOperationImplementations(dependencies: {
           const { reviewRequiredPageIds } = directly(workspaceId);
           assertNoReviewRequired(reviewRequiredPageIds(), [pagePath]);
           await assertPublishable(viewOf(dataRoot, loaded, context), {
-            before: input.baseRevision,
-            after: input.baseRevision,
+            before: headCommit,
+            after: headCommit,
             edit: { [pagePath]: normalizedAfter },
             paths: [pagePath],
           });
-          const candidateFiles: Record<string, string> = { ...currentFiles };
+          const candidateFiles: Record<string, string> = { ...headFiles };
           if (normalizedAfter === null) delete candidateFiles[pagePath];
           else candidateFiles[pagePath] = normalizedAfter;
 
-          const rawSources = await loaded.notebook.readSourcePointersAsync(input.baseRevision);
+          const rawSources = await loaded.notebook.readSourcePointersAsync(headCommit);
           const allPointers = await decodeWorkspaceSourcePointers(
             workspaceId,
             loaded.head,
@@ -2842,11 +3511,12 @@ export function createKnowledgeOperationImplementations(dependencies: {
             {
               ownerScope,
               pageScopeId,
-              baseFiles: currentFiles,
+              baseFiles: headFiles,
               candidateFiles,
               scopeSchemaText: loaded.scopeSchemaText,
               registeredSources: readableSourceDigests,
               resolvedReferences: refCheck.resolvedReferences,
+              suppressedPageIds: [...suppressions.suppressedPageIds],
             },
             context.signal
           );
@@ -2865,12 +3535,12 @@ export function createKnowledgeOperationImplementations(dependencies: {
           };
           const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
             loaded.notebook,
-            input.baseRevision,
+            headCommit,
             context,
-            [proposal.candidateRevision, proposal.baseRevision]
+            [acceptedDecision.publishedRevision, inspected.version.baseRevision]
           );
           const candidateRevision = await loaded.notebook.prepareAsync({
-            baseRevision: input.baseRevision,
+            baseRevision: headCommit,
             changes: { [pagePath]: normalizedAfter },
             metadata: {
               summary: `Reverse Knowledge Proposal ${proposalId}`,
@@ -2882,60 +3552,34 @@ export function createKnowledgeOperationImplementations(dependencies: {
             },
           });
           await loaded.notebook.verifyCandidateForPublishAsync({
-            baseRevision: input.baseRevision,
+            baseRevision: headCommit,
             candidateRevision,
           });
           await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), context.signal);
 
-          const nextHead: ControlKnowledgeHead = {
-            ...loaded.head,
-            notebookCommit: candidateRevision,
-          };
-          const evidence: KnowledgeNotebookAdmission = {
-            ownerScope,
-            requestId,
-            inputDigest,
-            baseRevision: input.baseRevision,
-            candidateRevision,
-            producer: actor,
-            authority,
-            sourceReferences: [...validation.sourceReferences],
-          };
-          const audits = ['knowledge.notebook.admit', 'knowledge.proposal.reverse'].map((action) =>
-            prepareAuditEvent({
-              workspaceId,
-              requestId,
-              actor,
-              ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-              category: 'knowledge',
-              action,
-              outcome: 'succeeded',
-              resource: `knowledge-notebook:${candidateRevision}`,
-              notebookAdmission: evidence,
-              summary: `Reversed Knowledge Proposal ${proposalId}.`,
-            })
-          );
-
           assertNoReviewRequired(reviewRequiredPageIds(), [pagePath]);
           const committed = await getCoreStorageClient(dataRoot).write(
             writeTarget,
-            knowledgeStorageOperations.ops.proposalReverseCommit,
+            workspaceNotebookStorageOperations.ops.reverseProposal,
             {
               workspaceId,
               caller: context.caller,
               requestId,
               actor,
-              committedRevision: candidateRevision,
-              expectedHead: loaded.head,
-              nextHead,
+              ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+              proposalId,
+              expectedHeadRevision: headCommit,
+              publishedRevision: candidateRevision,
+              sourceReferences: [...validation.sourceReferences],
               semanticInput,
-              audits,
             },
             { signal: context.signal }
           );
-          await loaded.notebook
-            .syncPublishedRefAsync(committed.value.head.notebookCommit)
-            .catch(() => undefined);
+          if (!committed.replayed) {
+            await loaded.notebook
+              .syncPublishedRefAsync(committed.value.head.notebookCommit)
+              .catch(() => undefined);
+          }
 
           return ReverseKnowledgeProposalResponseSchema.parse({
             proposalId,
@@ -2967,41 +3611,53 @@ async function openProposal(
   { proposalId, workspaceId }: { readonly proposalId: string; readonly workspaceId: string },
   context: AdmittedOperationContext,
   target: StorageDbTarget<'workspace'>
-) {
+): Promise<{
+  readonly proposal: NotebookProposalState;
+  readonly inspected: InspectedProposalVersion;
+  readonly loaded: LoadedWorkspaceNotebook;
+  readonly view: NotebookView;
+  readonly suppressions: ReturnType<typeof indexActiveSuppressions>;
+} | null> {
   const { caller, signal } = context;
-  const { proposalState, head } = await getCoreStorageClient(dataRoot).read(
+  const { proposal, head, suppressions } = await getCoreStorageClient(dataRoot).read(
     target,
-    knowledgeStorageOperations.ops.proposalReadRow,
+    workspaceNotebookStorageOperations.ops.read,
     { workspaceId, proposalId, caller },
     { signal }
   );
-  if (!proposalState || !head) return null;
-  const { proposal, reviews } = proposalState;
+  if (!proposal || !head) return null;
   const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
-  const loaded = await loadNotebookForHead(workspaceRoot, head, signal);
-  const [document] = await readProposalDocuments(workspaceRoot, [proposal], signal);
-  const { comparison } = document!;
+  const loaded = await loadNotebookForHead(workspaceId, workspaceRoot, head, signal);
+  const inspected = await inspectProposalVersionInGit(loaded.notebook, proposal.latestVersion);
   const view = viewOf(dataRoot, loaded, context);
-  const [seen] = await compareForReader(view, [comparison]);
-  return seen?.isVisible ? { proposal, reviews, loaded, view, comparison } : null;
+  const [seen] = await compareForReader(view, [inspected.comparison]);
+  return seen?.isVisible
+    ? {
+        proposal,
+        inspected,
+        loaded,
+        view,
+        suppressions: indexActiveSuppressions('workspace', suppressions),
+      }
+    : null;
 }
 
 const unknownProposal = () => new OperationError('not_found', 'Knowledge Proposal not found.', 404);
 
-/** Reads what each stored Proposal says of itself, and what decides who may see it. */
-export function readProposalDocuments(
-  workspaceRoot: string,
-  proposals: readonly ControlKnowledgeProposal[],
+async function callerAdministersWorkspace(
+  dataRoot: string,
+  workspaceId: string,
+  caller: StorageCaller,
   signal?: AbortSignal
-) {
-  return Promise.all(
-    proposals.map(async (proposal) => {
-      const metadata = parseKnowledgeProposalDocumentMetadata(
-        await readVerifiedContentFileAsync(workspaceRoot, proposal.documentContent, signal)
-      );
-      return { metadata, comparison: comparisonOfProposal(proposal, metadata) };
-    })
+): Promise<boolean> {
+  if (caller.kind === 'core' || caller.isDeploymentAdministrator) return true;
+  const selection = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceTargetOperations.ops.selection,
+    { workspaceId },
+    { signal }
   );
+  return selection?.ownerUserId === caller.userId;
 }
 
 /** Projects pending/deferred Knowledge Proposals into the unified Human Attention Action Center. */
@@ -3016,65 +3672,289 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
       });
       const listed = await getCoreStorageClient(dataRoot).read(
         target,
-        knowledgeStorageOperations.ops.proposalListRows,
-        { workspaceId, caller: context.caller },
+        workspaceNotebookStorageOperations.ops.read,
+        { workspaceId, caller: context.caller, includeProposals: true },
         { signal: context.signal }
       );
-      if (!listed.head || listed.proposals.length === 0) return [];
-      const open = listed.proposals.filter(({ reviews }) => {
-        const decision = reviews.at(-1)?.decision;
-        return decision !== 'accepted' && decision !== 'rejected';
-      });
-      if (open.length === 0) return [];
+      if (!listed.head) return [];
+      const hasOpen = listed.proposals.some(
+        ({ status }) => status === 'pending' || status === 'deferred'
+      );
+      if (!hasOpen && listed.damagedProposalIds.length === 0) return [];
       const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
-      const loaded = await loadNotebookForHead(workspaceRoot, listed.head, context.signal);
-      const documents = await readProposalDocuments(
+      const loaded = await loadNotebookForHead(
+        workspaceId,
         workspaceRoot,
-        open.map(({ proposal }) => proposal),
+        listed.head,
         context.signal
       );
-      const compared = await compareForReader(
-        viewOf(dataRoot, loaded, context),
-        documents.map(({ comparison }) => comparison)
-      );
-      const rows: HumanAttentionRow[] = [];
-      for (const [index, entry] of open.entries()) {
-        if (!compared[index]?.isVisible) continue;
-        const latest = entry.reviews.at(-1);
-        const { proposal } = entry;
-        const { rationale, createdAt } = documents[index]!.metadata;
-        const targetLabel =
-          'knowledgePageId' in proposal.target
-            ? proposal.target.knowledgePageId
-            : `${proposal.target.changedPageIds.length} pages`;
-        const status = latest?.decision === 'deferred' ? 'deferred' : 'pending';
-        rows.push({
-          id: `knowledge-proposal:${proposal.proposalId}`,
-          kind: 'knowledge_review',
-          workspaceId,
-          title: `Knowledge review: ${targetLabel}`,
-          summary: rationale,
-          severity: 'needs_input',
-          createdAt,
-          source: {
-            type: 'knowledge',
-            knowledgeProposalId: proposal.proposalId,
-            proposalDigest: proposal.documentContent.reference.contentDigest,
-            baseRevision: proposal.baseRevision,
-            candidateRevision: proposal.candidateRevision,
-            workspaceId,
-            status,
-          },
-          actions: [
-            { kind: 'accept_knowledge', label: 'Accept' },
-            { kind: 'reject_knowledge', label: 'Reject' },
-            { kind: 'defer', label: 'Defer' },
-          ],
-        });
-      }
-      return rows;
+      const view = viewOf(dataRoot, loaded, context);
+      return await buildProposalAttentionRows({
+        ownerScope: { kind: 'workspace', workspaceId },
+        workspaceId,
+        idPrefix: 'knowledge-proposal',
+        label: 'Knowledge',
+        suppressionKind: 'workspace',
+        notebook: loaded.notebook,
+        knowledgeBaseId: loaded.head.knowledgeBaseId,
+        proposals: listed.proposals,
+        damagedProposalIds: listed.damagedProposalIds,
+        suppressions: listed.suppressions,
+        filterVisible: async (healthy) => {
+          const compared = await compareForReader(
+            view,
+            healthy.map(({ inspected }) => inspected.comparison)
+          );
+          return compared.map((entry) => entry.isVisible);
+        },
+        maySeeDamaged: () =>
+          callerAdministersWorkspace(dataRoot, workspaceId, context.caller, context.signal),
+      });
     } catch (error) {
       mapKnowledgeError(error);
     }
   };
+}
+
+/** Reads only the subset of requested paths that exist in a Git notebook revision. */
+async function readExistingContentAsync(
+  notebook: KnowledgeNotebook,
+  revision: string,
+  paths: readonly string[]
+): Promise<Readonly<Record<string, string>>> {
+  if (paths.length === 0) return {};
+  const entries = (await notebook.inspectRevisionAsync(revision)).entries;
+  const existing = paths.filter((path) => Object.hasOwn(entries, path));
+  return existing.length > 0 ? notebook.readContentAsync(revision, existing) : {};
+}
+
+/**
+ * Masks one Workspace Knowledge page (live or history-only) after `cascade_confirmation_required`
+ * confirmation, removing the page and stripping links from `index.md` and `log.md` in one commit.
+ */
+export async function maskWorkspaceNotebookPageAsync(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly requestId: string;
+    readonly pageId: string;
+    readonly baseRevision: string;
+    readonly reason: string;
+    readonly confirmationDigest?: string | undefined;
+  },
+  context: AdmittedOperationContext
+): Promise<{
+  readonly workspaceId: string;
+  readonly notebookRevision: string;
+  readonly suppression: NotebookSuppressionRecord;
+}> {
+  try {
+    const actor = decidingHumanActor(context);
+    const reason = assertValidMaskReason(input.reason);
+    const pagePath = `${input.pageId}.md`;
+    if (isNavigationFile(pagePath)) {
+      throw new OperationError('invalid_request', 'Navigation pages cannot be masked.', 400);
+    }
+    validateNotebookFiles({ [pagePath]: '' }, true);
+
+    const semanticInput = {
+      workspaceId: input.workspaceId,
+      pageId: input.pageId,
+      baseRevision: input.baseRevision,
+      reason,
+      confirmationDigest: input.confirmationDigest ?? null,
+    };
+
+    return await withWorkspaceKnowledgeWrite(dataRoot, input.workspaceId, async () => {
+      const target = await workspaceTarget(dataRoot, input.workspaceId, {
+        access: 'write',
+        signal: context.signal,
+      });
+      const readRes = await readHeadOffMain(dataRoot, input.workspaceId, context.caller, {
+        target,
+        signal: context.signal,
+      });
+      if (!readRes.head) {
+        throw new OperationError('not_found', 'Knowledge Notebook is not initialized.', 404);
+      }
+      const workspaceRoot = workspaceRootPath(dataRoot, input.workspaceId);
+      const loaded = await loadNotebookForHead(
+        input.workspaceId,
+        workspaceRoot,
+        readRes.head,
+        context.signal
+      );
+
+      const result = await suppressNotebookPageAsync({
+        scopeKind: 'workspace',
+        action: 'knowledge.notebook.mask',
+        pageId: input.pageId,
+        baseRevision: input.baseRevision,
+        requestId: input.requestId,
+        actor,
+        confirmationDigest: input.confirmationDigest,
+        reason,
+        semanticInput,
+        head: loaded.head,
+        notebook: loaded.notebook,
+        repoPath: notebookRepoPath(workspaceRoot),
+        pageScopeId: pageScopeOf(
+          { kind: 'workspace', workspaceId: input.workspaceId },
+          loaded.head.knowledgeBaseId
+        ),
+        activeSuppressions: readRes.suppressions,
+        commitSummary: 'Mask Workspace Knowledge page',
+        notFoundMessage: 'Knowledge page not found.',
+        alreadySuppressedMessage: 'Knowledge page is already masked.',
+        signal: context.signal,
+        findReplay: () =>
+          getCoreStorageClient(dataRoot).findReplay(
+            target,
+            workspaceNotebookStorageOperations.ops.suppressPages,
+            {
+              workspaceId: input.workspaceId,
+              caller: context.caller,
+              requestId: input.requestId,
+              actor,
+              reason,
+              semanticInput,
+            },
+            { signal: context.signal }
+          ),
+        extractSourceReferences: async (path, content, revision) => {
+          const rawRefs = extractPageSourceRefs(path, content);
+          if (rawRefs.length === 0) return [];
+          const rawSources = await loaded.notebook.readSourcePointersAsync(revision);
+          const pointers = await decodeWorkspaceSourcePointers(
+            input.workspaceId,
+            loaded.head,
+            loaded.scopeSchemaText,
+            rawSources
+          );
+          return expandSuppressionSourceRefs(rawRefs, pointers);
+        },
+        commit: ({ expectedHead, nextHead, responseId, pages }) =>
+          getCoreStorageClient(dataRoot).write(
+            target,
+            workspaceNotebookStorageOperations.ops.suppressPages,
+            {
+              workspaceId: input.workspaceId,
+              caller: context.caller,
+              requestId: input.requestId,
+              actor,
+              ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+              expectedHead,
+              nextHead,
+              responseId,
+              pages,
+              reason,
+              semanticInput,
+            },
+            { signal: context.signal }
+          ),
+        syncPublishedRef: (commit) => loaded.notebook.syncPublishedRefAsync(commit),
+      });
+
+      return {
+        workspaceId: input.workspaceId,
+        notebookRevision: result.notebookRevision,
+        suppression: result.suppression,
+      };
+    });
+  } catch (error) {
+    mapKnowledgeError(error);
+  }
+}
+
+/** Lifts one or more active Workspace Knowledge masks atomically without restoring page files. */
+export async function unmaskWorkspaceNotebookPagesAsync(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly requestId: string;
+    readonly pageIds: readonly string[];
+  },
+  context: AdmittedOperationContext
+): Promise<{
+  readonly workspaceId: string;
+  readonly lifted: readonly NotebookSuppressionRecord[];
+}> {
+  try {
+    const actor = decidingHumanActor(context);
+    const semanticInput = {
+      workspaceId: input.workspaceId,
+      pageIds: [...input.pageIds].sort(compareCodeUnits),
+    };
+    return await withWorkspaceKnowledgeWrite(dataRoot, input.workspaceId, async () => {
+      const target = await workspaceTarget(dataRoot, input.workspaceId, {
+        access: 'write',
+        signal: context.signal,
+      });
+      const committed = await getCoreStorageClient(dataRoot).write(
+        target,
+        workspaceNotebookStorageOperations.ops.liftSuppressions,
+        {
+          workspaceId: input.workspaceId,
+          caller: context.caller,
+          requestId: input.requestId,
+          actor,
+          ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+          pageIds: [...input.pageIds],
+          semanticInput,
+        },
+        { signal: context.signal }
+      );
+      return {
+        workspaceId: input.workspaceId,
+        lifted: committed.value.lifted,
+      };
+    });
+  } catch (error) {
+    mapKnowledgeError(error);
+  }
+}
+
+/** Lists active (or all) masks for a Workspace notebook without exposing page text. */
+export async function listWorkspaceNotebookMasksAsync(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly includeLifted?: boolean | undefined;
+    readonly limit?: number | undefined;
+    readonly cursor?: string | undefined;
+  },
+  context: AdmittedOperationContext
+): Promise<{
+  readonly workspaceId: string;
+  readonly masks: ReturnType<typeof paginateNotebookMasks>['masks'];
+  readonly nextCursor: string | null;
+}> {
+  try {
+    const target = await workspaceTarget(dataRoot, input.workspaceId, {
+      access: 'read',
+      signal: context.signal,
+    });
+    const includeLifted = input.includeLifted === true;
+    const res = await getCoreStorageClient(dataRoot).read(
+      target,
+      workspaceNotebookStorageOperations.ops.read,
+      {
+        workspaceId: input.workspaceId,
+        caller: context.caller,
+        includeAllSuppressions: includeLifted,
+      },
+      { signal: context.signal }
+    );
+    return {
+      workspaceId: input.workspaceId,
+      ...paginateNotebookMasks(res.suppressions, {
+        scopeKey: `workspace:${input.workspaceId}`,
+        includeLifted,
+        limit: input.limit,
+        cursor: input.cursor,
+      }),
+    };
+  } catch (error) {
+    mapKnowledgeError(error);
+  }
 }

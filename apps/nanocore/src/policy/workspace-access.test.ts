@@ -28,6 +28,7 @@ const EXPECTED_PRODUCT_OPERATION_ACCESS_RIGHTS = {
   'audit.read': 'ar:audit-read',
   'deployment.recover': 'ar:deployment-recover',
   'invitation.respond': 'ar:invitation-respond',
+  'knowledge.mask': 'ar:knowledge-mask',
   'knowledge.propose': 'ar:knowledge-propose',
   'knowledge.read': 'ar:knowledge-read',
   'knowledge.write': 'ar:knowledge-write',
@@ -79,6 +80,7 @@ describe('Workspace current-fact Policy projection', () => {
           'deployment.recover',
           'invitation.respond',
           'administration.configuration.apply',
+          'knowledge.mask',
           'vault.admin',
           'vault.delegate-refresh',
           'vault.withdraw',
@@ -101,6 +103,7 @@ describe('Workspace current-fact Policy projection', () => {
     'deployment.recover',
     'invitation.respond',
     'administration.configuration.apply',
+    'knowledge.mask',
     'vault.admin',
     'vault.delegate-refresh',
     'vault.withdraw',
@@ -463,6 +466,73 @@ describe('Workspace current-fact Policy projection', () => {
     ).toBe('allow');
   });
 
+  it('propagates knowledge.write prohibitions one-way to knowledge.mask for mask and unmask while leaving knowledge.write allowed when only knowledge.mask is prohibited', () => {
+    const adminFacts = { ...facts, userId: 'admin-user', administrator: true };
+    const nonMemberTarget = { ...target, membership: null };
+    const serverAnchor = {
+      owner: { kind: 'server' as const },
+      kind: 'server' as const,
+      id: 'server',
+    };
+    const prohibit = (id: string, actions: ('knowledge.write' | 'knowledge.mask')[]) => ({
+      document: {
+        schemaVersion: 1 as const,
+        statements: [
+          {
+            id,
+            kind: 'permission' as const,
+            state: 'active' as const,
+            effect: 'prohibit' as const,
+            grant: { kind: 'ordinary' as const },
+            author: { kind: 'human' as const, id: 'other-admin' },
+            authority: { kind: 'human' as const, userId: 'other-admin' },
+            authoredAt: '2026-12-25T00:00:00.000Z',
+            scope: {
+              subjects: [{ kind: 'human' as const, id: adminFacts.userId }],
+              actions,
+              resources: [{ kind: 'container' as const, container: serverAnchor }],
+            },
+            lifetime: { anchor: serverAnchor },
+          },
+        ],
+      },
+      now: Date.parse('2026-12-25T12:00:00.000Z'),
+    });
+
+    const denyKnowledgeWrite = prohibit('deny-admin-knowledge-write', ['knowledge.write']);
+    const maskBlocked = evaluatePolicyKernel({
+      facts: adminFacts,
+      target: nonMemberTarget,
+      operation: 'knowledge.mask',
+      mutating: true,
+      serverPolicy: denyKnowledgeWrite,
+    });
+    expect(maskBlocked.effect).toBe('deny');
+    expect(maskBlocked.reasons).toEqual([
+      { code: 'restriction', prohibitionId: 'server-prohibit:deny-admin-knowledge-write' },
+    ]);
+
+    const denyKnowledgeMaskOnly = prohibit('deny-admin-knowledge-mask', ['knowledge.mask']);
+    expect(
+      evaluatePolicyKernel({
+        facts: adminFacts,
+        target: nonMemberTarget,
+        operation: 'knowledge.mask',
+        mutating: true,
+        serverPolicy: denyKnowledgeMaskOnly,
+      }).effect
+    ).toBe('deny');
+    expect(
+      evaluatePolicyKernel({
+        facts: adminFacts,
+        target: nonMemberTarget,
+        operation: 'knowledge.write',
+        mutating: true,
+        serverPolicy: denyKnowledgeMaskOnly,
+      }).effect
+    ).toBe('allow');
+  });
+
   it('treats membership and current administrator as alternatives without an owner privilege tier', () => {
     for (const membership of ['owner', 'member', null] as const) {
       const currentTarget = { ...target, membership };
@@ -591,6 +661,7 @@ function registerServerAccessTests() {
     it.each([
       { family: 'administration', operation: 'api.call', right: 'ar:core-api-call' },
       { family: 'mcp', operation: 'api.call', right: 'ar:core-api-call' },
+      { family: 'knowledge', operation: 'knowledge.mask', right: 'ar:knowledge-mask' },
       { family: 'knowledge', operation: 'knowledge.read', right: 'ar:knowledge-read' },
       { family: 'knowledge', operation: 'knowledge.write', right: 'ar:knowledge-write' },
     ] as const)(
@@ -754,31 +825,37 @@ function registerServerAccessTests() {
       ).toEqual([['identity', true]]);
     });
 
-    it.each(['memory.forget', 'memory.forget.prepare'] as const)(
-      'limits %s to human confirmation callers',
-      (operationId) => {
-        const base = {
-          operationId,
-          policyOperation: OPERATION_DEFINITIONS[operationId].policyOperation,
-          input: {},
-          modelRole: null,
-          delegated: true,
-          principal: 'user:owner',
-        };
-        expect(
-          entryClasses({
-            ...base,
-            actor: { kind: 'token', tokenScope: 'server-admin' },
-          })
-        ).toEqual([['decision', false]]);
-        expect(
-          entryClasses({
-            ...base,
-            actor: { kind: 'session' },
-          })
-        ).toEqual([['decision', true]]);
-      }
-    );
+    it.each([
+      'memory.forget',
+      'memory.notebook.restore',
+      'knowledge.notebook.restore',
+      'knowledge.notebook.mask',
+      'knowledge.notebook.unmask',
+      'knowledge.server.mask',
+      'knowledge.server.unmask',
+      'knowledge.server.restore',
+    ] as const)('limits %s to human confirmation callers', (operationId) => {
+      const base = {
+        operationId,
+        policyOperation: OPERATION_DEFINITIONS[operationId].policyOperation,
+        input: {},
+        modelRole: null,
+        delegated: true,
+        principal: 'user:owner',
+      };
+      expect(
+        entryClasses({
+          ...base,
+          actor: { kind: 'token', tokenScope: 'server-admin' },
+        })
+      ).toEqual([['decision', false]]);
+      expect(
+        entryClasses({
+          ...base,
+          actor: { kind: 'session' },
+        })
+      ).toEqual([['decision', true]]);
+    });
 
     it('keeps workspace.backup-remove closed to model callers while allowing non-model administrators', () => {
       const base = {

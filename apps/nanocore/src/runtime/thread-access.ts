@@ -1,3 +1,4 @@
+import type { PolicyDecision } from '@openkit/policy-kernel';
 import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { responsibleUserIdForActor } from '@openkit/protocol';
 import type { ThreadPolicyActor } from '../auth/identity.js';
@@ -12,7 +13,10 @@ import {
   readThreadPolicyFacts,
   selectThreadBoundaries,
 } from '../auth/policy-port.js';
-import type { WorkspaceMembershipQuerySelector } from '../auth/workspace-membership-worker-read.js';
+import {
+  type WorkspaceMembershipQuerySelector,
+  withWorkerWorkspaceMembership,
+} from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type {
@@ -20,6 +24,11 @@ import type {
   OperationInvocationContext,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import {
+  currentSchedulerAdmissionWorkspaceAuthority,
+  type SchedulerAdmissionAuthorityRecord,
+  selectorForSchedulerAdmission,
+} from '../policy/worker-lineage-authorizer.js';
 import { type ClosedThreads, CORE_CALLER } from '../storage/storage-caller.js';
 import type { ThreadAudience } from './history-operations.js';
 import { getThreadAudience, listThreadFamilyAudiences, workspaceHistory } from './work-history.js';
@@ -158,6 +167,93 @@ export function mayPersonUseThread(
 ): boolean {
   const actor = { kind: 'user' as const, userId };
   return isAllowed(owner, workspaceId, audience, operation, { userId, isAdministrator, actor });
+}
+
+/** Admission facts that decide whether a person may run and launch a Worker Turn now. */
+export type TurnStartAuthorityInput = Pick<
+  SchedulerAdmissionAuthorityRecord,
+  'workspaceId' | 'triggerActor' | 'serverAdminTokenId' | 'credentialRef'
+>;
+
+/** Thread target for a Turn start decision; only a pre-Thread event may omit a Thread audience. */
+export type TurnStartThreadTarget =
+  | { readonly kind: 'audience'; readonly audience: ThreadAudience }
+  | { readonly kind: 'before-thread' };
+
+/**
+ * Decides whether the responsible person of a Turn may run and launch it now: Workspace `turn.run`
+ * and `runtime.launch`, then Thread audience and Workspace resource Policy for `turn.run`.
+ *
+ * Uses one off-Main authority snapshot covering both the initiating credential and Policy authors.
+ * Returns the allowing `runtime.launch` Policy decision, or null when access is proved refused.
+ * Throws when any required authority or Policy fact cannot be read.
+ */
+export function evaluateTurnStartAuthority(
+  owner: ThreadAccessOwner,
+  admission: TurnStartAuthorityInput,
+  thread: TurnStartThreadTarget
+): Promise<PolicyDecision | null> {
+  const { workspaceId, triggerActor } = admission;
+  const person = selectorForSchedulerAdmission(admission);
+  const authors = policyAuthorFacts(owner, workspaceId);
+  const extraUserIds = [
+    ...new Set([...(person.extraUserIds ?? []), ...(authors.extraUserIds ?? [])]),
+  ];
+  return withWorkerWorkspaceMembership(
+    owner,
+    {
+      ...person,
+      ...authors,
+      ...(extraUserIds.length > 0 ? { extraUserIds } : {}),
+    },
+    () => {
+      const turnAuthority = currentSchedulerAdmissionWorkspaceAuthority(
+        owner,
+        admission,
+        'turn.run',
+        true,
+        { dependencyFailure: 'throw' }
+      );
+      if (!turnAuthority) return null;
+      let launchDecision: PolicyDecision | undefined;
+      const launchAuthority = currentSchedulerAdmissionWorkspaceAuthority(
+        owner,
+        admission,
+        'runtime.launch',
+        true,
+        {
+          dependencyFailure: 'throw',
+          onEvaluation: (evaluation) => {
+            launchDecision = evaluation.decision;
+          },
+        }
+      );
+      if (!launchAuthority || !launchDecision) return null;
+      if (thread.kind === 'before-thread') return launchDecision;
+      const userId = responsibleUserIdForActor(triggerActor);
+      if (!userId) return null;
+      if (!workspaceResourcePolicy(owner, workspaceId)) {
+        throw new OperationError(
+          'operation_unavailable',
+          'The resource Policy of the Workspace is not available.',
+          503
+        );
+      }
+      // Presented administrator credentials keep Thread eligibility while current (A-POL-74, A-POL-80);
+      // Workspace resource Policy restrictions still apply over them (A-POL-75).
+      const isAdministrator =
+        turnAuthority === 'administrator' && launchAuthority === 'administrator';
+      return mayPersonUseThread(
+        owner,
+        { userId, isAdministrator },
+        workspaceId,
+        thread.audience,
+        'turn.run'
+      )
+        ? launchDecision
+        : null;
+    }
+  );
 }
 
 function isAllowed(

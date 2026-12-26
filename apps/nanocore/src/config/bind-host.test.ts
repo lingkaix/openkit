@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { resolveBindHost, resolveBindPort } from './bind-host.js';
+import { resolveBindHost, resolveBindPort } from './openkit-config.js';
 
 describe('resolveBindHost', () => {
   it('binds local mode to loopback by default', () => {

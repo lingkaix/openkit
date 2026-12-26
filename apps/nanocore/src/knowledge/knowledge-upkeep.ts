@@ -17,18 +17,14 @@ import { KnowledgeSchemaReviewReportSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { AdmittedOperationContext, OperationImplementations } from '../operation-contract.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import {
-  fileWorkerReadVerifiedText,
-  fileWorkerSyncTree,
-  fileWorkerWriteAtomic,
-} from '../storage/file-worker-client.js';
+import { fileWorkerReadVerifiedText, fileWorkerSyncTree } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
-  knowledgeStorageOperations,
   SCHEMA_REPORT_RESOURCE,
+  workspaceNotebookStorageOperations,
 } from '../storage-operations/knowledge.js';
 import {
   knowledgeAsker,
@@ -36,7 +32,7 @@ import {
   receiveNotebookInfluence,
   type WorkspaceKnowledgeAsker,
 } from './knowledge-retrieval.js';
-import { compareForReader } from './notebook-audience.js';
+import { compareForReader, comparisonOfProposal } from './notebook-audience.js';
 import { NotebookError } from './notebook-error.js';
 import {
   type NotebookIndexProjectionInput,
@@ -51,10 +47,8 @@ import {
   schemaDiagnostics,
 } from './scope-schema-impact.js';
 import {
-  loadNotebookForHead,
   mapKnowledgeError,
   readHeadOffMain,
-  readProposalDocuments,
   withWorkspaceKnowledgeWrite,
   writeImmutableContentFileAsync,
 } from './workspace-knowledge-service.js';
@@ -184,25 +178,50 @@ async function reportOnSchema(
   );
 
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
-  const { proposals } = await getCoreStorageClient(dataRoot).read(
+  const { proposals, damagedProposalIds } = await getCoreStorageClient(dataRoot).read(
     target,
-    knowledgeStorageOperations.ops.proposalListRows,
-    { workspaceId, caller },
+    workspaceNotebookStorageOperations.ops.read,
+    { workspaceId, caller, includeProposals: true },
     { signal }
   );
-  const current = proposals
-    .filter(({ reviews }) => {
-      const decision = reviews.at(-1)?.decision;
-      return decision !== 'accepted' && decision !== 'rejected';
+  const openProposals = proposals
+    .filter(({ status }) => status === 'pending' || status === 'deferred')
+    .map(({ latestVersion }) => latestVersion);
+  const headEntries = openProposals.some(({ baseRevision }) => baseRevision !== revision)
+    ? (await notebook.notebook.inspectRevisionAsync(revision)).entries
+    : null;
+  const inspectedAll = await Promise.all(
+    openProposals.map(async (version) => {
+      const [meta, changedPaths] = await Promise.all([
+        notebook.notebook.inspectRevisionAsync(version.proposedRevision),
+        notebook.notebook.changedPagePathsAsync(version.baseRevision, version.proposedRevision),
+      ]);
+      if (changedPaths.some((path) => notebook.suppressions.suppressedPaths.has(path))) {
+        return null;
+      }
+      if (version.baseRevision !== revision) {
+        const baseEntries = (await notebook.notebook.inspectRevisionAsync(version.baseRevision))
+          .entries;
+        if (changedPaths.some((path) => baseEntries[path] !== headEntries?.[path])) {
+          return null;
+        }
+      }
+      return {
+        version,
+        changedPaths,
+        comparison: comparisonOfProposal(
+          {
+            baseRevision: version.baseRevision,
+            proposedRevision: version.proposedRevision,
+            changedPaths,
+          },
+          { sourceReferences: meta.metadata.sourceReferences }
+        ),
+      };
     })
-    .map(({ proposal }) => proposal)
-    // A Proposal for an earlier revision can never be accepted, so no schema matters to it.
-    .filter(({ baseRevision }) => baseRevision === revision);
-  const documents = await readProposalDocuments(
-    resolveDataRootPath(dataRoot, 'workspaces', workspaceId),
-    current,
-    signal
   );
+  const inspected = inspectedAll.filter((entry) => entry !== null);
+  const current = inspected;
   const { knowledgeBaseId, ownerScope } = notebook;
   const seen = await compareForReader(
     {
@@ -210,24 +229,28 @@ async function reportOnSchema(
       repoPath: notebook.notebook.path,
       identity: { ownerScope, knowledgeBaseId, scopeSchemaText },
     },
-    documents.map(({ comparison }) => comparison),
+    inspected.map(({ comparison }) => comparison),
     asker.work?.threadId ?? null
   );
-  const pending = current.filter((_, index) => seen[index]?.isVisible);
-  const showsAll = isComplete && pending.length === current.length;
+  const pending = inspected.filter((_, index) => seen[index]?.isVisible);
+  const proposalsComplete = damagedProposalIds.length === 0 && pending.length === current.length;
+  const showsAll = isComplete && proposalsComplete;
   const proposalRecords = [];
-  for (const { proposalId, candidateRevision, target } of pending) {
-    const { files } = await notebook.notebook.readRevisionWithSourcesAsync(candidateRevision, {
-      pageIds: 'knowledgePageId' in target ? [target.knowledgePageId] : target.changedPageIds,
-      sources: false,
-    });
+  for (const { version, changedPaths } of pending) {
+    const { files } = await notebook.notebook.readRevisionWithSourcesAsync(
+      version.proposedRevision,
+      {
+        pageIds: changedPaths.map((path) => path.slice(0, -'.md'.length)),
+        sources: false,
+      }
+    );
     const checked = await checkSchemaRecords(
       workspaceId,
       new Map(Object.entries(files)),
       candidate
     );
     proposalRecords.push({
-      id: proposalId,
+      id: version.proposalId,
       status: checked.every(({ status }) => status === 'valid')
         ? ('valid' as const)
         : ('needs-review' as const),
@@ -264,11 +287,14 @@ async function reportOnSchema(
       // A record of maintenance names what an Agent did, and never the schema that applied then. So
       // no schema can make one invalid, and there is nothing to list.
       complete('maintenance', [], []),
-      pending.length === current.length
+      proposalsComplete
         ? complete(
             'proposals',
             proposalRecords,
-            pending.map(({ proposalId, candidateRevision }) => ({ proposalId, candidateRevision }))
+            pending.map(({ version: { proposalId, proposedRevision } }) => ({
+              proposalId,
+              candidateRevision: proposedRevision,
+            }))
           )
         : incomplete('proposals'),
       isComplete
@@ -478,22 +504,23 @@ export function createKnowledgeUpkeepOperations({
     'knowledge.schema.apply': async (request, context) => {
       const { workspaceId, requestId, baseRevision, schemaText, reviewedReport } = request;
       const { actorRef: actor, caller, signal } = context;
-      if (actor.kind !== 'user')
-        throw new OperationError(
-          WORKSPACE_ACCESS_DENIED.code,
-          'Only a person can apply a Knowledge schema. An Agent can preview it.',
-          WORKSPACE_ACCESS_DENIED.status
-        );
       const asker = askerOf(workspaceId, context);
       const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
       const contentRoot = join(workspaceRoot, 'knowledge', 'content');
       const storage = getCoreStorageClient(dataRoot);
-      const { schemaApplyCommit } = knowledgeStorageOperations.ops;
+      const { publish } = workspaceNotebookStorageOperations.ops;
+      const authority = {
+        kind: 'direct' as const,
+        instructionReference: `knowledge.schema.apply:${requestId}`,
+      };
       const command = {
         workspaceId,
         caller,
         requestId,
         actor,
+        commandName: 'knowledge.schema.apply' as const,
+        responseKind: 'knowledge_schema_report' as const,
+        authority,
         semanticInput: {
           workspaceId,
           baseRevision,
@@ -505,23 +532,13 @@ export function createKnowledgeUpkeepOperations({
       /** Answers from what storage holds, for the first request and for every repeat. */
       async function answer({
         reportDigest,
-        head,
       }: Awaited<ReturnType<typeof commit>>): Promise<ApplyKnowledgeSchemaResponse> {
-        // The file is a copy for people. The head decides, so a failure here loses nothing.
-        await loadNotebookForHead(workspaceRoot, head, signal)
-          .then(({ scopeSchemaText }) =>
-            fileWorkerWriteAtomic(
-              join(workspaceRoot, 'knowledge', 'schema', 'scope-schema.yaml'),
-              scopeSchemaText,
-              { signal }
-            )
-          )
-          .catch(() => undefined);
+        const digest = reportDigest!;
         const stored = await fileWorkerReadVerifiedText(
           {
             root: contentRoot,
-            relativePath: `sha256/${reportDigest.slice('sha256:'.length)}`,
-            expectedDigest: reportDigest,
+            relativePath: `sha256/${digest.slice('sha256:'.length)}`,
+            expectedDigest: digest,
           },
           signal
         );
@@ -534,7 +551,7 @@ export function createKnowledgeUpkeepOperations({
           notebookRevision,
           baseSchemaDigest,
           candidateSchemaDigest,
-          reportDigest,
+          reportDigest: digest,
         };
       }
 
@@ -575,12 +592,7 @@ export function createKnowledgeUpkeepOperations({
             mediaType,
             signal
           );
-        const schemaContent = await store(schemaText, 'text/yaml');
         const ownerScope = { kind: 'workspace' as const, workspaceId };
-        const authority = {
-          kind: 'direct' as const,
-          instructionReference: `knowledge.schema.apply:${requestId}`,
-        };
         const inputDigest = `sha256:${sha256CanonicalJson(command.semanticInput)}`;
         const candidateRevision = await notebook.notebook.prepareSchemaUpdateAsync({
           baseRevision: head.notebookCommit,
@@ -600,7 +612,7 @@ export function createKnowledgeUpkeepOperations({
         });
         await fileWorkerSyncTree(notebook.notebook.path, signal);
         const committedReport = { ...actualReport, notebookRevision: candidateRevision };
-        // The earlier schema stays where it is: content is never removed or replaced.
+        // The earlier report stays where it is: content is never removed or replaced.
         const report = await store(
           canonicalJsonText(
             writeRetainedV1({
@@ -622,14 +634,16 @@ export function createKnowledgeUpkeepOperations({
           authority,
           sourceReferences: [],
         };
-        const { value } = await storage.write(
+        const { value, replayed } = await storage.write(
           target,
-          schemaApplyCommit,
+          publish,
           {
             ...command,
+            responseId: reportDigest,
             reportDigest,
+            committedRevision: candidateRevision,
             expectedHead: head,
-            nextHead: { ...head, notebookCommit: candidateRevision, schemaContent },
+            nextHead: { ...head, notebookCommit: candidateRevision },
             audits: [
               prepareAuditEvent({
                 workspaceId,
@@ -658,13 +672,15 @@ export function createKnowledgeUpkeepOperations({
           },
           { signal }
         );
-        await notebook.notebook.syncPublishedRefAsync(value.head.notebookCommit).catch(() => {});
+        if (!replayed) {
+          await notebook.notebook.syncPublishedRefAsync(value.head.notebookCommit).catch(() => {});
+        }
         return value;
       }
 
       return withWorkspaceKnowledgeWrite(dataRoot, workspaceId, async () => {
         const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
-        const earlier = await storage.findReplay(target, schemaApplyCommit, command, { signal });
+        const earlier = await storage.findReplay(target, publish, command, { signal });
         return answer(earlier ? earlier.value : await commit(target));
       }).catch(mapKnowledgeError);
     },

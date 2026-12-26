@@ -36,8 +36,8 @@ CREATE TABLE `audit_events` (
 	`error_code` text,
 	`created_at` text NOT NULL,
 	`occurred_at` text NOT NULL
-, `permission_decision_id` text, `vault_grant_id` text, `actor_json` text, `subject_json` text, `resource_revision` integer
-CHECK (`resource_revision` IS NULL OR (typeof(`resource_revision`) = 'integer' AND `resource_revision` > 0)), `notebook_admission_json` text, `schema_version` integer NOT NULL, `policy_invocation_json` text, `policy_write_outcome_json` text, `authentication_json` text, `kernel_evidence_json` text);
+, `permission_decision_id` text, `vault_grant_id` text, `actor_json` text, `delegated_by_json` text CHECK (`delegated_by_json` IS NULL OR (json_valid(`delegated_by_json`) AND json_type(`delegated_by_json`) = 'array' AND json_array_length(`delegated_by_json`) BETWEEN 1 AND 8)), `subject_json` text, `resource_revision` integer
+CHECK (`resource_revision` IS NULL OR (typeof(`resource_revision`) = 'integer' AND `resource_revision` > 0)), `notebook_admission_json` text, `schema_version` integer NOT NULL, `policy_invocation_json` text, `policy_write_outcome_json` text, `authentication_json` text, `kernel_evidence_json` text, `supply_publication_json` text CHECK (`supply_publication_json` IS NULL OR (json_valid(`supply_publication_json`) AND json_type(`supply_publication_json`) = 'object' AND json_extract(`supply_publication_json`, '$.version') = 1)));
 --> statement-breakpoint
 CREATE TABLE `control_execution_steps` (
   `execution_id` text NOT NULL REFERENCES `control_executions` (`id`),
@@ -240,6 +240,8 @@ CREATE TABLE `scheduler_execution_attempts` (
   `terminal_cause` text,
   `created_at` text NOT NULL,
   `schema_version` integer DEFAULT 1 NOT NULL,
+  `input_obligations_json` text CHECK (`input_obligations_json` IS NULL OR (json_valid(`input_obligations_json`) AND json_type(`input_obligations_json`, '$.inputs') = 'array' AND json_extract(`input_obligations_json`, '$.version') = 1)),
+  `loopback_digests_json` text CHECK (`loopback_digests_json` IS NULL OR (json_valid(`loopback_digests_json`) AND json_type(`loopback_digests_json`) = 'array' AND json_array_length(`loopback_digests_json`) = 2)),
   CONSTRAINT `scheduler_execution_attempts_admission_scope_fk`
     FOREIGN KEY (`queue_entry_id`, `workspace_id`, `thread_id`, `turn_id`)
     REFERENCES `scheduler_admission_entries` (`queue_entry_id`, `workspace_id`, `thread_id`, `turn_id`)
@@ -417,6 +419,10 @@ CREATE INDEX `audit_events_turn_action_idx` ON `audit_events` (`turn_id`, `actio
 CREATE INDEX `audit_events_vault_grant_idx` ON `audit_events` (`vault_grant_id`);
 --> statement-breakpoint
 CREATE INDEX `audit_events_workspace_idx` ON `audit_events` (`workspace_id`,`category`,`created_at`);
+--> statement-breakpoint
+CREATE INDEX `audit_events_supply_publication_idx` ON `audit_events` (`workspace_id`, `outcome`, `resource_revision`, `audit_event_id`) WHERE `supply_publication_json` IS NOT NULL;
+--> statement-breakpoint
+CREATE UNIQUE INDEX `audit_events_supply_admission_unique_idx` ON `audit_events` (json_extract(`supply_publication_json`, '$.admissionAuditEventId')) WHERE `supply_publication_json` IS NOT NULL;
 --> statement-breakpoint
 CREATE UNIQUE INDEX `command_log_channel_inbound_event_idx` ON `idempotency_requests` (request_id)
   WHERE command_name = 'channel.inbound';
@@ -642,6 +648,7 @@ CREATE TABLE `control_work_observations` (
   `id` text NOT NULL,
   `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
   `record_json` text NOT NULL CHECK (json_valid(`record_json`)),
+  `content` blob,
   PRIMARY KEY (`turn_id`, `sequence`),
   UNIQUE (`turn_id`, `id`)
 );

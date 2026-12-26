@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { lstat, readdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import {
   DATA_ROOT_BACKUP_FORMAT_VERSION,
@@ -26,12 +26,14 @@ import {
   inspectServerOwnerFile,
   openSupportedScopeReadOnlySqlite,
   verifyCoreRestoreCopy,
+  verifyExistingCoreBaseline,
   verifyServerOwnerRestoreCopy,
 } from './db.js';
 import { WorkerTaskError } from './file-worker-error.js';
-import { readDataRootLayoutMarker } from './fs-layout.js';
+import { readDataRootLayoutMarker, serverOwnerRelativePath } from './fs-layout.js';
 import {
   assertNativeBaseline,
+  backupVersionMismatchMessage,
   SPLIT_STORAGE_JOURNALS,
   type SplitStorageOwner,
   type StorageMigrationScope,
@@ -64,9 +66,17 @@ class DatabaseNotAdmittedError extends Error {
     options: { cause: unknown }
   ) {
     super(
-      options.cause instanceof Error ? options.cause.message : 'The database is not admitted.',
+      backupVersionMismatchMessage(options.cause) ??
+        (options.cause instanceof Error ? options.cause.message : 'The database is not admitted.'),
       options
     );
+  }
+}
+
+/** A Server owner database recorded in `core.sqlite` is absent from the backup inventory. */
+class MissingRecordedServerOwnerError extends Error {
+  constructor(readonly ownerPath: string) {
+    super(`Restore backup is missing its recorded Server owner: ${ownerPath}.`);
   }
 }
 
@@ -85,9 +95,19 @@ export async function sealDataRootBackup({
   try {
     await assertDatabasesAdmitted(backupRoot, contentInventory, { requireCurrent: true });
   } catch (cause) {
+    if (cause instanceof MissingRecordedServerOwnerError) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Backup copy is missing its recorded Server database ${cause.ownerPath}.`,
+        { cause }
+      );
+    }
     if (!(cause instanceof DatabaseNotAdmittedError)) throw cause;
-    const message = `Core cannot read the database ${cause.path} of the copy.`;
-    throw new WorkerTaskError('recovery_required', message, { cause });
+    throw new WorkerTaskError(
+      'recovery_required',
+      `Core cannot read the database ${cause.path} of the copy.`,
+      { cause }
+    );
   }
   // The thread also serves secrets, so it does other work between two files.
   await syncCanonicalTreeAsync(backupRoot);
@@ -169,6 +189,147 @@ function assertCapturedAppDefinition(
   }
 }
 
+/** Non-secret deployment data-root backup posture summary read from `<dataRoot>.backups`. */
+export interface DataRootBackupPostureSummary {
+  readonly latestBackupAt: string | null;
+  /** Unreadable or unadmitted backups newer than `latestBackupAt`, or all when none is admitted. */
+  readonly unreadableNewerCount: number;
+}
+
+const CORE_DB_BACKUP_PATH = 'server/db/core.sqlite';
+const ENVIRONMENT_ERROR_CODES = new Set([
+  'ENOSPC',
+  'EDQUOT',
+  'EROFS',
+  'EACCES',
+  'EPERM',
+  'EMFILE',
+  'ENFILE',
+  'ENOMEM',
+  'EIO',
+  'SQLITE_FULL',
+  'SQLITE_NOMEM',
+  'SQLITE_IOERR',
+]);
+
+/** Whether an error reflects host capacity, permissions, or temp-copy failure rather than a bad backup. */
+export function isBackupInspectionEnvironmentError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current !== null && current !== undefined; depth += 1) {
+    const code = (current as { readonly code?: unknown } | null)?.code;
+    if (
+      code === 'migration_core_inspection_unsafe' ||
+      (typeof code === 'string' &&
+        (ENVIRONMENT_ERROR_CODES.has(code) ||
+          code.startsWith('SQLITE_IOERR') ||
+          code.startsWith('SQLITE_CANTOPEN')))
+    ) {
+      return true;
+    }
+    current = (current as { readonly cause?: unknown }).cause;
+  }
+  return false;
+}
+
+/**
+ * Inspects `<dataRoot>.backups` newest-first and stops at the first backup Core admits, using the
+ * same manifest rules and boot's async `tmpdir()` Core baseline check without writing into the
+ * backup directory. Backups older than the newest admitted one are ignored; temp-copy/disk errors
+ * propagate so posture reports `backup_state_unknown`.
+ */
+export async function summarizeDataRootBackups(
+  dataRoot: string,
+  deploymentId: string
+): Promise<DataRootBackupPostureSummary> {
+  const backupParent = `${dataRoot}.backups`;
+  let parentStats: Awaited<ReturnType<typeof lstat>>;
+  try {
+    parentStats = await lstat(backupParent);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+      return { latestBackupAt: null, unreadableNewerCount: 0 };
+    }
+    throw error;
+  }
+  if (!parentStats.isDirectory() || parentStats.isSymbolicLink()) {
+    throw new Error('Data-root backup directory is not a regular directory.');
+  }
+
+  const dirEntries = await readdir(backupParent, { withFileTypes: true });
+  const items: Array<
+    | {
+        readonly kind: 'candidate';
+        readonly sortAt: string;
+        readonly backupRoot: string;
+        readonly entries: Map<string, DataRootInventory[number]>;
+      }
+    | { readonly kind: 'invalid'; readonly sortAt: string }
+  > = [];
+
+  for (const entry of dirEntries) {
+    if (entry.name.startsWith('.')) continue;
+    const backupRoot = join(backupParent, entry.name);
+    const stats = await lstat(backupRoot);
+    const fallbackSortAt = new Date(stats.mtimeMs).toISOString();
+    if (!entry.isDirectory()) {
+      items.push({ kind: 'invalid', sortAt: fallbackSortAt });
+      continue;
+    }
+    try {
+      const original = JSON.parse(
+        await readFile(join(backupRoot, DATA_ROOT_BACKUP_MANIFEST_FILE), 'utf8')
+      ) as { contentInventory?: unknown };
+      const manifest = parseDataRootBackupManifest(original, { supportedFeatures: [] });
+      const entries = new Map(manifest.contentInventory.map((item) => [item.path, item]));
+      if (
+        manifest.contentDigest !== digestText(JSON.stringify(original.contentInventory)) ||
+        manifest.sourceDeploymentId !== deploymentId ||
+        !entries.has(CORE_DB_BACKUP_PATH)
+      ) {
+        items.push({ kind: 'invalid', sortAt: manifest.backupCompletedAt || fallbackSortAt });
+        continue;
+      }
+      items.push({
+        kind: 'candidate',
+        sortAt: manifest.backupCompletedAt,
+        backupRoot,
+        entries,
+      });
+    } catch (error) {
+      if (isBackupInspectionEnvironmentError(error)) throw error;
+      items.push({ kind: 'invalid', sortAt: fallbackSortAt });
+    }
+  }
+
+  items.sort((left, right) => compareCodeUnits(right.sortAt, left.sortAt));
+  let unreadableNewerCount = 0;
+  let latestBackupAt: string | null = null;
+  for (const item of items) {
+    if (item.kind === 'invalid') {
+      unreadableNewerCount += 1;
+      continue;
+    }
+    try {
+      for (const suffix of ['', '-wal', '-journal']) {
+        const entry = item.entries.get(`${CORE_DB_BACKUP_PATH}${suffix}`);
+        if (!entry) continue;
+        const measured = await measureCanonicalFileAsync(join(item.backupRoot, entry.path));
+        if (measured.byteLength !== entry.bytes || measured.contentDigest !== entry.digest) {
+          throw new Error(`Backup database member mismatch: ${entry.path}.`);
+        }
+      }
+      await verifyExistingCoreBaseline(item.backupRoot);
+      latestBackupAt = item.sortAt;
+      break;
+    } catch (error) {
+      if (isBackupInspectionEnvironmentError(error)) throw error;
+      unreadableNewerCount += 1;
+    }
+  }
+
+  return { latestBackupAt, unreadableNewerCount };
+}
+
 /**
  * Checks that each database of a copy is whole, that this release can read it, and that each Light
  * App has the definition that its database names.
@@ -182,7 +343,7 @@ export async function assertDatabasesAdmitted(
   options?: { readonly requireCurrent?: boolean }
 ): Promise<void> {
   const entries = new Map(inventory.map((entry) => [entry.path, entry]));
-  if (!entries.has('server/db/core.sqlite'))
+  if (!entries.has(CORE_DB_BACKUP_PATH))
     throw new Error('Restore backup is missing its canonical Core database.');
   for (const { path } of inventory) {
     const basePath = path.replace(/-(?:wal|shm|journal)$/, '');
@@ -222,6 +383,16 @@ export async function assertDatabasesAdmitted(
       }
       if (binding.scope === 'core') {
         verifyCoreRestoreCopy(dbPath, options);
+        sqlite = openSupportedScopeReadOnlySqlite(dbPath, binding.scope);
+        for (const owner of Object.keys(SPLIT_STORAGE_JOURNALS) as SplitStorageOwner[]) {
+          const recorded = sqlite
+            .prepare('SELECT 1 FROM server_settings WHERE key = ?')
+            .get(`storage.server-owner:${owner}`);
+          const ownerPath = serverOwnerRelativePath(owner);
+          if (recorded && !entries.has(ownerPath)) {
+            throw new MissingRecordedServerOwnerError(ownerPath);
+          }
+        }
         continue;
       }
       sqlite = openSupportedScopeReadOnlySqlite(dbPath, binding.scope);
@@ -233,6 +404,7 @@ export async function assertDatabasesAdmitted(
         .get() as { schemaDigest: string } | undefined;
       assertCapturedAppDefinition(root, appPath, row);
     } catch (error) {
+      if (error instanceof MissingRecordedServerOwnerError) throw error;
       throw new DatabaseNotAdmittedError(path, { cause: error });
     } finally {
       try {
@@ -251,7 +423,10 @@ export async function assertTargetOwnersCovered(
 ): Promise<void> {
   const entries = new Set(inventory.map(({ path }) => path));
   for (const owner of Object.keys(SPLIT_STORAGE_JOURNALS) as SplitStorageOwner[]) {
-    const path = `server/${SPLIT_STORAGE_JOURNALS[owner]}/state.sqlite`;
+    // For Server Knowledge, the backup's Core database records whether the store existed then;
+    // restoring a backup taken before first use cleanly restores it as unused.
+    if (owner === 'server-knowledge') continue;
+    const path = serverOwnerRelativePath(owner);
     if (!entries.has(path) && (await inspectServerOwnerFile(targetRoot, owner)))
       throw new Error(`Restore backup is missing the target's existing Server owner: ${path}.`);
   }
@@ -278,7 +453,8 @@ function databaseBinding(
   path: string,
   location: 'backup' | 'target' = 'backup'
 ): { scope: StorageMigrationScope } | { owner: SplitStorageOwner } | undefined {
-  if (path === 'server/db/core.sqlite') return { scope: 'core' };
+  if (path === CORE_DB_BACKUP_PATH) return { scope: 'core' };
+  if (path === 'server/knowledge/knowledge.sqlite') return { owner: 'server-knowledge' };
   if (/^users\/[^/]+\/db\/user\.sqlite$/.test(path)) return { scope: 'user' };
   if (/^workspaces\/([^/]+)\/db\/ws_\1\.gen_[1-9]\d*\.sqlite$/.test(path))
     return { scope: 'workspace' };
@@ -288,7 +464,7 @@ function databaseBinding(
     return { scope: 'app' };
   if (!/^server\/(?:services|extensions)\/[^/]+\/state\.sqlite$/.test(path)) return undefined;
   const owner = (Object.keys(SPLIT_STORAGE_JOURNALS) as SplitStorageOwner[]).find(
-    (id) => path === `server/${SPLIT_STORAGE_JOURNALS[id]}/state.sqlite`
+    (id) => path === serverOwnerRelativePath(id)
   );
   if (!owner) throw new Error(`Restore ${location} has an unsupported Server owner: ${path}.`);
   return { owner };

@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import type { PolicyDecision } from '@openkit/policy-kernel';
 import { responsibleUserIdForActor } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Context } from 'hono';
@@ -8,14 +9,21 @@ import { z } from 'zod';
 import { isCanonicalUserActiveOffMain } from '../auth/identity-storage.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreApp, CoreServices } from '../composition/core-module.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { OperationError } from '../operation-error.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
+  type SchedulerAdmissionAuthorityRecord,
   selectorForSchedulerAdmission,
+  turnDecisionSubject,
 } from '../policy/worker-lineage-authorizer.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { type AbsoluteMonotonicDeadline, hasRemainingTime } from '../storage/core-write-time.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { HarnessLoginObservationsSchema } from '../storage/vault-native-codecs.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import {
   createVaultInjectionPlanOffMain,
@@ -24,10 +32,13 @@ import {
   getVaultGrantOffMain,
   getVaultInjectionReceiptOffMain,
   getVaultPlanSupplyOffMain,
+  hasOpenStopRequestForLaunchOffMain,
   listVaultUseRecordsOffMain,
   observeVaultLoginOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
+import { type GoalTaskScope, goalTaskOperations } from './goal-task-operations.js';
+import { evaluateGoalTaskEnvelopeEffect, workspaceContainerResource } from './goal-task-plan.js';
 import type { WorkerControlGateway } from './worker-control-gateway.js';
 import type { WorkerToolPorts } from './worker-tools.js';
 
@@ -175,16 +186,98 @@ async function requireCurrent(
   };
 }
 
+/** Reads the Goal Task scope for one login package, or null for a non-Goal Worker. */
+async function readLoginGoalScope(
+  dataRoot: string,
+  { scope: { workspaceId, threadId, turnId } }: AgentEnvironmentPackage
+): Promise<GoalTaskScope | null> {
+  return getCoreStorageClient(dataRoot).read(
+    await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+    goalTaskOperations.ops.scope,
+    { workspaceId, threadId, turnId, caller: CORE_CALLER }
+  );
+}
+
+/** Evaluates Goal Task `vault.use` envelope authority inside an active authority snapshot. */
+function assertGoalLoginAllowedInSnapshot(
+  goal: GoalTaskScope,
+  environment: AgentEnvironmentPackage,
+  admission: Pick<CoreServices['admission'], 'dataRoot'>,
+  runtimeConfig: Pick<RuntimeConfigManager, 'current'> | undefined,
+  record: SchedulerAdmissionAuthorityRecord,
+  humanKernel: PolicyDecision
+): void {
+  if (!runtimeConfig) {
+    throw new OperationError(REFUSED.code, REFUSED.message, 403);
+  }
+  const decisionSubject = turnDecisionSubject(admission, record, environment.agent.agentId, {
+    goalTask: true,
+    isAgentCurrent: (id) =>
+      runtimeConfig.current().agentManifests.some((manifest) => manifest.id === id),
+  });
+  if (!decisionSubject) {
+    throw new OperationError(REFUSED.code, REFUSED.message, 403);
+  }
+  const access = evaluateGoalTaskEnvelopeEffect(goal, {
+    subject: decisionSubject.subject,
+    operation: 'vault.use',
+    resource: workspaceContainerResource(environment.scope.workspaceId),
+    humanKernel,
+  });
+  if (access.kernel.effect !== 'allow' || !goal.domain || goal.ended !== null) {
+    throw new OperationError(REFUSED.code, REFUSED.message, 403);
+  }
+}
+
 /**
  * Fixes the version of the login that a Worker gets when it starts. A package without a login of its
  * own needs nothing.
  */
 export async function planWorkerLogin(
   dataRoot: string,
-  environment: AgentEnvironmentPackage
+  environment: AgentEnvironmentPackage,
+  authority?: {
+    readonly admission: Pick<CoreServices['admission'], 'dataRoot'>;
+    readonly runtimeConfig: Pick<RuntimeConfigManager, 'current'>;
+    readonly record: SchedulerAdmissionAuthorityRecord;
+  }
 ): Promise<void> {
   const declared = loginOf(environment);
   if (!declared) return;
+  const goal = await readLoginGoalScope(dataRoot, environment);
+  if (goal) {
+    if (!authority) throw new OperationError(REFUSED.code, REFUSED.message, 403);
+    await withWorkerWorkspaceMembership(
+      authority.admission,
+      selectorForSchedulerAdmission(authority.record),
+      () => {
+        let humanKernel: PolicyDecision | undefined;
+        const allowed = currentWorkerLineageWorkspaceAuthority(
+          authority.admission,
+          authority.record,
+          environment.scope.triggerActor,
+          'vault.use',
+          true,
+          {
+            onEvaluation: ({ decision }) => {
+              humanKernel = decision;
+            },
+          }
+        );
+        if (!allowed || !humanKernel) {
+          throw new OperationError(REFUSED.code, REFUSED.message, 403);
+        }
+        assertGoalLoginAllowedInSnapshot(
+          goal,
+          environment,
+          authority.admission,
+          authority.runtimeConfig,
+          authority.record,
+          humanKernel
+        );
+      }
+    );
+  }
   const { grant } = await requireCurrent(dataRoot, environment, declared);
   await createVaultInjectionPlanOffMain(dataRoot, {
     planId: declared.planId,
@@ -206,7 +299,14 @@ export async function planWorkerLogin(
  * Worker learns nothing from a refusal: it is the same answer for every reason.
  */
 export function createWorkerLogin(
-  { dataRoot, vault, admission }: Pick<CoreServices, 'dataRoot' | 'vault' | 'admission'>,
+  {
+    dataRoot,
+    vault,
+    admission,
+    runtimeConfig,
+  }: Pick<CoreServices, 'dataRoot' | 'vault' | 'admission'> & {
+    readonly runtimeConfig?: Pick<RuntimeConfigManager, 'current'>;
+  },
   ports: WorkerLoginPorts
 ): { readonly mountRoutes: (app: CoreApp) => void } {
   /** Proves that the current run of this package sent the request from its own Sandbox. */
@@ -267,20 +367,36 @@ export function createWorkerLogin(
       packageSnapshotId: environment.snapshotId,
     });
     if (!record) throw new Error('The Turn of a login is over.');
+    const goal = await readLoginGoalScope(dataRoot, environment);
     return withWorkerWorkspaceMembership(
       admission,
       selectorForSchedulerAdmission(record),
       async () => {
-        if (
-          !currentWorkerLineageWorkspaceAuthority(
-            admission,
-            record,
-            triggerActor,
-            'vault.use',
-            true
-          )
-        )
+        let humanKernel: PolicyDecision | undefined;
+        const allowed = currentWorkerLineageWorkspaceAuthority(
+          admission,
+          record,
+          triggerActor,
+          'vault.use',
+          true,
+          {
+            onEvaluation: ({ decision }) => {
+              humanKernel = decision;
+            },
+          }
+        );
+        if (!allowed || !humanKernel)
           throw new Error('The person of a Worker may not use credentials now.');
+        if (goal) {
+          assertGoalLoginAllowedInSnapshot(
+            goal,
+            environment,
+            admission,
+            runtimeConfig,
+            record,
+            humanKernel
+          );
+        }
         return work();
       }
     );
@@ -304,6 +420,8 @@ export function createWorkerLogin(
       responsibleUserId: responsibleUserIdForActor(triggerActor),
     };
     const { login, material } = await whileAuthorized(caller, async () => {
+      if (await hasOpenStopRequestForLaunchOffMain(dataRoot, { workspaceId, launchId }))
+        throw new Error('The Worker was asked to stop.');
       const planned = await plannedLogin(caller);
       const material = readMaterial(
         vaultSecretMaterialToString(
@@ -326,7 +444,9 @@ export function createWorkerLogin(
     if (material.account_id !== login.accountId)
       throw new Error('A stored login belongs to another account.');
     run.keepSecret(material.access_token);
-    // The run, the person, the grant or the login can have ended while the material was opened.
+    // The run, the person, a stop wish, the grant or the login can have ended while the material was opened.
+    if (await hasOpenStopRequestForLaunchOffMain(dataRoot, { workspaceId, launchId }))
+      throw new Error('The Worker was asked to stop.');
     const later = await callerOf(c, request);
     await whileAuthorized(later, () => plannedLogin(later));
     requireTime(later.run);

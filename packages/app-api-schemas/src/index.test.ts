@@ -3,7 +3,6 @@ import { allocateEntityId } from '@openkit/protocol';
 import * as protocolRetained from '@openkit/protocol/retained';
 import * as retainedSchemas from '@openkit/protocol/retained';
 import {
-  BackendWorkspaceHandleSchema,
   BindThreadMaterialRequestSchema,
   BindThreadMaterialResponseSchema,
   ConsumeOpenKitBootstrapTokenRequestSchema,
@@ -83,7 +82,6 @@ import {
   ListAgentCatalogResponseSchema,
   ListAgentEnvironmentPackageSnapshotsResponseSchema,
   ListArtifactReviewsResponseSchema,
-  ListBackendWorkspaceHandlesResponseSchema,
   ListHumanAttentionResponseSchema,
   ListInboundCredentialsResponseSchema,
   ListInterruptedWorkerStatesResponseSchema,
@@ -216,7 +214,6 @@ const canonicalKnowledgePageBytes = [
 const knowledgeContentDigest = `sha256:${createHash('sha256')
   .update(canonicalKnowledgePageBytes)
   .digest('hex')}`;
-const knowledgeProposalDigest = `sha256:${'2'.repeat(64)}`;
 const knowledgeBaseRevision = 'a'.repeat(64);
 const knowledgeCandidateRevision = 'b'.repeat(64);
 const knowledgeProposalDraftRequest = {
@@ -998,7 +995,7 @@ describe('app api schemas', () => {
               errors: [
                 {
                   code: 'reference.unresolved_source',
-                  field: 'source_refs',
+                  field: 'sources',
                   message:
                     'Knowledge source reference source:ks_00000000-0000-7e65-a399-d53a84c98ecb does not resolve.',
                 },
@@ -1231,6 +1228,7 @@ describe('app api schemas', () => {
           kind: 'workspace' as const,
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         },
+        versionNumber: 1,
         baseRevision: request.baseRevision,
         candidateRevision: knowledgeCandidateRevision,
         knowledgePageId: request.knowledgePageId,
@@ -2456,19 +2454,6 @@ describe('app api schemas', () => {
       readinessEvidence: [{ kind: 'openshell.ready', ref: 'ev_1' }],
       createdAt: timestamp,
     });
-    const backendHandle = BackendWorkspaceHandleSchema.parse({
-      id: 'bwh_1',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      materializationRecordId: materialization.id,
-      backendKind: 'openshell',
-      packageSnapshotId: 'aepsnap_1',
-      workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
-      transportRefs: [{ kind: 'worker-root', ref: 'worker-root://repo' }],
-      cleanupStatus: 'pending',
-      retention: 'until-reconciliation',
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    });
     const outputManifest = WorkerOutputManifestSchema.parse({
       id: 'wom_1',
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -2552,14 +2537,6 @@ describe('app api schemas', () => {
       mode: 'artifact-only',
       reason: 'binary-path',
     });
-    expect(backendHandle.transportRefs).toEqual([
-      { kind: 'worker-root', ref: 'worker-root://repo' },
-    ]);
-    const { packageSnapshotId, ...backendHandleWithoutPackageSnapshotId } = backendHandle;
-    expect(packageSnapshotId).toBe('aepsnap_1');
-    expect(
-      BackendWorkspaceHandleSchema.safeParse(backendHandleWithoutPackageSnapshotId).success
-    ).toBe(false);
     expect(outputManifest.changedPaths.map((path) => path.path)).toEqual([
       'docs/spec.md',
       'docs/new.md',
@@ -2770,30 +2747,6 @@ describe('app api schemas', () => {
         ],
       }).items[0]?.id
     ).toBe('wmr_1');
-    expect(
-      ListBackendWorkspaceHandlesResponseSchema.parse({
-        items: [
-          {
-            backendKind: 'openshell',
-            cleanupStatus: 'pending',
-            createdAt: timestamp,
-            id: 'bwh_1',
-            materializationRecordId: 'wmr_1',
-            packageSnapshotId: 'aepsnap_1',
-            retention: 'until-reconciliation',
-            transportRefs: [
-              {
-                kind: 'materialized-root',
-                ref: 'workspace://ws_00000000-0000-7000-8000-000000000001/repo_default',
-              },
-            ],
-            updatedAt: timestamp,
-            workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          },
-        ],
-      }).items[0]?.id
-    ).toBe('bwh_1');
     expect(
       ListWorkerOutputManifestsResponseSchema.parse({ items: [outputManifest] }).items[0]?.id
     ).toBe('wom_1');
@@ -4538,6 +4491,7 @@ describe('app api schemas', () => {
         threadId,
         intervalSeconds: 60,
         responsibleUserId,
+        runsForUserId: null,
         actor: {
           kind: 'automation',
           id: automationId,
@@ -5009,9 +4963,13 @@ describe('app api schemas', () => {
         createdAt: timestamp,
         source: {
           type: 'knowledge',
+          ownerScope: {
+            kind: 'workspace',
+            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          },
           knowledgeProposalId: 'knowledge_proposal_demo',
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          proposalDigest: knowledgeProposalDigest,
+          versionNumber: 1,
           baseRevision: knowledgeBaseRevision,
           candidateRevision: knowledgeCandidateRevision,
           status: 'pending',
@@ -5166,8 +5124,6 @@ describe('app api schemas', () => {
         SubmitKnowledgeProposalDecisionRequestSchema.parse({
           requestId: requestIds[decision],
           decision,
-          proposalDigest: knowledgeProposalDigest,
-          baseRevision: knowledgeBaseRevision,
           candidateRevision: knowledgeCandidateRevision,
         }).decision
       ).toBe(decision);
@@ -5177,6 +5133,7 @@ describe('app api schemas', () => {
       review: {
         reviewId: 'kr_00000000-0000-7612-9103-c189935bbc75',
         proposalId: 'kp_demo',
+        versionNumber: 1,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         ownerScope: {
           kind: 'workspace' as const,
@@ -5187,7 +5144,6 @@ describe('app api schemas', () => {
         requestId: requestIds.accepted,
         decision: 'accepted' as const,
         actor: { kind: 'user' as const, id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
-        proposalDigest: knowledgeProposalDigest,
         knowledgePageId,
         contentDigest: knowledgeContentDigest,
         targetAbsentAtDecision: true as const,
@@ -5241,8 +5197,6 @@ describe('app api schemas', () => {
   ])('rejects removed knowledge proposal request %s', (_name, request) => {
     expect(
       SubmitKnowledgeProposalDecisionRequestSchema.safeParse({
-        proposalDigest: knowledgeProposalDigest,
-        baseRevision: knowledgeBaseRevision,
         candidateRevision: knowledgeCandidateRevision,
         ...request,
       }).success
@@ -5904,5 +5858,50 @@ describe('knowledge notebook list and retrieval pagination contracts', () => {
       limit: 5,
       cursor: 'opaque',
     });
+
+    const workspaceMasksDef =
+      appApiSchemas.KNOWLEDGE_NOTEBOOK_OPERATION_DEFINITIONS['knowledge.notebook.masks'];
+    expect(
+      workspaceMasksDef.inputSchema.parse({
+        workspaceId,
+        includeLifted: true,
+        limit: 25,
+        cursor: 'opaque',
+      })
+    ).toEqual({ workspaceId, includeLifted: true, limit: 25, cursor: 'opaque' });
+    expect(workspaceMasksDef.inputSchema.safeParse({ workspaceId, limit: 0 }).success).toBe(false);
+    expect(workspaceMasksDef.inputSchema.safeParse({ workspaceId, limit: 201 }).success).toBe(
+      false
+    );
+    expect(workspaceMasksDef.inputSchema.safeParse({ workspaceId, cursor: '' }).success).toBe(
+      false
+    );
+    expect(
+      workspaceMasksDef.outputSchema.parse({ workspaceId, masks: [], nextCursor: null })
+    ).toEqual({ workspaceId, masks: [], nextCursor: null });
+
+    const serverMasksDef =
+      appApiSchemas.SERVER_THREAD_OPERATION_DEFINITIONS['knowledge.server.masks'];
+    expect(
+      serverMasksDef.inputSchema.parse({ includeLifted: false, limit: 50, cursor: 'opaque' })
+    ).toEqual({ includeLifted: false, limit: 50, cursor: 'opaque' });
+    expect(serverMasksDef.inputSchema.safeParse({ limit: 201 }).success).toBe(false);
+    expect(serverMasksDef.outputSchema.parse({ masks: [], nextCursor: 'next' })).toEqual({
+      masks: [],
+      nextCursor: 'next',
+    });
+
+    expect(
+      appApiSchemas.KnowledgeConflictDetailsSchema.parse({
+        reason: 'suppressed_page_conflict',
+        pageIds: ['index', 'lessons/secret'],
+      })
+    ).toEqual({ reason: 'suppressed_page_conflict', pageIds: ['index', 'lessons/secret'] });
+    expect(
+      appApiSchemas.KnowledgeConflictDetailsSchema.safeParse({
+        reason: 'suppressed_page_conflict',
+        pageIds: [],
+      }).success
+    ).toBe(false);
   });
 });

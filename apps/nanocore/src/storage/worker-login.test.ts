@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,8 +7,8 @@ import {
   type AgentEnvironmentPackage,
   AgentEnvironmentPackageSchema,
 } from '@openkit/config-schema';
-import { allocateEntityId } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { allocateEntityId, deriveEntityId, PolicyDelegationV1Schema } from '@openkit/protocol';
+import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -17,17 +17,39 @@ import {
   WorkerHarness,
   type WorkerResidentAdapter,
 } from '../../../../packages/worker-shim/src/index.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreApp, CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
+import type { HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
+import {
+  createStructuredWorkerDelegationRequest,
+  serializeStructuredWorkerDelegationRequest,
+} from '../internal-agents/delegation.js';
+import { PolicyInterception } from '../policy/interception.js';
+import { workspaceContainerResource } from '../runtime/goal-task-plan.js';
+import { workerInputId } from '../runtime/turn-command-operations.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createThread } from '../runtime/work-history-writes.js';
+import {
+  createWorkerHarnessBroker,
+  type WorkerHarnessBroker,
+} from '../runtime/worker-harness-broker.js';
 import { createWorkerLogin, planWorkerLogin } from '../runtime/worker-login.js';
-import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
+import { createWorkerTurnRunner } from '../runtime/worker-turn-runner.js';
+import {
+  closeRevokedCredentialBindings,
+  createVaultOperationImplementations,
+} from '../vault/vault-operation-implementations.js';
 import * as vaultStorage from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { inlineContentBody } from './content-body.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { getCoreStorageClient } from './core-write-entry.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import * as executionStorage from './execution-turn-storage-ops.js';
+import { workspaceGenerationPath } from './fs-layout.js';
+import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
 
 const ACCESS = 'access-token-of-the-login-owner';
@@ -55,7 +77,13 @@ afterEach(async () => {
 });
 
 /** A running Worker whose package declares a login that its owner shared with the Workspace. */
-async function runningWorker(material = { access: ACCESS, account: ACCOUNT }) {
+async function runningWorker(
+  material = { access: ACCESS, account: ACCOUNT },
+  options: {
+    readonly skipPlan?: boolean;
+    readonly runtimeConfig?: Pick<RuntimeConfigManager, 'current'>;
+  } = {}
+) {
   const ownerId = allocateEntityId('usr');
   const fixture = createStorageFixture([ownerId]);
   cleanups.push(() => fixture.close());
@@ -118,9 +146,28 @@ async function runningWorker(material = { access: ACCESS, account: ACCOUNT }) {
     grantId,
   });
   const { threadId, turnId, launchId } = environment.scope;
+  const createdAt = new Date().toISOString();
+  await createThread(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
+    id: threadId,
+    owner: { kind: 'workspace', workspaceId },
+    name: 'Worker login test thread',
+    preview: 'Worker login test thread',
+    status: 'active',
+    entryPath: 'conversation',
+    visibility: 'workspace',
+    createdAt,
+    updatedAt: createdAt,
+  } as never);
+  const runtimeConfigManager = {
+    current: () => ({
+      openKitConfig: { policy: { mediation: { schemaVersion: 1, statements: [] } } },
+      workspaceConfigs: [{ workspaceId, config: { workspace: {} } }],
+      agentManifests: [],
+    }),
+  } as unknown as RuntimeConfigManager;
   const attemptId = allocateEntityId('attempt');
   const harnessHandleId = `handle-${launchId}`;
-  await planWorkerLogin(dataRoot, environment);
+  if (!options.skipPlan) await planWorkerLogin(dataRoot, environment);
 
   let hasOpenAttempt = true;
   let deadline = deadlineFromTimeoutMs(60_000);
@@ -154,7 +201,12 @@ async function runningWorker(material = { access: ACCESS, account: ACCOUNT }) {
   const app = new Hono() as unknown as CoreApp;
   broker.mountRoutes(app);
   createWorkerLogin(
-    { dataRoot, vault, admission: { dataRoot } as unknown as CoreServices['admission'] },
+    {
+      dataRoot,
+      vault,
+      admission: { dataRoot } as unknown as CoreServices['admission'],
+      ...(options.runtimeConfig ? { runtimeConfig: options.runtimeConfig } : {}),
+    },
     {
       gateway: broker.gateway,
       readWorkerAdmission,
@@ -222,7 +274,20 @@ async function runningWorker(material = { access: ACCESS, account: ACCOUNT }) {
       { grantId }
     );
   return {
-    ...{ fixture, dataRoot, root, environment, token, app, send, requests, secrets, broker },
+    ...{
+      fixture,
+      dataRoot,
+      root,
+      environment,
+      token,
+      app,
+      send,
+      requests,
+      secrets,
+      broker,
+      vault,
+      runtimeConfigManager,
+    },
     ...{ ownerId, workspaceId, referenceId, grantId, attemptId, harnessHandleId, receipts, uses },
     endAttempt: () => {
       hasOpenAttempt = false;
@@ -462,46 +527,118 @@ it('refuses a login that its owner withdraws while Core opens it', async () => {
   expectNoCredentialLeft(worker);
 });
 
+const personalContextOf = (ownerId: string) => ({
+  kind: 'public' as const,
+  modelRole: null,
+  actor: { kind: 'local' as const, userId: ownerId },
+  actorRef: { kind: 'user' as const, id: ownerId },
+  caller: { kind: 'user' as const, userId: ownerId, isDeploymentAdministrator: false },
+  scope: { kind: 'user' as const, userId: ownerId },
+  recheckAdmission: async () => {},
+});
+
+const asOwner = <T>(dataRoot: string, ownerId: string, run: () => Promise<T>): Promise<T> =>
+  withWorkerWorkspaceMembership(
+    { dataRoot },
+    { mode: 'all', actor: { kind: 'local', userId: ownerId } },
+    run
+  );
+
 // A-VLT-13, A-VLT-22
-it.each(['its owner withdraws', 'its owner quarantines'])(
-  'names the Worker that must stop when it can have a login that %s',
-  async (name) => {
-    const worker = await runningWorker();
-    const { dataRoot, grantId, referenceId, ownerId, environment } = worker;
-    const { workspaceId, launchId } = environment.scope;
-    // The Harness got the answer of Core, and nobody confirmed that the login arrived.
-    expect(await worker.send(worker.requests.acquire)).toMatchObject({ status: 200 });
-    expect(await worker.receipts()).toEqual([]);
-    const stopWorkersOf = vi.fn(async () => {});
-    await closeRevokedCredentialBindings(
-      { dataRoot, stopWorkersOf },
-      name === 'its owner withdraws'
-        ? { grantId, workspaceId }
-        : { referenceId, owner: { ownerScope: 'user', userId: ownerId }, loginQuarantine: true }
-    );
-    expect(stopWorkersOf.mock.calls).toEqual([[[launchId]]]);
-  }
-);
+it('keeps the Worker running on ordinary withdrawal and stops it on quarantine', async () => {
+  const worker = await runningWorker();
+  const { dataRoot, grantId, referenceId, ownerId, environment, vault } = worker;
+  const { workspaceId, launchId, threadId, turnId } = environment.scope;
+  // The Harness got the answer of Core, and nobody confirmed that the login arrived.
+  expect(await worker.send(worker.requests.acquire)).toMatchObject({ status: 200 });
+  expect(await worker.receipts()).toEqual([]);
+  const open = vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain');
+  open.mockResolvedValue([
+    {
+      workspaceId,
+      members: [{ workspaceId, launchId, threadId, turnId }],
+      historicalLaunchIds: [],
+    },
+  ] as never);
+
+  // Ordinary withdrawal stops no Worker and names the open holder.
+  const ordinary = await closeRevokedCredentialBindings({ dataRoot }, { grantId, workspaceId });
+  expect(ordinary).toEqual({
+    turns: [{ threadId, turnId }],
+    hiddenCount: 0,
+    complete: true,
+  });
+
+  // Quarantine is emergency: it stops the Worker and reports stoppedTurns/stillMayHave.
+  const stopWorkersOf = vi.fn(async (ids: readonly string[]) => {
+    open.mockResolvedValue([]);
+    return new Map(ids.map((id) => [id, 'proved' as const]));
+  });
+  const ops = createVaultOperationImplementations({
+    coreDb: { dataRoot },
+    vaultUnlockState: vault,
+    runtimeConfigManager: worker.runtimeConfigManager,
+    policyInterception: new PolicyInterception(),
+    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
+    stopWorkersOf,
+  });
+  const quarantined = await asOwner(dataRoot, ownerId, async () =>
+    ops['vault.login-quarantine']({ referenceId }, personalContextOf(ownerId))
+  );
+  expect(stopWorkersOf.mock.calls).toEqual([[[launchId]]]);
+  expect(quarantined).toMatchObject({
+    referenceId,
+    quarantined: true,
+    stoppedTurns: { turns: [{ threadId, turnId }], hiddenCount: 0, complete: true },
+    stillMayHave: { turns: [], hiddenCount: 0, complete: true },
+  });
+});
 
 // A-VLT-22
-it('stops the Worker that a use names, and gives no proof, when the plan of the use cannot be read', async () => {
-  const { dataRoot, grantId, environment, send, requests } = await runningWorker();
+it('stops the Worker that a use names, and reports the holder list incomplete, when the plan of the use cannot be read', async () => {
+  const {
+    dataRoot,
+    referenceId,
+    grantId,
+    ownerId,
+    environment,
+    send,
+    requests,
+    vault,
+    runtimeConfigManager,
+  } = await runningWorker();
   const { workspaceId, launchId } = environment.scope;
   expect(await send(requests.acquire)).toMatchObject({ status: 200 });
   vi.spyOn(vaultStorage, 'getVaultInjectionPlanOffMain').mockRejectedValue(
     new Error('Unreadable.')
   );
-  const stopWorkersOf = vi.fn(async () => {});
-  await expect(
-    closeRevokedCredentialBindings({ dataRoot, stopWorkersOf }, { grantId, workspaceId })
-  ).rejects.toMatchObject({ code: 'credential_containment_unresolved' });
+  // Ordinary inspection reports incomplete instead of failing.
+  const ordinary = await closeRevokedCredentialBindings({ dataRoot }, { grantId, workspaceId });
+  expect(ordinary.complete).toBe(false);
+
+  // Emergency quarantine stops the known launch and reports stillMayHave.complete === false.
+  const stopWorkersOf = vi.fn(
+    async (ids: readonly string[]) => new Map(ids.map((id) => [id, 'proved' as const]))
+  );
+  const ops = createVaultOperationImplementations({
+    coreDb: { dataRoot },
+    vaultUnlockState: vault,
+    runtimeConfigManager,
+    policyInterception: new PolicyInterception(),
+    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
+    stopWorkersOf,
+  });
+  const quarantined = await asOwner(dataRoot, ownerId, async () =>
+    ops['vault.login-quarantine']({ referenceId }, personalContextOf(ownerId))
+  );
   expect(stopWorkersOf.mock.calls).toEqual([[[launchId]]]);
+  expect(quarantined.stillMayHave.complete).toBe(false);
 });
 
 // A-VLT-22
-it('stops the Workers that it knows, and gives no proof while another Workspace with a Worker cannot be read', async () => {
+it('stops the Workers that it knows, and reports the holder list incomplete while another Workspace with a Worker cannot be read', async () => {
   const worker = await runningWorker();
-  const { dataRoot, referenceId, ownerId, environment } = worker;
+  const { dataRoot, referenceId, ownerId, environment, vault } = worker;
   expect(await worker.send(worker.requests.acquire)).toMatchObject({ status: 200 });
   const unreadable = allocateEntityId('ws');
   const homes = await vaultStorage.listVaultHomesOffMain(dataRoot);
@@ -521,18 +658,580 @@ it('stops the Workers that it knows, and gives no proof while another Workspace 
     }
   );
   const open = vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain');
-  open.mockResolvedValue([{ workspaceId: unreadable, members: [] }] as never);
-  const stopWorkersOf = vi.fn(async () => {});
-  const withdrawal = () =>
-    closeRevokedCredentialBindings(
-      { dataRoot, stopWorkersOf },
-      { referenceId, owner: { ownerScope: 'user', userId: ownerId }, loginQuarantine: true }
-    );
-  await expect(withdrawal()).rejects.toMatchObject({ code: 'credential_containment_unresolved' });
-  expect(stopWorkersOf.mock.calls).toEqual([[[environment.scope.launchId]]]);
+  open.mockResolvedValue([
+    { workspaceId: unreadable, members: [], historicalLaunchIds: [] },
+  ] as never);
+  const stopWorkersOf = vi.fn(
+    async (ids: readonly string[]) => new Map(ids.map((id) => [id, 'proved' as const]))
+  );
+  const ops = createVaultOperationImplementations({
+    coreDb: { dataRoot },
+    vaultUnlockState: vault,
+    runtimeConfigManager: worker.runtimeConfigManager,
+    policyInterception: new PolicyInterception(),
+    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
+    stopWorkersOf,
+  });
+  const first = await asOwner(dataRoot, ownerId, async () =>
+    ops['vault.login-quarantine']({ referenceId }, personalContextOf(ownerId))
+  );
+  expect(first.stillMayHave.complete).toBe(false);
+  expect(stopWorkersOf.mock.calls).toEqual([
+    [
+      [environment.scope.launchId],
+      {
+        pendingMarks: [
+          expect.objectContaining({
+            ownerScope: 'workspace',
+            workspaceId: unreadable,
+            referenceId,
+          }),
+        ],
+      },
+    ],
+  ]);
   // Its last Sandbox closes, so no Worker there can have the login any more.
   open.mockResolvedValue([]);
-  await withdrawal();
+  const second = await asOwner(dataRoot, ownerId, async () =>
+    ops['vault.login-quarantine']({ referenceId }, personalContextOf(ownerId))
+  );
+  expect(second.stillMayHave).toEqual({ turns: [], hiddenCount: 0, complete: true });
+});
+
+// A-VLT-13, A-VLT-22: 28e5fe96 #1/#3 — unreadable homes or failed stop-wish write marks stillMayHave incomplete.
+it('reports stillMayHave incomplete on vault.login-quarantine when stop-wish marking fails on an open Workspace or when homes cannot be read', async () => {
+  const worker = await runningWorker();
+  const { dataRoot, referenceId, ownerId, environment, vault } = worker;
+  const { workspaceId, launchId, threadId, turnId } = environment.scope;
+  expect(await worker.send(worker.requests.acquire)).toMatchObject({ status: 200 });
+  const open = vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain');
+  open.mockResolvedValue([
+    {
+      workspaceId,
+      members: [{ workspaceId, launchId, threadId, turnId }],
+      historicalLaunchIds: [],
+    },
+  ] as never);
+  const stopWorkersOf = vi.fn(
+    async (ids: readonly string[]) => new Map(ids.map((id) => [id, 'unproved' as const]))
+  );
+  const ops = createVaultOperationImplementations({
+    coreDb: { dataRoot },
+    vaultUnlockState: vault,
+    runtimeConfigManager: worker.runtimeConfigManager,
+    policyInterception: new PolicyInterception(),
+    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
+    stopWorkersOf,
+  });
+
+  // Case 1: Workspace vault_use_records is readable (so holder lookup succeeds) but unwritable (mark fails).
+  const wsDbPath = workspaceGenerationPath(
+    join(dataRoot, 'workspaces', workspaceId),
+    workspaceId,
+    1
+  );
+  const wsDb = new Database(wsDbPath);
+  try {
+    wsDb.exec(
+      "CREATE TRIGGER block_stop_wish_mark BEFORE UPDATE ON vault_use_records BEGIN SELECT RAISE(ABORT, 'stop_wish_unwritable'); END"
+    );
+  } finally {
+    wsDb.close();
+  }
+  try {
+    const unwritable = await asOwner(dataRoot, ownerId, async () =>
+      ops['vault.login-quarantine']({ referenceId }, personalContextOf(ownerId))
+    );
+    expect(unwritable.quarantined).toBe(true);
+    expect(unwritable.stillMayHave).toEqual({
+      turns: [{ threadId, turnId }],
+      hiddenCount: 0,
+      complete: false,
+    });
+  } finally {
+    const cleanup = new Database(wsDbPath);
+    try {
+      cleanup.exec('DROP TRIGGER IF EXISTS block_stop_wish_mark');
+    } finally {
+      cleanup.close();
+    }
+  }
+
+  // Case 2a: a single transient failure of listVaultHomesOffMain is retried once and succeeds.
+  const homesSpy = vi
+    .spyOn(vaultStorage, 'listVaultHomesOffMain')
+    .mockRejectedValueOnce(new Error('Transient homes read error.'));
+  const homesRetried = await asOwner(dataRoot, ownerId, async () =>
+    ops['vault.login-quarantine']({ referenceId }, personalContextOf(ownerId))
+  );
+  expect(homesRetried.stillMayHave.complete).toBe(true);
+  homesSpy.mockRestore();
+
+  // Case 2b: two consecutive failures of listVaultHomesOffMain during store() mark stillMayHave
+  // incomplete and hand an all-workspaces pending stop-wish mark to stopWorkersOf.
+  stopWorkersOf.mockClear();
+  vi.spyOn(vaultStorage, 'listVaultHomesOffMain')
+    .mockRejectedValueOnce(new Error('Homes unreadable during stop-wish marking (attempt 1).'))
+    .mockRejectedValueOnce(new Error('Homes unreadable during stop-wish marking (attempt 2).'));
+  const homesFailed = await asOwner(dataRoot, ownerId, async () =>
+    ops['vault.login-quarantine']({ referenceId }, personalContextOf(ownerId))
+  );
+  expect(homesFailed.stillMayHave.complete).toBe(false);
+  expect(stopWorkersOf).toHaveBeenCalledWith([launchId], {
+    pendingMarks: [
+      expect.objectContaining({
+        ownerScope: 'all-workspaces',
+        referenceId,
+      }),
+    ],
+  });
+});
+
+// A-VLT-13: 28e5fe96 #2 — Sandbox-level launchId without a matching member row is still captured.
+it('captures a Sandbox launchId even when members does not list it during vault.login-quarantine', async () => {
+  const worker = await runningWorker();
+  const { dataRoot, referenceId, ownerId, environment, vault } = worker;
+  const { workspaceId, launchId, threadId, turnId } = environment.scope;
+  expect(await worker.send(worker.requests.acquire)).toMatchObject({ status: 200 });
+  vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain').mockResolvedValue([
+    { workspaceId, launchId, threadId, turnId, members: [], historicalLaunchIds: [] },
+  ] as never);
+  const stopWorkersOf = vi.fn(
+    async (ids: readonly string[]) => new Map(ids.map((id) => [id, 'unproved' as const]))
+  );
+  const ops = createVaultOperationImplementations({
+    coreDb: { dataRoot },
+    vaultUnlockState: vault,
+    runtimeConfigManager: worker.runtimeConfigManager,
+    policyInterception: new PolicyInterception(),
+    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
+    stopWorkersOf,
+  });
+  const quarantined = await asOwner(dataRoot, ownerId, async () =>
+    ops['vault.login-quarantine']({ referenceId }, personalContextOf(ownerId))
+  );
+  expect(quarantined.stillMayHave.turns).toEqual([{ threadId, turnId }]);
+  const wsDb = new Database(
+    workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1),
+    { readonly: true }
+  );
+  try {
+    const wishes = wsDb
+      .prepare(
+        'SELECT launch_id, stop_requested_at FROM vault_use_records WHERE stop_requested_at IS NOT NULL'
+      )
+      .all() as { readonly launch_id: string; readonly stop_requested_at: string }[];
+    expect(wishes.some((row) => row.launch_id === launchId)).toBe(true);
+  } finally {
+    wsDb.close();
+  }
+});
+
+// A-VLT-13: a33b1823 #5 — when the post-wait holder reading fails while a stop is unproved,
+// the unproved Worker is NOT counted as stopped and stays named in stillMayHave.
+it('keeps unproved holders in stillMayHave and counts zero stopped when the second holder read fails', async () => {
+  const worker = await runningWorker();
+  const { dataRoot, referenceId, ownerId, environment, vault } = worker;
+  const { workspaceId, launchId, threadId, turnId } = environment.scope;
+  expect(await worker.send(worker.requests.acquire)).toMatchObject({ status: 200 });
+  const open = vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain');
+  const openSandbox = [
+    {
+      workspaceId,
+      launchId,
+      members: [{ workspaceId, launchId, threadId, turnId }],
+      historicalLaunchIds: [],
+    },
+  ];
+  // Call 1: store() open sandbox lookup; Call 2: before findCredentialHolders; Call 3: after findCredentialHolders (FAILS!).
+  open
+    .mockResolvedValueOnce(openSandbox as never)
+    .mockResolvedValueOnce(openSandbox as never)
+    .mockRejectedValueOnce(new Error('Open Sandboxes unreadable on post-wait read.'));
+  const stopWorkersOf = vi.fn(
+    async (ids: readonly string[]) => new Map(ids.map((id) => [id, 'unproved' as const]))
+  );
+  const ops = createVaultOperationImplementations({
+    coreDb: { dataRoot },
+    vaultUnlockState: vault,
+    runtimeConfigManager: worker.runtimeConfigManager,
+    policyInterception: new PolicyInterception(),
+    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
+    stopWorkersOf,
+  });
+  const quarantined = await asOwner(dataRoot, ownerId, async () =>
+    ops['vault.login-quarantine']({ referenceId }, personalContextOf(ownerId))
+  );
+  expect(quarantined.stoppedTurns).toEqual({ turns: [], hiddenCount: 0, complete: false });
+  expect(quarantined.stillMayHave).toEqual({
+    turns: [{ threadId, turnId }],
+    hiddenCount: 0,
+    complete: false,
+  });
+});
+
+// A-VLT-13, KH #3 & KH #4: vault.secret-emergency-revoke writes an Audit event on failed write
+// and on unknown outcome (under one Audit ID), and marks stillMayHave incomplete when the stop
+// wish cannot be stored while a Sandbox is open in that Workspace.
+it('records Audit on failed and unknown emergency secret withdrawal and marks stillMayHave incomplete when stop-wish marking fails', async () => {
+  const worker = await runningWorker();
+  const { dataRoot, ownerId, workspaceId, vault, runtimeConfigManager, environment } = worker;
+  const { launchId, threadId, turnId } = environment.scope;
+  const secretRefId = allocateEntityId('vault');
+  await vault.backend().store(
+    {
+      referenceId: secretRefId,
+      material: 'workspace-emergency-audit-secret',
+      metadata: { ownerScope: 'workspace', workspaceId },
+    },
+    async () =>
+      (
+        await vaultStorage.createVaultReferenceOffMain(dataRoot, {
+          referenceId: secretRefId,
+          ownerScope: 'workspace',
+          workspaceId,
+          displayName: 'Audit Secret',
+          secretKind: 'github-token',
+          backendKind: 'encrypted-file',
+          backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${secretRefId}`,
+        })
+      ).reference
+  );
+  const wsContext = {
+    kind: 'public' as const,
+    delivery: 'human' as const,
+    modelRole: null,
+    actor: { kind: 'session' as const, userId: ownerId },
+    actorRef: { kind: 'user' as const, id: ownerId },
+    caller: { kind: 'user' as const, userId: ownerId, isDeploymentAdministrator: true },
+    scope: { kind: 'workspace' as const, workspaceId },
+    recheckAdmission: async () => {},
+  };
+  const open = vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain');
+  open.mockResolvedValue([
+    {
+      workspaceId,
+      launchId,
+      members: [{ workspaceId, launchId, threadId, turnId }],
+      historicalLaunchIds: [],
+    },
+  ] as never);
+  const stopWorkersOf = vi.fn(
+    async (ids: readonly string[]) => new Map(ids.map((id) => [id, 'unproved' as const]))
+  );
+  const ops = createVaultOperationImplementations({
+    coreDb: { dataRoot },
+    vaultUnlockState: vault,
+    runtimeConfigManager,
+    policyInterception: new PolicyInterception(),
+    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
+    stopWorkersOf,
+  });
+
+  const wsDbPath = workspaceGenerationPath(
+    join(dataRoot, 'workspaces', workspaceId),
+    workspaceId,
+    1
+  );
+  const readEmergencyAudits = () => {
+    const db = new Database(wsDbPath, { readonly: true });
+    try {
+      return db
+        .prepare(
+          "SELECT action, outcome, error_code, summary FROM audit_events WHERE action = 'vault.secret-emergency-revoke' ORDER BY rowid ASC"
+        )
+        .all() as {
+        readonly action: string;
+        readonly outcome: string;
+        readonly error_code: string | null;
+        readonly summary: string;
+      }[];
+    } finally {
+      db.close();
+    }
+  };
+
+  // 1. Failed write (non-unknown error before commit) writes one 'failed' Audit event.
+  const revokeSpy = vi
+    .spyOn(vaultStorage, 'revokeVaultReferenceOffMain')
+    .mockRejectedValueOnce(new Error('Disk temporarily unavailable before commit.'))
+    .mockRejectedValueOnce(new ControlStoreWorkerError('commit-unknown', 'unknown'));
+  await expect(
+    asOwner(dataRoot, ownerId, () =>
+      ops['vault.secret-emergency-revoke']({ workspaceId, referenceId: secretRefId }, wsContext)
+    )
+  ).rejects.toThrow();
+  expect(readEmergencyAudits()).toMatchObject([
+    { action: 'vault.secret-emergency-revoke', outcome: 'failed' },
+  ]);
+
+  // 2. Lost / unknown commit answer writes one 'unknown' Audit event.
+  await expect(
+    asOwner(dataRoot, ownerId, () =>
+      ops['vault.secret-emergency-revoke']({ workspaceId, referenceId: secretRefId }, wsContext)
+    )
+  ).rejects.toThrow();
+  expect(readEmergencyAudits()).toMatchObject([
+    { action: 'vault.secret-emergency-revoke', outcome: 'failed' },
+    { action: 'vault.secret-emergency-revoke', outcome: 'unknown' },
+  ]);
+  revokeSpy.mockRestore();
+
+  // 3. Unwritable vault_use_records while a Sandbox is open: secret is still revoked,
+  //    succeeded Audit event is written once (no duplicate), and stillMayHave.complete is false!
+  const wsGrantId = allocateEntityId('grant');
+  await vaultStorage.createVaultGrantOffMain(dataRoot, {
+    grantId: wsGrantId,
+    vaultReferenceId: secretRefId,
+    ownerScope: 'workspace',
+    workspaceId,
+    allowedInjectionPaths: ['runtime-file'],
+    lifetime: 'workspace',
+  });
+  await vaultStorage.createVaultUseRecordOffMain(dataRoot, {
+    useId: allocateEntityId('vu'),
+    ownerScope: 'workspace',
+    workspaceId,
+    vaultReferenceId: secretRefId,
+    materialVersion: 1,
+    backendKind: 'encrypted-file',
+    resolvingPath: 'grant',
+    grantId: wsGrantId,
+    launchId,
+    outcome: 'succeeded',
+    usedAt: new Date().toISOString(),
+  });
+  const blockDb = new Database(wsDbPath);
+  try {
+    blockDb.exec(
+      "CREATE TRIGGER block_secret_stop_wish BEFORE UPDATE ON vault_use_records BEGIN SELECT RAISE(ABORT, 'stop_wish_unwritable'); END"
+    );
+  } finally {
+    blockDb.close();
+  }
+  try {
+    const res = await asOwner(dataRoot, ownerId, () =>
+      ops['vault.secret-emergency-revoke']({ workspaceId, referenceId: secretRefId }, wsContext)
+    );
+    expect(res.status).toBe('revoked');
+    expect(res.stillMayHave.complete).toBe(false);
+    expect(readEmergencyAudits()).toMatchObject([
+      { action: 'vault.secret-emergency-revoke', outcome: 'failed' },
+      { action: 'vault.secret-emergency-revoke', outcome: 'unknown' },
+      { action: 'vault.secret-emergency-revoke', outcome: 'succeeded' },
+    ]);
+    expect(stopWorkersOf).toHaveBeenCalledWith([launchId], {
+      pendingMarks: [
+        expect.objectContaining({
+          ownerScope: 'workspace',
+          workspaceId,
+          referenceId: secretRefId,
+        }),
+      ],
+    });
+  } finally {
+    const cleanDb = new Database(wsDbPath);
+    try {
+      cleanDb.exec('DROP TRIGGER IF EXISTS block_secret_stop_wish');
+    } finally {
+      cleanDb.close();
+    }
+  }
+});
+
+// A-VLT-13: a single uncommitted SQL failure on the combined emergency revoke +
+// stop-wish write retries the exact combined write once, persists stop_requested_at on the normal
+// durable path (complete: true, no fallback pendingMark), and stops the Worker when the Host returns.
+it('retries the combined emergency withdrawal write once on a transient uncommitted failure and stores stop_requested_at', async () => {
+  const worker = await runningWorker();
+  const { dataRoot, ownerId, workspaceId, vault, runtimeConfigManager, environment } = worker;
+  const { launchId, threadId, turnId } = environment.scope;
+  const secretRefId = allocateEntityId('vault');
+  await vault.backend().store(
+    {
+      referenceId: secretRefId,
+      material: 'workspace-emergency-retry-once-secret',
+      metadata: { ownerScope: 'workspace', workspaceId },
+    },
+    async () =>
+      (
+        await vaultStorage.createVaultReferenceOffMain(dataRoot, {
+          referenceId: secretRefId,
+          ownerScope: 'workspace',
+          workspaceId,
+          displayName: 'Retry Once Secret',
+          secretKind: 'github-token',
+          backendKind: 'encrypted-file',
+          backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${secretRefId}`,
+        })
+      ).reference
+  );
+  const wsGrantId = allocateEntityId('grant');
+  await vaultStorage.createVaultGrantOffMain(dataRoot, {
+    grantId: wsGrantId,
+    vaultReferenceId: secretRefId,
+    ownerScope: 'workspace',
+    workspaceId,
+    allowedInjectionPaths: ['runtime-file'],
+    lifetime: 'workspace',
+  });
+  const wsPlanId = `plan_${randomUUID()}`;
+  await vaultStorage.createVaultInjectionPlanOffMain(dataRoot, {
+    planId: wsPlanId,
+    grantId: wsGrantId,
+    grantOwner: { ownerScope: 'workspace', workspaceId },
+    injectionVisibility: 'runtime-file',
+    targetPath: '/run/secrets/token',
+    expirationBehavior: 'fail-closed',
+    revocationBehavior: 'immediate-revoke',
+    redactionRule: 'no-secret-material',
+    backendCapabilityRequirement: 'runtime-file',
+  });
+  await vaultStorage.createVaultUseRecordOffMain(dataRoot, {
+    useId: allocateEntityId('vu'),
+    ownerScope: 'workspace',
+    workspaceId,
+    vaultReferenceId: secretRefId,
+    materialVersion: 1,
+    backendKind: 'encrypted-file',
+    resolvingPath: 'grant',
+    grantId: wsGrantId,
+    planId: wsPlanId,
+    launchId,
+    outcome: 'succeeded',
+    usedAt: new Date().toISOString(),
+  });
+
+  const wsContext = {
+    kind: 'public' as const,
+    delivery: 'human' as const,
+    modelRole: null,
+    actor: { kind: 'session' as const, userId: ownerId },
+    actorRef: { kind: 'user' as const, id: ownerId },
+    caller: { kind: 'user' as const, userId: ownerId, isDeploymentAdministrator: true },
+    scope: { kind: 'workspace' as const, workspaceId },
+    recheckAdmission: async () => {},
+  };
+  let sandboxOpen = true;
+  const open = vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain');
+  open.mockImplementation(async () =>
+    sandboxOpen
+      ? ([
+          {
+            sandboxRuntimeId: allocateEntityId('sbxi'),
+            runtimeTargetId: 'target-retry-once',
+            workspaceId,
+            launchId,
+            members: [{ workspaceId, launchId, threadId, turnId }],
+            historicalLaunchIds: [],
+          },
+        ] as never)
+      : ([] as never)
+  );
+  vi.spyOn(executionStorage, 'listOpenWorkerAttemptsOffMain').mockResolvedValue([]);
+  vi.spyOn(executionStorage, 'listUnfinishedWorkerTurnsOffMain').mockResolvedValue({
+    turns: [],
+    damaged: [],
+  });
+
+  // Inject one uncommitted sql-failed error on the first combined referenceRevoke write only.
+  const storageClient = getCoreStorageClient(dataRoot);
+  const originalWrite = storageClient.write.bind(storageClient);
+  let revokeWriteAttempts = 0;
+  vi.spyOn(storageClient, 'write').mockImplementation((async (
+    target: Parameters<typeof originalWrite>[0],
+    operation: Parameters<typeof originalWrite>[1],
+    payload: Parameters<typeof originalWrite>[2]
+  ) => {
+    if (
+      typeof payload === 'object' &&
+      payload !== null &&
+      'referenceId' in payload &&
+      payload.referenceId === secretRefId &&
+      'markStopRequestedAt' in payload
+    ) {
+      revokeWriteAttempts += 1;
+      if (revokeWriteAttempts === 1) {
+        throw new ControlStoreWorkerError('sql-failed', 'not-committed');
+      }
+    }
+    return originalWrite(target, operation, payload);
+  }) as typeof originalWrite);
+
+  let hostOnline = false;
+  const hostReady = { resolve: null as (() => void) | null };
+  const shutdown = new AbortController();
+  const runner = createWorkerTurnRunner({
+    dataRoot,
+    hosts: {
+      readCurrentReadiness: () => (hostOnline ? { targetId: 'target-retry-once' } : null),
+      watchEpochEnd: () => () => {},
+      renewHostLease: () => {},
+      objectExchange: {
+        waitForSessionReady: () =>
+          hostOnline
+            ? Promise.resolve()
+            : new Promise<void>((resolve) => {
+                hostReady.resolve = resolve;
+              }),
+        startSandboxObject: vi.fn(),
+        stopSandboxObject: vi.fn(),
+      },
+    } as unknown as HostsCoreModule,
+    gateway: {} as GatewayModule,
+    runtimeConfig: runtimeConfigManager,
+    runtimeEffects: { inspectImage: vi.fn(), inspectStorage: vi.fn() },
+    broker: {
+      unregisterWorkerSession: vi.fn(),
+      unregisterHarness: vi.fn(),
+    } as unknown as WorkerHarnessBroker,
+    vault: {} as never,
+    shutdown: shutdown.signal,
+  });
+  const stopWorkersSpy = vi.spyOn(runner, 'stopWorkersOf');
+  const ops = createVaultOperationImplementations({
+    coreDb: { dataRoot },
+    vaultUnlockState: vault,
+    runtimeConfigManager,
+    policyInterception: new PolicyInterception(),
+    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
+    stopWorkersOf: (...args) => runner.stopWorkersOf(...args),
+  });
+
+  try {
+    const res = await asOwner(dataRoot, ownerId, () =>
+      ops['vault.secret-emergency-revoke']({ workspaceId, referenceId: secretRefId }, wsContext)
+    );
+    expect(revokeWriteAttempts).toBe(2);
+    expect(res.status).toBe('revoked');
+    expect(res.stillMayHave).toEqual({
+      turns: [{ threadId, turnId }],
+      hiddenCount: 0,
+      complete: true,
+    });
+    // Because the combined retry succeeded, no fallback pendingMark was passed to stopWorkersOf.
+    expect(stopWorkersSpy.mock.calls).toEqual([[[launchId]]]);
+
+    // stop_requested_at is durably persisted in SQLite for the open launch while Host is away.
+    const openWishesBefore = await vaultStorage.listOpenStopRequestedUsesOffMain(dataRoot);
+    expect(openWishesBefore.uses.some((row) => row.launchId === launchId)).toBe(true);
+
+    // Host returns and Sandbox stops: the runner settles and clears the stored stop wish without a second request.
+    sandboxOpen = false;
+    hostOnline = true;
+    hostReady.resolve?.();
+    await expect
+      .poll(
+        async () =>
+          (await vaultStorage.listOpenStopRequestedUsesOffMain(dataRoot)).uses.some(
+            (row) => row.launchId === launchId
+          ),
+        { timeout: 10_000, interval: 50 }
+      )
+      .toBe(false);
+  } finally {
+    shutdown.abort();
+  }
 });
 
 // A-VLT-19
@@ -584,6 +1283,374 @@ it('says that a record is unknown and settles it when the Worker asks again', as
   lost.mockRestore();
   expect((await worker.send(worker.requests.complete)).status).toBe(204);
   expect(await worker.receipts()).toHaveLength(1);
+});
+
+// gh-698: Goal Task Codex Login delivery stays inside the approved Plan envelope.
+it('binds Goal Task Codex Login planning and live acquisition to vault.use inside the approved Plan', async () => {
+  const runtimeConfig = {
+    current: () => ({
+      agentManifests: [{ id: 'agent_codex_host' }],
+      workspaceConfigs: [],
+    }),
+  } as unknown as Pick<RuntimeConfigManager, 'current'>;
+  const worker = await runningWorker(undefined, { skipPlan: true, runtimeConfig });
+  const { fixture, dataRoot, environment, ownerId, workspaceId } = worker;
+  const { threadId, turnId } = environment.scope;
+  const now = new Date().toISOString();
+  const goalId = `g_${randomUUID()}`;
+  const goalThreadId = allocateEntityId('th');
+  const cardId = `gc_${randomUUID()}`;
+  const planVersionId = `gp_${randomUUID()}`;
+  const approvalRequestId = `ap_${randomUUID()}`;
+  const wsResource = workspaceContainerResource(workspaceId);
+  const goalAnchor = {
+    kind: 'goal' as const,
+    id: goalId,
+    owner: { kind: 'workspace' as const, workspaceId },
+  };
+  const commitmentBytes = JSON.stringify({
+    intentBasis: { revision: 0, intent: 'Use Codex login inside Goal' },
+    cards: [{ cardId, revision: 0, description: 'Work', priority: 1 }],
+    permittedAdjustments: 'Order',
+    completionEvidence: ['Done'],
+    boundaries: 'Workspace only',
+  });
+  const planDigest = `sha256:${sha256Hex(commitmentBytes)}`;
+
+  const writePlan = (
+    actions: readonly string[],
+    resources: readonly object[],
+    notAfter?: string
+  ) => {
+    const statement = PolicyDelegationV1Schema.parse({
+      id: 'goal-login-domain',
+      kind: 'delegation',
+      state: 'inactive',
+      purpose: 'goal-domain',
+      delegate: { kind: 'agent', id: 'goal-coordinator' },
+      author: { kind: 'human', id: ownerId },
+      authority: { kind: 'human', userId: ownerId },
+      authoredAt: now,
+      source: { workspaceId, goalId, planVersionId, planDigest, approvalRequestId },
+      scope: {
+        subjects: [{ kind: 'agent', id: 'agent_codex_host' }],
+        actions,
+        resources,
+      },
+      lifetime: { anchor: goalAnchor, ...(notAfter ? { notAfter } : {}) },
+    });
+    const governedIntent = JSON.stringify({
+      operation: 'goal.plan.approve',
+      goalId,
+      planVersionId,
+      digest: planDigest,
+      bytes: commitmentBytes,
+      goalDomain: { statement, digest: policyDigest(statement) },
+    });
+    fixture.workspace
+      .prepare(
+        `INSERT OR REPLACE INTO pending_requests (
+           request_id, workspace_id, thread_id, raising_turn_id, request_item_id, kind, state,
+           resolution, requester_kind, responsible_user_id, governed_intent_json,
+           claim, delivery, created_at, updated_at, schema_version
+         ) VALUES (?, ?, ?, ?, ?, 'approval', 'resolved', 'granted', 'coordinator', ?, ?, 'finished', 'delivered', ?, ?, 1)`
+      )
+      .run(
+        approvalRequestId,
+        workspaceId,
+        goalThreadId,
+        turnId,
+        allocateEntityId('it'),
+        ownerId,
+        governedIntent,
+        now,
+        now
+      );
+  };
+
+  const writeGoalRow = (intentRevision: number) => {
+    const goalPayload = JSON.stringify({
+      schemaVersion: 1,
+      goalId,
+      workspaceId,
+      threadId: goalThreadId,
+      responsibleUserId: ownerId,
+      responsibleActorContext: { userId: ownerId, kind: 'session' },
+      intent: 'Use Codex login inside Goal',
+      intentRevision,
+      intentHistory: [
+        { revision: 0, intent: 'Use Codex login inside Goal', actorId: ownerId, at: now },
+      ],
+      activePlanVersionId: planVersionId,
+      proposedPlanVersionId: null,
+      changeRevision: 1,
+      consideredRevision: 1,
+      stopping: null,
+      disposition: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    fixture.workspace
+      .prepare(
+        `INSERT OR REPLACE INTO goals (goal_id, thread_id, payload_json, schema_version)
+         VALUES (?, ?, ?, 1)`
+      )
+      .run(goalId, goalThreadId, goalPayload);
+  };
+
+  const writeCardRow = (cancelled: boolean) => {
+    const cardPayload = JSON.stringify({
+      schemaVersion: 1,
+      goalId,
+      cardId,
+      description: 'Work',
+      priority: 1,
+      revision: 0,
+      cancelled,
+      cancellationReason: cancelled ? 'Stopped' : null,
+      stopping: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    fixture.workspace
+      .prepare(
+        `INSERT OR REPLACE INTO goal_cards (card_id, goal_id, payload_json, schema_version)
+         VALUES (?, ?, ?, 1)`
+      )
+      .run(cardId, goalId, cardPayload);
+  };
+
+  writeGoalRow(0);
+  writeCardRow(false);
+  fixture.workspace
+    .prepare(
+      `INSERT INTO goal_plan_versions (plan_version_id, goal_id, payload_json, schema_version)
+       VALUES (?, ?, ?, 1)`
+    )
+    .run(
+      planVersionId,
+      goalId,
+      JSON.stringify({
+        schemaVersion: 1,
+        planVersionId,
+        goalId,
+        sequence: 1,
+        bytes: commitmentBytes,
+        digest: planDigest,
+        commitment: JSON.parse(commitmentBytes),
+        pendingRequestId: approvalRequestId,
+        createdAt: now,
+      })
+    );
+  fixture.workspace
+    .prepare(
+      `INSERT INTO goal_card_tasks (thread_id, goal_id, card_id, payload_json, schema_version)
+       VALUES (?, ?, ?, ?, 1)`
+    )
+    .run(
+      threadId,
+      goalId,
+      cardId,
+      JSON.stringify({
+        schemaVersion: 1,
+        goalId,
+        cardId,
+        threadId,
+        planVersionId,
+        cardRevision: 0,
+        intentRevision: 0,
+      })
+    );
+  fixture.workspace
+    .prepare(
+      `INSERT OR REPLACE INTO control_threads (
+         id, workspace_id, status, schema_version, revision, record_json, agent_scopes_json, task_instances_json
+       ) VALUES (?, ?, 'active', 1, 1, ?, '{}', ?)`
+    )
+    .run(
+      threadId,
+      workspaceId,
+      JSON.stringify({
+        id: threadId,
+        owner: { kind: 'workspace', workspaceId },
+        entryPath: 'conversation',
+        name: 'Codex Login Task',
+        preview: 'Codex Login Task',
+        status: 'active',
+        visibility: 'workspace',
+        threadSource: 'worker',
+        parentThreadId: goalThreadId,
+        createdAt: now,
+        updatedAt: now,
+      }),
+      JSON.stringify({
+        [threadId]: {
+          taskId: threadId,
+          workspaceId,
+          dbGeneration: 1,
+          threadId,
+          agentScopeKey: `ws:${workspaceId}:1:task:${threadId}`,
+          originalKey: `task-create:${threadId}`,
+          state: 'Active',
+          revision: 1,
+          parent: { kind: 'goal', goalId, cardId },
+          target_terminal: null,
+          terminalReason: null,
+          cleanup_unresolved: false,
+          unresolvedIds: [],
+          terminalReceiptKey: null,
+        },
+      })
+    );
+  fixture.workspace
+    .prepare(
+      `INSERT INTO control_turns (
+         id, thread_id, status, schema_version, revision, record_json, admission_order, thread_read_order
+       ) VALUES (?, ?, 'Running', 1, 1, ?, 1, 1)`
+    )
+    .run(
+      turnId,
+      threadId,
+      JSON.stringify({
+        id: turnId,
+        threadId,
+        owner: { kind: 'workspace', workspaceId },
+        agentId: 'agent_codex_host',
+        triggerActor: { kind: 'user', id: ownerId },
+        error: null,
+        configVersion: null,
+        startedAt: now,
+        completedAt: null,
+        durationMs: null,
+      })
+    );
+  const handoffItemId = deriveEntityId('it', ['goal-task-handoff', turnId]);
+  const taskRequestText = serializeStructuredWorkerDelegationRequest(
+    createStructuredWorkerDelegationRequest({
+      objective: 'Work with Codex login',
+      acceptanceCriteria: ['Done'],
+      contextRefs: [{ kind: 'thread', id: goalThreadId }],
+      resources: [{ kind: 'policy', resource: wsResource, reason: 'Codex login uses Vault.' }],
+      expectedArtifacts: [],
+      verification: [{ kind: 'manual', description: 'Check' }],
+      reviewPolicy: { required: false, reviewers: ['human'], instructions: 'Check' },
+      escalationConditions: [],
+      constraints: { maxContextTokens: 4000, maxWorkerIterations: 1 },
+      reviewContext: null,
+    })
+  );
+  const inputItemId = workerInputId(turnId);
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const handoffItem = {
+    schemaVersion: 1,
+    id: handoffItemId,
+    owner,
+    threadId: goalThreadId,
+    turnId,
+    type: 'agent-handoff',
+    status: 'completed',
+    fromAgentId: 'goal-coordinator',
+    toAgentId: 'agent_codex_host',
+    reason: `Work directed to Thread ${threadId}.`,
+    createdAt: now,
+    completedAt: now,
+  };
+  const inputItem = {
+    schemaVersion: 1,
+    id: inputItemId,
+    owner,
+    threadId,
+    turnId,
+    type: 'user-message',
+    status: 'completed',
+    actor: { kind: 'user', id: ownerId },
+    text: taskRequestText,
+    createdAt: now,
+    completedAt: now,
+  };
+  fixture.workspace
+    .prepare(
+      `INSERT INTO control_product_entries (
+         kind, turn_id, sequence, id, revision, schema_version, content_json, identity_json,
+         is_current, turn_admission_order, item_order
+       ) VALUES ('item', ?, 1, ?, 1, 1, ?, ?, 1, 1, 1)`
+    )
+    .run(
+      turnId,
+      handoffItemId,
+      JSON.stringify({
+        status: 'completed',
+        ...inlineContentBody(owner, JSON.stringify(handoffItem)),
+      }),
+      JSON.stringify({ id: handoffItemId, turnId })
+    );
+  fixture.workspace
+    .prepare(
+      `INSERT INTO control_product_entries (
+         kind, turn_id, sequence, id, revision, schema_version, content_json, identity_json,
+         is_current, turn_admission_order, item_order
+       ) VALUES ('item', ?, 2, ?, 1, 1, ?, ?, 1, 1, 2)`
+    )
+    .run(
+      turnId,
+      inputItemId,
+      JSON.stringify({
+        status: 'completed',
+        ...inlineContentBody(owner, JSON.stringify(inputItem)),
+      }),
+      JSON.stringify({ id: inputItemId, turnId })
+    );
+
+  const authority = {
+    admission: { dataRoot },
+    runtimeConfig,
+    record: {
+      workspaceId,
+      threadId,
+      turnId,
+      triggerActor: { kind: 'user' as const, id: ownerId },
+      serverAdminTokenId: null,
+      credentialRef: null,
+    },
+  };
+
+  // 1. Plan WITHOUT vault.use refuses login planning.
+  writePlan(['tool.use'], [{ kind: 'container', container: goalAnchor }]);
+  await expect(planWorkerLogin(dataRoot, environment, authority)).rejects.toMatchObject({
+    code: 'worker_login_unavailable',
+  });
+
+  // 2. Plan WITH vault.use on Workspace container succeeds at planning and live acquisition.
+  writePlan(['tool.use', 'vault.use'], [{ kind: 'container', container: goalAnchor }, wsResource]);
+  await planWorkerLogin(dataRoot, environment, authority);
+  expect(await worker.send(worker.requests.acquire)).toMatchObject({
+    status: 200,
+    body: { accessToken: ACCESS, accountId: ACCOUNT },
+  });
+
+  // 3. Revising Goal intent keeps live login acquisition allowed.
+  writeGoalRow(1);
+  expect(await worker.send(worker.requests.acquire)).toMatchObject({
+    status: 200,
+    body: { accessToken: ACCESS, accountId: ACCOUNT },
+  });
+
+  // 4. Narrowing the Plan to drop vault.use immediately refuses live acquisition.
+  writePlan(['tool.use'], [{ kind: 'container', container: goalAnchor }]);
+  expect(await worker.send(worker.requests.acquire)).toMatchObject(refused);
+
+  // 5. Expiring the Plan (notAfter in the past) refuses live acquisition.
+  writePlan(
+    ['tool.use', 'vault.use'],
+    [{ kind: 'container', container: goalAnchor }, wsResource],
+    new Date(Date.now() - 60_000).toISOString()
+  );
+  expect(await worker.send(worker.requests.acquire)).toMatchObject(refused);
+
+  // 6. Cancelling the Card refuses live acquisition even while Plan domain is active.
+  writePlan(['tool.use', 'vault.use'], [{ kind: 'container', container: goalAnchor }, wsResource]);
+  writeCardRow(true);
+  expect(await worker.send(worker.requests.acquire)).toMatchObject(refused);
 });
 
 /** A token that names the second at which its own time is over. */

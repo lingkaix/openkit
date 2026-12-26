@@ -1,4 +1,5 @@
-import { recordServerAuditEvent } from '../audit-events.js';
+import { deriveEntityId } from '@openkit/protocol';
+import { recordServerAuditEvent, recordServerAuditEventOnce } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import {
   type ControlNanoHostTransportInput,
@@ -514,17 +515,74 @@ function decommissionInTx(
   tx: StorageWriteTx,
   input: Extract<ControlNanoHostTransportInput, { readonly kind: 'decommission' }>,
   nowIso: string
-): NanoHostTransportTokenRecord[] {
-  const atIso = input.now ? input.now.toISOString() : nowIso;
-  const { revoked, wasActive } = endHostCredentialsInTx(tx, input, atIso);
-  if (!wasActive) {
+): {
+  readonly identityId: string;
+  readonly decommissionedAt: string;
+  readonly records: NanoHostTransportTokenRecord[];
+} {
+  const isFenced = tx.get(
+    `SELECT 1 FROM nanohost_runtime_targets WHERE identity_id = ? AND lifecycle_state = 'Fenced'`,
+    input.identityId
+  );
+  if (isFenced) {
+    throw new StorageOperationRefusalError('nanohost_fenced', {
+      owner: 'Hosts',
+      check: 'decommission-fenced',
+      stage: 'execute',
+    });
+  }
+  const identity = tx.get<{ readonly status: string; readonly decommissioned_at: string | null }>(
+    `SELECT status, decommissioned_at
+     FROM nanohost_integration_identities
+     WHERE identity_id = ? AND deployment_id = ?`,
+    input.identityId,
+    input.deploymentId
+  );
+  if (!identity) {
     throw new StorageOperationRefusalError('conflict', {
       owner: 'Hosts',
       check: 'decommission-identity',
       stage: 'execute',
     });
   }
-  return revoked;
+  if (identity.status === 'active') {
+    const atIso = input.now ? input.now.toISOString() : nowIso;
+    const { revoked, wasActive } = endHostCredentialsInTx(tx, input, atIso);
+    if (!wasActive) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Hosts',
+        check: 'decommission-identity',
+        stage: 'execute',
+      });
+    }
+    return { identityId: input.identityId, decommissionedAt: atIso, records: revoked };
+  }
+  if (identity.status === 'decommissioned' && identity.decommissioned_at !== null) {
+    const decommissionedAt = identity.decommissioned_at;
+    const rows = tx.all<Omit<NanoHostTransportTokenRow, 'token_hash'>>(
+      `SELECT token_id, owner_nanohost_identity_id, token_type, scope, deployment_id,
+              status, issued_at, expires_at, revoked_at, predecessor_token_id,
+              rotation_overlap_expires_at, responsible_server_admin_actor_id,
+              last_used_at, last_used_channel, last_used_source
+       FROM nanohost_transport_tokens
+       WHERE owner_nanohost_identity_id = ? AND deployment_id = ?
+         AND status = 'revoked' AND revoked_at = ?
+       ORDER BY token_id`,
+      input.identityId,
+      input.deploymentId,
+      decommissionedAt
+    );
+    return {
+      identityId: input.identityId,
+      decommissionedAt,
+      records: rows.map(readNanoHostTransportTokenRecord),
+    };
+  }
+  throw new StorageOperationRefusalError('conflict', {
+    owner: 'Hosts',
+    check: 'decommission-identity',
+    stage: 'execute',
+  });
 }
 
 function isCoreAccessTokenUsable(
@@ -647,7 +705,7 @@ function transportResultKey(result: ControlNanoHostTransportResult): string | nu
     case 'abort':
       return result.result?.predecessor.tokenId ?? null;
     case 'decommission':
-      return result.records[0]?.ownerNanoHostIdentityId ?? null;
+      return result.identityId;
     default:
       return null;
   }
@@ -974,8 +1032,15 @@ export const hostsTransportStorageOperations = defineOwnerStorageOperations('Hos
           return { kind: 'rotation', result: rotateTokenInTx(ctx.tx, cmd, ctx.now) };
         case 'abort':
           return { kind: 'abort', result: abortRotationInTx(ctx.tx, cmd, ctx.now) };
-        case 'decommission':
-          return { kind: 'decommission', records: decommissionInTx(ctx.tx, cmd, ctx.now) };
+        case 'decommission': {
+          const decommissioned = decommissionInTx(ctx.tx, cmd, ctx.now);
+          return {
+            kind: 'decommission',
+            identityId: decommissioned.identityId,
+            decommissionedAt: decommissioned.decommissionedAt,
+            records: decommissioned.records,
+          };
+        }
       }
     },
   },
@@ -1130,15 +1195,36 @@ export async function recordNanoHostTransportAuditOffMain(
   audit: NanoHostAuditMutationInput
 ): Promise<void> {
   if (audit.kind === 'decommission-audit') {
-    await recordServerAuditEvent(dataRoot, {
-      action: 'nanohost.transport.decommission',
-      actor: audit.actorUserId ? { kind: 'user', id: audit.actorUserId } : null,
-      category: 'system',
-      outcome: 'succeeded',
-      severity: 'info',
-      resource: `nanohost-transport-identity:${audit.identityId}`,
-      summary: `NanoHost ${audit.identityId} decommissioned for deployment ${audit.deploymentId}; newly revoked ${audit.newlyRevokedCount} transport token${audit.newlyRevokedCount === 1 ? '' : 's'}; retained lineage count=${audit.retainedTokenCount}; lineage=${audit.tokenLineage || 'none'}.`,
-    });
+    const resource = `nanohost-transport-identity:${audit.identityId}`;
+    const auditEventId = deriveEntityId('aud', [
+      'nanohost.transport.decommission',
+      audit.deploymentId,
+      audit.identityId,
+      audit.decommissionedAt,
+    ]);
+    const decommissionedMs = Date.parse(audit.decommissionedAt);
+    const eventNow = Number.isFinite(decommissionedMs)
+      ? new Date(Math.max(Date.now(), decommissionedMs))
+      : new Date();
+    await recordServerAuditEventOnce(
+      dataRoot,
+      {
+        auditEventId,
+        action: 'nanohost.transport.decommission',
+        actor: audit.actorUserId ? { kind: 'user', id: audit.actorUserId } : null,
+        category: 'system',
+        outcome: 'succeeded',
+        severity: 'info',
+        resource,
+        summary: `NanoHost ${audit.identityId} decommissioned for deployment ${audit.deploymentId}; newly revoked ${audit.newlyRevokedCount} transport token${audit.newlyRevokedCount === 1 ? '' : 's'}; retained lineage count=${audit.retainedTokenCount}; lineage=${audit.tokenLineage || 'none'}.`,
+        now: eventNow,
+      },
+      {
+        action: 'nanohost.transport.decommission',
+        resource,
+        since: audit.decommissionedAt,
+      }
+    );
     return;
   }
 

@@ -70,6 +70,10 @@ export const KnowledgeMaintainRequestSchema = z
     workspaceId: WorkspaceIdSchema,
     requestId: RequestIdSchema,
     instruction: z.string().min(1).max(65_536),
+    proposalId: z
+      .string()
+      .regex(/^kp_[a-f0-9]{64}$/)
+      .optional(),
     pageIds: z
       .array(z.string().refine((id) => KnowledgeNotebookPathSchema.safeParse(`${id}.md`).success))
       .min(1)

@@ -1,7 +1,12 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseWorkspaceMcpServerCatalog } from '@openkit/config-schema';
+import {
+  DEFAULT_NATIVE_LOG_MAX_BYTES,
+  type OpenKitConfig,
+  parseWorkspaceMcpServerCatalog,
+  type WorkspaceConfig,
+} from '@openkit/config-schema';
 import { RETAINED_FORMAT_VERSION } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import { isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
@@ -358,7 +363,7 @@ describe('runtime config loading and reload planning', () => {
       'openai/gpt-5.2',
       ', "server": { "bind": { "host": "127.0.0.1", "port": 3999 } }'
     );
-    expect((await manager.reload({ mode: 'safe' })).status).toBe('applied');
+    expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
     expect(manager.status().pendingRestart).toContainEqual(
       expect.objectContaining({ path: 'server.bind' })
     );
@@ -513,7 +518,7 @@ describe('runtime config loading and reload planning', () => {
     ensureConfigTemplateSurface(dataRoot);
     const manager = createRuntimeConfigManager({ dataRoot });
 
-    expect((await manager.reload({ mode: 'safe' })).status).toBe('applied');
+    expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
     const snapshot = manager.current();
     expect(snapshot.diagnostics.filter((diagnostic) => diagnostic.severity === 'error')).toEqual(
       []
@@ -544,7 +549,7 @@ describe('runtime config loading and reload planning', () => {
           readFileSync(path, 'utf8').replace('agent-openrouter', 'absent-provider')
         );
       }
-      const reload = await manager.reload({ mode: 'safe' });
+      const reload = await manager.reload({ dryRun: false, mode: 'safe' });
       expect(reload.status).toBe('applied');
       expect(manager.current().gatewayConfig.logicalModels[0]?.id).toBe('reasoning');
       expect(
@@ -571,7 +576,7 @@ describe('runtime config loading and reload planning', () => {
     const raw = JSON.parse(readFileSync(path, 'utf8'));
     raw.logicalModels[0].routing = { strategy: 'manual', futureStrategy: 'ignored' };
     writeFileSync(path, JSON.stringify(raw));
-    expect((await manager.reload({ mode: 'safe' })).status).toBe('applied');
+    expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
     expect(manager.current().diagnostics).toContainEqual(
       expect.objectContaining({
         code: 'authored_config.unknown_key',
@@ -933,7 +938,7 @@ describe('runtime config loading and reload planning', () => {
         const next = { ...initialHost, maxActiveTurnsPerSandbox: 8 };
         writeConfiguredServer(dataRoot, 'openai/gpt-5.1', `, "nanohost": ${JSON.stringify(next)}`);
 
-        const response = await manager.reload({ mode: 'strict' });
+        const response = await manager.reload({ dryRun: false, mode: 'strict' });
 
         expect(response.status).toBe('applied');
         expect(response.plan.requiresRestart).toEqual([]);
@@ -949,7 +954,7 @@ describe('runtime config loading and reload planning', () => {
             `, "nanohost": ${JSON.stringify({ ...initialHost, maxActiveTurnsPerSandbox })}`
           );
         writeLimit(12);
-        const attainable = await manager.reload({ mode: 'strict' });
+        const attainable = await manager.reload({ dryRun: false, mode: 'strict' });
         expect(attainable.plan.applied).toContainEqual(expect.objectContaining({ path: capacity }));
         expect(manager.status().nanoHostTurnCapacity).toEqual({
           desired: 12,
@@ -965,7 +970,7 @@ describe('runtime config loading and reload planning', () => {
         const preview = await manager.reload({ mode: 'safe', dryRun: true });
         expect(preview.plan.deferred).toContainEqual(change);
         expect(manager.status().nanoHostTurnCapacity).toEqual({ desired: 12, effective: 8 });
-        const deferred = await manager.reload({ mode: 'safe' });
+        const deferred = await manager.reload({ dryRun: false, mode: 'safe' });
         expect(deferred.plan.deferred).toContainEqual(change);
         expect(deferred.plan.requiresRestart).toEqual([]);
         expect(manager.status().nanoHostTurnCapacity).toEqual({ desired: 16, effective: 8 });
@@ -974,7 +979,7 @@ describe('runtime config loading and reload planning', () => {
 
         resident = null;
         writeLimit(20);
-        const unavailable = await manager.reload({ mode: 'safe' });
+        const unavailable = await manager.reload({ dryRun: false, mode: 'safe' });
         expect(unavailable.plan.deferred).toContainEqual(
           expect.objectContaining({
             path: capacity,
@@ -1021,7 +1026,7 @@ describe('runtime config loading and reload planning', () => {
         expect(isFenced()).toBe(false);
         expect(fenceEffects).toBe(0);
 
-        const applied = await manager.reload({ mode: 'safe' });
+        const applied = await manager.reload({ dryRun: false, mode: 'safe' });
         expect(applied.status).toBe('applied');
         expect(applied.plan.applied).not.toContainEqual(capacity);
         expect(applied.plan.deferred).toEqual([capacity]);
@@ -1179,10 +1184,10 @@ describe('runtime config loading and reload planning', () => {
       const manager = createRuntimeConfigManager({ dataRoot });
       const initial = manager.current();
       write({ ...server, fileReserveBytes: -1 });
-      expect((await manager.reload({ mode: 'safe' })).status).toBe('failed');
+      expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('failed');
       expect(manager.current()).toBe(initial);
       write(undefined);
-      const reload = await manager.reload({ mode: 'safe' });
+      const reload = await manager.reload({ dryRun: false, mode: 'safe' });
       expect(reload.status).toBe('applied');
       expect(reload.plan.applied).toContainEqual(
         expect.objectContaining({ path: 'server.fileReserveBytes' })
@@ -1510,7 +1515,11 @@ describe('runtime config loading and reload planning', () => {
         models: [model],
         displayName: 'New Provider',
       });
-      expect(active.gatewayConfig.logicalModels[0]?.routes[0]?.providerModel).toBe(model);
+      const firstRoutes = active.gatewayConfig.logicalModels[0]?.routes;
+      const firstRoute = Array.isArray(firstRoutes) ? firstRoutes[0] : undefined;
+      expect(
+        firstRoute && 'providerModel' in firstRoute ? firstRoute.providerModel : undefined
+      ).toBe(model);
       expect(active.modelCatalog.providers.openrouter?.models[model]?.limit?.context).toBe(300_000);
 
       // The new route and catalog remain saved while the changed credential binding needs handover.
@@ -1705,7 +1714,7 @@ it('reload stays silent when a required API key is missing while catalog reports
     dataRoot,
     providerCredentialConfigured,
   });
-  expect((await manager.reload({ mode: 'safe' })).status).toBe('applied');
+  expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
   expect(
     manager.current().diagnostics.filter((entry) => entry.code === 'gateway.unavailable_member')
   ).toEqual([]);
@@ -1758,11 +1767,15 @@ it('RET-2 reload selects a checked log bound', async () => {
 
 describe('Capture Coverage scope resolution (#732)', () => {
   it('defaults on, inherits missing overrides and prefers the exact Workspace Task', () => {
-    const server = { schemaVersion: 1 };
-    const workspace = {
+    const server: OpenKitConfig = { schemaVersion: 1 };
+    const workspace: WorkspaceConfig = {
       schemaVersion: 1,
       workspace: {
         name: 'Coverage',
+        agents: [],
+        internalRoles: [],
+        assistant: { repositoryInspection: { enabled: false, excludedPaths: [] } },
+        roots: [],
         policy: {
           workDataCapture: { value: 'off', tasks: { taskA: { value: 'on' } } },
         },
@@ -1787,7 +1800,9 @@ describe('Capture Coverage scope resolution (#732)', () => {
     expect(
       captureCoverageBindingFromOpenKitConfig({
         schemaVersion: 1,
-        policy: { workDataCapture: { value: 'off' } },
+        policy: {
+          workDataCapture: { value: 'off', nativeLogMaxBytes: DEFAULT_NATIVE_LOG_MAX_BYTES },
+        },
       })
     ).toEqual({ scope: 'server', value: 'off' });
   });

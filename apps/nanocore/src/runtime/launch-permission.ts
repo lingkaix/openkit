@@ -1,23 +1,20 @@
-import type { Turn } from '@openkit/protocol';
+import { responsibleUserIdForActor, type Turn } from '@openkit/protocol';
+import { agentRequiredPlanRights } from '../agents/setup-resolver.js';
 import {
   type AutomationStore,
   verifyAutomationQueueEntryForDispatch,
 } from '../lib/automation-store.js';
-import { withSchedulerLaunchAuthority } from '../policy/worker-lineage-authorizer.js';
+import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { findSchedulerAdmissionForOccurrenceOffMain } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { goalTaskOperations } from './goal-task-operations.js';
-import { whyPlanRefuses } from './goal-task-plan.js';
+import { whyGoalTaskEnvelopeRefuses } from './goal-task-plan.js';
+import { evaluateTurnStartAuthority, type ThreadAccessOwner } from './thread-access.js';
 import type { AdmittedTurn, TurnStart } from './turn-execution.js';
-
-/** Why work that waits does not start after a change of its Goal, in words for the Coordinator. */
-const CHANGED_SINCE = {
-  plan: 'The Plan under which this work was given is not the approved Plan any more. Read the Goal, and give the work again under the approved Plan.',
-  intent:
-    'The intent of the Goal has changed since this work was given. Read the Goal, and give the work again if it still serves the intent.',
-};
+import { getThreadAudience, workspaceHistory } from './work-history.js';
 
 /** A Worker Turn that has not started yet, and what admitted it. */
 export interface WaitingLaunch {
@@ -28,57 +25,101 @@ export interface WaitingLaunch {
   readonly queueEntryId: string;
 }
 
+/** A proved refusal that ends a waiting Worker Turn without launching it. */
+export interface LaunchRefusal {
+  readonly code: string;
+  readonly message: string;
+}
+
+/** Outcome of checking whether a waiting Worker Turn may start under current facts. */
+export type LaunchPermission =
+  | { readonly kind: 'allowed' }
+  | { readonly kind: 'refused'; readonly refusal: LaunchRefusal }
+  | { readonly kind: 'unavailable'; readonly cause: unknown };
+
+const NOT_AUTHORIZED: LaunchRefusal = {
+  code: 'workspace_access_denied',
+  message: 'Caller no longer has authority to run this Turn.',
+};
+
 /**
- * Why what admitted a Worker Turn does not allow its start any more, or null while it does.
+ * Decides whether what admitted a Worker Turn still allows its start under current facts.
  *
- * A Turn can wait long for a Host. Everything that admitted it is asked again here and nowhere else:
- * the person that it works for, the occurrence of an Automation, and, when the Coordinator of a Goal
- * gave the work, the Plan and the intent that it was given under. After the start, the Tools of the
- * Worker have their own check.
+ * A Turn can wait long for a Host or survive a Core restart. Everything that admitted it is asked
+ * again through the single Turn-start authority rule: the responsible person's Workspace and Thread
+ * rights, the Automation occurrence, and, for every Turn of a Goal Task, the current approved Plan
+ * envelope (plus the exact Plan/intent basis for Coordinator-given work that has not started yet).
+ * Facts that cannot be read return `unavailable` instead of a refusal or allow.
  */
-export async function whyLaunchIsRefused(
-  {
-    dataRoot,
-    automationStore,
-  }: { readonly dataRoot: string; readonly automationStore: AutomationStore | undefined },
+export async function checkLaunchPermission(
+  owner: ThreadAccessOwner & { readonly automationStore: AutomationStore | undefined },
   { turn, storedTurn, start, queueEntryId }: WaitingLaunch
-): Promise<{ readonly code: string; readonly message: string } | null> {
+): Promise<LaunchPermission> {
+  const { dataRoot, runtimeConfig, automationStore } = owner;
   const { workspaceId, threadId, turnId } = turn;
   const { triggerActor, agentId } = storedTurn;
-  const notAuthorized = {
-    code: 'workspace_access_denied',
-    message: 'Caller no longer has authority to run this Turn.',
-  };
-  const humanKernel = await withSchedulerLaunchAuthority(
-    { dataRoot },
-    {
-      ...{ workspaceId, triggerActor },
-      serverAdminTokenId: start.serverAdminTokenId,
-      credentialRef: start.credential,
-    },
-    (allowed) => allowed
-  ).catch(() => null);
-  if (!humanKernel) return notAuthorized;
-  if (triggerActor.kind === 'automation') {
-    const lookup = await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, {
-      queueEntryId,
-      turnId,
-    }).catch(() => null);
-    const isCurrent =
-      automationStore &&
-      lookup?.kind === 'one' &&
-      (await verifyAutomationQueueEntryForDispatch(automationStore, lookup.entry).catch(
-        () => null
-      ));
-    if (!isCurrent) return notAuthorized;
+  try {
+    const audience = await getThreadAudience(
+      workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
+      threadId
+    );
+    if (!audience) return { kind: 'refused', refusal: NOT_AUTHORIZED };
+    const humanKernel = await evaluateTurnStartAuthority(
+      owner,
+      {
+        workspaceId,
+        triggerActor,
+        serverAdminTokenId: start.serverAdminTokenId,
+        credentialRef: start.credential,
+      },
+      { kind: 'audience', audience }
+    );
+    if (!humanKernel) return { kind: 'refused', refusal: NOT_AUTHORIZED };
+    if (triggerActor.kind === 'automation') {
+      if (!automationStore) {
+        return { kind: 'unavailable', cause: new Error('Automation store is not available.') };
+      }
+      const lookup = await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, {
+        queueEntryId,
+        turnId,
+      });
+      if (lookup.kind !== 'one') return { kind: 'refused', refusal: NOT_AUTHORIZED };
+      const isCurrent = await verifyAutomationQueueEntryForDispatch(automationStore, lookup.entry);
+      if (!isCurrent) return { kind: 'refused', refusal: NOT_AUTHORIZED };
+    }
+    const task = await getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+      goalTaskOperations.ops.scope,
+      { workspaceId, threadId, turnId, caller: CORE_CALLER }
+    );
+    if (!task) return { kind: 'allowed' };
+    const resolvedAgentId = agentId ?? '';
+    const refusal = whyGoalTaskEnvelopeRefuses(task, {
+      workspaceId,
+      agentId: resolvedAgentId,
+      responsibleUserId: responsibleUserIdForActor(triggerActor),
+      humanKernel,
+      requiredRights: agentRequiredPlanRights(
+        runtimeConfig.current(),
+        workspaceId,
+        resolvedAgentId
+      ),
+      isGiven: task.isGiven,
+    });
+    return refusal
+      ? { kind: 'refused', refusal: { code: refusal.code, message: refusal.message } }
+      : { kind: 'allowed' };
+  } catch (cause) {
+    if (
+      (cause instanceof StorageOperationRefusalError || cause instanceof OperationError) &&
+      cause.status < 500
+    ) {
+      return {
+        kind: 'refused',
+        refusal:
+          cause.status === 404 ? NOT_AUTHORIZED : { code: cause.code, message: cause.message },
+      };
+    }
+    return { kind: 'unavailable', cause };
   }
-  const task = await getCoreStorageClient(dataRoot).read(
-    await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
-    goalTaskOperations.ops.scope,
-    { workspaceId, threadId, turnId, caller: CORE_CALLER }
-  );
-  if (!task?.isGiven) return null;
-  const { domain, resources, changed } = task;
-  if (changed) return { code: 'goal_task_not_allowed', message: CHANGED_SINCE[changed] };
-  return whyPlanRefuses({ domain, resources, workspaceId, agentId: agentId ?? '', humanKernel });
 }

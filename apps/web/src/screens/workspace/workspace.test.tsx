@@ -574,8 +574,12 @@ const KNOWLEDGE_PROPOSAL_ROW = {
   recommendedAction: 'Accept, reject, or defer the knowledge proposal.',
   source: {
     type: 'knowledge',
+    ownerScope: {
+      kind: 'workspace',
+      workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
+    },
     knowledgeProposalId: 'kp_exact',
-    proposalDigest: `sha256:${'a'.repeat(64)}`,
+    versionNumber: 1,
     baseRevision: 'saved-base-commit',
     candidateRevision: 'saved-candidate-commit',
     workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
@@ -594,6 +598,10 @@ const KNOWLEDGE_PROPOSAL_ROW_B = {
   title: 'Review knowledge proposal for workspace B',
   source: {
     ...KNOWLEDGE_PROPOSAL_ROW.source,
+    ownerScope: {
+      kind: 'workspace',
+      workspaceId: WORKSPACE_B.id,
+    },
     knowledgeProposalId: 'kp_b',
     workspaceId: WORKSPACE_B.id,
   },
@@ -719,7 +727,8 @@ function makeClient(
               : KNOWLEDGE_PROPOSAL_ROW.source;
           return {
             proposalId,
-            proposalDigest: source.proposalDigest,
+            versionNumber: source.versionNumber,
+            kind: 'edit' as const,
             baseRevision: source.baseRevision,
             candidateRevision: source.candidateRevision,
             paths: ['writing/weekly-updates.md'],
@@ -3012,7 +3021,6 @@ describe('Needs you (board 07)', () => {
         'sync.review-list': vi.fn().mockResolvedValue({ items: [] }),
         'sync.input-snapshot-list': vi.fn().mockResolvedValue({ items: [] }),
         'sync.materialization-list': vi.fn().mockResolvedValue({ items: [] }),
-        'sync.backend-handle-list': vi.fn().mockResolvedValue({ items: [] }),
         'sync.output-manifest-list': vi.fn().mockResolvedValue({ items: [] }),
         'sync.change-set-list': vi.fn().mockResolvedValue({ items: [] }),
         'sync.staged-review-list': vi.fn().mockResolvedValue({ items: [] }),
@@ -6109,8 +6117,6 @@ describe('Knowledge (board 14)', () => {
         expect(submitKnowledgeProposalDecision).toHaveBeenCalledWith({
           workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
           proposalId: 'kp_exact',
-          proposalDigest: KNOWLEDGE_PROPOSAL_ROW.source.proposalDigest,
-          baseRevision: KNOWLEDGE_PROPOSAL_ROW.source.baseRevision,
           candidateRevision: KNOWLEDGE_PROPOSAL_ROW.source.candidateRevision,
           ...{
             decision,
@@ -6239,6 +6245,7 @@ describe('Knowledge (board 14)', () => {
       title: 'Review knowledge proposal for workspace B',
       source: {
         ...KNOWLEDGE_PROPOSAL_ROW.source,
+        ownerScope: { kind: 'workspace' as const, workspaceId: WORKSPACE_B.id },
         knowledgeProposalId: 'kp_b',
         workspaceId: WORKSPACE_B.id,
       },

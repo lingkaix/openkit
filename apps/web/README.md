@@ -33,21 +33,24 @@ e2e/                  Playwright specs over an isolated NanoCore and Vite stack
 focused-growth/       one Playwright check of timeline scrolling, with its own configuration
 ```
 
+`src/screens/automations/` shows the author and the person a schedule runs for. When a refresh hides the Thread, the timing editor remains available and the row closes its history.
+
 ## Add or change something
 
+- The standalone `/oauth/authorize` page in `src/screens/account/McpAuthorization.tsx` keeps the request across sign-in. The signed approval and return code stay outside the query cache.
 - A screen: add it to `src/app/surfaces.ts`, which drives the routes and the sidebar. Only tier `A` surfaces are published.
 - An App API operation for ordinary users: add its entry to `src/app/operation-dispositions.ts`. The test beside it fails when an operation has no entry.
 - A component: extend `src/primitives/`. The gallery in Settings, Appearance shows every primitive and reads no server data, so it is the place to check a design change.
 - A color or a size: use the semantic roles in `src/styles/tokens.css`. `pnpm --filter @openkit/web tokens:generate` writes `src/styles/spectrum.generated.css` from the pinned Spectrum package.
 - The logo or an icon file: `pnpm --filter @openkit/web brand:generate` writes `public/brand/` and the favicons. Do not edit generated files by hand.
 - The list of work before a cancel, an archive or a deletion: `src/screens/chat/CascadeImpactList.tsx` shows it for a Thread (`ThreadScreen.tsx`), a Goal and a card (`../goal/GoalScreen.tsx`) and a Workspace (`../settings/GeneralSettingsScreen.tsx`). Core decides what is on the list; see the [runtime guide](../nanocore/src/runtime/README.md). `src/screens/chat/cascade-confirm.test.tsx` decides the list and the dialog of a Goal, and `e2e/cascade-confirmation.spec.ts` shows it with a running Core.
-- The notice that a run failed or completed: Core sends the outcomes that concern the person; see the [runtime guide](../nanocore/src/runtime/README.md). In `src/screens/chat/timeline/`, `TimelineToasts.tsx` opens the stream, closes it while the tab is hidden and keeps the position; `toast-policy.ts` decides whether a notice appears; `toast-broadcast.ts` lets only one tab show it. `src/app/notification-prefs.ts` holds the choice to see completed runs. In the same directory, `turn-outcome-toasts.test.tsx` decides the stream and the tabs, `toast-policy.test.ts` the policy, and `attn-web.behavior.test.tsx` and `attention-toasts.test.tsx` the notices that come from the attention list. `e2e/turn-outcome-toasts.spec.ts` shows a notice with a running Core.
+- The notice that a run failed or completed: Core sends the outcomes that concern the person; see the [runtime guide](../nanocore/src/runtime/README.md). In `src/screens/chat/timeline/`, `TimelineToasts.tsx` opens the stream, closes it while the tab is hidden and keeps the position; `toast-policy.ts` decides whether a notice appears; `toast-broadcast.ts` lets only one tab show it. A closing attempt stays in Needs you without announcing a failed run. Unknown acceptance can trigger a separate recovery notice without suppressing the Turn outcome. `src/app/notification-prefs.ts` holds the choice to see completed runs. In the same directory, `turn-outcome-toasts.test.tsx` decides the stream and the tabs, `toast-policy.test.ts` the policy, and `attn-web.behavior.test.tsx` and `attention-toasts.test.tsx` the notices that come from the attention list. `e2e/turn-outcome-toasts.spec.ts` shows a notice with a running Core.
 - User-visible text: `src/app/ui-copy.test.ts` lists the words that ordinary screens do not use.
 - The service worker: it caches build assets only. It never answers API or stream requests, and it does not activate an update over an unsent draft (`src/pwa/`).
 
 ## Commands
 
-- `pnpm --filter @openkit/web dev` starts Vite and sends `/api` to `VITE_CORE_BASE_URL`, or to `http://localhost:3000` when it is not set. Start NanoCore first with `pnpm --filter @openkit/nanocore dev`.
+- `pnpm --filter @openkit/web dev` starts Vite and sends `/api`, `/mcp` and OAuth discovery to `VITE_CORE_BASE_URL`, or to `http://localhost:3000` when it is not set. Start NanoCore first with `pnpm --filter @openkit/nanocore dev`.
 - `pnpm --filter @openkit/web build`
 - `pnpm --filter @openkit/web typecheck`
 - `pnpm --filter @openkit/web lint`

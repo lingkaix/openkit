@@ -216,7 +216,7 @@ describe('resolveLogicalModelCatalog', () => {
   });
 
   it('projects complete effective model parameters without filtering modalities or replacing false', () => {
-    const metadata = {
+    const metadata: NonNullable<ProviderProfile['modelMetadata']>[string] = {
       limit: { context: 128_000, output: 16_000 },
       modalities: { input: ['text', 'image', 'audio', 'video', 'pdf'] },
       reasoning: false,
@@ -263,7 +263,7 @@ describe('resolveLogicalModelCatalog', () => {
     },
     {
       label: 'conflicting modalities',
-      overlay: { modalities: { input: ['text', 'image'] } },
+      overlay: { modalities: { input: ['text', 'image'] as Array<'text' | 'image'> } },
       projected: true,
     },
     { label: 'conflicting reasoning', overlay: { reasoning: true }, projected: true },
@@ -273,7 +273,7 @@ describe('resolveLogicalModelCatalog', () => {
   ])(
     'projects only coherent model parameters across authored routes: $label',
     ({ label, overlay, projected }) => {
-      const metadata = {
+      const metadata: NonNullable<ProviderProfile['modelMetadata']>[string] = {
         family: 'local-model',
         limit: { context: 128_000, output: 16_000 },
         modalities: { input: ['text'] },
@@ -699,6 +699,154 @@ describe('resolveLogicalModelCatalog', () => {
     );
   });
 
+  it.each([
+    {
+      label: 'a shared window beside a separate output limit',
+      threshold: 16_384,
+      limits: [
+        { context: 32_768, output: 32_768 },
+        { context: 65_536, output: 30_720 },
+      ],
+      contract: { context: 32_768, output: 8_192 },
+    },
+    {
+      label: 'a shared window beside a separate output limit as large as that window',
+      threshold: 16_384,
+      limits: [
+        { context: 32_768, output: 32_768 },
+        { context: 65_536, output: 32_768 },
+      ],
+      contract: { context: 32_768, output: 8_192 },
+    },
+    {
+      label: 'an unstated output limit beside a separate one larger than its window',
+      threshold: 16_384,
+      limits: [{ context: 32_768 }, { context: 65_536, output: 40_960 }],
+      contract: { context: 32_768, output: 8_192 },
+    },
+    {
+      label: 'an unstated output limit beside a separate one',
+      threshold: 16_384,
+      limits: [{ context: 32_768 }, { context: 65_536, output: 30_720 }],
+      contract: { context: 32_768, output: 8_192 },
+    },
+    {
+      label: 'a shared window beside an unstated output limit',
+      threshold: 16_384,
+      limits: [{ context: 32_768, output: 32_768 }, { context: 65_536 }],
+      contract: { context: 32_768, output: 8_192 },
+    },
+    {
+      label: 'two unstated output limits, one with a window below the default of the adapter',
+      threshold: 16_384,
+      limits: [{ context: 24_576 }, { context: 65_536 }],
+      contract: { context: 24_576, output: 6_144 },
+    },
+    {
+      label: 'a large shared window beside an unstated output limit',
+      threshold: 8_000,
+      limits: [{ context: 500_000, output: 500_000 }, { context: 1_000_000 }],
+      contract: { context: 500_000, output: 32_000 },
+    },
+    {
+      label: 'a threshold above three quarters of the shared window',
+      threshold: 28_000,
+      limits: [
+        { context: 32_768, output: 32_768 },
+        { context: 65_536, output: 30_720 },
+      ],
+      contract: { context: 32_768, output: 4_768 },
+    },
+    {
+      label: 'a threshold as large as a window without a stated output limit',
+      threshold: 32_768,
+      limits: [{ context: 32_768 }, { context: 65_536, output: 30_720 }],
+      contract: { context: 32_768, output: 4_096 },
+    },
+    {
+      label: 'separate output limits, which stay as they are',
+      threshold: 8_000,
+      limits: [
+        { context: 200_000, output: 100_000 },
+        { context: 1_000_000, output: 64_000 },
+      ],
+      contract: { context: 200_000, output: 64_000 },
+    },
+    {
+      label: 'shared windows, one too small for the answer room of the other',
+      threshold: 4_000,
+      limits: [
+        { context: 8_192, output: 8_192 },
+        { context: 65_536, output: 65_536 },
+      ],
+      contract: { context: 8_192, output: 2_048 },
+    },
+    {
+      label: 'shared windows, which stay shared',
+      threshold: 8_000,
+      limits: [
+        { context: 32_768, output: 32_768 },
+        { context: 65_536, output: 65_536 },
+      ],
+      contract: { context: 32_768, output: 32_768 },
+    },
+  ])(
+    'derives one usable contract in both orders from $label',
+    ({ threshold, limits, contract }) => {
+      const models = ['first', 'second'];
+      const providers = new ProviderRegistry([
+        profile({
+          id: 'mixed',
+          models,
+          modelMetadata: Object.fromEntries(
+            models.map((model, i) => [model, { limit: limits[i] }])
+          ),
+        }),
+      ]);
+      for (const order of [models, models.toReversed()]) {
+        const [resolved] = resolveLogicalModelCatalog(
+          gateway({
+            contextManagement: [{ type: 'compaction', compactThreshold: threshold }],
+            routes: order.map((model) => ({
+              id: model,
+              providerProfileId: 'mixed',
+              providerModel: model,
+            })),
+          }),
+          providers
+        );
+        expect(resolved!.contract).toMatchObject(contract);
+      }
+    }
+  );
+
+  it('reads an output limit of 0 in the catalog as unstated', () => {
+    const catalogued = profile({
+      id: 'poe',
+      vendor: 'poe',
+      models: ['novita/deepseek-v3.2'],
+      omitContextMetadata: true,
+    });
+    const shared = profile({
+      id: 'shared',
+      models: ['shared'],
+      modelMetadata: { shared: { limit: { context: 32_768, output: 32_768 } } },
+    });
+    const effective = resolveEffectiveModelMetadata(catalogued, 'novita/deepseek-v3.2');
+    expect(effective.limit?.context).toBeGreaterThan(0);
+    expect(effective.limit).not.toHaveProperty('output');
+    const [resolved] = resolveLogicalModelCatalog(
+      gateway({
+        routes: [
+          { id: 'poe', providerProfileId: 'poe', providerModel: 'novita/deepseek-v3.2' },
+          { id: 'shared', providerProfileId: 'shared', providerModel: 'shared' },
+        ],
+      }),
+      new ProviderRegistry([catalogued, shared])
+    );
+    expect(resolved!.contract).toMatchObject({ context: 32_768, output: 8_192 });
+  });
+
   it('rejects an internal context policy that cannot fit every eligible route', () => {
     expect(() =>
       resolveLogicalModelCatalog(
@@ -763,7 +911,7 @@ describe('resolveLogicalModelCatalog', () => {
               },
             },
             models: ['handwritten/local-flash'],
-            readiness: { status: 'disabled', detail: 'Unavailable for dispatch.' },
+            readiness: { status: 'disabled', message: 'Unavailable for dispatch.' },
           }),
         ])
       )
@@ -903,7 +1051,15 @@ describe('resolveLogicalModelCatalog', () => {
 });
 
 describe('reasoning effort levels', () => {
-  it.each([
+  type ReasoningOptions = NonNullable<
+    ProviderProfile['modelMetadata']
+  >[string]['reasoning_options'];
+  it.each<{
+    label: string;
+    reasoning: boolean | undefined;
+    options: ReasoningOptions;
+    levels: string[] | undefined;
+  }>([
     { label: 'toggle', reasoning: true, options: [{ type: 'toggle' }], levels: ['none'] },
     {
       label: 'effort order and deduplication',
@@ -964,7 +1120,7 @@ describe('reasoning effort levels', () => {
     else expect(model).toHaveProperty('reasoningEffortLevels', levels);
   });
 
-  it.each([
+  it.each<{ options: ReasoningOptions; levels: string[] }>([
     { options: undefined, levels: [] },
     { options: [], levels: [] },
     { options: [{ type: 'effort', values: ['high', 'medium'] }], levels: ['medium', 'high'] },

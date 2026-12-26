@@ -3535,3 +3535,52 @@ it(
   },
   TIMEOUT
 );
+
+describe('fail-closed managed Skill loading', () => {
+  it(
+    'refuses open with the failing skillIndex when a managed Skill cannot be loaded',
+    async () => {
+      const f = await fixture(() => ({ text: 'unexpected' }));
+      const valid = join(f.directories.root, 'valid-skill');
+      const unloadable = join(f.directories.root, 'unloadable-skill');
+      await mkdir(valid, { recursive: true });
+      await mkdir(unloadable, { recursive: true });
+      await writeFile(
+        join(valid, 'SKILL.md'),
+        '---\nname: valid-skill\ndescription: Valid managed Skill.\n---\nFollow valid rules.\n'
+      );
+      await writeFile(
+        join(unloadable, 'SKILL.md'),
+        '---\nname: broken-skill\n---\nNo description.\n'
+      );
+      const host = f.start();
+      expect(await f.open(host, { skillTargetPaths: [valid, unloadable] })).toMatchObject({
+        ok: false,
+        error: { code: 'setup_failed', skillIndex: 1 },
+      });
+      expect(await readdir(join(f.directories.stateRoot, 'sessions'))).toEqual([]);
+    },
+    TIMEOUT
+  );
+
+  it(
+    'refuses open with the failing skillIndex when two managed Skills collide on name',
+    async () => {
+      const f = await fixture(() => ({ text: 'unexpected' }));
+      const first = join(f.directories.root, 'skill-one');
+      const second = join(f.directories.root, 'skill-two');
+      await mkdir(first, { recursive: true });
+      await mkdir(second, { recursive: true });
+      const body = '---\nname: same-name\ndescription: Colliding managed Skill.\n---\nRules.\n';
+      await writeFile(join(first, 'SKILL.md'), body);
+      await writeFile(join(second, 'SKILL.md'), body);
+      const host = f.start();
+      expect(await f.open(host, { skillTargetPaths: [first, second] })).toMatchObject({
+        ok: false,
+        error: { code: 'setup_failed', skillIndex: 1 },
+      });
+      expect(await readdir(join(f.directories.stateRoot, 'sessions'))).toEqual([]);
+    },
+    TIMEOUT
+  );
+});

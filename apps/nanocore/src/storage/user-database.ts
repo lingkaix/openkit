@@ -11,7 +11,11 @@ import {
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
 import { serverStoragePath, userDbPath } from './fs-layout.js';
-import { applyScopedMigrations, applyServerOwnerJournal } from './migrate.js';
+import {
+  applyScopedMigrations,
+  applyServerOwnerJournal,
+  type SplitStorageOwner,
+} from './migrate.js';
 
 /**
  * Tells a User database that was never created from one that was lost.
@@ -21,7 +25,7 @@ import { applyScopedMigrations, applyServerOwnerJournal } from './migrate.js';
  * nothing creates a new one in its place. Only boot preparation and the storage worker call this.
  */
 const recordKey = (userId: string) => `storage.user-database:${userId}`;
-const nanoHostRecordKey = 'storage.server-owner:nanohost';
+const serverOwnerRecordKey = (owner: SplitStorageOwner) => `storage.server-owner:${owner}`;
 
 /** `lost` also covers an empty file: this module never leaves one behind. */
 export function userDatabaseState(
@@ -81,22 +85,39 @@ function isRecorded(core: Database.Database, userId: string): boolean {
   );
 }
 
-/** Tells a NanoHost extension database that was never created from one that was lost. */
-export function nanoHostDatabaseState(
+/** Tells a split Server owner database that was never created from one that was lost. */
+function splitServerDatabaseState(
   core: Database.Database,
-  dataRoot: string
+  dataRoot: string,
+  owner: SplitStorageOwner
 ): 'present' | 'lost' | 'never-created' {
-  const path = serverStoragePath(dataRoot, 'nanohost');
+  const path = serverStoragePath(dataRoot, owner);
   if (existsSync(path)) {
     if (statSync(path).size === 0) return 'lost';
-    // An extension store reduced to an empty SQLite shell (0 tables) is lost, never a fresh DB to re-migrate.
+    // A store reduced to an empty SQLite shell (0 tables) is lost, never a fresh DB to re-migrate.
     if (isEmptySqliteShell(path)) return 'lost';
     return 'present';
   }
   for (const suffix of ['-wal', '-shm', '-journal']) {
     if (existsSync(`${path}${suffix}`)) return 'lost';
   }
-  return isNanoHostRecorded(core) ? 'lost' : 'never-created';
+  return isServerOwnerRecorded(core, owner) ? 'lost' : 'never-created';
+}
+
+/** Tells a NanoHost extension database that was never created from one that was lost. */
+export function nanoHostDatabaseState(
+  core: Database.Database,
+  dataRoot: string
+): 'present' | 'lost' | 'never-created' {
+  return splitServerDatabaseState(core, dataRoot, 'nanohost');
+}
+
+/** Tells the Server Knowledge database that was never created from one that was lost. */
+export function serverKnowledgeDatabaseState(
+  core: Database.Database,
+  dataRoot: string
+): 'present' | 'lost' | 'never-created' {
+  return splitServerDatabaseState(core, dataRoot, 'server-knowledge');
 }
 
 function isEmptySqliteShell(path: string): boolean {
@@ -119,26 +140,38 @@ function isEmptySqliteShell(path: string): boolean {
   }
 }
 
-/** Records that the NanoHost extension database exists, so its later absence is a loss. */
-export function recordNanoHostDatabase(core: Database.Database): void {
-  if (isNanoHostRecorded(core)) return;
+function recordServerOwnerDatabase(core: Database.Database, owner: SplitStorageOwner): void {
+  if (isServerOwnerRecorded(core, owner)) return;
   core
     .prepare(
       `INSERT INTO server_settings (key, value, updated_at, schema_version) VALUES (?, '{}', ?, 1)`
     )
-    .run(nanoHostRecordKey, new Date().toISOString());
+    .run(serverOwnerRecordKey(owner), new Date().toISOString());
 }
 
-/** Creates the NanoHost extension database atomically when it has never existed, and records it. */
-export function createNanoHostDatabase(core: Database.Database, dataRoot: string): void {
-  const path = serverStoragePath(dataRoot, 'nanohost');
+/** Records that the NanoHost extension database exists, so its later absence is a loss. */
+export function recordNanoHostDatabase(core: Database.Database): void {
+  recordServerOwnerDatabase(core, 'nanohost');
+}
+
+/** Records that the Server Knowledge database exists, so its later absence is a loss. */
+export function recordServerKnowledgeDatabase(core: Database.Database): void {
+  recordServerOwnerDatabase(core, 'server-knowledge');
+}
+
+function createServerOwnerDatabase(
+  core: Database.Database,
+  dataRoot: string,
+  owner: SplitStorageOwner
+): void {
+  const path = serverStoragePath(dataRoot, owner);
   const unfinished = `${path}.creating`;
   mkdirSync(dirname(path), { recursive: true });
   for (const file of [unfinished, `${unfinished}-wal`, `${unfinished}-shm`])
     rmSync(file, { force: true });
   const sqlite = new Database(unfinished);
   try {
-    applyServerOwnerJournal(sqlite, 'nanohost', () => new Database(':memory:'));
+    applyServerOwnerJournal(sqlite, owner, () => new Database(':memory:'));
     sqlite.pragma('wal_checkpoint(TRUNCATE)');
   } finally {
     sqlite.close();
@@ -146,12 +179,22 @@ export function createNanoHostDatabase(core: Database.Database, dataRoot: string
   sync(unfinished);
   renameSync(unfinished, path);
   sync(dirname(path));
-  recordNanoHostDatabase(core);
+  recordServerOwnerDatabase(core, owner);
 }
 
-function isNanoHostRecorded(core: Database.Database): boolean {
+/** Creates the NanoHost extension database atomically when it has never existed, and records it. */
+export function createNanoHostDatabase(core: Database.Database, dataRoot: string): void {
+  createServerOwnerDatabase(core, dataRoot, 'nanohost');
+}
+
+/** Creates the Server Knowledge database atomically when it has never existed, and records it. */
+export function createServerKnowledgeDatabase(core: Database.Database, dataRoot: string): void {
+  createServerOwnerDatabase(core, dataRoot, 'server-knowledge');
+}
+
+function isServerOwnerRecorded(core: Database.Database, owner: SplitStorageOwner): boolean {
   return Boolean(
-    core.prepare('SELECT 1 FROM server_settings WHERE key = ?').get(nanoHostRecordKey)
+    core.prepare('SELECT 1 FROM server_settings WHERE key = ?').get(serverOwnerRecordKey(owner))
   );
 }
 

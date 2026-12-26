@@ -30,6 +30,7 @@ GUARD = GUARD_DIR + "/zz-openkit-replacement-" + IDENTIFIER + ".conf"
 PERMIT = "/run/openkit-replacement-" + IDENTIFIER + "/permit"
 ATTEMPT = GUARD_DIR + "/.openkit-replacement-" + IDENTIFIER + ".attempted"
 GUARD_BYTES = ("[Unit]\nConditionPathExists=" + PERMIT + "\n[Service]\nRestart=no\n"
+               "BindPaths=-" + str(Path(PERMIT).parent) + "\n"
                "ExecStartPre=/usr/bin/rm -- " + PERMIT + "\n").encode()
 DOMAIN = "/sys/fs/cgroup/openkit.slice/openkit-nanohost.slice"
 CGROUP = "/openkit.slice/openkit-nanohost.slice/openkit-nanohost.service"

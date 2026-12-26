@@ -129,7 +129,7 @@ const operations = () => {
     vaultUnlockState: vault,
     policyInterception: new PolicyInterception(),
     readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
-    stopWorkersOf: async () => {},
+    stopWorkersOf: async (ids) => new Map(ids.map((id) => [id, 'proved' as const])),
     closeMcpCredentialGrants: async () => {},
   });
 };
@@ -596,8 +596,13 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
     );
     expect(String(failure)).not.toContain('FAKE-');
     const added = (await auditEvents()).filter(({ id }) => !old.has(id));
-    for (const { action } of added) expect(action).toBe(auditActionOf(operation));
-    const recorded = added.map(({ outcome }) => outcome).sort();
+    const primaryAction = auditActionOf(operation);
+    const holderEvents = added.filter(({ action }) => action === 'vault.holders-stopped');
+    const primaryEvents = added.filter(({ action }) => action !== 'vault.holders-stopped');
+    for (const { action } of primaryEvents) expect(action).toBe(primaryAction);
+    if (operation !== 'login-quarantine') expect(holderEvents).toEqual([]);
+    else if (failure === null) expect(holderEvents).toMatchObject([{ outcome: 'succeeded' }]);
+    const recorded = primaryEvents.map(({ outcome }) => outcome).sort();
     return { target, before, files, failure, recorded };
   };
   /** The change is made: it did its effect, and nothing else. */

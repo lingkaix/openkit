@@ -25,7 +25,11 @@ describe('scoped runtime config schemas', () => {
       ],
     });
 
-    expect(config.logicalModels[0]?.routes.map((route) => route.id)).toEqual(['primary', 'backup']);
+    const routes = config.logicalModels[0]?.routes;
+    expect(Array.isArray(routes) ? routes.map((route) => route.id) : routes).toEqual([
+      'primary',
+      'backup',
+    ]);
     expect(config.logicalModels[0]?.contextManagement).toEqual([
       { type: 'compaction', compactThreshold: 100_000 },
     ]);

@@ -1,5 +1,4 @@
 // openkit-test-platform: posix
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -96,8 +95,8 @@ async function add(path: string, title: string, body: string): Promise<Any> {
 }
 const decisionOn = async (proposalId: string, decision: string) => {
   const proposal = ok(await call('knowledge.server.proposal.read', { proposalId }));
-  const { proposalDigest, baseRevision, candidateRevision } = proposal;
-  return { proposalId, proposalDigest, baseRevision, candidateRevision, decision };
+  const { candidateRevision } = proposal;
+  return { proposalId, candidateRevision, decision };
 };
 const decide = (decision: object, requestId?: string, person?: Person) =>
   call('knowledge.server.proposal.decide', decision, person, requestId);
@@ -117,6 +116,31 @@ it('Server Knowledge: is closed to everybody who does not administer the server'
       expect(await call(operation, input, person)).toMatchObject({ status: 403 });
   expect(await search('ferry', team.owner, team.workspaceId)).toMatchObject({ status: 403 });
   expect(provider.requests).toHaveLength(0);
+  expect(existsSync(join(team.dataRoot, 'server', 'knowledge'))).toBe(false);
+});
+
+it('Server Knowledge: read-only calls on an unused deployment create no database, repository, or retrieval trace', async () => {
+  const proposalId = `kp_${'0'.repeat(64)}`;
+  const retrieval = ok(await search('ferry'));
+  expect(retrieval.selected).toEqual([]);
+  expect(retrieval.sourceScope).toBeNull();
+  expect(retrieval.notebookRevision).toBeNull();
+  expect(retrieval.retrievalTraceRef).toBeUndefined();
+  expect(
+    await call('knowledge.retrieval', {
+      workspaceId,
+      query: 'ferry',
+      sourceScope: 'server',
+      cursor: 'invalid-cursor',
+    })
+  ).toMatchObject({ status: 400 });
+  expect(await call('knowledge.server.proposal.read', { proposalId })).toMatchObject({
+    status: 404,
+  });
+  const auditBefore = ok(await call('audit.server-list', { limit: 20 }));
+  expect(Array.isArray(auditBefore.auditEvents)).toBe(true);
+  expect(existsSync(join(team.dataRoot, 'server', 'knowledge', 'knowledge.sqlite'))).toBe(false);
+  expect(existsSync(join(team.dataRoot, 'server', 'knowledge', 'notebook.git'))).toBe(false);
   expect(existsSync(join(team.dataRoot, 'server', 'knowledge'))).toBe(false);
 });
 
@@ -151,7 +175,7 @@ it('Server Knowledge: what an administrator tells waits for a decision, and is t
   expect(JSON.stringify(shown)).toContain('The ferry leaves at noon.');
   const requestId = randomUUID();
   const decision = await decisionOn(proposalId, 'accepted');
-  const other = { ...decision, proposalDigest: `sha256:${'0'.repeat(64)}` };
+  const other = { ...decision, candidateRevision: '0'.repeat(64) };
   expect(await decide(other)).toMatchObject({ status: 409 });
   const accepted = ok(await decide(decision, requestId));
   expect(accepted).toMatchObject({
@@ -167,9 +191,10 @@ it('Server Knowledge: what an administrator tells waits for a decision, and is t
   expect(await found('ferry')).toEqual(['ferry']);
 });
 
-it('Server Knowledge: a rejected change stays out, and a change of an older notebook is refused', async () => {
+it('Server Knowledge: a rejected change stays out, a disjoint older Proposal succeeds, and a same-page older Proposal is refused', async () => {
   const rejected = await add('tram.md', 'Tram', 'The tram is yellow.');
-  const older = await add('bus.md', 'Bus', 'The bus is green.');
+  const disjoint = await add('bus.md', 'Bus', 'The bus is green.');
+  const competing = await add('boat.md', 'Boat', 'The boat is green.');
   expect(
     ok(await decide(await decisionOn(rejected.proposalId, 'rejected'))).notebookRevision
   ).toBeNull();
@@ -178,11 +203,12 @@ it('Server Knowledge: a rejected change stays out, and a change of an older note
   });
   const { proposalId } = await add('boat.md', 'Boat', 'The boat is red.');
   ok(await decide(await decisionOn(proposalId, 'accepted')));
-  expect(await decide(await decisionOn(older.proposalId, 'accepted'))).toMatchObject({
+  expect(await decide(await decisionOn(competing.proposalId, 'accepted'))).toMatchObject({
     status: 409,
   });
+  ok(await decide(await decisionOn(disjoint.proposalId, 'accepted')));
   expect(await found('tram')).toEqual([]);
-  expect(await found('bus')).toEqual([]);
+  expect(await found('bus')).toEqual(['bus']);
   expect(await found('boat')).toEqual(['boat']);
 });
 
@@ -227,7 +253,7 @@ it('Server Knowledge: a request id belongs to the administrator who used it, als
   // The same holds when the notebook has moved on and the stored answers have expired.
   const next = await add('raft.md', 'Raft', 'The raft is brown.');
   ok(await decide(await decisionOn(next.proposalId, 'accepted')));
-  const database = new Database(join(team.dataRoot, 'server', 'db', 'core.sqlite'));
+  const database = new Database(join(team.dataRoot, 'server', 'knowledge', 'knowledge.sqlite'));
   const { changes } = database
     .prepare(
       `UPDATE idempotency_requests
@@ -314,30 +340,63 @@ it('Server Knowledge: publishes on the authority that the server gave, except pr
   expect(await found('plane')).toEqual(['plane']);
 });
 
-it('Server Knowledge: takes over the notebook of an earlier release, only when its last revision is proved', async () => {
-  // DA-1: that release kept the published revision in the repository, and its evidence in the Audit.
-  await core.stop();
-  const database = new Database(join(team.dataRoot, 'server', 'db', 'core.sqlite'));
-  const { id, head } = database
-    .prepare('SELECT knowledge_base_id AS id, notebook_commit AS head FROM server_knowledge_heads')
-    .get() as { id: string; head: string };
-  const forget = () => {
-    database.exec('DELETE FROM server_knowledge_heads');
-  };
-  forget();
-  const path = join(team.dataRoot, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  await writeFile(path, JSON.stringify({ ...config, defaultKnowledgeBaseId: id }));
-  const repository = join(team.dataRoot, 'server', 'knowledge', 'notebook.git');
-  const git = (...args: string[]) =>
-    execFileSync('git', ['-C', repository, ...args], { encoding: 'utf8' }).trim();
-  expect(git('rev-parse', 'refs/heads/published')).toBe(head);
+it('Server Knowledge: audit.server-list merges Server Knowledge Audit events with Core events across pages', async () => {
+  const seenIds = new Set<string>();
+  const allActions: string[] = [];
+  let cursor: string | undefined;
+  let prevKey: { createdAt: string; id: string } | undefined;
+  for (;;) {
+    const pageResult = ok(
+      await call('audit.server-list', { limit: 5, ...(cursor ? { cursor } : {}) })
+    );
+    for (const event of pageResult.auditEvents as Array<{
+      id: string;
+      action: string;
+      createdAt: string;
+    }>) {
+      expect(seenIds.has(event.id)).toBe(false);
+      seenIds.add(event.id);
+      allActions.push(event.action);
+      if (prevKey) {
+        const ordered =
+          prevKey.createdAt > event.createdAt ||
+          (prevKey.createdAt === event.createdAt && prevKey.id > event.id);
+        expect(ordered).toBe(true);
+      }
+      prevKey = { createdAt: event.createdAt, id: event.id };
+    }
+    if (!pageResult.nextCursor) break;
+    cursor = pageResult.nextCursor;
+  }
+  expect(allActions).toContain('knowledge.notebook.admit');
+  expect(allActions).toContain('knowledge.proposal.draft');
+  expect(allActions).toContain('knowledge.proposal.decide');
+});
 
-  // An older revision has a later one in the evidence.
-  git('update-ref', 'refs/heads/published', `${head}^`);
+it('Server Knowledge: a busy Server Knowledge Audit store answers unavailable rather than recovery_required', async () => {
+  const dbPath = join(team.dataRoot, 'server', 'knowledge', 'knowledge.sqlite');
+  if (!existsSync(dbPath)) {
+    await add('busy-seed.md', 'Busy seed', 'Seed Server Knowledge before lock test.');
+  }
+  // Restart so Core admits the healthy store at boot without keeping a live worker handle open yet.
+  await core.stop();
   core = await start();
-  expect(await search('plane')).toMatchObject({ body: { code: 'recovery_required' } });
-  git('update-ref', 'refs/heads/published', head);
-  expect(await found('plane')).toEqual(['plane']);
-  database.close();
+  const locker = new Database(dbPath);
+  try {
+    locker.pragma('locking_mode = EXCLUSIVE');
+    locker.exec('BEGIN EXCLUSIVE; CREATE TABLE _busy_probe (x INTEGER);');
+    const reply = await call('audit.server-list', { limit: 10 });
+    expect(reply.status, reply.raw).toBe(503);
+    expect(reply.body?.code, reply.raw).toBe('operation_storage_unavailable');
+  } finally {
+    try {
+      locker.exec('ROLLBACK');
+      locker.pragma('locking_mode = NORMAL');
+      locker.prepare('SELECT 1').get();
+    } finally {
+      locker.close();
+    }
+  }
+  const recovered = ok(await call('audit.server-list', { limit: 10 }));
+  expect(Array.isArray(recovered.auditEvents)).toBe(true);
 });

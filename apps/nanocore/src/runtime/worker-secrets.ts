@@ -28,7 +28,7 @@ import {
   selectorForSchedulerAdmission,
   turnDecisionSubject,
 } from '../policy/worker-lineage-authorizer.js';
-import { evaluateGoalTaskAccess, evaluatePolicyKernel } from '../policy/workspace-access.js';
+import { evaluatePolicyKernel } from '../policy/workspace-access.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -46,12 +46,14 @@ import {
   getVaultGrantOffMain,
   getVaultInjectionReceiptOffMain,
   getVaultReferenceOffMain,
+  hasOpenStopRequestForLaunchOffMain,
   replaceVaultInjectionReceiptOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import type { SecretFileReplacement } from '../vault/worker-secret-bindings.js';
 import { decideWorkspaceVaultEffect } from '../vault/workspace-vault-policy.js';
 import { goalTaskOperations } from './goal-task-operations.js';
+import { evaluateGoalTaskEnvelopeEffect, workspaceContainerResource } from './goal-task-plan.js';
 import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
 import { policyAuthorFacts } from './thread-access.js';
 
@@ -350,14 +352,7 @@ export async function openWorkerSecrets(
       goalTaskOperations.ops.scope,
       { workspaceId, threadId, turnId, caller: CORE_CALLER }
     );
-    const workspaceResource = {
-      kind: 'container' as const,
-      container: {
-        kind: 'workspace' as const,
-        id: workspaceId,
-        owner: { kind: 'workspace' as const, workspaceId },
-      },
-    };
+    const workspaceResource = workspaceContainerResource(workspaceId);
     const person = selectorForSchedulerAdmission(authority);
     const authors = policyAuthorFacts({ runtimeConfig }, workspaceId);
     return withWorkerWorkspaceMembership(
@@ -397,16 +392,14 @@ export async function openWorkerSecrets(
                 });
               }
               const humanKernel = rightOf(declaration);
-              const goalAccess = evaluateGoalTaskAccess({
-                domain: goal.domain,
-                resources: goal.resources,
-                responsibleHumanId: goal.responsibleUserId,
+              const goalAccess = evaluateGoalTaskEnvelopeEffect(goal, {
                 subject: decisionSubject.subject,
                 operation: 'vault.use',
                 resource: workspaceResource,
                 humanKernel,
               });
-              if (goalAccess.kernel.effect !== 'allow' || !goal.domain) return goalAccess;
+              if (goalAccess.kernel.effect !== 'allow' || !goal.domain || goal.ended !== null)
+                return goalAccess;
               const domainDecision = evaluatePolicyKernel({
                 subject: decisionSubject.subject,
                 operation: 'vault.use',
@@ -474,6 +467,10 @@ export async function openWorkerSecrets(
   ): Promise<string> {
     const { grantId } = grant;
     const { referenceId, currentVersion: version } = reference;
+    if (await hasOpenStopRequestForLaunchOffMain(dataRoot, { workspaceId, launchId }))
+      throw refused(
+        `This Worker was asked to stop and can no longer receive the secret ${declaration.id}.`
+      );
     const workerActor = userId
       ? ({ kind: 'agent' as const, id: agent.agentId, responsibleUserId: userId } as const)
       : triggerActor;
@@ -495,7 +492,11 @@ export async function openWorkerSecrets(
           error
         );
       });
-    // The grant, the secret or the rights of the person can have ended while the Vault recorded it.
+    // The grant, the secret, a stop wish, or the rights of the person can have changed while the Vault recorded it.
+    if (await hasOpenStopRequestForLaunchOffMain(dataRoot, { workspaceId, launchId }))
+      throw refused(
+        `This Worker was asked to stop and can no longer receive the secret ${declaration.id}.`
+      );
     await requireVersion(declaration, version);
     return vaultSecretMaterialToString(material);
   }

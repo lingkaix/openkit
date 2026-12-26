@@ -37,5 +37,6 @@ it('sees a 30 ms hold of the Core main thread', async () => {
   const seen = await askMainLoopProbe(socketPath, 'read');
   process.stdout.write(`main-loop-hold ${JSON.stringify(seen)}\n`);
   expect(seen.maxMs).toBeGreaterThanOrEqual(30);
+  expect(seen.longestHoldMs).toBeGreaterThanOrEqual(30);
   void core;
 });

@@ -27,6 +27,8 @@ import { downloadFile } from '../test-support/workspace-content.js';
 const TITLE = 'Private report pangolin';
 const BYTES = 'Private bytes quokka';
 const ANSWER = 'Private answer axolotl';
+const PLAN = 'Private plan narwhal';
+const PROMPT = 'Private words ocelot';
 
 /** The shared operation catalog declares which published operations only read. */
 const CATALOG = OPERATION_REGISTRY as unknown as Readonly<
@@ -88,13 +90,25 @@ describe('the work of a Worker in a private Thread of a shared Workspace', () =>
     const { items } = ok(await core.call('artifact.list', { workspaceId }, owner.session));
     const { id: artifactId } = items.find(({ title }: { title: string }) => title === TITLE);
     const { launchId, packageSnapshotId } = host.turns[0]!.lineage;
-    const names = [work.threadId, work.turnId, `${launchId}`, `${packageSnapshotId}`];
+    const { threadId } = work;
+    const plan = { workspaceId, threadId, name: PLAN, prompt: PROMPT, intervalSeconds: 86_400 };
+    const { id: automationId } = ok(await core.call('automation.create', plan, owner.session));
+    const names = [
+      work.threadId,
+      work.turnId,
+      `${launchId}`,
+      `${packageSnapshotId}`,
+      PLAN,
+      PROMPT,
+      automationId,
+    ];
 
     /** Every read of one person that shows the file, the answer, or a name of the work. */
     const seenBy = async ({ session }: Person): Promise<string[]> => {
       const fixed = {
         ...work,
         artifactId,
+        automationId,
         artifactVersion: 1,
         version: 1,
         originThreadId: work.threadId,
@@ -125,6 +139,7 @@ describe('the work of a Worker in a private Thread of a shared Workspace', () =>
       }
       expect(await seenBy(owner)).toEqual(
         expect.arrayContaining([
+          'automation.list',
           'artifact.list',
           'artifact.read',
           'artifact.download',

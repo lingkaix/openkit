@@ -69,6 +69,12 @@ async function deployment() {
       mkdirSync(dirname(path), { recursive: true });
       const workspace = new Database(path);
       applyNativeScopeMigrations(workspace, 'workspace');
+      workspace
+        .prepare(
+          `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
+           VALUES (?, 1, 1, '{"kind":"general"}')`
+        )
+        .run(id);
       workspace.close();
       inCore((core) =>
         core

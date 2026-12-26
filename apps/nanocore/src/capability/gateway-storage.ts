@@ -1,5 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { TimelineRunEntry } from '@openkit/app-api-schemas';
+import { CatalogScopeSchema } from '@openkit/config-schema/action-declaration';
+import {
+  WorkspaceMcpServerIdSchema,
+  WorkspaceMcpToolNameSchema,
+} from '@openkit/config-schema/mcp-credentials';
 import {
   type ActorRef,
   ActorRefSchema,
@@ -70,6 +75,93 @@ export { MAX_WORKER_RAW_OUTPUT_BYTES } from '@openkit/worker-protocol';
 const WORKER_RAW_OUTPUT_NAMESPACE = 'openkit.worker/rawOutput';
 const WORKER_RAW_OUTPUT_EXTENSION_BYTES = 1024 * 1024;
 const WORKER_RAW_OUTPUT_POSITION_BYTES = 262_144;
+
+/** Extension key storing the unified receipt of an external MCP Action write inside `capability_calls.extensions_json`. */
+export const ACTION_RECEIPT_EXTENSION_KEY = 'openkit.action/receipt' as const;
+/** Maximum UTF-8 serialized bytes kept for an external MCP Action write result inside the receipt. */
+export const ACTION_RECEIPT_RESULT_MAX_BYTES = 16 * 1024;
+
+/** Exact MCP Action target key recorded in a unified write receipt. */
+export const ActionReceiptTargetKeySchema = z.strictObject({
+  origin: z.literal('mcp'),
+  scope: CatalogScopeSchema,
+  serverId: WorkspaceMcpServerIdSchema,
+  toolName: WorkspaceMcpToolNameSchema,
+});
+
+function checkActionReceiptResultInvariants(
+  receipt: {
+    readonly result?: unknown;
+    readonly resultOmitted?: true | undefined;
+    readonly resultOmittedReason?: 'result_too_large' | undefined;
+  },
+  context: z.RefinementCtx
+): void {
+  if (receipt.result !== undefined && receipt.resultOmitted) {
+    context.addIssue({
+      code: 'custom',
+      message: 'Action receipt cannot carry both result and resultOmitted.',
+    });
+  }
+  if ((receipt.resultOmitted === true) !== (receipt.resultOmittedReason === 'result_too_large')) {
+    context.addIssue({
+      code: 'custom',
+      message: 'Action receipt resultOmitted requires resultOmittedReason.',
+    });
+  }
+}
+
+/** Write-time schema for `capability_calls.extensions_json['openkit.action/receipt']` (strict, enforces 16 KiB limit). */
+export const ActionReceiptExtensionSchema = z
+  .strictObject({
+    actorRef: ActorRefSchema,
+    argumentsDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    targetKey: ActionReceiptTargetKeySchema,
+    result: z.json().optional(),
+    resultOmitted: z.literal(true).optional(),
+    resultOmittedReason: z.literal('result_too_large').optional(),
+  })
+  .superRefine((receipt, context) => {
+    checkActionReceiptResultInvariants(receipt, context);
+    if (
+      receipt.result !== undefined &&
+      Buffer.byteLength(JSON.stringify(receipt.result), 'utf8') > ACTION_RECEIPT_RESULT_MAX_BYTES
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: `Action receipt result exceeds the ${ACTION_RECEIPT_RESULT_MAX_BYTES} byte stored limit.`,
+      });
+    }
+  });
+export type ActionReceiptExtension = z.infer<typeof ActionReceiptExtensionSchema>;
+
+/** Stored reader for `openkit.action/receipt`: ignores additive members, refuses missing/wrong known fields, no write-time byte cap. */
+const ActionReceiptExtensionReaderSchema = z
+  .object({
+    actorRef: ActorRefSchema,
+    argumentsDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    targetKey: ActionReceiptTargetKeySchema,
+    result: z.json().optional(),
+    resultOmitted: z.literal(true).optional(),
+    resultOmittedReason: z.literal('result_too_large').optional(),
+  })
+  .strip()
+  .superRefine((receipt, context) => {
+    checkActionReceiptResultInvariants(receipt, context);
+  });
+
+/**
+ * Single owner validation entry point for `openkit.action/receipt`.
+ * Enforces strict shape and the 16 KiB result limit on write; ignores additive fields and omits the byte limit on read.
+ */
+export function validateActionReceiptExtension(
+  value: unknown,
+  mode: 'write' | 'read'
+): ActionReceiptExtension {
+  return mode === 'write'
+    ? ActionReceiptExtensionSchema.parse(value)
+    : ActionReceiptExtensionReaderSchema.parse(value);
+}
 
 /** Private canonical proof; absent legacy proof is unknown, never a zero measurement. */
 export const WorkerRawOutputStateSchema = z
@@ -402,6 +494,7 @@ const CallStartInputSchema = ScopeTargetSchema.extend({
   auditLineage: AuditLineageSchema.optional(),
   systemPromptDigest: z.string().min(1).optional(),
   initializeRaw: z.boolean().optional(),
+  actionReceipt: ActionReceiptExtensionSchema.optional(),
   now: z.string().min(1).optional(),
 }).strict();
 
@@ -412,6 +505,7 @@ const CallFinishInputSchema = ScopeTargetSchema.extend({
   upstreamHttpStatus: z.number().int().optional(),
   refusedResultBytes: z.number().int().nonnegative().optional(),
   deliveredKnowledgeAnswer: z.string().optional(),
+  actionReceipt: ActionReceiptExtensionSchema.optional(),
   /** The definitions that the call used, when they were read after its start. */
   schemaSnapshotId: z.string().min(1).optional(),
   auditLineage: AuditLineageSchema.optional(),
@@ -906,7 +1000,34 @@ export function readCapabilityAdmissionAttributionInTx(
   };
 }
 
-/** Converts one stored capability call row into an exportable record. */
+/** Removes any external MCP Action write result from an extensions object without failing on a damaged receipt. */
+export function stripActionReceiptResultFromExtensions(
+  extensions: z.infer<typeof CanonicalCapabilityCallExtensionsSchema> | undefined
+): z.infer<typeof CanonicalCapabilityCallExtensionsSchema> | undefined {
+  if (!extensions || !Object.hasOwn(extensions, ACTION_RECEIPT_EXTENSION_KEY)) return extensions;
+  const receipt = extensions[ACTION_RECEIPT_EXTENSION_KEY];
+  if (receipt === null || typeof receipt !== 'object' || Array.isArray(receipt)) {
+    const { [ACTION_RECEIPT_EXTENSION_KEY]: _damaged, ...withoutDamagedReceipt } = extensions;
+    return withoutDamagedReceipt;
+  }
+  const record = receipt as Record<string, unknown>;
+  if (!Object.hasOwn(record, 'result')) return extensions;
+  const { result: _omitted, ...sanitizedReceipt } = record;
+  return { ...extensions, [ACTION_RECEIPT_EXTENSION_KEY]: sanitizedReceipt };
+}
+
+/** Removes any external MCP Action write result from a raw `capability_calls` row for Workspace export. */
+export function stripActionReceiptResultFromRow<
+  TRow extends { readonly extensions_json: string | null },
+>(row: TRow): TRow {
+  if (row.extensions_json === null) return row;
+  const parsed = CanonicalCapabilityCallExtensionsSchema.parse(JSON.parse(row.extensions_json));
+  const sanitized = stripActionReceiptResultFromExtensions(parsed);
+  if (sanitized === parsed) return row;
+  return { ...row, extensions_json: JSON.stringify(sanitized) };
+}
+
+/** Converts one stored capability call row into an exportable record (omitting external Action receipt results). */
 export function capabilityCallFromRow(row: unknown, server = false): CapabilityCallLedgerRecord {
   const call = row as CapabilityCallRow;
   if (server && call.workspace_id !== null) {
@@ -916,7 +1037,9 @@ export function capabilityCallFromRow(row: unknown, server = false): CapabilityC
   const extensions =
     call.extensions_json === null
       ? undefined
-      : CanonicalCapabilityCallExtensionsSchema.parse(JSON.parse(call.extensions_json));
+      : stripActionReceiptResultFromExtensions(
+          CanonicalCapabilityCallExtensionsSchema.parse(JSON.parse(call.extensions_json))
+        );
   const publicExtensions =
     extensions === undefined
       ? undefined
@@ -1068,6 +1191,7 @@ export function startCapabilityCallInTx(
     readonly auditLineage?: CapabilityAuditLineage | undefined;
     readonly systemPromptDigest?: string | undefined;
     readonly initializeRaw?: boolean | undefined;
+    readonly actionReceipt?: ActionReceiptExtension | undefined;
     readonly now?: string | undefined;
   }
 ): StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext> {
@@ -1132,6 +1256,18 @@ export function startCapabilityCallInTx(
       : {}),
   });
 
+  const initialExtensionsJson =
+    input.actionReceipt === undefined
+      ? null
+      : JSON.stringify(
+          CanonicalCapabilityCallExtensionsSchema.parse({
+            [ACTION_RECEIPT_EXTENSION_KEY]: validateActionReceiptExtension(
+              input.actionReceipt,
+              'write'
+            ),
+          })
+        );
+
   const insertion = tx.run(
     `INSERT OR IGNORE INTO capability_calls (
        schema_version,
@@ -1159,8 +1295,9 @@ export function startCapabilityCallInTx(
        schema_snapshot_id,
        runtime_origin_ref,
        runtime_cache_lineage_ref,
-       system_prompt_digest
-     ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       system_prompt_digest,
+       extensions_json
+     ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
      WHERE CASE WHEN ? THEN (
        SELECT count(*) FROM capability_calls
        WHERE workspace_id = ? AND family = 'llm' AND operation = 'decision'
@@ -1192,6 +1329,7 @@ export function startCapabilityCallInTx(
     protocolCall.runtimeOriginRef,
     protocolCall.runtimeCacheLineageRef,
     protocolCall.systemPromptDigest ?? null,
+    initialExtensionsJson,
     decisionBudget ? 1 : 0,
     protocolCall.owner.kind === 'workspace' ? protocolCall.owner.workspaceId : null,
     dayStart,
@@ -1545,6 +1683,7 @@ export function finishCapabilityCallInTx(
     readonly upstreamHttpStatus?: number | undefined;
     readonly refusedResultBytes?: number | undefined;
     readonly deliveredKnowledgeAnswer?: string | undefined;
+    readonly actionReceipt?: ActionReceiptExtension | undefined;
     readonly auditLineage?: CapabilityAuditLineage | undefined;
     readonly clearItem?: boolean | undefined;
     readonly now?: string | undefined;
@@ -1569,12 +1708,22 @@ export function finishCapabilityCallInTx(
   }
   const itemId = input.clearItem ? null : call.item_id;
   const extensions =
-    input.deliveredKnowledgeAnswer === undefined
+    input.deliveredKnowledgeAnswer === undefined && input.actionReceipt === undefined
       ? call.extensions_json
       : JSON.stringify(
           CanonicalCapabilityCallExtensionsSchema.parse({
             ...(call.extensions_json ? JSON.parse(call.extensions_json) : {}),
-            'openkit.knowledge/delivery': { answer: input.deliveredKnowledgeAnswer },
+            ...(input.deliveredKnowledgeAnswer === undefined
+              ? {}
+              : { 'openkit.knowledge/delivery': { answer: input.deliveredKnowledgeAnswer } }),
+            ...(input.actionReceipt === undefined
+              ? {}
+              : {
+                  [ACTION_RECEIPT_EXTENSION_KEY]: validateActionReceiptExtension(
+                    input.actionReceipt,
+                    'write'
+                  ),
+                }),
           })
         );
   capabilityCallFromRow(
@@ -2755,6 +2904,7 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
           ? { systemPromptDigest: payload.systemPromptDigest }
           : {}),
         ...(payload.initializeRaw !== undefined ? { initializeRaw: payload.initializeRaw } : {}),
+        ...(payload.actionReceipt !== undefined ? { actionReceipt: payload.actionReceipt } : {}),
         ...(payload.now !== undefined ? { now: payload.now } : {}),
       }),
   },
@@ -2820,10 +2970,65 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
         upstreamHttpStatus: payload.upstreamHttpStatus,
         refusedResultBytes: payload.refusedResultBytes,
         deliveredKnowledgeAnswer: payload.deliveredKnowledgeAnswer,
+        ...(payload.actionReceipt !== undefined ? { actionReceipt: payload.actionReceipt } : {}),
         auditLineage: payload.auditLineage,
         clearItem: payload.clearItem,
         now,
       });
+    },
+  },
+
+  actionReceiptFind: {
+    kind: 'read',
+    op: 'gateway.action-receipt.find',
+    families: ['workspace'],
+    validateInput: (payload: unknown) =>
+      z
+        .strictObject({
+          workspaceId: z.string().min(1),
+          requestId: RequestIdSchema,
+        })
+        .parse(payload),
+    bindSubject: (payload: { readonly workspaceId: string }) => `workspace:${payload.workspaceId}`,
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly callId: string;
+        readonly status: string;
+        readonly errorCode: string | null;
+        readonly receipt: ActionReceiptExtension;
+      } | null,
+    handler: (
+      ctx: StorageReadContext,
+      payload: { readonly workspaceId: string; readonly requestId: string }
+    ) => {
+      const row = ctx.tx.get<CapabilityCallRow>(
+        `SELECT * FROM capability_calls
+         WHERE workspace_id = ? AND request_id = ? AND family = 'mcp' AND operation = 'action.call'
+         ORDER BY started_at LIMIT 1`,
+        payload.workspaceId,
+        payload.requestId
+      );
+      if (!row) return null;
+      readRetainedV1({ schemaVersion: row.schema_version }, () => undefined);
+      let receipt: ActionReceiptExtension;
+      try {
+        if (row.extensions_json === null) throw new Error('Missing action receipt extensions.');
+        const extensions = CanonicalCapabilityCallExtensionsSchema.parse(
+          JSON.parse(row.extensions_json)
+        );
+        const parsedReceipt = extensions[ACTION_RECEIPT_EXTENSION_KEY];
+        if (!parsedReceipt) throw new Error('Missing openkit.action/receipt.');
+        receipt = validateActionReceiptExtension(parsedReceipt, 'read');
+      } catch (cause) {
+        refuse('recovery_required', 'damaged-action-receipt', 'execute', cause);
+      }
+      return {
+        callId: row.call_id,
+        status: row.status,
+        errorCode: row.error_code,
+        receipt,
+      };
     },
   },
 
@@ -3682,6 +3887,7 @@ export async function startCapabilityCallOffMain(
     readonly auditLineage?: CapabilityAuditLineage | undefined;
     readonly systemPromptDigest?: string | undefined;
     readonly initializeRaw?: boolean | undefined;
+    readonly actionReceipt?: ActionReceiptExtension | undefined;
     readonly now?: string | undefined;
   }
 ): Promise<StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>> {
@@ -3701,6 +3907,7 @@ export async function startCapabilityCallOffMain(
           ? { systemPromptDigest: input.systemPromptDigest }
           : {}),
         ...(input.initializeRaw !== undefined ? { initializeRaw: input.initializeRaw } : {}),
+        ...(input.actionReceipt !== undefined ? { actionReceipt: input.actionReceipt } : {}),
         ...(input.now !== undefined ? { now: input.now } : {}),
       }
     );
@@ -3720,6 +3927,7 @@ export async function finishCapabilityCallOffMain(
     readonly upstreamHttpStatus?: number | undefined;
     readonly refusedResultBytes?: number | undefined;
     readonly deliveredKnowledgeAnswer?: string | undefined;
+    readonly actionReceipt?: ActionReceiptExtension | undefined;
     readonly schemaSnapshotId?: string | undefined;
     readonly auditLineage?: CapabilityAuditLineage | undefined;
     readonly clearItem?: boolean | undefined;
@@ -3749,6 +3957,7 @@ export async function finishCapabilityCallOffMain(
     ...(input.deliveredKnowledgeAnswer !== undefined
       ? { deliveredKnowledgeAnswer: input.deliveredKnowledgeAnswer }
       : {}),
+    ...(input.actionReceipt !== undefined ? { actionReceipt: input.actionReceipt } : {}),
     ...(input.schemaSnapshotId !== undefined ? { schemaSnapshotId: input.schemaSnapshotId } : {}),
     ...(input.auditLineage !== undefined ? { auditLineage: input.auditLineage } : {}),
     ...(input.clearItem !== undefined ? { clearItem: input.clearItem } : {}),
@@ -3766,6 +3975,23 @@ export async function finishCapabilityCallOffMain(
         }
       : {}),
     ...(input.now !== undefined ? { now: input.now } : {}),
+  });
+}
+
+/** Off-Main wrapper looking up a unified external MCP Action write receipt by `(workspaceId, requestId)`. */
+export async function findActionReceiptOffMain(
+  owner: Extract<CapabilityLedgerOwner, { scope: 'workspace' }>,
+  requestId: string
+): Promise<{
+  readonly callId: string;
+  readonly status: string;
+  readonly errorCode: string | null;
+  readonly receipt: ActionReceiptExtension;
+} | null> {
+  const target = await workspaceTarget(owner.dataRoot, owner.workspaceId, { access: 'read' });
+  return getCoreStorageClient(owner.dataRoot).read(target, gatewayOps.actionReceiptFind, {
+    workspaceId: owner.workspaceId,
+    requestId,
   });
 }
 

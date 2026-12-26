@@ -16,9 +16,12 @@
 - `src/*-operations.ts`: one table for each family of operations.
 - `src/operation-definitions.ts`: combines the tables into `OPERATION_DEFINITIONS`, and names the HTTP path and the MCP tool of each operation. It fails at load time when an id is duplicated or does not match its metadata in `@openkit/protocol/operations`.
 - The other files in `src/` hold the payload schemas of each family. `src/memory.ts` holds the operations on a user's own Memory.
+- `src/mcp-oauth-operations.ts` defines the browser's preview and decision for a desktop connection. Only a local person or a signed-in session can call them.
 - `src/index.ts` is the only entry point.
 
 One family is exported but not part of the running API: the product integrity checks in `src/integrity-operations.ts`.
+
+`src/automation.ts` defines the full schedule and the timing view for a limited Thread. Consumers check `detailsHidden` before reading the instruction or target. Occurrence history exposes only the trigger kind in `source`.
 
 ## Add or change an operation
 
@@ -30,9 +33,11 @@ One family is exported but not part of the running API: the product integrity ch
 
 An operation whose result contains a one-time secret declares `returnsOneTimeSecret`, which keeps it out of MCP.
 
-## Server connector grants
+## Server connector and external Action grants
 
-`vault.server-mcp-grant-create` accepts an optional `connectorTarget` with the Server catalog `entryId`, the staged `versionDigest`, the `slot` (`appKey` or `secretKey`) and the `connection`. The connection names `connectionId`, `region`, `corporationId` and the exact `workspaceIds` audience. Do not send grant ids in the target, and do not combine it with `targetAgentId`, `targetLaunchId` or `targetCapabilityId`. Use a different active Server reference for each slot. The returned grant carries its derived capability id. A request without `connectorTarget` gives no connector access.
+`vault.server-mcp-grant-create` accepts an optional `connectorTarget` with the Server catalog `entryId`, the staged `versionDigest`, the `slot` (`appKey` or `secretKey`) and the `connection`. The connection names `connectionId`, `region`, `corporationId`, the exact `workspaceIds` audience, and optional `shopIds` (omitting `shopIds` denies all shop reads and keeps the digest unchanged). Do not send grant ids in the target, and do not combine it with `targetAgentId`, `targetLaunchId`, `targetCapabilityId`, or `actionMcpTarget`. Use a different active Server reference for each slot. The returned grant carries its derived capability id. A request without `connectorTarget` gives no connector access.
+
+`vault.grant-create` and `vault.server-mcp-grant-create` also accept an optional `actionMcpTarget` (`serverId`, `endpoint`, `slot`) mutually exclusive with Worker and connector targets. It mints an endpoint-bound `action-mcp:<sha256>` grant used only by `personActions` opened on `catalog.mcp-binding` or `administration.server-mcp-update-binding`, and never by Workers.
 
 ## Commands
 

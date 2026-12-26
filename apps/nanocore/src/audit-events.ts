@@ -14,8 +14,10 @@ import {
   SupplyPublicationEvidenceV1Schema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { OperationError } from './operation-error-core.js';
 import { readAuditEventRowV1 } from './policy/retained-records-v1.js';
 import { readThreadRow } from './runtime/history-records.js';
+import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from './storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -27,11 +29,17 @@ import {
 import {
   authorizeServerCaller,
   authorizeWorkspaceCaller,
+  CORE_CALLER,
   mayReadThreadRecord,
   parseStorageCaller,
   type StorageCaller,
 } from './storage/storage-caller.js';
-import { coreTarget, userTarget, workspaceTarget } from './storage/workspace-target.js';
+import {
+  coreTarget,
+  serverKnowledgeTarget,
+  userTarget,
+  workspaceTarget,
+} from './storage/workspace-target.js';
 
 /** Attribution and facts of one audit event. */
 export interface AuditEventInput {
@@ -272,6 +280,13 @@ export function hasAppUpdateStartHandoff(tx: StorageReadTx, requestId: string): 
 interface AuditRecordPayload {
   readonly dbKey: string;
   readonly event: PreparedAuditEvent;
+  readonly deduplicate?:
+    | {
+        readonly action: string;
+        readonly resource: string;
+        readonly since: string;
+      }
+    | undefined;
 }
 
 /** Which audit events a page takes, newest first. */
@@ -360,6 +375,7 @@ interface WorkspaceServerAuditPagePayload extends AuditPageRequest {
 }
 
 interface AuditListPayload {
+  readonly tellSourceIds?: readonly string[];
   readonly dbKey: string;
   readonly workspaceId?: string | undefined;
   readonly caller: StorageCaller;
@@ -370,12 +386,21 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
   record: {
     kind: 'write',
     op: 'audit.record',
-    families: ['core', 'workspace', 'user', 'app'],
+    families: ['core', 'workspace', 'user', 'app', 'server-knowledge'],
     validateInput: (value: unknown): AuditRecordPayload => {
       const payload = value as AuditRecordPayload;
       return {
         dbKey: String(payload.dbKey),
         event: KernelAuditEventSchema.parse(payload.event) as PreparedAuditEvent,
+        ...(payload.deduplicate === undefined
+          ? {}
+          : {
+              deduplicate: {
+                action: String(payload.deduplicate.action),
+                resource: String(payload.deduplicate.resource),
+                since: String(payload.deduplicate.since),
+              },
+            }),
       };
     },
     bindSubject: (payload: AuditRecordPayload) => payload.dbKey,
@@ -385,6 +410,22 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
     answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (ctx, payload: AuditRecordPayload) => {
+      if (payload.deduplicate) {
+        // An event with a derived id (UUIDv5) stands for its own occurrence only. Earlier releases gave
+        // the event an allocated id (UUIDv7), so only such a one is found by its action and time.
+        const existing = ctx.tx.get(
+          `SELECT 1 FROM audit_events
+           WHERE audit_event_id = ?
+              OR (substr(audit_event_id, 19, 1) = '7'
+                  AND action = ? AND resource = ? AND outcome = 'succeeded' AND created_at >= ?)
+           LIMIT 1`,
+          payload.event.id,
+          payload.deduplicate.action,
+          payload.deduplicate.resource,
+          payload.deduplicate.since
+        );
+        if (existing) return null;
+      }
       appendAuditEvent(ctx.tx, payload.event);
       return null;
     },
@@ -392,10 +433,20 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
   list: {
     kind: 'read',
     op: 'audit.list',
-    families: ['core', 'workspace', 'user', 'app'],
+    families: ['core', 'workspace', 'user', 'app', 'server-knowledge'],
     validateInput: (value: unknown): AuditListPayload => {
       const payload = value as AuditListPayload;
+      if (
+        payload.tellSourceIds &&
+        (payload.caller.kind !== 'core' || payload.tellSourceIds.length > 256)
+      )
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'tell-sources',
+          stage: 'validate',
+        });
       return {
+        ...(payload.tellSourceIds && { tellSourceIds: payload.tellSourceIds }),
         dbKey: String(payload.dbKey),
         ...(payload.workspaceId === undefined ? {} : { workspaceId: String(payload.workspaceId) }),
         caller: parseStorageCaller(payload.caller),
@@ -407,12 +458,24 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
         ? authorizeWorkspaceCaller(ctx, ctx.dbKey.slice('workspace:'.length), payload.caller)
         : authorizeServerCaller(payload.caller),
     validateOutput: (value: unknown) => value as KernelAuditEvent[],
-    handler: (ctx, payload: AuditListPayload) => readAuditEvents(ctx.tx, payload.workspaceId),
+    handler: (ctx, payload: AuditListPayload) =>
+      payload.tellSourceIds
+        ? ctx.tx
+            .all(
+              `SELECT * FROM audit_events
+        WHERE resource IN (SELECT 'knowledge-source:' || value FROM json_each(?))
+          AND ((action = 'knowledge.source.register' AND outcome='succeeded')
+           OR (action IN ('knowledge.tell','knowledge.server.tell','memory.tell') AND outcome='denied'))
+        LIMIT 512`,
+              JSON.stringify(payload.tellSourceIds)
+            )
+            .map(auditEventFromRow)
+        : readAuditEvents(ctx.tx, payload.workspaceId),
   },
   page: {
     kind: 'read',
     op: 'audit.page',
-    families: ['core', 'workspace'],
+    families: ['core', 'workspace', 'server-knowledge'],
     validateInput: (value: unknown): AuditPagePayload => {
       const payload = value as AuditPagePayload;
       const { limit } = payload;
@@ -431,6 +494,82 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
         : authorizeWorkspaceCaller(ctx, workspaceId, caller),
     validateOutput: (value: unknown) => value as AuditPage,
     handler: (ctx, payload: AuditPagePayload) => readPage(ctx.tx, payload),
+  },
+  /** Records a server Audit event once per `(action, resource)` in one atomic transaction (`S-6`). */
+  recordOnceForResource: {
+    kind: 'write',
+    op: 'audit.record-once-for-resource',
+    families: ['core'],
+    validateInput: (value: unknown): AuditRecordPayload => {
+      const payload = value as AuditRecordPayload;
+      const event = KernelAuditEventSchema.parse(payload.event) as PreparedAuditEvent;
+      if (!event.resource) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'resource',
+          stage: 'validate',
+        });
+      }
+      return { dbKey: 'core', event };
+    },
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true, grant: null }),
+    validateOutput: (value: unknown) => value as { readonly recorded: boolean },
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx, payload: AuditRecordPayload) => {
+      const existing = ctx.tx.get(
+        `SELECT 1 FROM audit_events
+         WHERE action = ? AND resource = ? AND outcome = 'succeeded' LIMIT 1`,
+        payload.event.action,
+        payload.event.resource
+      );
+      if (existing) return { recorded: false };
+      appendAuditEvent(ctx.tx, payload.event);
+      return { recorded: true };
+    },
+  },
+  /** Reads the newest succeeded timestamp for one server Audit action (and optional exact resource). */
+  lastActionTimestamp: {
+    kind: 'read',
+    op: 'audit.last-action-timestamp',
+    families: ['core'],
+    validateInput: (value: unknown): { readonly action: string; readonly resource?: string } => {
+      const payload = value as { action?: unknown; resource?: unknown };
+      if (typeof payload?.action !== 'string' || payload.action.length === 0) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'action',
+          stage: 'validate',
+        });
+      }
+      return {
+        action: payload.action,
+        ...(typeof payload.resource === 'string' && payload.resource.length > 0
+          ? { resource: payload.resource }
+          : {}),
+      };
+    },
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true, grant: null }),
+    validateOutput: (value: unknown) => value as string | null,
+    handler: (ctx, payload: { readonly action: string; readonly resource?: string }) => {
+      const row = payload.resource
+        ? ctx.tx.get<{ occurredAt: string }>(
+            `SELECT occurred_at AS occurredAt FROM audit_events
+             WHERE action = ? AND resource = ? AND outcome = 'succeeded'
+             ORDER BY created_at DESC LIMIT 1`,
+            payload.action,
+            payload.resource
+          )
+        : ctx.tx.get<{ occurredAt: string }>(
+            `SELECT occurred_at AS occurredAt FROM audit_events
+             WHERE action = ? AND outcome = 'succeeded'
+             ORDER BY created_at DESC LIMIT 1`,
+            payload.action
+          );
+      return row?.occurredAt ?? null;
+    },
   },
   /** Server events of one Workspace. Membership and Threads are read from that Workspace. */
   pageOfWorkspace: {
@@ -485,13 +624,41 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
 async function recordStandalone(
   dataRoot: string,
   target: StorageDbTarget,
-  event: PreparedAuditEvent
+  event: PreparedAuditEvent,
+  deduplicate?: AuditRecordPayload['deduplicate']
 ): Promise<AuditEvent> {
   await getCoreStorageClient(dataRoot).write(target, auditStorageOperations.ops.record, {
     dbKey: target.dbKey,
     event,
+    ...(deduplicate === undefined ? {} : { deduplicate }),
   });
   return event;
+}
+
+/** Reads the original teller and the decision on that Source in its own notebook. */
+export async function readTellEvents(
+  dataRoot: string,
+  owner: KnowledgeOwnerScope,
+  tellSourceIds: readonly string[],
+  signal?: AbortSignal
+) {
+  const target =
+    owner.kind === 'workspace'
+      ? await workspaceTarget(dataRoot, owner.workspaceId, { access: 'read', signal })
+      : owner.kind === 'user'
+        ? userTarget(dataRoot, owner.userId)
+        : serverKnowledgeTarget(dataRoot);
+  return getCoreStorageClient(dataRoot).read(
+    target,
+    auditStorageOperations.ops.list,
+    { dbKey: target.dbKey, caller: CORE_CALLER, tellSourceIds },
+    { signal }
+  );
+}
+
+/** A disposition on a Server Knowledge Source belongs beside its capture. */
+export async function recordServerKnowledgeAuditEvent(dataRoot: string, input: AuditEventInput) {
+  return recordStandalone(dataRoot, serverKnowledgeTarget(dataRoot), prepareAuditEvent(input));
 }
 
 /** Records one standalone server audit event in the Core database. */
@@ -501,6 +668,56 @@ export async function recordServerAuditEvent(
 ): Promise<AuditEvent> {
   assertNotebookAuditScope(input.notebookAdmission, { kind: 'server' });
   return await recordStandalone(dataRoot, coreTarget(dataRoot), prepareAuditEvent(input));
+}
+
+/**
+ * Records one standalone server audit event at most once for an idempotent sign-out or retry.
+ *
+ * Skips insertion atomically inside the Core write transaction when an event with the same
+ * deterministic id exists, or a succeeded event with an allocated id of an earlier release for the
+ * same action and resource since `since`.
+ */
+export async function recordServerAuditEventOnce(
+  dataRoot: string,
+  input: AuditEventInput,
+  deduplicate: { readonly action: string; readonly resource: string; readonly since: string }
+): Promise<AuditEvent> {
+  assertNotebookAuditScope(input.notebookAdmission, { kind: 'server' });
+  return await recordStandalone(
+    dataRoot,
+    coreTarget(dataRoot),
+    prepareAuditEvent(input),
+    deduplicate
+  );
+}
+
+/** Records a server Audit event once per `(action, resource)` inside one Core transaction. */
+export async function recordServerAuditEventOnceForResource(
+  dataRoot: string,
+  input: AuditEventInput & { readonly resource: string }
+): Promise<{ readonly recorded: boolean; readonly event: AuditEvent }> {
+  assertNotebookAuditScope(input.notebookAdmission, { kind: 'server' });
+  const event = prepareAuditEvent(input);
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    auditStorageOperations.ops.recordOnceForResource,
+    { dbKey: 'core', event }
+  );
+  return { recorded: value.recorded, event };
+}
+
+/** Reads the newest succeeded server Audit timestamp for an action (and optional exact resource). */
+export async function readLastServerAuditTimestampOffMain(
+  dataRoot: string,
+  action: string,
+  options?: { readonly resource?: string | undefined; readonly signal?: AbortSignal | undefined }
+): Promise<string | null> {
+  return await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    auditStorageOperations.ops.lastActionTimestamp,
+    { action, ...(options?.resource ? { resource: options.resource } : {}) },
+    { signal: options?.signal }
+  );
 }
 
 /** Records one standalone audit event in its Workspace database. */
@@ -527,17 +744,81 @@ export async function recordUserAuditEvent(
   return await recordStandalone(dataRoot, userTarget(dataRoot, userId), prepareAuditEvent(input));
 }
 
-/** Lists server audit events, or the Core-owned events of one Workspace. */
+const SERVER_KNOWLEDGE_DAMAGE_CODES = new Set<ControlStoreWorkerError['code']>([
+  'integrity',
+  'owner-missing',
+  'owner-unsupported',
+  'owner-recovery-required',
+  'migration_missing',
+  'migration_failed',
+  'migration_unsupported_core',
+  'migration_unsupported_user',
+  'migration_unsupported_workspace',
+  'migration_unsupported_app',
+]);
+
+/**
+ * Reads from the Server Knowledge Audit store when it exists, creating nothing when never created.
+ * Converts only storage damage and loss to `recovery_required`; transient busy, unavailable, and
+ * full-disk errors propagate unchanged.
+ */
+async function readServerKnowledgeAuditOrAbsent<T>(
+  work: () => Promise<T>,
+  whenAbsent: T
+): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError) {
+      if (error.code === 'not-open') return whenAbsent;
+      if (SERVER_KNOWLEDGE_DAMAGE_CODES.has(error.code)) {
+        throw new OperationError(
+          'recovery_required',
+          'Server Knowledge audit store requires recovery.',
+          503,
+          { cause: error }
+        );
+      }
+    }
+    throw error;
+  }
+}
+
+/** Lists server audit events (merged with Server Knowledge when present), or the Core-owned events of one Workspace. */
 export async function listServerAuditEvents(
   dataRoot: string,
   caller: StorageCaller,
   workspaceId?: string
 ): Promise<KernelAuditEvent[]> {
-  return await getCoreStorageClient(dataRoot).read(
-    coreTarget(dataRoot),
-    auditStorageOperations.ops.list,
-    { dbKey: 'core', workspaceId, caller }
+  const client = getCoreStorageClient(dataRoot);
+  const coreEvents = await client.read(coreTarget(dataRoot), auditStorageOperations.ops.list, {
+    dbKey: 'core',
+    workspaceId,
+    caller,
+  });
+  if (workspaceId !== undefined) return coreEvents;
+  const skTarget = serverKnowledgeTarget(dataRoot);
+  const skEvents = await readServerKnowledgeAuditOrAbsent(
+    () =>
+      client.read(skTarget, auditStorageOperations.ops.list, {
+        dbKey: skTarget.dbKey,
+        caller,
+      }),
+    []
   );
+  if (skEvents.length === 0) return coreEvents;
+  const seen = new Set<string>();
+  return [...coreEvents, ...skEvents]
+    .sort(
+      (one, other) =>
+        compareCodeUnits(one.createdAt ?? '', other.createdAt ?? '') ||
+        compareCodeUnits(one.id, other.id)
+    )
+    .filter((event) => {
+      if (seen.has(event.id)) return false;
+      seen.add(event.id);
+      return true;
+    });
 }
 
 /** Lists the audit events that one Workspace database owns; this is the portable set. */
@@ -585,12 +866,25 @@ export async function readAuditPage(
   const client = getCoreStorageClient(dataRoot);
   if (workspaceId === null) {
     const target = coreTarget(dataRoot);
-    return await client.read(target, auditStorageOperations.ops.page, {
+    const corePage = await client.read(target, auditStorageOperations.ops.page, {
       ...request,
       dbKey: target.dbKey,
       workspaceId,
       caller,
     });
+    const skTarget = serverKnowledgeTarget(dataRoot);
+    const skPage = await readServerKnowledgeAuditOrAbsent(
+      () =>
+        client.read(skTarget, auditStorageOperations.ops.page, {
+          ...request,
+          dbKey: skTarget.dbKey,
+          workspaceId,
+          caller,
+        }),
+      { events: [], more: false }
+    );
+    if (skPage.events.length === 0 && !skPage.more) return corePage;
+    return mergeAuditPages(corePage, skPage, request.limit ?? Number.POSITIVE_INFINITY);
   }
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
   const workspace = await client.read(target, auditStorageOperations.ops.page, {

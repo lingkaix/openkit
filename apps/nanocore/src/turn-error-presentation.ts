@@ -52,7 +52,6 @@ export const TURN_ERROR_CODE_CLASSES: Readonly<Record<string, ErrorClass>> = Obj
   knowledge_manager_timeout: 'system',
   knowledge_maintenance_unavailable: 'system',
   memory_maintenance_unavailable: 'system',
-  memory_forget_prepare_failed: 'system',
   agent_not_configured: 'needs-you',
   agent_not_found: 'needs-you',
   agent_not_ready: 'needs-you',

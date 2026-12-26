@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { agentOperations } from '../agents/agent-storage.js';
 import { stopAgent, stopAgentEffects } from '../runtime/agent-stop.js';
+import { agentOperations } from '../runtime/agent-storage.js';
 import { createGate, respondGate } from '../runtime/gate.js';
 import { getTurn, workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';

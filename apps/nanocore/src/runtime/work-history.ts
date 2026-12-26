@@ -4,9 +4,11 @@ import { CONTENT_BODY_LIMITS, type ContentOwner, contentMount } from '../storage
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { readImmutableContentBytesAsync } from '../storage/immutable-content-read.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
+import { threadSegmentHead } from '../storage/thread-segmentation.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   historyReadOperations,
+  type PrivateConversationChain,
   type ThreadAudience,
   type TurnRead,
   type TurnStart,
@@ -99,6 +101,24 @@ export async function listThreadFamilyAudiences(
   return client.read(target, operations.threadFamilyAudiences, input, options);
 }
 
+/** Reads one person's private Assistant conversation and its segment chain without scanning the Workspace. */
+export async function findPrivateConversation(
+  scope: WorkspaceHistoryScope,
+  userId: string
+): Promise<PrivateConversationChain | null> {
+  const { client, target, request, options } = await connectHistory(scope);
+  return client.read(target, operations.threadPrivateConversation, { ...request, userId }, options);
+}
+
+/** Reads the current head segment of one person's private Assistant conversation, if visible. */
+export async function findPrivateConversationHead(
+  scope: WorkspaceHistoryScope,
+  userId: string
+): Promise<Thread | undefined> {
+  const found = await findPrivateConversation(scope, userId);
+  return found ? threadSegmentHead(found.segments, found.initial) : undefined;
+}
+
 /** Lists the Threads that the caller may see. */
 export async function listThreads(scope: HistoryScope): Promise<Thread[]> {
   const { client, target, request, options } = await connectHistory(scope);
@@ -180,6 +200,14 @@ export async function getTurnKnowledge(
   const { isKnowledgeLost, knowledgeTraces, turn } = await readTurn(scope, turnId, false);
   const isEnded = isSealedTurnTerminal(turn.status);
   return { isEnded, isLost: isKnowledgeLost, traces: knowledgeTraces };
+}
+
+/** Reads Core-internal Knowledge maintenance frontier and waiting-tell state on one Turn. */
+export async function getTurnKnowledgeMaintenance(
+  scope: HistoryScope,
+  turnId: string
+): Promise<TurnRead['knowledgeMaintenance']> {
+  return (await readTurn(scope, turnId, false)).knowledgeMaintenance;
 }
 
 async function readTurn(

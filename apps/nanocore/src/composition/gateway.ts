@@ -24,7 +24,7 @@ import { decodeContinuation, encodeContinuation, evidenceFilter } from '../evide
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { registerLlmGatewayRoutes } from '../llm/gateway-routes.js';
 import { GatewayUsageTracker } from '../llm/gateway-usage.js';
-import { hasSelectableAvailableLeaf, resolveLogicalModelCatalog } from '../llm/logical-models.js';
+import { summarizeGatewayModelSupply } from '../llm/logical-models.js';
 import { OpenAICompatibleProviderError } from '../llm/openai-compatible-client.js';
 import { PiAiGatewayClient } from '../llm/pi-ai-client.js';
 import { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js';
@@ -46,8 +46,10 @@ import {
   resolveEnvSecretRef,
 } from '../providers/registry.js';
 import {
+  createProviderCredentialAuthorityChecker,
   createProviderCredentialConfigured,
   createVaultProviderCredentialResolver,
+  type ProviderCredentialAuthorityChecker,
 } from '../providers/vault-credential-resolver.js';
 import { isRouteOn } from '../route-exposure.js';
 import {
@@ -81,6 +83,7 @@ export interface ObservedGatewaySupply {
     'gatewayUnavailableReason'
   >;
   readonly modelsAvailable: boolean;
+  readonly modelsUnavailableReason?: string | undefined;
 }
 
 /** Live Gateway objects shared with later modules (Vault, Supply, Execution). */
@@ -89,6 +92,7 @@ export interface GatewayModule extends CoreModule {
   readonly gatewayUsageTracker: GatewayUsageTracker;
   readonly providerSubscriptionAccountManager: ProviderSubscriptionAccountManager;
   readonly workerMcpGateway: WorkerMcpGateway;
+  readonly providerCredentialAuthority: ProviderCredentialAuthorityChecker;
   readonly providerCredentialConfigured: ProviderCredentialConfigured;
   readonly observeSupply: (snapshot?: RuntimeConfigSnapshot) => Promise<ObservedGatewaySupply>;
   readonly resolveGatewayProvider: RegistryGatewayProviderResolver;
@@ -113,6 +117,11 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
   const localAiSupervisor = createLocalAiSupervisor({ dataRoot });
   let codexResetTimer: NodeJS.Timeout | undefined;
 
+  const providerCredentialAuthority = createProviderCredentialAuthorityChecker({
+    coreDb: { dataRoot },
+    vaultBackend: () => vault.backend(),
+    fallback: (secretRef) => resolveEnvSecretRef(secretRef),
+  });
   const providerCredentialConfigured = createProviderCredentialConfigured({
     coreDb: { dataRoot },
     vaultBackend: () => vault.backend(),
@@ -226,47 +235,36 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
       })
       .map((profile) => profile.id);
 
-  const hasAvailableModels = (snapshot: RuntimeConfigSnapshot): boolean => {
-    try {
-      const models = resolveLogicalModelCatalog(
-        snapshot.gatewayConfig,
-        snapshot.providerRegistry,
-        providerSubscriptionAccountManager,
-        providerCredentialConfigured
-      );
-      return (
-        snapshot.gatewayConfig.enabled &&
-        models.some((model) =>
-          hasSelectableAvailableLeaf(
-            model,
-            undefined,
-            (route) =>
-              snapshot.providerRegistry.get(route.providerProfileId)?.readiness?.status !==
-              'degraded'
-          )
-        )
-      );
-    } catch {
-      return false;
-    }
-  };
+  const evaluateModelSupply = (snapshot: RuntimeConfigSnapshot) =>
+    summarizeGatewayModelSupply(
+      snapshot,
+      providerSubscriptionAccountManager,
+      providerCredentialConfigured
+    );
 
   let lastObservedModelsAvailable = false;
+  let lastObservedModelsUnavailableReason: string | undefined;
 
   const observeSupply = async (
     snapshot: RuntimeConfigSnapshot = runtimeConfig.current()
   ): Promise<ObservedGatewaySupply> => {
     await providerSubscriptionAccountManager.load();
     await vault.backend().refreshKnownSecrets();
-    lastObservedModelsAvailable = hasAvailableModels(snapshot);
+    const observed = evaluateModelSupply(snapshot);
+    lastObservedModelsAvailable = observed.available;
+    lastObservedModelsUnavailableReason = observed.unavailableReason;
     return {
       providerCredentialConfigured,
       subscriptionAccounts: providerSubscriptionAccountManager,
       modelsAvailable: lastObservedModelsAvailable,
+      ...(lastObservedModelsUnavailableReason === undefined
+        ? {}
+        : { modelsUnavailableReason: lastObservedModelsUnavailableReason }),
     };
   };
 
   const modelsAvailable = (): boolean => lastObservedModelsAvailable;
+  const modelsUnavailableReason = (): string | undefined => lastObservedModelsUnavailableReason;
 
   return {
     owner: 'Gateway',
@@ -274,11 +272,13 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
     gatewayUsageTracker,
     providerSubscriptionAccountManager,
     workerMcpGateway,
+    providerCredentialAuthority,
     providerCredentialConfigured,
     observeSupply,
     resolveGatewayProvider,
     nameNewThread: createThreadNames(services, {
       dispatcher,
+      providerCredentialAuthority,
       providerCredentialConfigured,
       providerSubscriptionAccountManager,
       resolveGatewayProvider,
@@ -290,6 +290,7 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
       providerCredentialConfigured,
       subscriptionAccounts: providerSubscriptionAccountManager,
       modelsAvailable,
+      modelsUnavailableReason,
     },
     operations: {
       'usage.read': async (input, context) => {
@@ -392,6 +393,7 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
         coreDb: { dataRoot },
         isOn: () => isRouteOn(services.admission, 'POST /v1/responses'),
         serverWork: { dataRoot },
+        providerCredentialAuthority,
         providerCredentialConfigured,
         llmGatewayDispatcher: dispatcher,
         providerSubscriptionAccountManager,

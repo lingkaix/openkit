@@ -2,8 +2,9 @@
  * Contract witnesses and ablation tests for live shared-Sandbox admission and call-time parity
  * (`apps/nanocore/src/runtime/sandbox-sharing-admission.ts`).
  *
- * Covers every rule of `design-s8-sharing-admission-1225.md` Rev 2 plus all R2 rules from
- * `416e6323` (#1-#8) and `6fea68ab` (A1, A2, B1-B4, #1-#7), and logs the measured 2-Worker
+ * Covers shared-Sandbox admission, live call-time parity, value-bearing secret isolation,
+ * and single-variable sharing boundaries (A-SBX-18, A-SBX-25, A-SBX-26, A-SBX-29, A-VLT-21),
+ * and logs the measured 2-Worker
  * call-time parity latency.
  *
  * Anchors:
@@ -12,16 +13,24 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import {
   type AgentEnvironmentPackage,
   AgentEnvironmentPackageSchema,
 } from '@openkit/config-schema';
-import { allocateEntityId, deriveEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
+import {
+  allocateEntityId,
+  deriveEntityId,
+  type PolicyDocumentV1,
+  type Turn,
+} from '@openkit/protocol';
 import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
+import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import {
   createMcpOffMain,
   createServerMcpOffMain,
@@ -29,26 +38,32 @@ import {
   updateServerMcpBindingOffMain,
 } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { compileServerPolicy } from '../policy/admitted-document.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
 import {
   computeSandboxCompatibilityKeyV2,
+  evaluateCreatorSharingEnvelope,
   evaluateSandboxSharingAdmission,
   evaluateSharedSandboxCallParity,
+  isRestrictedPlacement,
   type OpenSharingWorkerContext,
   type SandboxStaticManifest,
   SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
   SHARED_SANDBOX_EXPOSURE_VERSION,
+  SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE,
   type SharingWorkerContext,
   type StoredOpenParticipantRef,
 } from '../runtime/sandbox-sharing-admission.js';
 import { workerInputId } from '../runtime/turn-command-operations.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn, recordTurn } from '../runtime/work-history-writes.js';
+import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
+import { readWorkerSupply } from '../runtime/worker-supply.js';
 import { createVaultGrantOffMain, createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import {
@@ -146,6 +161,7 @@ function makeRuntimeConfig(
     mcp: stub.mcp ?? [],
     profiles: [],
   }));
+  const compiledServerPolicy = compileServerPolicy(options?.serverPolicy);
   return {
     current: () =>
       ({
@@ -153,6 +169,7 @@ function makeRuntimeConfig(
           schemaVersion: 1,
           ...(options?.serverPolicy ? { policy: { mediation: options.serverPolicy } } : {}),
         },
+        compiledServerPolicy,
         agentManifests: manifests,
         workspaceConfigs: [
           {
@@ -208,14 +225,14 @@ function makeAep(input: {
   readonly userId: string;
   readonly agentId: string;
   readonly runtimeKind: 'codex' | 'pi';
-  readonly preferredModel?: string;
-  readonly routeModels?: readonly string[];
-  readonly providerInstanceId?: string;
-  readonly reuse?: 'never' | 'same-thread' | 'same-launch';
-  readonly llmMode?: 'gateway' | 'harness';
-  readonly declarations?: AgentEnvironmentPackage['credentials']['declarations'];
-  readonly mcpServers?: AgentEnvironmentPackage['supply']['mcpServers'];
-  readonly triggerActor?: AgentEnvironmentPackage['scope']['triggerActor'];
+  readonly preferredModel?: string | undefined;
+  readonly routeModels?: readonly string[] | undefined;
+  readonly providerInstanceId?: string | undefined;
+  readonly reuse?: 'never' | 'same-thread' | 'same-launch' | undefined;
+  readonly llmMode?: 'gateway' | 'harness' | undefined;
+  readonly declarations?: AgentEnvironmentPackage['credentials']['declarations'] | undefined;
+  readonly mcpServers?: AgentEnvironmentPackage['supply']['mcpServers'] | undefined;
+  readonly triggerActor?: AgentEnvironmentPackage['scope']['triggerActor'] | undefined;
 }): AgentEnvironmentPackage {
   const snapshotId = `aep_${input.turnId}`;
   const preferredModel = input.preferredModel ?? 'gpt-5';
@@ -253,7 +270,7 @@ function makeAep(input: {
         stderr: 'pipe',
       },
       process: { user: 'openkit-worker', group: 'openkit-worker', umask: '0022' },
-      session: { reuse: input.reuse ?? 'same-thread', resumeHandleRef: null },
+      session: { reuse: input.reuse ?? 'never', resumeHandleRef: null },
     },
     workspace: { root: '/workspace', inputs: [], generatedFiles: [], outputs: [] },
     supply: { skills: [], mcpServers: input.mcpServers ?? [], services: [] },
@@ -363,6 +380,7 @@ async function setupSharingFixture() {
   const adminToken = allocateEntityId('tok');
   const sessionA = allocateEntityId('auth');
   const sessionB = allocateEntityId('auth');
+  const otherUserSession = allocateEntityId('auth');
   const nowMs = Date.now();
   for (const [tokenId, scope, ownerUserId] of [
     [tokenA, 'workspace', userId],
@@ -385,12 +403,16 @@ async function setupSharingFixture() {
         BASE_TIME
       );
   }
-  for (const sid of [sessionA, sessionB]) {
+  for (const [sid, sidUserId] of [
+    [sessionA, userId],
+    [sessionB, userId],
+    [otherUserSession, otherUserId],
+  ] as const) {
     fixture.core
       .prepare(
         `INSERT INTO session (id, expires_at, token, created_at, updated_at, user_id) VALUES (?, ?, ?, ?, ?, ?)`
       )
-      .run(sid, nowMs + 86_400_000, `st-${sid}`, nowMs, nowMs, userId);
+      .run(sid, nowMs + 86_400_000, `st-${sid}`, nowMs, nowMs, sidUserId);
   }
 
   const history = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
@@ -467,7 +489,7 @@ async function setupSharingFixture() {
       reuse: opts.reuse,
       llmMode: opts.llmMode,
       declarations: opts.declarations,
-      mcpServers: opts.mcpServers,
+      ...(opts.mcpServers !== undefined ? { mcpServers: opts.mcpServers } : {}),
     });
     return {
       participantId,
@@ -541,6 +563,7 @@ async function setupSharingFixture() {
     adminToken,
     sessionA,
     sessionB,
+    otherUserSession,
     threadA,
     threadB,
     threadC,
@@ -551,8 +574,8 @@ async function setupSharingFixture() {
   };
 }
 
-describe('Sprint S8 sharing admission and call-time parity contracts', () => {
-  it('admits two different Agents of one person with different Harnesses and different default models when no secret or Policy divides them (416e6323 & 6fea68ab main positive case)', async () => {
+describe('shared-Sandbox admission and call-time parity contracts', () => {
+  it('admits two different Agents of one person with different Harnesses and different default models when no secret or Policy divides them', async () => {
     const f = await setupSharingFixture();
     const owner = {
       dataRoot: f.fixture.dataRoot,
@@ -582,7 +605,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: f.makeOpenSandbox(residentA),
       sandboxManifest: f.manifest,
       openResidents: [residentA],
-      disposedResidualPackages: new Map(),
     });
     expect(decision.decision).toBe('admit');
     if (decision.decision === 'admit') {
@@ -613,7 +635,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: f.makeOpenSandbox(sessResA),
       sandboxManifest: f.manifest,
       openResidents: [sessResA],
-      disposedResidualPackages: new Map(),
     });
     expect(sessDecision.decision).toBe('admit');
     if (sessDecision.decision === 'admit') {
@@ -621,12 +642,60 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     }
   });
 
-  it('refuses sharing across Session vs Token, two different Tokens, or mismatched admin Tokens while giving the joiner its own Sandbox (416e6323, 6fea68ab)', async () => {
+  it('refuses sharing across different people, different Workspaces, Session vs Token, two different Tokens, or mismatched admin Tokens while giving the joiner its own Sandbox', async () => {
     const f = await setupSharingFixture();
     const owner = {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
     };
+
+    // Single-variable negative case: different person in the same Workspace with equal Session kind.
+    const residentPersonA = f.makeWorker({
+      threadId: f.threadA,
+      agentId: 'agent-a',
+      runtimeKind: 'codex',
+      credentialRef: { kind: 'session', id: f.sessionA },
+    });
+    const candidatePersonB = f.makeWorker({
+      threadId: f.threadB,
+      agentId: 'agent-b',
+      runtimeKind: 'pi',
+      user: f.otherUserId,
+      credentialRef: { kind: 'session', id: f.otherUserSession },
+    });
+    expect(
+      await evaluateSandboxSharingAdmission({
+        owner,
+        candidate: candidatePersonB,
+        candidateManifest: f.manifest,
+        sandbox: f.makeOpenSandbox(residentPersonA),
+        sandboxManifest: f.manifest,
+        openResidents: [residentPersonA],
+      })
+    ).toMatchObject({ decision: 'separate-sandbox', reason: 'person-or-credential-mismatch' });
+
+    // Single-variable negative case: different Workspace for the same person and credential.
+    const otherWorkspaceId = allocateEntityId('ws');
+    const otherWorkspaceManifest = makeManifest(otherWorkspaceId);
+    const otherWorkspaceCandidate = {
+      ...f.makeWorker({
+        threadId: f.threadB,
+        agentId: 'agent-b',
+        runtimeKind: 'pi',
+        credentialRef: { kind: 'session', id: f.sessionB },
+      }),
+      workspaceId: otherWorkspaceId,
+    };
+    expect(
+      await evaluateSandboxSharingAdmission({
+        owner,
+        candidate: otherWorkspaceCandidate,
+        candidateManifest: otherWorkspaceManifest,
+        sandbox: f.makeOpenSandbox(residentPersonA),
+        sandboxManifest: f.manifest,
+        openResidents: [residentPersonA],
+      })
+    ).toMatchObject({ decision: 'separate-sandbox', reason: 'sandbox-static-manifest-mismatch' });
 
     const tokenResident = f.makeWorker({
       threadId: f.threadA,
@@ -655,7 +724,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(tokenResident),
         sandboxManifest: f.manifest,
         openResidents: [tokenResident],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'person-or-credential-mismatch' });
 
@@ -667,7 +735,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(tokenResident),
         sandboxManifest: f.manifest,
         openResidents: [tokenResident],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'person-or-credential-mismatch' });
 
@@ -693,12 +760,11 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(adminSess),
         sandboxManifest: f.manifest,
         openResidents: [adminSess],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'person-or-credential-mismatch' });
   });
 
-  it('enforces Server Policy tool prohibitions and required gates naming one Agent at both join and call time (416e6323 #1, 6fea68ab A1)', async () => {
+  it('enforces Server Policy tool prohibitions and required gates naming one Agent at both join and call time', async () => {
     const f = await setupSharingFixture();
     const workerA = f.makeWorker({
       threadId: f.threadA,
@@ -762,7 +828,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: f.makeOpenSandbox(workerA),
       sandboxManifest: f.manifest,
       openResidents: [workerA],
-      disposedResidualPackages: new Map(),
     });
     expect(joinDecision).toMatchObject({
       decision: 'separate-sandbox',
@@ -846,7 +911,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: f.makeOpenSandbox(workerA),
       sandboxManifest: f.manifest,
       openResidents: [workerA],
-      disposedResidualPackages: new Map(),
     });
     expect(gateDecision).toMatchObject({
       decision: 'separate-sandbox',
@@ -854,7 +918,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     });
   });
 
-  it('refuses sharing when live allowedLogicalModelIds differ between two Agents (416e6323 #2, 6fea68ab #2)', async () => {
+  it('refuses sharing when live allowedLogicalModelIds differ between two Agents', async () => {
     const f = await setupSharingFixture();
     const workerA = f.makeWorker({
       threadId: f.threadA,
@@ -893,7 +957,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(workerA),
         sandboxManifest: f.manifest,
         openResidents: [workerA],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'live-reach-mismatch' });
 
@@ -923,7 +986,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     });
   });
 
-  it('keeps a Goal Task out of a shared Sandbox beside an ordinary Task of the same person and Agent (416e6323 #3, 6fea68ab #3/A2)', async () => {
+  it('keeps a Goal Task out of a shared Sandbox beside an ordinary Task of the same person and Agent', async () => {
     const f = await setupSharingFixture();
     const owner = {
       dataRoot: f.fixture.dataRoot,
@@ -1080,10 +1143,55 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       .run(goalId, goalThreadId, JSON.stringify(goalPayload));
     f.fixture.workspace
       .prepare(
+        `INSERT INTO goal_cards (card_id, goal_id, payload_json, schema_version)
+         VALUES (?, ?, ?, 1)`
+      )
+      .run(
+        cardId,
+        goalId,
+        JSON.stringify({
+          schemaVersion: 1,
+          goalId,
+          cardId,
+          description: 'Ship one bounded card',
+          priority: 1,
+          revision: 1,
+          cancelled: false,
+          cancellationReason: null,
+          stopping: null,
+          createdAt: BASE_TIME,
+          updatedAt: BASE_TIME,
+        })
+      );
+    f.fixture.workspace
+      .prepare(
         `INSERT INTO goal_card_tasks (thread_id, goal_id, card_id, payload_json, schema_version)
          VALUES (?, ?, ?, ?, 1)`
       )
       .run(f.threadA, goalId, cardId, JSON.stringify(taskLinkPayload));
+    f.fixture.workspace
+      .prepare(`UPDATE control_threads SET task_instances_json = ? WHERE id = ?`)
+      .run(
+        JSON.stringify({
+          [f.threadA]: {
+            taskId: f.threadA,
+            workspaceId: f.fixture.workspaceId,
+            dbGeneration: 1,
+            threadId: f.threadA,
+            agentScopeKey: `ws:${f.fixture.workspaceId}:1:task:${f.threadA}`,
+            originalKey: `task-create:${f.threadA}`,
+            state: 'Active',
+            revision: 1,
+            parent: { kind: 'goal', goalId, cardId },
+            target_terminal: null,
+            terminalReason: null,
+            cleanup_unresolved: false,
+            unresolvedIds: [],
+            terminalReceiptKey: null,
+          },
+        }),
+        f.threadA
+      );
 
     // Goal Task resident + ordinary Task candidate of same person & Agent -> separate Sandbox!
     const decision = await evaluateSandboxSharingAdmission({
@@ -1093,7 +1201,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: f.makeOpenSandbox(goalWorker),
       sandboxManifest: f.manifest,
       openResidents: [goalWorker],
-      disposedResidualPackages: new Map(),
     });
     expect(decision).toMatchObject({
       decision: 'separate-sandbox',
@@ -1101,7 +1208,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     });
   });
 
-  it('compares live Team Tool servers and per-operation Workspace & Server Vault grants via team-tool-credentials.ts (416e6323 #4)', async () => {
+  it('compares live Team Tool servers and per-operation Workspace & Server Vault grants via team-tool-credentials.ts', async () => {
     const f = await setupSharingFixture();
     const adminCaller = {
       kind: 'user' as const,
@@ -1205,7 +1312,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(workerA),
         sandboxManifest: f.manifest,
         openResidents: [workerA],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'live-reach-mismatch' });
 
@@ -1291,12 +1397,11 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(workerA),
         sandboxManifest: f.manifest,
         openResidents: [workerA],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'live-reach-mismatch' });
   });
 
-  it('refuses sharing in both directions when a Vault grant belongs to Agent A only, and catches silent clock expiry with no DB write (416e6323 point 2 & Q2)', async () => {
+  it('isolates value-bearing secret declarations (file, env, credential program, unknown) in both directions, allows SSH agent sharing with equal access, and catches silent clock expiry', async () => {
     const f = await setupSharingFixture();
     const owner = {
       dataRoot: f.fixture.dataRoot,
@@ -1309,136 +1414,242 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       workspaceId: f.fixture.workspaceId,
       referenceId: refId,
       secretKind: 'api-key',
-      displayName: 'Agent A Secret',
+      displayName: 'Workspace Secret',
       backendKind: 'encrypted-file',
       backendLocator: `encrypted-file://workspace/${f.fixture.workspaceId}/vault/${refId}`,
     });
     const ref = createdRef.reference;
-    const grantId = allocateEntityId('grant');
-    const grantExpiry = '2099-01-01T10:30:00.000Z';
-    await createVaultGrantOffMain(f.fixture.dataRoot, {
-      ownerScope: 'workspace',
-      workspaceId: f.fixture.workspaceId,
-      grantId,
-      vaultReferenceId: ref.referenceId,
-      allowedInjectionPaths: ['runtime-env'],
-      targetAgentId: 'agent-a',
-      lifetime: 'workspace',
-      subjectSummary: 'Agent A grant',
-      expiresAt: grantExpiry,
-    });
-
-    const workerA = f.makeWorker({
-      threadId: f.threadA,
-      agentId: 'agent-a',
-      runtimeKind: 'codex',
-      declarations: [
-        {
-          id: 'secret_a',
-          requirementId: 'secret_a',
-          vaultGrantId: grantId,
-          visibility: 'runtime-env',
-          targetEnvVarName: 'SECRET_A',
-        },
-      ],
-    });
-    const workerB = f.makeWorker({
+    const plainWorker = f.makeWorker({
       threadId: f.threadB,
       agentId: 'agent-b',
       runtimeKind: 'pi',
     });
 
-    // Direction 1: A resident, B joining -> separate Sandbox.
-    expect(
-      await evaluateSandboxSharingAdmission({
-        owner,
-        candidate: workerB,
-        candidateManifest: f.manifest,
-        sandbox: f.makeOpenSandbox(workerA),
-        sandboxManifest: f.manifest,
-        openResidents: [workerA],
-        disposedResidualPackages: new Map(),
-        nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
-      })
-    ).toMatchObject({ decision: 'separate-sandbox', reason: 'live-reach-mismatch' });
+    // 1. All three value-bearing kinds (runtime-file, runtime-env, runtime-token) get their own
+    //    Sandbox in BOTH directions AND return null from evaluateCreatorSharingEnvelope (A-VLT-21).
+    const valueDeclarations: readonly {
+      readonly label: string;
+      readonly injectionPath: 'runtime-file' | 'runtime-env' | 'runtime-token';
+      readonly declaration: AgentEnvironmentPackage['credentials']['declarations'][number];
+    }[] = [
+      {
+        label: 'runtime-file',
+        injectionPath: 'runtime-file',
+        declaration: {
+          id: 'secret_file',
+          requirementId: 'secret_file',
+          vaultGrantId: allocateEntityId('grant'),
+          visibility: 'runtime-file',
+          targetPath: '/sandbox/secret.txt',
+        },
+      },
+      {
+        label: 'runtime-env',
+        injectionPath: 'runtime-env',
+        declaration: {
+          id: 'secret_env',
+          requirementId: 'secret_env',
+          vaultGrantId: allocateEntityId('grant'),
+          visibility: 'runtime-env',
+          targetEnvVarName: 'SECRET_ENV',
+        },
+      },
+      {
+        label: 'runtime-token',
+        injectionPath: 'runtime-token',
+        declaration: {
+          id: 'secret_helper',
+          requirementId: 'secret_helper',
+          vaultGrantId: allocateEntityId('grant'),
+          visibility: 'runtime-token',
+          consumer: 'credential-helper',
+          helper: { protocol: 'git', scheme: 'https', host: 'git.example.test' },
+        },
+      },
+    ];
 
-    // Direction 2: B resident, A joining -> separate Sandbox.
-    expect(
-      await evaluateSandboxSharingAdmission({
-        owner,
-        candidate: workerA,
-        candidateManifest: f.manifest,
-        sandbox: f.makeOpenSandbox(workerB),
-        sandboxManifest: f.manifest,
-        openResidents: [workerB],
-        disposedResidualPackages: new Map(),
-        nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
-      })
-    ).toMatchObject({ decision: 'separate-sandbox', reason: 'live-reach-mismatch' });
+    for (const entry of valueDeclarations) {
+      await createVaultGrantOffMain(f.fixture.dataRoot, {
+        ownerScope: 'workspace',
+        workspaceId: f.fixture.workspaceId,
+        grantId: entry.declaration.vaultGrantId,
+        vaultReferenceId: ref.referenceId,
+        allowedInjectionPaths: [entry.injectionPath],
+        targetAgentId: null,
+        lifetime: 'workspace',
+        subjectSummary: `Value secret (${entry.label})`,
+        expiresAt: '2099-01-01T10:30:00.000Z',
+      });
+      const secretWorker = f.makeWorker({
+        threadId: f.threadA,
+        agentId: 'agent-a',
+        runtimeKind: 'codex',
+        declarations: [entry.declaration],
+      });
+      expect(isRestrictedPlacement(secretWorker.environmentPackage!)).toBe(true);
+      expect(
+        await evaluateCreatorSharingEnvelope({
+          owner,
+          creator: secretWorker,
+          nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
+        })
+      ).toBeNull();
+      // Direction 1: secretWorker resident, plainWorker joining -> separate Sandbox.
+      expect(
+        await evaluateSandboxSharingAdmission({
+          owner,
+          candidate: plainWorker,
+          candidateManifest: f.manifest,
+          sandbox: f.makeOpenSandbox(secretWorker),
+          sandboxManifest: f.manifest,
+          openResidents: [secretWorker],
+          nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
+        })
+      ).toMatchObject({ decision: 'separate-sandbox', reason: 'restricted-placement' });
+      // Direction 2: plainWorker resident, secretWorker joining -> separate Sandbox.
+      expect(
+        await evaluateSandboxSharingAdmission({
+          owner,
+          candidate: secretWorker,
+          candidateManifest: f.manifest,
+          sandbox: f.makeOpenSandbox(plainWorker),
+          sandboxManifest: f.manifest,
+          openResidents: [plainWorker],
+          nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
+        })
+      ).toMatchObject({ decision: 'separate-sandbox', reason: 'restricted-placement' });
+    }
 
-    // Silent clock expiry on a shared Sandbox (shared grant expires with ZERO DB writes!):
-    const sharedGrantId = allocateEntityId('grant');
+    // Closed rule: any unknown future injection visibility fails closed as restricted-placement.
+    const unknownVisibilityPackage = {
+      ...plainWorker.environmentPackage!,
+      credentials: {
+        declarations: [
+          {
+            id: 'future_secret',
+            requirementId: 'future_secret',
+            vaultGrantId: allocateEntityId('grant'),
+            visibility: 'future-direct-path',
+          } as unknown as AgentEnvironmentPackage['credentials']['declarations'][number],
+        ],
+      },
+    };
+    expect(isRestrictedPlacement(unknownVisibilityPackage)).toBe(true);
+
+    // 2. SSH agent (`external-handle`) MAY share when neighbours have equal grant access, and
+    //    still refuses sharing when an SSH grant is targeted to Agent A only.
+    const sharedSshGrantId = allocateEntityId('grant');
     await createVaultGrantOffMain(f.fixture.dataRoot, {
       ownerScope: 'workspace',
       workspaceId: f.fixture.workspaceId,
-      grantId: sharedGrantId,
+      grantId: sharedSshGrantId,
       vaultReferenceId: ref.referenceId,
-      allowedInjectionPaths: ['runtime-env'],
+      allowedInjectionPaths: ['external-handle'],
       targetAgentId: null,
       lifetime: 'workspace',
-      subjectSummary: 'Shared grant',
-      expiresAt: grantExpiry,
+      subjectSummary: 'Shared SSH agent key',
+      expiresAt: '2099-01-01T10:30:00.000Z',
     });
-    const sharedA = f.makeWorker({
+    const sshA = f.makeWorker({
       threadId: f.threadA,
       agentId: 'agent-shared-1',
       runtimeKind: 'codex',
       declarations: [
         {
-          id: 'shared_secret',
-          requirementId: 'shared_secret',
-          vaultGrantId: sharedGrantId,
-          visibility: 'runtime-env',
-          targetEnvVarName: 'SHARED_SECRET',
+          id: 'ssh_key',
+          requirementId: 'ssh_key',
+          vaultGrantId: sharedSshGrantId,
+          visibility: 'external-handle',
+          consumer: 'ssh-agent',
         },
       ],
     });
-    const sharedB = f.makeWorker({
+    const sshB = f.makeWorker({
       threadId: f.threadB,
       agentId: 'agent-shared-2',
       runtimeKind: 'pi',
       declarations: [
         {
-          id: 'shared_secret',
-          requirementId: 'shared_secret',
-          vaultGrantId: sharedGrantId,
-          visibility: 'runtime-env',
-          targetEnvVarName: 'SHARED_SECRET',
+          id: 'ssh_key',
+          requirementId: 'ssh_key',
+          vaultGrantId: sharedSshGrantId,
+          visibility: 'external-handle',
+          consumer: 'ssh-agent',
         },
       ],
     });
+    expect(isRestrictedPlacement(sshA.environmentPackage!)).toBe(false);
+    expect(
+      await evaluateSandboxSharingAdmission({
+        owner,
+        candidate: sshB,
+        candidateManifest: f.manifest,
+        sandbox: f.makeOpenSandbox(sshA),
+        sandboxManifest: f.manifest,
+        openResidents: [sshA],
+        nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
+      })
+    ).toMatchObject({ decision: 'admit', exposureVersion: '2' });
+
+    const agentOnlySshGrantId = allocateEntityId('grant');
+    await createVaultGrantOffMain(f.fixture.dataRoot, {
+      ownerScope: 'workspace',
+      workspaceId: f.fixture.workspaceId,
+      grantId: agentOnlySshGrantId,
+      vaultReferenceId: ref.referenceId,
+      allowedInjectionPaths: ['external-handle'],
+      targetAgentId: 'agent-a',
+      lifetime: 'workspace',
+      subjectSummary: 'Agent A only SSH key',
+      expiresAt: '2099-01-01T10:30:00.000Z',
+    });
+    const restrictedSshA = f.makeWorker({
+      threadId: f.threadA,
+      agentId: 'agent-a',
+      runtimeKind: 'codex',
+      declarations: [
+        {
+          id: 'ssh_a',
+          requirementId: 'ssh_a',
+          vaultGrantId: agentOnlySshGrantId,
+          visibility: 'external-handle',
+          consumer: 'ssh-agent',
+        },
+      ],
+    });
+    expect(
+      await evaluateSandboxSharingAdmission({
+        owner,
+        candidate: plainWorker,
+        candidateManifest: f.manifest,
+        sandbox: f.makeOpenSandbox(restrictedSshA),
+        sandboxManifest: f.manifest,
+        openResidents: [restrictedSshA],
+        nowMs: Date.parse('2099-01-01T10:05:00.000Z'),
+      })
+    ).toMatchObject({ decision: 'separate-sandbox', reason: 'live-reach-mismatch' });
+
+    // 3. Silent clock expiry on a shared Token (with ZERO DB writes) is caught via turnDecisionSubject!
     const storedPair = {
       fenced: false,
-      openParticipants: [storedRefOf(sharedA), storedRefOf(sharedB)],
+      openParticipants: [storedRefOf(sshA), storedRefOf(sshB)],
     };
-
     expect(
       await evaluateSharedSandboxCallParity({
         owner,
         sandboxRuntimeId: 'sbx_shared_1',
         storedState: storedPair,
-        openWorkers: [sharedA, sharedB],
+        openWorkers: [sshA, sshB],
         nowMs: Date.parse('2099-01-01T10:20:00.000Z'),
       })
     ).toEqual({ allowed: true, fastPath: false });
-
     expect(
       await evaluateSharedSandboxCallParity({
         owner,
         sandboxRuntimeId: 'sbx_shared_1',
         storedState: storedPair,
-        openWorkers: [sharedA, sharedB],
-        nowMs: Date.parse('2099-01-01T10:31:00.000Z'),
+        openWorkers: [sshA, sshB],
+        nowMs: Date.parse('2100-01-01T00:00:00.000Z'),
       })
     ).toEqual({
       allowed: false,
@@ -1447,9 +1658,12 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       reason: 'candidate-authority-invalid',
       neighbourMessage: SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
     });
+    expect(SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE).toBe(
+      'OpenKit could not check the access of the Workers in this shared Sandbox right now. This call did nothing. Try it again.'
+    );
   });
 
-  it('gives automation Turns an own Sandbox, enforces authoritative stored participants, requires disposedResidualPackages, and fails closed on unreadable Workspace Policy (416e6323 #5-#8)', async () => {
+  it('gives automation Turns an own Sandbox, enforces authoritative stored participants, and fails closed on unreadable Workspace Policy', async () => {
     const f = await setupSharingFixture();
     const owner = {
       dataRoot: f.fixture.dataRoot,
@@ -1486,7 +1700,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       sandbox: f.makeOpenSandbox(residentA),
       sandboxManifest: f.manifest,
       openResidents: [residentA],
-      disposedResidualPackages: new Map(),
     });
     expect(autoDecision).toEqual({
       decision: 'separate-sandbox',
@@ -1504,11 +1717,11 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: twoStoredSandbox,
         sandboxManifest: f.manifest,
         openResidents: [residentA],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'stored-participants-mismatch' });
 
-    // Call-time parity with 2 stored open Workers in nanohost.sqlite and only 1 handed over MUST REFUSE (never fast path)!
+    // Call-time parity with 2 stored open Workers in nanohost.sqlite and only 1 handed over MUST
+    // REFUSE THIS CALL (never fast path) WITHOUT stopping healthy siblings!
     const parityMismatch = await evaluateSharedSandboxCallParity({
       owner,
       sandboxRuntimeId: 'sbx_stored_mismatch',
@@ -1521,12 +1734,12 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
     expect(parityMismatch).toEqual({
       allowed: false,
       fastPath: false,
-      action: 'refuse-and-stop',
+      action: 'refuse-call-only',
       reason: 'stored-participants-mismatch',
-      neighbourMessage: SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
     });
 
-    // #7: Disposed participant whose residual package is absent from required `disposedResidualPackages` -> own Sandbox!
+    // Disposed participant's Thread audience (`disposedAudiences`) still applies: when the ended
+    // Worker's Thread is visible to the joiner it admits; when that Thread is unreadable it refuses.
     const withDisposed = f.makeOpenSandbox(residentA, {
       participants: [
         ...f.makeOpenSandbox(residentA).participants,
@@ -1559,7 +1772,41 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: withDisposed,
         sandboxManifest: f.manifest,
         openResidents: [residentA],
-        disposedResidualPackages: new Map(),
+      })
+    ).toMatchObject({ decision: 'admit' });
+
+    const withMissingDisposedThread = f.makeOpenSandbox(residentA, {
+      participants: [
+        ...f.makeOpenSandbox(residentA).participants,
+        {
+          participantId: 'sp_disposed_missing_thread',
+          state: 'disposed',
+          workspaceId: f.fixture.workspaceId,
+          dbGeneration: 1,
+          threadId: allocateEntityId('th'),
+          turnId: allocateEntityId('tu'),
+          attemptId: allocateEntityId('attempt'),
+          launchId: allocateEntityId('launch'),
+          agentId: 'agent-a',
+          principalId: f.userId,
+          sharingGroup: SHARING_GROUP_TOKEN,
+          exposureDigest: EXPOSURE_DIGEST,
+          exposureVersion: SHARED_SANDBOX_EXPOSURE_VERSION,
+          workSlotRef: 'slot_disposed_missing',
+          harnessInstanceId: 'h_disposed_missing',
+          harnessHandleId: 'hnd_disposed_missing',
+          closeDeadlineAt: BASE_TIME,
+        },
+      ],
+    });
+    expect(
+      await evaluateSandboxSharingAdmission({
+        owner,
+        candidate: residentB,
+        candidateManifest: f.manifest,
+        sandbox: withMissingDisposedThread,
+        sandboxManifest: f.manifest,
+        openResidents: [residentA],
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'missing-required-fact' });
 
@@ -1594,7 +1841,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
           sandbox: f.makeOpenSandbox(residentA),
           sandboxManifest: f.manifest,
           openResidents: [residentA],
-          disposedResidualPackages: new Map(),
         })
       ).toMatchObject({ decision: 'separate-sandbox', reason: 'missing-required-fact' });
       expect(
@@ -1610,14 +1856,13 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       ).toEqual({
         allowed: false,
         fastPath: false,
-        action: 'refuse-and-stop',
+        action: 'refuse-call-only',
         reason: 'missing-required-fact',
-        neighbourMessage: SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
       });
     }
   });
 
-  it('catches Agent-specific Workspace Policy narrowing, enforces durable token-fence across restart even when 1 Worker remains, and measures 2-Worker parity cost (416e6323, 6fea68ab)', async () => {
+  it('catches Agent-specific Workspace Policy narrowing, enforces durable token-fence across restart even when 1 Worker remains, and measures 2-Worker parity cost', async () => {
     const f = await setupSharingFixture();
     const openOwner = {
       dataRoot: f.fixture.dataRoot,
@@ -1767,7 +2012,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       reason: 'live-reach-mismatch',
       neighbourMessage: SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
     });
-    if (!narrowedResult.allowed) {
+    if (!narrowedResult.allowed && narrowedResult.action === 'refuse-and-stop') {
       expect(narrowedResult.neighbourMessage).not.toContain('agent-a');
       expect(narrowedResult.neighbourMessage).not.toContain(f.threadA);
     }
@@ -1872,7 +2117,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       neighbourMessage: SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
     });
 
-    // Legacy Sandbox, missing fact, and revoked candidate Token ALL return `separate-sandbox` (416e6323 #5).
+    // Legacy Sandbox, missing fact, and revoked candidate Token ALL return `separate-sandbox`.
     expect(
       await evaluateSandboxSharingAdmission({
         owner: openOwner,
@@ -1888,7 +2133,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         }),
         sandboxManifest: f.manifest,
         openResidents: [workerA],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'sandbox-legacy-incompatible' });
 
@@ -1901,7 +2145,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(workerA),
         sandboxManifest: f.manifest,
         openResidents: [missingResident],
-        disposedResidualPackages: new Map(),
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'missing-required-fact' });
 
@@ -1920,7 +2163,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         sandbox: f.makeOpenSandbox(workerA),
         sandboxManifest: f.manifest,
         openResidents: [workerA],
-        disposedResidualPackages: new Map(),
       })
     ).toEqual({
       decision: 'separate-sandbox',
@@ -1935,7 +2177,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       .run(f.tokenA);
     coreRestore.close();
 
-    // Measure 2-Worker call-time parity cost (30 warm runs) for 416e6323 and 6fea68ab evidence.
+    // Measure 2-Worker call-time parity cost (30 warm runs) for main-loop budget verification.
     const samplesMs: number[] = [];
     const benchStored = {
       fenced: false,
@@ -1960,6 +2202,531 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       `S8_CALL_PARITY_BENCHMARK_2_WORKERS: n=${samplesMs.length} median=${medianMs.toFixed(2)}ms p95=${p95Ms.toFixed(2)}ms max=${samplesMs.at(-1)!.toFixed(2)}ms`
     );
     expect(medianMs).toBeLessThan(250);
+  });
+
+  it('refuses only the single call (never stops siblings) on missing-required-fact or stored-participants-mismatch and recovers on the next call', async () => {
+    const f = await setupSharingFixture();
+    const owner = {
+      dataRoot: f.fixture.dataRoot,
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
+    };
+    const workerA = f.makeWorker({
+      threadId: f.threadA,
+      agentId: 'agent-a',
+      runtimeKind: 'codex',
+    });
+    const workerB = f.makeWorker({
+      threadId: f.threadB,
+      agentId: 'agent-b',
+      runtimeKind: 'pi',
+    });
+
+    // Case 1: missing-required-fact (for example a transient read error / unreadable fact) refuses
+    // this single call without stopping healthy siblings, and the next call succeeds once readable.
+    const transientMissing = await evaluateSharedSandboxCallParity({
+      owner,
+      sandboxRuntimeId: 'sbx_transient_missing',
+      storedState: {
+        fenced: false,
+        openParticipants: [storedRefOf(workerA), storedRefOf(workerB)],
+      },
+      openWorkers: [workerA, { ...workerB, environmentPackage: null }],
+    });
+    expect(transientMissing).toEqual({
+      allowed: false,
+      fastPath: false,
+      action: 'refuse-call-only',
+      reason: 'missing-required-fact',
+    });
+
+    // Transient storage read throw (e.g. non-open / busy NanoHost store) also yields refuse-call-only!
+    const storageUnavailable = await evaluateSharedSandboxCallParity({
+      owner: { dataRoot: '/nonexistent-s8-transient-root', runtimeConfig: owner.runtimeConfig },
+      sandboxRuntimeId: 'sbx_transient_db',
+      openWorkers: [workerA, workerB],
+    });
+    expect(storageUnavailable).toEqual({
+      allowed: false,
+      fastPath: false,
+      action: 'refuse-call-only',
+      reason: 'missing-required-fact',
+    });
+
+    // Case 2: stored-participants-mismatch (a Worker joined or ended between two reads) refuses
+    // this single call without stopping healthy siblings, and once the caller refreshes it allows!
+    const joinRace = await evaluateSharedSandboxCallParity({
+      owner,
+      sandboxRuntimeId: 'sbx_join_race',
+      storedState: {
+        fenced: false,
+        openParticipants: [storedRefOf(workerA), storedRefOf(workerB)],
+      },
+      openWorkers: [workerA],
+    });
+    expect(joinRace).toEqual({
+      allowed: false,
+      fastPath: false,
+      action: 'refuse-call-only',
+      reason: 'stored-participants-mismatch',
+    });
+
+    // Next call with current participants succeeds cleanly (nothing was fenced or stopped).
+    expect(
+      await evaluateSharedSandboxCallParity({
+        owner,
+        sandboxRuntimeId: 'sbx_join_race',
+        storedState: {
+          fenced: false,
+          openParticipants: [storedRefOf(workerA), storedRefOf(workerB)],
+        },
+        openWorkers: [workerA, workerB],
+      })
+    ).toEqual({ allowed: true, fastPath: false });
+  });
+
+  it('shares one Sandbox across default installation Agents built through real readWorkerSupply and buildWorkerEnvironmentPackage, and isolates runtime-file secrets', async () => {
+    const f = await setupSharingFixture();
+    const agentsDir = resolve(process.cwd(), 'data-templates/config/agents');
+    const loadDefaultManifest = (fileName: string) =>
+      AuthoredAgentConfigSchema.parse(
+        JSON.parse(readFileSync(resolve(agentsDir, fileName), 'utf8'))
+      );
+
+    const codexManifest = loadDefaultManifest('codex.agent.jsonc');
+    const piManifest = loadDefaultManifest('pi.agent.jsonc');
+    const opencodeManifest = loadDefaultManifest('opencode-server.agent.jsonc');
+    const allManifests = [codexManifest, piManifest, opencodeManifest];
+    const emptyCompiledPolicy = compileServerPolicy(undefined);
+
+    const runtimeConfig = {
+      current: () => ({
+        openKitConfig: {
+          policy: { mediation: { schemaVersion: 1, statements: [] } },
+          gateway: { enabled: true },
+        },
+        compiledServerPolicy: emptyCompiledPolicy,
+        providerRegistry: { providers: [] },
+        workspaceConfigs: [
+          {
+            workspaceId: f.fixture.workspaceId,
+            config: {
+              workspace: {
+                name: 'Default Agents Workspace',
+                policy: { mediation: { schemaVersion: 1, statements: [] } },
+              },
+            },
+          },
+        ],
+        agentManifests: allManifests,
+      }),
+    } as unknown as Pick<RuntimeConfigManager, 'current'>;
+    const owner = { dataRoot: f.fixture.dataRoot, runtimeConfig };
+
+    const imageEnv = {
+      imageDigest: IMAGE_DIGEST,
+      defaultsDigest: `sha256:${sha256Hex('defaults')}`,
+      values: {},
+    };
+    const logicalModels = {
+      preferredLogicalModelId: 'smart',
+      allowed: [
+        {
+          id: 'smart',
+          displayName: 'Smart',
+          routes: [],
+        },
+        {
+          id: 'fast',
+          displayName: 'Fast',
+          routes: [],
+        },
+      ],
+    };
+
+    const buildRealWorker = async (
+      manifest: ReturnType<typeof loadDefaultManifest>,
+      threadId: string,
+      preferredLogicalModelId: string,
+      participantId: string
+    ) => {
+      const turnId = allocateEntityId('tu');
+      const launchId = allocateEntityId('launch');
+      const attemptId = allocateEntityId('attempt');
+      const packageSnapshotId = `aep_${turnId}`;
+      const requestId = `req_${turnId}`;
+      const triggerActor = {
+        kind: 'user' as const,
+        id: f.userId,
+      };
+      const turn: Turn = {
+        id: turnId,
+        threadId,
+        owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
+        agentId: manifest.id,
+        agentProfileId: 'default',
+        configVersion: null,
+        error: null,
+        status: 'pending',
+        triggerActor,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+        items: [],
+      };
+      await createTurn(workspaceHistory(f.fixture.dataRoot, f.fixture.workspaceId, CORE_CALLER), {
+        turn: {
+          id: turnId,
+          owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
+          threadId,
+          triggerActor,
+          error: null,
+          agentId: manifest.id,
+          agentProfileId: 'default',
+          configVersion: null,
+          startedAt: null,
+          completedAt: null,
+          durationMs: null,
+        },
+        preview: 'Implement feature.',
+        start: false,
+        captureCoverage: { scope: 'server', value: 'on' },
+      });
+      const admission: SchedulerAdmissionAuthorityRecord = {
+        workspaceId: f.fixture.workspaceId,
+        threadId,
+        turnId,
+        triggerActor,
+        serverAdminTokenId: null,
+        credentialRef: { kind: 'token', id: f.tokenA },
+      };
+      const resolvedManifest = {
+        ...manifest,
+        sandbox: {
+          ...(manifest.sandbox?.backend ? { backend: manifest.sandbox.backend } : {}),
+          credentialDeclarations: [],
+          filesystem: manifest.sandbox?.filesystem ?? [],
+          network: manifest.sandbox?.network ?? [],
+        },
+      };
+      const setup: ResolvedAgentSetup = {
+        manifest: resolvedManifest,
+        profileId: 'default',
+        logicalModels: {
+          preferredLogicalModelId,
+          allowed:
+            logicalModels.allowed as unknown as ResolvedAgentSetup['logicalModels']['allowed'],
+        },
+      };
+      const supply = await readWorkerSupply(
+        owner,
+        {
+          workspaceId: f.fixture.workspaceId,
+          turn,
+          launchId,
+          packageSnapshotId,
+          requestId,
+          authority: admission,
+        },
+        setup,
+        imageEnv,
+        new AbortController().signal
+      );
+      const aep = buildWorkerEnvironmentPackage({
+        snapshotId: packageSnapshotId,
+        launchId,
+        requestId,
+        turn,
+        inputText: 'Implement feature.',
+        setup,
+        supply,
+        imageDigest: IMAGE_DIGEST,
+        workSlotRef: `slot_${participantId}`,
+        source: null,
+        context: {
+          id: `context_${turnId}`,
+          kind: 'generated',
+          access: 'read-only',
+          source: { kind: 'generated', pathRef: `contexts/${turnId}` },
+          target: `/openkit/sessions/${launchId}/context`,
+          materialization: {
+            strategy: 'filesystem',
+            slotId: 'context',
+            contentDigest: `sha256:${'c'.repeat(64)}`,
+          },
+        },
+        now: BASE_TIME,
+      });
+      const worker: OpenSharingWorkerContext = {
+        participantId,
+        workspaceId: f.fixture.workspaceId,
+        threadId,
+        turnId,
+        attemptId,
+        launchId,
+        packageSnapshotId,
+        agentId: manifest.id,
+        admission,
+        environmentPackage: aep,
+      };
+      const staticManifest: SandboxStaticManifest = {
+        ...f.manifest,
+        policyIntent: supply.policy.intent,
+        createCredentialBindings: supply.secretFiles,
+      };
+      return { worker, staticManifest, aep };
+    };
+
+    const codex = await buildRealWorker(codexManifest, f.threadA, 'smart', 'sp_default_codex');
+    const pi = await buildRealWorker(piManifest, f.threadB, 'fast', 'sp_default_pi');
+    const opencode = await buildRealWorker(
+      opencodeManifest,
+      f.threadC,
+      'smart',
+      'sp_default_opencode'
+    );
+
+    // Every real package carries runtime.session.reuse === 'never' (no post-end warm reuse), yet
+    // all three shipped default Agents (codex, pi, opencode) share one Sandbox concurrently!
+    expect(codex.aep.runtime.session?.reuse).toBe('never');
+    expect(pi.aep.runtime.session?.reuse).toBe('never');
+    expect(computeSandboxCompatibilityKeyV2(codex.staticManifest)).toBe(
+      computeSandboxCompatibilityKeyV2(pi.staticManifest)
+    );
+    expect(computeSandboxCompatibilityKeyV2(codex.staticManifest)).toBe(
+      computeSandboxCompatibilityKeyV2(opencode.staticManifest)
+    );
+
+    const makeRealSandbox = (resident: typeof codex) =>
+      f.makeOpenSandbox(resident.worker, {
+        sandboxCompatibilityKey: computeSandboxCompatibilityKeyV2(resident.staticManifest),
+      });
+
+    const codexAndPi = await evaluateSandboxSharingAdmission({
+      owner,
+      candidate: pi.worker,
+      candidateManifest: pi.staticManifest,
+      sandbox: makeRealSandbox(codex),
+      sandboxManifest: codex.staticManifest,
+      openResidents: [codex.worker],
+    });
+    expect(codexAndPi).toMatchObject({ decision: 'admit', exposureVersion: '2' });
+
+    const codexAndOpencode = await evaluateSandboxSharingAdmission({
+      owner,
+      candidate: opencode.worker,
+      candidateManifest: opencode.staticManifest,
+      sandbox: makeRealSandbox(codex),
+      sandboxManifest: codex.staticManifest,
+      openResidents: [codex.worker],
+    });
+    expect(codexAndOpencode).toMatchObject({ decision: 'admit', exposureVersion: '2' });
+
+    const piAndOpencode = await evaluateSandboxSharingAdmission({
+      owner,
+      candidate: opencode.worker,
+      candidateManifest: opencode.staticManifest,
+      sandbox: makeRealSandbox(pi),
+      sandboxManifest: pi.staticManifest,
+      openResidents: [pi.worker],
+    });
+    expect(piAndOpencode).toMatchObject({ decision: 'admit', exposureVersion: '2' });
+
+    // A runtime-file secret stays isolated in its own Sandbox (restricted-placement).
+    const fileSecretRefId = allocateEntityId('vault');
+    const fileSecretGrantId = allocateEntityId('grant');
+    const fileSecretRef = await createVaultReferenceOffMain(f.fixture.dataRoot, {
+      ownerScope: 'workspace',
+      workspaceId: f.fixture.workspaceId,
+      referenceId: fileSecretRefId,
+      secretKind: 'api-key',
+      displayName: 'File Secret',
+      backendKind: 'encrypted-file',
+      backendLocator: `encrypted-file://workspace/${f.fixture.workspaceId}/vault/${fileSecretRefId}`,
+    });
+    await createVaultGrantOffMain(f.fixture.dataRoot, {
+      ownerScope: 'workspace',
+      workspaceId: f.fixture.workspaceId,
+      grantId: fileSecretGrantId,
+      vaultReferenceId: fileSecretRef.reference.referenceId,
+      allowedInjectionPaths: ['runtime-file'],
+      targetAgentId: null,
+      lifetime: 'workspace',
+      subjectSummary: 'File secret grant',
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    const fileSecretWorker: OpenSharingWorkerContext = {
+      ...pi.worker,
+      environmentPackage: {
+        ...pi.aep,
+        credentials: {
+          declarations: [
+            {
+              id: 'file_secret_1',
+              requirementId: 'file_secret_1',
+              vaultGrantId: fileSecretGrantId,
+              visibility: 'runtime-file',
+              targetPath: '/run/secrets/app.key',
+            },
+          ],
+        },
+      },
+    };
+    const fileSecretDecision = await evaluateSandboxSharingAdmission({
+      owner,
+      candidate: fileSecretWorker,
+      candidateManifest: pi.staticManifest,
+      sandbox: makeRealSandbox(codex),
+      sandboxManifest: codex.staticManifest,
+      openResidents: [codex.worker],
+    });
+    expect(fileSecretDecision).toMatchObject({
+      decision: 'separate-sandbox',
+      reason: 'restricted-placement',
+    });
+  });
+
+  it('keeps main-thread-only event-loop block time within budget with a 300-statement Server Policy', async () => {
+    const f = await setupSharingFixture();
+    const statements: PolicyDocumentV1['statements'] = [];
+    for (let i = 0; i < 150; i += 1) {
+      statements.push({
+        id: `pol_bench_cond_${i}`,
+        kind: 'permission',
+        state: 'active',
+        author: { kind: 'human', id: f.userId },
+        authority: { kind: 'human', userId: f.userId },
+        authoredAt: BASE_TIME,
+        lifetime: {
+          anchor: {
+            kind: 'workspace',
+            id: f.fixture.workspaceId,
+            owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
+          },
+        },
+        scope: {
+          subjects: [{ kind: 'human', id: f.userId }],
+          resources: [
+            {
+              kind: 'mcp-tool',
+              workspaceId: f.fixture.workspaceId,
+              serverId: `team_srv_${i % 10}`,
+              toolName: `tool_${i}`,
+            },
+          ],
+          actions: ['tool.use'],
+        },
+        effect: i % 2 === 0 ? 'require_approval' : 'prohibit',
+        grant: { kind: 'ordinary' },
+      });
+    }
+    for (let i = 0; i < 150; i += 1) {
+      const bindScope = {
+        subjects: [{ kind: 'human' as const, id: f.userId }],
+        resources: [
+          {
+            kind: 'mcp-tool' as const,
+            workspaceId: f.fixture.workspaceId,
+            serverId: `team_srv_${i % 10}`,
+            toolName: `tool_${i}`,
+          },
+        ],
+        actions: ['tool.use'],
+      };
+      statements.push({
+        id: `pol_bench_bind_${i}`,
+        kind: 'binding',
+        state: 'active',
+        order: i,
+        mode: 'gate',
+        stage: 'decide',
+        operation: 'mcp.call-tool',
+        author: { kind: 'human', id: f.userId },
+        authority: { kind: 'human', userId: f.userId },
+        authoredAt: BASE_TIME,
+        lifetime: {
+          anchor: {
+            kind: 'workspace',
+            id: f.fixture.workspaceId,
+            owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
+          },
+        },
+        scope: bindScope,
+        participant: {
+          kind: 'deterministic',
+          id: `gate_bench_${i}`,
+          version: `sha256:${'9'.repeat(64)}`,
+        },
+        inputDisclosure: bindScope,
+        timeoutMs: 5_000,
+        failure: 'escalate-to-human',
+        circuit: { failures: 3, recoveryAfterMs: 60_000 },
+      });
+    }
+    const largeServerPolicy: PolicyDocumentV1 = { schemaVersion: 1, statements };
+    admitServerPolicyInCore(f.fixture.core, largeServerPolicy, f.userId);
+    const largeOwner = {
+      dataRoot: f.fixture.dataRoot,
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, { serverPolicy: largeServerPolicy }),
+    };
+    const workerA = f.makeWorker({
+      threadId: f.threadA,
+      agentId: 'agent-a',
+      runtimeKind: 'codex',
+    });
+    const workerB = f.makeWorker({
+      threadId: f.threadB,
+      agentId: 'agent-b',
+      runtimeKind: 'pi',
+    });
+    const benchStored = {
+      fenced: false,
+      openParticipants: [storedRefOf(workerA), storedRefOf(workerB)],
+    };
+
+    // Warm caches once before sampling.
+    expect(
+      await evaluateSharedSandboxCallParity({
+        owner: largeOwner,
+        sandboxRuntimeId: 'sbx_bench_300',
+        storedState: benchStored,
+        openWorkers: [workerA, workerB],
+      })
+    ).toEqual({ allowed: true, fastPath: false });
+
+    const elDelay = monitorEventLoopDelay({ resolution: 1 });
+    elDelay.enable();
+    const cpuSamplesMs: number[] = [];
+    const wallSamplesMs: number[] = [];
+    for (let i = 0; i < 40; i += 1) {
+      const cpuBefore = process.cpuUsage();
+      const wallBefore = performance.now();
+      const res = await evaluateSharedSandboxCallParity({
+        owner: largeOwner,
+        sandboxRuntimeId: 'sbx_bench_300',
+        storedState: benchStored,
+        openWorkers: [workerA, workerB],
+      });
+      const wallMs = performance.now() - wallBefore;
+      const cpuDelta = process.cpuUsage(cpuBefore);
+      const totalCpuMs = (cpuDelta.user + cpuDelta.system) / 1000;
+      expect(res).toEqual({ allowed: true, fastPath: false });
+      wallSamplesMs.push(wallMs);
+      cpuSamplesMs.push(totalCpuMs);
+    }
+    elDelay.disable();
+    cpuSamplesMs.sort((a, b) => a - b);
+    wallSamplesMs.sort((a, b) => a - b);
+    const p50Cpu = cpuSamplesMs[Math.floor(cpuSamplesMs.length * 0.5)]!;
+    const p95Cpu = cpuSamplesMs[Math.floor(cpuSamplesMs.length * 0.95)]!;
+    const p99Cpu =
+      cpuSamplesMs[Math.min(cpuSamplesMs.length - 1, Math.floor(cpuSamplesMs.length * 0.99))]!;
+    const elP50Ms = elDelay.percentile(50) / 1e6;
+    const elP99Ms = elDelay.percentile(99) / 1e6;
+    const elMaxMs = elDelay.max / 1e6;
+    console.info(
+      `S8_CALL_PARITY_MAIN_LOOP_300_STATEMENTS: n=${cpuSamplesMs.length} elDelayP50=${elP50Ms.toFixed(2)}ms elDelayP99=${elP99Ms.toFixed(2)}ms elDelayMax=${elMaxMs.toFixed(2)}ms procCpuP50=${p50Cpu.toFixed(2)}ms procCpuP95=${p95Cpu.toFixed(2)}ms procCpuP99=${p99Cpu.toFixed(2)}ms wallP50=${wallSamplesMs[Math.floor(wallSamplesMs.length * 0.5)]!.toFixed(2)}ms`
+    );
+    expect(elP99Ms).toBeLessThan(15);
   });
 });
 

@@ -1,7 +1,5 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import {
   WORKER_OBSERVATION_CHUNK_MAX_BYTES,
   WORKER_OBSERVATION_CONTENT_MAX_BYTES,
@@ -10,7 +8,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { readAcceptedWorkerFinalStatusOffMain } from '../storage/worker-control-storage-ops.js';
-import { type Core, disposeCores } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  readLiveFile,
+  walkLiveTree,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -155,10 +158,11 @@ describe('what a Worker observes', () => {
       ['capture.content', undefined],
       ['capture.unavailable', undefined],
     ]);
-    const names = await readdir(core.dataRoot, { recursive: true, withFileTypes: true });
+    const names = await walkLiveTree(core.dataRoot);
     const rest = content.subarray(size).toString('base64').slice(0, 64);
-    for (const { parentPath, name } of names.filter((entry) => entry.isFile())) {
-      const file = await readFile(join(parentPath, name));
+    for (const { path, name } of names.filter((entry) => entry.kind === 'file')) {
+      const file = await readLiveFile(path);
+      if (!file) continue;
       expect(file.includes(worker.capabilityToken), name).toBe(false);
       expect(file.includes(rest), name).toBe(false);
     }

@@ -1,5 +1,6 @@
 import type { AgentEnvironmentPackage, WorkspaceExportManifest } from '@openkit/config-schema';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
+import type { WorkspaceRestoreKnowledgeSchemaChange } from '@openkit/protocol/retained';
 import type {
   ConfigDeleteInput,
   ConfigListInput,
@@ -10,6 +11,7 @@ import type {
 } from '../config/runtime-config-file-ops.js';
 import type { KnowledgePackageContent } from '../knowledge/knowledge-package-remint.js';
 import type { NotebookCommitMetadata } from '../knowledge/notebook.js';
+import type { NotebookPageEdits } from '../knowledge/notebook-edit.js';
 import type { NotebookErrorCode } from '../knowledge/notebook-error.js';
 import type { NotebookComparison, NotebookIdentity } from '../knowledge/notebook-origins.js';
 import type {
@@ -19,10 +21,16 @@ import type {
 } from '../knowledge/okf.js';
 import type { SubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
+import type {
+  MatchedExcerptMessage,
+  MatchedToolMessage,
+} from '../runtime/history-message-search.js';
+import type { FileBackedEntry } from '../runtime/history-records.js';
 import type { WorkSources } from '../runtime/source-lineage-read.js';
 import type { ReadTranscriptInput } from '../runtime/worker-transcript-reading.js';
 import type { VaultStep } from '../vault/vault-steps.js';
 import type { WorkspaceClosureCoreRecords } from '../workspace-deletion-evidence.js';
+import type { ContentOwner } from './content-body.js';
 import type { SealDataRootBackupInput } from './data-root-backup.js';
 import type { CaptureDataRootInput } from './data-root-capture.js';
 import type {
@@ -109,7 +117,8 @@ export type FileWorkerRequest =
       readonly kind: 'ensure-workspace-kb-config';
       readonly workspaceRoot: string;
       readonly workspaceId: string;
-      readonly workspaceName: string | null;
+      /** Reuse a carried-over mask's Knowledge Base ID when restoring a pre-notebook backup. */
+      readonly preferredKnowledgeBaseId?: string | undefined;
     }
   | {
       readonly id: number;
@@ -154,16 +163,20 @@ export type FileWorkerRequest =
       readonly repoPath: string;
       readonly revision: string;
       readonly ownerKind: KnowledgeOwnerScope['kind'];
+      readonly ownerScope?: KnowledgeOwnerScope | undefined;
       readonly scopeSchemaText: string;
+      readonly paths?: readonly string[] | undefined;
     }
   | {
       readonly id: number;
       readonly kind: 'parse-scope-schema';
       readonly scopeSchemaText: string;
     }
+  | ({ readonly id: number; readonly kind: 'attribute-notebook-pages' } & NotebookPageEdits)
   | {
       readonly id: number;
       readonly kind: 'validate-notebook-candidate';
+      readonly checkCredentials?: true;
       readonly ownerScope: KnowledgeOwnerScope;
       readonly pageScopeId?: string;
       readonly baseFiles: Readonly<Record<string, string>>;
@@ -183,6 +196,19 @@ export type FileWorkerRequest =
       readonly scopeSchemaText: string;
       /** Digest of each Source that this memory registers. Pages may cite only these. */
       readonly sourceDigests: ReadonlyMap<string, string>;
+      /** Verified personal-conversation Item ids this candidate may cite as `item:<id>`. */
+      readonly allowedItemIds?: readonly string[] | undefined;
+      readonly suppressedPageIds?: readonly string[] | undefined;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'compute-suppression-impact';
+      readonly action: 'memory.forget' | 'knowledge.notebook.mask' | 'knowledge.server.mask';
+      readonly pageId: string;
+      readonly lastRevision: string;
+      readonly pageDigest: string;
+      readonly files: Readonly<Record<string, string>>;
+      readonly pageScopeId: string;
     }
   | {
       readonly id: number;
@@ -426,7 +452,8 @@ export type FileWorkerRequest =
       readonly previousGeneration: number;
       readonly nextGeneration: number;
       readonly ownerUserId: string;
-      readonly peopleReadable: boolean;
+      /** Checks that the replaced live Workspace failed; empty when healthy. */
+      readonly failedChecks: readonly string[];
       readonly restoredBy: { readonly userId: string; readonly requestId: string };
       readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
       readonly maxAllowedBytes?: number | undefined;
@@ -534,6 +561,7 @@ export type FileWorkerRequest =
       readonly workspaceId: string;
       readonly databasePath: string;
       readonly threadIds?: readonly string[] | undefined;
+      readonly turnId?: string | undefined;
     }
   | {
       readonly id: number;
@@ -577,11 +605,48 @@ export type FileWorkerRequest =
       readonly kind: 'read-worker-transcript';
       readonly transcript: ReadTranscriptInput;
     }
+  | {
+      readonly id: number;
+      readonly kind: 'inspect-data-root-backup-posture';
+      readonly dataRoot: string;
+      readonly deploymentId: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'inspect-workspace-backup-posture';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+    }
   | { readonly id: number; readonly kind: 'vault'; readonly step: VaultStep }
   | {
       readonly id: number;
       readonly kind: 'subscription-account';
       readonly step: SubscriptionAccountStep;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'match-history-items';
+      readonly dataRoot: string;
+      readonly owner: ContentOwner;
+      readonly query: string;
+      readonly entries: readonly FileBackedEntry[];
+      readonly projection: 'excerpt' | 'tool';
+      readonly excludeTurnId?: string | undefined;
+      readonly maxTextBytes?: number | undefined;
+      readonly limit?: number | undefined;
+    };
+
+/** One file-backed message matched and projected inside the file worker. */
+export type FileWorkerMatchedHistoryItem =
+  | {
+      readonly index: number;
+      readonly kind: 'excerpt';
+      readonly match: MatchedExcerptMessage;
+    }
+  | {
+      readonly index: number;
+      readonly kind: 'tool';
+      readonly match: MatchedToolMessage;
     };
 
 /** Where one export of a Workspace is, whether or not it has its place yet. */
@@ -631,8 +696,6 @@ export interface FileWorkerWorkspaceDamage {
   readonly damageDigest: string;
   /** What cannot be read, in words for a person. */
   readonly failedChecks: readonly string[];
-  /** Whether Core can still read who belongs to the Workspace. */
-  readonly peopleReadable: boolean;
   /** The room that a copy of the state needs. */
   readonly keptBytes: number;
 }
@@ -658,6 +721,7 @@ export interface FileWorkerStageWorkspaceRestoreResult {
   readonly totalBytes: number;
   readonly fileCount: number;
   readonly interruptedTurnIds: readonly string[];
+  readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
 }
 
 /** Result of atomic whole-root swap (`L -> P`, `S -> L`). */
@@ -789,6 +853,8 @@ export interface FileWorkerKnowledgeSearchMatch {
 
 /** The validation of one notebook candidate, done inside the file worker. */
 export interface FileWorkerNotebookValidation {
+  /** Present only for a valid candidate that requested a credential check. */
+  readonly reviewRequired?: boolean;
   readonly changedPaths: readonly string[];
   readonly removedPaths: readonly string[];
   readonly sourceReferences: readonly string[];
@@ -798,6 +864,19 @@ export interface FileWorkerNotebookValidation {
     readonly target?: string;
   }[];
   readonly diagnosticsTruncated: boolean;
+}
+
+/** Off-Main suppression impact analysis (citing pages, navigation rewrites, confirmation digest). */
+export interface FileWorkerSuppressionImpact {
+  readonly action: 'memory.forget' | 'knowledge.notebook.mask' | 'knowledge.server.mask';
+  readonly affected: {
+    readonly citingPageIds: readonly string[];
+    readonly overviewEntriesRemoved: number;
+    readonly logEntriesRemoved: number;
+  };
+  readonly notice: string;
+  readonly confirmationDigest: string;
+  readonly navigationChanges: Readonly<Record<string, string>>;
 }
 
 /** Content that its owner refuses. The asking thread throws the same Notebook error. */
@@ -825,6 +904,8 @@ export interface FileWorkerStoredNotebook {
   readonly pointerTexts: Readonly<Record<string, string>>;
   readonly metadata: NotebookCommitMetadata;
   readonly navigationIds: readonly string[];
+  /** Present and false when selected paths violated notebook file limits or path rules. */
+  readonly filesValid?: boolean | undefined;
 }
 
 /** The paths of one published revision and the work each page came from. The bytes stay in the worker. */

@@ -204,7 +204,7 @@ const retiredTermSkips = [
   /^docs\/decisions\//u,
   /^release-notes\//u,
   /^docs\/okf-spec-v[^/]*-snapshot\.md$/u,
-  /^docs\/core\/truth-index\.(?:md|json)$/u,
+  /^docs\/core\/truth-index\.json$/u,
   /^docs\/glossary\.md$/u,
 ];
 

@@ -690,10 +690,13 @@ test('one catalog covers the checked App API and public Core projection', async 
       'channel.discord.pair',
       'knowledge.package.export',
       'knowledge.package.import',
+      'mcp.oauth-approve',
+      'mcp.oauth-preview',
       'provider-subscription.login-import',
       'token.create',
       'token.rotate',
       'user.registration-invite',
+      'vault.secret-emergency-revoke',
       'workspace.archive-download',
       'workspace.backup-download',
     ]
@@ -735,6 +738,8 @@ test('one catalog covers the checked App API and public Core projection', async 
     'app-api:channel.discord.pair',
     'app-api:knowledge.package.export',
     'app-api:knowledge.package.import',
+    'app-api:mcp.oauth-approve',
+    'app-api:mcp.oauth-preview',
     'core-projection:meta',
     'core-projection:subscribeTurnEvents',
     'core-projection:subscribeWorkspaceTurnOutcomes',
@@ -979,9 +984,7 @@ test('one catalog covers the checked App API and public Core projection', async 
   const proposalDecisionInput = {
     workspaceId: 'ws_00000000-0000-7588-a4ef-fda698630734',
     proposalId: 'proposal_1',
-    baseRevision: '1'.repeat(64),
     candidateRevision: '2'.repeat(64),
-    proposalDigest: `sha256:${'b'.repeat(64)}`,
     requestId: '00000000-0000-4000-8000-000000000001',
     decision: 'accepted',
   };
@@ -1047,11 +1050,16 @@ test('one catalog covers the checked App API and public Core projection', async 
       'backup.create',
       'backup.verify',
       'diagnostics.app',
+      'diagnostics.security-posture',
       'diagnostics.setup',
       'knowledge.server.maintain',
+      'knowledge.server.mask',
+      'knowledge.server.masks',
       'knowledge.server.proposal.decide',
       'knowledge.server.proposal.read',
+      'knowledge.server.restore',
       'knowledge.server.tell',
+      'knowledge.server.unmask',
       'local-ai.disable',
       'local-ai.enable',
       'local-ai.status',
@@ -4924,7 +4932,6 @@ test('Web OPERATION_DISPOSITIONS never labels an unwired NanoCore operation as l
     '../apps/nanocore/dist/operation-invocation.js'
   );
   const unwired = new Set(Object.keys(INTENTIONALLY_UNWIRED_OPERATIONS));
-  assert.ok(unwired.size > 0, 'expected at least one intentionally unwired JSON operation');
 
   const dispositionsSource = readFileSync(
     join(repoRoot, 'apps/web/src/app/operation-dispositions.ts'),
@@ -4935,18 +4942,20 @@ test('Web OPERATION_DISPOSITIONS never labels an unwired NanoCore operation as l
   ].map(([, key, kind]) => ({ key, kind }));
   assert.ok(entries.length > 0, 'expected parsed Web operation dispositions');
 
-  const findUnwiredLive = (rows) =>
+  const findUnwiredLive = (rows, unwiredSet = unwired) =>
     rows
-      .filter(({ key, kind }) => (kind === 'live' || kind === 'workflow') && unwired.has(key))
+      .filter(({ key, kind }) => (kind === 'live' || kind === 'workflow') && unwiredSet.has(key))
       .map(({ key, kind }) => `${key} (${kind})`);
 
   assert.deepEqual(findUnwiredLive(entries), []);
-  // Negative control: labeling an unwired operation live or workflow must fail closed.
-  const [sampleUnwired] = unwired;
-  assert.deepEqual(findUnwiredLive([{ key: sampleUnwired, kind: 'live' }]), [
+  // Negative control: labeling an unwired operation live or workflow must fail closed,
+  // independent of whether any real operation currently remains unwired.
+  const sampleUnwired = [...unwired][0] ?? 'synthetic.unwired-operation';
+  const controlUnwired = new Set([sampleUnwired]);
+  assert.deepEqual(findUnwiredLive([{ key: sampleUnwired, kind: 'live' }], controlUnwired), [
     `${sampleUnwired} (live)`,
   ]);
-  assert.deepEqual(findUnwiredLive([{ key: sampleUnwired, kind: 'workflow' }]), [
+  assert.deepEqual(findUnwiredLive([{ key: sampleUnwired, kind: 'workflow' }], controlUnwired), [
     `${sampleUnwired} (workflow)`,
   ]);
 });

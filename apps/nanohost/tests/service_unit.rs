@@ -7,7 +7,9 @@ const SLICE_KILL: &str =
     "-/usr/bin/systemctl kill --signal=SIGKILL --kill-whom=all openkit-nanohost.slice";
 
 /// Keys whose effective value is one `[Service]` assignment.
-const SERVICE_POLICY: [&str; 6] = [
+const SERVICE_POLICY: [&str; 8] = [
+    "TemporaryFileSystem",
+    "BindReadOnlyPaths",
     "Restart",
     "RestartSec",
     "RestartSteps",
@@ -111,10 +113,19 @@ fn wp3a_u3a2_service_unit_owns_one_bounded_fail_stop_slice() {
             .any(|line| line == "EnvironmentFile=/etc/openkit/nanohost.env")
     );
     assert!(directives.iter().any(|line| line == "PrivateMounts=yes"));
+    assert_eq!(
+        service_policy(&rows, "TemporaryFileSystem").expect("TemporaryFileSystem"),
+        "/run:mode=0755"
+    );
+    assert_eq!(
+        service_policy(&rows, "BindReadOnlyPaths").expect("BindReadOnlyPaths"),
+        "-/run/systemd -/run/dbus"
+    );
     assert!(
-        directives
+        !directives
             .iter()
-            .any(|line| line == "InaccessiblePaths=/run/docker.sock")
+            .any(|line| line.starts_with("InaccessiblePaths=")),
+        "host /run/docker.sock must be excluded by private /run tmpfs, not InaccessiblePaths"
     );
     assert!(
         directives

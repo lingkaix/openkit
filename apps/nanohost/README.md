@@ -41,7 +41,7 @@ A release has one archive for `amd64` and one for `arm64`, with the program, the
 - [NanoCore operations](../../skills/openkit-ops/references/nanocore-operations.en.md#replace-an-installed-nanohost-release) replaces a release, [recovers a Host](../../skills/openkit-ops/references/nanocore-operations.en.md#recover-a-nanohost-at-the-rebuild-bound) and [maintains images](../../skills/openkit-ops/references/nanocore-operations.en.md#maintain-local-worker-images).
 - [Use a real host](../../docs/cookbooks/nanohost-real-use-host.md) prepares a machine for development, and [OpenShell upgrade](../../docs/cookbooks/openshell-upgrade.md) changes the Gateway.
 
-systemd restarts the service after a failure, with growing pauses. It does not restart it after exit status 78: then no Token can be used or Core refused it, and an administrator must issue a new one first.
+systemd runs the service with a private `/run` mount so the machine's Docker socket stays hidden whether host Docker is absent, running, or starts later, and restarts the service after a failure with growing pauses up to 5 minutes. After 60 seconds of continuous connected, ready operation, NanoHost resets systemd's restart backoff so a later failure recovers promptly. It does not restart after exit status 78: then no Token can be used or Core refused it, and an administrator must issue a new one first.
 
 `nanohost inspect` shows a root user what the running Host is, without changing it. It reads `{"nonce":"<64 lowercase hexadecimal characters>"}` from its input and repeats the nonce in the answer.
 

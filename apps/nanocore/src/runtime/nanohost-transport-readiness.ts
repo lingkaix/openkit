@@ -24,7 +24,6 @@ import {
   type AdmittedNanoHostTransportStorage,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
-import type { StorageResult } from '../storage/storage-owner.js';
 import {
   isNanoHostReadyObservation,
   type NanoHostRuntimeTargetRecord,
@@ -102,7 +101,7 @@ interface HostLease {
 export function registerNanoHostTransportReadinessRoute(input: {
   readonly app: Hono<{ Variables: AuthVariables }>;
   readonly dataRoot: string;
-  readonly nativeStorage?: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
+  readonly nativeStorage: AdmittedNanoHostTransportStorage;
   readonly nanoHostConfig?: OpenKitNanoHostConfig;
   readonly sessionAuthority: NanoHostTransportSessionAuthority;
   readonly hostLeaseTtlMs?: number;
@@ -126,13 +125,12 @@ export function registerNanoHostTransportReadinessRoute(input: {
         scheduleHostLeaseTimer(lease, remaining);
         return;
       }
-      if (input.nativeStorage?.state !== 'ready') return;
       const retryAfterFailure = () => {
         if (!stopped && hostLease === lease) {
           scheduleHostLeaseTimer(lease, HOST_LEASE_FAILURE_RETRY_MS);
         }
       };
-      void transitionAdmittedNanoHostRuntimeTarget(input.nativeStorage.value, {
+      void transitionAdmittedNanoHostRuntimeTarget(input.nativeStorage, {
         kind: 'lease-expired',
         targetId: lease.targetId,
         expectedPhysicalEpoch: lease.physicalEpoch,
@@ -228,7 +226,7 @@ export function registerNanoHostTransportReadinessRoute(input: {
     }
     try {
       const readinessDeadline = deadlineFromTimeoutMs(READINESS_TIMEOUT_MS);
-      if (input.nativeStorage?.state !== 'ready' || !input.nanoHostConfig) {
+      if (!input.nanoHostConfig) {
         throw new ReadinessRouteError(
           503,
           'nanohost_transport_storage_unavailable',
@@ -377,7 +375,7 @@ export function registerNanoHostTransportReadinessRoute(input: {
         );
       }
       const applied = await transitionAdmittedNanoHostRuntimeTarget(
-        input.nativeStorage.value,
+        input.nativeStorage,
         {
           kind: 'ready',
           connectionGeneration,
@@ -448,7 +446,7 @@ export function registerNanoHostTransportReadinessRoute(input: {
         receiptStoreId,
       });
       if (tenureBinding) {
-        input.nativeStorage.value.publicationBarrier?.registerActiveConnection({
+        input.nativeStorage.publicationBarrier?.registerActiveConnection({
           ...tenureBinding,
           connectionGeneration,
         });

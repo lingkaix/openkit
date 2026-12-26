@@ -1,11 +1,5 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import {
-  getCoreStorageClient,
-  shutdownAllCoreStorageClients,
-} from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { nanohostTarget } from '../storage/workspace-target.js';
 import { type Core, disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -24,8 +18,12 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import * as files from '../test-support/worker-files.js';
-import { crash, PATIENCE, restart } from '../test-support/worker-files.js';
-import { workerPlaceStorageOperations } from './worker-work-place.js';
+import {
+  crash,
+  killWithConversationOnRecord,
+  PATIENCE,
+  restart,
+} from '../test-support/worker-files.js';
 
 /*
  * A Turn and its Sandbox end separately, and each Worker that may have changed files ends with one
@@ -95,17 +93,7 @@ it('records that the files of a lost Worker were not collected, gives the Sandbo
   const { core, host, task, begin } = await taskWithFiles((turn) => turn.start());
   begin();
   const { workspaceId, owner } = seed.team;
-  // The next Worker can only go on with a conversation that Core has on record.
-  const { dataRoot } = core;
-  const conversation = () =>
-    getCoreStorageClient(dataRoot).read(
-      nanohostTarget(dataRoot),
-      workerPlaceStorageOperations.ops.readEarlierPlace,
-      { workspaceId, threadId: task.threadId, caller: CORE_CALLER }
-    );
-  await expect.poll(conversation, PATIENCE).not.toBeNull();
-  await core.kill();
-  await shutdownAllCoreStorageClients();
+  await killWithConversationOnRecord(core, task);
   await host.disconnect();
   const again = await restart(core);
   await expect

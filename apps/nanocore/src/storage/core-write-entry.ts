@@ -88,6 +88,8 @@ export interface WorkspaceFreezeOptions {
   /** Bounds the wait for the work inside the Workspace. */
   readonly timeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
+  /** Allows overwrite-restore to inspect and replace a corrupt cold database instead of failing freeze on integrity. */
+  readonly tolerateCorruptCold?: boolean | undefined;
 }
 
 /**
@@ -146,6 +148,10 @@ function assertValidTarget(target: StorageDbTarget): void {
 function assertTargetNotHeld(dataRoot: string, target: StorageDbTarget): void {
   if (target.scope === 'nanohost') {
     assertScopeAdmitted(dataRoot, 'extension', 'nanohost');
+    return;
+  }
+  if (target.scope === 'server-knowledge') {
+    assertScopeAdmitted(dataRoot, 'service', 'server-knowledge');
     return;
   }
   const [kind, id] = target.dbKey.split(':') as [string, string | undefined];
@@ -370,8 +376,21 @@ export class CoreStorageClient {
         // After this answer nothing opens a database of the Workspace, so the search finds each one
         // that is not clean. One call for each lets the work of other Workspaces run between them.
         const selected = (await take('close')).value as number | null;
-        for await (const cold of findColdDatabases(this.dataRoot, workspaceId, selected))
-          await take(cold);
+        for await (const cold of findColdDatabases(this.dataRoot, workspaceId, selected)) {
+          try {
+            await take(cold);
+          } catch (error) {
+            if (
+              !(
+                options.tolerateCorruptCold &&
+                error instanceof ControlStoreWorkerError &&
+                error.code === 'integrity'
+              )
+            ) {
+              throw error;
+            }
+          }
+        }
         await take('hold');
         const freeze: WorkspaceFreeze = Object.freeze({ workspaceId });
         this.freezes.set(workspaceId, freeze);

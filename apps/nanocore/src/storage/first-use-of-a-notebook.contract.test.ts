@@ -3,6 +3,7 @@ import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
   disposeCores,
@@ -11,9 +12,16 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import {
+  type ModelProvider,
+  startModelProvider,
+  useModelProvider,
+} from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 import { openUserDb } from './db.js';
+import { coreDbPath } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
+import { createServerKnowledgeDatabase } from './user-database.js';
 
 /*
  * A-STO-7: the database says which revision of a notebook is published. A first use that stops before
@@ -22,6 +30,7 @@ import { applyScopedMigrations } from './migrate.js';
  */
 
 let core: Core;
+let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 /** A Workspace that the administrator is a member of. */
 let administered: string;
@@ -30,26 +39,41 @@ const call = (operation: string, input: object, person: Person) =>
 
 beforeAll(async () => {
   team = await seedTeam();
-  // The database of a person exists before their Memory does.
+  provider = await startModelProvider();
+  provider.answer = () => ({
+    toolCalls: [{ name: 'knowledge_notebook_update', arguments: { summary: 'Nothing.' } }],
+  });
+  await useModelProvider(team.dataRoot, provider);
+  await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
+  // The database of a person and the Server Knowledge store exist before their notebooks do.
   const personal = openUserDb(team.dataRoot, team.owner.userId);
   applyScopedMigrations(personal);
   personal.sqlite.close();
+  const coreSqlite = new Database(coreDbPath(team.dataRoot), { fileMustExist: true });
+  try {
+    createServerKnowledgeDatabase(coreSqlite, team.dataRoot);
+  } finally {
+    coreSqlite.close();
+  }
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   administered = ok(await call('workspace.list', {}, team.administrator)).items[0].workspace.id;
 });
-afterAll(disposeCores);
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
 
 const notebooks = {
   Workspace: {
     database: () =>
       join('workspaces', team.workspaceId, 'db', `ws_${team.workspaceId}.gen_1.sqlite`),
-    table: 'knowledge_notebook_heads',
+    table: 'notebook_heads',
     root: () => join('workspaces', team.workspaceId, 'knowledge'),
     use: () => call('knowledge.notebook.list', { workspaceId: team.workspaceId }, team.owner),
   },
   Memory: {
     database: () => join('users', team.owner.userId, 'db', 'user.sqlite'),
-    table: 'user_memory_heads',
+    table: 'notebook_heads',
     root: () => join('users', team.owner.userId, 'memory'),
     use: () =>
       call(
@@ -64,21 +88,25 @@ const notebooks = {
       ),
   },
   Server: {
-    database: () => join('server', 'db', 'core.sqlite'),
-    table: 'server_knowledge_heads',
+    database: () => join('server', 'knowledge', 'knowledge.sqlite'),
+    table: 'notebook_heads',
     root: () => join('server', 'knowledge'),
-    use: () =>
+    // Open the split Server Knowledge store cleanly before attaching the test-only abort trigger.
+    warm: () =>
       call(
         'knowledge.retrieval',
         { workspaceId: administered, query: 'tea', sourceScope: 'server' },
         team.administrator
       ),
+    use: () => call('knowledge.server.maintain', { instruction: 'Check.' }, team.administrator),
   },
 };
 
 it.each(Object.entries(notebooks))(
   '%s notebook: a first use that stopped before it was stored does not close the notebook',
-  async (_name, { database, root, table, use }) => {
+  async (_name, entry) => {
+    const { database, root, table, use } = entry;
+    if ('warm' in entry) ok(await entry.warm());
     const stored = new Database(join(team.dataRoot, database()), { fileMustExist: true });
     const repositories = () =>
       readdirSync(join(team.dataRoot, root())).filter((name) => name.startsWith('notebook'));

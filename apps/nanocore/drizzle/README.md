@@ -1,8 +1,8 @@
 # Database Journals
 
-This directory holds the SQL that creates and changes the databases of NanoCore. `core`, `user`, `workspace` and `app` each have their own numbered SQL files and a `meta/_journal.json`; `extensions/nanohost` is described in [its own guide](extensions/nanohost/README.md). Core applies a journal with the Drizzle migrator for SQLite (`src/storage/migrate.ts`). It checks the recorded migrations of a database before it uses that database, and it refuses a history that it does not know.
+This directory holds the SQL that creates and changes the databases of NanoCore. `core`, `user`, `workspace`, `app`, and `services/server-knowledge` each have their own numbered SQL files and a `meta/_journal.json`; `extensions/nanohost` is described in [its own guide](extensions/nanohost/README.md). Core applies a journal with the Drizzle migrator for SQLite (`src/storage/migrate.ts`). It checks the recorded migrations of a database before it uses that database, and it refuses a history that it does not know. Every journal keeps `idx` in sequence, the tag number equal to `idx`, and `when` strictly increasing, so that two branches that each extend one journal order their entries when they land: `scripts/check-migration-journals.mjs` enforces it in `check:repo` over every journal folder found by listing, and the release preflight holds the same rule from the same source.
 
-An installation from v0.2.0-rc.1 or earlier is not migrated: v0.2.0 needs a new Data Root. A database of a Light App also names its kernel format, and Core opens only format 1.
+`core`, `user`, and `workspace` share a single folded `0000_baseline.sql` reset (last reset before v0.2.0) alongside `services/server-knowledge/0000_baseline.sql`. Every subsequent schema change in every scope is an appended numbered migration file. An earlier prerelease Data Root or Workspace backup is not migrated in place: Core refuses it before writing. A database of a Light App also names its kernel format, and Core opens only format 1.
 
 ## Change a schema
 
@@ -12,6 +12,7 @@ Add one new SQL file to each scope that changes. Never edit a file that a releas
 pnpm --filter @openkit/nanocore exec drizzle-kit generate --custom --config drizzle.config.ts --name <tag>
 pnpm --filter @openkit/nanocore exec drizzle-kit generate --custom --config drizzle.user.config.ts --name <tag>
 pnpm --filter @openkit/nanocore exec drizzle-kit generate --custom --config drizzle.workspace.config.ts --name <tag>
+pnpm --filter @openkit/nanocore exec drizzle-kit generate --custom --config drizzle.server-knowledge.config.ts --name <tag>
 pnpm --filter @openkit/nanocore exec drizzle-kit generate --custom --config drizzle.app.config.ts --name <tag>
 ```
 

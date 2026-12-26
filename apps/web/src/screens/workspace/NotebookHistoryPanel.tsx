@@ -1,5 +1,5 @@
-import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { ApiCallError, createRequestId } from '@openkit/core-client';
+import { useQuery } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { Checkbox, CheckboxGroup } from 'react-aria-components';
 import { useSearchParams } from 'react-router-dom';
@@ -21,12 +21,13 @@ import {
   TextField,
 } from '../../primitives';
 import { useWorkspaces } from '../chat/data';
-import { knowledgeActionErrorMessage, workspaceKeys } from './data';
+import {
+  knowledgeActionErrorMessage,
+  type RestoreKnowledgeNotebookCommand,
+  useRestoreKnowledgeNotebook,
+  workspaceKeys,
+} from './data';
 import { NotebookPageEditor } from './NotebookPageEditor';
-
-type RestoreCommand = Parameters<CoreClient['operations']['knowledge.notebook.restore']>[0] & {
-  requestId: string;
-};
 
 /** Workspace-keyed local choices cannot carry another Workspace's selected history or command. */
 export function NotebookHistoryPanel({ workspaceId }: { workspaceId: string | null }) {
@@ -45,7 +46,6 @@ export function NotebookHistoryPanel({ workspaceId }: { workspaceId: string | nu
 /** Published history and exact restore preview remain server-owned Query projections. */
 function NotebookHistory({ workspaceId }: { workspaceId: string }) {
   const client = useCoreClient();
-  const queryClient = useQueryClient();
   const connection = useConnection();
   const [searchParams] = useSearchParams();
   const addressedRevision = searchParams.get('revision');
@@ -58,7 +58,7 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
   const [previewPageIds, setPreviewPageIds] = useState<string[] | null>(null);
   const [selectedPaths, setSelectedPaths] = useState<string[] | null>(null);
   const [summary, setSummary] = useState('Restore selected Notebook pages');
-  const [intent, setIntent] = useState<RestoreCommand | null>(null);
+  const [intent, setIntent] = useState<RestoreKnowledgeNotebookCommand | null>(null);
   const history = useQuery({
     queryKey: [...workspaceKeys.knowledge(workspaceId), 'history', cursor],
     queryFn: () =>
@@ -112,19 +112,7 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
   const chosen = changes.filter(
     (change) => selectedPaths === null || selectedPaths.includes(change.path)
   );
-  const restore = useMutation({
-    mutationFn: (command: RestoreCommand) =>
-      client.operations['knowledge.notebook.restore'](command),
-    onSuccess: async (_result, command) => {
-      await Promise.allSettled([
-        queryClient.invalidateQueries({ queryKey: workspaceKeys.knowledge(command.workspaceId) }),
-        queryClient.invalidateQueries({
-          queryKey: workspaceKeys.knowledgeIndexes(command.workspaceId),
-        }),
-        queryClient.invalidateQueries({ queryKey: workspaceKeys.attention(command.workspaceId) }),
-      ]);
-    },
-  });
+  const restore = useRestoreKnowledgeNotebook();
   const unknownResult =
     restore.isError && !(restore.error instanceof ApiCallError && restore.error.status < 500);
   const blocked =
@@ -144,21 +132,27 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
     intent !== null &&
     preview !== null &&
     !preview.truncated &&
-    intent.baseRevision === preview.baseRevision &&
-    intent.fromRevision === preview.fromRevision &&
-    intent.pageIds.every((id) => preview.changes.some((change) => change.path === `${id}.md`));
+    intent.input.baseRevision === preview.baseRevision &&
+    intent.input.fromRevision === preview.fromRevision &&
+    intent.input.pageIds.every((id) =>
+      preview.changes.some((change) => change.path === `${id}.md`)
+    );
 
   /** Creates a new command only after the user selects a complete immutable preview. */
   function reviewRestore() {
     if (!ready || !preview) return;
     setIntent({
       workspaceId,
-      requestId: createRequestId(),
-      baseRevision: preview.baseRevision,
-      fromRevision: preview.fromRevision,
-      pageIds: chosen.map((change) => change.path.slice(0, -3)),
-      summary,
-      ...(chosen.some((change) => change.after === null) ? { confirmRemoval: true as const } : {}),
+      input: {
+        requestId: createRequestId(),
+        baseRevision: preview.baseRevision,
+        fromRevision: preview.fromRevision,
+        pageIds: chosen.map((change) => change.path.slice(0, -3)),
+        summary,
+        ...(chosen.some((change) => change.after === null)
+          ? { confirmRemoval: true as const }
+          : {}),
+      },
     });
     restore.reset();
   }
@@ -448,7 +442,7 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                               the preview.
                             </p>
                             <ul className="list-inside list-disc">
-                              {intent?.pageIds.map((id) => (
+                              {intent?.input.pageIds.map((id) => (
                                 <li key={id}>
                                   {id}.md
                                   {preview.changes.find((change) => change.path === `${id}.md`)

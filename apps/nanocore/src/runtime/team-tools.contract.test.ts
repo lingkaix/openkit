@@ -33,6 +33,7 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { openOperator, registerTool } from '../test-support/stored-credentials.js';
+import { openWorkersWithSecrets, SECRET_FILE } from '../test-support/worker-secret.js';
 import { restrictTool } from '../test-support/worker-tools.js';
 
 /*
@@ -976,6 +977,38 @@ it('mediation.md: a required gate that an administrator saved stops the Worker T
   );
   expect(rows.length).toBeGreaterThan(0);
   expect(rows.every((decision: { result: string }) => decision.result !== 'allow')).toBe(true);
+
+  // An administrator sees which rule that was, and what became of it.
+  const ofRole = (role: string) =>
+    rows.find(({ mediation }: { mediation?: { role: string } }) => mediation?.role === role);
+  const { decisionId } = ofRole('gate');
+  const rulesNow = async (ofDecision = decisionId) =>
+    ok(
+      await core.call(
+        'permission.decision-read',
+        { workspaceId, decisionId: ofDecision },
+        administrator.session
+      )
+    ).rules;
+  const named = { statementId: 'required-echo-gate', role: 'decided' };
+  expect(await rulesNow()).toEqual([{ ...named, state: 'same' }]);
+  // The final decision does not name the rule of the gate. It leads to the decision that does.
+  const final = ofRole('final');
+  expect(final.mediation.invocations).toContainEqual({ kind: 'decision', id: decisionId });
+  expect(await rulesNow(final.decisionId)).toBeNull();
+  for (const [state, revise] of [
+    ['changed', (gate: object) => [{ ...gate, timeoutMs: 2_000 }]],
+    ['gone', () => []],
+  ] as const) {
+    const change = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: document.statements.flatMap((statement: { id: string }) =>
+        statement.id === named.statementId ? revise(statement) : [statement]
+      ),
+    }));
+    ok(await core.call('administration.configuration-apply', change, administrator.session));
+    expect(await rulesNow()).toEqual([{ ...named, state }]);
+  }
   await stopCores();
 });
 
@@ -1219,5 +1252,104 @@ it('stops a running Worker from using a Workspace server that an administrator c
     structuredContent: { code: 'mcp-server-unavailable' },
   });
   expect(received).toEqual(['before']);
+  await stopCores();
+});
+
+it('A-VLT-13: refuses a Worker with an open stop request from opening an active Workspace server credential', async () => {
+  const own = await seedWorkers(provider);
+  const { dataRoot, workspaceId, owner, administrator } = own.team;
+  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
+  const text = await readFile(agent, 'utf8');
+  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
+  const setup = await startCore({ dataRoot, mode: 'server', identified: true });
+  const operator = await openOperator(setup, administrator);
+  const { revision } = await registerTool(
+    setup,
+    operator,
+    { kind: 'workspace', workspaceId },
+    upstream.url
+  );
+  const secret = { workspaceId, secretKind: 'tool-server', material: SECRET };
+  const { referenceId } = ok(await setup.call('vault.secret-create', secret, operator));
+  const { grantId } = ok(
+    await setup.call('vault.grant-create', { workspaceId, referenceId }, operator)
+  );
+  const { items } = ok(await setup.call('catalog.mcp-list', { workspaceId }, operator));
+  ok(
+    await setup.call(
+      'catalog.mcp-binding',
+      {
+        workspaceId,
+        mcpId: SERVER,
+        expectedRevision: revision,
+        bindingRevision: items.find(({ id }: { id: string }) => id === SERVER).bindingRevision,
+        allowedTools: ['echo'],
+        enabled: true,
+        schemaPolicy: 'tracking',
+        timeoutMs: 10_000,
+        credentialBindings: [
+          {
+            slot: 'token',
+            vaultGrantId: grantId,
+            presentation: 'bearer',
+            sink: { kind: 'header', name: 'Authorization' },
+          },
+        ],
+      },
+      operator
+    )
+  );
+  await setup.stop();
+
+  const { core, host, stored } = await openWorkersWithSecrets(own, [
+    {
+      id: 'stop-trigger',
+      material: `fixture-stop-trigger-${randomUUID()}`,
+      way: { visibility: 'runtime-file', targetPath: SECRET_FILE },
+    },
+  ]);
+  const triggerRef = stored.get('stop-trigger')?.referenceId;
+  expect(triggerRef).toBeTruthy();
+
+  host.worker = (turn) => turn.start();
+  const task = await startTask(core, workspaceId, owner);
+  const worker = await workerTurn(host, task);
+
+  received.length = 0;
+  expect(await call(worker, 'before')).toMatchObject({ content: [{ text: 'before' }] });
+  expect(received).toEqual(['before']);
+
+  let interruptSeen = () => {};
+  const gotInterrupt = new Promise<void>((resolve) => {
+    interruptSeen = resolve;
+  });
+  host.stops = false;
+  host.answer = ({ operation }) => {
+    if (operation === 'turn.interrupt') interruptSeen();
+    return undefined;
+  };
+
+  // Emergency revoke on the OTHER secret sets stop_requested_at on this Worker's launch while the
+  // MCP server's own secret and grant remain active.
+  const revokePromise = core.call(
+    'vault.secret-emergency-revoke',
+    { workspaceId, referenceId: triggerRef },
+    administrator.session
+  );
+  await gotInterrupt;
+
+  try {
+    expect(await call(worker, 'after')).toMatchObject({ isError: true });
+    expect(received).toEqual(['before']);
+  } finally {
+    host.stops = true;
+    await worker.finish().catch(() => {});
+    await revokePromise.catch(() => {});
+  }
+
+  expect(ok(await revokePromise)).toMatchObject({
+    status: 'revoked',
+    stillMayHave: { turns: [], hiddenCount: 0, complete: true },
+  });
   await stopCores();
 });

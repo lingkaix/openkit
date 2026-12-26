@@ -6,12 +6,11 @@ import {
   type ReasoningEffort,
 } from '@openkit/protocol';
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
-import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
-import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import {
   AutomationMutationError,
   AutomationRecordNotFoundError,
   type AutomationStore,
+  activeScheduleActor,
 } from '../lib/automation-store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -31,8 +30,9 @@ import {
 } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import type { TurnMetadata } from './history-records.js';
+import { evaluateTurnStartAuthority, type ThreadAccessOwner } from './thread-access.js';
 import type { TurnExecution } from './turn-execution.js';
-import { getThread, getTurnMetadata, workspaceHistory } from './work-history.js';
+import { getThread, getThreadAudience, getTurnMetadata, workspaceHistory } from './work-history.js';
 import {
   createAutomationTurn,
   createThread,
@@ -55,6 +55,7 @@ export type AutomationSelectionOutcome =
   | {
       readonly kind: 'refused';
       readonly reason: 'selection_unavailable' | 'authority_denied';
+      /** The person was proved to have no right to the run. Absent when that could not be read. */
       readonly policyDenied?: boolean | undefined;
     };
 
@@ -217,41 +218,35 @@ async function ensureEventChildThread(
   }
 }
 
-async function isResponsibleMemberActiveOffMain(
-  dataRoot: string,
-  workspaceId: string,
-  userId: string
-): Promise<boolean | null> {
-  try {
-    const owner = { dataRoot };
-    const authorized = await withWorkerWorkspaceMembership(
-      owner,
-      {
-        mode: 'workspace',
-        workspaceId,
-        memberUserIds: [userId],
-        extraUserIds: [userId],
-      },
-      () =>
-        currentWorkspaceAuthority(
-          owner,
-          workspaceId,
-          { kind: 'user', id: userId },
-          'turn.run',
-          true
-        ) !== null &&
-        currentWorkspaceAuthority(
-          owner,
-          workspaceId,
-          { kind: 'user', id: userId },
-          'runtime.launch',
-          true
-        ) !== null
-    );
-    return authorized;
-  } catch {
-    return null;
+/**
+ * Whether the person of a schedule may start its run now: in the Workspace, and in the Thread.
+ *
+ * A run of an event can come before its own Thread. The Thread of the poll that found the event then
+ * decides. It throws when the facts cannot be read, because that says nothing about the right.
+ */
+export async function mayPersonRunOccurrence(
+  owner: ThreadAccessOwner,
+  { workspaceId, snapshot, source }: RecurringOccurrence
+): Promise<boolean> {
+  const { dataRoot } = owner;
+  const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+  let audience = await getThreadAudience(history, snapshot.threadId);
+  if (!audience && source.kind === 'event') {
+    const poll = await readTurnOrNull(dataRoot, workspaceId, source.sourceTurnId);
+    audience = poll && (await getThreadAudience(history, poll.threadId));
   }
+  // A schedule inherits no administrator credential (A-POL-80); storage says itself why a run without its Thread ends.
+  const decision = await evaluateTurnStartAuthority(
+    owner,
+    {
+      workspaceId,
+      triggerActor: snapshot.actor,
+      credentialRef: null,
+      serverAdminTokenId: null,
+    },
+    audience ? { kind: 'audience', audience } : { kind: 'before-thread' }
+  );
+  return decision !== null;
 }
 
 async function publishOccurrenceSerialized(
@@ -387,35 +382,32 @@ async function publishOccurrenceSerialized(
         throw error;
       }
     }
-    // Reservation already exists; cancel only if the worker proves responsible authority loss.
-    if (selection.reason === 'authority_denied' && reservation && reservation.status === 'queued') {
-      const activeMember = await isResponsibleMemberActiveOffMain(
-        dataRoot,
+    // Reservation already exists; cancel it only when the person has provably lost the right.
+    if (
+      selection.reason === 'authority_denied' &&
+      selection.policyDenied &&
+      reservation?.status === 'queued'
+    ) {
+      await cancelSchedulerAdmissionOffMain(dataRoot, {
+        workspaceId: occurrence.workspaceId,
+        queueEntryId: occurrence.queueEntryId,
+      });
+      const rechecked = await inspectStoredOccurrence(
+        schedules,
         occurrence.workspaceId,
-        occurrence.snapshot.actor.responsibleUserId
+        occurrence.queueEntryId
       );
-      if (activeMember === false) {
-        await cancelSchedulerAdmissionOffMain(dataRoot, {
-          workspaceId: occurrence.workspaceId,
-          queueEntryId: occurrence.queueEntryId,
+      if (rechecked.occurrence && rechecked.decision?.kind === 'refused') {
+        const settled = await schedules.recordRefusal(rechecked.occurrence, {
+          check: 'reservation_closed',
         });
-        const rechecked = await inspectStoredOccurrence(
-          schedules,
-          occurrence.workspaceId,
-          occurrence.queueEntryId
-        );
-        if (rechecked.occurrence && rechecked.decision?.kind === 'refused') {
-          const settled = await schedules.recordRefusal(rechecked.occurrence, {
-            check: 'reservation_closed',
-          });
-          return { status: 'refused', occurrence: settled };
-        }
-        return {
-          status: 'held',
-          occurrence: rechecked.occurrence ?? occurrence,
-          decision: rechecked.decision ?? decision,
-        };
+        return { status: 'refused', occurrence: settled };
       }
+      return {
+        status: 'held',
+        occurrence: rechecked.occurrence ?? occurrence,
+        decision: rechecked.decision ?? decision,
+      };
     }
     return { status: 'held', occurrence, decision };
   }
@@ -746,7 +738,7 @@ async function verifyLivePollCaller(
     throw deniedPollError();
   }
   const schedule = await schedules
-    .getAutomation(pollInspected.occurrence.scheduleId, source.workspaceId)
+    .getAutomation(pollInspected.occurrence.scheduleId, source.workspaceId, CORE_CALLER)
     .catch((error) => {
       if (error instanceof AutomationRecordNotFoundError) throw deniedPollError();
       throw error;
@@ -756,7 +748,7 @@ async function verifyLivePollCaller(
     schedule.workspaceId !== source.workspaceId ||
     schedule.revision !== pollInspected.occurrence.definitionRevision ||
     schedule.authorization?.userId !== pollInspected.occurrence.initiatedBy ||
-    !isDeepStrictEqual(schedule.actor, source.triggerActor)
+    !isDeepStrictEqual(activeScheduleActor(schedule), source.triggerActor)
   ) {
     throw deniedPollError();
   }

@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
+import { releaseHostPorts, reserveHostPort } from '../src/test-support/host-port.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
   completeServerBootstrap,
@@ -76,8 +77,8 @@ describe('nanocore e2e server boot', () => {
     const identityId = 'fresh-enrollment';
     try {
       const port = await findOpenPort();
-      let nanoHostPort = await findOpenPort();
-      while (nanoHostPort === port) nanoHostPort = await findOpenPort();
+      onTestFinished(releaseHostPorts);
+      const nanoHostPort = await reserveHostPort(new Set([port]));
       await mkdir(join(dataRoot, 'config'));
       await mkdir(slots, { mode: 0o700 });
       await writeFile(
@@ -110,6 +111,7 @@ describe('nanocore e2e server boot', () => {
         method: 'POST',
         headers: { cookie, 'content-type': 'application/json' },
         body: JSON.stringify({
+          hostId: identityId,
           targetSlot: 'A',
           expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
         }),

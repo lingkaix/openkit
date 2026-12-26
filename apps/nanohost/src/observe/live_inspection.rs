@@ -15,7 +15,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener as StdListener};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -729,7 +728,7 @@ fn hex_digest(bytes: &[u8]) -> String {
 }
 
 /// Exact canonical effective-state set owned by Live Operator Inspection.
-const UNIT_PROPERTIES: [&str; 40] = [
+const UNIT_PROPERTIES: [&str; 41] = [
     "Type",
     "ExecStart",
     "ExecStop",
@@ -748,6 +747,7 @@ const UNIT_PROPERTIES: [&str; 40] = [
     "ReadWritePaths",
     "BindPaths",
     "BindReadOnlyPaths",
+    "TemporaryFileSystem",
     "RootDirectory",
     "RootImage",
     "WorkingDirectory",
@@ -779,77 +779,27 @@ const UNIT_ABSENT_WHEN_EMPTY: [&str; 2] = ["ExecStop", "DeviceAllow"];
 /// Invokes only a fixed read, with a bounded nonblocking stdout and killed child on error.
 fn systemd_observation(deadline: Instant) -> Result<String, Failure> {
     check_deadline(deadline).map_err(|_| Failure::UnitUnavailable)?;
-    let mut cmd = crate::exec_core::ExecCtx::command_pgid("/usr/bin/systemctl");
-    cmd.env_clear()
-        .env("LC_ALL", "C")
-        .args(["--no-pager", "--all", "show"])
-        .arg(format!(
-            "--property={}",
-            UNIT_PROPERTIES
-                .into_iter()
-                .chain(UNIT_BINDING)
-                .collect::<Vec<_>>()
-                .join(",")
-        ))
-        .args(["--", "openkit-nanohost.service"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let bound = crate::exec_core::ExecDeadline::from_std_deadline(deadline);
-    let mut registered = bound
-        .spawn_pgid(&mut cmd)
-        .map_err(|_| Failure::UnitUnavailable)?
-        .map_err(|_| Failure::UnitUnavailable)?;
-    let mut output = match registered.take_stdout() {
-        Some(stdout) => stdout,
-        None => {
-            let _ = registered.kill_and_reap();
-            return Err(Failure::UnitUnavailable);
-        }
-    };
-    let read_result = (|| {
-        use std::os::fd::AsRawFd;
-        // SAFETY: fcntl acts on our owned pipe descriptor; O_NONBLOCK changes no owner.
-        if unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-            return Err(Failure::UnitUnavailable);
-        }
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            check_deadline(deadline).map_err(|_| Failure::UnitUnavailable)?;
-            match output.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(count) => {
-                    bytes.extend_from_slice(&chunk[..count]);
-                    if bytes.len() > 128 * 1024 {
-                        return Err(Failure::UnitUnavailable);
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    crate::exec_core::ExecCtx::sleep_blocking_step(Duration::from_millis(5))
-                }
-                Err(_) => return Err(Failure::UnitUnavailable),
-            }
-        }
-        String::from_utf8(bytes).map_err(|_| Failure::UnitUnavailable)
-    })();
-    drop(output);
-    match read_result {
-        Ok(text) => {
-            let status = registered
-                .wait_blocking()
-                .map_err(|_| Failure::UnitUnavailable)?;
-            if status.success() {
-                Ok(text)
-            } else {
-                Err(Failure::UnitUnavailable)
-            }
-        }
-        Err(err) => {
-            let _ = registered.kill_and_reap();
-            Err(err)
-        }
-    }
+    let property_arg = format!(
+        "--property={}",
+        UNIT_PROPERTIES
+            .into_iter()
+            .chain(UNIT_BINDING)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    crate::exec_core::run_bounded_systemctl(
+        &[
+            "--no-pager",
+            "--all",
+            "show",
+            &property_arg,
+            "--",
+            "openkit-nanohost.service",
+        ],
+        deadline,
+        128 * 1024,
+    )
+    .ok_or(Failure::UnitUnavailable)
 }
 
 /// Validates binding and hashes only the sorted, string-valued canonical map.

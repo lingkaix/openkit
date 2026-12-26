@@ -48,7 +48,7 @@ App / Channel
 
 ### App And Channel
 
-An App or Channel is a user, operator, integration, or automation interaction surface. This layer includes user interfaces, API clients, remote MCP as the user-facing agent channel over the same operations, the operator CLI as the administrator channel, end-user Skills and CLIs, messaging channels, and automation entry points. These are governed projections under [Doctrine](doctrine.md), not independent operation owners.
+An App or Channel is a user, operator, integration, or automation interaction surface. This layer includes user interfaces, API clients, remote MCP as the user-facing agent entry over the same operations, the operator CLI as the administrator entry, end-user Skills and CLIs, [Channels](core-concepts.md#channel), and automation entry points. These are governed projections under [Doctrine](doctrine.md), not independent operation owners.
 
 Apps and channels submit intent and commands through public Core contracts and render Core-owned records and projections.
 

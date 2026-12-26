@@ -3,12 +3,11 @@ import {
   KnowledgeSourceIdSchema,
   KnowledgeUserOwnerScopeSchema,
   RequestIdSchema,
-  ThreadIdSchema,
-  TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import {
   KnowledgeManagerDraftedProposalSchema,
+  KnowledgePageObjectIdSchema,
   KnowledgeProposalReviewSchema,
   KnowledgeRetrievalResponseSchema,
   KnowledgeSourceSchema,
@@ -21,6 +20,7 @@ import {
   KnowledgeProposalApplicationSchema,
   SubmitKnowledgeProposalDecisionRequestSchema,
 } from './action-center.js';
+import { CascadeConfirmationDigestSchema } from './cascade.js';
 import {
   KnowledgeAskRequestSchema,
   KnowledgeAskResponseSchema,
@@ -99,6 +99,7 @@ export const MemoryPublicationSchema = z
           'knowledge.notebook.update',
           'knowledge.notebook.restore',
           'knowledge.notebook.delete',
+          'memory.forget',
         ]),
         requestId: RequestIdSchema,
         ownerScope: MemoryOwnerSchema,
@@ -123,14 +124,13 @@ export const CreateMemoryPageRequestSchema = ChangeMemoryPageRequestSchema.exten
   baseRevision: ChangeMemoryPageRequestSchema.shape.baseRevision.nullable(),
 });
 
-/** Server-captured Item confirmation binds exact target bytes to a private person command. */
-export const PrepareMemoryForgetRequestSchema = z
+/** Direct signed-in person forget; omits `confirmationDigest` on the first preview call. */
+export const ForgetMemoryPageRequestSchema = z
   .object({
     requestId: RequestIdSchema,
-    workspaceId: WorkspaceIdSchema,
-    pageId: PageIdSchema,
-    notebookRevision: KnowledgeNotebookRevisionSchema,
-    digest: DigestSchema,
+    pageId: KnowledgePageObjectIdSchema,
+    baseRevision: KnowledgeNotebookRevisionSchema,
+    confirmationDigest: CascadeConfirmationDigestSchema.optional(),
   })
   .strict();
 
@@ -328,40 +328,12 @@ export const MEMORY_OPERATION_DEFINITIONS = {
     outputSchema: MemoryPublicationSchema,
     mutating: true,
   },
-  'memory.forget.prepare': {
-    stability: 'release-coupled',
-    ...self,
-    mutationTarget: { kind: 'body-workspace', field: 'workspaceId' },
-    description:
-      'Request exact human confirmation of Memory removal, suppression and retained evidence.',
-    inputSchema: PrepareMemoryForgetRequestSchema,
-    outputSchema: z.object({
-      pendingRequestId: RequestIdSchema,
-      workspaceId: WorkspaceIdSchema,
-      threadId: ThreadIdSchema,
-      turnId: TurnIdSchema,
-      itemId: z.string().min(1),
-      ownerScope: MemoryOwnerSchema,
-      pageId: PageIdSchema,
-      notebookRevision: KnowledgeNotebookRevisionSchema,
-      digest: DigestSchema,
-    }),
-    mutating: true,
-  },
   'memory.forget': {
     stability: 'release-coupled',
     ...self,
-    mutationTarget: { kind: 'body-workspace', field: 'workspaceId' },
     description:
-      'Consume an exact human Memory forget grant and retain its original outcome on replay.',
-    inputSchema: z
-      .object({
-        requestId: RequestIdSchema,
-        pendingRequestId: RequestIdSchema,
-        workspaceId: WorkspaceIdSchema,
-        threadId: ThreadIdSchema,
-      })
-      .strict(),
+      'Permanently forget one personal Memory page for its signed-in person after confirming its references and quoted-text notice.',
+    inputSchema: ForgetMemoryPageRequestSchema,
     outputSchema: MemoryPublicationSchema,
     mutating: true,
   },

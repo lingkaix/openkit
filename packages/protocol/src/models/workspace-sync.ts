@@ -120,31 +120,6 @@ export const WorkspaceMaterializationRecordSchema = z
   })
   .strict();
 
-/** Redacted backend transport reference retained for recovery. */
-export const BackendWorkspaceTransportRefSchema = z
-  .object({
-    kind: z.string().min(1),
-    ref: z.string().min(1),
-  })
-  .strict();
-
-/** NanoCore-owned backend workspace handle needed for restart recovery. */
-export const BackendWorkspaceHandleSchema = z
-  .object({
-    id: z.string().min(1),
-    workspaceId: WorkspaceIdSchema,
-    materializationRecordId: z.string().min(1),
-    backendKind: WorkspaceSynchronizationBackendKindSchema,
-    packageSnapshotId: z.string().min(1),
-    workerSessionId: z.string().min(1),
-    transportRefs: z.array(BackendWorkspaceTransportRefSchema),
-    cleanupStatus: z.enum(['pending', 'retained', 'cleaned', 'failed']),
-    retention: z.enum(['until-reconciliation', 'retain-for-debug', 'cleanup-requested']),
-    createdAt: TimestampSchema,
-    updatedAt: TimestampSchema,
-  })
-  .strict();
-
 /** Product-safe output reference declared by a worker output manifest. */
 export const WorkerOutputRefSchema = z
   .object({
@@ -487,11 +462,6 @@ export const WorkspaceMaterializationRecordReaderSchema =
     readinessEvidence: z.array(WorkspaceEvidenceRefReaderSchema),
   }).strip();
 
-/** Consumed retained backend handle; this observation grants no attachment authority. */
-export const BackendWorkspaceHandleReaderSchema = BackendWorkspaceHandleSchema.safeExtend({
-  transportRefs: z.array(BackendWorkspaceTransportRefSchema.strip()),
-}).strip();
-
 /** Consumed retained output observations, excluding unrecognized descriptive content. */
 export const WorkerOutputManifestReaderSchema = WorkerOutputManifestSchema.safeExtend({
   changedPaths: z.array(WorkspaceChangedPathReaderSchema),
@@ -586,6 +556,15 @@ export const WorkspaceMoveW1ReceiptSchema = z.strictObject({
   signature: z.string().regex(/^[A-Za-z0-9+/]{86}==$/),
 });
 
+/** Comparison of the restored and replaced Knowledge Scope Schemas (versions, digests, and state only). */
+export const WorkspaceRestoreKnowledgeSchemaChangeSchema = z.strictObject({
+  status: z.enum(['unchanged', 'changed', 'live_unreadable']),
+  restoredSchemaVersion: snapshotText.nullable(),
+  restoredSchemaDigest: snapshotDigest.nullable(),
+  replacedSchemaVersion: snapshotText.nullable(),
+  replacedSchemaDigest: snapshotDigest.nullable(),
+});
+
 /** Path-free report projection; original operational bundle verification stays with its owner. */
 export const WorkspaceSnapshotReportSchema = z.strictObject({
   command: z.enum([
@@ -675,6 +654,7 @@ export const WorkspaceSnapshotReportSchema = z.strictObject({
         .optional(),
       interruptedTurnIds: z.array(TurnIdSchema),
       unknownEffectTurnIds: z.array(TurnIdSchema),
+      knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
     })
     .optional(),
   droppedSourceMemberIds: z.array(UserIdSchema),
@@ -707,8 +687,6 @@ export type WorkspaceSynchronizationResourceKind = z.infer<
 export type WorkspaceInputSnapshot = z.infer<typeof WorkspaceInputSnapshotSchema>;
 /** NanoCore-owned record describing a backend materialization effect. */
 export type WorkspaceMaterializationRecord = z.infer<typeof WorkspaceMaterializationRecordSchema>;
-/** NanoCore-owned backend workspace handle needed for restart recovery. */
-export type BackendWorkspaceHandle = z.infer<typeof BackendWorkspaceHandleSchema>;
 /** Product-safe output reference declared by a worker output manifest. */
 export type WorkerOutputRef = z.infer<typeof WorkerOutputRefSchema>;
 /** Worker-declared output ignored by NanoCore collection policy. */
@@ -745,5 +723,9 @@ export type WorkspaceQuarantineRecord = z.infer<typeof WorkspaceQuarantineRecord
 export type WorkspaceSyncReviewItem = z.infer<typeof WorkspaceSyncReviewItemSchema>;
 /** Materialized workspace root projection captured for worker sessions. */
 export type MaterializedWorkspaceRoot = z.infer<typeof MaterializedWorkspaceRootSchema>;
+/** Comparison of the restored and replaced Knowledge Scope Schemas in a Workspace restore report. */
+export type WorkspaceRestoreKnowledgeSchemaChange = z.infer<
+  typeof WorkspaceRestoreKnowledgeSchemaChangeSchema
+>;
 /** Path-free workspace snapshot report projection. */
 export type WorkspaceSnapshotReport = z.infer<typeof WorkspaceSnapshotReportSchema>;

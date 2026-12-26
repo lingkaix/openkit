@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants as zlibConstants, zstdDecompress } from 'node:zlib';
 import {
   type AgentEnvironmentPackage,
+  type ProviderProfile,
   WORKER_RUNTIME_PROVENANCE_FEATURE,
 } from '@openkit/config-schema';
 import {
@@ -55,14 +56,21 @@ import {
   type SchedulerAdmissionAuthorityRecord,
   selectorForSchedulerAdmission,
 } from '../policy/worker-lineage-authorizer.js';
-import type {
-  RegistryGatewayProviderResolver,
-  ResolvedLLMProviderConfig,
+import {
+  type RegistryGatewayProviderResolver,
+  type ResolvedLLMProviderConfig,
+  resolveLiveProviderProfileAuthority,
 } from '../providers/llm-config.js';
-import type {
-  ProviderCredentialConfigured,
-  ProviderCredentialUseContext,
+import {
+  gatewayCapabilitiesForProfile,
+  readProviderAdapterId,
+} from '../providers/profile-capabilities.js';
+import {
+  type ProviderCredentialConfigured,
+  type ProviderCredentialUseContext,
+  ProviderRegistry,
 } from '../providers/registry.js';
+import type { ProviderCredentialAuthorityChecker } from '../providers/vault-credential-resolver.js';
 import { mayUseThread } from '../runtime/thread-access.js';
 import { getThreadAudience, workspaceHistory } from '../runtime/work-history.js';
 import {
@@ -112,6 +120,7 @@ export { LogicalModelRoutesExhaustedError } from './gateway-execution.js';
 
 import { parseUsage, publicGatewayUsage } from './gateway-usage.js';
 import {
+  collectEmptyShippedReasons,
   type LogicalModelSupply,
   type ResolvedLogicalModel,
   resolveEffectiveModelMetadata,
@@ -1376,6 +1385,19 @@ function asWorkerInferenceError(error: unknown): Response {
   }
 
   if (error instanceof WorkerControlGatewayError) {
+    if (error.status === 503) {
+      return Response.json(
+        {
+          error: {
+            code: 'worker_inference_unavailable',
+            message:
+              'OpenKit could not check the access of this Worker right now. Try the request again.',
+            type: 'service_unavailable',
+          },
+        },
+        { status: 503 }
+      );
+    }
     return Response.json(
       {
         error: {
@@ -1691,7 +1713,7 @@ function normalizeGatewayTerminalStream(
       }
 
       let heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
-      let result: ReadableStreamReadResult<Uint8Array> | null;
+      let result: ReadableStreamReadResult<Uint8Array> | null = null;
       try {
         pendingRead ??= reader.read();
         result = options.heartbeatIntervalMs
@@ -1708,6 +1730,10 @@ function normalizeGatewayTerminalStream(
           return;
         }
         terminal = true;
+        if (result && !result.done) {
+          pendingRead = null;
+          await reader.cancel(error).catch(() => undefined);
+        }
         const cancelled = isGatewayCancellation(error, options.signal);
         if (cancelled && responseCompleted && terminalFailureCode === undefined) {
           try {
@@ -2019,6 +2045,7 @@ function gatewayProviderFailureMessage(code: string): string {
 export function registerWorkerInferenceRoutes({
   app,
   isOn,
+  providerCredentialAuthority,
   providerCredentialConfigured,
   coreDb,
   llmGatewayDispatcher,
@@ -2037,6 +2064,8 @@ export function registerWorkerInferenceRoutes({
   readonly llmGatewayDispatcher: LLMGatewayProviderDispatcher;
   /** Optional subscription-account supply used by private Gateway routes. */
   readonly providerSubscriptionAccountManager?: ProviderSubscriptionAccountManager;
+  /** Uncached non-decrypting live credential authority check for in-flight stream revalidation. */
+  readonly providerCredentialAuthority?: ProviderCredentialAuthorityChecker;
   /** Live API-key presence without Vault material resolution. */
   readonly providerCredentialConfigured?: ProviderCredentialConfigured;
   /** Off-Main scheduler admission reader supplied by Execution for Worker lineage authority checks. */
@@ -2539,8 +2568,12 @@ export function registerWorkerInferenceRoutes({
             : {}),
           requiredCapabilities: endpoint === 'responses' ? ['responses'] : ['chat-completions'],
           ...(providerSubscriptionAccountManager ? { providerSubscriptionAccountManager } : {}),
-          resolveGatewayProvider: (id, model, context) =>
-            resolveGatewayProvider(id, model, context, registry),
+          ...(providerCredentialAuthority ? { providerCredentialAuthority } : {}),
+          ...bindGatewayProvider(
+            registry,
+            resolveGatewayProvider,
+            () => runtimeConfig().providerRegistry
+          ),
           signal: rawSignal,
           onAttemptStart: (context) => {
             correlation = context;
@@ -2563,6 +2596,7 @@ export function registerWorkerInferenceRoutes({
             activeExecution = execution;
             phase = 'dispatch';
             let admissionFailure:
+              | GatewayAttemptFailure
               | ModelRequestAdmissionError
               | WorkerControlGatewayError
               | undefined;
@@ -2600,6 +2634,11 @@ export function registerWorkerInferenceRoutes({
                 await execution.assertAuthority?.();
                 await assertAuthority(rawSignal);
               };
+              // The limits that this Turn started with, else those of the present contract.
+              const contractContext =
+                route.modelParameters?.contextWindow ?? logicalModel.contract?.context;
+              const contractOutput =
+                route.modelParameters?.maxOutputTokens ?? logicalModel.contract?.output;
               const dispatchContext: LLMGatewayDispatchContext = {
                 openkitGatewayDispatch: 'worker_inference',
                 capture: captureForCall(durableCall, corr, attempt),
@@ -2617,6 +2656,11 @@ export function registerWorkerInferenceRoutes({
                 },
                 ...(subscriptionModels ? { models: subscriptionModels } : {}),
                 transport: {
+                  ...(contractOutput != null &&
+                  contractContext != null &&
+                  contractOutput < contractContext
+                    ? { contractOutputTokens: contractOutput }
+                    : {}),
                   finalRequestAdmission: async (final) => {
                     try {
                       admitModelRequest({
@@ -2624,8 +2668,7 @@ export function registerWorkerInferenceRoutes({
                         continuity: final.codexTurnState,
                         contextWindowTokens: Math.min(
                           final.contextWindowTokens,
-                          route.modelParameters?.contextWindow ?? Infinity,
-                          logicalModel.contract?.context ?? Infinity
+                          contractContext ?? Infinity
                         ),
                         outputReserveTokens: final.outputReserveTokens,
                       });
@@ -2636,6 +2679,7 @@ export function registerWorkerInferenceRoutes({
                       );
                     } catch (error) {
                       if (
+                        error instanceof GatewayAttemptFailure ||
                         error instanceof ModelRequestAdmissionError ||
                         error instanceof WorkerControlGatewayError
                       ) {
@@ -3015,6 +3059,29 @@ function assertGatewayModelAuthorized(provider: ResolvedLLMProviderConfig, model
   }
 }
 
+/** Keep the invocation's profiles, taking only a replacement credential reference from live supply. */
+export function bindGatewayProvider(
+  registry: ProviderRegistry,
+  resolve: RegistryGatewayProviderResolver,
+  getLiveProviderRegistry: () => ProviderRegistry
+) {
+  return {
+    registry,
+    getLiveProviderRegistry,
+    resolveGatewayProvider: (id: string, model: string, context?: ProviderCredentialUseContext) => {
+      const admitted = registry.get(id);
+      const live = getLiveProviderRegistry().get(id);
+      if (!live || !admitted || (admitted.secretRef && !live.secretRef))
+        throw new GatewayAttemptFailure({ kind: 'auth_rejected', settled: true }, undefined, true);
+      const supply =
+        live.secretRef && live.secretRef !== admitted.secretRef
+          ? new ProviderRegistry([{ ...admitted, secretRef: live.secretRef }])
+          : registry;
+      return resolve(id, model, context, supply);
+    },
+  };
+}
+
 /**
  * Plans and executes a logical request with shared retry, certainty and commit rules. Known current member limits must meet optional entry-admitted minimums; unknown limits add no restriction and ineligible members use the existing pinned-capability selection reason.
  * @param input Current tier, pinned capabilities and optional limits, cancellation and validated consumer effect.
@@ -3041,6 +3108,12 @@ export async function dispatchLogicalModel<T>(input: {
   /** Entry-admitted coherent minimums; absent or unknown limits constrain nothing. */
   pinnedLimits?: Pick<NonNullable<ResolvedLogicalModel['contract']>, 'context' | 'output'>;
   clock?: GatewayClock;
+  /** Supply admitted with the logical model, including members first used on failover. */
+  registry?: ProviderRegistry;
+  /** Live provider registry accessor for retries and non-decrypting stream authority checks. */
+  getLiveProviderRegistry?: () => ProviderRegistry;
+  /** Uncached non-decrypting live credential authority check for in-flight stream revalidation. */
+  providerCredentialAuthority?: ProviderCredentialAuthorityChecker;
   resolveGatewayProvider: (
     providerId: string,
     model: string,
@@ -3140,6 +3213,12 @@ export async function dispatchLogicalModel<T>(input: {
     const pKey = gatewayMemberPathKey(selection.path);
     const preflightFailure =
       error instanceof GatewayAttemptFailure && error.beforeDispatch ? error.failure : undefined;
+    const profileReason =
+      error instanceof GatewayAttemptFailure &&
+      (error.cause === 'provider_not_dispatchable' ||
+        error.cause === 'pinned_capability_unavailable')
+        ? error.cause
+        : undefined;
     const code = error instanceof OpenAICompatibleProviderError ? error.code : 'unknown';
     const unavailable = [
       'gateway_provider_unavailable',
@@ -3170,13 +3249,17 @@ export async function dispatchLogicalModel<T>(input: {
             : code === 'model_not_configured'
               ? 'invalid_request'
               : 'unknown'),
-      unavailableReason: preflightFailure
-        ? preflightFailure.kind === 'quota_exhausted'
-          ? 'subscription_credits_disabled'
-          : 'subscription_admission_deadline'
-        : unavailable || authentication || code === 'model_not_configured'
-          ? code
-          : 'provider_unavailable',
+      unavailableReason:
+        profileReason ??
+        (preflightFailure
+          ? preflightFailure.kind === 'quota_exhausted'
+            ? 'subscription_credits_disabled'
+            : preflightFailure.kind === 'auth_rejected'
+              ? 'gateway_provider_authentication_failed'
+              : 'subscription_admission_deadline'
+          : unavailable || authentication || code === 'model_not_configured'
+            ? code
+            : 'provider_unavailable'),
     });
     // Only this resolver owns these pre-dispatch mappings; no text/status reclassification.
     if (error instanceof OpenAICompatibleProviderError) {
@@ -3221,8 +3304,91 @@ export async function dispatchLogicalModel<T>(input: {
     }
   };
 
+  function eligible(
+    profile: ProviderProfile,
+    model: string,
+    capabilities: ResolvedLLMProviderConfig['gatewayCapabilities'],
+    required: readonly string[]
+  ) {
+    const metadata = resolveEffectiveModelMetadata(profile, model);
+    if (
+      (input.pinnedLimits?.context != null &&
+        metadata.limit?.context != null &&
+        metadata.limit.context < input.pinnedLimits.context) ||
+      (input.pinnedLimits?.output != null &&
+        metadata.limit?.output != null &&
+        metadata.limit.output < input.pinnedLimits.output)
+    )
+      return false;
+    return required.every((capability) => {
+      if (capability === 'responses') return capabilities.responses !== 'unsupported';
+      if (capability === 'chat-completions') return capabilities.chatCompletions !== 'unsupported';
+      if (capability === 'tool-calling') return metadata.tool_call === true;
+      if (capability === 'reasoning') return metadata.reasoning === true;
+      if (capability === 'attachment') return metadata.attachment === true;
+      if (capability === 'temperature') return metadata.temperature === true;
+      if (capability.startsWith('input:'))
+        return metadata.modalities?.input?.includes(capability.slice(6)) === true;
+      if (capability.startsWith('output:'))
+        return metadata.modalities?.output?.includes(capability.slice(7)) === true;
+      return false;
+    });
+  }
+
+  function liveAuthority(
+    provider: ResolvedLLMProviderConfig,
+    model: string,
+    beforeDispatch: boolean
+  ) {
+    if (!input.getLiveProviderRegistry) return;
+    const profile = input.getLiveProviderRegistry().get(provider.id);
+    if (
+      profile &&
+      profile === input.registry?.get(provider.id) &&
+      !input.providerCredentialAuthority
+    )
+      return;
+    const live = profile && resolveLiveProviderProfileAuthority(profile, model);
+    if (
+      !profile ||
+      !live?.ok ||
+      live.baseUrl !== provider.baseUrl ||
+      (live.subscriptionProviderId ?? readProviderAdapterId(profile)) !== provider.adapterId ||
+      live.subscriptionProviderId !== provider.subscriptionProviderId ||
+      live.accountSlotId !== provider.accountSlotId ||
+      live.requiresApiKey !== provider.requiresApiKey
+    ) {
+      const disabled = live && !live.ok && live.reason === 'provider_not_dispatchable';
+      throw new GatewayAttemptFailure(
+        { kind: disabled ? 'provider_unavailable' : 'auth_rejected', settled: true },
+        disabled ? live.reason : undefined,
+        beforeDispatch
+      );
+    }
+    if (
+      !eligible(
+        profile,
+        model,
+        gatewayCapabilitiesForProfile(profile),
+        input.requiredCapabilities ?? []
+      )
+    )
+      throw new GatewayAttemptFailure(
+        { kind: 'provider_unavailable', settled: true },
+        'pinned_capability_unavailable',
+        beforeDispatch
+      );
+    return live;
+  }
+
+  const emptyShippedReasons = collectEmptyShippedReasons(
+    input.logicalModel,
+    input.isLogicalModelAllowed
+  );
   return executeGatewayPlan({
     logicalModelId: input.logicalModel.id,
+    emptyUnavailableDetail:
+      emptyShippedReasons.length > 0 ? emptyShippedReasons.join(' ') : undefined,
     selections: async (execution) => {
       const assertSelectionWindow = async (selections: readonly GatewaySelection[]) => {
         execution.signal.throwIfAborted();
@@ -3257,7 +3423,7 @@ export async function dispatchLogicalModel<T>(input: {
           );
           if (!provider) return true; // Consume first owned failure once at attempt preflight.
           await assertSelectionWindow(selections);
-          const metadata = resolveEffectiveModelMetadata(
+          return eligible(
             {
               id: provider.id,
               kind: 'direct',
@@ -3266,32 +3432,10 @@ export async function dispatchLogicalModel<T>(input: {
               ...(provider.vendor ? { vendor: provider.vendor } : {}),
               ...(provider.modelMetadata ? { modelMetadata: provider.modelMetadata } : {}),
             },
-            route.providerModel
+            route.providerModel,
+            provider.gatewayCapabilities,
+            required
           );
-          if (
-            (input.pinnedLimits?.context != null &&
-              metadata.limit?.context != null &&
-              metadata.limit.context < input.pinnedLimits.context) ||
-            (input.pinnedLimits?.output != null &&
-              metadata.limit?.output != null &&
-              metadata.limit.output < input.pinnedLimits.output)
-          )
-            return false;
-          return required.every((capability) => {
-            if (capability === 'responses')
-              return provider.gatewayCapabilities.responses !== 'unsupported';
-            if (capability === 'chat-completions')
-              return provider.gatewayCapabilities.chatCompletions !== 'unsupported';
-            if (capability === 'tool-calling') return metadata.tool_call === true;
-            if (capability === 'reasoning') return metadata.reasoning === true;
-            if (capability === 'attachment') return metadata.attachment === true;
-            if (capability === 'temperature') return metadata.temperature === true;
-            if (capability.startsWith('input:'))
-              return metadata.modalities?.input?.includes(capability.slice(6)) === true;
-            if (capability.startsWith('output:'))
-              return metadata.modalities?.output?.includes(capability.slice(7)) === true;
-            return false;
-          });
         },
         {
           nowMs,
@@ -3480,6 +3624,13 @@ export async function dispatchLogicalModel<T>(input: {
       input.onAttemptStart?.({ corr, attempt: execution.attemptOrder });
       const route = selection.route;
       const pKey = gatewayMemberPathKey(selection.path);
+      const cKey = `${route.providerProfileId}\0${route.providerModel}`;
+      if (execution.attemptOrder > 0) {
+        providers.delete(pKey);
+        resolvedByConcrete.delete(cKey);
+        resolutionFailures.delete(pKey);
+        bindingFingerprints.delete(pKey);
+      }
       let provider: ResolvedLLMProviderConfig;
       let subscriptionModels: Awaited<ReturnType<typeof resolveGatewaySubscriptionModels>>;
       try {
@@ -3490,13 +3641,15 @@ export async function dispatchLogicalModel<T>(input: {
         }
         provider =
           providers.get(pKey) ??
+          resolvedByConcrete.get(cKey) ??
           (await input.resolveGatewayProvider(
             route.providerProfileId,
             route.providerModel,
             credentialUseContext
           ));
+        liveAuthority(provider, route.providerModel, true);
         providers.set(pKey, provider);
-        resolvedByConcrete.set(`${route.providerProfileId}\0${route.providerModel}`, provider);
+        resolvedByConcrete.set(cKey, provider);
         bindingFingerprints.set(pKey, await resolveBindingFingerprint(provider));
         assertGatewayModelAuthorized(provider, route.providerModel);
         subscriptionModels = await resolveGatewaySubscriptionModels(
@@ -3573,31 +3726,60 @@ export async function dispatchLogicalModel<T>(input: {
         ...execution,
         assertAuthority: async () => {
           execution.signal.throwIfAborted();
-          const current = await input.resolveGatewayProvider(
-            route.providerProfileId,
-            route.providerModel,
-            credentialUseContext
-          );
-          execution.signal.throwIfAborted();
-          if (
-            !execution.outputBegan &&
-            !execution.streamPrepared &&
-            (input.clock?.now() ?? Date.now()) >= execution.deadline
-          )
+          const beforeDispatch = !execution.outputBegan && !execution.streamPrepared;
+          const live = liveAuthority(provider, route.providerModel, beforeDispatch);
+          const check = input.providerCredentialAuthority;
+          if (live && check) {
+            if (provider.requiresApiKey) {
+              if (!live.secretRef)
+                throw new GatewayAttemptFailure(
+                  { kind: 'auth_rejected', settled: true },
+                  undefined,
+                  beforeDispatch
+                );
+              const checkSecretRef = async (secretRef: string) => {
+                const status = await check(secretRef);
+                execution.signal.throwIfAborted();
+                if (!status.authorized) {
+                  const kind =
+                    status.code === 'vault-locked' || status.code === 'backend-unavailable'
+                      ? 'provider_unavailable'
+                      : 'auth_rejected';
+                  throw new GatewayAttemptFailure(
+                    { kind, settled: true },
+                    undefined,
+                    beforeDispatch
+                  );
+                }
+              };
+              await checkSecretRef(live.secretRef);
+              if (provider.secretRef && provider.secretRef !== live.secretRef)
+                await checkSecretRef(provider.secretRef);
+            }
+          } else {
+            const current = await input.resolveGatewayProvider(
+              route.providerProfileId,
+              route.providerModel,
+              credentialUseContext
+            );
+            execution.signal.throwIfAborted();
+            assertGatewayModelAuthorized(current, route.providerModel);
+            if (
+              current.adapterId !== provider.adapterId ||
+              current.baseUrl !== provider.baseUrl ||
+              current.subscriptionProviderId !== provider.subscriptionProviderId ||
+              current.accountSlotId !== provider.accountSlotId ||
+              (provider.apiKey && !current.apiKey)
+            )
+              throw new GatewayAttemptFailure(
+                { kind: 'auth_rejected', settled: true },
+                undefined,
+                beforeDispatch
+              );
+          }
+          if (beforeDispatch && (input.clock?.now() ?? Date.now()) >= execution.deadline)
             throw new GatewayAttemptFailure(
               { kind: 'provider_unavailable', settled: true },
-              undefined,
-              true
-            );
-          assertGatewayModelAuthorized(current, route.providerModel);
-          if (
-            current.apiKey !== provider.apiKey ||
-            current.baseUrl !== provider.baseUrl ||
-            current.subscriptionProviderId !== provider.subscriptionProviderId ||
-            current.accountSlotId !== provider.accountSlotId
-          )
-            throw new GatewayAttemptFailure(
-              { kind: 'auth_rejected', settled: true },
               undefined,
               true
             );
@@ -3768,6 +3950,7 @@ async function recordFailureCooldown(input: {
 export function registerLlmGatewayRoutes({
   app,
   isOn,
+  providerCredentialAuthority,
   providerCredentialConfigured,
   coreDb,
   serverWork,
@@ -3783,6 +3966,8 @@ export function registerLlmGatewayRoutes({
   readonly isOn: () => Promise<boolean>;
   readonly llmGatewayDispatcher: LLMGatewayProviderDispatcher;
   readonly providerSubscriptionAccountManager?: ProviderSubscriptionAccountManager;
+  /** Uncached non-decrypting live credential authority check for in-flight stream revalidation. */
+  readonly providerCredentialAuthority?: ProviderCredentialAuthorityChecker;
   /** Live API-key presence without Vault material resolution. */
   readonly providerCredentialConfigured?: ProviderCredentialConfigured;
   readonly resolveGatewayProvider: RegistryGatewayProviderResolver;
@@ -4105,8 +4290,12 @@ export function registerLlmGatewayRoutes({
             logicalModel,
             requiredCapabilities: ['chat-completions'],
             ...(providerSubscriptionAccountManager ? { providerSubscriptionAccountManager } : {}),
-            resolveGatewayProvider: (id, model, context) =>
-              resolveGatewayProvider(id, model, context, registry),
+            ...(providerCredentialAuthority ? { providerCredentialAuthority } : {}),
+            ...bindGatewayProvider(
+              registry,
+              resolveGatewayProvider,
+              () => runtimeConfig().providerRegistry
+            ),
             signal: c.req.raw.signal,
             attempt: async ({
               provider,
@@ -4374,8 +4563,12 @@ export function registerLlmGatewayRoutes({
             logicalModel,
             requiredCapabilities: ['responses'],
             ...(providerSubscriptionAccountManager ? { providerSubscriptionAccountManager } : {}),
-            resolveGatewayProvider: (id, model, context) =>
-              resolveGatewayProvider(id, model, context, registry),
+            ...(providerCredentialAuthority ? { providerCredentialAuthority } : {}),
+            ...bindGatewayProvider(
+              registry,
+              resolveGatewayProvider,
+              () => runtimeConfig().providerRegistry
+            ),
             signal: c.req.raw.signal,
             attempt: async ({
               provider,

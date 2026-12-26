@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { OperationInput } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { createDefinitionOperations } from '../catalog/light-app-commands.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
+import { createDefinitionOperations } from '../generative-kernel/light-app-commands.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 

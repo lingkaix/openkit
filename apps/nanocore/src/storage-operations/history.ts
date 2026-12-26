@@ -1,9 +1,9 @@
-import { agentOperations } from '../agents/agent-storage.js';
 import { artifactReviewStorageOperations } from '../artifact-review-storage-operations.js';
 import { artifactStorageOperations } from '../artifact-storage-operations.js';
 import { evaluationStorageOperations } from '../evaluation/evaluation-storage.js';
 import { presentationWrites } from '../generative-ui/presentations.js';
 import { actionApprovalOperations } from '../runtime/action-approval-operations.js';
+import { agentOperations } from '../runtime/agent-storage.js';
 import { approvedCommandOperations } from '../runtime/approved-commands.js';
 import { assistantHandoffOperations } from '../runtime/assistant-handoff-operations.js';
 import { conversationActivityOperations } from '../runtime/conversation-activity.js';
@@ -19,6 +19,7 @@ import { goalWakeOperations } from '../runtime/goal-wake-operations.js';
 import { historySearchOperations } from '../runtime/history-message-search.js';
 import { historyReadOperations } from '../runtime/history-operations.js';
 import { historyWriteOperations } from '../runtime/history-write-operations.js';
+import { knowledgeLearningReadOperations } from '../runtime/knowledge-learning-read.js';
 import { knowledgeWorkOperations } from '../runtime/knowledge-work-operations.js';
 import { readableCountOperations } from '../runtime/readable-counts.js';
 import { sourceLineageOperations } from '../runtime/source-lineage-read.js';
@@ -59,6 +60,7 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   historySearchOperations,
   historyWriteOperations,
   presentationWrites,
+  knowledgeLearningReadOperations,
   knowledgeWorkOperations,
   readableCountOperations,
   sourceLineageOperations,

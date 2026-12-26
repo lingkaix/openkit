@@ -1,4 +1,4 @@
-import type { AutomationRecord } from '@openkit/app-api-schemas';
+import type { AutomationFullRecord } from '@openkit/app-api-schemas';
 import { PROTOCOL_VERSION, ProductSseEventEnvelopeSchema } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import { parseWorkspaceSharingError } from './app.js';
@@ -518,7 +518,7 @@ function userMessageItem() {
 }
 
 /** Returns one paused schedule with its immutable automation actor. */
-function automation(): AutomationRecord {
+function automation(): AutomationFullRecord {
   return {
     id: 'auto_00000000-0000-7934-bc11-14512d3a737a',
     name: 'Demo automation',
@@ -527,6 +527,7 @@ function automation(): AutomationRecord {
     intervalSeconds: 3600,
     prompt: 'Summarize status.',
     responsibleUserId: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
+    runsForUserId: null,
     actor: {
       kind: 'automation',
       id: 'auto_00000000-0000-7934-bc11-14512d3a737a',
@@ -1123,6 +1124,9 @@ function workspaceVaultGrantsResponse() {
         status: 'active',
         createdAt: timestamp,
         expiresAt: null,
+        handsOutSecretValue: true,
+        valueDisclosure:
+          'The Worker gets the value itself. If you withdraw the grant later, a Worker that already has the value keeps it until it ends, and a copy outside OpenKit keeps working.',
       },
     ],
   };
@@ -1756,30 +1760,6 @@ describe('createCoreClient', () => {
           ],
         },
       },
-      'POST /api/app/operations/sync.backend-handle-list': {
-        body: {
-          items: [
-            {
-              id: 'bwh_wmr_1',
-              workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-              materializationRecordId: 'wmr_1',
-              backendKind: 'openshell',
-              packageSnapshotId: 'aepsnap_1',
-              workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
-              transportRefs: [
-                {
-                  kind: 'materialized-root',
-                  ref: 'workspace://ws_00000000-0000-7000-8000-000000000001/default',
-                },
-              ],
-              cleanupStatus: 'pending',
-              retention: 'until-reconciliation',
-              createdAt: timestamp,
-              updatedAt: timestamp,
-            },
-          ],
-        },
-      },
       'POST /api/app/operations/sync.output-manifest-list': {
         body: {
           items: [
@@ -2078,13 +2058,6 @@ describe('createCoreClient', () => {
       items: [{ id: 'wmr_1', inputSnapshotId: 'wis_1' }],
     });
     await expect(
-      client.operations['sync.backend-handle-list']({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      })
-    ).resolves.toMatchObject({
-      items: [{ id: 'bwh_wmr_1', materializationRecordId: 'wmr_1' }],
-    });
-    await expect(
       client.operations['sync.output-manifest-list']({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       })
@@ -2185,7 +2158,6 @@ describe('createCoreClient', () => {
       'POST /api/app/operations/sync.recovery-decide',
       'POST /api/app/operations/sync.input-snapshot-list',
       'POST /api/app/operations/sync.materialization-list',
-      'POST /api/app/operations/sync.backend-handle-list',
       'POST /api/app/operations/sync.output-manifest-list',
       'POST /api/app/operations/sync.change-set-list',
       'POST /api/app/operations/sync.staged-review-list',
@@ -3217,6 +3189,7 @@ describe('createCoreClient', () => {
               kind: 'workspace',
               workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             },
+            versionNumber: 1,
             baseRevision: notebookBaseRevision,
             candidateRevision: notebookCandidateRevision,
             knowledgePageId: 'lessons/release-review',
@@ -4049,7 +4022,6 @@ describe('createCoreClient', () => {
 
   it('routes remaining App API and feedback methods through sub-clients', async () => {
     const proposalPageDigest = `sha256:${'e'.repeat(64)}`;
-    const proposalDigest = `sha256:${'f'.repeat(64)}`;
     const { client, requests } = createFakeClient({
       'POST /api/app/operations/workspace.dashboard': { body: workspaceDashboard() },
       'POST /api/app/operations/thread.dashboard': { body: threadDashboard() },
@@ -4058,6 +4030,7 @@ describe('createCoreClient', () => {
           review: {
             reviewId: 'kr_00000000-0000-7612-9103-c189935bbc75',
             proposalId: 'kp_demo',
+            versionNumber: 1,
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             decision: 'accepted',
             ownerScope: {
@@ -4067,7 +4040,6 @@ describe('createCoreClient', () => {
             baseRevision: notebookBaseRevision,
             candidateRevision: notebookCandidateRevision,
             actor: { kind: 'user', id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
-            proposalDigest,
             decidedAt: timestamp,
             requestId: '00000000-0000-4000-8000-000000000622',
             knowledgePageId: 'lessons/release-review',
@@ -4131,8 +4103,6 @@ describe('createCoreClient', () => {
         proposalId: 'kp_demo',
         ...{
           requestId: '00000000-0000-4000-8000-000000000622',
-          proposalDigest,
-          baseRevision: notebookBaseRevision,
           candidateRevision: notebookCandidateRevision,
           decision: 'accepted',
         },
@@ -4141,13 +4111,13 @@ describe('createCoreClient', () => {
       review: {
         reviewId: 'kr_00000000-0000-7612-9103-c189935bbc75',
         proposalId: 'kp_demo',
+        versionNumber: 1,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         decision: 'accepted',
         ownerScope: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
         baseRevision: notebookBaseRevision,
         candidateRevision: notebookCandidateRevision,
         actor: { kind: 'user', id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
-        proposalDigest,
         decidedAt: timestamp,
         requestId: '00000000-0000-4000-8000-000000000622',
         knowledgePageId: 'lessons/release-review',
@@ -4224,8 +4194,6 @@ describe('createCoreClient', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       proposalId: 'kp_demo',
       decision: 'accepted',
-      proposalDigest,
-      baseRevision: notebookBaseRevision,
       candidateRevision: notebookCandidateRevision,
     });
     expect(
@@ -4733,6 +4701,63 @@ describe('createCoreClient', () => {
         password: 'password',
       })
     ).rejects.toBeInstanceOf(ProtocolValidationError);
+  });
+
+  it('validates and submits email password changes via /api/auth/change-password', async () => {
+    const timestamp = '2026-12-26T00:00:00.000Z';
+    const { client, requests } = createFakeClient({
+      'POST /api/auth/change-password': {
+        body: {
+          token: 'rotated-session-token',
+          user: {
+            id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
+            email: 'user@example.com',
+            name: 'Demo User',
+            emailVerified: true,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+        },
+      },
+    });
+
+    await expect(
+      client.auth.email.changePassword({
+        currentPassword: 'old-password',
+        newPassword: 'short',
+        revokeOtherSessions: true,
+      })
+    ).rejects.toThrow();
+    await expect(
+      client.auth.email.changePassword({
+        currentPassword: 'old-password',
+        newPassword: 'x'.repeat(129),
+        revokeOtherSessions: true,
+      })
+    ).rejects.toThrow();
+    expect(requests).toHaveLength(0);
+
+    await expect(
+      client.auth.email.changePassword({
+        currentPassword: 'old-password',
+        newPassword: 'new-password-123',
+        revokeOtherSessions: true,
+      })
+    ).resolves.toMatchObject({
+      token: 'rotated-session-token',
+      user: { id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
+    });
+    expect(requests).toEqual([
+      expect.objectContaining({
+        method: 'POST',
+        path: '/api/auth/change-password',
+        body: {
+          currentPassword: 'old-password',
+          newPassword: 'new-password-123',
+          revokeOtherSessions: true,
+        },
+      }),
+    ]);
   });
 
   it('routes runtime config calls and treats empty delete success explicitly', async () => {
@@ -5647,18 +5672,29 @@ describe('workspace secret client', () => {
       status: 'active',
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     };
-    const grant = workspaceVaultGrantsResponse().items[0]!;
+    const {
+      handsOutSecretValue: _handsOutSecretValue,
+      valueDisclosure: _valueDisclosure,
+      ...grant
+    } = workspaceVaultGrantsResponse().items[0]!;
+    const emptyHolders = { turns: [], hiddenCount: 0, complete: true };
     const { client, requests } = createFakeClient({
       'POST /api/app/operations/vault.secret-create': { body: reference },
       'POST /api/app/operations/vault.secret-rotate': {
         body: { ...reference, currentVersion: 2 },
       },
       'POST /api/app/operations/vault.secret-revoke': {
-        body: { ...reference, status: 'revoked', keptByTurns: [] },
+        body: {
+          ...reference,
+          status: 'revoked',
+          storedValueErased: true,
+          providerRevocationUrl: 'https://github.com/settings/tokens',
+          keptByTurns: emptyHolders,
+        },
       },
       'POST /api/app/operations/vault.grant-create': { body: grant },
       'POST /api/app/operations/vault.grant-revoke': {
-        body: { ...grant, status: 'revoked', keptByTurns: [] },
+        body: { ...grant, status: 'revoked', keptByTurns: emptyHolders },
       },
     });
     await expect(

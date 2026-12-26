@@ -15,6 +15,7 @@ import {
   accepted,
   completeTurn,
   endOfTask,
+  oneWorkerPerSandbox,
   openBeforeTheHost,
   openWorkers,
   readTask,
@@ -24,6 +25,7 @@ import {
   type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { killWithConversationOnRecord } from '../test-support/worker-files.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -74,7 +76,7 @@ describe('waiting Turns say why they wait and since when', () => {
   it('transitions across disconnected Host, pause, and full Host with fixed since and per-Turn wait start', async () => {
     // S-8 startWait, S-9, A-FLT-54
     const { workspaceId, owner, administrator } = seed.team;
-    const { core, host } = await openBeforeTheHost(seed);
+    const { core, host } = await openBeforeTheHost(seed, oneWorkerPerSandbox);
 
     // 1. No Host is connected yet -> startWait is no_host_connected.
     const first = await startTask(core, workspaceId, owner);
@@ -232,7 +234,7 @@ describe('waiting Turns say why they wait and since when', () => {
 
     const first = await startTask(lost, workspaceId, owner);
     await workerTurn(host, first);
-    await lost.kill();
+    await killWithConversationOnRecord(lost, first);
     await host.disconnect();
 
     const core = await startCore({ dataRoot: lost.dataRoot, mode: 'server', identified: true });

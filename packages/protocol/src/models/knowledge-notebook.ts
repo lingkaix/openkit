@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { RequestIdSchema, ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '../common/ids.js';
+import {
+  KnowledgeSourceIdSchema,
+  RequestIdSchema,
+  ThreadIdSchema,
+  TurnIdSchema,
+  WorkspaceIdSchema,
+} from '../common/ids.js';
 import { ActorRefSchema, UserActorRefSchema } from './actor.js';
 
 /** Exact User notebook owner. */
@@ -33,18 +39,74 @@ export const RetainedKnowledgeNotebookRevisionSchema = z
   .string()
   .regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 
+/** Why a tell Source was kept without a finished maintenance Turn. */
+export const KnowledgeMaintenanceKeptReasonSchema = z.enum([
+  'busy',
+  'not-permitted',
+  'passed-over',
+]);
+
+/** Shared tail fields carried by both live maintenance responses and stored Status Item outcomes. */
+const knowledgeMaintenanceOutcomeTailFields = {
+  proposalId: z.string().min(1).optional(),
+  versionNumber: z.number().int().min(1).optional(),
+  summary: z.string().min(1),
+};
+
 /** The native maintenance outcome returned on live maintenance commands and command replay. */
 export const KnowledgeMaintenanceOutcomeSchema = z
   .object({
     threadId: ThreadIdSchema,
-    turnId: TurnIdSchema,
-    outcome: z.enum(['published', 'review-required', 'no-change', 'skipped', 'failed']),
+    turnId: TurnIdSchema.optional(),
+    outcome: z.enum(['published', 'review-required', 'no-change', 'skipped', 'failed', 'kept']),
+    keptReason: KnowledgeMaintenanceKeptReasonSchema.optional(),
+    sourceId: KnowledgeSourceIdSchema.optional(),
+    waitingMessages: z.number().int().nonnegative().optional(),
     notebookRevision: KnowledgeNotebookRevisionSchema,
     candidateRevision: KnowledgeNotebookRevisionSchema.optional(),
-    proposalId: z.string().min(1).optional(),
-    summary: z.string().min(1),
+    ...knowledgeMaintenanceOutcomeTailFields,
   })
-  .strict();
+  .strict()
+  .superRefine((value, context) => {
+    if (value.outcome === 'kept') {
+      if (value.turnId !== undefined) {
+        context.addIssue({
+          code: 'custom',
+          path: ['turnId'],
+          message: 'turnId must be omitted when outcome is kept.',
+        });
+      }
+      if (value.keptReason === undefined) {
+        context.addIssue({
+          code: 'custom',
+          path: ['keptReason'],
+          message: 'keptReason is required when outcome is kept.',
+        });
+      }
+      if (value.sourceId === undefined) {
+        context.addIssue({
+          code: 'custom',
+          path: ['sourceId'],
+          message: 'sourceId is required when outcome is kept.',
+        });
+      }
+      return;
+    }
+    if (value.turnId === undefined) {
+      context.addIssue({
+        code: 'custom',
+        path: ['turnId'],
+        message: 'turnId is required unless outcome is kept.',
+      });
+    }
+    if (value.keptReason !== undefined) {
+      context.addIssue({
+        code: 'custom',
+        path: ['keptReason'],
+        message: 'keptReason is only allowed when outcome is kept.',
+      });
+    }
+  });
 
 /** Retained maintenance outcome stored on historical Status Items, keeping 40-hex revisions readable. */
 export const RetainedKnowledgeMaintenanceOutcomeSchema = z
@@ -54,10 +116,15 @@ export const RetainedKnowledgeMaintenanceOutcomeSchema = z
     outcome: z.enum(['published', 'review-required', 'no-change', 'skipped', 'failed']),
     notebookRevision: RetainedKnowledgeNotebookRevisionSchema,
     candidateRevision: RetainedKnowledgeNotebookRevisionSchema.optional(),
-    proposalId: z.string().min(1).optional(),
-    summary: z.string().min(1),
+    ...knowledgeMaintenanceOutcomeTailFields,
   })
   .strict();
+
+export type KnowledgeMaintenanceKeptReason = z.infer<typeof KnowledgeMaintenanceKeptReasonSchema>;
+export type KnowledgeMaintenanceOutcome = z.infer<typeof KnowledgeMaintenanceOutcomeSchema>;
+export type RetainedKnowledgeMaintenanceOutcome = z.infer<
+  typeof RetainedKnowledgeMaintenanceOutcomeSchema
+>;
 
 /** Exact SHA-256 content identity, distinct from a Git notebook revision. */
 export const KnowledgeContentDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);

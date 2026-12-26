@@ -5,6 +5,7 @@ import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../boot
 import { BootConfigError } from '../config/mode.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { UPLOAD_PREFIX } from './artifacts/file-payload.js';
+import { controlStoreFor } from './control-store.js';
 import {
   assertSqliteIntegrity,
   type CoreDb,
@@ -20,6 +21,8 @@ import {
   applyScopedMigrations,
   assertCurrentCoreSchema,
   assertCurrentServerOwnerSchema,
+  assertNativeBaseline,
+  hasPendingScopedMigrations,
   listAppliedMigrationIds,
   readServerOwnerJournal,
   readWorkspaceCopyDatabase,
@@ -30,7 +33,9 @@ import {
   createNanoHostDatabase,
   nanoHostDatabaseState,
   recordNanoHostDatabase,
+  recordServerKnowledgeDatabase,
   recordUserDatabase,
+  serverKnowledgeDatabaseState,
   userDatabaseState,
 } from './user-database.js';
 import { removeUnacceptedFiles } from './workspace-copy.js';
@@ -53,7 +58,8 @@ export async function prepareDatabases(
   try {
     applyMigrations(core);
     assertCurrentCoreSchema(core.sqlite, () => new Database(':memory:'));
-    prepareNanoHostDatabase(core, options);
+    prepareServerOwnerDatabase(core, 'nanohost', options);
+    prepareServerOwnerDatabase(core, 'server-knowledge', { freshInitialization: false });
     holdUnusableWorkspaces(core);
     for (const userId of knownUsers(core)) {
       const state = userDatabaseState(core.sqlite, dataRoot, userId);
@@ -62,11 +68,18 @@ export async function prepareDatabases(
       recordUserDatabase(core.sqlite, userId);
       prepareScope(dataRoot, 'user', userId, () => openUserDb(dataRoot, userId));
     }
-    for (const { workspaceId } of registeredWorkspaces(core)) {
-      prepareScope(dataRoot, 'workspace', workspaceId, () =>
-        openBootVerifiedWorkspaceDb(dataRoot, workspaceId)
+    for (const { workspaceId, lifecycleState } of registeredWorkspaces(core)) {
+      prepareScope(
+        dataRoot,
+        'workspace',
+        workspaceId,
+        () =>
+          openBootVerifiedWorkspaceDb(dataRoot, workspaceId, {
+            allowNonActiveForBootMigration: lifecycleState !== 'active',
+          }),
+        { requireCleanAtRest: lifecycleState !== 'active' }
       );
-      if (isScopeAdmitted(dataRoot, 'workspace', workspaceId))
+      if (lifecycleState === 'active' && isScopeAdmitted(dataRoot, 'workspace', workspaceId))
         await removeUnacceptedOf(dataRoot, workspaceId);
     }
     return { migrationIds: listAppliedMigrationIds(core) };
@@ -94,35 +107,53 @@ function classifyExtensionFailure(error: unknown): ScopeFailureCategory {
   return 'corrupt';
 }
 
+const SERVER_OWNER_BOOT = {
+  nanohost: {
+    scope: 'extension' as const,
+    migrationScope: 'extensions/nanohost' as const,
+    stateOf: nanoHostDatabaseState,
+    create: createNanoHostDatabase,
+    record: recordNanoHostDatabase,
+  },
+  'server-knowledge': {
+    scope: 'service' as const,
+    migrationScope: 'services/server-knowledge' as const,
+    stateOf: serverKnowledgeDatabaseState,
+    create: null,
+    record: recordServerKnowledgeDatabase,
+  },
+};
+
 /**
- * Prepares the NanoHost extension database without recreating a lost one (A-STO-24), without
- * provisioning on an existing unmarked root when `freshInitialization` is false, verifying the
- * exact owner journal and schema read-only before any migration or writable open, and containing
- * extension failures so independent Core services still boot (A-STO-25).
+ * Prepares one split server-owner database without recreating a lost one (A-STO-24), verifies its
+ * journal and schema read-only before any writable open, and holds only that owner on failure so
+ * independent Core services still boot (A-STO-25).
  */
-function prepareNanoHostDatabase(
+function prepareServerOwnerDatabase(
   core: CoreDb,
+  owner: keyof typeof SERVER_OWNER_BOOT,
   options: { readonly freshInitialization: boolean }
 ): void {
   const { dataRoot } = core;
-  const state = nanoHostDatabaseState(core.sqlite, dataRoot);
+  const entry = SERVER_OWNER_BOOT[owner];
+  const state = entry.stateOf(core.sqlite, dataRoot);
   if (state === 'lost') {
     refuseScope(dataRoot, {
-      scope: 'extension',
-      id: 'nanohost',
+      scope: entry.scope,
+      id: owner,
       check: 'database',
       reasonCategory: 'missing',
     });
     return;
   }
   if (state === 'never-created') {
-    if (!options.freshInitialization) return;
+    if (!options.freshInitialization || entry.create === null) return;
     try {
-      createNanoHostDatabase(core.sqlite, dataRoot);
+      entry.create(core.sqlite, dataRoot);
     } catch (error) {
       refuseScope(dataRoot, {
-        scope: 'extension',
-        id: 'nanohost',
+        scope: entry.scope,
+        id: owner,
         check: 'database',
         reasonCategory: classifyExtensionFailure(error),
         cause: error,
@@ -130,7 +161,7 @@ function prepareNanoHostDatabase(
     }
     return;
   }
-  const path = serverStoragePath(dataRoot, 'nanohost');
+  const path = serverStoragePath(dataRoot, owner);
   try {
     assertSqliteIntegrity(path);
     let journalCurrent = false;
@@ -139,7 +170,7 @@ function prepareNanoHostDatabase(
       inspect.pragma('query_only = ON');
       journalCurrent = readServerOwnerJournal(
         inspect,
-        'nanohost',
+        owner,
         () => new Database(':memory:')
       ).current;
     } finally {
@@ -148,18 +179,18 @@ function prepareNanoHostDatabase(
     if (!journalCurrent) {
       const sqlite = new Database(path, { fileMustExist: true, timeout: 5 });
       try {
-        applyNativeScopeMigrations(sqlite, 'extensions/nanohost');
-        assertCurrentServerOwnerSchema(sqlite, 'nanohost', () => new Database(':memory:'));
+        applyNativeScopeMigrations(sqlite, entry.migrationScope);
+        assertCurrentServerOwnerSchema(sqlite, owner, () => new Database(':memory:'));
         sqlite.pragma('wal_checkpoint(TRUNCATE)');
       } finally {
         sqlite.close();
       }
     }
-    recordNanoHostDatabase(core.sqlite);
+    entry.record(core.sqlite);
   } catch (error) {
     refuseScope(dataRoot, {
-      scope: 'extension',
-      id: 'nanohost',
+      scope: entry.scope,
+      id: owner,
       check: 'database',
       reasonCategory: classifyExtensionFailure(error),
       cause: error,
@@ -171,16 +202,22 @@ function knownUsers(core: CoreDb): string[] {
   return core.sqlite.prepare('SELECT id FROM users ORDER BY id').pluck().all() as string[];
 }
 
-/** Active Workspaces in use with a selected database. An archived one is read as it was stored. */
-function registeredWorkspaces(core: CoreDb): Array<{ readonly workspaceId: string }> {
+/** Active, archiving, and archived Workspaces with a selected database generation. */
+function registeredWorkspaces(core: CoreDb): Array<{
+  readonly workspaceId: string;
+  readonly lifecycleState: 'active' | 'archiving' | 'archived';
+}> {
   return core.sqlite
     .prepare(
-      `SELECT workspace_id AS workspaceId FROM workspace_registry
-       WHERE lifecycle_state = 'active' AND status <> 'retired'
+      `SELECT workspace_id AS workspaceId, lifecycle_state AS lifecycleState FROM workspace_registry
+       WHERE lifecycle_state IN ('active', 'archiving', 'archived') AND status <> 'retired'
          AND active_db_generation IS NOT NULL
        ORDER BY workspace_id`
     )
-    .all() as Array<{ workspaceId: string }>;
+    .all() as Array<{
+    workspaceId: string;
+    lifecycleState: 'active' | 'archiving' | 'archived';
+  }>;
 }
 
 /** Holds a deleted or retired Workspace, and a registered one whose database is gone. */
@@ -210,18 +247,35 @@ function prepareScope(
   dataRoot: string,
   scope: 'user' | 'workspace',
   id: string,
-  open: () => Parameters<typeof applyScopedMigrations>[0]
+  open: () => Parameters<typeof applyScopedMigrations>[0],
+  options: { readonly requireCleanAtRest?: boolean | undefined } = {}
 ): void {
   if (!isScopeAdmitted(dataRoot, scope, id)) return;
   try {
-    assertSqliteIntegrity(
-      scope === 'user' ? userDbPath(dataRoot, id) : workspaceDbPath(dataRoot, id)
-    );
+    const dbPath = scope === 'user' ? userDbPath(dataRoot, id) : workspaceDbPath(dataRoot, id);
+    assertSqliteIntegrity(dbPath);
+    if (options.requireCleanAtRest) {
+      let pending = false;
+      const inspect = new Database(dbPath, { fileMustExist: true, readonly: true, timeout: 5 });
+      try {
+        inspect.pragma('query_only = ON');
+        assertNativeBaseline(inspect, scope);
+        pending = hasPendingScopedMigrations(inspect, scope);
+      } finally {
+        inspect.close();
+      }
+      if (!pending && !existsSync(`${dbPath}-wal`) && !existsSync(`${dbPath}-shm`)) {
+        return;
+      }
+    }
     const database = open();
     try {
       applyScopedMigrations(database);
+      if (options.requireCleanAtRest) {
+        controlStoreFor(database.sqlite).closeClean({ requireCleanAtRest: true });
+      }
     } finally {
-      database.sqlite.close();
+      if (database.sqlite.open) database.sqlite.close();
     }
   } catch {
     refuseScope(dataRoot, { scope, id, check: 'database' });

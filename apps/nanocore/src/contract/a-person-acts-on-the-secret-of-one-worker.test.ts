@@ -95,8 +95,20 @@ describe('a secret that a person takes back from one Worker', () => {
       const { core, host, task, revocation } = await workerAtWork(path);
       const { workspaceId, owner } = seed.team;
       const { planId, expectedReceiptId: receiptId } = revocation;
-      const removed = { planId, receiptId, state: 'removed', fenceRef: null };
-      expect(ok(await call(core, 'vault.binding-revoke', revocation))).toEqual(removed);
+      const emptyHolders = { turns: [], hiddenCount: 0, complete: true };
+      const turnHolder = {
+        turns: [{ threadId: task.threadId, turnId: task.turnId }],
+        hiddenCount: 0,
+        complete: true,
+      };
+      expect(ok(await call(core, 'vault.binding-revoke', revocation))).toEqual({
+        planId,
+        receiptId,
+        state: 'removed',
+        fenceRef: null,
+        stoppedTurns: turnHolder,
+        stillMayHave: emptyHolders,
+      });
       expect(await countOpenSandboxes(core, seed)).toBe(0);
       expect(await endOfTask(core, host, task, owner)).toMatchObject({
         status: 'interrupted',
@@ -107,8 +119,19 @@ describe('a secret that a person takes back from one Worker', () => {
       ]);
       expect(await plansOf(core)).toMatchObject([{ planId, status: 'revoked' }]);
       expect(await auditOf(core, 'vault.binding-revoke')).toEqual([['succeeded', REMOVED]]);
+      expect(await auditOf(core, 'vault.holders-stopped')).toContainEqual([
+        'succeeded',
+        expect.stringContaining('1 stopped, 0 remaining'),
+      ]);
       // The same request again asks for the same proof.
-      expect(ok(await call(core, 'vault.binding-revoke', revocation))).toEqual(removed);
+      expect(ok(await call(core, 'vault.binding-revoke', revocation))).toEqual({
+        planId,
+        receiptId,
+        state: 'removed',
+        fenceRef: null,
+        stoppedTurns: emptyHolders,
+        stillMayHave: emptyHolders,
+      });
 
       host.worker = completeTurn;
       const next = await startTask(core, workspaceId, owner);
@@ -121,7 +144,7 @@ describe('a secret that a person takes back from one Worker', () => {
   );
 
   it('is named by the receipt that counts, also after the Worker is stopped', async () => {
-    const { core, revocation } = await workerAtWork();
+    const { core, task, revocation } = await workerAtWork();
     const { referenceId } = secrets.get('runtime-file')!;
     ok(await call(core, 'vault.secret-rotate', { referenceId, material: `${SECRET}-rotated` }));
     const replacement = { ...revocation, materialVersion: 2, requestId: randomUUID() };
@@ -133,28 +156,51 @@ describe('a secret that a person takes back from one Worker', () => {
       expect(refused.body.code).toBe('credential_binding_changed');
     };
     await refusesTheEarlierOne();
-    const removed = { planId: revocation.planId, receiptId, state: 'removed', fenceRef: null };
-    expect(ok(await call(core, 'vault.binding-revoke', current))).toEqual(removed);
+    const emptyHolders = { turns: [], hiddenCount: 0, complete: true };
+    expect(ok(await call(core, 'vault.binding-revoke', current))).toEqual({
+      planId: revocation.planId,
+      receiptId,
+      state: 'removed',
+      fenceRef: null,
+      stoppedTurns: {
+        turns: [{ threadId: task.threadId, turnId: task.turnId }],
+        hiddenCount: 0,
+        complete: true,
+      },
+      stillMayHave: emptyHolders,
+    });
     await refusesTheEarlierOne();
-    expect(ok(await call(core, 'vault.binding-revoke', current))).toEqual(removed);
+    expect(ok(await call(core, 'vault.binding-revoke', current))).toEqual({
+      planId: revocation.planId,
+      receiptId,
+      state: 'removed',
+      fenceRef: null,
+      stoppedTurns: emptyHolders,
+      stillMayHave: emptyHolders,
+    });
   }, 120_000);
 
   it('is not said to be gone while nobody proved that the Worker is stopped', async () => {
     const { core, host, task, revocation } = await workerAtWork();
     await host.disconnect();
-    const unproved = await call(core, 'vault.binding-revoke', revocation);
-    expect(unproved.status).toBe(409);
-    expect(unproved.body).toMatchObject({
-      code: 'credential_containment_unresolved',
-      message: expect.stringMatching(
-        /is revoked.*no proof yet.*Host is not connected.*same request/
-      ),
+    const unproved = ok(await call(core, 'vault.binding-revoke', revocation));
+    expect(unproved).toEqual({
+      planId: revocation.planId,
+      receiptId: revocation.expectedReceiptId,
+      state: 'stopping',
+      fenceRef: null,
+      stoppedTurns: { turns: [], hiddenCount: 0, complete: true },
+      stillMayHave: {
+        turns: [{ threadId: task.threadId, turnId: task.turnId }],
+        hiddenCount: 0,
+        complete: true,
+      },
     });
     expect(await countOpenSandboxes(core, seed)).toBe(1);
     await host.connect();
     await expect
-      .poll(async () => (await call(core, 'vault.binding-revoke', revocation)).status, PATIENCE)
-      .toBe(200);
+      .poll(async () => ok(await call(core, 'vault.binding-revoke', revocation)).state, PATIENCE)
+      .toBe('removed');
     expect(await countOpenSandboxes(core, seed)).toBe(0);
     expect((await endOfTask(core, host, task, seed.team.owner)).status).toBe('interrupted');
   }, 120_000);

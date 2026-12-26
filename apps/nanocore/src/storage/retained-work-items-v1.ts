@@ -101,6 +101,7 @@ const KnowledgeMaintenanceOutcomeSchema = z
     notebookRevision: z.string().min(1),
     candidateRevision: z.string().min(1).optional(),
     proposalId: z.string().min(1).optional(),
+    versionNumber: z.number().int().min(1).optional(),
     summary: z.string().min(1),
   })
   .strict();

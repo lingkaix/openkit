@@ -7,9 +7,9 @@ import { probeLocalSupply } from '../local-ai/supply.js';
 import {
   gatewayCapabilitiesForProfile,
   isProviderProfileDispatchable,
-  normalizeProviderId,
   type ProviderGatewayCapabilities,
   providerRequiresCredentials,
+  readProviderAdapterId,
 } from './profile-capabilities.js';
 import {
   type ProviderCredentialResolver,
@@ -38,6 +38,8 @@ export interface ResolvedLLMProviderConfig {
   readonly modelMetadata?: ProviderProfile['modelMetadata'];
   /** Configured vendor identity used for catalog lookup. */
   readonly vendor?: string;
+  /** Configured non-secret credential reference, never containing secret material. */
+  readonly secretRef?: string;
   /** Whether dispatch requires an explicit credential. */
   readonly requiresApiKey: boolean;
   /** Provider-neutral subscription family for strict OAuth account profiles. */
@@ -46,6 +48,25 @@ export interface ResolvedLLMProviderConfig {
   readonly accountSlotId?: string;
 }
 
+/** Non-secret live binding facts for one configured provider profile and native model. */
+export interface LiveProviderProfileAuthority {
+  /** Effective provider endpoint. */
+  readonly baseUrl: string | null;
+  /** Whether dispatch requires an explicit credential. */
+  readonly requiresApiKey: boolean;
+  /** Configured non-secret credential reference when present. */
+  readonly secretRef?: string;
+  /** Provider-neutral subscription family for strict OAuth account profiles. */
+  readonly subscriptionProviderId?: SubscriptionProviderId;
+  /** Exact provider-scoped account slot for strict OAuth account profiles. */
+  readonly accountSlotId?: string;
+}
+
+/** Result of checking live provider profile authority without resolving secret material. */
+export type LiveProviderProfileAuthorityResult =
+  | ({ readonly ok: true } & LiveProviderProfileAuthority)
+  | { readonly ok: false; readonly reason: 'provider_not_dispatchable' | 'model_not_configured' };
+
 /** Resolves live credentials for one Provider from an already admitted registry. */
 export type RegistryGatewayProviderResolver = (
   providerId: string,
@@ -53,6 +74,59 @@ export type RegistryGatewayProviderResolver = (
   context: ProviderCredentialUseContext | undefined,
   registry: ProviderRegistry
 ) => ResolvedLLMProviderConfig | Promise<ResolvedLLMProviderConfig>;
+
+function resolveProfileBindingFacts(
+  profile: ProviderProfile,
+  modelId?: string
+): LiveProviderProfileAuthority & { readonly isSubscriptionProfile: boolean } {
+  const subscriptionProviderId = resolveProviderSubscriptionFamily(profile);
+  const accountSlotId = profile.extensions?.openkit?.subscriptionAccount?.accountSlotId;
+  const isSubscriptionProfile =
+    profile.kind === 'oauth' &&
+    subscriptionProviderId !== null &&
+    accountSlotId !== undefined &&
+    profile.secretRef === undefined &&
+    profile.baseUrl === undefined;
+  const localBackend = profile.extensions?.openkit?.localBackend;
+  const liveBaseUrl =
+    localBackend && modelId ? probeLocalSupply(localBackend.backendId, modelId).baseUrl : null;
+
+  return {
+    baseUrl: liveBaseUrl ?? profile.baseUrl ?? null,
+    requiresApiKey: localBackend
+      ? false
+      : isSubscriptionProfile
+        ? false
+        : providerRequiresCredentials(profile),
+    ...(profile.secretRef ? { secretRef: profile.secretRef } : {}),
+    ...(isSubscriptionProfile ? { accountSlotId, subscriptionProviderId } : {}),
+    isSubscriptionProfile,
+  };
+}
+
+/**
+ * Checks whether a live provider profile still authorizes dispatch for one native model without decrypting credentials.
+ *
+ * @param profile Live provider profile from the current runtime registry.
+ * @param modelId Native model id requested on the profile.
+ * @returns Non-secret live binding facts when dispatchable and authorized, otherwise the closed refusal reason.
+ */
+export function resolveLiveProviderProfileAuthority(
+  profile: ProviderProfile,
+  modelId: string
+): LiveProviderProfileAuthorityResult {
+  if (!isProviderProfileDispatchable(profile)) {
+    return { ok: false, reason: 'provider_not_dispatchable' };
+  }
+  if (!profile.models.includes(modelId)) {
+    return { ok: false, reason: 'model_not_configured' };
+  }
+  const { isSubscriptionProfile: _isSubscriptionProfile, ...binding } = resolveProfileBindingFacts(
+    profile,
+    modelId
+  );
+  return { ok: true, ...binding };
+}
 
 /**
  * Converts a runtime provider profile into the secret-bearing config used by LLM clients.
@@ -70,46 +144,28 @@ export async function resolveProviderProfileToLLMConfig(
     throw new Error(`LLM provider is not dispatchable: ${profile.id}`);
   }
 
-  const subscriptionProviderId = resolveProviderSubscriptionFamily(profile);
-  const accountSlotId = profile.extensions?.openkit?.subscriptionAccount?.accountSlotId;
-  const isSubscriptionProfile =
-    profile.kind === 'oauth' &&
-    subscriptionProviderId !== null &&
-    accountSlotId !== undefined &&
-    profile.secretRef === undefined &&
-    profile.baseUrl === undefined;
+  const binding = resolveProfileBindingFacts(profile, modelId);
   const apiKey = await resolveProviderSecretRef(profile, credentialResolver);
-  const localBackend = profile.extensions?.openkit?.localBackend;
-  const liveBaseUrl =
-    localBackend && modelId ? probeLocalSupply(localBackend.backendId, modelId).baseUrl : null;
 
   return {
-    adapterId: isSubscriptionProfile ? subscriptionProviderId : readProviderAdapterId(profile),
+    adapterId: binding.isSubscriptionProfile
+      ? binding.subscriptionProviderId!
+      : readProviderAdapterId(profile),
     apiKey,
-    baseUrl: liveBaseUrl ?? profile.baseUrl ?? null,
+    baseUrl: binding.baseUrl,
     displayName: profile.displayName,
     gatewayCapabilities: gatewayCapabilitiesForProfile(profile),
     id: profile.id,
     models: [...profile.models],
     ...(profile.modelMetadata ? { modelMetadata: profile.modelMetadata } : {}),
     ...(profile.vendor ? { vendor: profile.vendor } : {}),
-    requiresApiKey: localBackend
-      ? false
-      : isSubscriptionProfile
-        ? false
-        : providerRequiresCredentials(profile),
-    ...(isSubscriptionProfile ? { accountSlotId, subscriptionProviderId } : {}),
+    ...(binding.secretRef ? { secretRef: binding.secretRef } : {}),
+    requiresApiKey: binding.requiresApiKey,
+    ...(binding.isSubscriptionProfile
+      ? {
+          accountSlotId: binding.accountSlotId!,
+          subscriptionProviderId: binding.subscriptionProviderId!,
+        }
+      : {}),
   };
-}
-
-/**
- * Reads the adapter identity declared by a runtime provider profile.
- *
- * @param profile Provider profile loaded from runtime config.
- * @returns Declared vendor id, or the configured instance id when no vendor is present.
- */
-function readProviderAdapterId(profile: ProviderProfile): string {
-  const vendor = (profile as { vendor?: unknown }).vendor;
-
-  return normalizeProviderId(typeof vendor === 'string' && vendor.trim() ? vendor : profile.id);
 }

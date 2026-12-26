@@ -5,6 +5,8 @@ import {
   type ActorRef,
   allocateEntityId,
   canonicalJsonText,
+  compareCodeUnits,
+  formatReferenceUri,
   type RetrievalTraceReference,
   RetrievalTraceReferenceSchema,
 } from '@openkit/protocol';
@@ -49,7 +51,7 @@ import {
   readNotebookPages,
 } from './notebook-pages.js';
 import { OKF_PROFILE_KEYS, stringFrontmatterField, stringListFrontmatterField } from './okf.js';
-import { readServerNotebookPages } from './server-knowledge-service.js';
+import { findServerNotebookPages } from './server-knowledge-service.js';
 import { mapKnowledgeError } from './workspace-knowledge-service.js';
 
 /*
@@ -307,7 +309,7 @@ const inOrder = <T extends string>(values: readonly T[]): T[] =>
 export async function receiveNotebookInfluence(
   scope: HistoryScope,
   turnId: string | undefined,
-  { metadata }: NotebookPages
+  { metadata }: { readonly metadata: { readonly externallyInfluenced?: unknown } }
 ): Promise<void> {
   if (!turnId || !contextIsExternallyInfluenced(metadata)) return;
   await recordTurn({ ...scope, caller: CORE_CALLER }, turnId, {
@@ -334,7 +336,8 @@ type Selection = Pick<KnowledgeRetrievalResponse, 'selected' | 'excluded' | 'nex
 async function selectPages(
   asker: KnowledgeAsker,
   given: RetrieveKnowledgeRequest,
-  pinned: NotebookPages
+  pinned: NotebookPages,
+  options?: { readonly recordInfluence?: boolean }
 ): Promise<Selection> {
   const { scope, actor, work, toModel } = asker;
   const { pageScopeId, revision } = pinned;
@@ -423,7 +426,8 @@ async function selectPages(
 
   await asker.assertCurrent();
   assertPagesUnchanged(await pinned.refresh(), known);
-  if (chosen.length > 0 && toModel) await receiveNotebookInfluence(scope, work?.turnId, pinned);
+  if (chosen.length > 0 && toModel && options?.recordInfluence !== false)
+    await receiveNotebookInfluence(scope, work?.turnId, pinned);
   const last = selected.at(-1);
   return {
     selected: chosen,
@@ -436,28 +440,115 @@ async function selectPages(
   };
 }
 
+/** One selected page paired with the notebook it came from, ready for model delivery. */
+export interface ModelSelectedPage {
+  readonly notebook: NotebookPages;
+  readonly pageId: string;
+  readonly item: Selection['selected'][number];
+}
+
+/** Combined selection across one or more notebooks for a model, recorded strictly after trimming. */
+export interface ModelSearchResult {
+  readonly selected: readonly ModelSelectedPage[];
+  readonly excluded: readonly Selection['excluded'][number][];
+  readonly more: boolean;
+}
+
 /**
- * Selects pages for the model of a run.
+ * Selects pages across one or more notebooks for the model of a run, sorts and trims to the
+ * requested limit, and only then records the kept pages for each notebook before returning them.
  *
  * A Workspace keeps a record of each selection for its work. For work of the server, the captured
  * observations of the Turn hold what its Tools returned.
  */
-export const searchForModel = (
+export async function searchForModel(
   asker: KnowledgeAsker,
-  request: RetrieveKnowledgeRequest,
-  notebook: NotebookPages
-): Promise<Selection> =>
-  isInWorkspace(asker)
-    ? retrieveKnowledge(asker, request, notebook)
-    : selectPages(asker, request, notebook);
+  given: RetrieveKnowledgeRequest,
+  notebooks: readonly NotebookPages[]
+): Promise<ModelSearchResult> {
+  const request = RetrieveKnowledgeRequestSchema.parse(given);
+  if (request.sourceScope === 'server') {
+    throw invalid('This operation searches the admitted notebooks. It has no other source.');
+  }
+  const perNotebook: Array<{
+    readonly notebook: NotebookPages;
+    readonly selection: Selection;
+  }> = [];
+  const mergedSelected: Array<{
+    readonly notebook: NotebookPages;
+    readonly pageId: string;
+    readonly item: Selection['selected'][number];
+  }> = [];
+  const mergedExcluded: Array<Selection['excluded'][number]> = [];
+  let more = false;
 
-/** Reads the notebook that a request in a Workspace names. */
+  for (const notebook of notebooks) {
+    const selection = await selectPages(asker, request, notebook, { recordInfluence: false });
+    perNotebook.push({ notebook, selection });
+    if (selection.nextCursor !== null) more = true;
+    for (const item of selection.selected) {
+      mergedSelected.push({
+        notebook,
+        pageId: formatReferenceUri({
+          scopeId: notebook.pageScopeId,
+          objectId: item.reference.objectId,
+        }),
+        item,
+      });
+    }
+    mergedExcluded.push(...selection.excluded);
+  }
+
+  mergedSelected.sort(
+    (left, right) =>
+      right.item.score - left.item.score || compareCodeUnits(left.pageId, right.pageId)
+  );
+  if (mergedSelected.length > request.limit) more = true;
+  const kept = mergedSelected.slice(0, request.limit);
+
+  const keptByScope = new Map<string, Selection['selected'][number][]>();
+  for (const entry of kept) {
+    const list = keptByScope.get(entry.notebook.pageScopeId) ?? [];
+    list.push(entry.item);
+    keptByScope.set(entry.notebook.pageScopeId, list);
+  }
+
+  for (const { notebook, selection } of perNotebook) {
+    const keptForNotebook = keptByScope.get(notebook.pageScopeId) ?? [];
+    if (keptForNotebook.length > 0 && asker.toModel) {
+      await receiveNotebookInfluence(asker.scope, asker.work?.turnId, notebook);
+    }
+    if (isInWorkspace(asker) && asker.work) {
+      const facts = {
+        ...selectionFacts(
+          asker,
+          {
+            ownerKind: notebook.ownerScope.kind,
+            pageScopeId: notebook.pageScopeId,
+            revision: notebook.revision,
+          },
+          request
+        ),
+        excluded: selection.excluded,
+      };
+      await keepTrace(asker.scope, {
+        ...facts,
+        traceId: allocateEntityId('krt'),
+        selected: keptForNotebook.map(({ score: _score, ...page }) => page),
+      });
+    }
+  }
+
+  return { selected: kept, excluded: mergedExcluded, more };
+}
+
+/** Reads the notebook that a request in a Workspace names, or null for an unused Server notebook. */
 async function requestedNotebook(
   { scope, work }: WorkspaceKnowledgeAsker,
   { sourceScope }: RetrieveKnowledgeRequest
-): Promise<NotebookPages> {
+): Promise<NotebookPages | null> {
   return sourceScope === 'server'
-    ? readServerNotebookPages(scope)
+    ? findServerNotebookPages(scope)
     : readNotebookPages(scope, work?.threadId ?? null);
 }
 
@@ -481,7 +572,7 @@ export async function keepTrace(
 }
 
 /** What every record of selected pages tells: who asked, for which work, and what of which notebook. */
-export function selectionFacts(
+export function selectionFacts<Scope extends string | null>(
   {
     scope,
     actor,
@@ -491,7 +582,7 @@ export function selectionFacts(
   }: Pick<WorkspaceKnowledgeAsker, 'scope' | 'actor' | 'caller' | 'serverId' | 'work'>,
   notebook: {
     readonly ownerKind: NotebookPages['ownerScope']['kind'];
-    readonly pageScopeId: string;
+    readonly pageScopeId: Scope;
     readonly revision: string | null;
   },
   request: z.output<typeof RetrieveKnowledgeRequestSchema>
@@ -506,9 +597,13 @@ export function selectionFacts(
   const retrievalParameters = {
     limit: request.limit,
     states: inOrder(request.states),
-    pinnedReferences: inOrder(request.pinnedReferences.map(({ objectId }) => objectId)).map(
-      (objectId) => ({ scopeId: pageScopeId, objectId })
-    ),
+    pinnedReferences:
+      pageScopeId === null
+        ? []
+        : inOrder(request.pinnedReferences.map(({ objectId }) => objectId)).map((objectId) => ({
+            scopeId: pageScopeId,
+            objectId,
+          })),
     sourceScope: ownerKind,
     ...(request.types ? { types: inOrder(request.types) } : {}),
     ...(request.appliesTo ? { appliesTo: inOrder(request.appliesTo) } : {}),
@@ -546,6 +641,31 @@ export async function retrieveKnowledge(
   if (notebook && request.sourceScope === 'server')
     throw invalid('This operation searches one notebook. It has no other source.');
   const pinned = notebook ?? (await requestedNotebook(asker, request));
+  if (pinned === null) {
+    // Server Knowledge has never been written to: answer empty without creating files, a database,
+    // or a retrieval trace naming a non-existent notebook.
+    if (request.cursor !== undefined) throw invalid('Invalid retrieval cursor.');
+    if (request.pinnedReferences.length > 0)
+      throw invalid('A pinned page is outside this notebook.');
+    const facts = {
+      ...selectionFacts(
+        asker,
+        {
+          ownerKind: 'server',
+          pageScopeId: null,
+          revision: null,
+        },
+        request
+      ),
+      excluded: [],
+    };
+    return KnowledgeRetrievalResponseSchema.parse({
+      ...facts,
+      workspaceId,
+      selected: [],
+      nextCursor: null,
+    });
+  }
   const { selected, excluded, nextCursor } = await selectPages(asker, request, pinned);
   const facts = {
     ...selectionFacts(

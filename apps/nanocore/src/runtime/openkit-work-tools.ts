@@ -18,6 +18,7 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
+import { createWorkPeerTools } from './openkit-work-peers.js';
 import { createWorkSourceTools } from './openkit-work-sources.js';
 import {
   OPENKIT_WORK_CATALOG_DIGEST,
@@ -268,12 +269,15 @@ export function createOpenkitWorkTools(
     return { run };
   };
 
+  const peers = createWorkPeerTools(services);
   const sources = createWorkSourceTools(services);
   const SOURCE_TOOLS = new Set(['work_source_read', 'work_source_search', 'work_source_view']);
 
   /** The Tools that work today. The others are not offered, so no agent plans with them. */
   const tools: ReadonlyMap<string, Tool> = new Map([
     ['work_input_request', ask],
+    ['work_peer_list', peers.list],
+    ['work_peer_read', peers.read],
     ['work_artifact_submit', submit],
     ['work_source_read', sources.read],
     ['work_source_search', sources.search],
@@ -346,14 +350,21 @@ export function createOpenkitWorkTools(
 }
 
 /** What the agent gets for a request that waits for a person, or waited for one. */
-export const pendingResult = (kind: 'approval' | 'user-input', requestId: string): ToolResult => ({
+export const pendingResult = (
+  kind: 'approval' | 'user-input',
+  requestId: string,
+  endsWithTurn = false
+): ToolResult => ({
   status: kind === 'approval' ? 'pending-approval' : 'pending-input',
   requestId,
-  nextStep: LATER_TURN,
+  nextStep: endsWithTurn ? THIS_TURN : LATER_TURN,
 });
 
 const LATER_TURN =
   'The outcome arrives as input of a later Turn. Continue with other work or finish this Turn. Do not wait, and do not call again to get it.';
+
+const THIS_TURN =
+  'This request ends when this Turn ends. If a person approves it before then, OpenKit runs the call itself, and the result arrives as input of a later Turn. Continue with other work of this Turn. Do not wait for the decision, and do not call again. When no other work is left, finish this Turn; a later Turn can ask again.';
 
 const outputRoots = ({ workspace }: AgentEnvironmentPackage) =>
   workspace.outputs

@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -9,6 +9,7 @@ import {
   ok,
   type Person,
   startCore,
+  walkLiveTree,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -136,10 +137,10 @@ function inventoryOf(text: string): InventoryEntry[] {
 }
 
 interface InjectionLine {
-  readonly planId?: string;
-  readonly status?: string;
-  readonly receiptId?: string;
-  readonly revocationStatus?: string;
+  readonly planId?: string | undefined;
+  readonly status?: string | undefined;
+  readonly receiptId?: string | undefined;
+  readonly revocationStatus?: string | undefined;
 }
 
 function field(entry: object, key: string): string | undefined {
@@ -172,9 +173,9 @@ async function injectionExport(
   let plans: string | undefined;
   let receipts: string | undefined;
   let manifest: string | undefined;
-  for (const entry of await readdir(core.dataRoot, { recursive: true, withFileTypes: true })) {
-    const path = join(entry.parentPath, entry.name);
-    if (!entry.isFile() || !path.includes(exportId)) continue;
+  for (const entry of await walkLiveTree(core.dataRoot)) {
+    const { path } = entry;
+    if (entry.kind !== 'file' || !path.includes(exportId)) continue;
     if (entry.name === 'openkit-workspace-export.json') manifest = await readFile(path, 'utf8');
     if (path.endsWith(INJECTION_FILES[0])) plans = await readFile(path, 'utf8');
     if (path.endsWith(INJECTION_FILES[1])) receipts = await readFile(path, 'utf8');
@@ -299,7 +300,7 @@ describe('who can see which secrets were planned', () => {
     const task = await startTask(core, workspaceId, owner);
     await expect.poll(() => host.unprovedSecretFiles, PATIENCE).toBe(1);
     const [plan] = await listed(core, PLAN);
-    ok(await withdrawSecret(core, seed, secret, 'vault.grant-revoke'));
+    ok(await withdrawSecret(core, seed, secret, 'vault.secret-emergency-revoke'));
     expect((await endOfTask(core, host, task, owner)).status).toBe('interrupted');
     expect(await listed(core, RECEIPT)).toEqual([]);
     const exported = ok(

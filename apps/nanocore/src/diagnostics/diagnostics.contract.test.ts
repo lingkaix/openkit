@@ -226,20 +226,20 @@ describe('Diagnostics contract (legacy:docs/specs/20260704-nanocore_bootstrap_re
       // Before storing the Vault key, both configured routes report their exact unavailable reasons.
       const beforeApp = ok(await core.call('diagnostics.app', {}, administrator.session));
       expect(beforeApp.boot.subsystems.llmGateway.state).toBe('degraded');
-      expect(beforeApp.gateway.models.find((m) => m.id === 'vault-smart')?.routes[0]).toMatchObject(
-        {
-          providerProfileId: 'vault-api',
-          available: false,
-          unavailableReason: 'provider_api_key_missing',
-        }
-      );
-      expect(beforeApp.gateway.models.find((m) => m.id === 'codex-smart')?.routes[0]).toMatchObject(
-        {
-          providerProfileId: 'codex-sub',
-          available: false,
-          unavailableReason: 'subscription_account_absent',
-        }
-      );
+      expect(
+        beforeApp.gateway.models.find((m: { id: string }) => m.id === 'vault-smart')?.routes[0]
+      ).toMatchObject({
+        providerProfileId: 'vault-api',
+        available: false,
+        unavailableReason: 'provider_api_key_missing',
+      });
+      expect(
+        beforeApp.gateway.models.find((m: { id: string }) => m.id === 'codex-smart')?.routes[0]
+      ).toMatchObject({
+        providerProfileId: 'codex-sub',
+        available: false,
+        unavailableReason: 'subscription_account_absent',
+      });
 
       // Store the server Vault API key through the public operation; diagnostics must reflect live supply immediately.
       const operator = await openOperator(core, administrator);
@@ -253,21 +253,25 @@ describe('Diagnostics contract (legacy:docs/specs/20260704-nanocore_bootstrap_re
       );
 
       const afterApp = ok(await core.call('diagnostics.app', {}, administrator.session));
-      expect(afterApp.gateway.models.find((m) => m.id === 'vault-smart')?.routes[0]).toMatchObject({
+      expect(
+        afterApp.gateway.models.find((m: { id: string }) => m.id === 'vault-smart')?.routes[0]
+      ).toMatchObject({
         providerProfileId: 'vault-api',
         available: true,
       });
-      expect(afterApp.gateway.models.find((m) => m.id === 'codex-smart')?.routes[0]).toMatchObject({
+      expect(
+        afterApp.gateway.models.find((m: { id: string }) => m.id === 'codex-smart')?.routes[0]
+      ).toMatchObject({
         providerProfileId: 'codex-sub',
         available: false,
         unavailableReason: 'subscription_account_absent',
       });
 
       const setupDiag = ok(await core.call('diagnostics.setup', {}, administrator.session));
-      expect(setupDiag.providers.map((p) => p.id)).toEqual(
+      expect(setupDiag.providers.map((p: { id: string }) => p.id)).toEqual(
         expect.arrayContaining(['codex-sub', 'vault-api'])
       );
-      const defaultAgent = setupDiag.agents.find((a) => a.id === 'default');
+      const defaultAgent = setupDiag.agents.find((a: { id: string }) => a.id === 'default');
       expect(defaultAgent).toBeDefined();
       expect(defaultAgent?.readiness.status).toBe('ready');
     } finally {

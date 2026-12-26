@@ -53,6 +53,7 @@ function rowAge(row: NeedsYouRow, now?: number) {
       </time>
     );
   }
+  if (!row.createdAt) return null;
   return <TimelineTime iso={row.createdAt} now={now} />;
 }
 

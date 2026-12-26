@@ -33,8 +33,8 @@ import { workspaceTarget } from './workspace-target.js';
 
 /*
  * #1114 storage-owner contract: unknown-Thread sync records fail closed across every sync list,
- * review decision, and attention source, and private-Thread recovery, quarantine, and
- * backend-handle records stay hidden from unauthorized Workspace members.
+ * review decision, and attention source, and private-Thread recovery and quarantine records stay
+ * hidden from unauthorized Workspace members.
  */
 
 describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 + S-2 + N1-A1)', () => {
@@ -225,7 +225,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     }
   }, 120_000);
 
-  it('hides private Thread and unknown-Thread recovery, quarantine, and backend-handle records and refuses recovery decisions with not_found (N1-A1)', async () => {
+  it('hides private Thread and unknown-Thread recovery and quarantine records and refuses recovery decisions with not_found (N1-A1)', async () => {
     const { core } = await openWorkers(seed);
     const { workspaceId, owner, member, administrator } = seed.team;
     const now = new Date().toISOString();
@@ -259,7 +259,6 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     const privateMatId = 'wmr_private_rec_01';
     const privateSnapId = 'wis_private_rec_01';
     const privateChangeSetId = 'wcs_private_rec_01';
-    const backendHandleId = 'bwh_private_rec_01';
     const quarantineId = 'wqr_orphan_unknown_01';
 
     const wsDb = openWorkspaceDbBesideCore(core.dataRoot, workspaceId);
@@ -389,35 +388,6 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
           now,
           now
         );
-      wsDb.sqlite
-        .prepare(
-          `INSERT INTO backend_workspace_handles (
-             backend_workspace_handle_id, workspace_id, materialization_record_id,
-             backend_kind, package_snapshot_id, worker_session_id, payload_json,
-             created_at, updated_at, schema_version
-           ) VALUES (?, ?, ?, 'openshell', 'pkg_private_01', 'sbx_private_01', ?, ?, ?, 1)`
-        )
-        .run(
-          backendHandleId,
-          workspaceId,
-          privateMatId,
-          JSON.stringify({
-            id: backendHandleId,
-            workspaceId,
-            materializationRecordId: privateMatId,
-            backendKind: 'openshell',
-            packageSnapshotId: 'pkg_private_01',
-            workerSessionId: 'sbx_private_01',
-            transportRefs: [],
-            cleanupStatus: 'retained',
-            retention: 'retain-for-debug',
-            createdAt: now,
-            updatedAt: now,
-          }),
-          now,
-          now
-        );
-
       // 4. Orphan quarantine record with no determinable Thread (must fail closed for everyone).
       wsDb.sqlite
         .prepare(
@@ -450,7 +420,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     }
 
     // Member who cannot read owner's private Thread sees zero reconciliations, zero attention rows,
-    // zero backend handles, zero quarantines, and gets 404 not_found on sync.recovery-decide.
+    // zero quarantines, and gets 404 not_found on sync.recovery-decide.
     expect(
       ok(await core.call('sync.reconciliation-list', { workspaceId }, member.session)).items
     ).toEqual([]);
@@ -460,9 +430,6 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
         (row: { source?: { type?: string } }) => row.source?.type === 'workspace_recovery'
       )
     ).toBe(false);
-    expect(
-      ok(await core.call('sync.backend-handle-list', { workspaceId }, member.session)).items
-    ).toEqual([]);
     expect(
       ok(await core.call('sync.quarantine-list', { workspaceId }, member.session)).items
     ).toEqual([]);
@@ -516,12 +483,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     );
     expect(ownerOrphanDecide.status).toBe(404);
 
-    // Administrator sees the private Thread's backend handle and reconciliation (and NOT the orphan).
-    expect(
-      ok(
-        await core.call('sync.backend-handle-list', { workspaceId }, administrator.session)
-      ).items.map((h: { id: string }) => h.id)
-    ).toEqual([backendHandleId]);
+    // Administrator sees the private Thread's reconciliation (and NOT the orphan).
     expect(
       ok(
         await core.call('sync.reconciliation-list', { workspaceId }, administrator.session)
@@ -2208,7 +2170,9 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     const { items } = ok(
       await core.call('worker-environment.list', { workspaceId }, administrator.session)
     );
-    const [{ storageRef, revision }] = items as { storageRef: string; revision: number }[];
+    const first = (items as { storageRef: string; revision: number }[])[0];
+    expect(first).toBeDefined();
+    const { storageRef, revision } = first!;
     const choice = {
       workerStorageChoice: {
         kind: 'selected' as const,

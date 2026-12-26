@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { type Transferable, Worker } from 'node:worker_threads';
 import type { AgentEnvironmentPackage, KnowledgeMount } from '@openkit/config-schema';
+import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import type {
   ConfigDeleteInput,
   ConfigDeleteResult,
@@ -24,6 +25,7 @@ import type {
   KnowledgePackageContent,
   RemintedKnowledgePackage,
 } from '../knowledge/knowledge-package-remint.js';
+import type { attributeNotebookPages, NotebookPageEdits } from '../knowledge/notebook-edit.js';
 import type {
   NotebookChange,
   NotebookComparison,
@@ -35,13 +37,19 @@ import {
   type SubscriptionAccountAnswer,
   type SubscriptionAccountStep,
 } from '../llm/provider-subscription-account-steps.js';
+import type { FileBackedEntry } from '../runtime/history-records.js';
 import type {
   ReadTranscriptInput,
   ReadTranscriptResult,
 } from '../runtime/worker-transcript-reading.js';
 import type {} from '../storage-operations/workspace.js';
 import { changesVault, type VaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
-import type { SealDataRootBackupInput, VerifiedDataRootBackup } from './data-root-backup.js';
+import type { ContentOwner } from './content-body.js';
+import type {
+  DataRootBackupPostureSummary,
+  SealDataRootBackupInput,
+  VerifiedDataRootBackup,
+} from './data-root-backup.js';
 import type { CaptureDataRootInput, CapturedDataRoot } from './data-root-capture.js';
 import type {
   FileWorkerBackupDownloadChunkResult,
@@ -53,6 +61,7 @@ import type {
   FileWorkerKeepAsFoundInput,
   FileWorkerKeptWorkspace,
   FileWorkerKnowledgeSearchMatch,
+  FileWorkerMatchedHistoryItem,
   FileWorkerNotebookListPage,
   FileWorkerNotebookPageOrigin,
   FileWorkerNotebookRefusal,
@@ -65,6 +74,7 @@ import type {
   FileWorkerSealClosureInput,
   FileWorkerStageWorkspaceRestoreResult,
   FileWorkerStoredNotebook,
+  FileWorkerSuppressionImpact,
   FileWorkerSwapWorkspaceRestoreResult,
   FileWorkerSyncWorkspaceConfigNameResult,
   FileWorkerVerifyPlacedRestoreResult,
@@ -87,7 +97,10 @@ import type {
   ServerWorkspaceBackupPurpose,
   ServerWorkspaceBackupRequestBinding,
 } from './workspace-backup-bundle.js';
-import type { listWorkspaceBackups } from './workspace-backup-shelf.js';
+import type {
+  listWorkspaceBackups,
+  WorkspaceBackupPostureSummary,
+} from './workspace-backup-shelf.js';
 
 /** Typed error raised by the shared off-Main file worker. */
 export class FileWorkerError extends Error {
@@ -116,8 +129,10 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-origins' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'parse-scope-schema' }>, 'id'>
+  | ({ readonly kind: 'attribute-notebook-pages' } & NotebookPageEdits)
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-notebook-candidate' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-memory-candidate' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'compute-suppression-impact' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'remint-knowledge-package' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-list' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-read' }>, 'id'>
@@ -182,12 +197,23 @@ type FileWorkerCallRequest =
   | ({ readonly kind: 'remove-deleted-workspace' } & FileWorkerDeletedWorkspace)
   | { readonly kind: 'read-worker-transcript'; readonly transcript: ReadTranscriptInput }
   | {
+      readonly kind: 'inspect-data-root-backup-posture';
+      readonly dataRoot: string;
+      readonly deploymentId: string;
+    }
+  | {
+      readonly kind: 'inspect-workspace-backup-posture';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+    }
+  | {
       readonly kind: 'remove-secrets-of-workspaces';
       readonly dataRoot: string;
       readonly workspaceIds: readonly string[];
     }
   | { readonly kind: 'vault'; readonly step: VaultStep }
-  | { readonly kind: 'subscription-account'; readonly step: SubscriptionAccountStep };
+  | { readonly kind: 'subscription-account'; readonly step: SubscriptionAccountStep }
+  | Omit<Extract<FileWorkerRequest, { kind: 'match-history-items' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
@@ -574,7 +600,7 @@ export function fileWorkerEnsureWorkspaceKnowledgeConfig(
   input: {
     readonly workspaceRoot: string;
     readonly workspaceId: string;
-    readonly workspaceName: string | null;
+    readonly preferredKnowledgeBaseId?: string | undefined;
   },
   signal?: AbortSignal
 ): Promise<{ readonly knowledgeBaseId: string }> {
@@ -583,7 +609,9 @@ export function fileWorkerEnsureWorkspaceKnowledgeConfig(
       kind: 'ensure-workspace-kb-config',
       workspaceRoot: input.workspaceRoot,
       workspaceId: input.workspaceId,
-      workspaceName: input.workspaceName,
+      ...(input.preferredKnowledgeBaseId !== undefined
+        ? { preferredKnowledgeBaseId: input.preferredKnowledgeBaseId }
+        : {}),
     },
     signal
   );
@@ -682,7 +710,9 @@ export function fileWorkerReadNotebookPages(
     readonly repoPath: string;
     readonly revision: string;
     readonly ownerKind: 'workspace' | 'user' | 'server';
+    readonly ownerScope?: KnowledgeOwnerScope | undefined;
     readonly scopeSchemaText: string;
+    readonly paths?: readonly string[] | undefined;
   },
   signal?: AbortSignal
 ): Promise<FileWorkerStoredNotebook> {
@@ -692,7 +722,9 @@ export function fileWorkerReadNotebookPages(
       repoPath: input.repoPath,
       revision: input.revision,
       ownerKind: input.ownerKind,
+      ...(input.ownerScope ? { ownerScope: input.ownerScope } : {}),
       scopeSchemaText: input.scopeSchemaText,
+      ...(input.paths ? { paths: input.paths } : {}),
     },
     signal
   );
@@ -707,6 +739,13 @@ export function fileWorkerParseScopeSchema(
     { kind: 'parse-scope-schema', scopeSchemaText },
     signal
   );
+}
+
+/** Stamps only the submitted pages and returns their exact bytes and citations. */
+export function fileWorkerAttributeNotebookPages(
+  input: NotebookPageEdits
+): ReturnType<typeof attributeNotebookPages> {
+  return sharedFileWorker.call({ kind: 'attribute-notebook-pages', ...input });
 }
 
 export function fileWorkerValidateNotebookCandidate(
@@ -728,6 +767,17 @@ export function fileWorkerValidateMemoryCandidate(
   signal?: AbortSignal
 ): Promise<FileWorkerNotebookValidation | FileWorkerNotebookRefusal> {
   return sharedFileWorker.call({ kind: 'validate-memory-candidate', ...input }, signal);
+}
+
+/** Parses notebook pages off-Main to compute citing pages, navigation changes, and confirmation digest. */
+export function fileWorkerComputeSuppressionImpact(
+  input: Omit<Extract<FileWorkerRequest, { kind: 'compute-suppression-impact' }>, 'id' | 'kind'>,
+  signal?: AbortSignal
+): Promise<FileWorkerSuppressionImpact> {
+  return sharedFileWorker.call<FileWorkerSuppressionImpact>(
+    { kind: 'compute-suppression-impact', ...input },
+    signal
+  );
 }
 
 /** Makes the content of a package the content of another Workspace. It writes nothing. */
@@ -1145,7 +1195,7 @@ export function fileWorkerStageWorkspaceRestoreTree(
     readonly previousGeneration: number;
     readonly nextGeneration: number;
     readonly ownerUserId: string;
-    readonly peopleReadable: boolean;
+    readonly failedChecks: readonly string[];
     readonly restoredBy: { readonly userId: string; readonly requestId: string };
     readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
     readonly maxAllowedBytes?: number | undefined;
@@ -1339,6 +1389,7 @@ export function fileWorkerListAepSnapshots(
     readonly workspaceId: string;
     readonly databasePath: string;
     readonly threadIds?: readonly string[] | undefined;
+    readonly turnId?: string | undefined;
   },
   signal?: AbortSignal
 ): Promise<SerializedAepSnapshotRecord[]> {
@@ -1437,13 +1488,30 @@ export function fileWorkerReadWorkerTranscript(
 /** Runs one step on the files of the Vault. The secrets of the step move to the worker. */
 export function fileWorkerVault(
   step: VaultStep,
-  secrets: readonly Uint8Array<ArrayBuffer>[] = []
+  secrets: readonly Uint8Array<ArrayBuffer>[] = [],
+  signal?: AbortSignal
 ): Promise<VaultStepAnswer> {
   return sharedFileWorker.call(
     { kind: 'vault', step },
-    undefined,
+    signal,
     secrets.map(({ buffer }) => buffer)
   );
+}
+
+/** Observes deployment data-root backup posture off-Main. */
+export function fileWorkerInspectDataRootBackupPosture(
+  input: { readonly dataRoot: string; readonly deploymentId: string },
+  signal?: AbortSignal
+): Promise<DataRootBackupPostureSummary> {
+  return sharedFileWorker.call({ kind: 'inspect-data-root-backup-posture', ...input }, signal);
+}
+
+/** Observes one Workspace's backup posture off-Main. */
+export function fileWorkerInspectWorkspaceBackupPosture(
+  input: { readonly dataRoot: string; readonly workspaceId: string },
+  signal?: AbortSignal
+): Promise<WorkspaceBackupPostureSummary> {
+  return sharedFileWorker.call({ kind: 'inspect-workspace-backup-posture', ...input }, signal);
 }
 
 /** Runs one step on the files of the subscription accounts. */
@@ -1451,4 +1519,21 @@ export function fileWorkerSubscriptionAccount(
   step: SubscriptionAccountStep
 ): Promise<SubscriptionAccountAnswer> {
   return sharedFileWorker.call({ kind: 'subscription-account', step });
+}
+
+/** Reads, verifies, matches, and projects file-backed history Items off the main loop. */
+export function fileWorkerMatchHistoryItems(
+  input: {
+    readonly dataRoot: string;
+    readonly owner: ContentOwner;
+    readonly query: string;
+    readonly entries: readonly FileBackedEntry[];
+    readonly projection: 'excerpt' | 'tool';
+    readonly excludeTurnId?: string | undefined;
+    readonly maxTextBytes?: number | undefined;
+    readonly limit?: number | undefined;
+  },
+  signal?: AbortSignal
+): Promise<{ readonly matches: readonly FileWorkerMatchedHistoryItem[] }> {
+  return sharedFileWorker.call({ kind: 'match-history-items', ...input }, signal);
 }

@@ -40,6 +40,38 @@ export const WorkspacePermissionDecisionSchema = z
   })
   .strict();
 
+/** How a Policy statement that a decision named compares with the admitted Policy of this moment. */
+export const PermissionDecisionRuleSchema = z
+  .object({
+    statementId: z.string().min(1),
+    /**
+     * `decided` gave the result and may also have spent a use, `consumed` only spent one, and `matched` applied while
+     * something else gave the result.
+     */
+    role: z.enum(['decided', 'consumed', 'matched']),
+    /**
+     * `not_comparable` means that the decision recorded only the name of the statement, and `unknown`
+     * that the present Policy could not be read now.
+     */
+    state: z.enum(['same', 'changed', 'gone', 'not_comparable', 'unknown']),
+  })
+  .strict();
+
+/** One Workspace permission decision as its list gives it, compared with the present Policy for a Server administrator only. */
+export const ReadWorkspacePermissionDecisionResponseSchema = z
+  .object({
+    workspaceId: WorkspaceIdSchema,
+    permissionDecision: WorkspacePermissionDecisionSchema,
+    /**
+     * Each Policy statement that the decision names, the deciding one first. Empty when no statement
+     * took part, null when the record cannot tell which ones did, for example because the rule of a
+     * gate is in the earlier decision of that gate, and absent for a reader who may not administer
+     * Policy.
+     */
+    rules: z.array(PermissionDecisionRuleSchema).nullable().optional(),
+  })
+  .strict();
+
 /** Redacted server permission decision exposed through the App API. */
 export const ServerPermissionDecisionSchema = z
   .object({
@@ -104,6 +136,12 @@ export const ListWorkspacePermissionDecisionsResponseSchema = z
   })
   .strict();
 
+/** How a Policy statement that a decision named compares with the admitted Policy of this moment. */
+export type PermissionDecisionRule = z.infer<typeof PermissionDecisionRuleSchema>;
+/** One Workspace permission decision as its list gives it, compared with the present Policy for a Server administrator only. */
+export type ReadWorkspacePermissionDecisionResponse = z.infer<
+  typeof ReadWorkspacePermissionDecisionResponseSchema
+>;
 /** Redacted workspace permission decision. */
 export type WorkspacePermissionDecision = z.infer<typeof WorkspacePermissionDecisionSchema>;
 /** Redacted server permission decision. */

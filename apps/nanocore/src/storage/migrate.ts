@@ -28,16 +28,18 @@ import { makeVaultHistoryInert } from './vault-portable.js';
 export type StorageMigrationScope = 'core' | 'user' | 'workspace' | 'app';
 
 /** Server files with independent service or extension journals. */
-export type SplitStorageOwner = Exclude<StorageOwner, 'control-kernel'> | 'discord';
+export type SplitStorageOwner = Exclude<StorageOwner, 'control-kernel'>;
 
 /** The deployed journal and Data Root directory use the same flat owner path. */
 export const SPLIT_STORAGE_JOURNALS = {
-  'server-work': 'services/server-work',
-  communication: 'services/communication',
-  'security-trigger': 'services/security-trigger',
+  'server-knowledge': 'services/server-knowledge',
   nanohost: 'extensions/nanohost',
-  'openai-agents': 'extensions/openai-agents',
-  discord: 'extensions/discord',
+} as const satisfies Record<SplitStorageOwner, string>;
+
+/** Relative path under `dataRoot` for each split Server owner's SQLite database. */
+export const SPLIT_STORAGE_DB_PATHS = {
+  'server-knowledge': 'server/knowledge/knowledge.sqlite',
+  nanohost: 'server/extensions/nanohost/state.sqlite',
 } as const satisfies Record<SplitStorageOwner, string>;
 
 type NativeMigrationScope =
@@ -161,6 +163,43 @@ export function applyAppMigrations(
   applyNativeScopeMigrations(sqlite, 'app', migrationsFolder);
 }
 
+/** Plain message shown when a backup's migration ledger belongs to an earlier or unknown version. */
+export const DIFFERENT_VERSION_BACKUP_MESSAGE =
+  'This backup was made by a different version of OpenKit and this version cannot restore it.';
+
+/** Plain message shown when a backup's migration ledger is known to come from a newer version. */
+export const NEWER_VERSION_BACKUP_MESSAGE =
+  'This backup was made by a newer version of OpenKit and this version cannot restore it.';
+
+const mismatchKinds = new WeakMap<Error, JournalPrefixMismatch>();
+
+function tagMismatch<T extends Error>(error: T, kind: JournalPrefixMismatch): T {
+  mismatchKinds.set(error, kind);
+  return error;
+}
+
+/**
+ * Returns the plain version-mismatch refusal when an error proves the backup belongs to another
+ * OpenKit version (`newer-version`, `predecessor`, `unsupported-baseline`, or `unknown-migration`),
+ * and `null` for local damage or altered-schema/migration defects so those keep their exact reason.
+ */
+export function backupVersionMismatchMessage(error: unknown): string | null {
+  const kind = error instanceof Error ? mismatchKinds.get(error) : undefined;
+  if (kind === 'newer-version') return NEWER_VERSION_BACKUP_MESSAGE;
+  if (kind === 'predecessor' || kind === 'unsupported-baseline' || kind === 'unknown-migration') {
+    return DIFFERENT_VERSION_BACKUP_MESSAGE;
+  }
+  return null;
+}
+
+/**
+ * Whether an error from checking a backup database means its migration ledger belongs to another
+ * OpenKit version rather than local file damage or an altered schema/migration.
+ */
+export function isDifferentVersionBackupError(error: unknown): boolean {
+  return backupVersionMismatchMessage(error) !== null;
+}
+
 /**
  * Refuses unsupported retained journal identities before migration or ordinary scope use.
  *
@@ -180,13 +219,18 @@ export function assertSupportedNativeLedger(
   migrationsFolder?: string
 ): void {
   const shipped = migrationsFolder === undefined ? readShippedNativeLedgerMetadata(scope) : null;
+  const journalEntries = shipped ? shipped.journal.entries : readJournal(migrationsFolder!).entries;
   const supported = shipped
     ? shipped.supported
-    : new Set(readJournal(migrationsFolder!).entries.map((entry) => entry.when));
+    : new Set(journalEntries.map((entry) => entry.when));
+  const latestShippedWhen = journalEntries.at(-1)?.when ?? Number.NEGATIVE_INFINITY;
   if (hasSqliteTable(sqlite, 'schema_migrations')) {
-    throw new BootConfigError(
-      'migration_failed',
-      `Predecessor ${scope} migration ledger requires offline handling.`
+    throw tagMismatch(
+      new BootConfigError(
+        'migration_predecessor_ledger',
+        `Predecessor ${scope} migration ledger requires offline handling.`
+      ),
+      'predecessor'
     );
   }
   if (!hasSqliteTable(sqlite, NATIVE_LEDGER_TABLE)) return;
@@ -198,10 +242,18 @@ export function assertSupportedNativeLedger(
   }>;
   for (const row of rows) {
     retainedRows += 1;
-    if (!supported.has(Number(row.created_at))) {
-      throw new BootConfigError(
-        `migration_unsupported_${scope}`,
-        `Unsupported ${scope} native Drizzle ledger identity.`
+    const createdAt = Number(row.created_at);
+    if (!supported.has(createdAt)) {
+      const kind: JournalPrefixMismatch =
+        Number.isFinite(createdAt) && createdAt > latestShippedWhen
+          ? 'newer-version'
+          : 'unknown-migration';
+      throw tagMismatch(
+        new BootConfigError(
+          `migration_unsupported_${scope}`,
+          `Unsupported ${scope} native Drizzle ledger identity.`
+        ),
+        kind
       );
     }
   }
@@ -255,9 +307,12 @@ export function assertNativeBaseline(
         .all(baselineWhen) as { hash: string }[])
     : [];
   if (rows.length !== 1 || rows[0]?.hash !== hash)
-    throw new BootConfigError(
-      `migration_unsupported_${scope}`,
-      `Unsupported ${scope} baseline. A fresh v0.2.0 installation is required.`
+    throw tagMismatch(
+      new BootConfigError(
+        `migration_unsupported_${scope}`,
+        `Unsupported ${scope} baseline. A fresh v0.2.0 installation is required.`
+      ),
+      'unsupported-baseline'
     );
   return shipped ? shipped.baselineTables : parseBaselineTableNames(baselineMigration?.sql);
 }
@@ -358,49 +413,76 @@ function inspectNativeJournalPrefix(
 function coreMismatchError(kind: JournalPrefixMismatch): BootConfigError {
   switch (kind) {
     case 'predecessor':
-      return new BootConfigError(
-        'migration_failed',
-        'Predecessor core migration ledger requires offline handling.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_predecessor_ledger',
+          'Predecessor core migration ledger requires offline handling.'
+        ),
+        kind
       );
     case 'missing-ledger':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Unsupported Core database: missing native migration ledger. A fresh v0.2.0 installation is required.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Unsupported Core database: missing native migration ledger. A fresh v0.2.0 installation is required.'
+        ),
+        kind
       );
     case 'unsupported-baseline':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Unsupported Core baseline. A fresh v0.2.0 installation is required.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Unsupported Core baseline. A fresh v0.2.0 installation is required.'
+        ),
+        kind
       );
     case 'newer-version':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Core database was created by a newer version of OpenKit (or contains a migration beyond this release) and cannot be opened by this release.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Core database was created by a newer version of OpenKit (or contains a migration beyond this release) and cannot be opened by this release.'
+        ),
+        kind
       );
     case 'unknown-migration':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Core database contains an unknown migration that is not part of this release.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Core database contains an unknown migration that is not part of this release.'
+        ),
+        kind
       );
     case 'changed-migration':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Core database contains a modified migration whose digest does not match this release.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Core database contains a modified migration whose digest does not match this release.'
+        ),
+        kind
       );
     case 'migration-gap':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Core database migration ledger has a gap in the shipped migration order.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Core database migration ledger has a gap in the shipped migration order.'
+        ),
+        kind
       );
     case 'duplicate-migration':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Core database migration ledger contains a duplicate migration entry.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Core database migration ledger contains a duplicate migration entry.'
+        ),
+        kind
       );
     case 'schema-mismatch':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Core database schema does not match the migrations recorded in its ledger.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Core database schema does not match the migrations recorded in its ledger.'
+        ),
+        kind
       );
   }
 }
@@ -463,13 +545,21 @@ export function assertCurrentCoreSchema(
   }
 }
 
+/** Returns whether one scoped database still has unapplied entries in its shipped native journal. */
+export function hasPendingScopedMigrations(
+  sqlite: SetupDb['sqlite'],
+  scope: StorageMigrationScope,
+  migrationsFolder = findMigrationsFolder(scope)
+): boolean {
+  assertSupportedNativeLedger(sqlite, scope, migrationsFolder);
+  const journal = readJournal(migrationsFolder);
+  const applied = listAppliedNativeMigrationIds(sqlite, scope, migrationsFolder);
+  return journal.entries.some((entry) => !applied.includes(`${scope}_${entry.tag}`));
+}
+
 /** Reads the existing App journal before its recovery copy and native DDL are prepared. */
 export function hasPendingAppMigrations(sqlite: SetupDb['sqlite']): boolean {
-  const migrationsFolder = findMigrationsFolder('app');
-  assertSupportedNativeLedger(sqlite, 'app', migrationsFolder);
-  const journal = readJournal(migrationsFolder);
-  const applied = listAppliedNativeMigrationIds(sqlite, 'app', migrationsFolder);
-  return journal.entries.some((entry) => !applied.includes(`app_${entry.tag}`));
+  return hasPendingScopedMigrations(sqlite, 'app');
 }
 
 /**
@@ -585,7 +675,10 @@ export function readServerOwnerJournal(
 ): { readonly current: boolean; readonly rows: readonly { created_at: number; hash: string }[] } {
   const result = inspectNativeJournalPrefix(sqlite, SPLIT_STORAGE_JOURNALS[owner], openReference);
   if (!result.ok) {
-    throw new ServerOwnerAdmissionError('unsupported', ownerMismatchDetail(result.kind));
+    throw tagMismatch(
+      new ServerOwnerAdmissionError('unsupported', ownerMismatchDetail(result.kind)),
+      result.kind
+    );
   }
   return { current: result.current, rows: result.rows };
 }
@@ -1010,6 +1103,52 @@ export function verifyExistingWorkspaceGeneration(
   verifyExisting: (tx: StorageReadTx) => void
 ): boolean {
   return inspectExistingWorkspaceGeneration(targetPath, verifyExisting).status === 'verified';
+}
+
+/**
+ * Migrates an existing Workspace generation database to the current Workspace journal if pending
+ * migrations remain, and closes it clean at rest when requested.
+ *
+ * Checks integrity and native journal admission read-only before opening a writable handle so a
+ * corrupt, empty, or unsupported database is never modified.
+ */
+export function migrateWorkspaceGenerationFile(
+  targetPath: string,
+  options?: { readonly requireCleanAtRest?: boolean | undefined }
+): void {
+  if (!existsSync(targetPath) || statSync(targetPath).size === 0) {
+    throw new Error('Workspace generation database is missing or empty.');
+  }
+  let pending = false;
+  const inspect = new Database(targetPath, { fileMustExist: true, readonly: true, timeout: 5 });
+  try {
+    inspect.pragma('query_only = ON');
+    if (inspect.pragma('quick_check', { simple: true }) !== 'ok') {
+      throw new Error('Workspace generation database failed integrity check.');
+    }
+    assertSupportedNativeLedger(inspect, 'workspace');
+    assertNativeBaseline(inspect, 'workspace');
+    pending = hasPendingScopedMigrations(inspect, 'workspace');
+  } finally {
+    inspect.close();
+  }
+  const requireCleanAtRest = options?.requireCleanAtRest === true;
+  if (
+    !pending &&
+    (!requireCleanAtRest || (!existsSync(`${targetPath}-wal`) && !existsSync(`${targetPath}-shm`)))
+  ) {
+    return;
+  }
+  const sqlite = new Database(targetPath, { fileMustExist: true, timeout: 5 });
+  try {
+    configureOwnedSqlite(sqlite);
+    if (pending) {
+      applyNativeScopeMigrations(sqlite, 'workspace');
+    }
+    controlStoreFor(sqlite).closeClean({ requireCleanAtRest });
+  } finally {
+    if (sqlite.open) sqlite.close();
+  }
 }
 
 /** Idempotently unlinks an unpublished staged Workspace generation after W3/W2 abort. */

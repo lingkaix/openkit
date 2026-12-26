@@ -2544,7 +2544,7 @@ describe('filesystem publication durability', () => {
         (event) => event.op === 'rename' && event.from?.endsWith('.prepare')
       );
       expect(rollbackAt).toBeGreaterThan(0);
-      const rollbackStage = publication.events[rollbackAt].from as string;
+      const rollbackStage = publication.events[rollbackAt]!.from as string;
       const before = publication.events.slice(0, rollbackAt);
       const fileAt = before.findLastIndex(
         (event) =>
@@ -2575,7 +2575,7 @@ describe('filesystem publication durability', () => {
         (event) => event.op === 'rename' && event.path === targetPath
       );
       expect(replacementAt).toBeGreaterThan(rollbackAt);
-      const replacementStage = publication.events[replacementAt].from as string;
+      const replacementStage = publication.events[replacementAt]!.from as string;
       expect(
         publication.events
           .slice(0, replacementAt)

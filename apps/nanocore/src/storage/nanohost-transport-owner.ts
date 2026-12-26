@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import type { z } from 'zod';
 import type {
   ControlNanoHostTransportInput,
   ControlNanoHostTransportResult,
@@ -18,10 +17,8 @@ import { ControlStoreBusyError, ControlStoreNoSpaceError } from './control-store
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type {
   ControlCoreIdleDeleteResult,
-  ControlCoreJournalInput,
   ControlCoreRetirementInspectionResult,
   RetirementInspectionIntent,
-  SandboxReleaseRefusalAttachmentSchema,
 } from './core-journal-codecs.js';
 import type { CoreWriteClassifiedOutcome } from './core-write-outcomes.js';
 import {
@@ -574,22 +571,6 @@ export function resolveTargetPublicationBarrier(
   return defaultBarriersByOwner.get(storageOrOwner);
 }
 
-export interface NanoHostReleaseRefusal {
-  record(
-    input: Extract<ControlCoreJournalInput, { kind: 'sandbox-release-refusal' }>
-  ): Promise<void>;
-  reconcile(): Promise<readonly string[]>;
-  handoff(
-    input: Extract<ControlCoreJournalInput, { kind: 'sandbox-release-refusal-handoff' }>,
-    attachment: z.output<typeof SandboxReleaseRefusalAttachmentSchema> | null
-  ): Promise<void>;
-  withCarriage<Value>(
-    integrationBindingRef: string,
-    sandboxBindingRef: string,
-    handoff: (fenced: boolean) => Value
-  ): Promise<Value>;
-}
-
 /** Authenticated effect results that commit before transport acknowledges them. */
 export type NanoHostJournalResult =
   | Pick<ControlCoreIdleDeleteResult, 'kind' | 'receipt' | 'receiptStoreId' | 'resultOnly'>
@@ -643,7 +624,6 @@ export interface AdmittedNanoHostTransportStorage {
     readRuntimeTarget?(
       targetId: string
     ): Promise<StorageResult<'nanohost', NanoHostRuntimeTargetRecord | null>>;
-    readonly releaseRefusal?: NanoHostReleaseRefusal;
     transport(input: ControlNanoHostTransportInput): Promise<ControlNanoHostTransportResult>;
     harnessLifecycle(input: NanoHostHarnessLifecycleCommand): Promise<void | string>;
     prepareRuntimeTarget?(

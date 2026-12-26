@@ -21,6 +21,7 @@ import {
   StatusLight,
   type StatusTone,
   Switch,
+  TextField,
 } from '../../primitives';
 import { credentialsKey, useAccountCredentials } from '../account/session';
 
@@ -123,7 +124,8 @@ function EnrollHost({ isCurrent }: { isCurrent: boolean }) {
   const [isOpen, setOpen] = useState(false);
   const enroll = useMutation({
     retry: false,
-    mutationFn: (input: TokenChoice) => client.operations['nanohost.enroll'](input),
+    mutationFn: (input: { hostId: string } & TokenChoice) =>
+      client.operations['nanohost.enroll'](input),
     onSettled: () =>
       Promise.all([
         cache.invalidateQueries({ queryKey: credentialsKey, exact: true }),
@@ -148,11 +150,15 @@ function EnrollHost({ isCurrent }: { isCurrent: boolean }) {
         />
       ) : enroll.isError ? (
         <InlineAlert
-          message={`${
-            isRefusal(enroll.error)
+          message={
+            enroll.error instanceof ApiCallError && enroll.error.code === 'nanohost_host_mismatch'
               ? enroll.error.message
-              : 'Nobody can say yet whether NanoCore did this.'
-          } When the Host appears above with a Token, it is enrolled. NanoCore does not overwrite a credential file: when the slot still has one, choose the other slot or remove the file on the machine of NanoCore.`}
+              : `${
+                  isRefusal(enroll.error)
+                    ? enroll.error.message
+                    : 'Nobody can say yet whether NanoCore did this.'
+                } When the Host appears above with a Token, it is enrolled. NanoCore does not overwrite a credential file: when the slot still has one, choose the other slot or remove the file on the machine of NanoCore.`
+          }
         />
       ) : null}
       <Modal
@@ -164,22 +170,48 @@ function EnrollHost({ isCurrent }: { isCurrent: boolean }) {
           </Button>
         }
       >
-        <TokenDialog
-          title="Enroll the Host?"
-          confirm="Enroll the Host"
+        <EnrollDialog
           isBusy={isBusy}
           onConfirm={(choice) => {
             setOpen(false);
             enroll.mutate(choice);
           }}
-        >
-          <p>
-            NanoCore enrolls the Host that the server configuration names. It writes the first Token
-            into a credential file of the Host and never shows it.
-          </p>
-        </TokenDialog>
+        />
       </Modal>
     </section>
+  );
+}
+
+/** Asks the administrator to type the configured Host name before enrolling it. */
+function EnrollDialog({
+  isBusy,
+  onConfirm,
+}: {
+  isBusy: boolean;
+  onConfirm: (choice: { hostId: string } & TokenChoice) => void;
+}) {
+  const [hostId, setHostId] = useState('');
+  const trimmedHostId = hostId.trim();
+  return (
+    <TokenDialog
+      title="Enroll the Host?"
+      confirm="Enroll the Host"
+      isBusy={isBusy || trimmedHostId.length === 0}
+      onConfirm={(choice) => onConfirm({ hostId: trimmedHostId, ...choice })}
+    >
+      <p>
+        Type the name of the Host from nanohost.identityId in the server configuration. NanoCore
+        checks that it matches and writes the first Token into a credential file of the Host without
+        showing it.
+      </p>
+      <TextField
+        label="Name of the Host"
+        description="Must match nanohost.identityId in the server configuration."
+        value={hostId}
+        onChange={setHostId}
+        isRequired
+      />
+    </TokenDialog>
   );
 }
 
@@ -212,6 +244,7 @@ function HostCard({
         case 'issue': {
           const { targetSlot, expiresAt } = action;
           const { record } = await client.operations['nanohost.token-issue']({
+            hostId,
             targetSlot,
             expiresAt,
           });
@@ -238,7 +271,9 @@ function HostCard({
           return `The new Token is ended. The old Token does not work either: ${why}. Issue a new Token.`;
         }
         case 'decommission': {
-          const { revokedTokenCount } = await client.operations['nanohost.decommission']({});
+          const { revokedTokenCount } = await client.operations['nanohost.decommission']({
+            hostId,
+          });
           return `This Host is signed out. NanoCore ended ${countOf(revokedTokenCount, 'Token', 'Tokens')} and cleared both credential files. ${AFTER_DECOMMISSION}`;
         }
         case 'fence': {
@@ -406,8 +441,8 @@ function HostCard({
                   </p>
                   {neverConnected ? (
                     <p>
-                      The Token goes to the Host that the server configuration names. The answer
-                      tells you which one it was.
+                      NanoCore checks that the server configuration names this Host before writing
+                      the Token.
                     </p>
                   ) : null}
                 </TokenDialog>
@@ -810,10 +845,23 @@ function Failure({
       />
     );
   }
+  if (action.kind === 'decommission') {
+    if (isRefusal(error)) return <InlineAlert message={error.message} />;
+    return (
+      <InlineAlert
+        message="Nobody can say yet whether NanoCore finished signing this Host out. Send sign-out again to finish ending its Tokens and clearing both credential files. It does not write a second sign-out."
+        action={
+          <Button size="sm" variant="secondary" isDisabled={isBusy} onPress={() => onSend(action)}>
+            Send sign-out again
+          </Button>
+        }
+      />
+    );
+  }
+  if (error instanceof ApiCallError && error.code === 'nanohost_host_mismatch')
+    return <InlineAlert message={error.message} />;
   const next =
-    action.kind === 'decommission'
-      ? 'Look at the Tokens below. When all of them are ended, the Host is signed out, but its credential files can still be there: remove them on the machine of NanoCore before you enroll it again.'
-      : 'Look at the Tokens below before you try again. A Token that nobody uses can be ended in Credentials.';
+    'Look at the Tokens below before you try again. A Token that nobody uses can be ended in Credentials.';
   return (
     <InlineAlert
       message={

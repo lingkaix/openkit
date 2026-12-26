@@ -4,6 +4,7 @@ import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, onTestFinished } from 'vitest';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
   disposeCores,
@@ -12,34 +13,46 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import {
+  lastToolResult,
+  type ModelProvider,
+  startModelProvider,
+  useModelProvider,
+} from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 
 /*
- * ENG-KNOWLEDGE-GIT-FORMAT-1224 (Cases 17 & 18): every new notebook uses SHA-256 and reftable,
- * carries schema/scope-schema.yaml in its commit tree, answers with 64-hex revision IDs, refuses
- * 40-hex revision IDs, and Core fails boot in plain words when Git is older than 2.45, missing,
- * or unreadable without creating any files in the Data Root.
+ * Every new notebook uses SHA-256 and reftable, carries schema/scope-schema.yaml in its commit
+ * tree, answers with 64-hex revision IDs, refuses 40-hex revision IDs, and Core fails boot in
+ * plain words when Git is older than 2.45, missing, or unreadable without creating Data Root files.
  */
 
 const HEX_64 = /^[a-f0-9]{64}$/;
 const OLD_SHA1 = 'a'.repeat(40);
 
 let core: Core;
+let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 const call = (operation: string, input: object, person: Person) =>
   core.call(operation, input as Readonly<Record<string, unknown>>, person.session);
 
 beforeAll(async () => {
   team = await seedTeam();
+  provider = await startModelProvider();
+  await useModelProvider(team.dataRoot, provider);
+  await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
 });
-afterAll(disposeCores);
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
 
 function gitConfig(repoPath: string, args: readonly string[]): string {
   return execFileSync('git', [`--git-dir=${repoPath}`, ...args], { encoding: 'utf8' }).trim();
 }
 
-it('Case 17: new notebooks use SHA-256 with schema in the Git tree, return 64-hex IDs, and refuse 40-hex IDs across Workspace, User, and Server', async () => {
+it('new notebooks use SHA-256 with schema in the Git tree, return 64-hex IDs, and refuse 40-hex IDs across Workspace, User, and Server', async () => {
   // 1. Workspace scope
   const wsList = ok(
     await call('knowledge.notebook.list', { workspaceId: team.workspaceId }, team.owner)
@@ -131,10 +144,10 @@ it('Case 17: new notebooks use SHA-256 with schema in the Git tree, return 64-he
     )
   ).toMatchObject({ status: 400 });
 
-  // 3. Server Knowledge scope
+  // 3. Server Knowledge scope: read-only retrieval creates nothing; first write initializes SHA-256 + reftable.
   const administered = ok(await call('workspace.list', {}, team.administrator)).items[0].workspace
     .id;
-  const srvRetrieval = ok(
+  const unusedSrvRetrieval = ok(
     await call(
       'knowledge.retrieval',
       {
@@ -145,7 +158,48 @@ it('Case 17: new notebooks use SHA-256 with schema in the Git tree, return 64-he
       team.administrator
     )
   );
-  expect(srvRetrieval.notebookRevision).toMatch(HEX_64);
+  expect(unusedSrvRetrieval.sourceScope).toBeNull();
+  expect(unusedSrvRetrieval.notebookRevision).toBeNull();
+
+  provider.answer = (request) => ({
+    toolCalls: [
+      lastToolResult(request) === undefined
+        ? {
+            name: 'knowledge_notebook_edit',
+            arguments: {
+              changes: [
+                {
+                  path: 'runbook.md',
+                  content: page('Runbook', 'Check the service status.', { kind: 'server' }),
+                },
+              ],
+            },
+          }
+        : { name: 'knowledge_notebook_update', arguments: { summary: 'Add runbook.' } },
+    ],
+  });
+  const srvMaintained = ok(
+    await call('knowledge.server.maintain', { instruction: 'Add runbook.' }, team.administrator)
+  );
+  const srvProposal = ok(
+    await call(
+      'knowledge.server.proposal.read',
+      { proposalId: srvMaintained.proposalId },
+      team.administrator
+    )
+  );
+  const srvAccepted = ok(
+    await call(
+      'knowledge.server.proposal.decide',
+      {
+        proposalId: srvMaintained.proposalId,
+        candidateRevision: srvProposal.candidateRevision,
+        decision: 'accepted',
+      },
+      team.administrator
+    )
+  );
+  expect(srvAccepted.notebookRevision).toMatch(HEX_64);
   const srvRepo = join(team.dataRoot, 'server', 'knowledge', 'notebook.git');
   expect(gitConfig(srvRepo, ['rev-parse', '--show-object-format'])).toBe('sha256');
   expect(gitConfig(srvRepo, ['rev-parse', '--show-ref-format'])).toBe('reftable');
@@ -153,7 +207,7 @@ it('Case 17: new notebooks use SHA-256 with schema in the Git tree, return 64-he
     gitConfig(srvRepo, [
       'cat-file',
       '-p',
-      `${srvRetrieval.notebookRevision}:schema/scope-schema.yaml`,
+      `${srvAccepted.notebookRevision}:schema/scope-schema.yaml`,
     ])
   ).toContain('schema_version:');
 
@@ -163,9 +217,7 @@ it('Case 17: new notebooks use SHA-256 with schema in the Git tree, return 64-he
       'knowledge.server.proposal.decide',
       {
         proposalId: `kp_${'1'.repeat(64)}`,
-        proposalDigest: `sha256:${'2'.repeat(64)}`,
-        baseRevision: OLD_SHA1,
-        candidateRevision: 'b'.repeat(64),
+        candidateRevision: OLD_SHA1,
         decision: 'rejected',
       },
       team.administrator
@@ -191,7 +243,7 @@ it.each([
     expected: /Git 2\.45 or newer is required for Knowledge notebooks, no git found/,
   },
 ])(
-  'Case 18 ($label): Core fails boot in plain words and leaves the Data Root empty',
+  'Core fails boot in plain words when Git is $label and leaves the Data Root empty',
   async ({ script, expected }) => {
     const dir = mkdtempSync(join(tmpdir(), 'git-boot-check-'));
     onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
