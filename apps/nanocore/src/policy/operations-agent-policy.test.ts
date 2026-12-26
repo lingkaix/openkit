@@ -248,5 +248,37 @@ describe('operations agent Policy Kernel evaluation (A-POL-64)', () => {
     expect(evaluateOperationsAgentStart(withQuarantine, AGENT_ID, NOW, () => true).effect).toBe(
       'deny'
     );
+
+    const groupProhibition: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      groups: [{ id: 'paused-ops-admins', members: [ADMIN_ID] }],
+      statements: [
+        allow,
+        {
+          id: 'deny-group-maintenance',
+          kind: 'permission',
+          state: 'active',
+          effect: 'prohibit',
+          grant: { kind: 'ordinary' },
+          author: { kind: 'human', id: 'usr_00000000-0000-7000-8000-000000000002' },
+          authority: { kind: 'human', userId: 'usr_00000000-0000-7000-8000-000000000002' },
+          authoredAt: '2026-12-26T00:00:00.000Z',
+          scope: {
+            subjects: [{ kind: 'group', id: 'paused-ops-admins' }],
+            actions: ['worker-environment.maintenance-apply'],
+            resources: [
+              {
+                kind: 'container',
+                container: { owner: { kind: 'server' }, kind: 'agent', id: AGENT_ID },
+              },
+            ],
+          },
+          lifetime: { anchor: { owner: { kind: 'server' }, kind: 'agent', id: AGENT_ID } },
+        },
+      ],
+    };
+    expect(evaluateOperationsAgentStart(groupProhibition, AGENT_ID, NOW, () => true).effect).toBe(
+      'deny'
+    );
   });
 });

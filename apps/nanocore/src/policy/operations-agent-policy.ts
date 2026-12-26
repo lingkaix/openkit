@@ -6,6 +6,7 @@ import {
   type CompiledServerPolicyRuntimeConfig,
   readAdmittedPolicyDocument,
 } from './admitted-document.js';
+import { compiledPolicyDocument } from './compiled-policy.js';
 import { statementAuthorApplies } from './default-policy.js';
 import { isCurrentServerPolicyAuthor } from './operation-authorizer.js';
 import { evaluatePolicyKernel } from './workspace-access.js';
@@ -279,7 +280,12 @@ export function evaluateOperationsAgentOperation(
       resource: agentResource,
       domain,
       policy: {
-        document: { schemaVersion: 1, statements: restrictions },
+        document: {
+          schemaVersion: 1,
+          ...(document.groups ? { groups: document.groups } : {}),
+          statements: restrictions,
+        },
+        documentScope: 'server',
         now,
         authorCurrent,
         anchorCurrent: () => true,
@@ -378,7 +384,10 @@ export async function currentOperationsAgentOperation(
       if (owner.runtimeConfig.current().compiledServerPolicy !== compiled) {
         return { effect: 'deny', reason: 'no_permission' } as const;
       }
-      const document = readAdmittedPolicyDocument(owner, compiled.rawInput);
+      const document = readAdmittedPolicyDocument(
+        owner,
+        compiled.invalidError ? compiled.rawInput : compiled.document
+      );
       const now = Date.now();
       return evaluateOperationsAgentOperation(
         document,
@@ -412,7 +421,10 @@ export async function currentOperationsAgentStart(
       if (owner.runtimeConfig.current().compiledServerPolicy !== compiled) {
         return { effect: 'deny', reason: 'no_permission' } as const;
       }
-      const document = readAdmittedPolicyDocument(owner, compiled.rawInput);
+      const document = readAdmittedPolicyDocument(
+        owner,
+        compiled.invalidError ? compiled.rawInput : compiled.document
+      );
       const now = Date.now();
       const authorCurrent = (id: string) => isCurrentServerPolicyAuthor(owner, id, now);
       if (pinned) {
@@ -441,7 +453,9 @@ function collectMaintenanceAuthors(
   agentId: string,
   pinned?: OperationsAgentStatementPin | undefined
 ): string[] {
-  const authors = new Set<string>();
+  // Include every Policy statement author so prohibitions/quarantines authored by another
+  // administrator always have their current authority loaded in the off-Main snapshot.
+  const authors = new Set<string>(compiledPolicyDocument(document).authorIds);
   if (pinned) authors.add(pinned.responsibleUserId);
   for (const statement of document.statements) {
     if (
