@@ -1123,6 +1123,9 @@ function workspaceVaultGrantsResponse() {
         status: 'active',
         createdAt: timestamp,
         expiresAt: null,
+        handsOutSecretValue: true,
+        valueDisclosure:
+          'The Worker gets the value itself. If you withdraw the grant later, a Worker that already has the value keeps it until it ends, and a copy outside OpenKit keeps working.',
       },
     ],
   };
@@ -5611,18 +5614,29 @@ describe('workspace secret client', () => {
       status: 'active',
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     };
-    const grant = workspaceVaultGrantsResponse().items[0]!;
+    const {
+      handsOutSecretValue: _handsOutSecretValue,
+      valueDisclosure: _valueDisclosure,
+      ...grant
+    } = workspaceVaultGrantsResponse().items[0]!;
+    const emptyHolders = { turns: [], hiddenCount: 0, complete: true };
     const { client, requests } = createFakeClient({
       'POST /api/app/operations/vault.secret-create': { body: reference },
       'POST /api/app/operations/vault.secret-rotate': {
         body: { ...reference, currentVersion: 2 },
       },
       'POST /api/app/operations/vault.secret-revoke': {
-        body: { ...reference, status: 'revoked', keptByTurns: [] },
+        body: {
+          ...reference,
+          status: 'revoked',
+          storedValueErased: true,
+          providerRevocationUrl: 'https://github.com/settings/tokens',
+          keptByTurns: emptyHolders,
+        },
       },
       'POST /api/app/operations/vault.grant-create': { body: grant },
       'POST /api/app/operations/vault.grant-revoke': {
-        body: { ...grant, status: 'revoked', keptByTurns: [] },
+        body: { ...grant, status: 'revoked', keptByTurns: emptyHolders },
       },
     });
     await expect(

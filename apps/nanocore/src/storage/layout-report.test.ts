@@ -52,10 +52,12 @@ describe('storage layout report', () => {
       expect(report.workspaces[0]?.workspaceDb.appliedMigrations).toEqual([
         'workspace_0000_baseline',
         'workspace_0001_scope_owner_guards_and_drop_unused',
+        'workspace_0002_vault_use_stop_requested_at',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
         'core_0001_scope_owner_guards',
+        'core_0002_vault_use_stop_requested_at',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(workspace.sqlite.serialize().equals(before)).toBe(true);
@@ -85,6 +87,7 @@ describe('storage layout report', () => {
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
         'core_0001_scope_owner_guards',
+        'core_0002_vault_use_stop_requested_at',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([
@@ -106,6 +109,7 @@ describe('storage layout report', () => {
             appliedMigrations: [
               'workspace_0000_baseline',
               'workspace_0001_scope_owner_guards_and_drop_unused',
+              'workspace_0002_vault_use_stop_requested_at',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),

@@ -58,6 +58,8 @@
     "vault.secret-create": "release-coupled",
     "vault.secret-rotate": "release-coupled",
     "vault.secret-revoke": "release-coupled",
+    "vault.secret-emergency-revoke": "release-coupled",
+    "vault.withdrawal-preview": "release-coupled",
     "vault.grant-create": "release-coupled",
     "vault.grant-narrow": "settled",
     "vault.grant-withdraw": "release-coupled",
@@ -2180,7 +2182,7 @@
         "tags": [
           "vault"
         ],
-        "summary": "Restrict an owned active harness Login without revoking its material or grants.",
+        "summary": "Restrict an owned active harness Login without revoking its material or grants, stop holders, and report remaining holders.",
         "security": [
           {
             "bearerAuth": []
@@ -2201,7 +2203,7 @@
         },
         "responses": {
           "200": {
-            "description": "Restrict an owned active harness Login without revoking its material or grants.",
+            "description": "Restrict an owned active harness Login without revoking its material or grants, stop holders, and report remaining holders.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2402,7 +2404,7 @@
         "tags": [
           "vault"
         ],
-        "summary": "Take a secret back from the one Worker that got it at its start. OpenKit stops that Worker and answers when the stop is proved. The grant stays, so the next Worker gets the secret again.",
+        "summary": "Take a secret back from the one Worker that got it at its start. OpenKit records the stop request, stops that Worker, and reports stopped and remaining holders. The grant stays, so the next Worker gets the secret again.",
         "security": [
           {
             "bearerAuth": []
@@ -2434,7 +2436,7 @@
         },
         "responses": {
           "200": {
-            "description": "Take a secret back from the one Worker that got it at its start. OpenKit stops that Worker and answers when the stop is proved. The grant stays, so the next Worker gets the secret again.",
+            "description": "Take a secret back from the one Worker that got it at its start. OpenKit records the stop request, stops that Worker, and reports stopped and remaining holders. The grant stays, so the next Worker gets the secret again.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3074,7 +3076,7 @@
         "tags": [
           "vault"
         ],
-        "summary": "Revoke Workspace secret material and its dependent grants and injection projections.",
+        "summary": "Ordinary withdrawal of a Workspace secret and its dependent grants. Stops no Workers and reports Turns that already hold the value.",
         "security": [
           {
             "bearerAuth": []
@@ -3095,11 +3097,111 @@
         },
         "responses": {
           "200": {
-            "description": "Revoke Workspace secret material and its dependent grants and injection projections.",
+            "description": "Ordinary withdrawal of a Workspace secret and its dependent grants. Stops no Workers and reports Turns that already hold the value.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/vault.secret-revoke.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/vault.secret-emergency-revoke": {
+      "post": {
+        "operationId": "vault.secret-emergency-revoke",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "vault"
+        ],
+        "summary": "Emergency withdrawal of a Workspace secret and its dependent grants. Stops every Worker that has or may have the value and reports stopped and remaining holders. Signed-in human session only.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/vault.secret-emergency-revoke.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Emergency withdrawal of a Workspace secret and its dependent grants. Stops every Worker that has or may have the value and reports stopped and remaining holders. Signed-in human session only.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/vault.secret-emergency-revoke.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/vault.withdrawal-preview": {
+      "post": {
+        "operationId": "vault.withdrawal-preview",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "vault"
+        ],
+        "summary": "Preview the impact of withdrawing a Workspace secret or grant, including Workers holding the value, Workers using it through OpenKit, affected Agents and tool servers, and file closure.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/vault.withdrawal-preview.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Preview the impact of withdrawing a Workspace secret or grant, including Workers holding the value, Workers using it through OpenKit, affected Agents and tool servers, and file closure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/vault.withdrawal-preview.output"
                 }
               }
             }
@@ -3174,7 +3276,7 @@
         "tags": [
           "vault"
         ],
-        "summary": "Revoke a workspace grant and issue a strictly narrower replacement; bindings require an explicit update.",
+        "summary": "Ordinary withdrawal of a Workspace grant replaced with a strictly narrower grant; stops no Workers and reports Turns that hold the value. Bindings require an explicit update.",
         "security": [
           {
             "bearerAuth": []
@@ -3195,7 +3297,7 @@
         },
         "responses": {
           "200": {
-            "description": "Revoke a workspace grant and issue a strictly narrower replacement; bindings require an explicit update.",
+            "description": "Ordinary withdrawal of a Workspace grant replaced with a strictly narrower grant; stops no Workers and reports Turns that hold the value. Bindings require an explicit update.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3274,7 +3376,7 @@
         "tags": [
           "vault"
         ],
-        "summary": "Revoke a Workspace grant and its dependent injection projections.",
+        "summary": "Ordinary withdrawal of a Workspace grant and its dependent injection projections. Stops no Workers and reports Turns that already hold the value.",
         "security": [
           {
             "bearerAuth": []
@@ -3295,7 +3397,7 @@
         },
         "responses": {
           "200": {
-            "description": "Revoke a Workspace grant and its dependent injection projections.",
+            "description": "Ordinary withdrawal of a Workspace grant and its dependent injection projections. Stops no Workers and reports Turns that already hold the value.",
             "content": {
               "application/json": {
                 "schema": {
@@ -31065,6 +31167,86 @@
           },
           "observations": {
             "type": "null"
+          },
+          "stoppedTurns": {
+            "type": "object",
+            "properties": {
+              "turns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "threadId": {
+                      "type": "string",
+                      "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "turnId": {
+                      "type": "string",
+                      "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "threadId",
+                    "turnId"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "hiddenCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "complete": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "turns",
+              "hiddenCount",
+              "complete"
+            ],
+            "additionalProperties": false
+          },
+          "stillMayHave": {
+            "type": "object",
+            "properties": {
+              "turns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "threadId": {
+                      "type": "string",
+                      "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "turnId": {
+                      "type": "string",
+                      "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "threadId",
+                    "turnId"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "hiddenCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "complete": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "turns",
+              "hiddenCount",
+              "complete"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
@@ -31073,7 +31255,9 @@
           "status",
           "currentVersion",
           "quarantined",
-          "observations"
+          "observations",
+          "stoppedTurns",
+          "stillMayHave"
         ],
         "additionalProperties": false
       },
@@ -31656,7 +31840,10 @@
           },
           "state": {
             "type": "string",
-            "const": "removed"
+            "enum": [
+              "removed",
+              "stopping"
+            ]
           },
           "fenceRef": {
             "anyOf": [
@@ -31668,13 +31855,95 @@
                 "type": "null"
               }
             ]
+          },
+          "stoppedTurns": {
+            "type": "object",
+            "properties": {
+              "turns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "threadId": {
+                      "type": "string",
+                      "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "turnId": {
+                      "type": "string",
+                      "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "threadId",
+                    "turnId"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "hiddenCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "complete": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "turns",
+              "hiddenCount",
+              "complete"
+            ],
+            "additionalProperties": false
+          },
+          "stillMayHave": {
+            "type": "object",
+            "properties": {
+              "turns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "threadId": {
+                      "type": "string",
+                      "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "turnId": {
+                      "type": "string",
+                      "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "threadId",
+                    "turnId"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "hiddenCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "complete": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "turns",
+              "hiddenCount",
+              "complete"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
           "planId",
           "receiptId",
           "state",
-          "fenceRef"
+          "fenceRef",
+          "stoppedTurns",
+          "stillMayHave"
         ],
         "additionalProperties": false
       },
@@ -32284,6 +32553,15 @@
             "format": "date-time",
             "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
           },
+          "handsOutSecretValue": {
+            "type": "boolean"
+          },
+          "valueDisclosure": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "effect": {
             "oneOf": [
               {
@@ -32352,6 +32630,8 @@
           "decidingActorId",
           "grantId",
           "createdAt",
+          "handsOutSecretValue",
+          "valueDisclosure",
           "effect",
           "canApprove",
           "canIssue"
@@ -32615,6 +32895,15 @@
                   "format": "date-time",
                   "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
                 },
+                "handsOutSecretValue": {
+                  "type": "boolean"
+                },
+                "valueDisclosure": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "effect": {
                   "oneOf": [
                     {
@@ -32683,6 +32972,8 @@
                 "decidingActorId",
                 "grantId",
                 "createdAt",
+                "handsOutSecretValue",
+                "valueDisclosure",
                 "effect",
                 "canApprove",
                 "canIssue"
@@ -32947,6 +33238,15 @@
             "format": "date-time",
             "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
           },
+          "handsOutSecretValue": {
+            "type": "boolean"
+          },
+          "valueDisclosure": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "effect": {
             "oneOf": [
               {
@@ -33015,6 +33315,8 @@
           "decidingActorId",
           "grantId",
           "createdAt",
+          "handsOutSecretValue",
+          "valueDisclosure",
           "effect",
           "canApprove",
           "canIssue"
@@ -33438,27 +33740,55 @@
             "type": "string",
             "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
           },
+          "storedValueErased": {
+            "type": "boolean"
+          },
+          "providerRevocationUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "keptByTurns": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "threadId": {
-                  "type": "string",
-                  "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                },
-                "turnId": {
-                  "type": "string",
-                  "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+            "type": "object",
+            "properties": {
+              "turns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "threadId": {
+                      "type": "string",
+                      "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "turnId": {
+                      "type": "string",
+                      "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "threadId",
+                    "turnId"
+                  ],
+                  "additionalProperties": false
                 }
               },
-              "required": [
-                "threadId",
-                "turnId"
-              ],
-              "additionalProperties": false
+              "hiddenCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "complete": {
+                "type": "boolean"
+              }
             },
-            "description": "The Turns whose Worker can have the credential from a credential program. The Worker keeps it until its Sandbox stops, which can be after the end of the Turn. OpenKit stops the Sandbox by itself after that end and needs a connected Host for it. A Turn is in the list until that stop is proved, and the same request gives the current list."
+            "required": [
+              "turns",
+              "hiddenCount",
+              "complete"
+            ],
+            "additionalProperties": false,
+            "description": "The Turns whose Worker already has or may have the credential value. The Worker keeps it until its Sandbox stops. OpenKit stops no Worker for an ordinary withdrawal."
           }
         },
         "required": [
@@ -33469,7 +33799,401 @@
           "secretKind",
           "status",
           "workspaceId",
+          "storedValueErased",
+          "providerRevocationUrl",
           "keptByTurns"
+        ],
+        "additionalProperties": false
+      },
+      "vault.secret-emergency-revoke.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "referenceId": {
+            "type": "string",
+            "pattern": "^vault_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          }
+        },
+        "required": [
+          "workspaceId",
+          "referenceId"
+        ],
+        "additionalProperties": false
+      },
+      "vault.secret-emergency-revoke.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "backendKind": {
+            "type": "string",
+            "enum": [
+              "encrypted-file"
+            ]
+          },
+          "currentVersion": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "ownerScope": {
+            "type": "string",
+            "const": "workspace"
+          },
+          "referenceId": {
+            "type": "string",
+            "pattern": "^vault_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "secretKind": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "revoked",
+              "unbound"
+            ]
+          },
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "storedValueErased": {
+            "type": "boolean"
+          },
+          "stoppedTurns": {
+            "type": "object",
+            "properties": {
+              "turns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "threadId": {
+                      "type": "string",
+                      "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "turnId": {
+                      "type": "string",
+                      "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "threadId",
+                    "turnId"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "hiddenCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "complete": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "turns",
+              "hiddenCount",
+              "complete"
+            ],
+            "additionalProperties": false
+          },
+          "stillMayHave": {
+            "type": "object",
+            "properties": {
+              "turns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "threadId": {
+                      "type": "string",
+                      "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "turnId": {
+                      "type": "string",
+                      "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "threadId",
+                    "turnId"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "hiddenCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "complete": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "turns",
+              "hiddenCount",
+              "complete"
+            ],
+            "additionalProperties": false
+          },
+          "providerRevocationUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "backendKind",
+          "currentVersion",
+          "ownerScope",
+          "referenceId",
+          "secretKind",
+          "status",
+          "workspaceId",
+          "storedValueErased",
+          "stoppedTurns",
+          "stillMayHave",
+          "providerRevocationUrl"
+        ],
+        "additionalProperties": false
+      },
+      "vault.withdrawal-preview.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "referenceId": {
+            "type": "string",
+            "pattern": "^vault_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "grantId": {
+            "type": "string",
+            "pattern": "^grant_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          }
+        },
+        "required": [
+          "workspaceId"
+        ],
+        "additionalProperties": false
+      },
+      "vault.withdrawal-preview.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "targetKind": {
+            "type": "string",
+            "enum": [
+              "secret",
+              "grant"
+            ]
+          },
+          "referenceId": {
+            "type": "string",
+            "pattern": "^vault_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "grantId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^grant_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "secretKind": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "revoked",
+              "unbound",
+              "expired"
+            ]
+          },
+          "workersWithValue": {
+            "type": "object",
+            "properties": {
+              "turns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "threadId": {
+                      "type": "string",
+                      "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "turnId": {
+                      "type": "string",
+                      "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "threadId",
+                    "turnId"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "hiddenCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "complete": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "turns",
+              "hiddenCount",
+              "complete"
+            ],
+            "additionalProperties": false
+          },
+          "workersUsingThroughOpenKit": {
+            "type": "object",
+            "properties": {
+              "turns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "threadId": {
+                      "type": "string",
+                      "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "turnId": {
+                      "type": "string",
+                      "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "threadId",
+                    "turnId"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "hiddenCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "complete": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "turns",
+              "hiddenCount",
+              "complete"
+            ],
+            "additionalProperties": false
+          },
+          "affectedAgentsAndTools": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "agent",
+                    "mcp-server"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "kind",
+                "id",
+                "name"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "filesImpact": {
+            "type": "object",
+            "properties": {
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "secret",
+                  "grant"
+                ]
+              },
+              "closureDuration": {
+                "type": "string",
+                "enum": [
+                  "permanent",
+                  "until-new-grant"
+                ]
+              },
+              "hasUncollectedOrActiveValueHolders": {
+                "type": "boolean"
+              },
+              "summary": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "scope",
+              "closureDuration",
+              "hasUncollectedOrActiveValueHolders",
+              "summary"
+            ],
+            "additionalProperties": false
+          },
+          "providerRevocationUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "workspaceId",
+          "targetKind",
+          "referenceId",
+          "grantId",
+          "secretKind",
+          "status",
+          "workersWithValue",
+          "workersUsingThroughOpenKit",
+          "affectedAgentsAndTools",
+          "filesImpact",
+          "providerRevocationUrl"
         ],
         "additionalProperties": false
       },
@@ -34085,11 +34809,53 @@
               "expiresAt"
             ],
             "additionalProperties": false
+          },
+          "keptByTurns": {
+            "type": "object",
+            "properties": {
+              "turns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "threadId": {
+                      "type": "string",
+                      "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "turnId": {
+                      "type": "string",
+                      "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "threadId",
+                    "turnId"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "hiddenCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "complete": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "turns",
+              "hiddenCount",
+              "complete"
+            ],
+            "additionalProperties": false,
+            "description": "The Turns whose Worker already has or may have the credential value. The Worker keeps it until its Sandbox stops. OpenKit stops no Worker for an ordinary withdrawal."
           }
         },
         "required": [
           "revokedGrant",
-          "grant"
+          "grant",
+          "keptByTurns"
         ],
         "additionalProperties": false
       },
@@ -34430,26 +35196,45 @@
             ]
           },
           "keptByTurns": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "threadId": {
-                  "type": "string",
-                  "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                },
-                "turnId": {
-                  "type": "string",
-                  "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+            "type": "object",
+            "properties": {
+              "turns": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "threadId": {
+                      "type": "string",
+                      "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "turnId": {
+                      "type": "string",
+                      "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "threadId",
+                    "turnId"
+                  ],
+                  "additionalProperties": false
                 }
               },
-              "required": [
-                "threadId",
-                "turnId"
-              ],
-              "additionalProperties": false
+              "hiddenCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "complete": {
+                "type": "boolean"
+              }
             },
-            "description": "The Turns whose Worker can have the credential from a credential program. The Worker keeps it until its Sandbox stops, which can be after the end of the Turn. OpenKit stops the Sandbox by itself after that end and needs a connected Host for it. A Turn is in the list until that stop is proved, and the same request gives the current list."
+            "required": [
+              "turns",
+              "hiddenCount",
+              "complete"
+            ],
+            "additionalProperties": false,
+            "description": "The Turns whose Worker already has or may have the credential value. The Worker keeps it until its Sandbox stops. OpenKit stops no Worker for an ordinary withdrawal."
           }
         },
         "required": [
@@ -34787,6 +35572,15 @@
                       "type": "null"
                     }
                   ]
+                },
+                "handsOutSecretValue": {
+                  "type": "boolean"
+                },
+                "valueDisclosure": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -34806,7 +35600,9 @@
                 "approvalId",
                 "status",
                 "createdAt",
-                "expiresAt"
+                "expiresAt",
+                "handsOutSecretValue",
+                "valueDisclosure"
               ],
               "additionalProperties": false
             }
@@ -198526,5 +199322,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:84e62a40d9578e0abe5a785f4372786df2dd0c69f5a327a486b33bb7b72a2453"
+  "x-openkit-source-digest": "sha256:6cdd2037782e69214e8246f707f5b4a363eb5be26be2fa2e6eec7196a65843d9"
 }

@@ -61,6 +61,7 @@ const WELL_FORMED: Readonly<Record<string, Readonly<Record<string, unknown>>>> =
       originalText: 'sample',
     },
   },
+  'vault.withdrawal-preview': { referenceId: `vault_${ZERO}` },
   'workspace.resource-access-request': {
     change: { resource: { family: 'thread', id: `th_${ZERO}` }, replacement: null },
   },

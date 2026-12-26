@@ -6,6 +6,7 @@ import {
   KernelAuditEventSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   InjectionVisibilitySchema,
   VaultCredentialExposureClassSchema,
@@ -171,9 +172,20 @@ const ReferenceAdvanceInputSchema = VaultOwnerTargetSchema.extend({
   audit: PreparedAuditSchema.optional(),
 }).strict();
 
+const ExcludedMediatedPlanSchema = z
+  .object({
+    planId: z.string().min(1),
+    grantId: z.string().min(1),
+  })
+  .strict();
+
 const ReferenceRevokeInputSchema = VaultOwnerTargetSchema.extend({
   referenceId: z.string().min(1),
   now: z.string().min(1).optional(),
+  markStopRequestedAt: z.string().min(1).optional(),
+  excludePlans: z.array(ExcludedMediatedPlanSchema).optional(),
+  openLaunchIds: z.array(z.string().min(1)).optional(),
+  markUsedAtOrAfter: z.string().min(1).optional(),
   audit: PreparedAuditSchema.optional(),
 }).strict();
 
@@ -357,9 +369,44 @@ const UseListInputSchema = z
     grantId: z.string().min(1).optional(),
     planId: z.string().min(1).optional(),
     receiptId: z.string().min(1).optional(),
+    launchId: z.string().min(1).optional(),
     outcome: z.enum(['succeeded', 'failed', 'denied']).optional(),
+    openStopWishOnly: z.boolean().optional(),
   })
   .strict();
+
+const UseStopWishInputSchema = z.discriminatedUnion('action', [
+  z
+    .object({
+      action: z.literal('mark-plan-launch'),
+      ownerScope: z.enum(['server', 'workspace']),
+      workspaceId: z.string().min(1).optional(),
+      planId: z.string().min(1),
+      launchId: z.string().min(1),
+      requestedAt: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('mark-reference'),
+      ownerScope: z.enum(['server', 'workspace']),
+      workspaceId: z.string().min(1).optional(),
+      referenceId: z.string().min(1),
+      requestedAt: z.string().min(1),
+      excludePlans: z.array(ExcludedMediatedPlanSchema).optional(),
+      openLaunchIds: z.array(z.string().min(1)).optional(),
+      markUsedAtOrAfter: z.string().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('clear-launches'),
+      ownerScope: z.enum(['server', 'workspace']),
+      workspaceId: z.string().min(1).optional(),
+      launchIds: z.array(z.string().min(1)).min(1),
+    })
+    .strict(),
+]);
 
 const UseCreateInputSchema = z
   .object({
@@ -379,6 +426,7 @@ const UseCreateInputSchema = z
     failureCode: z.string().nullable().optional(),
     auditEventId: z.string().nullable().optional(),
     usedAt: z.string().min(1),
+    stopRequestedAt: z.string().min(1).nullable().optional(),
     audit: PreparedAuditSchema.optional(),
   })
   .strict();
@@ -408,8 +456,7 @@ const ThreadLoginReadInputSchema = z
 const BindingMutateInputSchema = z.discriminatedUnion('action', [
   z
     .object({
-      action: z.literal('revoke-withdraw'),
-      receiptId: z.string().min(1),
+      action: z.literal('revoke-withdraw-recovery'),
       planId: z.string().min(1),
       launchId: z.string().min(1),
     })
@@ -561,8 +608,110 @@ const USE_COLUMNS = `
   outcome,
   failure_code,
   audit_event_id,
-  used_at
+  used_at,
+  stop_requested_at
 `;
+
+/**
+ * Marks `stop_requested_at` on every succeeded launch-linked use of a reference except uses whose
+ * recorded injection plan is proven to use the secret only through OpenKit (`excludePlans`).
+ * Uses the same plan-level decision as `findCredentialHolders`; unreadable or missing plans are
+ * not excluded and fail closed as value holders. Missing `vault_use_records` fails closed.
+ */
+function markReferenceStopWishesInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly referenceId: string;
+    readonly requestedAt: string;
+    readonly excludePlans?:
+      | readonly { readonly planId: string; readonly grantId: string }[]
+      | undefined;
+    readonly openLaunchIds?: readonly string[] | undefined;
+    readonly markUsedAtOrAfter?: string | undefined;
+  }
+): { readonly markedCount: number; readonly launchIds: readonly string[] } {
+  const excludedPlanGrant = new Map(
+    (input.excludePlans ?? []).map(({ planId, grantId }) => [planId, grantId])
+  );
+  const openLaunches = input.openLaunchIds ? new Set(input.openLaunchIds) : null;
+  const rows = tx.all<{
+    readonly use_id: string;
+    readonly grant_id: string | null;
+    readonly plan_id: string | null;
+    readonly launch_id: string;
+    readonly used_at: string;
+  }>(
+    `SELECT use_id, grant_id, plan_id, launch_id, used_at FROM vault_use_records
+     WHERE vault_reference_id = ? AND outcome = 'succeeded' AND launch_id IS NOT NULL`,
+    input.referenceId
+  );
+  let markedCount = 0;
+  const launchIds = new Set<string>();
+  for (const row of rows) {
+    if (
+      row.plan_id !== null &&
+      row.grant_id !== null &&
+      excludedPlanGrant.get(row.plan_id) === row.grant_id
+    ) {
+      continue;
+    }
+    if (
+      openLaunches !== null &&
+      !openLaunches.has(row.launch_id) &&
+      (input.markUsedAtOrAfter === undefined || row.used_at < input.markUsedAtOrAfter)
+    ) {
+      continue;
+    }
+    const updated = tx.run(
+      'UPDATE vault_use_records SET stop_requested_at = COALESCE(stop_requested_at, ?) WHERE use_id = ?',
+      input.requestedAt,
+      row.use_id
+    );
+    if (updated.changes > 0) markedCount += updated.changes;
+    launchIds.add(row.launch_id);
+  }
+  return { markedCount, launchIds: [...launchIds] };
+}
+
+/**
+ * Carries over open emergency stop wishes (`stop_requested_at IS NOT NULL`) from a replaced live
+ * Workspace database into a restored generation so an older backup never forgets an unproved stop.
+ * Lives in `vault-storage.ts` so `vault_use_records` has one single writer across the repository.
+ */
+export function carryOverOpenStopWishesInTx(tx: StorageWriteTx, replaced: StorageReadTx): void {
+  const openWishes = replaced.all<VaultUseRow>(
+    'SELECT * FROM vault_use_records WHERE stop_requested_at IS NOT NULL'
+  );
+  for (const row of openWishes) {
+    mapVaultUseRow(row);
+    tx.run(
+      `INSERT INTO vault_use_records (
+        use_id, owner_scope, workspace_id, vault_reference_id, material_version, backend_kind,
+        resolving_path, grant_id, plan_id, receipt_id, launch_id, capability_call_id, outcome,
+        failure_code, audit_event_id, used_at, stop_requested_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(use_id) DO UPDATE SET
+        stop_requested_at = COALESCE(vault_use_records.stop_requested_at, excluded.stop_requested_at)`,
+      row.use_id,
+      row.owner_scope,
+      row.workspace_id,
+      row.vault_reference_id,
+      row.material_version,
+      row.backend_kind,
+      row.resolving_path,
+      row.grant_id,
+      row.plan_id,
+      row.receipt_id,
+      row.launch_id,
+      row.capability_call_id,
+      row.outcome,
+      row.failure_code,
+      row.audit_event_id,
+      row.used_at,
+      row.stop_requested_at ?? null
+    );
+  }
+}
 
 function stampOwner<T extends object>(
   row: T,
@@ -935,7 +1084,7 @@ export function cascadeGrantRevocationInTx(
            plan.injection_visibility = 'gateway-only'
            OR (
              plan.backend_capability_requirement = 'worker-control'
-             AND plan.injection_visibility IN ('external-handle', 'runtime-token')
+             AND plan.injection_visibility = 'external-handle'
            )
          )
      ) THEN 'revoked' ELSE 'stale-session' END
@@ -1683,6 +1832,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         readonly reference: VaultReferenceRecord;
         readonly revokedGrantIds: readonly string[];
         readonly origin: VaultSupplyOrigin;
+        readonly stopRequestedLaunchIds: readonly string[];
       },
     answer: {
       requested: (_ctx: StorageReadContext, payload: z.infer<typeof ReferenceRevokeInputSchema>) =>
@@ -1726,6 +1876,16 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           );
         }
       }
+      let stopRequestedLaunchIds: readonly string[] = [];
+      if (payload.markStopRequestedAt && ctx.scope !== 'user') {
+        stopRequestedLaunchIds = markReferenceStopWishesInTx(ctx.tx, {
+          referenceId: payload.referenceId,
+          requestedAt: payload.markStopRequestedAt,
+          excludePlans: payload.excludePlans,
+          openLaunchIds: payload.openLaunchIds,
+          markUsedAtOrAfter: payload.markUsedAtOrAfter,
+        }).launchIds;
+      }
       const origin = originFromContext(ctx, payload);
       // When revoking on Core (server scope), cascade plans, run-bound tokens, and receipts in the SAME tx.
       if (ctx.scope === 'core') {
@@ -1739,7 +1899,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       }
       const stored = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
       if (!stored) refuse('vault_reference_not_found', 'reference-readback');
-      return { reference: stored, revokedGrantIds, origin };
+      return { reference: stored, revokedGrantIds, origin, stopRequestedLaunchIds };
     },
   },
 
@@ -2742,9 +2902,16 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         where.push('receipt_id = ?');
         params.push(payload.receiptId);
       }
+      if (payload.launchId) {
+        where.push('launch_id = ?');
+        params.push(payload.launchId);
+      }
       if (payload.outcome) {
         where.push('outcome = ?');
         params.push(payload.outcome);
+      }
+      if (payload.openStopWishOnly) {
+        where.push('stop_requested_at IS NOT NULL');
       }
       const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
       const rows = ctx.tx.all<VaultUseRow>(
@@ -2752,6 +2919,61 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         ...params
       );
       return rows.map(mapVaultUseRow);
+    },
+  },
+
+  useStopWish: {
+    kind: 'write',
+    op: 'vault.use.stop-wish',
+    families: ['core', 'workspace'],
+    validateInput: (payload: unknown): z.infer<typeof UseStopWishInputSchema> =>
+      UseStopWishInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof UseStopWishInputSchema>) =>
+      payload.ownerScope === 'workspace' && payload.workspaceId
+        ? `workspace:${payload.workspaceId}`
+        : 'core',
+    authorize: (ctx: StorageReadContext, payload: z.infer<typeof UseStopWishInputSchema>) => {
+      if (
+        (payload.ownerScope === 'server' && ctx.scope !== 'core') ||
+        (payload.ownerScope === 'workspace' && ctx.scope !== 'workspace')
+      ) {
+        refuse('invalid_request', 'use-stop-wish-scope-mismatch', 'validate');
+      }
+      return { allowed: true as const, grant: null };
+    },
+    validateOutput: (value: unknown) => value,
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: z.infer<typeof UseStopWishInputSchema>) => {
+      if (payload.action === 'mark-plan-launch') {
+        const result = ctx.tx.run(
+          `UPDATE vault_use_records
+           SET stop_requested_at = COALESCE(stop_requested_at, ?)
+           WHERE plan_id = ? AND launch_id = ? AND outcome = 'succeeded'`,
+          payload.requestedAt,
+          payload.planId,
+          payload.launchId
+        );
+        return { markedCount: result.changes };
+      }
+      if (payload.action === 'mark-reference') {
+        const { markedCount } = markReferenceStopWishesInTx(ctx.tx, {
+          referenceId: payload.referenceId,
+          requestedAt: payload.requestedAt,
+          excludePlans: payload.excludePlans,
+          openLaunchIds: payload.openLaunchIds,
+          markUsedAtOrAfter: payload.markUsedAtOrAfter,
+        });
+        return { markedCount };
+      }
+      const uniqueLaunchIds = [...new Set(payload.launchIds)];
+      const updated = ctx.tx.run(
+        `UPDATE vault_use_records SET stop_requested_at = NULL
+         WHERE stop_requested_at IS NOT NULL
+           AND launch_id IN (SELECT value FROM json_each(?))`,
+        JSON.stringify(uniqueLaunchIds)
+      );
+      return { clearedCount: updated.changes };
     },
   },
 
@@ -2867,8 +3089,9 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           outcome,
           failure_code,
           audit_event_id,
-          used_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          used_at,
+          stop_requested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         payload.useId,
         payload.ownerScope,
         payload.workspaceId ?? null,
@@ -2884,7 +3107,8 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         payload.outcome,
         payload.failureCode ?? null,
         payload.auditEventId ?? null,
-        payload.usedAt
+        payload.usedAt,
+        payload.stopRequestedAt ?? null
       );
       if (inserted.changes !== 1) {
         refuse('vault_use_conflict', 'use-insert-conflict');
@@ -3012,23 +3236,12 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     receipt: { mode: 'none' },
     handler: (ctx: StorageWriteContext, payload: z.infer<typeof BindingMutateInputSchema>) => {
       switch (payload.action) {
-        case 'revoke-withdraw': {
-          const active = ctx.tx.all<{ receipt_id: string }>(
-            `SELECT receipt_id FROM vault_injection_receipts
-             WHERE plan_id = ? AND launch_id = ? AND revocation_status = 'active'`,
+        case 'revoke-withdraw-recovery': {
+          ctx.tx.run(
+            "UPDATE vault_injection_receipts SET revocation_status = 'stale-session' WHERE plan_id = ? AND launch_id = ? AND revocation_status = 'active'",
             payload.planId,
             payload.launchId
           );
-          if (active.length !== 1 || active[0]!.receipt_id !== payload.receiptId) {
-            refuse('vault_receipt_conflict', 'binding-revoke-active-match');
-          }
-          const changed = ctx.tx.run(
-            "UPDATE vault_injection_receipts SET revocation_status = 'stale-session' WHERE receipt_id = ? AND revocation_status = 'active'",
-            payload.receiptId
-          );
-          if (changed.changes !== 1) {
-            refuse('vault_receipt_conflict', 'binding-revoke-cas');
-          }
           ctx.tx.run(
             "UPDATE vault_injection_plans SET status = 'revoked' WHERE plan_id = ? AND status = 'active'",
             payload.planId
@@ -3381,6 +3594,13 @@ export async function revokeVaultReferenceOffMain(
     readonly referenceId: string;
     readonly owner?: VaultOwnerScopeTarget | undefined;
     readonly now?: (() => string) | string | undefined;
+    readonly markStopRequestedAt?: string | undefined;
+    readonly excludePlans?:
+      | readonly { readonly planId: string; readonly grantId: string }[]
+      | undefined;
+    readonly openLaunchIds?: readonly string[] | undefined;
+    readonly markUsedAtOrAfter?: string | undefined;
+    readonly onStopWishMarkFailed?: ((error: unknown) => void) | undefined;
     readonly audit?: PreparedAuditEvent | undefined;
   }
 ): Promise<VaultReferenceRecord> {
@@ -3400,17 +3620,67 @@ export async function revokeVaultReferenceOffMain(
     ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
     referenceId: input.referenceId,
     ...(nowStr !== undefined ? { now: nowStr } : {}),
+    ...(input.markStopRequestedAt !== undefined
+      ? { markStopRequestedAt: input.markStopRequestedAt }
+      : {}),
+    ...(input.excludePlans !== undefined ? { excludePlans: [...input.excludePlans] } : {}),
+    ...(input.openLaunchIds !== undefined ? { openLaunchIds: [...input.openLaunchIds] } : {}),
+    ...(input.markUsedAtOrAfter !== undefined
+      ? { markUsedAtOrAfter: input.markUsedAtOrAfter }
+      : {}),
+  };
+  const isDefiniteUncommittedWriteError = (error: unknown): boolean =>
+    error instanceof ControlStoreWorkerError &&
+    (error.code === 'sql-failed' || error.code === 'constraint') &&
+    error.commit === 'not-committed';
+  const writeRevoke = async (withAudit: boolean) => {
+    const payload = {
+      ...request,
+      ...(withAudit && input.audit !== undefined ? { audit: input.audit } : {}),
+    };
+    try {
+      return await getCoreStorageClient(dataRoot).write(target, vaultOps.referenceRevoke, payload);
+    } catch (firstError) {
+      if (request.markStopRequestedAt === undefined || !isDefiniteUncommittedWriteError(firstError))
+        throw firstError;
+      // The refused attempt committed nothing, so retry the combined write once so a transient
+      // storage fault completes on the normal durable path before falling back.
+      try {
+        return await getCoreStorageClient(dataRoot).write(
+          target,
+          vaultOps.referenceRevoke,
+          payload
+        );
+      } catch (secondError) {
+        if (!isDefiniteUncommittedWriteError(secondError)) throw secondError;
+        const {
+          markStopRequestedAt: _omitWish,
+          excludePlans: _omitExcl,
+          openLaunchIds: _omitOpen,
+          markUsedAtOrAfter: _omitAfter,
+          ...revokeOnly
+        } = payload;
+        const result = await getCoreStorageClient(dataRoot).write(
+          target,
+          vaultOps.referenceRevoke,
+          revokeOnly
+        );
+        // A damaged or unwritable vault_use_records table must never block revoking the secret and
+        // its grants, and the failed stop-wish persistence must be logged and reported to the caller.
+        logRedactedErrorCause('vault.stop_wish_mark_failed', secondError, {
+          referenceId: input.referenceId,
+        });
+        input.onStopWishMarkFailed?.(secondError);
+        return result;
+      }
+    }
   };
   const { value } = await decidedWrite(
-    () =>
-      getCoreStorageClient(dataRoot).write(target, vaultOps.referenceRevoke, {
-        ...request,
-        ...(input.audit !== undefined ? { audit: input.audit } : {}),
-      }),
+    () => writeRevoke(true),
     async () =>
       (await getVaultReferenceOffMain(dataRoot, owner, input.referenceId))?.status === 'revoked'
         ? // It is stored with its record. The same write again only tells what follows from it.
-          getCoreStorageClient(dataRoot).write(target, vaultOps.referenceRevoke, request)
+          writeRevoke(false)
         : null
   );
   // The server database holds its grants, plans and receipts together, so that write did everything.
@@ -4222,25 +4492,6 @@ export async function replaceVaultInjectionReceiptOffMain(
  * Revokes one use of a secret at the start of a Worker: its plan, and the one receipt that counts. The
  * receipt then says that the Worker had the secret, because this alone takes nothing out of a Sandbox.
  */
-export async function revokeVaultBindingOffMain(
-  dataRoot: string,
-  binding: { readonly planId: string; readonly launchId: string; readonly receiptId: string }
-): Promise<void> {
-  await decidedWrite<true>(
-    async () => {
-      await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.bindingMutate, {
-        action: 'revoke-withdraw',
-        ...binding,
-      });
-      return true;
-    },
-    async () =>
-      (await getVaultInjectionPlanOffMain(dataRoot, binding.planId))?.status === 'revoked'
-        ? true
-        : null
-  );
-}
-
 /** Ends those of these receipts that still count. A receipt that does not exist stays absent. */
 export async function endVaultInjectionReceiptsOffMain(
   dataRoot: string,
@@ -4269,6 +4520,162 @@ export async function getVaultUseRecordOffMain(
   });
 }
 
+/** Closes a plan and all of its active receipts for one launch after crash recovery of a binding stop wish. */
+export async function recoverRevokedVaultBindingOffMain(
+  dataRoot: string,
+  binding: { readonly planId: string; readonly launchId: string }
+): Promise<void> {
+  await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.bindingMutate, {
+    action: 'revoke-withdraw-recovery',
+    planId: binding.planId,
+    launchId: binding.launchId,
+  });
+}
+
+/** Marks an open emergency stop wish on the Workspace or Core Vault use rows for one plan and launch. */
+export async function markPlanLaunchStopRequestedOffMain(
+  dataRoot: string,
+  input: {
+    readonly ownerScope: 'server' | 'workspace';
+    readonly workspaceId?: string | null;
+    readonly planId: string;
+    readonly launchId: string;
+    readonly requestedAt?: string;
+  }
+): Promise<{ readonly markedCount: number }> {
+  const target =
+    input.ownerScope === 'workspace' && input.workspaceId
+      ? await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' })
+      : coreTarget(dataRoot);
+  const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.useStopWish, {
+    action: 'mark-plan-launch',
+    ownerScope: input.ownerScope,
+    ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
+    planId: input.planId,
+    launchId: input.launchId,
+    requestedAt: input.requestedAt ?? new Date().toISOString(),
+  });
+  return value as { readonly markedCount: number };
+}
+
+/** Marks an open emergency stop wish on value-bearing Vault use rows for a secret in one owner database. */
+export async function markReferenceStopRequestedOffMain(
+  dataRoot: string,
+  owner: { readonly ownerScope: 'server' | 'workspace'; readonly workspaceId?: string | null },
+  input: {
+    readonly referenceId: string;
+    readonly requestedAt?: string;
+    readonly excludePlans?: readonly { readonly planId: string; readonly grantId: string }[];
+    readonly openLaunchIds?: readonly string[];
+    readonly markUsedAtOrAfter?: string;
+  }
+): Promise<{ readonly markedCount: number }> {
+  const target =
+    owner.ownerScope === 'workspace' && owner.workspaceId
+      ? await workspaceTarget(dataRoot, owner.workspaceId, { access: 'write' })
+      : coreTarget(dataRoot);
+  const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.useStopWish, {
+    action: 'mark-reference',
+    ownerScope: owner.ownerScope,
+    ...(owner.workspaceId ? { workspaceId: owner.workspaceId } : {}),
+    referenceId: input.referenceId,
+    requestedAt: input.requestedAt ?? new Date().toISOString(),
+    ...(input.excludePlans ? { excludePlans: [...input.excludePlans] } : {}),
+    ...(input.openLaunchIds ? { openLaunchIds: [...input.openLaunchIds] } : {}),
+    ...(input.markUsedAtOrAfter ? { markUsedAtOrAfter: input.markUsedAtOrAfter } : {}),
+  });
+  return value as { readonly markedCount: number };
+}
+
+/** Clears open stop wishes on proved-stopped launches in one owner database. */
+export async function clearStopRequestedUsesOffMain(
+  dataRoot: string,
+  owner: { readonly ownerScope: 'server' | 'workspace'; readonly workspaceId?: string | null },
+  launchIds: readonly string[]
+): Promise<{ readonly clearedCount: number }> {
+  if (launchIds.length === 0) return { clearedCount: 0 };
+  const target =
+    owner.ownerScope === 'workspace' && owner.workspaceId
+      ? await workspaceTarget(dataRoot, owner.workspaceId, { access: 'write' })
+      : coreTarget(dataRoot);
+  const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.useStopWish, {
+    action: 'clear-launches',
+    ownerScope: owner.ownerScope,
+    ...(owner.workspaceId ? { workspaceId: owner.workspaceId } : {}),
+    launchIds: [...new Set(launchIds)],
+  });
+  return value as { readonly clearedCount: number };
+}
+
+/** Store whose open emergency stop wishes could not be read during a scan. */
+export interface UnreadStopWishStore {
+  readonly storeKey: string;
+  readonly workspaceId: string | null;
+  readonly error: unknown;
+}
+
+/** Lists every open stop wish across Core and all active/archiving/archived Workspaces. */
+export async function listOpenStopRequestedUsesOffMain(dataRoot: string): Promise<{
+  readonly uses: readonly VaultUseRecord[];
+  readonly unread: readonly UnreadStopWishStore[];
+}> {
+  const uses: VaultUseRecord[] = [];
+  const unread: UnreadStopWishStore[] = [];
+  try {
+    uses.push(
+      ...(await listVaultUseRecordsOffMain(
+        dataRoot,
+        { ownerScope: 'server' },
+        { openStopWishOnly: true }
+      ))
+    );
+  } catch (error) {
+    unread.push({ storeKey: 'server', workspaceId: null, error });
+  }
+  try {
+    const homes = await listVaultHomesOffMain(dataRoot);
+    for (const { workspaceId, lifecycleState } of homes.workspaces) {
+      // Archived Workspaces cannot hold open Sandboxes and stay closed/clean at rest after boot migration.
+      if (lifecycleState === 'archived') continue;
+      try {
+        uses.push(
+          ...(await listVaultUseRecordsOffMain(
+            dataRoot,
+            { ownerScope: 'workspace', workspaceId },
+            { openStopWishOnly: true }
+          ))
+        );
+      } catch (error) {
+        unread.push({ storeKey: `workspace:${workspaceId}`, workspaceId, error });
+      }
+    }
+  } catch (error) {
+    unread.push({ storeKey: 'workspaces', workspaceId: null, error });
+  }
+  return { uses, unread };
+}
+
+/** Returns whether a launch currently has an open emergency stop wish recorded in its Workspace or Core DB. */
+export async function hasOpenStopRequestForLaunchOffMain(
+  dataRoot: string,
+  input: { readonly workspaceId?: string | null; readonly launchId: string }
+): Promise<boolean> {
+  if (input.workspaceId) {
+    const workspaceUses = await listVaultUseRecordsOffMain(
+      dataRoot,
+      { ownerScope: 'workspace', workspaceId: input.workspaceId },
+      { launchId: input.launchId, openStopWishOnly: true }
+    );
+    if (workspaceUses.length > 0) return true;
+  }
+  const coreUses = await listVaultUseRecordsOffMain(
+    dataRoot,
+    { ownerScope: 'server' },
+    { launchId: input.launchId, openStopWishOnly: true }
+  );
+  return coreUses.length > 0;
+}
+
 export async function listVaultUseRecordsOffMain(
   dataRoot: string,
   owner: { readonly ownerScope: 'server' | 'workspace'; readonly workspaceId?: string | null },
@@ -4277,7 +4684,9 @@ export async function listVaultUseRecordsOffMain(
     readonly grantId?: string;
     readonly planId?: string;
     readonly receiptId?: string;
+    readonly launchId?: string;
     readonly outcome?: 'succeeded' | 'failed' | 'denied';
+    readonly openStopWishOnly?: boolean;
   }
 ): Promise<VaultUseRecord[]> {
   const target =
@@ -4315,6 +4724,7 @@ export async function createVaultUseRecordOffMain(
     ...(input.failureCode !== undefined ? { failureCode: input.failureCode } : {}),
     ...(input.auditEventId !== undefined ? { auditEventId: input.auditEventId } : {}),
     usedAt: input.usedAt,
+    ...(input.stopRequestedAt !== undefined ? { stopRequestedAt: input.stopRequestedAt } : {}),
     ...(input.audit !== undefined ? { audit: input.audit } : {}),
   });
   return value;

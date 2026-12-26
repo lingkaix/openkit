@@ -6,9 +6,12 @@ import type { OperationDefinition } from './operation-contract.js';
 import {
   CreateWorkspaceVaultGrantRequestSchema,
   CreateWorkspaceVaultSecretRequestSchema,
+  EmergencyRevokeWorkspaceVaultSecretResponseSchema,
   ListVaultLoginsResponseSchema,
   NarrowWorkspaceVaultGrantRequestSchema,
   NarrowWorkspaceVaultGrantResponseSchema,
+  QuarantineVaultLoginResponseSchema,
+  RevokeVaultBindingResponseSchema,
   RevokeWorkspaceVaultGrantResponseSchema,
   RevokeWorkspaceVaultSecretResponseSchema,
   RotateWorkspaceVaultSecretRequestSchema,
@@ -26,6 +29,8 @@ import {
   VaultAdminWorkspaceReferenceSchema,
   VaultLoginReferenceRequestSchema,
   VaultLoginViewSchema,
+  WithdrawalPreviewRequestSchema,
+  WithdrawalPreviewResponseSchema,
 } from './vault-admin.js';
 import {
   IssueRequestedVaultGrantSchema,
@@ -80,9 +85,10 @@ export const VAULT_OPERATION_DEFINITIONS = {
   'vault.login-quarantine': {
     stability: 'release-coupled',
     ...personalLoginContract,
-    description: 'Restrict an owned active harness Login without revoking its material or grants.',
+    description:
+      'Restrict an owned active harness Login without revoking its material or grants, stop holders, and report remaining holders.',
     inputSchema: VaultLoginReferenceRequestSchema,
-    outputSchema: VaultLoginViewSchema,
+    outputSchema: QuarantineVaultLoginResponseSchema,
     mutating: true,
     insertionPoints: { ...personalLoginInterception, crossings: ['admission', 'mutation'] },
   },
@@ -177,7 +183,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
   'vault.binding-revoke': {
     stability: 'release-coupled',
     description:
-      'Take a secret back from the one Worker that got it at its start. OpenKit stops that Worker and answers when the stop is proved. The grant stays, so the next Worker gets the secret again.',
+      'Take a secret back from the one Worker that got it at its start. OpenKit records the stop request, stops that Worker, and reports stopped and remaining holders. The grant stays, so the next Worker gets the secret again.',
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
@@ -190,14 +196,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
         requestId: z.uuid(),
       })
       .strict(),
-    outputSchema: z
-      .object({
-        planId: z.string().min(1),
-        receiptId: z.string().min(1),
-        state: z.literal('removed'),
-        fenceRef: z.string().min(1).nullable(),
-      })
-      .strict(),
+    outputSchema: RevokeVaultBindingResponseSchema,
     credentials: [
       'local-user',
       'user-session',
@@ -417,7 +416,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
   'vault.secret-revoke': {
     stability: 'release-coupled',
     description:
-      'Revoke Workspace secret material and its dependent grants and injection projections.',
+      'Ordinary withdrawal of a Workspace secret and its dependent grants. Stops no Workers and reports Turns that already hold the value.',
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
@@ -430,6 +429,38 @@ export const VAULT_OPERATION_DEFINITIONS = {
     target: { kind: 'workspace' },
     policyOperation: 'vault.withdraw',
     mutating: true,
+  },
+  'vault.secret-emergency-revoke': {
+    stability: 'release-coupled',
+    description:
+      'Emergency withdrawal of a Workspace secret and its dependent grants. Stops every Worker that has or may have the value and reports stopped and remaining holders. Signed-in human session only.',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    inputSchema: z
+      .object({ workspaceId: WorkspaceIdSchema, referenceId: VaultReferenceIdSchema })
+      .strict(),
+    outputSchema: EmergencyRevokeWorkspaceVaultSecretResponseSchema,
+    credentials: ['local-user', 'user-session'],
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    policyOperation: 'vault.withdraw',
+    mutating: true,
+  },
+  'vault.withdrawal-preview': {
+    stability: 'release-coupled',
+    description:
+      'Preview the impact of withdrawing a Workspace secret or grant, including Workers holding the value, Workers using it through OpenKit, affected Agents and tool servers, and file closure.',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    inputSchema: WithdrawalPreviewRequestSchema,
+    outputSchema: WithdrawalPreviewResponseSchema,
+    credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    policyOperation: 'vault.withdraw',
+    mutating: false,
   },
   'vault.grant-create': {
     stability: 'release-coupled',
@@ -462,7 +493,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
   'vault.grant-narrow': {
     stability: 'settled',
     description:
-      'Revoke a workspace grant and issue a strictly narrower replacement; bindings require an explicit update.',
+      'Ordinary withdrawal of a Workspace grant replaced with a strictly narrower grant; stops no Workers and reports Turns that hold the value. Bindings require an explicit update.',
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
@@ -503,7 +534,8 @@ export const VAULT_OPERATION_DEFINITIONS = {
   },
   'vault.grant-revoke': {
     stability: 'settled',
-    description: 'Revoke a Workspace grant and its dependent injection projections.',
+    description:
+      'Ordinary withdrawal of a Workspace grant and its dependent injection projections. Stops no Workers and reports Turns that already hold the value.',
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,

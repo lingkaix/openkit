@@ -98,6 +98,8 @@ export const VaultGrantRequestViewSchema = z
     decidingActorId: UserIdSchema.nullable(),
     grantId: VaultGrantIdSchema.nullable(),
     createdAt: z.string().datetime(),
+    handsOutSecretValue: z.boolean(),
+    valueDisclosure: z.string().nullable(),
     effect: ApprovalEffectPreviewSchema,
     canApprove: z.boolean(),
     canIssue: z.boolean(),

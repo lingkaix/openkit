@@ -346,12 +346,39 @@ function credentialOf(entry: OwnedEntry): string {
 const takesCredential = (definition: OperationDefinition, entry: OwnedEntry): boolean =>
   (definition.credentials as readonly string[]).includes(credentialOf(entry));
 
+/** Operations that only a signed-in person (or local user) may run, never an access token. */
+function isHumanSessionOnly(definition: OperationDefinition): boolean {
+  const credentials = definition.credentials as readonly string[];
+  return (
+    credentials.includes('user-session') &&
+    !credentials.includes('user-bearer') &&
+    !credentials.includes('deployment-administrator')
+  );
+}
+
+function humanSessionRequired(id: OperationId | null): OperationError {
+  const message =
+    id === 'vault.secret-emergency-revoke'
+      ? 'Only a signed-in person can do this. Sign in to OpenKit in the Web and choose the emergency withdrawal there.'
+      : 'Only a signed-in person can do this. Sign in to OpenKit in the Web and do it there.';
+  return new OperationError('human_session_required', message, 403);
+}
+
 function requireCredential(
   id: OperationId | null,
   definition: OperationDefinition,
   entry: OwnedEntry
 ): void {
   if (takesCredential(definition, entry)) return;
+  // Defer token refusal on human-session-only operations until after scope authorization so a
+  // caller lacking the underlying right still receives the ordinary refusal.
+  if (
+    entry.kind === 'public' &&
+    entry.actor.kind === 'token' &&
+    isHumanSessionOnly(definition) &&
+    definition.scope.kind !== 'actor-quick-chat-workspace'
+  )
+    return;
   if (entry.kind === 'coordinator' && id === 'goal.intent.revise')
     throw new OperationError(
       'coordinator_authority_denied',
@@ -651,6 +678,12 @@ async function admit(
   const conversation = id === 'conversation.submit';
   if (!conversation) await requireExposure(owner, { ...call, entry });
   const admission = await admitScope(owner, { ...call, entry }, memory);
+  if (
+    entry.kind === 'public' &&
+    entry.actor.kind === 'token' &&
+    !takesCredential(definition, entry)
+  )
+    throw humanSessionRequired(id);
   if (!(await permitsCaller(owner, id, definition, input, caller))) throw denied();
   if (conversation) await requireExposure(owner, { ...call, entry }, admission.scope);
 

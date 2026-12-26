@@ -15,6 +15,13 @@
       "when": 1798300000000,
       "tag": "0001_scope_owner_guards",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798350000000,
+      "tag": "0002_vault_use_stop_requested_at",
+      "breakpoints": true
     }
   ]
 }

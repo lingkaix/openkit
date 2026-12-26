@@ -41,6 +41,7 @@ import {
   moveAcceptedBase,
   type RawWorkspaceCapture,
   RawWorkspaceCaptureV1Schema,
+  readUncollectedRecords,
   readWorkspaceCollection,
   readWorkspaceSnapshotCursor,
   recoverWorkspaceSnapshotCursor,
@@ -316,7 +317,8 @@ export type FilesCaptureReadQuery =
       readonly workSlot: string;
       readonly collectionId: string;
     }
-  | { readonly kind: 'bundle'; readonly collectionId: string };
+  | { readonly kind: 'bundle'; readonly collectionId: string }
+  | { readonly kind: 'uncollected-launches' };
 
 /** Files-owned off-Main Sync, Capture, Review, Apply and Reconciliation storage operations. */
 export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', {
@@ -1395,6 +1397,26 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             return readRetainedV1({ schemaVersion: row.schema_version }, () =>
               EvidenceBundleRecordSchema.parse(JSON.parse(row.payload_json))
             );
+          }
+          case 'uncollected-launches': {
+            const places = ctx.tx.all<{
+              readonly storage_ref: string;
+              readonly work_slot: string;
+            }>(
+              `SELECT DISTINCT storage_ref, work_slot FROM workspace_snapshot_collections
+               WHERE workspace_id = ?`,
+              input.workspaceId
+            );
+            const launchIds = new Set<string>();
+            for (const place of places) {
+              const { uncollected } = readUncollectedRecords(ctx.tx, {
+                workspaceId: input.workspaceId,
+                storageRef: place.storage_ref,
+                workSlot: place.work_slot,
+              });
+              for (const worker of uncollected) launchIds.add(worker.launchId);
+            }
+            return { launchIds: [...launchIds] };
           }
         }
       } catch (error: unknown) {

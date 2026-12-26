@@ -3,13 +3,31 @@ import {
   LaunchIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
+  VaultGrantIdSchema,
   VaultReferenceIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
-import { InjectionVisibilitySchema } from '@openkit/protocol/retained';
+import { handsOutSecretValue, InjectionVisibilitySchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { addRawSecretIssues } from './raw-secrets.js';
 import { WorkspaceVaultGrantSchema } from './vault-injection.js';
+
+export { handsOutSecretValue };
+
+/** Single disclosure shown whenever a grant or grant request uses a path that hands out the value. */
+export const GRANT_VALUE_HANDOUT_DISCLOSURE =
+  'The Worker gets the value itself. If you withdraw the grant later, a Worker that already has the value keeps it until it ends, and a copy outside OpenKit keeps working.';
+
+/** Returns the single grant disclosure sentence when any delivery path hands out the value, else null. */
+export function grantValueDisclosure(paths: readonly string[]): string | null {
+  return paths.some(handsOutSecretValue) ? GRANT_VALUE_HANDOUT_DISCLOSURE : null;
+}
+
+/** Provider revocation page URL for known secret kinds, or null when no fixed provider page is known. */
+export function providerRevocationUrlForSecretKind(secretKind: string): string | null {
+  if (secretKind === 'github-token') return 'https://github.com/settings/tokens';
+  return null;
+}
 
 /** Vault admin backend kinds exposed through the App API. */
 export const VaultAdminBackendKindSchema = z.enum(['encrypted-file']);
@@ -104,22 +122,130 @@ export const VaultAdminWorkspaceReferenceSchema = z
     addRawSecretIssues(value, ctx, []);
   });
 
-/** What a withdrawal cannot take back. The withdrawal itself is complete. */
+/** One Turn whose Worker holds or uses a credential. */
+export const CredentialHolderTurnSchema = z
+  .object({ threadId: ThreadIdSchema, turnId: TurnIdSchema })
+  .strict();
+
+/**
+ * Uniform holder list used across withdrawal preview, ordinary withdrawal, and emergency withdrawal.
+ * `turns` names holders whose Thread the caller may read; `hiddenCount` counts holders whose Thread
+ * the caller may not read; `complete` is false whenever a use, plan, or Sandbox record could not be read.
+ */
+export const CredentialHoldersSchema = z
+  .object({
+    turns: z.array(CredentialHolderTurnSchema),
+    hiddenCount: z.number().int().nonnegative(),
+    complete: z.boolean(),
+  })
+  .strict();
+
+/** What an ordinary withdrawal cannot take back. The withdrawal itself is complete. */
 const KeptCredentialSchema = {
-  keptByTurns: z
-    .array(z.object({ threadId: ThreadIdSchema, turnId: TurnIdSchema }).strict())
-    .describe(
-      'The Turns whose Worker can have the credential from a credential program. The Worker keeps it until its Sandbox stops, which can be after the end of the Turn. OpenKit stops the Sandbox by itself after that end and needs a connected Host for it. A Turn is in the list until that stop is proved, and the same request gives the current list.'
-    ),
+  keptByTurns: CredentialHoldersSchema.describe(
+    'The Turns whose Worker already has or may have the credential value. The Worker keeps it until its Sandbox stops. OpenKit stops no Worker for an ordinary withdrawal.'
+  ),
 };
 
-/** A revoked Workspace secret, and who keeps it for a while. */
+/** A revoked Workspace secret, whether its stored material was erased, and who keeps it for a while. */
 export const RevokeWorkspaceVaultSecretResponseSchema =
-  VaultAdminWorkspaceReferenceSchema.safeExtend(KeptCredentialSchema);
+  VaultAdminWorkspaceReferenceSchema.safeExtend({
+    storedValueErased: z.boolean(),
+    providerRevocationUrl: z.string().nullable(),
+    ...KeptCredentialSchema,
+  });
 
 /** A revoked Workspace grant, and who keeps its credential for a while. */
 export const RevokeWorkspaceVaultGrantResponseSchema =
   WorkspaceVaultGrantSchema.safeExtend(KeptCredentialSchema);
+
+/** Emergency revocation of a Workspace secret: stops holders and reports who was stopped and who may still have the value. */
+export const EmergencyRevokeWorkspaceVaultSecretResponseSchema =
+  VaultAdminWorkspaceReferenceSchema.safeExtend({
+    storedValueErased: z.boolean(),
+    stoppedTurns: CredentialHoldersSchema,
+    stillMayHave: CredentialHoldersSchema,
+    providerRevocationUrl: z.string().nullable(),
+  });
+
+/** Revocation of one Worker's credential binding: stops that Worker and reports whether the stop is proved. */
+export const RevokeVaultBindingResponseSchema = z
+  .object({
+    planId: z.string().min(1),
+    receiptId: z.string().min(1),
+    state: z.enum(['removed', 'stopping']),
+    fenceRef: z.string().min(1).nullable(),
+    stoppedTurns: CredentialHoldersSchema,
+    stillMayHave: CredentialHoldersSchema,
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    addRawSecretIssues(value, ctx, []);
+  });
+
+/** Request payload to preview the impact of withdrawing a Workspace secret or grant. */
+export const WithdrawalPreviewRequestSchema = z
+  .object({
+    workspaceId: WorkspaceIdSchema,
+    referenceId: VaultReferenceIdSchema.optional(),
+    grantId: VaultGrantIdSchema.optional(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const hasRef = value.referenceId !== undefined;
+    const hasGrant = value.grantId !== undefined;
+    if (hasRef === hasGrant) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Specify exactly one of referenceId or grantId.',
+      });
+    }
+  });
+
+/** One Workspace Agent or MCP tool server whose configured binding depends on the credential. */
+export const WithdrawalAffectedBindingSchema = z
+  .object({
+    kind: z.enum(['agent', 'mcp-server']),
+    id: z.string().min(1),
+    name: z.string().min(1),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    addRawSecretIssues(value, ctx, []);
+  });
+
+/** Impact on uncollected Worker files if a secret or grant is withdrawn. */
+export const WithdrawalFilesImpactSchema = z
+  .object({
+    scope: z.enum(['secret', 'grant']),
+    closureDuration: z.enum(['permanent', 'until-new-grant']),
+    hasUncollectedOrActiveValueHolders: z.boolean(),
+    summary: z.string().min(1),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    addRawSecretIssues(value, ctx, []);
+  });
+
+/** Read-only impact preview for withdrawing a Workspace secret or grant. */
+export const WithdrawalPreviewResponseSchema = z
+  .object({
+    workspaceId: WorkspaceIdSchema,
+    targetKind: z.enum(['secret', 'grant']),
+    referenceId: VaultReferenceIdSchema,
+    grantId: VaultGrantIdSchema.nullable(),
+    secretKind: z.string().min(1),
+    status: z.enum(['active', 'revoked', 'unbound', 'expired']),
+    workersWithValue: CredentialHoldersSchema,
+    workersUsingThroughOpenKit: CredentialHoldersSchema,
+    affectedAgentsAndTools: z.array(WithdrawalAffectedBindingSchema),
+    filesImpact: WithdrawalFilesImpactSchema,
+    providerRevocationUrl: z.string().nullable(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    addRawSecretIssues(value, ctx, []);
+  });
 
 /** Redacted workspace vault reference list response payload. */
 export const VaultAdminListWorkspaceReferencesResponseSchema = z
@@ -166,7 +292,11 @@ export type VaultAdminRebindWorkspaceReferenceRequest = z.infer<
 export type VaultAdminRebindWorkspaceReferenceResponse = z.infer<
   typeof VaultAdminRebindWorkspaceReferenceResponseSchema
 >;
-/** Revoked Workspace secret with the Turns that keep it. */
+/** One Turn holding or using a credential. */
+export type CredentialHolderTurn = z.infer<typeof CredentialHolderTurnSchema>;
+/** Uniform holder list projection. */
+export type CredentialHolders = z.infer<typeof CredentialHoldersSchema>;
+/** Revoked Workspace secret with erasure fact and Turns that keep it. */
 export type RevokeWorkspaceVaultSecretResponse = z.infer<
   typeof RevokeWorkspaceVaultSecretResponseSchema
 >;
@@ -174,6 +304,20 @@ export type RevokeWorkspaceVaultSecretResponse = z.infer<
 export type RevokeWorkspaceVaultGrantResponse = z.infer<
   typeof RevokeWorkspaceVaultGrantResponseSchema
 >;
+/** Emergency revocation result for a Workspace secret. */
+export type EmergencyRevokeWorkspaceVaultSecretResponse = z.infer<
+  typeof EmergencyRevokeWorkspaceVaultSecretResponseSchema
+>;
+/** Revocation result for one Worker credential binding. */
+export type RevokeVaultBindingResponse = z.infer<typeof RevokeVaultBindingResponseSchema>;
+/** Preview request for withdrawing a Workspace secret or grant. */
+export type WithdrawalPreviewRequest = z.infer<typeof WithdrawalPreviewRequestSchema>;
+/** Affected Agent or MCP tool server in a withdrawal preview. */
+export type WithdrawalAffectedBinding = z.infer<typeof WithdrawalAffectedBindingSchema>;
+/** Files impact summary in a withdrawal preview. */
+export type WithdrawalFilesImpact = z.infer<typeof WithdrawalFilesImpactSchema>;
+/** Withdrawal impact preview response. */
+export type WithdrawalPreviewResponse = z.infer<typeof WithdrawalPreviewResponseSchema>;
 /** Redacted workspace vault reference. */
 export type VaultAdminWorkspaceReference = z.infer<typeof VaultAdminWorkspaceReferenceSchema>;
 /** Redacted workspace vault reference list response. */
@@ -244,6 +388,7 @@ export const NarrowWorkspaceVaultGrantResponseSchema = z
   .object({
     revokedGrant: WorkspaceVaultGrantSchema,
     grant: WorkspaceVaultGrantSchema,
+    ...KeptCredentialSchema,
   })
   .strict();
 
@@ -281,6 +426,14 @@ export const VaultLoginReferenceRequestSchema = z
   .strict();
 /** Public reference-only Login projection. */
 export type VaultLoginView = z.infer<typeof VaultLoginViewSchema>;
+
+/** Quarantined personal harness Login with emergency holder containment status. */
+export const QuarantineVaultLoginResponseSchema = VaultLoginViewSchema.safeExtend({
+  stoppedTurns: CredentialHoldersSchema,
+  stillMayHave: CredentialHoldersSchema,
+});
+/** Public quarantined Login response. */
+export type QuarantineVaultLoginResponse = z.infer<typeof QuarantineVaultLoginResponseSchema>;
 
 /** Existing redacted User Login result; never a material or grant projection. */
 export const VaultAdminBootstrapCodexAuthJsonResponseSchema = VaultLoginViewSchema;

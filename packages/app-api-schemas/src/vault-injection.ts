@@ -80,11 +80,17 @@ export const WorkspaceVaultInjectionReceiptSchema = z
   .strict()
   .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
 
+/** Listed Workspace vault grant with derived delivery-class disclosure. */
+export const ListedWorkspaceVaultGrantSchema = WorkspaceVaultGrantSchema.safeExtend({
+  handsOutSecretValue: z.boolean(),
+  valueDisclosure: z.string().nullable(),
+});
+
 /** Workspace vault grant list response. */
 export const ListWorkspaceVaultGrantsResponseSchema = z
   .object({
     workspaceId: WorkspaceIdSchema,
-    items: z.array(WorkspaceVaultGrantSchema),
+    items: z.array(ListedWorkspaceVaultGrantSchema),
   })
   .strict()
   .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
@@ -109,6 +115,8 @@ export const ListWorkspaceVaultInjectionReceiptsResponseSchema = z
 
 /** Non-secret workspace vault grant metadata. */
 export type WorkspaceVaultGrant = z.infer<typeof WorkspaceVaultGrantSchema>;
+/** Listed workspace vault grant metadata with derived delivery disclosure. */
+export type ListedWorkspaceVaultGrant = z.infer<typeof ListedWorkspaceVaultGrantSchema>;
 /** Non-secret workspace injection plan metadata. */
 export type WorkspaceVaultInjectionPlan = z.infer<typeof WorkspaceVaultInjectionPlanSchema>;
 /** Non-secret workspace injection receipt metadata. */

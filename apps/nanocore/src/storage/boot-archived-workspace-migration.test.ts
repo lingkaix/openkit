@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -18,10 +19,18 @@ import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
+import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { fileWorkerStageWorkspaceRestoreTree } from './file-worker-client.js';
+import {
+  coreDbPath,
+  workspaceGenerationPath,
+  workspaceRestorePredecessorDir,
+} from './fs-layout.js';
+import { CORE_CALLER } from './storage-caller.js';
 import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
+import { coreTarget } from './workspace-target.js';
 
 const cleanupPaths: string[] = [];
 
@@ -92,6 +101,13 @@ function rewindWorkspaceDbToBaseline(dbPath: string): void {
     for (const table of WORKSPACE_0001_DROPPED_TABLES) {
       db.exec(baselineCreateTableSql(table));
     }
+    db.exec('DROP INDEX IF EXISTS `vault_use_records_open_stop_wish_idx`');
+    const useColumns = db.prepare('PRAGMA table_info(`vault_use_records`)').all() as Array<{
+      readonly name: string;
+    }>;
+    if (useColumns.some((column) => column.name === 'stop_requested_at')) {
+      db.exec('ALTER TABLE `vault_use_records` DROP COLUMN `stop_requested_at`');
+    }
     db.prepare('DELETE FROM __drizzle_migrations WHERE created_at > ?').run(baselineWhen);
     db.exec('COMMIT');
     db.pragma('wal_checkpoint(TRUNCATE)');
@@ -104,6 +120,7 @@ function readWorkspaceMigrationState(dbPath: string): {
   readonly migrationCount: number;
   readonly triggerNames: string[];
   readonly droppedTablesPresent: string[];
+  readonly hasStopRequestedAt: boolean;
 } {
   const db = new Database(dbPath, { fileMustExist: true, readonly: true });
   try {
@@ -118,7 +135,11 @@ function readWorkspaceMigrationState(dbPath: string): {
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").pluck().all() as string[]
     );
     const droppedTablesPresent = WORKSPACE_0001_DROPPED_TABLES.filter((name) => tables.has(name));
-    return { migrationCount, triggerNames, droppedTablesPresent };
+    const useColumns = db.prepare('PRAGMA table_info(`vault_use_records`)').all() as Array<{
+      readonly name: string;
+    }>;
+    const hasStopRequestedAt = useColumns.some((column) => column.name === 'stop_requested_at');
+    return { migrationCount, triggerNames, droppedTablesPresent, hasStopRequestedAt };
   } finally {
     db.close();
   }
@@ -518,6 +539,214 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
       )
     ).id as string;
     expect(postRestoreThreadId).toBeTruthy();
+
+    await core.stop();
+  }, 120_000);
+
+  it('migrates a pre-upgrade Workspace returned by boot W2 restore reversal, leaves it clean at rest, and supports read, unarchive, and write', async () => {
+    const { owner, administrator, dataRoot } = await seedTeam();
+    let core = await startCore({ dataRoot, mode: 'server', identified: true });
+
+    const createReqId = randomUUID();
+    const workspaceId = ok(
+      await retryCall(
+        core,
+        'workspace.create',
+        { name: 'W2 Reversal Upgrade Workspace', requestId: createReqId },
+        owner.session,
+        createReqId
+      )
+    ).id as string;
+
+    const threadId = ok(
+      await retryCall(
+        core,
+        'thread.create',
+        { workspaceId, name: 'Before Interrupted Restore', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+
+    const backupId = allocateEntityId('wsbak');
+    const captured = ok(
+      await retryCall(
+        core,
+        'workspace.backup-capture',
+        { workspaceId, backupId, purpose: 'backup' },
+        administrator.session
+      )
+    );
+    expect(captured.disposition).toBe('sealed');
+    const manifestDigest = (captured.capture as { readonly manifestDigest: string }).manifestDigest;
+
+    ok(await retryCall(core, 'workspace.archive', { workspaceId }, owner.session));
+    await core.stop();
+
+    // Enter W7 restoring and simulate a crash after the predecessor moved into the restore slot,
+    // with the predecessor database still at pre-upgrade 0000_baseline.
+    const adminCaller = {
+      kind: 'user' as const,
+      userId: administrator.userId,
+      isDeploymentAdministrator: true,
+    };
+    const client = getCoreStorageClient(dataRoot);
+    const coreDb = coreTarget(dataRoot);
+    const pre = await client.read(coreDb, workspaceStorageOperations.ops.restorePreflightRead, {
+      caller: adminCaller,
+      preflight: { dataRoot, workspaceId },
+    });
+    const restoreReqId = randomUUID();
+    const w7 = await client.write(coreDb, workspaceStorageOperations.ops.restoreStartCommit, {
+      caller: adminCaller,
+      start: {
+        dataRoot,
+        workspaceId,
+        expectedRegistryRevision: pre.record.registryRevision,
+        requestId: restoreReqId,
+        backupId,
+        acknowledgeLostSafety: true,
+        sourceManifestDigest: manifestDigest,
+        preservationBackupId: allocateEntityId('wsbak'),
+        preservationManifestDigest: manifestDigest,
+      },
+    });
+    const w7Rev = w7.value.registryRevision;
+    await fileWorkerStageWorkspaceRestoreTree({
+      dataRoot,
+      workspaceId,
+      backupId,
+      w7Revision: w7Rev,
+      previousGeneration: 1,
+      nextGeneration: 2,
+      restoredBy: { userId: administrator.userId, requestId: restoreReqId },
+      ownerUserId: owner.userId,
+      failedChecks: [],
+      expectedPurposes: ['backup', 'preservation'],
+    });
+    await shutdownAllCoreStorageClients();
+
+    const liveWorkspaceDir = join(dataRoot, 'workspaces', workspaceId);
+    const predecessorDir = workspaceRestorePredecessorDir(dataRoot, workspaceId, w7Rev);
+    renameSync(liveWorkspaceDir, predecessorDir);
+    const predecessorDbPath = workspaceGenerationPath(predecessorDir, workspaceId, 1);
+    rewindWorkspaceDbToBaseline(predecessorDbPath);
+    const beforeUpgrade = readWorkspaceMigrationState(predecessorDbPath);
+    expect(beforeUpgrade.migrationCount).toBe(1);
+    expect(beforeUpgrade.hasStopRequestedAt).toBe(false);
+    expect(beforeUpgrade.droppedTablesPresent).toEqual([...WORKSPACE_0001_DROPPED_TABLES]);
+
+    // Restart Core: boot recovery runs W2 and must migrate the returned archived Workspace before serving it.
+    core = await startCore({ dataRoot, mode: 'server', identified: true });
+
+    const returnedDbPath = workspaceGenerationPath(liveWorkspaceDir, workspaceId, 1);
+    const isolatedDir = mkdtempSync(join(tmpdir(), 'openkit-w2-mainfile-'));
+    cleanupPaths.push(isolatedDir);
+    const isolatedCopy = join(isolatedDir, 'w2-returned.sqlite');
+    copyFileSync(returnedDbPath, isolatedCopy);
+    const afterUpgrade = readWorkspaceMigrationState(isolatedCopy);
+    expect(afterUpgrade.migrationCount).toBe(WORKSPACE_JOURNAL.entries.length);
+    for (const trigger of WORKSPACE_0001_TRIGGERS) {
+      expect(afterUpgrade.triggerNames).toContain(trigger);
+    }
+    expect(afterUpgrade.droppedTablesPresent).toEqual([]);
+    expect(afterUpgrade.hasStopRequestedAt).toBe(true);
+    expect(existsSync(`${returnedDbPath}-wal`)).toBe(false);
+    expect(existsSync(`${returnedDbPath}-shm`)).toBe(false);
+
+    // Immediately readable while archived, including queries that require 0002 columns.
+    const listedWhileArchived = ok(
+      await retryCall(core, 'thread.list', { workspaceId }, owner.session)
+    );
+    expect(
+      (listedWhileArchived.items as Array<{ id: string }>).some((item) => item.id === threadId)
+    ).toBe(true);
+    const vaultUses = ok(await retryCall(core, 'vault.use-list', { workspaceId }, owner.session));
+    expect(Array.isArray(vaultUses.vaultUseRecords)).toBe(true);
+
+    // Unarchive back to active and write immediately in the same running Core.
+    ok(await retryCall(core, 'workspace.unarchive', { workspaceId }, owner.session));
+    const afterUnarchiveThreadId = ok(
+      await retryCall(
+        core,
+        'thread.create',
+        { workspaceId, name: 'After W2 Unarchive Thread', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+    expect(afterUnarchiveThreadId).toBeTruthy();
+
+    await core.stop();
+  }, 120_000);
+
+  it('migrates a pre-upgrade staged gen-1 Workspace activated by boot first-create W1 before serving it', async () => {
+    const { owner, dataRoot } = await seedTeam();
+    const initialCore = await startCore({ dataRoot, mode: 'server', identified: true });
+    await initialCore.stop();
+
+    // Reserve and stage gen 1 without committing W1, then rewind gen 1 to pre-upgrade 0000_baseline.
+    const client = getCoreStorageClient(dataRoot);
+    const coreDb = coreTarget(dataRoot);
+    const ownerCaller = {
+      kind: 'user' as const,
+      userId: owner.userId,
+      isDeploymentAdministrator: false,
+    };
+    const reserved = await client.write(
+      coreDb,
+      workspaceStorageOperations.ops.workspaceCreateReserve,
+      {
+        caller: ownerCaller,
+        create: { requestId: randomUUID(), name: 'W1 Recovery Upgrade Workspace' },
+      }
+    );
+    const workspaceId = reserved.value.workspaceId;
+    await client.write(coreDb, workspaceStorageOperations.ops.generationStage, {
+      caller: CORE_CALLER,
+      stage: {
+        dataRoot,
+        workspaceId,
+        ownerUserId: owner.userId,
+        generation: 1,
+        name: 'W1 Recovery Upgrade Workspace',
+        workspaceKind: 'general',
+      },
+    });
+    await shutdownAllCoreStorageClients();
+
+    const dbPath = workspaceGenerationPath(
+      join(dataRoot, 'workspaces', workspaceId),
+      workspaceId,
+      1
+    );
+    rewindWorkspaceDbToBaseline(dbPath);
+    const beforeUpgrade = readWorkspaceMigrationState(dbPath);
+    expect(beforeUpgrade.migrationCount).toBe(1);
+    expect(beforeUpgrade.hasStopRequestedAt).toBe(false);
+    expect(beforeUpgrade.droppedTablesPresent).toEqual([...WORKSPACE_0001_DROPPED_TABLES]);
+
+    // Restart Core: boot recovery activates W1 and must migrate gen 1 before serving it.
+    const core = await startCore({ dataRoot, mode: 'server', identified: true });
+
+    const afterUpgrade = readWorkspaceMigrationState(dbPath);
+    expect(afterUpgrade.migrationCount).toBe(WORKSPACE_JOURNAL.entries.length);
+    for (const trigger of WORKSPACE_0001_TRIGGERS) {
+      expect(afterUpgrade.triggerNames).toContain(trigger);
+    }
+    expect(afterUpgrade.droppedTablesPresent).toEqual([]);
+    expect(afterUpgrade.hasStopRequestedAt).toBe(true);
+
+    // Immediately usable for reads requiring 0002 columns and writes without a second restart.
+    const vaultUses = ok(await retryCall(core, 'vault.use-list', { workspaceId }, owner.session));
+    expect(Array.isArray(vaultUses.vaultUseRecords)).toBe(true);
+    const createdThreadId = ok(
+      await retryCall(
+        core,
+        'thread.create',
+        { workspaceId, name: 'After W1 Boot Upgrade Thread', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+    expect(createdThreadId).toBeTruthy();
 
     await core.stop();
   }, 120_000);

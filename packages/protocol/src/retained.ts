@@ -10,6 +10,7 @@ export {
   HumanCreationPasswordInputLimitSchema,
   HumanDisplayNameInputLimitSchema,
   HumanEmailInputLimitSchema,
+  handsOutSecretValue,
   type InjectionVisibility,
   InjectionVisibilitySchema,
   type MonthlyUtcSchedule,
