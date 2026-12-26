@@ -3,7 +3,6 @@ import { join, resolve } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  type HumanAttentionRow,
   KNOWLEDGE_NOTEBOOK_DIFF_TEXT_LIMIT_BYTES,
   type KNOWLEDGE_NOTEBOOK_OPERATION_DEFINITIONS,
   type KNOWLEDGE_OPERATION_DEFINITIONS,
@@ -133,6 +132,7 @@ import {
 } from './notebook-suppressions.js';
 import { pageDigest } from './notebook-validation.js';
 import { attributedNotebookPageBytes, createDefaultScopeKnowledgeSchemaText } from './okf.js';
+import { buildProposalAttentionRows } from './proposal-attention.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
 import {
   decodeSourcePointer,
@@ -3634,13 +3634,6 @@ async function openProposal(
 
 const unknownProposal = () => new OperationError('not_found', 'Knowledge Proposal not found.', 404);
 
-function isProposalDamageError(error: unknown): boolean {
-  return (
-    (error instanceof NotebookError && error.code === 'recovery_required') ||
-    (error instanceof StorageOperationRefusalError && error.code === 'recovery_required')
-  );
-}
-
 async function callerAdministersWorkspace(
   dataRoot: string,
   workspaceId: string,
@@ -3674,10 +3667,10 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
         { signal: context.signal }
       );
       if (!listed.head) return [];
-      const open = listed.proposals.filter(
+      const hasOpen = listed.proposals.some(
         ({ status }) => status === 'pending' || status === 'deferred'
       );
-      if (open.length === 0 && listed.damagedProposalIds.length === 0) return [];
+      if (!hasOpen && listed.damagedProposalIds.length === 0) return [];
       const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
       const loaded = await loadNotebookForHead(
         workspaceId,
@@ -3686,168 +3679,27 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
         context.signal
       );
       const view = viewOf(dataRoot, loaded, context);
-
-      const rows: HumanAttentionRow[] = [];
-      const healthy: Array<{
-        readonly entry: NotebookProposalState;
-        readonly inspected: InspectedProposalVersion;
-      }> = [];
-      const damagedOpen: Array<{
-        readonly proposalId: string;
-        readonly createdAt: string;
-      }> = [];
-      for (const entry of open) {
-        try {
-          const inspected = await inspectProposalVersionInGit(loaded.notebook, entry.latestVersion);
-          healthy.push({ entry, inspected });
-        } catch (error) {
-          if (!isProposalDamageError(error)) throw error;
-          damagedOpen.push({
-            proposalId: entry.proposalId,
-            createdAt: entry.latestVersion.createdAt,
-          });
-        }
-      }
-
-      if (healthy.length > 0) {
-        const suppressions = indexActiveSuppressions('workspace', listed.suppressions);
-        const pageScopeId = pageScopeOf(
-          { kind: 'workspace', workspaceId },
-          loaded.head.knowledgeBaseId
-        );
-        const compared = await compareForReader(
-          view,
-          healthy.map(({ inspected }) => inspected.comparison)
-        );
-        for (const [index, { entry, inspected }] of healthy.entries()) {
-          if (!compared[index]?.isVisible) continue;
-          let touchesMasked = false;
-          if (suppressions.records.length > 0) {
-            const candidatePaths = inspected.changedPaths.filter(
-              (path) => !path.startsWith('@sources/')
-            );
-            const presentPaths = candidatePaths.filter(
-              (path) => !suppressions.suppressedPaths.has(path)
-            );
-            const afterFiles =
-              presentPaths.length > 0
-                ? await readExistingContentAsync(
-                    loaded.notebook,
-                    entry.latestVersion.proposedRevision,
-                    presentPaths
-                  )
-                : {};
-            touchesMasked =
-              findProposalSuppressedPageIds({
-                suppressions,
-                pageScopeId,
-                changedPaths: inspected.changedPaths,
-                afterFiles,
-                sourceReferences: inspected.metadata.sourceReferences,
-              }).length > 0;
-          }
-          if (touchesMasked) {
-            rows.push({
-              id: `knowledge-proposal:${entry.proposalId}`,
-              kind: 'knowledge_review',
-              workspaceId,
-              title: 'Knowledge review: unavailable page',
-              summary: 'This Knowledge Proposal references a masked page and can only be rejected.',
-              severity: 'needs_input',
-              createdAt: entry.latestVersion.createdAt,
-              source: {
-                type: 'knowledge',
-                ownerScope: { kind: 'workspace', workspaceId },
-                knowledgeProposalId: entry.proposalId,
-                versionNumber: entry.latestVersion.versionNumber,
-                baseRevision: entry.latestVersion.baseRevision,
-                candidateRevision: entry.latestVersion.proposedRevision,
-                workspaceId,
-                status: entry.status === 'deferred' ? 'deferred' : 'pending',
-              },
-              actions: [{ kind: 'reject_knowledge', label: 'Reject' }],
-            });
-            continue;
-          }
-          const targetLabel =
-            'knowledgePageId' in inspected.target
-              ? inspected.target.knowledgePageId
-              : inspected.target.changedPageIds.length === 1
-                ? inspected.target.changedPageIds[0]!
-                : `${inspected.target.changedPageIds.length} pages`;
-          rows.push({
-            id: `knowledge-proposal:${entry.proposalId}`,
-            kind: 'knowledge_review',
-            workspaceId,
-            title: `Knowledge review: ${targetLabel}`,
-            summary: inspected.metadata.summary,
-            severity: 'needs_input',
-            createdAt: entry.latestVersion.createdAt,
-            source: {
-              type: 'knowledge',
-              ownerScope: { kind: 'workspace', workspaceId },
-              knowledgeProposalId: entry.proposalId,
-              versionNumber: entry.latestVersion.versionNumber,
-              baseRevision: entry.latestVersion.baseRevision,
-              candidateRevision: entry.latestVersion.proposedRevision,
-              workspaceId,
-              status: entry.status === 'deferred' ? 'deferred' : 'pending',
-            },
-            actions: [
-              { kind: 'accept_knowledge', label: 'Accept' },
-              { kind: 'reject_knowledge', label: 'Reject' },
-              { kind: 'defer', label: 'Defer' },
-            ],
-          });
-        }
-      }
-
-      // Only people who administer the Workspace learn that a Proposal needs recovery; unknown
-      // fields stay absent rather than carrying fabricated dates, digests, or revisions.
-      if (damagedOpen.length > 0 || listed.damagedProposalIds.length > 0) {
-        if (
-          await callerAdministersWorkspace(dataRoot, workspaceId, context.caller, context.signal)
-        ) {
-          for (const entry of damagedOpen) {
-            rows.push({
-              id: `knowledge-proposal:${entry.proposalId}`,
-              kind: 'knowledge_review',
-              workspaceId,
-              title: 'Knowledge proposal needs recovery',
-              summary: 'This Knowledge Proposal cannot be read from storage and requires recovery.',
-              severity: 'blocked',
-              createdAt: entry.createdAt,
-              source: {
-                type: 'knowledge',
-                ownerScope: { kind: 'workspace', workspaceId },
-                knowledgeProposalId: entry.proposalId,
-                workspaceId,
-                status: 'recovery_required',
-              },
-              actions: [],
-            });
-          }
-          for (const proposalId of listed.damagedProposalIds) {
-            rows.push({
-              id: `knowledge-proposal:${proposalId}`,
-              kind: 'knowledge_review',
-              workspaceId,
-              title: 'Knowledge proposal needs recovery',
-              summary: 'This Knowledge Proposal record is damaged and requires recovery.',
-              severity: 'blocked',
-              source: {
-                type: 'knowledge',
-                ownerScope: { kind: 'workspace', workspaceId },
-                knowledgeProposalId: proposalId,
-                workspaceId,
-                status: 'recovery_required',
-              },
-              actions: [],
-            });
-          }
-        }
-      }
-      return rows;
+      return await buildProposalAttentionRows({
+        ownerScope: { kind: 'workspace', workspaceId },
+        workspaceId,
+        idPrefix: 'knowledge-proposal',
+        label: 'Knowledge',
+        suppressionKind: 'workspace',
+        notebook: loaded.notebook,
+        knowledgeBaseId: loaded.head.knowledgeBaseId,
+        proposals: listed.proposals,
+        damagedProposalIds: listed.damagedProposalIds,
+        suppressions: listed.suppressions,
+        filterVisible: async (healthy) => {
+          const compared = await compareForReader(
+            view,
+            healthy.map(({ inspected }) => inspected.comparison)
+          );
+          return compared.map((entry) => entry.isVisible);
+        },
+        maySeeDamaged: () =>
+          callerAdministersWorkspace(dataRoot, workspaceId, context.caller, context.signal),
+      });
     } catch (error) {
       mapKnowledgeError(error);
     }

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  type HumanAttentionRow,
   KNOWLEDGE_NOTEBOOK_DIFF_TEXT_LIMIT_BYTES,
   MEMORY_OPERATION_DEFINITIONS,
   MemoryNotebookReviewSchema,
@@ -15,6 +16,7 @@ import {
   type KnowledgeNotebookAdmission,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { STORAGE_LIMITS } from '@openkit/storage';
 import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
@@ -105,6 +107,10 @@ import {
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
 } from './okf.js';
+import {
+  buildProposalAttentionRows,
+  isExternalNotebookStoreDamaged,
+} from './proposal-attention.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
 import {
   decodeSourcePointer,
@@ -3486,4 +3492,52 @@ export async function forgetUserMemoryPageDirectAsync(
   } catch (error) {
     mapMemoryError(error);
   }
+}
+
+/**
+ * Projects pending and deferred User Memory Proposals of the calling person into unified Human
+ * Attention rows for their personal Workspace without ever creating `user.sqlite`.
+ */
+export async function listUserMemoryAttentionRowsAsync(
+  dataRoot: string,
+  workspaceId: string,
+  context: AdmittedOperationContext
+): Promise<HumanAttentionRow[]> {
+  if (context.caller.kind !== 'user') return [];
+  const userId = context.caller.userId;
+  if (!(await pathExists(userDbPath(dataRoot, userId), context.signal))) return [];
+  let listed: NotebookReadOutput;
+  try {
+    listed = await getCoreStorageClient(dataRoot).read(
+      userTarget(dataRoot, userId),
+      userNotebookStorageOperations.ops.read,
+      { userId, caller: context.caller, includeProposals: true },
+      { signal: context.signal }
+    );
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.code === 'not-open') return [];
+    if (isExternalNotebookStoreDamaged(error)) {
+      logRedactedErrorCause('user_memory_unavailable_for_attention', error, { workspaceId });
+      return [];
+    }
+    throw error;
+  }
+  if (!listed.head) return [];
+  const notebook = new KnowledgeNotebook({
+    repositoryPath: userNotebookRepoPath(dataRoot, userId),
+    selectedRevision: listed.head.notebookCommit,
+  });
+  return buildProposalAttentionRows({
+    ownerScope: { kind: 'user', userId },
+    workspaceId,
+    idPrefix: 'memory-proposal',
+    label: 'Memory',
+    suppressionKind: 'user',
+    notebook,
+    knowledgeBaseId: listed.head.knowledgeBaseId,
+    proposals: listed.proposals,
+    damagedProposalIds: listed.damagedProposalIds,
+    suppressions: listed.suppressions,
+    maySeeDamaged: async () => true,
+  });
 }

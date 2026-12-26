@@ -1,3 +1,5 @@
+import type { AttentionSource } from '../attention.js';
+import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { createDailyKnowledgeMaintenance } from '../knowledge/daily-maintenance.js';
 import {
@@ -11,7 +13,11 @@ import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
 import { createKnowledgeUpkeepOperations } from '../knowledge/knowledge-upkeep.js';
 import { createMemoryMaintenanceOperations } from '../knowledge/memory-maintenance.js';
 import { createServerKnowledgeOperations } from '../knowledge/server-knowledge.js';
-import { createUserMemoryOperationImplementations } from '../knowledge/user-memory-service.js';
+import { listServerKnowledgeAttentionRowsAsync } from '../knowledge/server-knowledge-service.js';
+import {
+  createUserMemoryOperationImplementations,
+  listUserMemoryAttentionRowsAsync,
+} from '../knowledge/user-memory-service.js';
 import {
   createKnowledgeOperationImplementations,
   createKnowledgeReviewAttentionSource,
@@ -38,6 +44,23 @@ export function createKnowledgeModule(
   });
   const maintain = createNotebookMaintenance(services, gateway, turns);
   const daily = createDailyKnowledgeMaintenance(services, gateway);
+  const workspaceAttention = createKnowledgeReviewAttentionSource(services.dataRoot);
+  const attention: AttentionSource = async (request) => {
+    const { workspaceId, context, threadIds } = request;
+    const workspaceRows = await workspaceAttention(request);
+    if (threadIds !== undefined || context.caller.kind !== 'user') return workspaceRows;
+    const personalWorkspaceId = resolveWorkspaceAuthoritySnapshot(services.dataRoot)?.users[
+      context.caller.userId
+    ]?.personalWorkspaceId;
+    if (personalWorkspaceId !== workspaceId) return workspaceRows;
+    const [memoryRows, serverRows] = await Promise.all([
+      listUserMemoryAttentionRowsAsync(services.dataRoot, workspaceId, context),
+      context.caller.isDeploymentAdministrator
+        ? listServerKnowledgeAttentionRowsAsync(services.dataRoot, workspaceId, context)
+        : Promise.resolve([]),
+    ]);
+    return [...workspaceRows, ...memoryRows, ...serverRows];
+  };
   return {
     owner: 'Knowledge',
     operations: {
@@ -61,7 +84,7 @@ export function createKnowledgeModule(
       }),
     },
     routes: (app) => registerKnowledgePackageRoutesOffMain(app, services),
-    attention: createKnowledgeReviewAttentionSource(services.dataRoot),
+    attention,
     search: searchWorkspaceKnowledge(services.dataRoot),
     start: () => {
       bindKnowledgeScan(daily.scan);

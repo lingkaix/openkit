@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import type { ReadKnowledgeProposalResponse } from '@openkit/app-api-schemas';
+import type { HumanAttentionRow, ReadKnowledgeProposalResponse } from '@openkit/app-api-schemas';
 import {
   allocateEntityId,
   compareCodeUnits,
@@ -8,6 +8,7 @@ import {
   type KnowledgeNotebookAdmission,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { prepareAuditEvent } from '../audit-events.js';
 import { findDefaultKnowledgeBaseIdAsync } from '../config/knowledge-base.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -77,6 +78,10 @@ import {
   createDefaultScopeKnowledgeSchemaText,
   parseScopeKnowledgeSchema,
 } from './okf.js';
+import {
+  buildProposalAttentionRows,
+  isExternalNotebookStoreDamaged,
+} from './proposal-attention.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
 import {
   decodeSourcePointer,
@@ -1802,5 +1807,51 @@ export async function restoreServerNotebookPagesAsync(
         ownerScope: SERVER_SCOPE,
       },
     };
+  });
+}
+
+/**
+ * Projects pending and deferred Server Knowledge Proposals into unified Human Attention rows for a
+ * deployment administrator's personal Workspace without creating or failing on an unused/held store.
+ */
+export async function listServerKnowledgeAttentionRowsAsync(
+  dataRoot: string,
+  workspaceId: string,
+  context: AdmittedOperationContext
+): Promise<HumanAttentionRow[]> {
+  if (context.caller.kind !== 'core' && !context.caller.isDeploymentAdministrator) return [];
+  const { caller, client, options, target } = connect({
+    dataRoot,
+    caller: context.caller,
+    signal: context.signal,
+  });
+  let listed: NotebookReadOutput;
+  try {
+    listed = await client.read(target, ops.read, { caller, includeProposals: true }, options);
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.code === 'not-open') return [];
+    if (isExternalNotebookStoreDamaged(error)) {
+      logRedactedErrorCause('server_knowledge_unavailable_for_attention', error, { workspaceId });
+      return [];
+    }
+    throw error;
+  }
+  if (!listed.head) return [];
+  const notebook = new KnowledgeNotebook({
+    repositoryPath: repositoryOf(dataRoot),
+    selectedRevision: listed.head.notebookCommit,
+  });
+  return buildProposalAttentionRows({
+    ownerScope: SERVER_SCOPE,
+    workspaceId,
+    idPrefix: 'server-knowledge-proposal',
+    label: 'Server Knowledge',
+    suppressionKind: 'server-knowledge',
+    notebook,
+    knowledgeBaseId: listed.head.knowledgeBaseId,
+    proposals: listed.proposals,
+    damagedProposalIds: listed.damagedProposalIds,
+    suppressions: listed.suppressions,
+    maySeeDamaged: async () => true,
   });
 }
