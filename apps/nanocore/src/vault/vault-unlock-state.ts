@@ -287,14 +287,20 @@ class UnlockedVault implements VaultBackend {
     );
   }
 
-  async erase(input: VaultEraseInput): Promise<void> {
+  async erase(input: VaultEraseInput): Promise<boolean> {
+    let erased = false;
     try {
       await this.#run({ kind: 'erase', input });
+      erased = true;
     } catch (error) {
-      if (!(error instanceof VaultBackendError) || error.code !== 'reference-not-found')
+      if (error instanceof VaultBackendError && error.code === 'reference-not-found') {
+        erased = true;
+      } else {
         logRedactedErrorCause('vault_withdrawn_secret_kept', error);
+      }
     }
     await this.refreshKnownSecrets();
+    return erased;
   }
 
   refreshKnownSecrets(): Promise<void> {

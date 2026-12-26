@@ -14,6 +14,7 @@ import {
   publicOperationActor,
 } from '../operation-contract.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
+import { isPersonActionGrantEligible } from '../runtime/team-tool-credentials.js';
 import {
   readSkillCandidateArtifact,
   requireSkillCandidateArtifactAccess,
@@ -21,6 +22,9 @@ import {
   type SkillCandidateArtifactSelection,
 } from '../skill-candidate-artifact.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { isActionMcpCapabilityId } from '../vault/server-mcp-authority.js';
+import { getVaultGrantOffMain, getVaultReferenceOffMain } from '../vault/vault-storage.js';
+import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import {
   CatalogConflictError,
   CatalogContentUnavailableError,
@@ -34,6 +38,7 @@ import {
   McpBindingValidationError,
   mcpEntries,
   pluginEntries,
+  projectMcpPersonActionsSummary,
   publicSkillCandidate,
   publicSkillVersion,
   validateCatalogTree,
@@ -77,6 +82,7 @@ export interface SupplyOperationDependencies {
   readonly runtimeConfig?:
     | Pick<RuntimeConfigManager, 'current' | 'reload' | 'matchesWorkspaceMcpEntry'>
     | undefined;
+  readonly vaultUnlockState?: VaultUnlockState | undefined;
 }
 
 function commandSender(context: AdmittedOperationContext): SupplyCommandSender {
@@ -91,7 +97,7 @@ function commandSender(context: AdmittedOperationContext): SupplyCommandSender {
 
 /** Joins catalog definitions to immutable supply and off-Main Workspace storage operations. */
 export function createCatalogOperationImplementations(dependencies: SupplyOperationDependencies) {
-  const { dataRoot, runtimeConfig } = dependencies;
+  const { dataRoot, runtimeConfig, vaultUnlockState } = dependencies;
   const afterMutation = async () => {
     await runtimeConfig?.reload({ dryRun: false, mode: 'safe' });
   };
@@ -819,6 +825,81 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
     'catalog.mcp-binding': async (input, context) => {
       try {
         await context.recheckAdmission?.();
+        const currentCatalog = await readWorkspaceCatalogOffMain(
+          dataRoot,
+          input.workspaceId,
+          context.caller,
+          context.signal,
+          { confirmedTargetKeys: [catalogTargetKey({ targetKind: 'mcp', targetId: input.mcpId })] }
+        );
+        const existingBinding = currentCatalog.mcp.bindings.find(
+          (item) => item.entryId === input.mcpId
+        );
+        const entry = currentCatalog.mcp.entries.find((item) => item.id === input.mcpId);
+        const version = currentCatalog.mcp.versions.find(
+          (item) => item.entryId === input.mcpId && item.digest === entry?.currentVersionDigest
+        );
+        const workerBindings =
+          input.credentialBindings ?? existingBinding?.credentialBindings ?? [];
+        const vaultOwner = { ownerScope: 'workspace' as const, workspaceId: input.workspaceId };
+        for (const binding of workerBindings) {
+          const grant = await getVaultGrantOffMain(dataRoot, vaultOwner, binding.vaultGrantId);
+          if (grant && isActionMcpCapabilityId(grant.targetCapabilityId)) {
+            throw new OperationError(
+              'invalid_request',
+              'A person Action MCP grant cannot be used in Worker credentialBindings.',
+              400
+            );
+          }
+        }
+        const effectivePersonActions =
+          input.personActions === null
+            ? undefined
+            : input.personActions === undefined
+              ? existingBinding?.personActions
+              : input.personActions;
+        if (effectivePersonActions && effectivePersonActions.credentialBindings.length > 0) {
+          if (!version || version.declaration.kind !== 'http') {
+            throw new CatalogInputError(
+              'Person Actions require an active HTTP MCP server declaration.'
+            );
+          }
+          const backend = vaultUnlockState?.backend();
+          if (vaultUnlockState && (!backend || backend.health().state !== 'available')) {
+            throw new OperationError(
+              'vault_backend_not_available',
+              'Vault backend is not available.',
+              423
+            );
+          }
+          for (const binding of effectivePersonActions.credentialBindings) {
+            const grant = await getVaultGrantOffMain(dataRoot, vaultOwner, binding.vaultGrantId);
+            const reference =
+              grant &&
+              (await getVaultReferenceOffMain(dataRoot, vaultOwner, grant.vaultReferenceId));
+            if (
+              !grant ||
+              !reference ||
+              !isPersonActionGrantEligible(
+                {
+                  scope: { kind: 'workspace', workspaceId: input.workspaceId },
+                  serverId: input.mcpId,
+                  endpoint: version.declaration.endpoint,
+                  slot: binding.slot,
+                },
+                grant,
+                reference,
+                backend?.kind
+              )
+            ) {
+              throw new OperationError(
+                'invalid_request',
+                `Person Action credential binding for slot ${binding.slot} requires an active exact action-mcp grant for this endpoint.`,
+                400
+              );
+            }
+          }
+        }
         const { value, replayed } = await updateMcpBindingOffMain(dataRoot, {
           caller: context.caller,
           sender: commandSender(context),
@@ -831,7 +912,14 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
         if (!replayed) {
           await activateSavedMcpCatalog(input.workspaceId, input.mcpId, value.catalog);
         }
-        return { revision: value.revision };
+        const savedBinding = value.catalog.mcp.bindings.find(
+          (item) => item.entryId === input.mcpId
+        );
+        const personActions = projectMcpPersonActionsSummary(
+          savedBinding?.personActions,
+          input.personActions === undefined
+        );
+        return { revision: value.revision, ...(personActions ? { personActions } : {}) };
       } catch (error) {
         catalogFailure(error, 'mcp_binding_failed');
       }

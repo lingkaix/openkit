@@ -7,8 +7,6 @@ import {
   ApplyKnowledgeSchemaRequestSchema,
   ArtifactReviewViewSchema,
   AuthorizedWorkspaceSummarySchema,
-  BackendWorkspaceHandleReaderSchema,
-  BackendWorkspaceHandleSchema,
   CandidateSetRecordReaderSchema,
   CandidateSetRecordSchema,
   ConsumeOpenKitBootstrapTokenRequestSchema,
@@ -139,22 +137,6 @@ describe('@openkit/protocol/retained U08 cohort', () => {
     expect(
       WorkspaceMaterializationRecordReaderSchema.parse({ ...materialization, additive: 'drop' })
     ).toEqual(materialization);
-
-    const handle = {
-      id: 'h-1',
-      workspaceId: wsId,
-      materializationRecordId: 'mat-1',
-      backendKind: 'docker' as const,
-      packageSnapshotId: 'pkg-1',
-      workerSessionId: 'sess-1',
-      transportRefs: [{ kind: 'volume', ref: 'v-1' }],
-      cleanupStatus: 'pending' as const,
-      retention: 'until-reconciliation' as const,
-      createdAt: ts,
-      updatedAt: ts,
-    };
-    expect(BackendWorkspaceHandleSchema.parse(handle)).toEqual(handle);
-    expect(BackendWorkspaceHandleReaderSchema.parse({ ...handle, extra: 1 })).toEqual(handle);
 
     const manifest = {
       id: 'm-1',

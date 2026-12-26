@@ -602,6 +602,18 @@ export type FileWorkerRequest =
       readonly kind: 'read-worker-transcript';
       readonly transcript: ReadTranscriptInput;
     }
+  | {
+      readonly id: number;
+      readonly kind: 'inspect-data-root-backup-posture';
+      readonly dataRoot: string;
+      readonly deploymentId: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'inspect-workspace-backup-posture';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+    }
   | { readonly id: number; readonly kind: 'vault'; readonly step: VaultStep }
   | {
       readonly id: number;

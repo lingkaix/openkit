@@ -1,6 +1,5 @@
-import type { OperationInput, SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import { allocateEntityId, compareCodeUnits } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import type { SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
 import { z } from 'zod';
 import { prepareAuditEvent, recordServerAuditEvent } from '../audit-events.js';
 import { requireAdministratorOperation } from '../auth/operation-authorizer.js';
@@ -20,9 +19,11 @@ import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
 import { endUsesAfter } from './ended-credential-uses.js';
 import { isVaultRefusal, recordVaultChange } from './recorded-vault-change.js';
 import {
+  actionMcpCapability,
   isActiveServerMcpReference,
   isServerMcpGrant,
   isServerMcpReference,
+  serverConnectorCapability,
 } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
@@ -41,10 +42,6 @@ import {
   revokeVaultReferenceOffMain,
 } from './vault-storage.js';
 import type { VaultUnlockState } from './vault-unlock-state.js';
-
-type ServerConnectorTarget = NonNullable<
-  OperationInput<'vault.server-mcp-grant-create'>['connectorTarget']
->;
 
 type ServerMcpVaultOperationId =
   | 'vault.server-mcp-reference-list'
@@ -67,16 +64,6 @@ export interface ServerMcpVaultOperationDependencies {
     caller: StorageCaller,
     signal?: AbortSignal
   ) => Promise<boolean>;
-}
-
-function serverConnectorCapability(target: ServerConnectorTarget): string {
-  const { entryId, versionDigest, connection, slot } = target;
-  return `server-connector:${sha256CanonicalJson({
-    entryId,
-    versionDigest,
-    connection: { ...connection, workspaceIds: connection.workspaceIds.toSorted(compareCodeUnits) },
-    slot,
-  })}`;
 }
 
 function projectReference(value: VaultReferenceRecord) {
@@ -152,7 +139,7 @@ export function createServerMcpVaultOperationImplementations(
       erase,
       closeBindings,
     }: {
-      readonly erase?: () => Promise<void>;
+      readonly erase?: () => Promise<unknown>;
       readonly closeBindings?: () => Promise<void>;
     } = {}
   ): Promise<T> =>
@@ -388,6 +375,7 @@ export function createServerMcpVaultOperationImplementations(
         }
         const caller = callerFromContext(context);
         const target = input.connectorTarget;
+        const actionTarget = input.actionMcpTarget;
         const commandInput = {
           caller,
           actor: context.actorRef,
@@ -399,12 +387,16 @@ export function createServerMcpVaultOperationImplementations(
           allowedInjectionPaths: ['gateway-only'] as const,
           subjectSummary: target
             ? 'Server connector Gateway-only credential'
-            : 'Shared MCP Gateway-only credential',
-          targetAgentId: input.targetAgentId ?? null,
-          targetLaunchId: input.targetLaunchId ?? null,
+            : actionTarget
+              ? 'Server MCP person Action Gateway-only credential'
+              : 'Shared MCP Gateway-only credential',
+          targetAgentId: target || actionTarget ? null : (input.targetAgentId ?? null),
+          targetLaunchId: target || actionTarget ? null : (input.targetLaunchId ?? null),
           targetCapabilityId: target
             ? serverConnectorCapability(target)
-            : (input.targetCapabilityId ?? null),
+            : actionTarget
+              ? actionMcpCapability({ scope: { kind: 'server' }, ...actionTarget })
+              : (input.targetCapabilityId ?? null),
           expiresAt: expiresAtIso,
         };
         const existingGrant = await findVaultGrantCommandReplayOffMain(dataRoot, commandInput);

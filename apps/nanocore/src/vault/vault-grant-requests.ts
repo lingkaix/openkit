@@ -1,4 +1,6 @@
 import {
+  grantValueDisclosure,
+  handsOutSecretValue,
   type VaultGrantRequestTerms,
   VaultGrantRequestTermsSchema,
   type VaultGrantRequestView,
@@ -728,6 +730,8 @@ async function projectGrantRequestViewOffMain(
     decidingActorId: record.decidingActorId,
     grantId,
     createdAt: record.createdAt,
+    handsOutSecretValue: handsOutSecretValue(intent.terms.injectionPath),
+    valueDisclosure: grantValueDisclosure([intent.terms.injectionPath]),
     canApprove: currentAdministrator && record.state === 'pending',
     canIssue:
       currentAdministrator &&
@@ -998,13 +1002,13 @@ export function createVaultGrantRequestImplementations(
         const now = new Date().toISOString();
         const raisingTurnId = turn?.id ?? allocateEntityId('tu');
         const requestItemId = allocateEntityId('it');
+        const disclosure = grantValueDisclosure([terms.injectionPath]);
         const approval = {
           kind: 'permission' as const,
           title: 'Credential-use grant requested',
-          description:
-            terms.injectionPath !== 'gateway-only'
-              ? 'Review exact terms. This high-risk grant permits Worker-visible material.'
-              : 'Review exact terms. This grant permits Gateway-only credential use.',
+          description: disclosure
+            ? `Review exact terms. ${disclosure}`
+            : 'Review exact terms. This grant permits Gateway-only credential use.',
         };
         preflightPendingRequest({
           requestId: input.requestId,

@@ -134,6 +134,13 @@ export interface WorkerMcpGatewayServerInput {
   readonly credentials?: WorkerMcpGatewayCredentials;
   /** Trusted grant identities captured when the credentials were resolved; never public input. */
   readonly credentialGrantIds?: readonly string[];
+  /** Trusted grant and secret-version pairs partitioning sessions across rotations and callers. */
+  readonly credentialVersions?: readonly {
+    readonly grantId: string;
+    readonly secretVersion: number;
+  }[];
+  /** Partitions Worker and person-Action sessions so cached tool lists and connections never cross. */
+  readonly sessionPartition?: 'worker' | 'person-action';
   /** Invocation-only current authority check; never cached or sent to the native writer. */
   readonly recheckAdmission?: () => void | Promise<void>;
   /** Cancellation signal for this operation only. */
@@ -1000,11 +1007,19 @@ async function closeMcpSession(
   await client.close();
 }
 
-/** Builds the in-memory identity for one exact catalog and credential selection. */
+/** Builds the in-memory identity for one exact catalog, caller partition, and credential selection. */
 function workerMcpSessionKey(input: WorkerMcpGatewayServerInput): string {
+  const credentialVersions = [...(input.credentialVersions ?? [])]
+    .map(({ grantId, secretVersion }) => [grantId, secretVersion] as const)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const credentialDigest = createHash('sha256')
     .update(
-      JSON.stringify([input.credentials ?? {}, [...new Set(input.credentialGrantIds ?? [])].sort()])
+      JSON.stringify([
+        input.sessionPartition ?? 'worker',
+        input.credentials ?? {},
+        [...new Set(input.credentialGrantIds ?? [])].sort(),
+        credentialVersions,
+      ])
     )
     .digest('hex');
   return `${workerMcpSessionPrefix(input)}${credentialDigest}`;

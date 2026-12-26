@@ -875,15 +875,6 @@ export function createWorkspaceSyncVisibilityFilter(
       }
       return artifactThreads.every(canReadThread) && evidenceThreads.every(canReadThread);
     },
-    canReadBackendHandle: (handle: { readonly materializationRecordId: string }): boolean => {
-      if (caller.kind === 'core') return true;
-      const mats = loadMaterializations();
-      if (!mats.allIds.has(handle.materializationRecordId)) return false;
-      return canReadMaterialization(
-        handle.materializationRecordId,
-        mats.evidenceById.get(handle.materializationRecordId)
-      );
-    },
     canReadReconciliation: (record: {
       readonly id: string;
       readonly backendHandleSummary: Readonly<Record<string, unknown>>;

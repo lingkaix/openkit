@@ -3,7 +3,6 @@ import { allocateEntityId } from '@openkit/protocol';
 import * as protocolRetained from '@openkit/protocol/retained';
 import * as retainedSchemas from '@openkit/protocol/retained';
 import {
-  BackendWorkspaceHandleSchema,
   BindThreadMaterialRequestSchema,
   BindThreadMaterialResponseSchema,
   ConsumeOpenKitBootstrapTokenRequestSchema,
@@ -83,7 +82,6 @@ import {
   ListAgentCatalogResponseSchema,
   ListAgentEnvironmentPackageSnapshotsResponseSchema,
   ListArtifactReviewsResponseSchema,
-  ListBackendWorkspaceHandlesResponseSchema,
   ListHumanAttentionResponseSchema,
   ListInboundCredentialsResponseSchema,
   ListInterruptedWorkerStatesResponseSchema,
@@ -2456,19 +2454,6 @@ describe('app api schemas', () => {
       readinessEvidence: [{ kind: 'openshell.ready', ref: 'ev_1' }],
       createdAt: timestamp,
     });
-    const backendHandle = BackendWorkspaceHandleSchema.parse({
-      id: 'bwh_1',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      materializationRecordId: materialization.id,
-      backendKind: 'openshell',
-      packageSnapshotId: 'aepsnap_1',
-      workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
-      transportRefs: [{ kind: 'worker-root', ref: 'worker-root://repo' }],
-      cleanupStatus: 'pending',
-      retention: 'until-reconciliation',
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    });
     const outputManifest = WorkerOutputManifestSchema.parse({
       id: 'wom_1',
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -2552,14 +2537,6 @@ describe('app api schemas', () => {
       mode: 'artifact-only',
       reason: 'binary-path',
     });
-    expect(backendHandle.transportRefs).toEqual([
-      { kind: 'worker-root', ref: 'worker-root://repo' },
-    ]);
-    const { packageSnapshotId, ...backendHandleWithoutPackageSnapshotId } = backendHandle;
-    expect(packageSnapshotId).toBe('aepsnap_1');
-    expect(
-      BackendWorkspaceHandleSchema.safeParse(backendHandleWithoutPackageSnapshotId).success
-    ).toBe(false);
     expect(outputManifest.changedPaths.map((path) => path.path)).toEqual([
       'docs/spec.md',
       'docs/new.md',
@@ -2770,30 +2747,6 @@ describe('app api schemas', () => {
         ],
       }).items[0]?.id
     ).toBe('wmr_1');
-    expect(
-      ListBackendWorkspaceHandlesResponseSchema.parse({
-        items: [
-          {
-            backendKind: 'openshell',
-            cleanupStatus: 'pending',
-            createdAt: timestamp,
-            id: 'bwh_1',
-            materializationRecordId: 'wmr_1',
-            packageSnapshotId: 'aepsnap_1',
-            retention: 'until-reconciliation',
-            transportRefs: [
-              {
-                kind: 'materialized-root',
-                ref: 'workspace://ws_00000000-0000-7000-8000-000000000001/repo_default',
-              },
-            ],
-            updatedAt: timestamp,
-            workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          },
-        ],
-      }).items[0]?.id
-    ).toBe('bwh_1');
     expect(
       ListWorkerOutputManifestsResponseSchema.parse({ items: [outputManifest] }).items[0]?.id
     ).toBe('wom_1');

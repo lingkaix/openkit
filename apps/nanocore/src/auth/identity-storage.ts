@@ -27,7 +27,10 @@ import {
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 import { coreTarget } from '../storage/workspace-target.js';
-import { ControlAccessTokenVerificationSchema } from './access-token.js';
+import {
+  ControlAccessTokenVerificationSchema,
+  evaluateOpenKitAccessTokenUsability,
+} from './access-token.js';
 import {
   type ControlAccessTokenLifecycle,
   type ControlAccessTokenLifecycleResult,
@@ -73,6 +76,7 @@ import {
   ensureServerBootstrapTokenInTx,
   isServerBootstrapCompleteInTx,
   precheckBootstrapTokenInTx,
+  readBootstrapSettingInTx,
 } from './bootstrap-ensure-native.js';
 import { isCanonicalUserActiveInTx, lookupCanonicalUserInTx } from './canonical-user-records.js';
 import type { Actor } from './identity.js';
@@ -82,6 +86,7 @@ import {
   evaluateCoreAuthorizationInTx,
   getOpenKitAccessTokenRecordInTx,
   isCurrentDeploymentAdministratorInTx,
+  listActiveNonRunOpenKitAccessTokenRecordsInTx,
   listOpenKitAccessTokenRecordsInTx,
   listOwnedServerAdminTokenRecordsInTx,
   permitsNativeEntryInTx,
@@ -97,6 +102,10 @@ import {
   ControlLocalIdentityResultSchema,
   ControlLocalIdentitySchema,
 } from './local-identity-codecs.js';
+import {
+  evaluateNanoHostTransportTokenUsability,
+  type NanoHostTransportTokenUsabilityInput,
+} from './nanohost-transport-token.js';
 import {
   applyUserDisableInTx,
   checkPriorUserDisableAuditInTx,
@@ -723,6 +732,145 @@ const WorkspaceMembershipReadInputSchema = z
   })
   .strict();
 type WorkspaceMembershipReadInput = z.infer<typeof WorkspaceMembershipReadInputSchema>;
+
+const DAY_MS = 86_400_000;
+const LONG_LIVED_TOKEN_THRESHOLD_MS = 90 * DAY_MS;
+const EXPIRING_SOON_TOKEN_WINDOW_MS = 14 * DAY_MS;
+
+const AuthSecurityPostureReadInputSchema = z
+  .object({ serverMode: z.boolean(), now: z.string().max(64).optional() })
+  .strict();
+type AuthSecurityPostureReadInput = z.infer<typeof AuthSecurityPostureReadInputSchema>;
+
+/** Redacted auth-owned security posture counts read inside one Core transaction. */
+export interface AuthSecurityPostureSummary {
+  readonly bootstrapState: 'not-applicable' | 'complete' | 'pending' | 'expired' | 'missing';
+  readonly bootstrapExpiresAt: string | null;
+  readonly pendingRegistrationInviteCount: number;
+  readonly activeUserCount: number;
+  readonly accessTokens: {
+    readonly usableCount: number;
+    readonly usableAdminCount: number;
+    readonly longLivedCount: number;
+    readonly longLivedAdminCount: number;
+    readonly expiringSoonCount: number;
+    readonly longestLifetimeDays: number | null;
+  };
+  readonly activeSessionCount: number;
+}
+
+/** Redacted NanoHost transport-token lifetime posture summary. */
+export interface NanoHostTokenPostureSummary {
+  readonly usableCount: number;
+  readonly longLivedCount: number;
+  readonly expiringSoonCount: number;
+  readonly longestLifetimeDays: number | null;
+}
+
+function summarizeUsableTokenLifetimes<
+  T extends { readonly issuedAt: string; readonly expiresAt: string },
+>(
+  tokens: readonly T[],
+  now: Date,
+  isUsable: (token: T) => boolean,
+  isAdmin?: (token: T) => boolean
+): NanoHostTokenPostureSummary & {
+  readonly usableAdminCount: number;
+  readonly longLivedAdminCount: number;
+} {
+  const nowMs = now.getTime();
+  let usableCount = 0;
+  let usableAdminCount = 0;
+  let longLivedCount = 0;
+  let longLivedAdminCount = 0;
+  let expiringSoonCount = 0;
+  let longestMs: number | null = null;
+  for (const token of tokens) {
+    if (!isUsable(token)) continue;
+    const admin = isAdmin?.(token) ?? false;
+    usableCount += 1;
+    if (admin) usableAdminCount += 1;
+    const issuedMs = Date.parse(token.issuedAt);
+    const expiresMs = Date.parse(token.expiresAt);
+    if (Number.isFinite(issuedMs) && Number.isFinite(expiresMs) && expiresMs >= issuedMs) {
+      const lifetime = expiresMs - issuedMs;
+      if (longestMs === null || lifetime > longestMs) longestMs = lifetime;
+      if (lifetime > LONG_LIVED_TOKEN_THRESHOLD_MS) {
+        longLivedCount += 1;
+        if (admin) longLivedAdminCount += 1;
+      }
+    }
+    const remaining = expiresMs - nowMs;
+    if (Number.isFinite(remaining) && remaining <= EXPIRING_SOON_TOKEN_WINDOW_MS)
+      expiringSoonCount += 1;
+  }
+  return {
+    usableCount,
+    usableAdminCount,
+    longLivedCount,
+    longLivedAdminCount,
+    expiringSoonCount,
+    longestLifetimeDays: longestMs === null ? null : Math.floor(longestMs / DAY_MS),
+  };
+}
+
+/** Summarizes usable NanoHost transport tokens by total lifetime (>90d) and remaining expiry (<=14d). */
+export function summarizeNanoHostTokensPosture(
+  tokens: readonly (NanoHostTransportTokenUsabilityInput & { readonly issuedAt: string })[],
+  now = new Date()
+): NanoHostTokenPostureSummary {
+  const { usableCount, longLivedCount, expiringSoonCount, longestLifetimeDays } =
+    summarizeUsableTokenLifetimes(
+      tokens,
+      now,
+      (token) => evaluateNanoHostTransportTokenUsability(token, now).usable
+    );
+  return { usableCount, longLivedCount, expiringSoonCount, longestLifetimeDays };
+}
+
+function readAuthSecurityPostureInTx(
+  tx: StorageReadTx,
+  input: AuthSecurityPostureReadInput
+): AuthSecurityPostureSummary {
+  const now = input.now ? new Date(input.now) : new Date();
+  const nowMs = now.getTime();
+  let bootstrapState: AuthSecurityPostureSummary['bootstrapState'] = 'not-applicable';
+  let bootstrapExpiresAt: string | null = null;
+  if (input.serverMode) {
+    const setting = readBootstrapSettingInTx(tx);
+    if (!setting) bootstrapState = 'missing';
+    else if (setting.consumedAt) bootstrapState = 'complete';
+    else if (Date.parse(setting.expiresAt) > nowMs) {
+      bootstrapState = 'pending';
+      bootstrapExpiresAt = setting.expiresAt;
+    } else bootstrapState = 'expired';
+  }
+  const activeUserCount =
+    tx.get<{ count: number }>("SELECT COUNT(*) AS count FROM users WHERE status = 'active'")
+      ?.count ?? 0;
+  const pendingRegistrationInviteCount =
+    tx.get<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM verification WHERE identifier LIKE 'registration:%' AND expires_at > ?",
+      nowMs
+    )?.count ?? 0;
+  const activeSessionCount =
+    tx.get<{ count: number }>('SELECT COUNT(*) AS count FROM session WHERE expires_at > ?', nowMs)
+      ?.count ?? 0;
+  const accessTokens = summarizeUsableTokenLifetimes(
+    listActiveNonRunOpenKitAccessTokenRecordsInTx(tx),
+    now,
+    (token) => evaluateOpenKitAccessTokenUsability(token, now).usable,
+    (token) => token.scope === 'server-admin'
+  );
+  return {
+    bootstrapState,
+    bootstrapExpiresAt,
+    pendingRegistrationInviteCount,
+    activeUserCount,
+    accessTokens,
+    activeSessionCount,
+  };
+}
 
 /** Credential snapshot projected inside one off-Main Core read transaction. */
 export interface CredentialSnapshot {
@@ -1424,6 +1572,21 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       payload: WorkspaceMembershipReadInput
     ): WorkspaceMembershipSnapshot => readWorkspaceMembershipInTx(ctx.tx, payload),
   },
+
+  authSecurityPostureRead: {
+    kind: 'read',
+    op: 'identity.security-posture.read',
+    families: ['core'],
+    validateInput: (payload: unknown): AuthSecurityPostureReadInput =>
+      AuthSecurityPostureReadInputSchema.parse(payload),
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true as const, grant: undefined }),
+    validateOutput: (value: unknown) => value as AuthSecurityPostureSummary,
+    handler: (
+      ctx: StorageReadContext,
+      payload: AuthSecurityPostureReadInput
+    ): AuthSecurityPostureSummary => readAuthSecurityPostureInTx(ctx.tx, payload),
+  },
 });
 
 export const identityStorageOps = identityStorageOperations.ops;
@@ -1795,5 +1958,25 @@ export async function readWorkspaceMembershipOffMain(
     workspaceIdentityTarget(dataRoot, input.workspaceId, input.generation),
     identityStorageOps.workspaceMembershipRead,
     input
+  );
+}
+
+/** Reads redacted auth, sign-up, bootstrap, token, and session posture facts off-Main. */
+export async function readAuthSecurityPostureOffMain(
+  dataRoot: string,
+  options: {
+    readonly serverMode: boolean;
+    readonly now?: Date | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<AuthSecurityPostureSummary> {
+  return getCoreStorageClient(dataRoot).read(
+    coreStorageTarget(dataRoot),
+    identityStorageOps.authSecurityPostureRead,
+    {
+      serverMode: options.serverMode,
+      ...(options.now ? { now: options.now.toISOString() } : {}),
+    },
+    { signal: options.signal }
   );
 }

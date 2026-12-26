@@ -1,7 +1,5 @@
 import { readRetainedV1 } from '@openkit/protocol';
 import {
-  type BackendWorkspaceHandle,
-  BackendWorkspaceHandleReaderSchema,
   type WorkerOutputManifest,
   WorkerOutputManifestReaderSchema,
   type WorkspaceInputSnapshot,
@@ -81,25 +79,6 @@ function payloadOf<T>(row: PayloadRow, schema: { parse(value: unknown): T }): T 
 }
 
 /**
- * Lists durable backend workspace handles for one workspace.
- *
- * @param tx Confined storage read transaction.
- * @param workspaceId Workspace id.
- * @returns Stored backend handles in newest-first order.
- */
-export function listBackendWorkspaceHandles(
-  tx: StorageReadTx,
-  workspaceId: string
-): BackendWorkspaceHandle[] {
-  return listPayloadRows(
-    tx,
-    'backend_workspace_handles',
-    workspaceId,
-    BackendWorkspaceHandleReaderSchema
-  );
-}
-
-/**
  * Lists JSON payload rows from one workspace sync table.
  *
  * @param workspaceDb Open workspace-scope database handle.
@@ -113,7 +92,6 @@ export function listPayloadRows<T>(
   tableName:
     | 'workspace_input_snapshots'
     | 'workspace_materialization_records'
-    | 'backend_workspace_handles'
     | 'worker_output_manifests'
     | 'workspace_change_sets',
   workspaceId: string,
@@ -132,7 +110,6 @@ function* readPayloadRowsSteps<T>(
   tableName:
     | 'workspace_input_snapshots'
     | 'workspace_materialization_records'
-    | 'backend_workspace_handles'
     | 'worker_output_manifests'
     | 'workspace_change_sets',
   workspaceId: string,

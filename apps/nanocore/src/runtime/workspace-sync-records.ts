@@ -1,5 +1,4 @@
 export {
-  listBackendWorkspaceHandles,
   listWorkerOutputManifests,
   listWorkspaceInputSnapshots,
   listWorkspaceMaterializationRecords,
