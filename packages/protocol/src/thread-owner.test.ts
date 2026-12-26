@@ -137,7 +137,8 @@ describe('one canonical work family with explicit owner authority', () => {
   }
 
   it('keeps the Workspace private audience while refusing a private User audience on Server work', () => {
-    const workspaceThread = records(owners[0])[0].value;
+    const workspaceThread = records(owners[0])[0]?.value;
+    if (workspaceThread === undefined) throw new Error('workspace fixture has no Thread');
     expect(
       ThreadSchema.safeParse({
         ...workspaceThread,
@@ -145,7 +146,8 @@ describe('one canonical work family with explicit owner authority', () => {
         privateOwnerUserId: actor.id,
       }).success
     ).toBe(true);
-    const serverThread = records(owners[1])[0].value;
+    const serverThread = records(owners[1])[0]?.value;
+    if (serverThread === undefined) throw new Error('server fixture has no Thread');
     expect(ThreadSchema.safeParse({ ...serverThread, privateOwnerUserId: actor.id }).success).toBe(
       false
     );

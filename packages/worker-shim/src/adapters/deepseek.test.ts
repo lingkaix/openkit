@@ -756,8 +756,10 @@ describe('deepseek resident adapter', () => {
       const native = session as unknown as { connection: ClientConnection };
       const notify = native.connection.agent.notify.bind(native.connection.agent);
       const cancel = vi.fn(async (): Promise<void> => new Promise(() => undefined));
-      native.connection.agent.notify = (method, params) =>
-        method === methods.agent.session.cancel ? cancel() : notify(method, params);
+      native.connection.agent.notify = (
+        method: Parameters<typeof notify>[0],
+        params: Parameters<typeof notify>[1]
+      ) => (method === methods.agent.session.cancel ? cancel() : notify(method, params));
       const owner = active.interrupt(new LifecycleDeadline(1000, 500));
       try {
         const joinStarted = performance.now();
@@ -1364,7 +1366,10 @@ describe('deepseek resident adapter', () => {
       const sessionId = await nativeSessionId(session);
       const native = session as unknown as { connection: ClientConnection };
       const notify = native.connection.agent.notify.bind(native.connection.agent);
-      native.connection.agent.notify = (method, params) => {
+      native.connection.agent.notify = (
+        method: Parameters<typeof notify>[0],
+        params: Parameters<typeof notify>[1]
+      ) => {
         const result = notify(method, params);
         if (method === methods.agent.session.cancel)
           deliver(child, textChunk(sessionId, 'cancellation tail'));
@@ -2438,7 +2443,10 @@ describe('deepseek resident adapter', () => {
       await waitFor(() => inference.requests.length > 0);
       const internals = session as unknown as { connection: ClientConnection };
       const notify = internals.connection.agent.notify.bind(internals.connection.agent);
-      internals.connection.agent.notify = (method, params) =>
+      internals.connection.agent.notify = (
+        method: Parameters<typeof notify>[0],
+        params: Parameters<typeof notify>[1]
+      ) =>
         method === methods.agent.session.cancel
           ? new Promise<void>(() => undefined)
           : notify(method, params);

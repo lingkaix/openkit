@@ -451,7 +451,15 @@ describe('normalized Turn failure cause', () => {
                   runtimeCapture: {
                     ...input.runtimeCapture,
                     emit: async (record, body) => {
-                      if (opened.isFinalCapture(record.fact)) {
+                      if (
+                        opened.isFinalCapture({
+                          kind: record.fact.kind,
+                          ...(record.fact.phase === undefined ? {} : { phase: record.fact.phase }),
+                          ...('reason' in record.fact && record.fact.reason !== undefined
+                            ? { reason: record.fact.reason }
+                            : {}),
+                        })
+                      ) {
                         captureRequests += 1;
                         cancellation.abort();
                       }

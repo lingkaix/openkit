@@ -3677,8 +3677,8 @@ export default function (pi) {
         )
       ).settled;
       expect(failed.status).toBe('failed');
-      expect(failed.diagnostics?.stderr.startsWith('BOUND-MARK-')).toBe(true);
-      expect(failed.diagnostics?.stdout.startsWith('BOUND-MARK-')).toBe(true);
+      expect(failed.diagnostics?.stderr?.startsWith('BOUND-MARK-')).toBe(true);
+      expect(failed.diagnostics?.stdout?.startsWith('BOUND-MARK-')).toBe(true);
       expect(Buffer.byteLength(failed.diagnostics?.stderr ?? '', 'utf8')).toBeLessThanOrEqual(
         16_384
       );

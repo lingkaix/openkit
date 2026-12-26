@@ -871,8 +871,8 @@ describe('Sandbox Integration', () => {
       integration.registerSessionLoopback('launch_00000000-0000-7e21-a5ac-a39ca3d5f979', {
         capabilityCredential: 'C'.repeat(43),
         inferenceCredential: 'I'.repeat(43),
-        ...(mapped
-          ? { inferenceRuntimeHintMapping: WORKER_ADAPTERS.codex?.inferenceRuntimeHintMapping }
+        ...(mapped && WORKER_ADAPTERS.codex?.inferenceRuntimeHintMapping !== undefined
+          ? { inferenceRuntimeHintMapping: WORKER_ADAPTERS.codex.inferenceRuntimeHintMapping }
           : {}),
       });
       integration.bindTurnRouteTokens('launch_00000000-0000-7e21-a5ac-a39ca3d5f979', {
@@ -1006,7 +1006,9 @@ describe('Sandbox Integration', () => {
       integration.registerSessionLoopback('launch_00000000-0000-7e21-a5ac-a39ca3d5f979', {
         capabilityCredential: 'C'.repeat(43),
         inferenceCredential: 'I'.repeat(43),
-        inferenceRuntimeHintMapping: WORKER_ADAPTERS.codex?.inferenceRuntimeHintMapping,
+        ...(WORKER_ADAPTERS.codex?.inferenceRuntimeHintMapping === undefined
+          ? {}
+          : { inferenceRuntimeHintMapping: WORKER_ADAPTERS.codex.inferenceRuntimeHintMapping }),
       });
       integration.bindTurnRouteTokens('launch_00000000-0000-7e21-a5ac-a39ca3d5f979', {
         capabilityToken: 'capability',

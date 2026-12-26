@@ -137,7 +137,10 @@ it(
           ...input.runtimeCapture,
           captureCoverage: { scope: 'workspace', value: 'on' },
           emit: async (record, body) => {
-            collected.push({ record: structuredClone(record), body: body && Buffer.from(body) });
+            collected.push({
+              record: structuredClone(record),
+              ...(body === undefined ? {} : { body: Buffer.from(body) }),
+            });
           },
         },
       })

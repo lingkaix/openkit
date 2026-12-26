@@ -2236,9 +2236,11 @@ describe('OpenCode resident adapter', () => {
           ? response
           : {
               ...response,
-              data: response.data.map((row) =>
-                row.type === 'assistant' ? { ...row, finish: undefined } : row
-              ),
+              data: response.data.map((row) => {
+                if (row.type !== 'assistant') return row;
+                const { finish: _finish, ...withoutFinish } = row;
+                return withoutFinish;
+              }),
             };
       };
       const session = await f.adapter.openSession(openInput(f.layout, f.creds));
