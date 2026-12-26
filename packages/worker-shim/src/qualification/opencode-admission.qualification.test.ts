@@ -7,16 +7,18 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkerResidentSession } from '../adapter-registry.js';
+import { createInputConsumptionObserver } from '../adapters/input-consumption.js';
 import { createOpenCodeAdapter } from '../adapters/opencode.js';
 import {
   alive,
   credential,
   delay,
+  digestOf,
   hostPid,
   makeExecutable,
   makeRoot,
@@ -208,15 +210,23 @@ describe('OpenCode admission qualification', () => {
   it('S1 nativeHandle positive: inspect sends no prompt', async () => {
     const prep = await prepare('complete');
     const session = await prep.open();
+    const before = readOps(prep.root).filter((op) => op.op === 'session.get').length;
     const handle = await session.nativeHandle();
-    expect(handle.state === 'pending' || handle.state === 'ready').toBe(true);
+    expect(handle.state).toBe('ready');
+    expect(readOps(prep.root).filter((op) => op.op === 'session.get').length).toBeGreaterThan(
+      before
+    );
     expect(readOps(prep.root).some((op) => op.op === 'turn')).toBe(false);
   }, 20_000);
 
   it('S1 nativeHandle negative: a session.get identity mismatch is unknown, not ready', async () => {
     const prep = await prepare('ready-mismatch');
     const session = await prep.open();
-    expect((await session.nativeHandle()).state).not.toBe('ready');
+    const before = readOps(prep.root).filter((op) => op.op === 'session.get').length;
+    expect(await session.nativeHandle()).toEqual({ state: 'unknown' });
+    expect(readOps(prep.root).filter((op) => op.op === 'session.get').length).toBeGreaterThan(
+      before
+    );
   }, 20_000);
 
   it('S1 childState positive: running while the host lives and absent after proved exit', async () => {
@@ -351,6 +361,8 @@ describe('OpenCode admission qualification', () => {
       expect(await settledStatus(turn.settled)).not.toBe('completed');
     }
     expect(readOps(prep.root).filter((op) => op.op === 'turn')).toHaveLength(1);
+    await session.startTurn(prep.turn('prompt', 'turn-b')).catch(() => undefined);
+    expect(readOps(prep.root).filter((op) => op.op === 'turn')).toHaveLength(1);
   }, 30_000);
 
   it('S1 same-text positive: the same text on two turns is consumed twice', async () => {
@@ -369,6 +381,43 @@ describe('OpenCode admission qualification', () => {
         .filter((op) => op.op === 'turn')
         .map((op) => op.prompt)
     ).toEqual(['same text', 'same text']);
+    const consumed: unknown[] = [];
+    const firstRendered = `same text\n\nOpenKit submission ${digestOf('turn-a')}`;
+    const secondRendered = `same text\n\nOpenKit submission ${digestOf('turn-b')}`;
+    const observeFirst = createInputConsumptionObserver(
+      'opencode',
+      'turn-a',
+      firstRendered,
+      async (event) => {
+        consumed.push(event.data);
+      }
+    );
+    const observeSecond = createInputConsumptionObserver(
+      'opencode',
+      'turn-b',
+      secondRendered,
+      async (event) => {
+        consumed.push(event.data);
+      }
+    );
+    const request = (active: string, previous: string) =>
+      [
+        '/inference/v1/chat/completions',
+        {
+          messages: [
+            { role: 'user', content: previous },
+            { role: 'user', content: active },
+          ],
+        },
+        'primary',
+      ] as const;
+    await observeFirst?.(...request(firstRendered, secondRendered));
+    await observeSecond?.(...request(secondRendered, firstRendered));
+    await observeFirst?.(...request(secondRendered, firstRendered));
+    expect(consumed).toEqual([
+      { submissionId: digestOf('turn-a'), inputDigest: digestOf(firstRendered) },
+      { submissionId: digestOf('turn-b'), inputDigest: digestOf(secondRendered) },
+    ]);
   }, 30_000);
 
   it('S1 same-text negative: a settlement for the first turn does not complete the second', async () => {
@@ -490,8 +539,15 @@ describe('OpenCode admission qualification', () => {
   it('S1 interrupted negative: a later interrupt mark does not rewrite completed', async () => {
     const prep = await prepare('freeze-completed');
     const session = await prep.open();
-    const result = await (await session.startTurn(prep.turn('prompt', 'turn-a'))).settled;
-    expect(result.status).toBe('completed');
+    const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
+    const before = await turn.settled;
+    expect(before.status).toBe('completed');
+    await turn.interrupt();
+    await writeFile(join(prep.root, 'later-interrupt'), '1');
+    await waitMark(prep.root, 'later-interrupt-seen');
+    const after = await turn.settled;
+    expect(after).toEqual(before);
+    expect(after.status).toBe('completed');
   }, 30_000);
 
   it('S1 duplicate terminal positive: the first completed frame stands', async () => {
@@ -516,20 +572,22 @@ describe('OpenCode admission qualification', () => {
   }, 30_000);
 
   it('S1 stale idle positive: a later correlated terminal still completes', async () => {
-    const prep = await prepare('noise');
+    const prep = await prepare('stale-idle');
     const session = await prep.open();
     const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
-    await waitMark(prep.root, 'noise-sent');
+    await waitMark(prep.root, 'stale-idle-seen');
+    expect(await settledStatus(turn.settled)).toBe('pending');
     await proceed(prep.root);
     expect((await turn.settled).status).toBe('completed');
   }, 30_000);
 
-  it('S1 stale idle negative: optional native frames do not settle the turn', async () => {
-    const prep = await prepare('noise');
+  it('S1 stale idle negative: an older idle timestamp does not settle the turn', async () => {
+    const prep = await prepare('stale-idle');
     const session = await prep.open();
     const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
-    await waitMark(prep.root, 'noise-sent');
+    await waitMark(prep.root, 'stale-idle-seen');
     expect(await settledStatus(turn.settled)).toBe('pending');
+    expect(readOps(prep.root).some((op) => op.op === 'settle')).toBe(false);
     await proceed(prep.root);
   }, 30_000);
 
@@ -705,7 +763,7 @@ describe('OpenCode admission qualification', () => {
       .filter((op) => op.op === 'turn')
       .map((op) => op.prompt);
     expect(prompts).toEqual(['alpha', 'beta']);
-    expect(prompts).not.toContain('steer-only text');
+    expect(first.steer).toBeUndefined();
   }, 30_000);
 
   it('S1 optional signal positive: a correlated terminal is still required after plan and shell frames', async () => {

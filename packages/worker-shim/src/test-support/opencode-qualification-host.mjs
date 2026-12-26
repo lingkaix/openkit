@@ -68,6 +68,7 @@ function holdsTurn() {
     scenario === 'interrupt-holds' ||
     scenario === 'other-turn' ||
     scenario === 'noise' ||
+    scenario === 'stale-idle' ||
     scenario === 'duplicate-interrupt-first'
   );
 }
@@ -129,7 +130,7 @@ async function handle(method, body) {
   });
   if (method === 'session.create') {
     if (scenario === 'startup-fail') return { id: '' };
-    if (scenario !== 'ready-mismatch') writeSessionRow();
+    writeSessionRow();
     if (scenario === 'idle-self-exit') {
       setTimeout(() => {
         mark('voluntary-exit');
@@ -139,6 +140,15 @@ async function handle(method, body) {
     return { id: sessionId };
   }
   if (method === 'session.get') {
+    if (scenario === 'stale-idle' && !existsSync(join(dir, 'proceed'))) {
+      mark('stale-idle-seen');
+      return {
+        id: sessionId,
+        time: { idle: 1 },
+        outcome: 'succeeded',
+        model: { id: selectedModel, providerID: 'openkit-worker-inference' },
+      };
+    }
     return {
       id: scenario === 'ready-mismatch' ? 'sess-other' : sessionId,
       time: idleAt ? { idle: idleAt } : {},
@@ -194,6 +204,11 @@ async function handle(method, body) {
       void waitFile('proceed').then(() => settle(promptId, 'completed', `answer:${promptId}`));
       return { id: promptId };
     }
+    if (scenario === 'stale-idle') {
+      mark('stale-idle-armed');
+      void waitFile('proceed').then(() => settle(promptId, 'completed', `answer:${promptId}`));
+      return { id: promptId };
+    }
     if (holdsTurn()) return { id: promptId };
     if (scenario === 'length') settle(promptId, 'length');
     else if (scenario === 'length-malformed') {
@@ -214,6 +229,15 @@ async function handle(method, body) {
       messages.push({ id: `idle-dup-${promptId}`, type: 'idle', outcome: 'failed' });
     } else if (scenario === 'freeze-completed') {
       settle(promptId, 'completed', `answer:${promptId}`);
+      void waitFile('later-interrupt').then(() => {
+        messages.push({
+          id: `idle-late-${promptId}`,
+          type: 'idle',
+          outcome: 'interrupted',
+        });
+        log({ op: 'settle', turnId: promptId, status: 'interrupted' });
+        mark('later-interrupt-seen');
+      });
     } else settle(promptId, 'completed', `answer:${promptId}`);
     return { id: promptId };
   }

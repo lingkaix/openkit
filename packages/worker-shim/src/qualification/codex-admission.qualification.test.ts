@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkerResidentSession } from '../adapter-registry.js';
 import { openCodexResidentSession } from '../adapters/codex.js';
+import { createInputConsumptionObserver } from '../adapters/input-consumption.js';
 import {
   alive,
   credential,
@@ -319,6 +320,44 @@ describe('Codex admission qualification', () => {
         .filter((op) => op.op === 'turn')
         .map((op) => op.prompt)
     ).toEqual(['same text', 'same text']);
+    const consumed: unknown[] = [];
+    const firstRendered = `same text\n\nOpenKit submission ${digestOf('turn-a')}`;
+    const secondRendered = `same text\n\nOpenKit submission ${digestOf('turn-b')}`;
+    const observeFirst = createInputConsumptionObserver(
+      'codex',
+      'turn-a',
+      firstRendered,
+      async (event) => {
+        consumed.push(event.data);
+      }
+    );
+    const observeSecond = createInputConsumptionObserver(
+      'codex',
+      'turn-b',
+      secondRendered,
+      async (event) => {
+        consumed.push(event.data);
+      }
+    );
+    const hint = { runtimeFamily: 'codex', requestKind: 'turn', nativeTurnId: 'native-turn' };
+    const request = (active: string, previous: string) =>
+      [
+        '/inference/v1/responses',
+        {
+          openkit_runtime_hint: hint,
+          input: [
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: previous }] },
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: active }] },
+          ],
+        },
+      ] as const;
+    await observeFirst?.(...request(firstRendered, secondRendered));
+    await observeSecond?.(...request(secondRendered, firstRendered));
+    await observeFirst?.(...request(secondRendered, firstRendered));
+    expect(consumed).toEqual([
+      { submissionId: digestOf('turn-a'), inputDigest: digestOf(firstRendered) },
+      { submissionId: digestOf('turn-b'), inputDigest: digestOf(secondRendered) },
+    ]);
   }, 20_000);
 
   it('S1 same-text negative: a settlement for the first turn does not complete the second', async () => {
@@ -327,6 +366,7 @@ describe('Codex admission qualification', () => {
     const first = await session.startTurn(prep.turn('same text', 'turn-a'));
     expect((await first.settled).status).toBe('completed');
     const second = await session.startTurn(prep.turn('same text', 'turn-b'));
+    await writeFile(join(prep.root, 'turn-accepted'), '1');
     expect(await settledStatus(second.settled)).not.toBe('completed');
   }, 20_000);
 
@@ -365,6 +405,8 @@ describe('Codex admission qualification', () => {
   }, 20_000);
 
   it('S1 steer end positive: a steer after settlement is refused stale', async () => {
+    // Overlap of completion and steer is proved by adapters/codex.test.ts
+    // "qualifies native completion racing steer without rebinding it to another Turn".
     const prep = await prepare('complete');
     const session = await prep.open();
     const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));

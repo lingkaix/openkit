@@ -202,6 +202,7 @@ async function onRequest(msg) {
       process.exit(1);
     }
     if (scenario === 'replay-first-id' && turnId !== firstTurnId) {
+      await waitFile('turn-accepted');
       completeTurn(firstTurnId, `answer:${firstTurnId}`);
       return;
     }
