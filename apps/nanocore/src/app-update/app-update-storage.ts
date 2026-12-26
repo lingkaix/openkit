@@ -2,6 +2,7 @@ import type { AppUpdatePreflightResponse } from '@openkit/app-api-schemas';
 import { RequestIdSchema } from '@openkit/protocol';
 import { hasAppUpdateStartHandoff } from '../audit-events.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
+import { projectTurnStatus, TurnStateSchema } from '../history/retained-work-metadata-v1.js';
 import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -9,7 +10,6 @@ import {
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
 } from '../storage/core-write-operation-table.js';
-import { projectTurnStatus, TurnStateSchema } from '../storage/retained-work-metadata-v1.js';
 import {
   authorizeServerCaller,
   CORE_CALLER,

@@ -1,8 +1,8 @@
-import { hostFenceStorageOperations } from '../runtime/host-fence-storage.js';
-import { hostsRuntimeTargetStorageOperations } from '../runtime/nanohost-lifecycle.js';
+import { hostFenceStorageOperations } from '../hosts/host-fence-storage.js';
+import { hostsDesiredObjectsStorageOperations } from '../hosts/nanohost-desired-objects-storage-ops.js';
+import { hostsRuntimeTargetStorageOperations } from '../hosts/nanohost-lifecycle.js';
+import { hostsTransportStorageOperations } from '../hosts/nanohost-transport-storage-ops.js';
 import type { SealedStorageOperationBundle } from '../storage/core-write-operation-table.js';
-import { hostsDesiredObjectsStorageOperations } from '../storage/nanohost-desired-objects-storage-ops.js';
-import { hostsTransportStorageOperations } from '../storage/nanohost-transport-storage-ops.js';
 
 /** Storage operation bundles that Hosts registers in the storage worker. */
 export const hostsStorageBundles: readonly SealedStorageOperationBundle[] = [

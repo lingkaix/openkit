@@ -7,8 +7,8 @@ import {
   KnowledgeOwnerScopeSchema,
   parseReferenceUri,
 } from '@openkit/protocol';
-import { remintKnowledgeMarkdown } from '../storage/knowledge-package/markdown.js';
 import { pageBytesContainCredentialPattern } from './credential-review.js';
+import { remintKnowledgeMarkdown } from './knowledge-package/markdown.js';
 import { NotebookError } from './notebook-error.js';
 import {
   importedWorkspaceNotebookReferences,

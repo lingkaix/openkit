@@ -3,18 +3,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
-import { recordWorkspaceApplyPlan } from '../runtime/workspace-apply-plans.js';
-import { decideWorkspaceSyncReview } from '../runtime/workspace-review-application.js';
-import { createWorkspaceSyncOperationImplementations } from '../runtime/workspace-sync-operations.js';
+import { recordWorkspaceApplyPlan } from '../files/workspace-apply-plans.js';
+import {
+  countTurnCollectedFilesInTx,
+  createWorkspaceSyncVisibilityFilter,
+} from '../files/workspace-candidate-diff.js';
+import { decideWorkspaceSyncReview } from '../files/workspace-review-application.js';
+import { createWorkspaceSyncOperationImplementations } from '../files/workspace-sync-operations.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import type { StorageReadTx } from './core-write-operation-table.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
-import {
-  countTurnCollectedFilesInTx,
-  createWorkspaceSyncVisibilityFilter,
-} from './workspace-candidate-diff.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];

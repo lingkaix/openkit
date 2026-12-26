@@ -1,9 +1,9 @@
 import type { ConfigurationCandidateArtifact } from '@openkit/app-api-schemas';
 import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
-import { isCurrentServerPolicyAuthor } from '../auth/operation-authorizer.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { OperationError } from '../operation-error.js';
 import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
+import { isCurrentServerPolicyAuthor } from '../policy/operation-authorizer.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import {
   evaluatePolicyKernel,

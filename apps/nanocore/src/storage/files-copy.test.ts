@@ -5,13 +5,13 @@ import { join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
-import type { RawWorkspaceCapture } from '../runtime/workspace-snapshot-chain.js';
+import { recordEvidenceBundleInTx } from '../files/evidence-bundle-records.js';
+import { filesCopy } from '../files/files-copy.js';
+import { recordWorkspaceCaptureRecovery } from '../files/workspace-reconciliation-records.js';
+import type { RawWorkspaceCapture } from '../files/workspace-snapshot-chain.js';
 import { controlStoreFor } from './control-store.js';
-import { recordEvidenceBundleInTx } from './evidence-bundle-records.js';
-import { filesCopy } from './files-copy.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { WorkspaceCopy } from './workspace-copy.js';
-import { recordWorkspaceCaptureRecovery } from './workspace-reconciliation-records.js';
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {

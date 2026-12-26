@@ -1,7 +1,6 @@
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
-import { authorizedWorkspaceSet } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createAgentNativeEnvironmentService } from '../config/agent-native-environment.js';
 import { applyAdministrationConfiguration } from '../config/configuration-apply.js';
@@ -9,6 +8,7 @@ import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { createRuntimeConfigOperationImplementations } from '../config/runtime-config-operation-implementations.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { publicOperationActor } from '../operation-contract.js';
+import { authorizedWorkspaceSet } from '../policy/operation-authorizer.js';
 import { revokeVaultProviderCredential } from '../providers/vault-credential-resolver.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 

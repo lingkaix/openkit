@@ -2,12 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
-import {
-  createWorkspaceFixture,
-  type WorkspaceFixture,
-} from '../test-support/workspace-fixture.js';
 import {
   answerGate,
   createGate,
@@ -15,9 +9,17 @@ import {
   getGate,
   readGateLineage,
   respondGate,
-} from './gate.js';
-import { deliverOutcomes, onThreadSettled, waitingWorker } from './gate-delivery.js';
-import { changeThread, openThread } from './thread-commands.js';
+} from '../history/gate.js';
+import { deliverOutcomes, onThreadSettled, waitingWorker } from '../history/gate-delivery.js';
+import { changeThread, openThread } from '../history/thread-commands.js';
+import { getTurn, listThreadTurns, workspaceHistory } from '../history/work-history.js';
+import { endTurn, recordTurn } from '../history/work-history-writes.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import {
+  createWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
 import {
   admitOutcomeTurn,
   admitStartedTurn,
@@ -25,9 +27,7 @@ import {
   recordInputConsumed,
   recordTurnInterruption,
   submittedInput,
-} from './turn-commands.js';
-import { getTurn, listThreadTurns, workspaceHistory } from './work-history.js';
-import { endTurn, recordTurn } from './work-history-writes.js';
+} from '../turns/turn-commands.js';
 
 const USER = 'usr_00000000-0000-7000-8000-000000000001';
 const OTHER_USER = 'usr_00000000-0000-7000-8000-000000000002';

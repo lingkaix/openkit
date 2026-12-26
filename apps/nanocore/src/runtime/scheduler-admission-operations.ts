@@ -7,7 +7,6 @@ import { publishedErrorMessage } from '../api-errors.js';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { scheduledHistoryPublicationIssue } from '../lib/automation-store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import {
   type OperationImplementations,
@@ -15,14 +14,16 @@ import {
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError, TurnStartValidationError } from '../operation-error.js';
+import type { CoreDb } from '../storage/db.js';
+import type { SchedulerAdmissionDenialReason } from '../storage/schema/index.js';
+import { scheduledHistoryPublicationIssue } from './automation-store.js';
 import {
   type CoreSchedulerQueueEntry,
   type CreateSchedulerAdmissionEntryInput,
   SchedulerAdmissionTransitionError,
   type SchedulerCredentialRefSchema,
   type SchedulerWorkerStorageChoice,
-} from '../scheduler-records.js';
-import type { CoreDb } from '../storage/db.js';
+} from './scheduler-records.js';
 import {
   cancelSchedulerAdmissionOffMain,
   denySchedulerAdmissionOffMain,
@@ -30,16 +31,19 @@ import {
   findSchedulerAdmissionForStartOffMain,
   listQueuedSchedulerAdmissionsOffMain,
   listWorkspaceSchedulerAdmissionsOffMain,
-} from '../storage/scheduler-storage-ops.js';
-import type { SchedulerAdmissionDenialReason } from '../storage/schema/index.js';
+} from './scheduler-storage-ops.js';
 
 type SchedulerCredentialRef = z.infer<typeof SchedulerCredentialRefSchema>;
 
+import {
+  mayUseThread,
+  requireThreadAccess,
+  type ThreadAccessEntry,
+} from '../history/thread-access.js';
+import { getThreadAudience, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
+import { endTurn } from '../history/work-history-writes.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import type { WorkInputRef } from '../storage/workspace-work-inputs-storage-ops.js';
-import { mayUseThread, requireThreadAccess, type ThreadAccessEntry } from './thread-access.js';
-import { getThreadAudience, getTurnMetadata, workspaceHistory } from './work-history.js';
-import { endTurn } from './work-history-writes.js';
+import type { WorkInputRef } from './workspace-work-inputs-storage-ops.js';
 
 /** External trigger attribution carried on a scheduled admission. */
 export interface CoreSchedulerExternalSource {

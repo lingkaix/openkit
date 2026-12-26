@@ -18,13 +18,6 @@ import type { z } from 'zod';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { listUsableDeploymentAdminsOffMain } from '../auth/identity-storage.js';
-import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
-import {
-  evaluateOwnedUserOperation,
-  evaluateProductAuthorization,
-  requireAdministratorOperation,
-  requireCurrentDeploymentAdmin,
-} from '../auth/operation-authorizer.js';
 import { readMcpToolSchemaSnapshotOffMain } from '../capability/gateway-storage.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import type { CoreMode } from '../config/mode.js';
@@ -47,6 +40,13 @@ import {
   POLICY_ADMIN_LOCKOUT_REFUSAL,
   type PolicyStatement,
 } from './default-policy.js';
+import type { AuthorityDataRoot } from './operation-authorizer.js';
+import {
+  evaluateOwnedUserOperation,
+  evaluateProductAuthorization,
+  requireAdministratorOperation,
+  requireCurrentDeploymentAdmin,
+} from './operation-authorizer.js';
 import {
   listWorkspacePermissionDecisionsOffMain,
   recordProductPermissionDecision,

@@ -5,19 +5,10 @@ import {
   WorkspaceInputSnapshotReaderSchema,
   WorkspaceMaterializationRecordReaderSchema,
 } from '@openkit/protocol/retained';
-import { pauseRestoredAutomations } from '../storage/automation-storage-ops.js';
+import { decodeTurnRow } from '../history/history-records.js';
+import { losesKnowledge } from '../history/retained-work-metadata-v1.js';
+import { retrievalTraceRelativePath, traceReference } from '../knowledge/retrieval-traces.js';
 import { PORTABLE_WORKSPACE_DB_RELATIVE_PATH } from '../storage/migrate.js';
-import {
-  exportRecurringPortableHistory,
-  RECURRING_PORTABLE_FEATURE,
-  RECURRING_PORTABLE_PATHS,
-} from '../storage/recurring-portable-history.js';
-import { losesKnowledge } from '../storage/retained-work-metadata-v1.js';
-import { retrievalTraceRelativePath, traceReference } from '../storage/retrieval-traces.js';
-import {
-  listTakenContextsInTx,
-  readWorkerCheckpointInTx,
-} from '../storage/worker-checkpoint-storage-ops.js';
 import {
   projected,
   readPayload,
@@ -26,14 +17,23 @@ import {
   type WorkspaceRecords,
 } from '../storage/workspace-copy.js';
 import { listExportableAgentEnvironmentPackageSnapshotsInWorker } from './aep-snapshot-worker-ops.js';
+import { pauseRestoredAutomations } from './automation-storage-ops.js';
 import {
   readKeptExecution,
   readKeptExecutionStep,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
-import { decodeTurnRow } from './history-records.js';
 import { expectWorkerFile } from './kept-worker-files.js';
+import {
+  exportRecurringPortableHistory,
+  RECURRING_PORTABLE_FEATURE,
+  RECURRING_PORTABLE_PATHS,
+} from './recurring-portable-history.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
+import {
+  listTakenContextsInTx,
+  readWorkerCheckpointInTx,
+} from './worker-checkpoint-storage-ops.js';
 import { contextPathRef, readContextRemains, readKeptContext } from './worker-context-format.js';
 import { verifyTranscriptRecord } from './worker-transcript-evidence.js';
 

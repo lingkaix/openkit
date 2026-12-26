@@ -25,9 +25,10 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { executionIdentity, sender } from '../generative-kernel/app-operations.js';
 import { KernelCommandError } from '../generative-kernel/errors.js';
-import { decodeStoredItem, type HistoryReader, readStoredItem } from '../runtime/history-events.js';
-import { putItems } from '../runtime/history-items.js';
-import { readThreadRow, readTurnRow } from '../runtime/history-records.js';
+import { decodeStoredItem, type HistoryReader, readStoredItem } from '../history/history-events.js';
+import { putItems } from '../history/history-items.js';
+import { readThreadRow, readTurnRow } from '../history/history-records.js';
+import { retainedItemState } from '../history/retained-work-items-v1.js';
 import { contentMount } from '../storage/content-body.js';
 import type { StorageWriteContext } from '../storage/core-write-operation-table.js';
 import {
@@ -36,7 +37,6 @@ import {
   type StorageReadContext,
   type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
-import { retainedItemState } from '../storage/retained-work-items-v1.js';
 import {
   assertActorIsCaller,
   authorizeWorkspaceCaller,

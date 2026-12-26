@@ -52,14 +52,14 @@ function parseRustU64Ms(relativePath, name) {
 
 function readSharedAdmissionBudgetMs() {
   return parseTsMsConstant(
-    'apps/nanocore/src/auth/nanohost-transport-admission.ts',
+    'apps/nanocore/src/hosts/nanohost-transport-admission.ts',
     'ADMISSION_STORAGE_TIMEOUT_MS'
   );
 }
 
 function readSharedReadinessBudgetMs() {
   return parseTsMsConstant(
-    'apps/nanocore/src/runtime/nanohost-transport-readiness.ts',
+    'apps/nanocore/src/hosts/nanohost-transport-readiness.ts',
     'READINESS_TIMEOUT_MS'
   );
 }
@@ -82,7 +82,7 @@ function readActualLimits() {
       'apps/nanohost/src/contract/object_contract.rs'
     ),
     hostLeaseTtlMs: parseTsMsConstant(
-      'apps/nanocore/src/runtime/nanohost-transport-readiness.ts',
+      'apps/nanocore/src/hosts/nanohost-transport-readiness.ts',
       'DEFAULT_HOST_LEASE_TTL_MS'
     ),
     exchangeIntervalMs: parseRustU64Ms(
@@ -99,11 +99,11 @@ function readActualLimits() {
     ),
     admissionStorageTimeoutMs: readSharedAdmissionBudgetMs(),
     predecessorAnswerLimitMs: parseTsMsConstant(
-      'apps/nanocore/src/auth/nanohost-physical-connections.ts',
+      'apps/nanocore/src/hosts/nanohost-physical-connections.ts',
       'ANSWER_LIMIT_MS'
     ),
     exchangeWriteTimeoutMs: parseTsMsConstant(
-      'apps/nanocore/src/runtime/nanohost-object-exchange.ts',
+      'apps/nanocore/src/hosts/nanohost-object-exchange.ts',
       'EXCHANGE_WRITE_TIMEOUT_MS'
     ),
     readinessTimeoutMs: readSharedReadinessBudgetMs(),

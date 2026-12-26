@@ -7,6 +7,12 @@ import {
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { CoreServices } from '../composition/core-module.js';
+import {
+  getThread,
+  listThreadItems,
+  listThreadTurnMetadata,
+  workspaceHistory,
+} from '../history/work-history.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
@@ -15,18 +21,12 @@ import {
   listSandboxPeersForTurnOffMain,
   type SandboxPeerParticipant,
   type SandboxPeersForTurn,
-} from '../storage/execution-turn-storage-ops.js';
+} from './execution-turn-storage-ops.js';
 import {
   parseToolArguments as parse,
   WorkListPeersArgsSchema,
   WorkReadPeerArgsSchema,
 } from './openkit-work-supply.js';
-import {
-  getThread,
-  listThreadItems,
-  listThreadTurnMetadata,
-  workspaceHistory,
-} from './work-history.js';
 import { readerOf } from './worker-context.js';
 import {
   type CallingWorker,

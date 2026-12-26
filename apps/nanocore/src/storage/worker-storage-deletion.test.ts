@@ -6,23 +6,28 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readNanoHostPhysicalConnectionContext } from '../auth/nanohost-transport-session.js';
 import { createExecutionModule } from '../composition/execution.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { createHostsModule, type HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { ProviderRegistry } from '../providers/registry.js';
+import { readNanoHostDesiredObjectOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
 import {
   NanoHostEffectNotEnqueuedError,
   workerEnvironmentEffectRequestId,
-} from '../runtime/nanohost-effect-identity.js';
-import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
-import { createNanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
+} from '../hosts/nanohost-effect-identity.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
+import { createNanoHostObjectExchange } from '../hosts/nanohost-object-exchange.js';
+import { readNanoHostPhysicalConnectionContext } from '../hosts/nanohost-transport-session.js';
+import { ProviderRegistry } from '../providers/registry.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
+import {
+  mutateWorkerStorageBindingOffMain,
+  readWorkerStorageBindingOffMain,
+  settleExpiredWorkerStoragePurgesOffMain,
+} from '../runtime/worker-storage-binding-storage-ops.js';
 import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { serverStoragePath } from './fs-layout.js';
-import { readNanoHostDesiredObjectOffMain } from './nanohost-desired-objects-storage-ops.js';
 import { fenceHost } from './test-support/fenced-host.js';
 import {
   bringHostOnline,
@@ -32,11 +37,6 @@ import {
   seedMaterializedIdleVolume,
   setupAdminFixture,
 } from './test-support/worker-environment-fixture.js';
-import {
-  mutateWorkerStorageBindingOffMain,
-  readWorkerStorageBindingOffMain,
-  settleExpiredWorkerStoragePurgesOffMain,
-} from './worker-storage-binding-storage-ops.js';
 
 function purgeInput(input: {
   readonly storageRef: string;

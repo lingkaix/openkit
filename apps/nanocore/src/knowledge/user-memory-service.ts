@@ -24,6 +24,10 @@ import { prepareAuditEvent } from '../audit-events.js';
 import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { contextIsExternallyInfluenced } from '../history/context-influence.js';
+import { PendingRequestCommandError } from '../history/pending-request-error.js';
+import { readOpenSources } from '../history/source-lineage-read.js';
+import { findPrivateConversationHead, workspaceHistory } from '../history/work-history.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
@@ -34,10 +38,6 @@ import {
   OperationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
-import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import { readOpenSources } from '../runtime/source-lineage-read.js';
-import { findPrivateConversationHead, workspaceHistory } from '../runtime/work-history.js';
-import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';

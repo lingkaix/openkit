@@ -1,11 +1,12 @@
 import { type JsonOperationId, OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { Thread, Turn } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
-import { authorizeWorkspace } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { isConversationTurnSubmitted } from '../history/conversation-turns.js';
+import { getThread, workspaceHistory } from '../history/work-history.js';
 import {
   answerWithModel,
   lastAnswerText,
@@ -26,12 +27,11 @@ import { OVERVIEW_PAGE_ID } from '../knowledge/notebook-pages.js';
 import { admitRequest, workspaceAuthority } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
 import { PolicyInterception } from '../policy/interception.js';
-import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
-import { isConversationTurnSubmitted } from '../runtime/conversation-turns.js';
-import { getThread, workspaceHistory } from '../runtime/work-history.js';
+import { authorizeWorkspace } from '../policy/operation-authorizer.js';
 import type { AssistantHandoffs } from './assistant-handoffs.js';
 import type { ReceivedFiles } from './message-files.js';
 import { messageText, type PersonMessage, submissionOf } from './person-message.js';
+import { QUICK_CHAT_AGENT_ID } from './quick-chat-agent.js';
 
 export const ASSISTANT_TARGET_REF = 'internal-role:assistant';
 /** The role under which people and administrators choose the model of the Personal Assistant. */

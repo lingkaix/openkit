@@ -30,9 +30,9 @@ import { ZodError } from 'zod';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
+import { NanoHostEffectNotEnqueuedError } from '../hosts/nanohost-effect-identity.js';
+import { NanoHostObjectExchangeError } from '../hosts/nanohost-object-exchange.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
-import { NanoHostEffectNotEnqueuedError } from '../runtime/nanohost-effect-identity.js';
-import { NanoHostObjectExchangeError } from '../runtime/nanohost-object-exchange.js';
 import { WorkerReleaseIncompatibleError } from '../runtime/worker-contract-check.js';
 import type {
   PreparedWorkerEnvironmentImage,

@@ -39,7 +39,7 @@ People and tools use one HTTP/1.1 listener. A configured NanoHost gets a separat
 
 Every App response carries the policy `script-src 'self'; object-src 'none'; base-uri 'self'`, so the built Web app must not need inline scripts.
 
-For schedules in shared Threads, `src/automation-operations.ts` checks the starter's ordinary Turn rights and `src/storage/automation-storage-ops.ts` checks who may change the definition. Run `pnpm --filter @openkit/nanocore exec vitest run src/contract/shared-schedules.test.ts` for the public operations, including Workspace restore.
+For schedules in shared Threads, `src/runtime/automation-operations.ts` checks the starter's ordinary Turn rights and `src/runtime/automation-storage-ops.ts` checks who may change the definition. Run `pnpm --filter @openkit/nanocore exec vitest run src/contract/shared-schedules.test.ts` for the public operations, including Workspace restore.
 
 ## Run Locally
 
