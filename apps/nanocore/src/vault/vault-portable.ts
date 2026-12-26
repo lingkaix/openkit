@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { clearCopiedVaultValues } from '../storage/vault-material.js';
+import { clearCopiedVaultValues } from './vault-value-rows.js';
 
 /** Only for a private bundle copy or a private W1 candidate. Never edits the source owner. */
 export function makeVaultHistoryInert(sqlite: Database.Database): void {

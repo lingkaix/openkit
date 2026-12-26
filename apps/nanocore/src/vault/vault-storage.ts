@@ -39,7 +39,6 @@ import {
 } from '../storage/storage-caller.js';
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
 import { userDatabaseRecordPrefix } from '../storage/user-database.js';
-import { deleteVaultValue, writeVaultValue } from '../storage/vault-material.js';
 import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { isTargetIssuedEffectAuthority } from '../workspace/workspace-import-authority.js';
 import { type NativeThreadLogin, NativeThreadLoginSchema } from './native-thread-login.js';
@@ -87,6 +86,7 @@ import {
   type VaultUseRow,
   vaultCredentialWriterOf,
 } from './vault-native-codecs.js';
+import { deleteVaultValue, writeVaultValue } from './vault-value-rows.js';
 
 /** Scope identity of a Vault home database (server=core, workspace, or user). */
 export interface VaultOwnerScopeTarget {

@@ -1,5 +1,5 @@
-import type { SealedValue } from '../vault/vault-native-codecs.js';
-import type { StorageWriteTx } from './control-store.js';
+import type { StorageWriteTx } from '../storage/control-store.js';
+import type { SealedValue } from './vault-native-codecs.js';
 
 /** The reference and its version are decided by the same owner transaction. */
 export function writeVaultValue(
