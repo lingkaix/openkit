@@ -173,7 +173,17 @@ interface MaintenanceStateInput extends HistoryRequest {
   readonly sourceId?: string | undefined;
 }
 
-type LearningBatchInput = HistoryRequest & z.infer<typeof LearningBatchInputSchema>;
+interface LearningBatchInput extends HistoryRequest {
+  readonly scan?: z.infer<typeof LearningScanSchema> | undefined;
+  readonly forgottenItemIds?: readonly string[] | undefined;
+  readonly mode: 'workspace' | 'user-memory';
+  readonly userId?: string | undefined;
+  readonly afterAdmissionOrder: number;
+  readonly beforeAdmissionOrder: number;
+  readonly deferredRunningTurnIds: readonly string[];
+  readonly poisonPillTurnIds: readonly string[];
+  readonly singleRetryTurnIds: readonly string[];
+}
 
 function refuseInvalid(check: string): never {
   throw new StorageOperationRefusalError('invalid_request', {
@@ -555,7 +565,7 @@ export async function readMaintenancePriorState(
 /** Reads the oldest-first bounded conversation learning batch off-Main. */
 export async function readConversationLearningBatch(
   scope: WorkspaceHistoryScope,
-  input: Omit<z.input<typeof LearningBatchInputSchema>, 'scan'>
+  input: Omit<LearningBatchInput, keyof HistoryRequest | 'scan'>
 ): Promise<LearningBatchResult> {
   const target = await historyTarget(scope, 'read');
   let scan: z.infer<typeof LearningScanSchema> | undefined;
