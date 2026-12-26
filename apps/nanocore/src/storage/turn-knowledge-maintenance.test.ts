@@ -3,25 +3,25 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import {
-  readConversationLearningBatch,
-  readMaintenancePriorState,
-} from '../runtime/knowledge-learning-read.js';
-import { getTurn, getTurnKnowledgeMaintenance, workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
-import { startPrivateTurn } from '../test-support/running-turn.js';
-import { shutdownCoreStorageClient } from './core-write-entry.js';
-import { workspaceGenerationPath } from './fs-layout.js';
-import {
   MAX_DEFERRED_RUNNING_TURNS,
   MAX_PENDING_TELL_SOURCES,
   MAX_SKIPPED_SOURCES_PER_RUN,
   MAX_SKIPPED_TURNS_PER_RUN,
   MAX_TOLD_SOURCES_PER_RUN,
   type StoredKnowledgeMaintenance,
-} from './retained-work-metadata-v1.js';
+} from '../history/retained-work-metadata-v1.js';
+import { decodeTurnRow, type StoredTurnColumns } from '../history/turn-record.js';
+import { getTurn, getTurnKnowledgeMaintenance, workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
+import {
+  readConversationLearningBatch,
+  readMaintenancePriorState,
+} from '../knowledge/knowledge-learning-read.js';
+import { startPrivateTurn } from '../test-support/running-turn.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
+import { workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
-import { decodeTurnRow, type StoredTurnColumns } from './turn-record.js';
 
 const OWNER = {
   kind: 'user' as const,

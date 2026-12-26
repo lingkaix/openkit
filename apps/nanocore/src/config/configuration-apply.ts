@@ -9,17 +9,19 @@ import {
 } from '@openkit/app-api-schemas';
 import { type ActorRef, PolicyWriteOutcomeV1Schema } from '@openkit/protocol';
 import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
-import { configurationOutcomeArtifactId } from '../artifact-storage-operations.js';
-import { keepConfigurationOutcome, openArtifactContent, readArtifact } from '../artifacts.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { listUsableDeploymentAdminsOffMain } from '../auth/identity-storage.js';
-import {
-  DeploymentAdminRequiredError,
-  requireAdministratorOperation,
-} from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
+import { keepConfigurationOutcome, openArtifactContent, readArtifact } from '../files/artifacts.js';
+import { configurationOutcomeArtifactId } from '../history/artifact-storage-operations.js';
+import {
+  getThread,
+  getThreadAudience,
+  getTurnMetadata,
+  workspaceHistory,
+} from '../history/work-history.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
@@ -34,18 +36,16 @@ import {
   POLICY_ADMIN_LOCKOUT_REFUSAL,
 } from '../policy/default-policy.js';
 import {
+  DeploymentAdminRequiredError,
+  requireAdministratorOperation,
+} from '../policy/operation-authorizer.js';
+import {
   beginPolicyWrite,
   findConfigApplyReplayOffMain,
   finishConfigApplyOffMain,
   recordConfigApplyStartOffMain,
 } from '../policy/policy-storage.js';
 import { canPersonChangePolicy } from '../policy/workspace-access.js';
-import {
-  getThread,
-  getThreadAudience,
-  getTurnMetadata,
-  workspaceHistory,
-} from '../runtime/work-history.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { prepareConfigurationCandidate } from './configuration-candidate.js';
 import {

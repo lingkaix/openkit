@@ -5,19 +5,19 @@ import { Hono } from 'hono';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { openThread } from '../runtime/thread-commands.js';
+import { openThread } from '../history/thread-commands.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createTurn, endTurn } from '../history/work-history-writes.js';
 import { holdInstruction } from '../runtime/turn-steer-obligations.js';
+import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
+import { besideResult } from '../test-support/outside-host.js';
 import {
   type SteerInput,
   type SteerReport,
   type SteerResult,
   steerItemId,
   turnSteerOperations,
-} from '../runtime/turn-steer-operations.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createTurn, endTurn } from '../runtime/work-history-writes.js';
-import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
-import { besideResult } from '../test-support/outside-host.js';
+} from '../turns/turn-steer-operations.js';
 import { contentMount } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { DEFAULT_IDEMPOTENCY_TTL_MS } from './core-write-operation-table.js';

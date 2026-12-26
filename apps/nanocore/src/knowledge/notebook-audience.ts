@@ -1,10 +1,10 @@
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   readOpenSources,
   readSourcesOpenToEveryMember,
   type WorkSources,
-} from '../runtime/source-lineage-read.js';
-import { getThreadAudience, type WorkspaceHistoryScope } from '../runtime/work-history.js';
+} from '../history/source-lineage-read.js';
+import { getThreadAudience, type WorkspaceHistoryScope } from '../history/work-history.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { fileWorkerReadNotebookOrigins } from '../storage/file-worker-client.js';
 import type { NotebookComparison, NotebookIdentity } from './notebook-origins.js';
 

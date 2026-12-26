@@ -6,38 +6,43 @@ import {
   type ReasoningEffort,
 } from '@openkit/protocol';
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
+import type { TurnMetadata } from '../history/history-records.js';
+import type { StoredCaptureCoverageV1Schema } from '../history/retained-work-metadata-v1.js';
+import { evaluateTurnStartAuthority, type ThreadAccessOwner } from '../history/thread-access.js';
+import {
+  getThread,
+  getThreadAudience,
+  getTurnMetadata,
+  workspaceHistory,
+} from '../history/work-history.js';
+import {
+  createAutomationTurn,
+  createThread,
+  type NewAutomationTurn,
+} from '../history/work-history-writes.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   AutomationMutationError,
   AutomationRecordNotFoundError,
   type AutomationStore,
   activeScheduleActor,
-} from '../lib/automation-store.js';
-import { StoreRecordNotFoundError } from '../lib/store-errors.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import type { CoreSchedulerQueueEntry, SchedulerExecutionLineage } from '../scheduler-records.js';
+} from './automation-store.js';
 import {
   decideOccurrenceAdmission,
   type OccurrenceAdmissionDecision,
   type RecurringOccurrence,
-} from '../storage/recurring-records.js';
-import type { StoredCaptureCoverageV1Schema } from '../storage/retained-work-metadata-v1.js';
+} from './recurring-records.js';
+import type { CoreSchedulerQueueEntry, SchedulerExecutionLineage } from './scheduler-records.js';
 import {
   cancelSchedulerAdmissionOffMain,
   enqueueSchedulerAdmissionOffMain,
   findSchedulerAdmissionForOccurrenceOffMain,
   findSchedulerAdmissionForStartOffMain,
   findSchedulerAdmissionForTurnOffMain,
-} from '../storage/scheduler-storage-ops.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import type { TurnMetadata } from './history-records.js';
-import { evaluateTurnStartAuthority, type ThreadAccessOwner } from './thread-access.js';
+} from './scheduler-storage-ops.js';
 import type { TurnExecution } from './turn-execution.js';
-import { getThread, getThreadAudience, getTurnMetadata, workspaceHistory } from './work-history.js';
-import {
-  createAutomationTurn,
-  createThread,
-  type NewAutomationTurn,
-} from './work-history-writes.js';
 
 /** Resolved Agent/Model selection and capture coverage for one Automation admission. */
 export type AutomationSelectionOutcome =

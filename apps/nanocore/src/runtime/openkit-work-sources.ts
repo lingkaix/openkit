@@ -3,7 +3,6 @@ import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { ensureTreeDirectory } from '@openkit/storage';
-import { openArtifactContent, readArtifact } from '../artifacts.js';
 import type { CoreServices } from '../composition/core-module.js';
 import {
   openBoundedSourceView,
@@ -13,32 +12,33 @@ import {
 import type { MediaByteSource, MediaStageReservation } from '../context/media-process.js';
 import { type PdfTextLayerDerivative, processPdfTextLayer } from '../context/pdf-text-layer.js';
 import { processVisionView } from '../context/vision-view.js';
+import { openArtifactContent, readArtifact } from '../files/artifacts.js';
+import { getWorkspaceMaterialRevisionAsync } from '../files/workspace-materials.js';
+import { openTurnFile } from '../history/turn-files.js';
+import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { receiveNotebookInfluence } from '../knowledge/knowledge-retrieval.js';
 import { NotebookPageRefused, readNotebookPages } from '../knowledge/notebook-pages.js';
-import { OperationError } from '../operation-error.js';
 import {
   getRetrievalService,
   type RetrievalDocument,
   type RetrievalResult,
   RetrievalServiceError,
-} from '../retrieval-service.js';
+} from '../knowledge/retrieval-service.js';
+import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { findWorkerAdmissionForInferenceOffMain } from '../storage/execution-turn-storage-ops.js';
 import {
   fileWorkerReadText,
   fileWorkerRemoveDerivedTree,
   fileWorkerWriteDerivedText,
 } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
-import { getWorkspaceMaterialRevisionAsync } from '../workspace-materials.js';
+import { findWorkerAdmissionForInferenceOffMain } from './execution-turn-storage-ops.js';
 import {
   parseToolArguments as parse,
   WorkReadSourceArgsSchema,
   WorkSearchSourceArgsSchema,
   WorkViewSourceArgsSchema,
 } from './openkit-work-supply.js';
-import { openTurnFile } from './turn-files.js';
-import { getTurnMetadata, workspaceHistory } from './work-history.js';
 import { readerOf } from './worker-context.js';
 import { contextPathRef, readKeptContext } from './worker-context-format.js';
 import {

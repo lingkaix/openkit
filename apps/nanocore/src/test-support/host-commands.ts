@@ -14,9 +14,9 @@ import {
   HostObjectWantSchema,
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
+import { buildTurnSandboxObjectSpec } from '../hosts/nanohost-sandbox-objects.js';
+import { buildTurnTransferObjectInput } from '../hosts/nanohost-transfer-objects.js';
 import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
-import { buildTurnSandboxObjectSpec } from '../runtime/nanohost-sandbox-objects.js';
-import { buildTurnTransferObjectInput } from '../runtime/nanohost-transfer-objects.js';
 import type { WorkerSandboxPolicyIntent } from '../runtime/worker-sandbox-policy.js';
 import { WorkerSandboxPolicyIntentSchema } from '../runtime/worker-sandbox-policy-schema.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';

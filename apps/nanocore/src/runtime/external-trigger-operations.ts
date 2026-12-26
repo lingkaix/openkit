@@ -2,17 +2,17 @@ import {
   AdmitExternalTriggerResponseSchema,
   type EXTERNAL_TRIGGER_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
-import type { AutomationStore } from '../lib/automation-store.js';
 import type { FamilyImplementations } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
-import { findWorkerAdmissionForInferenceOffMain } from '../storage/execution-turn-storage-ops.js';
-import type { RecurringOccurrence } from '../storage/recurring-records.js';
 import {
   type AutomationSelectionOutcome,
   type ExternalPollSourceContext,
   submitExternalPollEvent,
 } from './automation-admission.js';
+import type { AutomationStore } from './automation-store.js';
+import { findWorkerAdmissionForInferenceOffMain } from './execution-turn-storage-ops.js';
+import type { RecurringOccurrence } from './recurring-records.js';
+import type { CoreSchedulerQueueEntry } from './scheduler-records.js';
 import type { TurnExecution } from './turn-execution.js';
 
 /** Off-Main implementation of `automation.event-admit` for live scheduled poll Workers. */

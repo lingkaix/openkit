@@ -5,4 +5,4 @@ export {
   type RevokeVaultGrantInput,
   VaultGrantNarrowingError,
   type VaultGrantRecord,
-} from '../storage/vault-native-codecs.js';
+} from './vault-native-codecs.js';

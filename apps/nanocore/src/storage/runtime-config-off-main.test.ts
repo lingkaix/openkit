@@ -14,9 +14,9 @@ import {
   RuntimeConfigFileService,
   RuntimeConfigFileServiceError,
 } from '../config/runtime-config-files.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { createThread } from '../runtime/work-history-writes.js';
 import { VaultChangeUnknownError } from '../vault/vault-backend.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { CORE_CALLER } from './storage-caller.js';

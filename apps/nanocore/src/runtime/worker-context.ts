@@ -10,9 +10,27 @@ import {
 } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
-import { openArtifactContent, readArtifact, workspaceFilesRoot } from '../artifacts.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { openArtifactContent, readArtifact, workspaceFilesRoot } from '../files/artifacts.js';
+import {
+  executeControlMaterialCommand,
+  type QueuedThreadMaterial,
+  readQueuedThreadMaterial,
+} from '../files/workspace-materials.js';
+import {
+  closedThreadsOf,
+  mayPersonUseThread,
+  mayUseThread,
+  policyAuthorFacts,
+  type ThreadAccessEntry,
+} from '../history/thread-access.js';
+import { openTurnFile } from '../history/turn-files.js';
+import {
+  getThreadAudience,
+  type WorkspaceHistoryScope,
+  workspaceHistory,
+} from '../history/work-history.js';
 import { objectiveOf } from '../internal-agents/delegation.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import { givenPagesOf, recordGivenPages } from '../knowledge/knowledge-given.js';
@@ -22,6 +40,7 @@ import {
   type WorkspaceKnowledgeAsker,
 } from '../knowledge/knowledge-retrieval.js';
 import { type NotebookPages, readNotebookPages } from '../knowledge/notebook-pages.js';
+import { retrievalTraceRelativePath } from '../knowledge/retrieval-traces.js';
 import { OperationError } from '../operation-error.js';
 import {
   currentSchedulerAdmissionWorkspaceAuthority,
@@ -29,23 +48,8 @@ import {
 } from '../policy/worker-lineage-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerMeasureFiles, fileWorkerWriteAtomic } from '../storage/file-worker-client.js';
-import { retrievalTraceRelativePath } from '../storage/retrieval-traces.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import {
-  executeControlMaterialCommand,
-  type QueuedThreadMaterial,
-  readQueuedThreadMaterial,
-} from '../workspace-materials.js';
-import {
-  closedThreadsOf,
-  mayPersonUseThread,
-  mayUseThread,
-  policyAuthorFacts,
-  type ThreadAccessEntry,
-} from './thread-access.js';
-import type { WorkerInput } from './turn-commands.js';
-import { openTurnFile } from './turn-files.js';
-import { getThreadAudience, type WorkspaceHistoryScope, workspaceHistory } from './work-history.js';
+import type { WorkerInput } from '../turns/turn-commands.js';
 import {
   contextPathRef,
   digestOf,

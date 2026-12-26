@@ -11,9 +11,9 @@ import {
   respondGate,
   settleEndedTurnGates,
   withdrawGate,
-} from '../runtime/gate.js';
-import { getTurn, getTurnEvents, workspaceHistory } from '../runtime/work-history.js';
-import { createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
+} from '../history/gate.js';
+import { getTurn, getTurnEvents, workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn, endTurn } from '../history/work-history-writes.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import {

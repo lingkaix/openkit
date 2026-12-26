@@ -1,14 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type {
-  VaultCredentialWriter,
-  VaultReferenceRecord,
-} from '../storage/vault-native-codecs.js';
 import {
   assertCoreMayDelegateCredentialFamily,
   assertCoreMayRotateCredentialFamily,
   assertDelegatedRefreshStrategyAvailable,
   readDelegatedRefreshShape,
 } from './credential-writer.js';
+import type { VaultCredentialWriter, VaultReferenceRecord } from './vault-native-codecs.js';
 
 const reference: VaultReferenceRecord = {
   referenceId: 'vault_writer_case',

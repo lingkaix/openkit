@@ -1,6 +1,6 @@
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import type { VaultUseRecord } from '../storage/vault-native-codecs.js';
 import { recordVaultAuditEvent } from './vault-admin-audit-events.js';
+import type { VaultUseRecord } from './vault-native-codecs.js';
 import {
   clearStopRequestedUsesOffMain,
   findVaultReferenceOffMain,

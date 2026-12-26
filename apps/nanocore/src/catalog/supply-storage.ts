@@ -55,6 +55,7 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { createPrivateTreeSync, removePrivateTreeSync } from '@openkit/storage';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { type EvidenceBundleRow, evidenceBundleFromRow } from '../files/evidence-bundle-records.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -71,10 +72,6 @@ import {
   type StoredIdempotencyReceipt,
   storageIdempotencyKey,
 } from '../storage/core-write-operation-table.js';
-import {
-  type EvidenceBundleRow,
-  evidenceBundleFromRow,
-} from '../storage/evidence-bundle-records.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
   assertActorIsCaller,

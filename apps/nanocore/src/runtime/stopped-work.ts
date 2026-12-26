@@ -1,15 +1,15 @@
 import { isSealedTurnTerminal, RequestIdSchema } from '@openkit/protocol';
 import { scopeAdmissionFailures } from '../bootstrap/readiness.js';
+import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import type { AdmissionReaders } from '../operation-admission.js';
 import { type OperationImplementations, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { withNanoHostStore } from '../storage/worker-backend-session-storage-ops.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import { type AbandonAttemptInput, stoppedWorkStorageOperations } from './stopped-work-storage.js';
-import { getTurnMetadata, workspaceHistory } from './work-history.js';
+import { withNanoHostStore } from './worker-backend-session-storage-ops.js';
 
 const { abandon, attemptWorkspace, cleanupView } = stoppedWorkStorageOperations.ops;
 

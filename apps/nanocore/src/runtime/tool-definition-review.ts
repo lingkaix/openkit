@@ -7,9 +7,9 @@ import {
   readMcpToolDefinitionAdmissionInTx,
   readRetainedMcpSchemaInTx,
 } from '../capability/gateway-storage.js';
+import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
-import { SELECT_GATE_COLUMNS } from './gate-records.js';
 
 /*
  * The review of a tool server whose definitions changed.

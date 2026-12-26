@@ -6,8 +6,9 @@ import { Worker } from 'node:worker_threads';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createAppSearchOperation } from '../app-search.js';
 import { runWithWorkspaceMembershipContext } from '../auth/identity-port.js';
+import { createAppSearchOperation } from '../entry/app-search.js';
+import { createThread } from '../history/work-history-writes.js';
 import { knowledgeProposalId } from '../knowledge/knowledge-records.js';
 import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
@@ -19,7 +20,6 @@ import {
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { withAdmittedPolicySnapshot } from '../policy/admitted-document.js';
-import { createThread } from '../runtime/work-history-writes.js';
 import {
   NOTEBOOK_ADMISSION_AUDIT_QUERIES,
   workspaceNotebookStorageOperations,

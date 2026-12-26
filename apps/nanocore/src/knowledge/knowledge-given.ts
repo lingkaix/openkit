@@ -1,9 +1,8 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { RetrieveKnowledgeRequestSchema } from '@openkit/protocol/retained';
-import { getTurnKnowledge, type WorkspaceHistoryScope } from '../runtime/work-history.js';
-import type { StoredKnowledgeTrace } from '../storage/retained-work-metadata-v1.js';
-import { readTurnRetrievalTraces } from '../storage/retrieval-traces.js';
+import type { StoredKnowledgeTrace } from '../history/retained-work-metadata-v1.js';
+import { getTurnKnowledge, type WorkspaceHistoryScope } from '../history/work-history.js';
 import { keepTrace, selectionFacts, type WorkspaceKnowledgeAsker } from './knowledge-retrieval.js';
 import { readMemoryPages } from './memory-pages.js';
 import {
@@ -12,6 +11,7 @@ import {
   OVERVIEW_PAGE_ID,
   readNotebookPages,
 } from './notebook-pages.js';
+import { readTurnRetrievalTraces } from './retrieval-traces.js';
 import { readServerNotebookPages } from './server-knowledge-service.js';
 
 /*

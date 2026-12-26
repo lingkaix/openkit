@@ -4,6 +4,21 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import type { CoreServices } from '../composition/core-module.js';
+import { createdGoalIds, goalOperations } from '../goals/goal-commands.js';
+import { handoffIds } from '../history/assistant-handoff.js';
+import type { ConfirmedHandoff, HandoffOutcome } from '../history/assistant-handoff-operations.js';
+import {
+  nextConfirmedHandoff,
+  recordHandoffOutcome,
+  startHandoffTask,
+} from '../history/assistant-handoffs.js';
+import {
+  deliverWaitingOutcomes,
+  onThreadSettled,
+  type SettledThread,
+} from '../history/gate-delivery.js';
+import type { WorkerTurnFacts } from '../history/turn-command-operations.js';
+import { getThread, getTurn, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import type { NameNewThread } from '../llm/title-generation.js';
 import { admitRequest } from '../operation-admission.js';
@@ -12,25 +27,10 @@ import {
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
-import { handoffIds } from '../runtime/assistant-handoff.js';
-import type { ConfirmedHandoff, HandoffOutcome } from '../runtime/assistant-handoff-operations.js';
-import {
-  nextConfirmedHandoff,
-  recordHandoffOutcome,
-  startHandoffTask,
-} from '../runtime/assistant-handoffs.js';
-import {
-  deliverWaitingOutcomes,
-  onThreadSettled,
-  type SettledThread,
-} from '../runtime/gate-delivery.js';
-import { createdGoalIds, goalOperations } from '../runtime/goal-commands.js';
-import type { TurnAdmission } from '../runtime/turn-admission.js';
-import type { WorkerTurnFacts } from '../runtime/turn-command-operations.js';
-import { getThread, getTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
+import type { TurnAdmission } from '../turns/turn-admission.js';
 
 /** Refusals of a server that starts no work now. Nothing was stored, so the person can ask again. */
 const NOT_NOW = ['scheduler_unavailable', 'agent_work_paused'];

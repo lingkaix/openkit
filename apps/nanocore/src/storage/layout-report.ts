@@ -6,7 +6,7 @@ import { compareCodeUnits } from '@openkit/protocol';
 import { copyFileForCut, createPrivateTree, removePrivateTree } from '@openkit/storage';
 import Database from 'better-sqlite3';
 
-import type { FileStorageAdmission } from './artifacts/file-admission.js';
+import type { FileStorageAdmission } from '../files/file-admission.js';
 import { readWorkspaceLifecycle } from './db.js';
 import {
   coreDbPath,

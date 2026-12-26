@@ -1,8 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import type { KnowledgeRetrievalExclusion } from '@openkit/protocol/retained';
-import { readOpenSources, type WorkSources } from '../runtime/source-lineage-read.js';
-import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
+import { readOpenSources, type WorkSources } from '../history/source-lineage-read.js';
+import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { fileWorkerReadNotebookPages } from '../storage/file-worker-client.js';
 import type { FileWorkerStoredNotebook } from '../storage/file-worker-protocol.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';

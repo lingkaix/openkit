@@ -1,12 +1,3 @@
-import { OperationError } from '../operation-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import type { AttachedWorkerGitSourceState } from '../storage/execution-turn-storage-ops.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import type { workspaceTarget } from '../storage/workspace-target.js';
-import {
-  type FilesBaselinePublishInput,
-  filesSyncStorageOperations,
-} from '../storage-operations/files.js';
 import {
   credentialHitFile,
   EMPTY_DIRECTORY,
@@ -14,8 +5,17 @@ import {
   WorkspaceCollectionRecoveryCauseSchema,
   type WorkspaceSnapshotPair,
   WorkspaceSnapshotPairSchema,
-} from './workspace-collect-wire.js';
-import type { WorkspaceCollectionIdentity } from './workspace-snapshot-chain.js';
+} from '../files/workspace-collect-wire.js';
+import type { WorkspaceCollectionIdentity } from '../files/workspace-snapshot-chain.js';
+import { OperationError } from '../operation-error.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import type { workspaceTarget } from '../storage/workspace-target.js';
+import {
+  type FilesBaselinePublishInput,
+  filesSyncStorageOperations,
+} from '../storage-operations/files.js';
+import type { AttachedWorkerGitSourceState } from './execution-turn-storage-ops.js';
 
 function unknownStart(reason: string): OperationError {
   return new OperationError(

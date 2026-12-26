@@ -6,7 +6,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import { WORKER_REPORTING_GUIDANCE } from '../agent-reporting.js';
+import { WORKER_REPORTING_GUIDANCE } from './agent-reporting.js';
 
 import {
   TaskExpectedArtifactSchema,

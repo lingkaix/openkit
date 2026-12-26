@@ -9,12 +9,33 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createExecutionModule } from '../composition/execution.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { cancelTurn, createThread, createTurn, endTurn } from '../history/work-history-writes.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import { createExecutionAttentionSource } from '../runtime/execution-attention.js';
+import {
+  listOpenExecutionSandboxesOffMain,
+  mutateExecutionSandboxLifecycleOffMain,
+  selectEffectiveAttemptForTurnInTx,
+} from '../runtime/execution-turn-storage-ops.js';
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
-import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
 import { admitCoreScheduler } from '../runtime/scheduler-admission-operations.js';
-import { workspaceHistory } from '../runtime/work-history.js';
-import { cancelTurn, createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
+import { listWorkspaceSchedulerAdmissionsOffMain } from '../runtime/scheduler-storage-ops.js';
+import {
+  getWorkerBackendSessionByPackageOffMain,
+  listWorkerBackendSessionsOffMain,
+  listWorkspaceResidentWorkersOffMain,
+  listWorkspaceTurnBackendSessionsOffMain,
+  mutateWorkerBackendSessionOffMain,
+  readHarnessAdapterIdOffMain,
+  readWorkerBackendSessionOffMain,
+} from '../runtime/worker-backend-session-storage-ops.js';
+import {
+  listWorkspaceWorkerRecoveryOffMain,
+  retryInterruptedWorkerCheckpointOffMain,
+  workerCheckpointStorageOperations,
+  workerCheckpointStorageOps,
+} from '../runtime/worker-checkpoint-storage-ops.js';
 import {
   beginWorkerCheckpoint,
   bindWorkerCheckpoint,
@@ -28,6 +49,17 @@ import {
   type WorkerStorageLayout,
   workerStorageLayoutDigest,
 } from '../runtime/worker-storage-binding-records.js';
+import {
+  listWorkerStorageBindingsOffMain,
+  mutateWorkerStorageBindingOffMain,
+  readWorkerStorageBindingForSandboxOffMain,
+  readWorkerStorageBindingOffMain,
+} from '../runtime/worker-storage-binding-storage-ops.js';
+import {
+  findWorkspaceWorkInputRefOffMain,
+  readWorkspaceWorkInputOffMain,
+  stageWorkspaceWorkInputOffMain,
+} from '../runtime/workspace-work-inputs-storage-ops.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import {
   createStorageOperationRegistry,
@@ -35,46 +67,14 @@ import {
   executeRegisteredStorageWrite,
   type StorageAuthorityDecision,
 } from './core-write-operation-table.js';
-import {
-  listOpenExecutionSandboxesOffMain,
-  mutateExecutionSandboxLifecycleOffMain,
-  selectEffectiveAttemptForTurnInTx,
-} from './execution-turn-storage-ops.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { runLifecycleTransition, runObjectFactWrite } from './lifecycle-commit-p03.js';
 import { applyNativeScopeMigrations, applyServerOwnerJournal } from './migrate.js';
-import { listWorkspaceSchedulerAdmissionsOffMain } from './scheduler-storage-ops.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { fenceHost } from './test-support/fenced-host.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
 import { recordNanoHostDatabase } from './user-database.js';
-import {
-  getWorkerBackendSessionByPackageOffMain,
-  listWorkerBackendSessionsOffMain,
-  listWorkspaceResidentWorkersOffMain,
-  listWorkspaceTurnBackendSessionsOffMain,
-  mutateWorkerBackendSessionOffMain,
-  readHarnessAdapterIdOffMain,
-  readWorkerBackendSessionOffMain,
-} from './worker-backend-session-storage-ops.js';
-import {
-  listWorkspaceWorkerRecoveryOffMain,
-  retryInterruptedWorkerCheckpointOffMain,
-  workerCheckpointStorageOperations,
-  workerCheckpointStorageOps,
-} from './worker-checkpoint-storage-ops.js';
-import {
-  listWorkerStorageBindingsOffMain,
-  mutateWorkerStorageBindingOffMain,
-  readWorkerStorageBindingForSandboxOffMain,
-  readWorkerStorageBindingOffMain,
-} from './worker-storage-binding-storage-ops.js';
 import { workspaceTarget } from './workspace-target.js';
-import {
-  findWorkspaceWorkInputRefOffMain,
-  readWorkspaceWorkInputOffMain,
-  stageWorkspaceWorkInputOffMain,
-} from './workspace-work-inputs-storage-ops.js';
 
 const roots: string[] = [];
 

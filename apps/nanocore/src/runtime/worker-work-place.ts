@@ -1,7 +1,7 @@
 import type { HarnessResume } from '@openkit/worker-protocol';
 import { z } from 'zod';
+import type { WorkspaceSnapshotCursor } from '../files/workspace-snapshot-chain.js';
 import { OperationError } from '../operation-error.js';
-import type { SchedulerWorkerStorageChoice } from '../scheduler-records.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -11,23 +11,23 @@ import {
   type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
 import {
-  type AttachedWorkerGitSourceState,
-  readSandboxCaptureStateOffMain,
-} from '../storage/execution-turn-storage-ops.js';
-import {
   authorizeServerCaller,
   CORE_CALLER,
   parseStorageCaller,
 } from '../storage/storage-caller.js';
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
-import { readWorkerStorageBindingsByRefsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
 import { nanohostTarget, workspaceTarget } from '../storage/workspace-target.js';
+import {
+  type AttachedWorkerGitSourceState,
+  readSandboxCaptureStateOffMain,
+} from './execution-turn-storage-ops.js';
+import type { SchedulerWorkerStorageChoice } from './scheduler-records.js';
 import {
   resolveWorkerStorageWorkSlotRef,
   type WorkerStorageBinding,
   workerStorageDefaultWorkSlotRef,
 } from './worker-storage-binding-records.js';
-import type { WorkspaceSnapshotCursor } from './workspace-snapshot-chain.js';
+import { readWorkerStorageBindingsByRefsOffMain } from './worker-storage-binding-storage-ops.js';
 
 /*
  * Where the next Worker of a Thread works, and which conversation it opens again.
