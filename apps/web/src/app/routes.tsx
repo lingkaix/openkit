@@ -14,6 +14,7 @@ import { ChatStarter } from '../screens/chat';
 import { Issue791FixtureScreen } from '../screens/chat/timeline/Issue791FixtureScreen';
 import { SteerFixtureScreen } from '../screens/chat/timeline/SteerFixtureScreen';
 import { TimelineFixtureScreen } from '../screens/chat/timeline/TimelineFixtureScreen';
+import { DecisionScreen } from '../screens/decision';
 import { GenerativeScreen } from '../screens/generative';
 import { ArtifactReviewScreen } from '../screens/goal';
 import { MaterialScreen } from '../screens/material';
@@ -105,6 +106,7 @@ export const SURFACE_ELEMENTS: Record<string, ReactNode> = {
   search: <SearchScreen />,
   thread: <ThreadRoute />,
   'run-environment': <RunStartScreen />,
+  'permission-decision': <DecisionScreen />,
   'artifact-review': <ArtifactReviewScreen />,
   material: <MaterialScreen />,
   'needs-you': <OverviewScreen />,

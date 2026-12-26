@@ -97,6 +97,7 @@ import {
   type VisibleTextAnchor,
 } from './timeline/TimelineScroll';
 import { TimelineShortcutHelp } from './timeline/TimelineShortcutHelp';
+import { PolicyBadge } from './timeline/tb7';
 import {
   durationDateTime,
   TimelineNowProvider,
@@ -2186,6 +2187,15 @@ export function ThreadStream({
       ? level2.completeItems
       : feedItems;
   const stepItems = stepSource.filter((item) => item.turnId === stepsSheetId && isStepItem(item));
+  // A phone shows its steps only in this sheet, so the sheet carries the badges of the full lens.
+  const sheetPolicies = new Map(
+    stepsSheetId && lens === 'full'
+      ? [
+          ...(entryByTurn.get(stepsSheetId)?.policies ?? []),
+          ...(level2TurnId === stepsSheetId ? policyRows(level2.data?.items) : []),
+        ].map((row) => [row.id, row.policy] as const)
+      : []
+  );
   const runOrder = new Map((windowRuns ?? []).map((run) => [run.id, run.admissionOrder]));
   for (const item of locatedUnread) {
     if (!runOrder.has(item.turnId)) runOrder.set(item.turnId, item.admissionOrder);
@@ -2605,6 +2615,10 @@ export function ThreadStream({
             {stepItems.map((item) => (
               <li key={item.id} id={`timeline-item-${item.id}`} tabIndex={-1} className="ok-step">
                 {renderTimelineItem(item)}
+                <PolicyBadge
+                  policy={sheetPolicies.get(item.id) ?? null}
+                  workspaceId={workspaceId}
+                />
               </li>
             ))}
             {level2.data?.afterCursor ? (

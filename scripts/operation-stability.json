@@ -1015,6 +1015,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "permission.decision-read": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "permission.server-list": {
       "stability": "release-coupled",
       "state": "active"

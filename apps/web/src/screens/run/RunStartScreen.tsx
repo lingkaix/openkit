@@ -1,9 +1,9 @@
-import type { ReactNode } from 'react';
 import { useSurfaceParams } from '../../app/route-params';
 import { Card, EmptyState, InlineAlert, Page, PageHeader, Skeleton } from '../../primitives';
 import { useThreadAudience } from '../chat/timeline/audience';
 import { BackLink } from '../chat/timeline/BackLink';
 import { type RunStart, useRunStarts } from './data';
+import { Fact } from './Fact';
 
 const NOT_RECORDED = 'Not recorded';
 
@@ -116,14 +116,5 @@ function Start({ start, title }: { start: RunStart; title: string }) {
         </dl>
       </section>
     </Card>
-  );
-}
-
-function Fact({ name, children }: { name: string; children: ReactNode }) {
-  return (
-    <div className="grid gap-x-6 text-sm min-[800px]:grid-cols-[10rem_minmax(0,1fr)]">
-      <dt className="text-fg-muted">{name}</dt>
-      <dd className="min-w-0 text-fg [overflow-wrap:anywhere]">{children}</dd>
-    </div>
   );
 }

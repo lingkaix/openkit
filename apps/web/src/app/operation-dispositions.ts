@@ -200,6 +200,10 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'notification.list', disposition: { kind: 'live', surface: 'channels' } },
   { key: 'notification.send', disposition: { kind: 'live', surface: 'channels' } },
   { key: 'pending-request.withdraw', disposition: { kind: 'live', surface: 'needs-you' } },
+  {
+    key: 'permission.decision-read',
+    disposition: { kind: 'live', surface: 'permission-decision' },
+  },
   { key: 'permission.workspace-list', disposition: { kind: 'live', surface: 'usage' } },
   { key: 'question.answer', disposition: { kind: 'live', surface: 'thread' } },
   { key: 'recovery.checkpoint-retry', disposition: { kind: 'live', surface: 'recovery' } },

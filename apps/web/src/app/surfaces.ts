@@ -192,6 +192,15 @@ export const SURFACES: Surface[] = [
     wp: 'gh-652',
   },
   {
+    id: 'permission-decision',
+    title: 'Permission decision',
+    path: '/w/:workspaceId/decisions/:decisionId',
+    tier: 'A',
+    nav: 'route-only',
+    board: '17',
+    wp: 'gh-652',
+  },
+  {
     id: 'artifact-review',
     title: 'Artifact review',
     path: '/w/:workspaceId/t/:threadId/artifacts/:artifactId',

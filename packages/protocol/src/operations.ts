@@ -4959,6 +4959,21 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'permission',
     },
   },
+  'permission.decision-read': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: false,
+    policyOperation: 'audit.read',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'permission',
+      group: 'permission',
+    },
+  },
   'permission.server-list': {
     binding: 'json',
     scope: {

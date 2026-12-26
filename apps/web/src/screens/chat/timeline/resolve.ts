@@ -67,6 +67,7 @@ export type ObjectRef =
   | { kind: 'connection'; workspaceId: string; connectionRef: string }
   | { kind: 'gateway'; logicalModelId?: string }
   | { kind: 'environment'; workspaceId: string; threadId: string; turnId: string }
+  | { kind: 'decision'; workspaceId: string; decisionId: string }
   | { kind: 'goal-card'; workspaceId: string; threadId: string; cardId: string };
 
 export interface ResolvedLink {
@@ -454,6 +455,15 @@ const RESOLVERS: Record<ObjectRef['kind'], Resolver> = {
   gateway: (ref) => (ref.kind === 'gateway' ? resolveGateway(ref) : unreachable()),
   environment: (ref, facts) =>
     ref.kind === 'environment' ? resolveEnvironment(ref, facts) : unreachable(),
+  decision: (ref) =>
+    ref.kind === 'decision'
+      ? {
+          path: `/w/${encodeURIComponent(ref.workspaceId)}/decisions/${encodeURIComponent(ref.decisionId)}`,
+          search: '',
+          focus: null,
+          notice: null,
+        }
+      : unreachable(),
   'goal-card': (ref, facts) =>
     ref.kind === 'goal-card' ? resolveGoalCard(ref, facts) : unreachable(),
 };

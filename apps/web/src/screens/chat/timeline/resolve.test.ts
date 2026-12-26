@@ -60,6 +60,7 @@ describe('timeline object resolver', () => {
       { kind: 'connection', workspaceId: WS, connectionRef: 'github' },
       { kind: 'gateway', logicalModelId: 'model_1' },
       { kind: 'environment', workspaceId: WS, threadId: THREAD, turnId: TURN },
+      { kind: 'decision', workspaceId: WS, decisionId: 'pd_1' },
       { kind: 'goal-card', workspaceId: WS, threadId: THREAD, cardId: 'card_1' },
     ];
     for (const ref of refs) {
@@ -253,6 +254,12 @@ describe('timeline object resolver', () => {
     expect(resolve(ref, threads(false))).toEqual({
       unavailable: timelineNotices.sourceNotAvailable,
     });
+  });
+
+  it('opens the page of one permission decision', () => {
+    expect(hrefOf(resolve({ kind: 'decision', workspaceId: WS, decisionId: 'pd_1' }))).toBe(
+      '/w/ws_1/decisions/pd_1'
+    );
   });
 
   it('degrades extended surfaces without a dead link', () => {
