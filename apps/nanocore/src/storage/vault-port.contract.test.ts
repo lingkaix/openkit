@@ -396,6 +396,7 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
       });
     const unknown = {
       savedSecrets: 'unknown',
+      hasCopiedSecretContent: null,
       regainedSecretContentCount: null,
       replacedByCopySecretCount: null,
       withdrawnByCopySecretCount: null,
@@ -407,10 +408,12 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
     expect(inspect(null)).toEqual({
       ...unknown,
       savedSecrets: 'copy',
+      hasCopiedSecretContent: true,
       missingCopySecretContentCount: 2,
     });
     expect(inspect(live.tx)).toEqual({
       savedSecrets: 'current',
+      hasCopiedSecretContent: null,
       regainedSecretContentCount: 0,
       replacedByCopySecretCount: 0,
       withdrawnByCopySecretCount: 0,
@@ -423,6 +426,7 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
       .prepare('UPDATE vault_material SET material_version=2 WHERE reference_id=?')
       .run(copyOnly);
     expect(inspect(live.tx)).toEqual(unknown);
+    expect(inspect(null)).toEqual(unknown);
     copy.sqlite
       .prepare('UPDATE vault_material SET material_version=1 WHERE reference_id=?')
       .run(copyOnly);
@@ -438,7 +442,40 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
     ).toEqual({ status: 'revoked' });
     live.sqlite.exec('DROP TABLE vault_material');
     expect(inspect(live.tx)).toEqual(unknown);
+    copy.sqlite.exec('DROP TABLE vault_material');
+    expect(inspect(null)).toEqual(unknown);
   });
+
+  it.each(['empty', 'missing', 'unbound', 'withdrawn'] as const)(
+    'proves no returning content from a copy with only %s evidence (A-VLT-30)',
+    (state) => {
+      const copy = makeWorkspaceVaultDb();
+      const id = allocateEntityId('vault');
+      if (state !== 'empty') seedSecret(copy.sqlite, id, 1, state === 'withdrawn');
+      if (state === 'unbound')
+        copy.sqlite
+          .prepare(
+            "UPDATE vault_references SET status='unbound',current_version=0,backend_locator=NULL WHERE reference_id=?"
+          )
+          .run(id);
+      if (state === 'withdrawn')
+        copy.sqlite
+          .prepare(
+            "UPDATE vault_references SET status='revoked',ended_at=?,ended_by_json=?,ended_reason='withdrawn' WHERE reference_id=?"
+          )
+          .run(NOW, JSON.stringify({ kind: 'user', id: adminId }), id);
+      expect(projectWorkspaceSavedSecrets({ copy: copy.tx, current: null })).toEqual({
+        savedSecrets: 'copy',
+        hasCopiedSecretContent: false,
+        missingCopySecretContentCount: state === 'missing' || state === 'unbound' ? 1 : 0,
+        usableCopyOnlySecretCount: null,
+        regainedSecretContentCount: null,
+        withdrawnByCopySecretCount: null,
+        replacedByCopySecretCount: null,
+        missingCurrentSecretContentCount: null,
+      });
+    }
+  );
 
   it.each([
     [
@@ -528,6 +565,7 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
       ).toEqual({ status, materialVersion });
       expect(projected).toEqual({
         savedSecrets: 'current',
+        hasCopiedSecretContent: null,
         usableCopyOnlySecretCount: 0,
         missingCopySecretContentCount: 0,
         regainedSecretContentCount: 0,
@@ -563,6 +601,7 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
     expect(first.tx.get('SELECT material_version FROM vault_material')).toBeUndefined();
     expect(projectWorkspaceSavedSecrets({ copy: second.tx, current: first.tx })).toEqual({
       savedSecrets: 'current',
+      hasCopiedSecretContent: null,
       usableCopyOnlySecretCount: 0,
       missingCopySecretContentCount: 0,
       regainedSecretContentCount: 1,

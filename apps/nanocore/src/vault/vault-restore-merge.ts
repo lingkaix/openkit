@@ -270,6 +270,8 @@ function contentStates(tx: StorageReadTx) {
 
 export interface WorkspaceSavedSecrets {
   readonly savedSecrets: 'current' | 'copy' | 'unknown';
+  /** Only the selected copy can answer this. Bound content proves neither a key nor access. */
+  readonly hasCopiedSecretContent: boolean | null;
   readonly usableCopyOnlySecretCount: number | null;
   readonly missingCopySecretContentCount: number | null;
   readonly regainedSecretContentCount: number | null;
@@ -285,6 +287,7 @@ export function projectWorkspaceSavedSecrets(input: {
 }): WorkspaceSavedSecrets {
   const unknown = {
     savedSecrets: 'unknown',
+    hasCopiedSecretContent: null,
     usableCopyOnlySecretCount: null,
     missingCopySecretContentCount: null,
     regainedSecretContentCount: null,
@@ -301,6 +304,7 @@ export function projectWorkspaceSavedSecrets(input: {
       return unknown;
     const copy = contentStates(input.copy);
     const current = input.current && contentStates(input.current);
+    let hasCopiedSecretContent = false;
     const counts = {
       usableCopyOnlySecretCount: 0,
       missingCopySecretContentCount: 0,
@@ -321,16 +325,19 @@ export function projectWorkspaceSavedSecrets(input: {
           counts.missingCurrentSecretContentCount++;
       } else if (winner.status === 'unbound' || winner.material_version === null) {
         if (live?.status !== 'unbound') counts.missingCopySecretContentCount++;
-      } else if (!live) counts.usableCopyOnlySecretCount++;
-      else if (live.status === 'unbound' || live.material_version === null)
+      } else if (!live) {
+        if (winner.status === 'active') hasCopiedSecretContent = true;
+        counts.usableCopyOnlySecretCount++;
+      } else if (live.status === 'unbound' || live.material_version === null)
         counts.regainedSecretContentCount++;
       else counts.replacedByCopySecretCount++;
     }
     return current
-      ? { savedSecrets: 'current', ...counts }
+      ? { savedSecrets: 'current', hasCopiedSecretContent: null, ...counts }
       : {
           ...unknown,
           savedSecrets: 'copy',
+          hasCopiedSecretContent,
           missingCopySecretContentCount: counts.missingCopySecretContentCount,
         };
   } catch {
