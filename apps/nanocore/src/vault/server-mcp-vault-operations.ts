@@ -31,6 +31,7 @@ import {
 } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
 import { VaultBackendError } from './vault-backend.js';
+import { createPublicVaultItem } from './vault-creation.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
 import { prepareCreateVaultFields, prepareRotateVaultFields } from './vault-material.js';
 import {
@@ -44,7 +45,6 @@ import { closeRevokedCredentialBindings } from './vault-operation-implementation
 import {
   advanceVaultReferenceOffMain,
   createVaultGrantCommandOffMain,
-  createVaultReferenceOffMain,
   findVaultGrantCommandReplayOffMain,
   getVaultGrantOffMain,
   getVaultReferenceOffMain,
@@ -321,9 +321,8 @@ export function createServerMcpVaultOperationImplementations(
 
     'vault.server-mcp-secret-create': async (input, context) => {
       try {
-        const vault = backend();
+        const vault = vaultUnlockState.backend();
         const actor = publicOperationActor(context);
-        const referenceId = allocateEntityId('vault');
         requireAdministratorOperation(coreOwner, actor, 'api.call', undefined, 'mcp');
         let normalizedDestinations: readonly string[] | null | undefined;
         if (input.destinations !== undefined) {
@@ -344,12 +343,8 @@ export function createServerMcpVaultOperationImplementations(
             expiresAtIso = null;
           } else {
             const expMs = Date.parse(input.expiresAt);
-            if (!Number.isFinite(expMs) || expMs <= Date.now()) {
-              throw new OperationError(
-                'invalid_request',
-                'Vault item expiry must be in the future.',
-                400
-              );
+            if (!Number.isFinite(expMs)) {
+              throw new OperationError('invalid_request', 'Invalid Vault item expiry.', 400);
             }
             expiresAtIso = new Date(expMs).toISOString();
           }
@@ -365,15 +360,16 @@ export function createServerMcpVaultOperationImplementations(
             { cause: error }
           );
         }
-        await context.recheckAdmission?.();
-        const event = auditEventOf(context, input.requestId, 'secret-create', referenceId);
-        const commitCreate = async (
-          _version: number,
-          sealed: Parameters<Parameters<typeof vault.store>[1]>[1]
-        ) => {
-          const { reference } = await createVaultReferenceOffMain(dataRoot, {
-            sealed,
-            referenceId,
+        const created = await createPublicVaultItem({
+          dataRoot,
+          backend: vault,
+          context,
+          prepared,
+          material: input.material,
+          command: {
+            requestId: input.requestId,
+            actor: context.actorRef,
+            caller: callerFromContext(context),
             ownerScope: 'server',
             secretKind: 'mcp-credential',
             displayName: input.displayName ?? 'Shared MCP credential',
@@ -384,37 +380,21 @@ export function createServerMcpVaultOperationImplementations(
               ? { destinations: normalizedDestinations }
               : {}),
             ...(expiresAtIso !== undefined ? { expiresAt: expiresAtIso } : {}),
-            audit: prepareAuditEvent({
-              ...event,
-              outcome: 'succeeded',
-              summary: 'Server MCP credential created.',
-            }),
-          });
-          return reference;
-        };
-        try {
-          const created = await recordFailure(event, 'created', () =>
-            input.fields !== undefined && vault.storeFields
-              ? vault.storeFields(
-                  {
-                    referenceId,
-                    declarations: prepared.declarations,
-                    fields: prepared.values,
-                    metadata: { ownerScope: 'server' },
-                  },
-                  commitCreate
-                )
-              : vault.store(
-                  { referenceId, material: input.material!, metadata: { ownerScope: 'server' } },
-                  commitCreate
-                )
-          );
-          return projectReference(created);
-        } finally {
-          for (const entry of prepared.values) {
-            if (Buffer.isBuffer(entry.value)) entry.value.fill(0);
-          }
-        }
+          },
+          create: (referenceId, save) => {
+            const event = auditEventOf(context, input.requestId, 'secret-create', referenceId);
+            return recordFailure(event, 'created', () =>
+              save(
+                prepareAuditEvent({
+                  ...event,
+                  outcome: 'succeeded',
+                  summary: 'Server MCP credential created.',
+                })
+              )
+            );
+          },
+        });
+        return projectReference(created);
       } catch (error) {
         fail(error);
       }

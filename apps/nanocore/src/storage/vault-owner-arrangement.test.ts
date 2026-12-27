@@ -475,7 +475,7 @@ describe('Vault rows only the storage owner can arrange', () => {
       async () => {
         const wsRef = await vaultOps['vault.secret-create'](
           { workspaceId, secretKind: 'api-key', material: secretValue },
-          context
+          { ...context, publicRequestId: randomUUID() }
         );
         replies.push(wsRef);
         const wsList = await vaultOps['vault.reference-list']({ workspaceId });
@@ -488,7 +488,7 @@ describe('Vault rows only the storage owner can arrange', () => {
             referenceId: wsRef.referenceId,
             destination: 'https://mcp.example.test',
           },
-          context
+          { ...context, publicRequestId: randomUUID() }
         );
         replies.push(wsGrant);
         const wsGrants = await vaultOps['vault.grant-list']({ workspaceId });
@@ -1216,7 +1216,7 @@ describe('Vault rows only the storage owner can arrange', () => {
             secretKind: 'http-bearer',
             material: `provider-root-v1-${randomBytes(8).toString('hex')}`,
           },
-          context
+          { ...context, publicRequestId: randomUUID() }
         );
 
         const receiptId = `receipt_${randomUUID()}`;

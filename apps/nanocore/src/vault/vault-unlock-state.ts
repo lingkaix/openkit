@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerVault } from '../storage/file-worker-client.js';
@@ -304,6 +305,42 @@ class Vault implements VaultBackend {
       throw new VaultBackendError('backend-unavailable', 'The Vault value cannot be read.', {
         cause: error,
       });
+    }
+  }
+
+  async matchesCreation({ metadata, referenceId, declarations, fields }: VaultStoreFieldsInput) {
+    const item = await readVaultItem(this.dataRoot, metadata, referenceId);
+    if (
+      !this.key.isActive ||
+      !item?.sealed ||
+      item.reference.status !== 'active' ||
+      item.reference.currentVersion !== 1 ||
+      item.materialVersion !== 1 ||
+      item.pair ||
+      JSON.stringify(vaultReferenceFieldsOf(item.reference)) !== JSON.stringify(declarations)
+    )
+      throw new VaultBackendError('backend-unavailable', 'Original Vault content is unavailable.');
+    const original = openMaterialFields(
+      this.key.bytes,
+      { ...metadata, referenceId, version: 1 },
+      declarations,
+      item.sealed
+    );
+    try {
+      let match = original.size === fields.length;
+      for (const field of fields) {
+        const value = Buffer.from(field.value);
+        try {
+          const saved = original.get(field.id);
+          if (!saved || saved.length !== value.length || !timingSafeEqual(saved, value))
+            match = false;
+        } finally {
+          value.fill(0);
+        }
+      }
+      return match;
+    } finally {
+      for (const value of original.values()) value.fill(0);
     }
   }
 

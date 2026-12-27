@@ -22,6 +22,14 @@ A quarantined Login is visible in the list of Logins and in the Audit of its per
 
 - VaultGrant metadata requires immutable `issuance: target | imported-history`. Normal issuance writes `target`. `makeVaultHistoryInert` (`vault-portable.ts`) writes `imported-history` into the portable copy of a Workspace, including when the source record claims `target`; no other path writes it. Canonical readers refuse missing or unknown provenance, and duplicate issuance cannot upgrade imported history. Vault claims, Worker MCP and AEP preparation require target issuance before effects and retain each consuming owner's current-authority predicate. Reference rebind, restart and re-export do not promote a historical grant. Entity IDs use the shared Protocol allocator; their shape grants no authority.
 
+## Retrying a creation
+
+Pass the original caller request ID to the same command. `vault-creation.ts` coordinates overlapping attempts. `vault-storage.ts` commits the creation receipt and result in the same owner transaction. The receipt checks only non-secret inputs. `matchesCreation` compares all supplied values privately against the active first version. A later version cannot answer for the original. A conflict or an uncertain outcome is not permission to create a replacement.
+
+The owner writes `creation_request_json` with each new public Server, Workspace or User reference, Workspace grant and User share. See the Vault reference metadata, Vault grants and Vault shares entries of the [retained format register](../../../../docs/core/retained-format-register.json). A same-deployment restore preserves the two non-secret facts on the surviving record. A portable copy omits them. The reader does not reconstruct an earlier request from Audit. Missing required live receipts and contradictory evidence require inspection. After normal expiry, a proved completed request with unprovable equality conflicts.
+
+A Workspace grant uses the same grant command owner as a Server grant. Only the grant command needs the extra Core and named User views to check a shared item. A personal share uses the User receipt and the current membership view. A repeat cannot grant fresh consent. See `../storage/vault-create-replay.contract.test.ts` and `../contract/worker-connector-delivery.test.ts`.
+
 ## How a Change Is Decided
 
 The transaction in `vault-storage.ts` changes the reference and its encrypted value together. A refused commit leaves the previous version usable. After a lost answer Core reads what was committed. An unreadable result stays unknown. No publication follows a commit.

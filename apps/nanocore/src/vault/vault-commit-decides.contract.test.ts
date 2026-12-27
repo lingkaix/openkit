@@ -30,7 +30,7 @@ import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { ensureConfigTemplateSurface, userDbPath } from '../storage/fs-layout.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { installWorkspaceMoveCopy } from '../test-support/vault-values.js';
+import { fixtureMaterial, installWorkspaceMoveCopy } from '../test-support/vault-values.js';
 import {
   createLocalWorkspaceFixture,
   type WorkspaceFixture,
@@ -123,6 +123,7 @@ const operations = () => {
 /** The steps that store each kind of change, with the function around the write. */
 const WRITES = {
   referenceCreate: 'createVaultReferenceOffMain',
+  referenceCreateCommand: 'runReferenceCommand',
   referenceAdvance: 'advanceVaultReferenceOffMain',
   referenceRevoke: 'revokeVaultReferenceOffMain',
   referenceRebind: 'rebindWorkspaceVaultReferenceOffMain',
@@ -170,7 +171,13 @@ async function loseStorage(write: VaultWrite): Promise<void> {
   const runWrite = real[name];
   if (typeof current !== 'function' || typeof runWrite !== 'function')
     throw new Error(`missing owner write ${name}`);
+  if (write === 'referenceCreateCommand')
+    vi.mocked(current as Write).mockImplementationOnce(async (...input) => {
+      expect(input).toHaveLength(2);
+      return runWrite(...input);
+    });
   vi.mocked(current as Write).mockImplementationOnce(async (...input) => {
+    if (write === 'referenceCreateCommand') expect(input).toHaveLength(3);
     await runWrite(...input);
     throw lostAnswer();
   });
@@ -296,10 +303,78 @@ async function shareLogin(vaultOps: ReturnType<typeof operations>, referenceId: 
   )['vault.share-create'];
   const { shareId } = await shareCreate(
     { referenceId, workspaceId: fixture.workspaceId, audience: 'own-work', workersMayHold: false },
-    personalContext()
+    { ...personalContext(), publicRequestId: randomUUID() }
   );
   return { shareId };
 }
+
+it.each([false, true])(
+  'keeps the successful consent outcome when only the status read times out (lost write answer: %s, A-EVD-8, A-VLT-34)',
+  async (lost) => {
+    const { dataRoot, workspaceId } = fixture;
+    const referenceId = allocateEntityId('vault');
+    const owner = { ownerScope: 'user' as const, userId };
+    await createVaultReferenceOffMain(dataRoot, {
+      ...owner,
+      referenceId,
+      secretKind: 'api-key',
+      displayName: 'Share',
+      actor: context.actorRef,
+      sealed: fixtureMaterial(owner, referenceId, 1),
+    });
+    const client = getCoreStorageClient(dataRoot);
+    const read = client.read.bind(client);
+    const write = client.write.bind(client) as (...args: unknown[]) => Promise<never>;
+    let stored = 0,
+      failedRead = 0;
+    vi.spyOn(client, 'write').mockImplementation(async (...args: unknown[]) => {
+      const result = await write(...args);
+      if ((args[1] as { op: string }).op === ops.shareCreate.op) {
+        stored++;
+        if (lost) throw lostAnswer();
+      }
+      return result;
+    });
+    const prior = vi.spyOn(client, 'findReplay');
+    vi.spyOn(client, 'read').mockImplementation(async (target, op, input, options) => {
+      if (op === ops.shareList && stored === 1 && failedRead === 0) {
+        failedRead++;
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+      return read(target, op, input, options);
+    });
+    const requestId = randomUUID();
+    const create = operations()['vault.share-create'] as unknown as (
+      input: object,
+      ctx: AdmittedOperationContext
+    ) => Promise<{ shareId: string; status: string }>;
+    const send = () =>
+      create(
+        { referenceId, workspaceId, audience: 'own-work', workersMayHold: false },
+        { ...personalContext(), publicRequestId: requestId }
+      );
+    const failure = await send().then(
+      () => null,
+      (error: unknown) => error
+    );
+    expect(failedRead).toBe(1);
+    expect(stored).toBe(1);
+    expect(prior.mock.calls.filter(([, op]) => op === ops.shareCreate)).toHaveLength(lost ? 2 : 1);
+    expect.soft(failure).toMatchObject({ code: 'recovery_required', status: 409 });
+    const outcomes = async () =>
+      (await auditEvents())
+        .filter((event) => event.requestId === requestId && event.action === 'vault.share-create')
+        .map((event) => event.outcome)
+        .sort();
+    expect.soft(await outcomes()).toEqual(['succeeded', 'unknown']);
+    const again = await send();
+    expect(again.status).toBe('active');
+    const shares = await vaultStorage.listVaultSharesOffMain(dataRoot, userId, workspaceId);
+    expect(shares.map((row) => row.shareId)).toEqual([again.shareId]);
+    expect(stored).toBe(1);
+    expect.soft(await outcomes()).toEqual(['succeeded', 'unknown']);
+  }
+);
 
 /** The owner of a Login asks for a Workspace grant and approves it. */
 async function approveGrant(asked: {
@@ -413,7 +488,7 @@ async function prepareChange(operation: VaultChangeCase): Promise<{
     unbound = (
       await vaultOps['vault.secret-create'](
         { workspaceId, secretKind: 'api-key', material: FIRST },
-        context
+        { ...context, publicRequestId: randomUUID() }
       )
     ).referenceId;
     await shutdownCoreStorageClient(dataRoot);
@@ -422,11 +497,14 @@ async function prepareChange(operation: VaultChangeCase): Promise<{
   }
 
   const secret = { workspaceId, secretKind: 'api-key', material: FIRST } as const;
-  const { referenceId } = await vaultOps['vault.secret-create'](secret, context);
+  const { referenceId } = await vaultOps['vault.secret-create'](secret, {
+    ...context,
+    publicRequestId: randomUUID(),
+  });
   const asked = { workspaceId, referenceId };
   const { grantId } = await vaultOps['vault.grant-create'](
     { ...asked, destination: 'https://tool.example.test' },
-    context
+    { ...context, publicRequestId: randomUUID() }
   );
   const setKey = (apiKey: string) =>
     vaultOps['vault.provider-api-key-set']({ providerId: 'openai', apiKey }, context);
@@ -486,13 +564,17 @@ async function prepareChange(operation: VaultChangeCase): Promise<{
     await vaultOps['vault.login-quarantine']({ referenceId: login }, personal);
 
   const changes: Partial<Record<VaultChangeCase, () => unknown>> = {
-    'secret-create': () => vaultOps['vault.secret-create']({ ...secret, material }, context),
+    'secret-create': () =>
+      vaultOps['vault.secret-create'](
+        { ...secret, material },
+        { ...context, publicRequestId: randomUUID() }
+      ),
     'secret-rotate': () => vaultOps['vault.secret-rotate']({ ...asked, material }, context),
     'secret-revoke': () => vaultOps['vault.secret-revoke'](asked, context),
     'grant-create': () =>
       vaultOps['vault.grant-create'](
         { ...asked, destination: 'https://tool.example.test' },
-        context
+        { ...context, publicRequestId: randomUUID() }
       ),
     'grant-revoke': () => vaultOps['vault.grant-revoke']({ workspaceId, grantId }, context),
     'grant-narrow': () =>
@@ -529,10 +611,10 @@ type Effect = 'creates' | 'replaces' | 'withdraws' | 'keeps';
 type Audited = 'after' | 'inside' | 'inside, failures after' | 'paired';
 
 describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, audited: Audited]>([
-  ['secret-create', 'referenceCreate', 'creates', 'after'],
+  ['secret-create', 'referenceCreateCommand', 'creates', 'after'],
   ['secret-rotate', 'referenceAdvance', 'replaces', 'after'],
   ['secret-revoke', 'referenceRevoke', 'withdraws', 'after'],
-  ['grant-create', 'grantCreate', 'keeps', 'after'],
+  ['grant-create', 'grantCreateCommand', 'keeps', 'after'],
   ['grant-revoke', 'grantRevoke', 'keeps', 'after'],
   ['grant-narrow', 'grantNarrow', 'keeps', 'inside'],
   ['provider-api-key-set', 'referenceCreate', 'creates', 'after'],
@@ -542,7 +624,7 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
   ['grant-withdraw', 'shareRevoke', 'keeps', 'paired'],
   ['login-quarantine', 'referenceLoginState', 'keeps', 'after'],
   ['login-release', 'referenceLoginState', 'keeps', 'after'],
-  ['server-mcp-secret-create', 'referenceCreate', 'creates', 'inside, failures after'],
+  ['server-mcp-secret-create', 'referenceCreateCommand', 'creates', 'inside, failures after'],
   ['server-mcp-secret-rotate', 'referenceAdvance', 'replaces', 'inside, failures after'],
   ['server-mcp-secret-revoke', 'referenceRevoke', 'withdraws', 'inside'],
   ['server-mcp-grant-create', 'grantCreateCommand', 'keeps', 'inside'],
@@ -716,7 +798,7 @@ describe.each<[asked: string, owner: 'workspace' | 'server' | 'user', inspect: s
         'vault.grant-create': () =>
           vaultOps['vault.grant-create'](
             { workspaceId, referenceId, destination: 'https://tool.example.test' },
-            context
+            { ...context, publicRequestId: randomUUID() }
           ),
         'vault.server-mcp-grant-create': () =>
           createServerMcpVaultOperationImplementations({
@@ -784,7 +866,7 @@ it('keeps both causes for the operator when an unknown change cannot be recorded
   asAdministrator(async () => {
     const { change } = await prepareChange('secret-create');
     const unrecorded = new Error('The Audit cannot be written.');
-    await loseStorage('referenceCreate');
+    await loseStorage('referenceCreateCommand');
     vi.mocked(recordVaultAdminAuditEvent).mockRejectedValueOnce(unrecorded);
     const failure = await change().then(
       () => null,

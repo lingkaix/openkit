@@ -39,6 +39,7 @@ export const vaultShares = sqliteTable(
     createdAt: text('created_at').notNull(),
     expiresAt: text('expires_at'),
     endedAt: text('ended_at'),
+    creationRequestJson: text('creation_request_json'),
     endedByJson: text('ended_by_json'),
     endedReason: text('ended_reason'),
   },
