@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { deriveEntityId } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { NativeEnvironmentRecordSchema } from '@openkit/worker-protocol';
+import type { OperationsAgentStartResult } from '../administration/operations-agent.js';
 import type { AgentManifest } from '../agents/manifest.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
@@ -23,10 +25,16 @@ import { workerImageChoice } from './worker-image-choice.js';
 import {
   imageNotice,
   maintainWorkerImage,
+  type WorkerImageJudgment,
   type WorkerImageNotice,
 } from './worker-image-maintenance.js';
 
+export type WorkerImageOutcomeHandler = (
+  judgment: WorkerImageJudgment
+) => Promise<OperationsAgentStartResult>;
+
 interface Upkeep {
+  onJudgment?: WorkerImageOutcomeHandler;
   dataRoot: string;
   runtimeConfig: RuntimeConfigManager;
   release: PairedWorkerImage | null;
@@ -104,7 +112,11 @@ export function createWorkerImageUpkeep(input: Upkeep) {
       }
       const image = agent.runtime.image;
       const signal = AbortSignal.any([shutdown, AbortSignal.timeout(300_000)]);
+      let judgment: WorkerImageJudgment | null = null;
       const notice = await maintainWorkerImage({
+        onOutcome: (outcome) => {
+          judgment = outcome;
+        },
         agentId: agent.id,
         reference: choice.ref,
         release,
@@ -188,7 +200,23 @@ export function createWorkerImageUpkeep(input: Upkeep) {
         reload: async () =>
           (await runtimeConfig.reload({ dryRun: false, mode: 'safe' })).status === 'applied',
       });
-      if (notice) notices.set(agent, notice);
+      if (!notice) continue;
+      notices.set(agent, notice);
+      if (judgment && input.onJudgment && !shutdown.aborted) {
+        try {
+          const result = await input.onJudgment(judgment);
+          if (result.kind === 'started' || result.kind === 'already-handled') {
+            notices.set(agent, {
+              code: notice.code,
+              message: `${notice.message} Review the recommendation in Server administration Thread ${result.threadId}.`,
+            });
+          }
+        } catch (error) {
+          // A failed handoff leaves the mechanical notice intact for this Agent.
+          if (!shutdown.aborted)
+            logRedactedErrorCause('worker_image_judgment_failed', error, { agentId: agent.id });
+        }
+      }
     }
     for (const [agent, notice] of notices) {
       const live = current(agent);

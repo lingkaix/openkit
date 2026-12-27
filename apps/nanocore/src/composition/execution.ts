@@ -70,7 +70,10 @@ import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints
 import { readTakenContext } from '../runtime/worker-context-record.js';
 import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
 import { createWorkerCredentialHelper } from '../runtime/worker-credential-helper.js';
-import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
+import {
+  createWorkerEnvironmentRuntimeEffects,
+  type WorkerEnvironmentRuntimeEffects,
+} from '../runtime/worker-environment-runtime-effects.js';
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
 import { createWorkerLogin } from '../runtime/worker-login.js';
 import { createWorkerObservationKeeper } from '../runtime/worker-observations.js';
@@ -106,7 +109,10 @@ import {
   type PreparationCredentialRef,
   readWorkerEnvironmentAudienceAndWorkOffMain,
 } from '../worker-environments/worker-environment-storage-ops.js';
-import { createWorkerImageUpkeep } from '../worker-environments/worker-image-upkeep.js';
+import {
+  createWorkerImageUpkeep,
+  type WorkerImageOutcomeHandler,
+} from '../worker-environments/worker-image-upkeep.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
 import type { HostsCoreModule } from './hosts.js';
@@ -130,6 +136,8 @@ export interface ExecutionCoreModule extends CoreModule {
   readonly stopWorkersOf: StopWorkersOf;
   /** Gives a running Worker a newer version of a secret in the file that it has. */
   readonly replaceSecretFile: ReplaceSecretFile;
+  readonly inspectWorkerImage: WorkerEnvironmentRuntimeEffects['inspectImage'];
+  bindWorkerImageOutcome(handler: WorkerImageOutcomeHandler): void;
   /** The existing scan wakes one other pass. Null removes it. */
   bindKnowledgeScan(scan: (() => void) | null): void;
 }
@@ -704,7 +712,9 @@ export function createExecutionModule(
     image.status === 'pinned' && image.releaseTag
       ? { reference: image.reference, releaseTag: image.releaseTag, platforms: image.platforms }
       : null;
+  let handleWorkerImageOutcome: WorkerImageOutcomeHandler;
   const imageUpkeep = createWorkerImageUpkeep({
+    onJudgment: (judgment) => handleWorkerImageOutcome(judgment),
     dataRoot,
     runtimeConfig,
     shutdown,
@@ -1003,6 +1013,10 @@ export function createExecutionModule(
   };
 
   return {
+    inspectWorkerImage: workerEnvironmentRuntimeEffects.inspectImage,
+    bindWorkerImageOutcome(handler) {
+      handleWorkerImageOutcome = handler;
+    },
     bindKnowledgeScan: (scan) => {
       knowledgeScan = scan;
     },

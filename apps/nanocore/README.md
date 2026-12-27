@@ -23,6 +23,8 @@ The Gateway checks the exact model name against the configuration before checkin
 
 The [module map](../../docs/core/module-map.md) lists the modules, their responsibilities and where the code of each one starts. The [source guide](src/README.md) lists the directories.
 
+Execution sends Worker image changes that need judgment to the [administration entry](src/administration/README.md). The [Server Policy](src/policy/README.md) controls which operations that entry can use.
+
 ## Interfaces
 
 | Interface | Who uses it |

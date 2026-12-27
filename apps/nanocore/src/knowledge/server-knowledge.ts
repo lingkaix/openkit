@@ -4,6 +4,10 @@ import {
   RestoreServerKnowledgeNotebookResponseSchema,
   UnmaskServerNotebookPagesResponseSchema,
 } from '@openkit/app-api-schemas';
+import type { KnowledgeMaintenanceOutcome } from '@openkit/protocol';
+import { ADMINISTRATION_AGENT_ID } from '../administration/conversation-identity.js';
+import { redactOperationsText } from '../administration/operations-redaction.js';
+import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { foundRecord } from '../history/turn-operations.js';
 import { getTurnMetadata, serverHistory } from '../history/work-history.js';
@@ -14,10 +18,13 @@ import {
   type OperationImplementations,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import type {
   MaintainedNotebook,
   MaintainNotebook,
   MaintenanceTask,
+  OperationsMaintenanceContext,
 } from './knowledge-maintenance.js';
 import { SERVER_SCOPE } from './knowledge-records.js';
 import { SERVER_KNOWLEDGE_MAINTENANCE } from './knowledge-work-operations.js';
@@ -57,6 +64,95 @@ type ServerKnowledgeOperation =
   | 'knowledge.server.masks'
   | 'knowledge.server.restore'
   | 'turn.server.interrupt';
+
+/** Input for the narrow internal finding handoff from the autonomous operations agent. */
+export interface ServerKnowledgeOperationsFindingInput {
+  readonly requestId: string;
+  readonly responsibleUserId: string;
+  readonly askingThreadId: string;
+  readonly askingTurnId: string;
+  readonly title: string;
+  readonly finding: string;
+  readonly signal: AbortSignal;
+  /** Live Policy Kernel re-check invoked before Source registration, model calls, and Proposal write. */
+  readonly assertAuthorized: (signal: AbortSignal) => Promise<void>;
+}
+
+/** Narrow Server Knowledge finding submitter used only by the autonomous operations agent. */
+export type SubmitServerKnowledgeFinding = (
+  input: ServerKnowledgeOperationsFindingInput
+) => Promise<KnowledgeMaintenanceOutcome>;
+
+export function createServerKnowledgeOperationsFindingSubmitter(
+  { dataRoot, runtimeConfig }: CoreServices,
+  maintain: MaintainNotebook
+): SubmitServerKnowledgeFinding {
+  return async (input) => {
+    assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
+    await input.assertAuthorized(input.signal);
+    const title = redactOperationsText(input.title).trim().slice(0, 120) || 'Operations finding';
+    const finding = redactOperationsText(input.finding).trim();
+    if (!finding) {
+      throw new OperationError('invalid_request', 'Operational finding text is required.', 400);
+    }
+    const content = `${title}\n\n${finding}`;
+    const actorRef = {
+      kind: 'agent' as const,
+      id: ADMINISTRATION_AGENT_ID,
+      responsibleUserId: input.responsibleUserId,
+    };
+    const delegatedBy = resolveDelegatedBy({ kind: 'direct', actor: actorRef });
+    // Storage sees Core with the narrowed agent actorRef (never a synthesized administrator caller).
+    const caller = CORE_CALLER;
+    const context: OperationsMaintenanceContext = {
+      kind: 'operations-agent',
+      caller,
+      actorRef,
+      ...(delegatedBy === undefined ? {} : { delegatedBy }),
+      delivery: 'model',
+      signal: input.signal,
+      recheckAdmission: () => input.assertAuthorized(input.signal),
+    };
+    const home: MaintainedNotebook<OperationsMaintenanceContext> = {
+      ownerScope: SERVER_SCOPE,
+      runsIn: { kind: 'server' },
+      threadName: SERVER_KNOWLEDGE_MAINTENANCE,
+      commands: { tell: 'knowledge.server.tell', maintain: 'knowledge.server.maintain' },
+      readers: 'the people who administer this server',
+      alwaysRequirePerson: true,
+      recheckAdmission: (during) => input.assertAuthorized(during),
+      currentRevision: () => readServerNotebookRevision({ dataRoot, caller, signal: input.signal }),
+      read: (_threadId, during) => readServerNotebookPages({ dataRoot, caller, signal: during }),
+      setting: () => runtimeConfig.current().openKitConfig.knowledgeMaintenance,
+      keepSource: async (information, given) => {
+        const during = given.signal ?? input.signal;
+        await input.assertAuthorized(during);
+        return keepServerSource(dataRoot, information, {
+          ...given,
+          recheckAdmission: () => input.assertAuthorized(during),
+        });
+      },
+      publish: () => {
+        throw new OperationError(
+          'review_required',
+          'Operational findings must become Server Knowledge Proposals for administrator review.',
+          409
+        );
+      },
+      propose: (copy) => proposeMaintainedServerNotebook(dataRoot, copy),
+      readProposal: (proposalId, _outputThreadId, during) =>
+        readServerProposalForRevisionAsync({ dataRoot, caller, signal: during }, proposalId),
+      effect: (requestId) => readServerMaintenanceEffect({ dataRoot, caller }, requestId),
+      mapError: mapKnowledgeError,
+    };
+    return maintain(
+      home,
+      { kind: 'tell', input: { requestId: input.requestId, content, sources: [] } },
+      { threadId: input.askingThreadId, turnId: input.askingTurnId, externallyInfluenced: true },
+      context
+    ).catch(mapKnowledgeError);
+  };
+}
 
 /** Creates the operations with which administrators care for the notebook of the server. */
 export function createServerKnowledgeOperations(

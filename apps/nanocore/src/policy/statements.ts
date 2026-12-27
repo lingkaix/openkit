@@ -344,6 +344,7 @@ export function checkPolicyDocument(input: unknown): PolicyDocumentV1 | Error {
       statement.kind === 'permission' &&
       statement.grant.kind === 'worker-environment-maintenance'
     ) {
+      // PolicyDocumentV1Schema already checked agentOperations. The same narrow scope applies with or without it.
       const subject = statement.scope.subjects[0];
       const resource = statement.scope.resources[0];
       const anchor = statement.lifetime.anchor;

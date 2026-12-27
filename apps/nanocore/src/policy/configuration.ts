@@ -52,6 +52,7 @@ import {
   requireAdministratorOperation,
   requireCurrentDeploymentAdmin,
 } from './operation-authorizer.js';
+import { describeWorkerEnvironmentMaintenanceGrant } from './operations-agent-policy.js';
 import {
   listWorkspacePermissionDecisionsOffMain,
   recordProductPermissionDecision,
@@ -386,6 +387,7 @@ export async function preparePolicyConfiguration(input: {
     )
       throw new Error('Policy authors cannot widen their own authority.');
   }
+  const planWarnings: { readonly code: string; readonly message: string }[] = [];
   const affected = [
     ...prepared.document.statements.filter(
       (statement) =>
@@ -412,6 +414,13 @@ export async function preparePolicyConfiguration(input: {
         ).effect !== 'allow'
       )
         throw new Error('Worker maintenance requires the writer’s current activation authority.');
+      planWarnings.push({
+        code: 'worker_environment_maintenance_grant',
+        message: describeWorkerEnvironmentMaintenanceGrant(
+          statement.lifetime.anchor.id,
+          statement.grant.agentOperations
+        ),
+      });
       continue;
     }
     // Finite maintenance and Goal delegation retain their dedicated authority owners.
@@ -656,7 +665,6 @@ export async function preparePolicyConfiguration(input: {
     }
   }
 
-  const planWarnings: { readonly code: string; readonly message: string }[] = [];
   if ((prepared.document.groups?.length ?? 0) > 0) {
     const groups = prepared.document.groups ?? [];
     const memberIds = [...new Set(groups.flatMap((group) => group.members))];

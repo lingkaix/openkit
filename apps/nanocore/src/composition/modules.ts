@@ -43,6 +43,10 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
   const appUpdate = createAppUpdateModule(services);
   const execution = createExecutionModule(services, hosts, gateway);
   const assistant = createAssistantModule(services, gateway);
+  assistant.operationsAgent.bindInspectImage(execution.inspectWorkerImage);
+  execution.bindWorkerImageOutcome((judgment) =>
+    assistant.operationsAgent.handleWorkerImageOutcome(judgment)
+  );
   const steerDeliveries: SteerDeliveries = new Map();
   const actions = createActionCalls(services.admission, {
     vault: services.vault,
@@ -121,7 +125,13 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createAgentsModule(services),
     createGoalsModule(services, gateway, assistant.turns, admission),
     createFilesModule(services),
-    createKnowledgeModule(services, gateway, assistant.turns, execution.bindKnowledgeScan),
+    createKnowledgeModule(
+      services,
+      gateway,
+      assistant.turns,
+      execution.bindKnowledgeScan,
+      assistant.operationsAgent.bindServerKnowledgeFinding
+    ),
     hosts,
     execution,
     createLightAppsModule(services, actions),

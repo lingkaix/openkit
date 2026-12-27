@@ -398,6 +398,26 @@ export function deliveredOverviewPageWithdrawal(
   return null;
 }
 
+/**
+ * Single check for whether a previously delivered page (navigation-overview entry or full page)
+ * has since been masked, forgotten, restricted, or withdrawn under the notebook's current state.
+ */
+export function isDeliveredPageWithdrawn(
+  notebook: NotebookPages,
+  page: GivenPage,
+  withheld: ReadonlySet<string> = notebook.withheldPages(true)
+): boolean {
+  if (page.delivery === 'navigation-overview') {
+    return deliveredOverviewPageWithdrawal(notebook, page, withheld) !== null;
+  }
+  if (
+    notebook.suppressions.hidesPage(page.id, undefined, page.sourceReferences, page.contentDigest)
+  ) {
+    return true;
+  }
+  return openPage(notebook, page) === null || withheld.has(page.id);
+}
+
 /** Tells what became of one page, or null when it still says what it said. */
 async function changeOf(
   notebook: NotebookPages,

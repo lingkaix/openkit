@@ -87,6 +87,8 @@ export interface AssistantQuestion {
   } | null>;
   /** For a run of the Knowledge Manager: what it works on. The Turn keeps it. */
   readonly knowledge?: KnowledgeWork;
+  /** When true, omits earlier Turns and summaries from the Thread so each run sees only its own case. */
+  readonly freshContext?: boolean;
   /** How the use of the model is attributed. */
   readonly usage: {
     readonly agentId: string;
@@ -289,6 +291,7 @@ export async function answerWithModel(
       readEvidence: question.readEvidence,
       callProvider: provider,
       knowledge: question.knowledge,
+      ...(question.freshContext ? { freshContext: true } : {}),
     });
     answering = true;
     const { handedIn, staleAnswer } = question;

@@ -1400,6 +1400,21 @@
                           "kind": {
                             "type": "string",
                             "const": "worker-environment-maintenance"
+                          },
+                          "agentOperations": {
+                            "minItems": 1,
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "status",
+                                "image-diff",
+                                "failed-step",
+                                "server-knowledge",
+                                "propose-server-knowledge-finding"
+                              ]
+                            },
+                            "uniqueItems": true
                           }
                         },
                         "required": [

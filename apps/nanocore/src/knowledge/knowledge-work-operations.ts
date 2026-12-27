@@ -11,6 +11,7 @@ import {
   TurnIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { ADMINISTRATION_AGENT_ID } from '../administration/conversation-identity.js';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
@@ -203,13 +204,32 @@ const maintenanceOf = requestOf.extend({
   trigger: z.enum(['schedule', 'request']).optional(),
 });
 
+function isAutonomousServerOperationsActor(actor: ActorRef): boolean {
+  return (
+    actor.kind === 'agent' &&
+    actor.id === ADMINISTRATION_AGENT_ID &&
+    typeof actor.responsibleUserId === 'string' &&
+    actor.responsibleUserId.length > 0
+  );
+}
+
 /** Who may read this work, and whether its question may carry words from outside. */
 function inherited(
   tx: StorageReadTx,
   input: KnowledgeWorkRequest
 ): Audience & { readonly externallyInfluenced: boolean } {
   const { asking, caller, owner } = input;
-  if (caller.kind !== 'user') return refuse('invalid_request', 'user');
+  if (caller.kind !== 'user') {
+    if (
+      owner.kind === 'server' &&
+      caller.kind === 'core' &&
+      !asking &&
+      isAutonomousServerOperationsActor(input.actor)
+    ) {
+      return { visibility: 'server', externallyInfluenced: true };
+    }
+    return refuse('invalid_request', 'user');
+  }
   const asks = asking && visibleThread(tx, input, asking.threadId).thread;
   const turn = asking?.turnId ? readTurnRow(tx, owner, asking.turnId)?.turn : undefined;
   if (asking?.turnId && turn?.threadId !== asking.threadId) return refuse('not_found', 'turn');
@@ -237,10 +257,18 @@ function maintenanceAudience(input: StartKnowledgeMaintenanceInput, asks: Audien
     return asking && asks.visibility === 'private'
       ? refuse('shared_conversation_required', 'asking-thread')
       : { visibility: 'workspace' };
-  if (asking || caller.kind !== 'user') return refuse('invalid_request', 'asking-elsewhere');
-  return whose === 'server'
-    ? { visibility: 'server' }
-    : { visibility: 'private', privateOwnerUserId: caller.userId };
+  if (asking) return refuse('invalid_request', 'asking-elsewhere');
+  if (whose === 'server') {
+    if (
+      caller.kind !== 'user' &&
+      !(caller.kind === 'core' && isAutonomousServerOperationsActor(input.actor))
+    ) {
+      return refuse('invalid_request', 'asking-elsewhere');
+    }
+    return { visibility: 'server' };
+  }
+  if (caller.kind !== 'user') return refuse('invalid_request', 'asking-elsewhere');
+  return { visibility: 'private', privateOwnerUserId: caller.userId };
 }
 
 const askingId = ({ asking }: KnowledgeWorkRequest) => asking?.turnId ?? asking?.threadId ?? null;

@@ -310,10 +310,27 @@ const sharedPolicyGrantSchemas = [
     .strict(),
 ] as const;
 
+export const WorkerMaintenanceAgentOperationsSchema = z
+  .array(
+    z.enum([
+      'status',
+      'image-diff',
+      'failed-step',
+      'server-knowledge',
+      'propose-server-knowledge-finding',
+    ])
+  )
+  .min(1)
+  .refine((values) => new Set(values).size === values.length, 'Agent operations must be unique.')
+  .meta({ uniqueItems: true });
+
 /** Native grant constraints extend the shared scope without another subject or expiry. */
 export const PolicyGrantV1Schema = z.discriminatedUnion('kind', [
   ...sharedPolicyGrantSchemas,
-  z.strictObject({ kind: z.literal('worker-environment-maintenance') }),
+  z.strictObject({
+    kind: z.literal('worker-environment-maintenance'),
+    agentOperations: WorkerMaintenanceAgentOperationsSchema.optional(),
+  }),
   z.strictObject({
     kind: z.literal('repair.model-call'),
     scope: z.literal('server'),

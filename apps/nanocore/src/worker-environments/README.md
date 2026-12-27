@@ -24,7 +24,7 @@ An activation is refused with `thread_busy` while other work runs in its Thread.
 
 The current image must come from the same distribution repository. Core checks the Host settlement and the original `image.acquire` request in Core, not the image labels. The new platform image must have the same default settings and storage layout. Running Turns keep their image. The next Turn uses the selected image. For a custom image or changed settings, prepare the image and activate it by hand.
 
-To roll back a Worker, prepare and activate the previous image. Core records the current digest before changing the file and the selected digest after changing it. It does not select the same image again automatically for this Agent. `diagnostics.setup` explains skipped updates without changing readiness. To roll back the App to a version without this permission, first remove all `worker-environment-maintenance` statements from Server Policy. The older Core refuses the whole document if it contains this permission.
+To roll back a Worker, prepare and activate the previous image. Core records the current digest before changing the file and the selected digest after changing it. It does not select the same image again automatically for this Agent. `diagnostics.setup` explains skipped updates without changing readiness. When [administration](../administration/README.md) starts a review or has already handled the case, the notice also names the Server Thread. To roll back the App to a version without this permission, first remove all `worker-environment-maintenance` statements from Server Policy. The older Core refuses the whole document if it contains this permission.
 
 ## Verification
 

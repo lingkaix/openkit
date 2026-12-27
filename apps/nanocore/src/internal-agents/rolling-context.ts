@@ -68,6 +68,8 @@ export interface InternalAgentContextInput {
   readonly callProvider: InternalAgentProviderCall;
   /** For a run of the Knowledge Manager: what it works on. The Turn keeps it. */
   readonly knowledge?: KnowledgeWork;
+  /** When true, starts with zero earlier Turns or rolling summaries from the Thread. */
+  readonly freshContext?: boolean;
 }
 
 /** What one earlier Turn was based on. */
@@ -276,11 +278,10 @@ export async function prepareInternalAgentContext(
   };
   assertFits([]);
 
-  const turns = await readConversationTurns(history, turn.threadId);
+  const turns = input.freshContext ? [] : await readConversationTurns(history, turn.threadId);
   const byId = new Map(turns.map((earlier) => [earlier.id, earlier]));
-  // Work on a notebook starts fresh. What runs share is the notebook, so what was taken out of it, for
-  // example what a person forgot, does not come back through what an earlier run said.
-  const items = input.knowledge ? [] : internalContextItems(turns, turn.id);
+  // Work on a notebook or an isolated autonomous run starts fresh without earlier Turns from the Thread.
+  const items = input.knowledge || input.freshContext ? [] : internalContextItems(turns, turn.id);
   const evidence = (await input.readEvidence?.(items.filter((item) => !isFromPerson(item)))) ?? [];
   /** The digest of the pages behind these Items. Turns that ended keep the pages that they got. */
   const evidenceDigest = (sources: readonly Item[]): string => {

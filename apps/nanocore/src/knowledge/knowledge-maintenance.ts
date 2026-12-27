@@ -179,11 +179,38 @@ export interface MaintenanceAsking {
   readonly externallyInfluenced?: boolean | undefined;
 }
 
+/** Autonomous Server administration handoff context; carries no Token or human credential (A-POL-64). */
+export interface OperationsMaintenanceContext {
+  readonly kind: 'operations-agent';
+  readonly caller: typeof CORE_CALLER;
+  readonly actorRef: {
+    readonly kind: 'agent';
+    readonly id: string;
+    readonly responsibleUserId: string;
+  };
+  readonly delegatedBy?: AdmittedOperationContext['delegatedBy'];
+  readonly authentication?: undefined;
+  readonly delivery: 'model';
+  readonly ingress?: undefined;
+  readonly signal: AbortSignal;
+  readonly recheckAdmission: () => Promise<void>;
+}
+
+/** Context accepted by notebook maintenance: an admitted caller or the autonomous operations handoff. */
+export type MaintenanceContext = AdmittedOperationContext | OperationsMaintenanceContext;
+
 /** One finished copy of a notebook, as it is stored. */
-export type NotebookCopy = Omit<MaintainedNotebookEdit, 'workspaceId'>;
+export type NotebookCopy<TContext extends MaintenanceContext = AdmittedOperationContext> = Omit<
+  MaintainedNotebookEdit,
+  'workspaceId' | 'context'
+> & {
+  readonly context: TContext;
+};
 
 /** A notebook that the Knowledge Manager maintains, for one request. */
-export interface MaintainedNotebook {
+export interface MaintainedNotebook<
+  TContext extends MaintenanceContext = AdmittedOperationContext,
+> {
   readonly ownerScope: KnowledgeOwnerScope;
   /** Whose History keeps the runs. */
   readonly runsIn: ContentOwner;
@@ -197,6 +224,10 @@ export interface MaintainedNotebook {
   readonly read: (threadId: string, signal: AbortSignal) => Promise<NotebookPages>;
   /** The setting of its owner for maintenance, as it is now. */
   readonly setting: () => KnowledgeMaintenance | null | undefined;
+  /** When true, every edit stays a Proposal for a person even when automatic publication is on. */
+  readonly alwaysRequirePerson?: boolean | undefined;
+  /** Optional custom live authority check (used by the autonomous Server administration handoff). */
+  readonly recheckAdmission?: ((signal: AbortSignal) => Promise<void>) | undefined;
   /** Keeps information that a run was told as a Source. */
   readonly keepSource: (
     information: {
@@ -205,15 +236,15 @@ export interface MaintainedNotebook {
       readonly content: string;
       readonly origin: MaintenanceAsking;
     },
-    context: SourceRegistrationContext
+    context: TContext & Pick<SourceRegistrationContext, 'busyTell' | 'toldFromInfluencedTurn'>
   ) => Promise<{ readonly id: string; readonly contentDigest: string }>;
   /** Completes the pages of a run that was told something, before they are stored. */
   readonly completeTold?: (copy: Copy, notebook: NotebookPages) => Copy;
   readonly publish: (
-    copy: NotebookCopy,
+    copy: NotebookCopy<TContext>,
     delegation: NotebookDelegation
   ) => Promise<{ readonly notebookRevision: string }>;
-  readonly propose: (copy: NotebookCopy) => Promise<{
+  readonly propose: (copy: NotebookCopy<TContext>) => Promise<{
     readonly proposalId: string;
     readonly versionNumber: number;
     readonly candidateRevision: string;
@@ -331,11 +362,11 @@ export function takeScheduledModelStart(requestId: string): (() => Promise<boole
 }
 
 /** Gives the Knowledge Manager work on a notebook, and answers what became of it. */
-export type MaintainNotebook = (
-  home: MaintainedNotebook,
+export type MaintainNotebook = <TContext extends MaintenanceContext = AdmittedOperationContext>(
+  home: MaintainedNotebook<TContext>,
   task: MaintenanceTask,
   asking: MaintenanceAsking | null,
-  context: AdmittedOperationContext
+  context: TContext
 ) => Promise<KnowledgeMaintenanceOutcome>;
 
 /** Creates the maintenance that every kind of notebook shares. */
@@ -347,7 +378,10 @@ export function createNotebookMaintenance(
   const { dataRoot, deploymentId, runtimeConfig } = services;
 
   /** The authority that the owner of the notebook gives in advance now, or null when there is none. */
-  function delegationOf({ ownerScope, setting: settingOf }: MaintainedNotebook) {
+  function delegationOf<TContext extends MaintenanceContext>({
+    ownerScope,
+    setting: settingOf,
+  }: MaintainedNotebook<TContext>) {
     const setting = settingOf();
     if (!setting?.enabled) return null;
     const settingDigest = `sha256:${sha256CanonicalJson(setting)}`;
@@ -368,10 +402,10 @@ export function createNotebookMaintenance(
   }
 
   /** Stores the copy: published on the authority given in advance, or for a person to decide. */
-  async function store(
-    home: MaintainedNotebook,
+  async function store<TContext extends MaintenanceContext>(
+    home: MaintainedNotebook<TContext>,
     run: AssistantRun,
-    context: AdmittedOperationContext,
+    context: TContext,
     notebook: NotebookPages,
     summary: string,
     copy: Copy,
@@ -379,7 +413,7 @@ export function createNotebookMaintenance(
   ): Promise<Omit<MaintenanceOutcome, 'threadId' | 'turnId'>> {
     const baseRevision = notebook.revision;
     if (copy.size === 0) return { outcome: 'no-change', notebookRevision: baseRevision, summary };
-    const maintained: NotebookCopy = {
+    const maintained: NotebookCopy<TContext> = {
       requestId: maintenanceEffectRequestId(run.turn.id),
       ...(proposalId === undefined ? {} : { proposalId }),
       baseRevision,
@@ -389,6 +423,7 @@ export function createNotebookMaintenance(
     };
     const given = delegationOf(home);
     const needsPerson =
+      home.alwaysRequirePerson === true ||
       proposalId !== undefined ||
       [...copy].some(([path, content]) => {
         if (content === null) return true;
@@ -426,11 +461,11 @@ export function createNotebookMaintenance(
   }
 
   /** The Tools with which the model edits its copy and hands it in. */
-  function openCopy(
-    home: MaintainedNotebook,
+  function openCopy<TContext extends MaintenanceContext>(
+    home: MaintainedNotebook<TContext>,
     task: MaintenanceTask,
     run: AssistantRun,
-    context: AdmittedOperationContext,
+    context: TContext,
     notebook: NotebookPages,
     reading: ReturnType<typeof openReading>,
     beforeStore: () => Promise<void>
@@ -558,26 +593,42 @@ export function createNotebookMaintenance(
   }
 
   /** One run, from the capture of what was told to what is stored of its edits. */
-  async function maintain(
-    home: MaintainedNotebook,
+  async function maintain<TContext extends MaintenanceContext>(
+    home: MaintainedNotebook<TContext>,
     run: AssistantRun,
     task: MaintenanceTask,
     asking: MaintenanceAsking | null,
-    given: AdmittedOperationContext,
+    given: TContext,
     onLiveWaitingMessages: (count: number, more: boolean) => void
   ): Promise<AssistantOutcome> {
     const { ownerScope, runsIn } = home;
-    const { turn, signal } = run;
+    const { turn } = run;
+    const signal =
+      given.kind === 'operations-agent' && given.signal
+        ? AbortSignal.any([run.signal, given.signal])
+        : run.signal;
+    const effectiveRun: AssistantRun = signal === run.signal ? run : { ...run, signal };
     const follow = followUpFor(task.input.requestId);
     // The run goes on without the caller who asked for it.
     // Re-admission for a mutation checks the operation but leaves the original storage caller
     // in place. Maintenance also reads for the whole audience of its destination Thread.
     let currentCaller = given.caller;
-    const context: AdmittedOperationContext = {
+    const context: TContext = {
       ...given,
       signal,
       recheckAdmission: async () => {
         try {
+          if (home.recheckAdmission) {
+            await home.recheckAdmission(signal);
+            return;
+          }
+          if (given.kind === 'operations-agent') {
+            throw new OperationError(
+              'forbidden',
+              'Autonomous operations handoff requires a live Policy check.',
+              403
+            );
+          }
           const admission = await prepareOperation(
             services.admission,
             OPERATION_DEFINITIONS[home.commands[task.kind]],
@@ -601,13 +652,32 @@ export function createNotebookMaintenance(
         }
       },
     };
-    const asker: KnowledgeAsker = {
-      ...askerIn({ dataRoot, owner: runsIn, caller: context.caller }, deploymentId, context),
-      work: { threadId: turn.threadId, turnId: turn.id },
-      toModel: true,
-    };
-    if (context.caller.kind !== 'user') throw new Error('Maintenance belongs to a person.');
-    const person = context.caller.userId;
+    const asker: KnowledgeAsker =
+      context.kind === 'operations-agent'
+        ? {
+            scope: { dataRoot, owner: runsIn, caller: context.caller, signal },
+            actor: context.actorRef,
+            serverId: deploymentId,
+            caller: 'assistant',
+            work: { threadId: turn.threadId, turnId: turn.id },
+            toModel: true,
+            assertCurrent: async () => {
+              signal.throwIfAborted();
+              await context.recheckAdmission();
+            },
+          }
+        : {
+            ...askerIn({ dataRoot, owner: runsIn, caller: context.caller }, deploymentId, context),
+            work: { threadId: turn.threadId, turnId: turn.id },
+            toModel: true,
+          };
+    const person =
+      context.caller.kind === 'user'
+        ? context.caller.userId
+        : context.kind === 'operations-agent'
+          ? context.actorRef.responsibleUserId
+          : null;
+    if (!person) throw new Error('Maintenance belongs to a person.');
     let waiting = '';
     let verifyWaiting: (() => Promise<void>) | undefined;
     let told: { readonly id: string; readonly contentDigest: string } | null = null;
@@ -857,21 +927,32 @@ export function createNotebookMaintenance(
           isAvailable: true,
         };
       });
+      const kmActor = {
+        kind: 'agent' as const,
+        id: KNOWLEDGE_MANAGER_AGENT_ID,
+        responsibleUserId: person,
+      };
+      const kmDelegatedBy =
+        context.actorRef.kind === 'user'
+          ? context.delegatedBy
+          : resolveDelegatedBy({
+              kind: 'handover',
+              actor: kmActor,
+              previousActor: context.actorRef,
+              previousDelegatedBy: context.delegatedBy,
+            });
       const copy = openCopy(
         home,
         task,
         run,
         {
           ...context,
+          ...(kmDelegatedBy === undefined ? {} : { delegatedBy: kmDelegatedBy }),
           recheckAdmission: async () => {
             await asker.assertCurrent();
             await assertConversationOpen();
           },
-          actorRef: {
-            kind: 'agent',
-            id: KNOWLEDGE_MANAGER_AGENT_ID,
-            responsibleUserId: person,
-          },
+          actorRef: kmActor,
         },
         notebook,
         reading,
@@ -921,7 +1002,7 @@ export function createNotebookMaintenance(
         firstItemId: entry.messages[0]!.itemId,
         lastItemId: entry.messages.at(-1)!.itemId,
       }));
-      const outcome = await answerWithModel(services, gateway, run, {
+      const outcome = await answerWithModel(services, gateway, effectiveRun, {
         name: KNOWLEDGE_MANAGER,
         actorRef: context.actorRef,
         authentication: context.authentication ?? null,
@@ -1033,8 +1114,8 @@ export function createNotebookMaintenance(
   }
 
   /** What became of one request, by what is stored now. */
-  async function resultOf(
-    home: MaintainedNotebook,
+  async function resultOf<TContext extends MaintenanceContext>(
+    home: MaintainedNotebook<TContext>,
     history: HistoryScope,
     turnId: string
   ): Promise<MaintenanceOutcome> {
@@ -1125,13 +1206,26 @@ export function createNotebookMaintenance(
         await home.readProposal(task.input.proposalId, null, signal);
       }
     }
-    const startTurn = () =>
-      getCoreStorageClient(dataRoot).write(
+    const recheckBeforeTurnAdmit = async () => {
+      if (context.kind === 'operations-agent') {
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error
+            ? signal.reason
+            : new OperationError('aborted', 'Operations handoff was interrupted.', 499);
+        }
+        assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
+      }
+      await home.recheckAdmission?.(signal ?? services.shutdown);
+    };
+    const startTurn = async () => {
+      await recheckBeforeTurnAdmit();
+      return getCoreStorageClient(dataRoot).write(
         target,
         knowledgeWorkOperations.ops.maintain,
         maintainCommand,
         { signal }
       );
+    };
     const follow = followUpFor(requestId);
     let captured = false;
     async function startOrKeep() {
@@ -1263,16 +1357,28 @@ export function createNotebookMaintenance(
     let liveWaitingMessages = 0;
     let continuePass = false;
     const startModel = async () => {
-      await (replayed
-        ? turns.ended(turn.id)
-        : turns.start(turn, history, {
-            name: KNOWLEDGE_MANAGER,
-            answer: (run) =>
-              maintain(home, run, task, asking, context, (count, more) => {
-                liveWaitingMessages = count;
-                continuePass = more || count > 0;
-              }),
-          }));
+      const stopChildOnParentAbort = () => {
+        void turns.interrupt(turn.id).catch(() => {});
+      };
+      const parentSignal = context.kind === 'operations-agent' ? context.signal : undefined;
+      if (parentSignal) {
+        if (parentSignal.aborted) stopChildOnParentAbort();
+        else parentSignal.addEventListener('abort', stopChildOnParentAbort, { once: true });
+      }
+      try {
+        await (replayed
+          ? turns.ended(turn.id)
+          : turns.start(turn, history, {
+              name: KNOWLEDGE_MANAGER,
+              answer: (run) =>
+                maintain(home, run, task, asking, context, (count, more) => {
+                  liveWaitingMessages = count;
+                  continuePass = more || count > 0;
+                }),
+            }));
+      } finally {
+        parentSignal?.removeEventListener('abort', stopChildOnParentAbort);
+      }
       if (!follow && !replayed && !services.shutdown.aborted)
         void followTells(services, history, scope).catch(reportFollowUpError);
     };
@@ -1383,7 +1489,10 @@ function carryForwardMaintenanceState(
 }
 
 /** What the run is asked to do, in words. */
-function instructionsOf({ readers }: MaintainedNotebook, task: MaintenanceTask): string {
+function instructionsOf<TContext extends MaintenanceContext>(
+  { readers }: MaintainedNotebook<TContext>,
+  task: MaintenanceTask
+): string {
   return task.kind === 'maintain'
     ? task.input.instruction
     : `Work the given information into the notebook, where it helps ${readers} later. Cite its Source.`;
@@ -1398,7 +1507,10 @@ function resultIn({ id, items }: Awaited<ReturnType<typeof getTurn>>): Maintenan
 const sameEntry = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 
 /** Tells a person why a run ended without a result. An unknown failure is thrown. */
-function refusalOf({ mapError }: MaintainedNotebook, error: unknown): AssistantRefusal {
+function refusalOf<TContext extends MaintenanceContext>(
+  { mapError }: MaintainedNotebook<TContext>,
+  error: unknown
+): AssistantRefusal {
   try {
     return mapError(error);
   } catch (mapped) {

@@ -148,7 +148,7 @@ Core may use lightweight internal roles for coordination. These roles are not Ag
 | Knowledge Manager | Agent role for source-cited answers and authorized writing, integration and organization of Memory and Knowledge. Maintains the bounded notebook overview for working agents. | Overall workflow progression or final worker-context authority. |
 | Task Evaluator | Reserved direction for governed evaluation of outcomes, verification, and improvement proposals. | Current worker execution or an unpromoted concrete evaluation architecture. |
 
-Each model-using internal role has its own work records and usage accounting through the existing owners. A requesting call supplies lineage, not the role charged for that work. Administration is the Core Assistant's bounded management entry, not another role.
+Each model-using internal role has its own work records and usage accounting through the existing owners. A requesting call supplies lineage, not the role charged for that work. Administration is the Core Assistant's bounded management entry, not another role. Core can also start this entry without a requesting person, for a named result of its own maintenance that needs judgment. Such a run works in one Server-owned administration Thread that current administrators read, and never in the conversation of a person.
 
 - NanoCore MUST own one interception mechanism at its mediation boundaries, with Policy-bound participants that observe, advise, gate and transform. A participant MAY be an agent, a deterministic engine, a model, an external service or a human. Its output MUST NOT create authority. (`A-ARC-19`; tier 1; enforced by: review)
 
