@@ -124,13 +124,29 @@ Each Provider file declares one Server-supplied Provider profile. `server.jsonc.
 | `vendor` | Optional Provider family used by adapters and subscription routing. |
 | `baseUrl` | Optional API endpoint without URL credentials. |
 | `models` | Non-empty list of private upstream model IDs. |
-| `modelMetadata` | Optional map keyed by those exact IDs, using models.dev fields; effective `limit.context` is required from the pinned catalog or this declaration. |
+| `modelMetadata` | Map of models.dev fields keyed by the exact IDs in `models`. Supply any required values missing from the catalog. |
 | `defaultModel` | Optional private default for this Provider. |
 | `secretRef` | Optional `vault://<referenceId>` credential reference. |
 | `readiness` | Optional `ready`, `degraded`, `blocked`, `disabled`, or `unknown` projection. |
 | `extensions` | Typed OpenKit extensions plus open vendor namespaces. |
 
-Every configured model needs a known positive `limit.context`. For an uncatalogued model, author `modelMetadata: { "example/model": { "limit": { "context": 131072 } } }` alongside that exact `models` entry; this is a format example, not a claim about a real Provider. Other metadata is optional: `reasoning`, `tool_call`, `attachment`, `temperature`, `family`, `modalities.input/output`, `limit.output` and `cost.input/output/cache_read/cache_write`. Prices use USD per million tokens. Declared leaves override catalog values, including false and zero; omitted leaves inherit. An authored price applies at every request length, overriding that rate in any stock long-context tier while other tier rates remain inherited; custom tier thresholds or surcharges are not supported. Missing optional pricing does not block inference and must not create a false USD estimate.
+For a chat model, the Assistant needs only one metadata field, `limit.context` (the context window in tokens). A Pi Worker also needs `limit.output` (the maximum number of output tokens) and `modalities.input` containing `"text"`. Both limits must be positive integers, and `limit.output` must not exceed `limit.context`. Pi does not require `modalities.output`.
+
+For a text-only model outside the catalog, add these entries to the Provider profile. Replace both occurrences of `example/model` with the exact model ID and use the model's actual limits.
+
+```jsonc
+{
+  "models": ["example/model"],
+  "modelMetadata": {
+    "example/model": {
+      "limit": { "context": 131072, "output": 8192 },
+      "modalities": { "input": ["text"], "output": ["text"] }
+    }
+  }
+}
+```
+
+Other metadata for a single route is optional, including `reasoning`, `tool_call`, `attachment`, `temperature`, `family` and `cost.input/output/cache_read/cache_write`. Prices use USD per million tokens. Declared leaves override catalog values, including false and zero; omitted leaves inherit. An authored price applies at every request length, overriding that rate in any stock long-context tier while other tier rates remain inherited; custom tier thresholds or surcharges are not supported. Missing optional pricing does not block inference and must not create a false USD estimate.
 
 Provider IDs, upstream model IDs, routes, and credential references are private control-plane data. Workers and product model selectors receive logical model IDs from `gateway.jsonc` instead.
 
