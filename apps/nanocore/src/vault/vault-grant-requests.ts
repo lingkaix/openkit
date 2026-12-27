@@ -854,6 +854,7 @@ function gateReadCallerForContext(
       policyPermits: true,
       policyVersionId: 'vault-grant-request',
     },
+    reader: context.caller,
   };
 }
 

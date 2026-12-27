@@ -164,6 +164,7 @@ export function createResourcePolicyOperationImplementations(
             policyPermits: true,
             policyVersionId: 'resource-policy',
           },
+          ...(worker ? {} : { reader: context.caller }),
         };
         const historyCaller: StorageCaller = worker ? CORE_CALLER : context.caller;
         const origin = worker
@@ -357,6 +358,7 @@ export function createResourcePolicyOperationImplementations(
           workspaceId: input.workspaceId,
           threadId: input.threadId,
           actor: context.actor,
+          reader: context.caller,
           confirmation: input.confirmation,
           recheckAdmission: context.recheckAdmission,
         });
