@@ -16,6 +16,7 @@ import {
 import { accountGeneration } from '../account/generation';
 import {
   canPausePair,
+  canRestorePairAuthority,
   canResumePair,
   type DesktopGrant,
   type DesktopOffer,
@@ -332,7 +333,10 @@ export function DesktopPairRow({
   });
   const menuItems: MenuItem[] = [
     ...(canPausePair(pair) ? [item('pair-pause', 'Pause')] : []),
-    ...(canResumePair(pair, view.user) ? [item('pair-resume', 'Resume')] : []),
+    ...(canResumePair(pair) ? [item('pair-resume', 'Resume')] : []),
+    ...(canRestorePairAuthority(pair, view.user)
+      ? [item('pair-restore-authority', 'Restore access')]
+      : []),
     ...(!memberPaused && isOwner ? [item('pair-renew', 'Renew limit')] : []),
     { id: 'pair-close', label: 'Close this pair', isDisabled: offline },
   ];
@@ -345,7 +349,12 @@ export function DesktopPairRow({
           label={`Actions for ${label}`}
           onAction={(kind) =>
             onStart({
-              kind: kind as 'pair-pause' | 'pair-resume' | 'pair-renew' | 'pair-close',
+              kind: kind as
+                | 'pair-pause'
+                | 'pair-resume'
+                | 'pair-restore-authority'
+                | 'pair-renew'
+                | 'pair-close',
               pair: pair.id,
             })
           }
@@ -433,22 +442,15 @@ export function DesktopOfferRow({
             Confirm this pair
           </Button>
         ) : null}
-        {offer.replacesId === null ? (
-          <Button
-            variant="secondary"
-            size="sm"
-            aria-label={`Cancel proposal: ${label}`}
-            isDisabled={offline}
-            onPress={() => onStart({ kind: 'pair-cancel', offer: offer.id })}
-          >
-            Cancel proposal
-          </Button>
-        ) : (
-          <span>
-            This renewal proposal expires if not confirmed. To stop the active pair, close the pair
-            below.
-          </span>
-        )}
+        <Button
+          variant="secondary"
+          size="sm"
+          aria-label={`Cancel proposal: ${label}`}
+          isDisabled={offline}
+          onPress={() => onStart({ kind: 'pair-cancel', offer: offer.id })}
+        >
+          Cancel proposal
+        </Button>
         {!canAccept && !canConfirm ? (
           <span>
             {offer.second === null
@@ -608,6 +610,25 @@ export function DesktopPairFields({
     );
   }
 
+  if (kind === 'pair-restore-authority') {
+    return (
+      <>
+        {pair ? (
+          <section
+            aria-label="This pair now"
+            className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3"
+          >
+            <p className="text-xs font-bold text-fg-muted">This pair now</p>
+            <DesktopPairFacts pair={pair} view={view} viewerName={viewerName} />
+          </section>
+        ) : null}
+        <p>
+          Restores access for this pair without changing active pauses or the remaining send limit.
+        </p>
+      </>
+    );
+  }
+
   if (kind === 'pair-cancel') {
     return (
       <>
@@ -620,7 +641,11 @@ export function DesktopPairFields({
             <DesktopOfferFacts offer={offer} view={view} viewerName={viewerName} />
           </section>
         ) : null}
-        <p>Cancelling this proposal ends it before any pair is activated.</p>
+        <p>
+          {offer?.replacesId
+            ? 'Cancelling this renewal proposal ends the proposal only. The active pair stays open.'
+            : 'Cancelling this proposal ends it before any pair is activated.'}
+        </p>
       </>
     );
   }

@@ -191,6 +191,7 @@ const COPY: Partial<Record<Target['kind'], readonly [title: string, submit: stri
   'pair-confirm': ['Confirm desktop agent pair', 'Confirm this pair'],
   'pair-cancel': ['Cancel proposal?', 'Cancel proposal'],
   'pair-close': ['Close this pair?', 'Close this pair'],
+  'pair-restore-authority': ['Restore access?', 'Restore access'],
 };
 
 const isPairDialogTarget = (target: Target): target is PairDialogTarget =>
@@ -199,7 +200,8 @@ const isPairDialogTarget = (target: Target): target is PairDialogTarget =>
   target.kind === 'pair-confirm' ||
   target.kind === 'pair-cancel' ||
   target.kind === 'pair-renew' ||
-  target.kind === 'pair-close';
+  target.kind === 'pair-close' ||
+  target.kind === 'pair-restore-authority';
 
 export function MyChannelsDialog({
   draft: { target, basis, entered, refusal, pendingMessages, reSetup },

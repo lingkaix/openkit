@@ -313,12 +313,14 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     // 4. Lost reply at confirm: forward to Core (commits once), drop HTTP reply to browser.
     let confirmCalls = 0;
     let confirmedPairId = '';
+    let confirmedBinding = '';
     await alicePage.route('**/api/app/operations/channel.pair-confirm', async (route) => {
       confirmCalls += 1;
       const response = await route.fetch();
       expect(response.status()).toBe(200);
-      const body = (await response.json()) as { pair: { id: string } };
+      const body = (await response.json()) as { pair: { id: string; binding: string } };
       confirmedPairId = body.pair.id;
+      confirmedBinding = body.pair.binding;
       await route.abort('failed');
     });
 
@@ -335,6 +337,7 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     await expect(alicePage.getByRole('button', { name: /^Confirm this pair:/ })).toHaveCount(0);
     expect(confirmCalls).toBe(1);
     expect(confirmedPairId.length).toBeGreaterThan(0);
+    expect(confirmedBinding.length).toBeGreaterThan(0);
     await alicePage.unroute('**/api/app/operations/channel.pair-confirm');
 
     // Charlie still sees nothing after the pair is open.
@@ -343,7 +346,30 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     await expect(charliePage.locator('body')).not.toContainText(grantA.tokenId);
     await expect(charliePage.locator('body')).not.toContainText(grantB.tokenId);
 
-    // 5. One message each way over /mcp uses up the shared limit of 2.
+    // 5. Both agents discover their current pair and binding via channel_receive({ list: true }),
+    // then exchange one message each way over /mcp using the discovered binding.
+    const initialDiscoverA = await callMcpTool<{
+      pairs: Array<{
+        channelId: string;
+        binding: string;
+        workspaceId: string;
+        peerUserId: string;
+        remaining: number;
+        state: 'open' | 'paused';
+      }>;
+    }>(stack.coreUrl, grantA.token, 'channel_receive', { list: true });
+    expect(initialDiscoverA.isError, initialDiscoverA.rawText).toBe(false);
+    expect(initialDiscoverA.body.pairs).toEqual([
+      {
+        channelId: confirmedPairId,
+        binding: confirmedBinding,
+        workspaceId,
+        peerUserId: bobId,
+        remaining: 2,
+        state: 'open',
+      },
+    ]);
+
     const sendA = await callMcpTool<{
       messageId: string;
       state: string;
@@ -351,6 +377,7 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
       remaining: number;
     }>(stack.coreUrl, grantA.token, 'channel_send', {
       channelId: confirmedPairId,
+      binding: confirmedBinding,
       text: 'Hello from Alice desktop agent',
       requestId: randomUUID(),
     });
@@ -360,7 +387,10 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     const recvB1 = await callMcpTool<{
       cursor: string | null;
       messages: Array<{ messageId: string; text: string; trust: string }>;
-    }>(stack.coreUrl, grantB.token, 'channel_receive', { channelId: confirmedPairId });
+    }>(stack.coreUrl, grantB.token, 'channel_receive', {
+      channelId: confirmedPairId,
+      binding: confirmedBinding,
+    });
     expect(recvB1.isError, recvB1.rawText).toBe(false);
     expect(recvB1.body.messages).toHaveLength(1);
     expect(recvB1.body.messages[0]!.text).toBe('Hello from Alice desktop agent');
@@ -371,7 +401,11 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
       stack.coreUrl,
       grantB.token,
       'channel_receive',
-      { channelId: confirmedPairId, ackCursor: recvB1.body.cursor! }
+      {
+        channelId: confirmedPairId,
+        binding: confirmedBinding,
+        ackCursor: recvB1.body.cursor!,
+      }
     );
     expect(ackB.isError, ackB.rawText).toBe(false);
     expect(ackB.body.acknowledged).toContain(sendA.body.messageId);
@@ -383,6 +417,7 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
       remaining: number;
     }>(stack.coreUrl, grantB.token, 'channel_send', {
       channelId: confirmedPairId,
+      binding: confirmedBinding,
       text: 'Reply from Bob desktop agent',
       requestId: randomUUID(),
     });
@@ -392,14 +427,15 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     // Third send is refused because the limit is used up (even while Bob's message waits for collection).
     const blockedSend = await callMcpTool(stack.coreUrl, grantA.token, 'channel_send', {
       channelId: confirmedPairId,
+      binding: confirmedBinding,
       text: 'Over the limit',
       requestId: randomUUID(),
     });
     expect(blockedSend.isError).toBe(true);
 
-    // 6. Alice proposes renewal (limit 3) and Bob accepts (no Cancel proposal on replacements).
-    // Renewal confirmation is blocked by 409 channel_messages_pending while waiting AND while claimed,
-    // then succeeds after Alice's agent collects and acknowledges Bob's message.
+    // 6. Alice proposes renewal (limit 4), cancels that proposal safely (active pair stays open!),
+    // then proposes limit 3, Bob accepts, 409 channel_messages_pending blocks while waiting AND claimed,
+    // and succeeds after Alice's agent collects and acknowledges Bob's message.
     await alicePage.getByRole('button', { name: 'Refresh' }).click();
     await expect(alicePage.getByText('Sends remaining: 0 of 2.')).toBeVisible();
     await expect(
@@ -407,6 +443,22 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
         /The agents have used all the sends\. Both members must confirm a new limit/
       )
     ).toBeVisible();
+
+    await alicePage.getByRole('button', { name: /^Renew limit:/ }).click();
+    const cancelableRenewDialog = alicePage.getByRole('dialog');
+    await cancelableRenewDialog.getByLabel('Total sends before renewal').fill('4');
+    await cancelableRenewDialog.getByRole('button', { name: 'Propose new limit' }).click();
+    await expect(alicePage.getByText('Total sends before renewal: 4.')).toBeVisible();
+    await alicePage.getByRole('button', { name: /^Cancel proposal:/ }).click();
+    const cancelRenewalDialog = alicePage.getByRole('dialog');
+    await expect(
+      cancelRenewalDialog.getByText(
+        'Cancelling this renewal proposal ends the proposal only. The active pair stays open.'
+      )
+    ).toBeVisible();
+    await cancelRenewalDialog.getByRole('button', { name: 'Cancel proposal' }).click();
+    await expect(alicePage.getByText('Proposal cancelled.')).toBeVisible();
+    await expect(alicePage.getByText('Sends remaining: 0 of 2.')).toBeVisible();
 
     await alicePage.getByRole('button', { name: /^Renew limit:/ }).click();
     const renewDialog = alicePage.getByRole('dialog');
@@ -420,7 +472,6 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
 
     await bobPage.getByRole('button', { name: 'Refresh' }).click();
     await expect(bobPage.getByText('Total sends before renewal: 3.')).toBeVisible();
-    await expect(bobPage.getByRole('button', { name: /^Cancel proposal:/ })).toHaveCount(0);
     await bobPage.getByRole('button', { name: /^Accept pair:/ }).click();
     await bobPage.getByRole('dialog').getByRole('button', { name: 'Accept pair' }).click();
     await expect(
@@ -449,7 +500,10 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     const recvA1 = await callMcpTool<{
       cursor: string | null;
       messages: Array<{ messageId: string; text: string }>;
-    }>(stack.coreUrl, grantA.token, 'channel_receive', { channelId: confirmedPairId });
+    }>(stack.coreUrl, grantA.token, 'channel_receive', {
+      channelId: confirmedPairId,
+      binding: confirmedBinding,
+    });
     expect(recvA1.isError, recvA1.rawText).toBe(false);
     expect(recvA1.body.messages).toHaveLength(1);
     expect(recvA1.body.messages[0]!.text).toBe('Reply from Bob desktop agent');
@@ -469,7 +523,11 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
       stack.coreUrl,
       grantA.token,
       'channel_receive',
-      { channelId: confirmedPairId, ackCursor: recvA1.body.cursor! }
+      {
+        channelId: confirmedPairId,
+        binding: confirmedBinding,
+        ackCursor: recvA1.body.cursor!,
+      }
     );
     expect(ackA.isError, ackA.rawText).toBe(false);
     expect(ackA.body.acknowledged).toContain(sendB.body.messageId);
@@ -478,13 +536,54 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     await confirmRenewButton.click();
     await expect(alicePage.getByText('Sends remaining: 3 of 3.')).toBeVisible();
 
-    // Send works again on the renewed limit.
+    // Old binding is refused and instructs the agent to rediscover; both agents rediscover via list: true.
+    const staleSend = await callMcpTool(stack.coreUrl, grantA.token, 'channel_send', {
+      channelId: confirmedPairId,
+      binding: confirmedBinding,
+      text: 'Old binding after renewal',
+      requestId: randomUUID(),
+    });
+    expect(staleSend.isError).toBe(true);
+    expect(staleSend.rawText).toContain(
+      'Look up your current pairs with channel_receive and list: true.'
+    );
+
+    const discoverA = await callMcpTool<{
+      pairs: Array<{
+        channelId: string;
+        binding: string;
+        workspaceId: string;
+        peerUserId: string;
+        remaining: number;
+        state: 'open' | 'paused';
+      }>;
+    }>(stack.coreUrl, grantA.token, 'channel_receive', { list: true });
+    const discoverB = await callMcpTool<{
+      pairs: Array<{
+        channelId: string;
+        binding: string;
+        workspaceId: string;
+        peerUserId: string;
+        remaining: number;
+        state: 'open' | 'paused';
+      }>;
+    }>(stack.coreUrl, grantB.token, 'channel_receive', { list: true });
+    expect(discoverA.isError, discoverA.rawText).toBe(false);
+    expect(discoverB.isError, discoverB.rawText).toBe(false);
+    expect(discoverA.body.pairs).toHaveLength(1);
+    expect(discoverB.body.pairs).toHaveLength(1);
+    const renewedBinding = discoverA.body.pairs[0]!.binding;
+    expect(renewedBinding).not.toBe(confirmedBinding);
+    expect(discoverB.body.pairs[0]!.binding).toBe(renewedBinding);
+
+    // Send works again on the renewed limit using the rediscovered binding.
     const renewedSend = await callMcpTool<{ messageId: string; remaining: number }>(
       stack.coreUrl,
       grantA.token,
       'channel_send',
       {
         channelId: confirmedPairId,
+        binding: renewedBinding,
         text: 'First send after renewal',
         requestId: randomUUID(),
       }
@@ -510,12 +609,14 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     // Neither sending nor collecting works while paused.
     const pausedSend = await callMcpTool(stack.coreUrl, grantA.token, 'channel_send', {
       channelId: confirmedPairId,
+      binding: renewedBinding,
       text: 'Blocked while paused',
       requestId: randomUUID(),
     });
     expect(pausedSend.isError).toBe(true);
     const pausedRecv = await callMcpTool(stack.coreUrl, grantB.token, 'channel_receive', {
       channelId: confirmedPairId,
+      binding: renewedBinding,
     });
     expect(pausedRecv.isError).toBe(true);
 
@@ -546,6 +647,7 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
 
     const stillPausedRecv = await callMcpTool(stack.coreUrl, grantB.token, 'channel_receive', {
       channelId: confirmedPairId,
+      binding: renewedBinding,
     });
     expect(stillPausedRecv.isError).toBe(true);
 
@@ -559,7 +661,10 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     const recvB2 = await callMcpTool<{
       cursor: string | null;
       messages: Array<{ messageId: string; text: string }>;
-    }>(stack.coreUrl, grantB.token, 'channel_receive', { channelId: confirmedPairId });
+    }>(stack.coreUrl, grantB.token, 'channel_receive', {
+      channelId: confirmedPairId,
+      binding: renewedBinding,
+    });
     expect(recvB2.isError, recvB2.rawText).toBe(false);
     expect(recvB2.body.messages).toHaveLength(1);
     expect(recvB2.body.messages[0]!.text).toBe('First send after renewal');
@@ -567,7 +672,11 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
       stack.coreUrl,
       grantB.token,
       'channel_receive',
-      { channelId: confirmedPairId, ackCursor: recvB2.body.cursor! }
+      {
+        channelId: confirmedPairId,
+        binding: renewedBinding,
+        ackCursor: recvB2.body.cursor!,
+      }
     );
     expect(ackB2.isError, ackB2.rawText).toBe(false);
     expect(ackB2.body.acknowledged).toContain(renewedSend.body.messageId);
@@ -579,6 +688,7 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
       'channel_send',
       {
         channelId: confirmedPairId,
+        binding: renewedBinding,
         text: 'Kept text before archive',
         requestId: randomUUID(),
       }
@@ -619,6 +729,7 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
 
     const closedSend = await callMcpTool(stack.coreUrl, grantA.token, 'channel_send', {
       channelId: confirmedPairId,
+      binding: renewedBinding,
       text: 'After close',
       requestId: randomUUID(),
     });

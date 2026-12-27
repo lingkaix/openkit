@@ -34,7 +34,7 @@ export type PairDialogTarget =
       readonly offer: string;
     }
   | {
-      readonly kind: 'pair-renew' | 'pair-close';
+      readonly kind: 'pair-renew' | 'pair-close' | 'pair-restore-authority';
       readonly pair: string;
     };
 
@@ -206,18 +206,14 @@ export const isPairPaused = (pair: DesktopPair) =>
 export const canPausePair = (pair: DesktopPair) =>
   pair.pausedBy === 'neither' || pair.pausedBy === 'peer';
 
-/**
- * Either member can lift their own pause (`you` or `both`). Separately, the owner can resume when
- * no member holds a pause (`neither`) to re-grant a revoked or expired integration Token.
- */
-export const canResumePair = (pair: DesktopPair, user: string) => {
-  if (pair.pausedBy === 'you' || pair.pausedBy === 'both') return true;
-  return (
-    pair.pausedBy === 'neither' &&
-    pair.owner === user &&
-    (pair.state === 'paused' || pair.problem !== null)
-  );
-};
+/** Either member can lift only their own pause (`you` or `both`). Clearing a pause never grants authority. */
+export const canResumePair = (pair: DesktopPair) =>
+  pair.pausedBy === 'you' || pair.pausedBy === 'both';
+
+/** Only the owner can explicitly restore ended or expired access for a pair without changing pauses or limits. */
+export const canRestorePairAuthority = (pair: DesktopPair, user: string) =>
+  pair.owner === user &&
+  (pair.problem !== null || (pair.pausedBy === 'neither' && pair.state === 'paused'));
 
 export function viewOf(
   list: ChannelsSnapshot,
@@ -417,8 +413,6 @@ export function basisOf(target: Target, view: View): string | null {
         ? JSON.stringify(offerRow(offer))
         : null;
     }
-    // Replacement offers share the active pair's ID; never use channel.pair-close to cancel them.
-    if (offer.replacesId !== null) return null;
     return offer.owner === view.user || offer.peerUser === view.user
       ? JSON.stringify(offerRow(offer))
       : null;
@@ -432,7 +426,9 @@ export function basisOf(target: Target, view: View): string | null {
       case 'pair-pause':
         return canPausePair(pair) ? JSON.stringify(pairRow(pair)) : null;
       case 'pair-resume':
-        return canResumePair(pair, view.user) ? JSON.stringify(pairRow(pair)) : null;
+        return canResumePair(pair) ? JSON.stringify(pairRow(pair)) : null;
+      case 'pair-restore-authority':
+        return canRestorePairAuthority(pair, view.user) ? JSON.stringify(pairRow(pair)) : null;
       case 'pair-renew':
         return !hasMemberPause(pair) && pair.owner === view.user
           ? JSON.stringify(pairRow(pair))
@@ -656,11 +652,13 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
     if (!offer) return null;
     switch (target.kind) {
       case 'pair-cancel':
-        // Replacement offers share the active pair's ID; channel.pair-close would close the live pair.
-        if (offer.replacesId !== null) return null;
         return {
           done: 'Proposal cancelled.',
-          run: (operations, options) => operations['channel.pair-close']({ id: offer.id }, options),
+          run: (operations, options) =>
+            operations['channel.pair-close'](
+              { id: offer.id, offerBinding: offer.binding },
+              options
+            ),
         };
       case 'pair-accept': {
         if (offer.peerUser !== view.user || offer.second !== null || !values.grantId) return null;
@@ -706,19 +704,36 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
         return {
           done: 'Pair paused.',
           run: (operations, options) =>
-            operations['channel.pair-update']({ id: pair.id, change: { kind: 'pause' } }, options),
+            operations['channel.pair-update'](
+              { id: pair.id, binding: pair.binding, change: { kind: 'pause' } },
+              options
+            ),
         };
       case 'pair-resume':
-        if (!canResumePair(pair, view.user)) return null;
+        if (!canResumePair(pair)) return null;
         return {
           done: 'Pair resumed.',
           run: (operations, options) =>
-            operations['channel.pair-update']({ id: pair.id, change: { kind: 'resume' } }, options),
+            operations['channel.pair-update'](
+              { id: pair.id, binding: pair.binding, change: { kind: 'resume' } },
+              options
+            ),
+        };
+      case 'pair-restore-authority':
+        if (!canRestorePairAuthority(pair, view.user)) return null;
+        return {
+          done: 'Access restored.',
+          run: (operations, options) =>
+            operations['channel.pair-update'](
+              { id: pair.id, binding: pair.binding, change: { kind: 'restore-authority' } },
+              options
+            ),
         };
       case 'pair-close':
         return {
           done: 'Pair closed.',
-          run: (operations, options) => operations['channel.pair-close']({ id: pair.id }, options),
+          run: (operations, options) =>
+            operations['channel.pair-close']({ id: pair.id, binding: pair.binding }, options),
         };
       case 'pair-renew': {
         const sendLimit = parseSendLimit(values.sendLimit);
@@ -735,6 +750,7 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
           peerUserId: pairOtherEnd(pair, view.user).user,
           sendLimit,
           replacesId: pair.id,
+          replacesBinding: pair.binding,
         };
         return {
           done: 'Renewal proposed. Waiting for the other member to accept.',

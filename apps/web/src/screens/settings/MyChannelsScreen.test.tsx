@@ -1462,6 +1462,7 @@ describe('My channels', () => {
           peerUserId: SOMEBODY,
           sendLimit: 5,
           replacesId: exhaustedUncertain.id,
+          replacesBinding: exhaustedUncertain.binding,
         },
         expect.anything()
       );
@@ -1471,7 +1472,11 @@ describe('My channels', () => {
       const rowLabel = `desktop pair with ${SOMEBODY} in Workspace named Alpha`;
       await choose(page, rowLabel, 'Pause');
       expect(page.core.pairUpdate).toHaveBeenCalledWith(
-        { id: exhaustedUncertain.id, change: { kind: 'pause' } },
+        {
+          id: exhaustedUncertain.id,
+          binding: exhaustedUncertain.binding,
+          change: { kind: 'pause' },
+        },
         expect.anything()
       );
 
@@ -1486,12 +1491,12 @@ describe('My channels', () => {
       ).toBeVisible();
       await send(page, 'Close this pair');
       expect(page.core.pairClose).toHaveBeenCalledWith(
-        { id: exhaustedUncertain.id },
+        { id: exhaustedUncertain.id, binding: exhaustedUncertain.binding },
         expect.anything()
       );
     });
 
-    it('never offers Cancel proposal via channel.pair-close on a replacement offer sharing the active pair id', async () => {
+    it('cancels a replacement offer by exact offerBinding without closing the active pair', async () => {
       const replacementOffer: DesktopOffer = {
         ...pendingOffer,
         id: openPair.id,
@@ -1509,12 +1514,20 @@ describe('My channels', () => {
       page.show();
       await unlocked();
 
-      expect(screen.getByText(/This renewal proposal expires if not confirmed/)).toBeVisible();
-      expect(screen.queryByRole('button', { name: /^Cancel proposal:/ })).toBeNull();
-      expect(page.core.pairClose).not.toHaveBeenCalled();
+      await press(page, /^Cancel proposal:/);
+      expect(
+        dialog().getByText(
+          'Cancelling this renewal proposal ends the proposal only. The active pair stays open.'
+        )
+      ).toBeVisible();
+      await send(page, 'Cancel proposal');
+      expect(page.core.pairClose).toHaveBeenCalledWith(
+        { id: openPair.id, offerBinding: 'bind-renewal' },
+        expect.anything()
+      );
     });
 
-    it('enforces dual-hold pausedBy rules, blocks renewal while paused, and allows owner token regrant when unpaused', async () => {
+    it('enforces dual-hold pausedBy rules, blocks renewal while paused, and separates Restore access from Resume', async () => {
       const rowLabel = `desktop pair with ${SOMEBODY} in Workspace named Alpha`;
       const peerPaused: DesktopPair = {
         ...openPair,
@@ -1531,7 +1544,7 @@ describe('My channels', () => {
       page.show();
       await unlocked();
 
-      // Paused by peer: can add own Pause or Close, cannot Resume or Renew.
+      // Paused by peer: can add own Pause or Close, cannot Resume, Restore access, or Renew.
       expect(
         screen.getByText(/Paused by the other member\. Only they can lift their pause\./)
       ).toBeVisible();
@@ -1543,6 +1556,7 @@ describe('My channels', () => {
       await page.user.click(button(`Actions for ${rowLabel}`));
       expect(screen.getByRole('menuitem', { name: 'Pause' })).toBeVisible();
       expect(screen.queryByRole('menuitem', { name: 'Resume' })).toBeNull();
+      expect(screen.queryByRole('menuitem', { name: 'Restore access' })).toBeNull();
       expect(screen.queryByRole('menuitem', { name: 'Renew limit' })).toBeNull();
       expect(screen.getByRole('menuitem', { name: 'Close this pair' })).toBeVisible();
       await page.user.keyboard('{Escape}');
@@ -1562,7 +1576,7 @@ describe('My channels', () => {
       expect(screen.queryByRole('menuitem', { name: 'Renew limit' })).toBeNull();
       await page.user.keyboard('{Escape}');
 
-      // Owner with no member holds (`neither`) and a revoked-Token problem can Resume or Renew without member-pause wording.
+      // Owner with no member holds (`neither`) and a revoked-Token problem gets explicit Restore access (not Resume).
       await page.become({
         pairs: [
           {
@@ -1576,9 +1590,21 @@ describe('My channels', () => {
       expect(
         screen.queryByText(/Sending, collecting messages, and changes are stopped while paused/)
       ).toBeNull();
-      await choose(page, rowLabel, 'Resume');
+      await page.user.click(button(`Actions for ${rowLabel}`));
+      expect(screen.queryByRole('menuitem', { name: 'Resume' })).toBeNull();
+      await page.user.click(screen.getByRole('menuitem', { name: 'Restore access' }));
+      expect(
+        dialog().getByText(
+          'Restores access for this pair without changing active pauses or the remaining send limit.'
+        )
+      ).toBeVisible();
+      await send(page, 'Restore access');
       expect(page.core.pairUpdate).toHaveBeenCalledWith(
-        { id: openPair.id, change: { kind: 'resume' } },
+        {
+          id: openPair.id,
+          binding: openPair.binding,
+          change: { kind: 'restore-authority' },
+        },
         expect.anything()
       );
     });
@@ -1628,7 +1654,10 @@ describe('My channels', () => {
       // Confirm deliberate closure -> advances to prefilled Propose dialog (both people must confirm again).
       page.core.nowPairs = { pairs: [], offers: [] };
       await send(page, 'Close this pair');
-      expect(page.core.pairClose).toHaveBeenCalledWith({ id: openPair.id }, expect.anything());
+      expect(page.core.pairClose).toHaveBeenCalledWith(
+        { id: openPair.id, binding: openPair.binding },
+        expect.anything()
+      );
 
       expect(await dialog().findByText('Set up again from previous pair')).toBeVisible();
       expect(dialog().getByText(new RegExp(PEER_GRANT))).toBeVisible();
