@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { INTENTIONALLY_UNWIRED_OPERATIONS } from '../apps/nanocore/dist/operation-invocation.js';
 import * as appSchemas from '../packages/app-api-schemas/dist/index.js';
+import { ChannelErrorSchema } from '../packages/protocol/dist/channel.js';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const manuals = join('skills', 'openkit-ops', 'references');
@@ -32,14 +33,17 @@ const nonOperationSuffix =
  * operation catalog: error and event codes (`goal_domain_invalid`) and two- or multi-segment
  * operation IDs (`task.start`, `knowledge.notebook.update`).
  */
-function identifiers(text) {
+function identifiers(text, channelGuide) {
   const code = new RegExp(`^${words}(?:_[a-z0-9]+)+$`);
   const operation = new RegExp(`^${words}(?:-[a-z0-9]+)*(?:\\.${words}(?:-[a-z0-9]+)*)+$`);
   return [...text.matchAll(/`([^`\s]+)`/g)]
     .map(([, token]) => token)
     .filter((token) => !nestedConfigurationFields.has(token))
     .filter(
-      (token) => code.test(token) || (operation.test(token) && !nonOperationSuffix.test(token))
+      (token) =>
+        (channelGuide && token.startsWith('data.')) ||
+        code.test(token) ||
+        (operation.test(token) && !nonOperationSuffix.test(token))
     );
 }
 
@@ -85,6 +89,20 @@ const unspelled = new Set([
   'dokploy.project.id',
 ]);
 
+const channelErrorFields = new Set(
+  ChannelErrorSchema.options.flatMap(({ shape }) =>
+    shape.data ? Object.keys(shape.data.shape).map((name) => `data.${name}`) : []
+  )
+);
+
+function missingIdentifiers(file, text, source) {
+  const channelGuide = file === 'channel-program.en.md';
+  return identifiers(text, channelGuide).filter((token) => {
+    if (channelGuide && token.startsWith('data.')) return !channelErrorFields.has(token);
+    return !unspelled.has(token) && !sourceHasIdentifier(source, token);
+  });
+}
+
 /** Routes mentioned in manuals that are served or explicitly documented as rejected by NanoCore. */
 function validateManualApiRoutes(text, unwiredOperations = INTENTIONALLY_UNWIRED_OPERATIONS) {
   const errors = [];
@@ -92,6 +110,7 @@ function validateManualApiRoutes(text, unwiredOperations = INTENTIONALLY_UNWIRED
   const knownNonOperationRoutes = new Set([
     '/api',
     '/api/health',
+    '/api/channels/program',
     '/api/meta',
     '/api/openapi.json',
     '/api/worker-capabilities/*',
@@ -116,9 +135,9 @@ test('the operator manuals name only error codes, multi-segment operations, and 
   const source = productSource();
   const files = readdirSync(join(repoRoot, manuals)).filter((file) => file.endsWith('.md'));
   const missing = files.flatMap((file) =>
-    identifiers(readFileSync(join(repoRoot, manuals, file), 'utf8'))
-      .filter((token) => !unspelled.has(token) && !sourceHasIdentifier(source, token))
-      .map((token) => `${file}: ${token}`)
+    missingIdentifiers(file, readFileSync(join(repoRoot, manuals, file), 'utf8'), source).map(
+      (token) => `${file}: ${token}`
+    )
   );
   assert.deepEqual(missing, []);
 
@@ -128,6 +147,19 @@ test('the operator manuals name only error codes, multi-segment operations, and 
     )
   );
   assert.deepEqual(badRoutes, []);
+});
+
+test('only the Channel program guide uses the error schema for data fields', () => {
+  const fields = '`data.session` `data.retryAfterSeconds` `data.sesion` `data.retryAfterSecond`';
+  assert.deepEqual(missingIdentifiers('channel-program.en.md', fields, 'data.sesion'), [
+    'data.sesion',
+    'data.retryAfterSecond',
+  ]);
+  assert.deepEqual(missingIdentifiers('other.en.md', '`data.session`', ''), ['data.session']);
+  assert.deepEqual(validateManualApiRoutes('POST /api/channels/program'), []);
+  assert.deepEqual(validateManualApiRoutes('POST /api/channels/programs'), [
+    'unknown API route /api/channels/programs',
+  ]);
 });
 
 test('whole identifier matching rejects a truncated operation spelling and unknown API routes', () => {
