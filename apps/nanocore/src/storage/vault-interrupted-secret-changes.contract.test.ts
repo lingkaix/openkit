@@ -3,9 +3,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
+import { parse } from 'jsonc-parser';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
   type Core,
@@ -170,6 +172,123 @@ it('keeps both earlier and recorded withdrawals and the live item through backup
   ok(await call('vault.grant-create', { referenceId: live, injectionPath: 'runtime-env' }));
 }, 120_000);
 
+async function stoppedProviderWithKey() {
+  const dataRoot = await copyRoot(team.dataRoot);
+  const session = team.administrator.session;
+  const id = 'providers/openrouter-default.provider.jsonc';
+  const first = await startCore({ dataRoot, mode: 'server' });
+  const { file, content } = ok(await first.call('runtime.file-read', { id }, session));
+  const { secretRef } = parse(content);
+  ok(
+    await first.call(
+      'vault.provider-api-key-set',
+      {
+        providerId: 'openrouter',
+        expectedSecretRef: secretRef,
+        apiKey: randomUUID(),
+      },
+      session
+    )
+  );
+  await first.stop();
+
+  const referenceId = secretRef.slice('vault://'.length);
+  return { dataRoot, session, id, file, content, referenceId };
+}
+
+// A-VLT-2, A-VLT-7. A missing record with retained material is not an unused provider.
+it('keeps the provider and its encrypted value when the reference record is missing', async () => {
+  const { dataRoot, session, id, file, content, referenceId } = await stoppedProviderWithKey();
+  const material = 'SELECT 1 FROM vault_material WHERE reference_id = ?';
+  const db = new Database(coreDbPath(dataRoot), { fileMustExist: true });
+  try {
+    expect(db.prepare(material).get(referenceId)).toBeDefined();
+    expect(
+      db.prepare('DELETE FROM vault_references WHERE reference_id = ?').run(referenceId).changes
+    ).toBe(1);
+  } finally {
+    db.close();
+  }
+  const restarted = await startCore({ dataRoot, mode: 'server' });
+  const reply = await restarted.call(
+    'runtime.file-delete',
+    {
+      id,
+      kind: 'provider',
+      expectedRevision: file.revision,
+    },
+    session
+  );
+  expect(reply.status).toBe(409);
+  expect(reply.body.code).toBe('vault_mutation_failed');
+  expect(ok(await restarted.call('runtime.file-read', { id }, session)).content).toBe(content);
+  await restarted.stop();
+  const inspection = new Database(coreDbPath(dataRoot), { readonly: true });
+  try {
+    expect(inspection.prepare(material).get(referenceId)).toBeDefined();
+  } finally {
+    inspection.close();
+  }
+}, 120_000);
+
+// A-VLT-7, A-VLT-10. An active status cannot override an earlier ending.
+it('keeps the prior ending, encrypted value and provider file when an active key records an ending', async () => {
+  const { dataRoot, session, id, file, content, referenceId } = await stoppedProviderWithKey();
+  const ending = {
+    ended_at: '2026-01-01T00:00:00.000Z',
+    ended_by_json: JSON.stringify({ kind: 'system', id: 'core', responsibleUserId: null }),
+    ended_reason: 'withdrawn',
+  };
+  const record =
+    'SELECT status, ended_at, ended_by_json, ended_reason FROM vault_references WHERE reference_id = ?';
+  const material = 'SELECT * FROM vault_material WHERE reference_id = ?';
+  const db = new Database(coreDbPath(dataRoot), { fileMustExist: true });
+  let before: unknown;
+  try {
+    // Inject only the ending on a stopped copy with matching active material.
+    const changed = db
+      .prepare(`
+      UPDATE vault_references SET ended_at = @ended_at, ended_by_json = @ended_by_json, ended_reason = @ended_reason
+      WHERE reference_id = @referenceId AND status = 'active' AND ended_at IS NULL
+        AND current_version = (SELECT material_version FROM vault_material WHERE reference_id = @referenceId)
+    `)
+      .run({ referenceId, ...ending });
+    expect(changed.changes).toBe(1);
+    before = db.prepare(material).get(referenceId);
+    expect(before).toBeDefined();
+  } finally {
+    db.close();
+  }
+
+  const restarted = await startCore({ dataRoot, mode: 'server' });
+  const reply = await restarted.call(
+    'runtime.file-delete',
+    {
+      id,
+      kind: 'provider',
+      expectedRevision: file.revision,
+    },
+    session
+  );
+  const current = await restarted.call('runtime.file-read', { id }, session);
+  await restarted.stop();
+  const inspection = new Database(coreDbPath(dataRoot), { readonly: true });
+  try {
+    expect.soft(reply.status).toBe(409);
+    expect.soft(reply.body?.code).toBe('vault_mutation_failed');
+    expect
+      .soft(inspection.prepare(record).get(referenceId))
+      .toEqual({ status: 'active', ...ending });
+    // Compare the full encrypted row without exposing it in assertion output.
+    expect
+      .soft(isDeepStrictEqual(inspection.prepare(material).get(referenceId), before))
+      .toBe(true);
+    expect.soft(current.body?.content === content).toBe(true);
+  } finally {
+    inspection.close();
+  }
+}, 120_000);
+
 // A-VLT-7. The actor admitted to delete a profile also ends its key.
 it('records the administrator Token and its responsible person on provider removal', async () => {
   const caller = await openOperator(core, team.administrator);
@@ -191,7 +310,7 @@ it('records the administrator Token and its responsible person on provider remov
   ok(
     await core.call(
       'vault.provider-api-key-set',
-      { providerId: 'example', apiKey: randomUUID() },
+      { providerId: 'example', expectedSecretRef: `vault://${referenceId}`, apiKey: randomUUID() },
       caller
     )
   );

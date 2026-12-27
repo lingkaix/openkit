@@ -92,6 +92,8 @@ export interface ConfigFileTreeSnapshot {
   readonly workspaces: readonly RawWorkspaceConfigFiles[];
   /** Canonical Skill IDs read for scoped single-file validation; absent or null means unreadable. */
   readonly workspaceSkillIds: Readonly<Record<string, readonly string[] | null>>;
+  /** True when DATA_ROOT/server/layout.json exists (read off-Main with the config tree). */
+  readonly layoutMarkerPresent?: boolean;
 }
 
 /** Structured refusal returned by pure config file operations across worker boundaries. */
@@ -648,6 +650,7 @@ function readCanonicalWorkspaceSkillIds(
 /** Reads all raw config files for validation or reload inside the off-Main file worker. */
 export function readConfigTreeSync(input: ConfigReadTreeInput): ConfigFileTreeSnapshot {
   const { dataRoot } = input;
+  const layoutMarkerPresent = existsSync(join(dataRoot, 'server', 'layout.json'));
   const configRoot = join(dataRoot, CONFIG_ROOT);
   const server = readOptionalRawFile(join(configRoot, 'server.jsonc'));
   const gateway = readOptionalRawFile(join(configRoot, 'gateway.jsonc'));
@@ -730,6 +733,7 @@ export function readConfigTreeSync(input: ConfigReadTreeInput): ConfigFileTreeSn
     users,
     workspaces,
     workspaceSkillIds,
+    layoutMarkerPresent,
   };
 }
 

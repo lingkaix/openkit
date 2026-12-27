@@ -2841,7 +2841,7 @@
         "tags": [
           "vault"
         ],
-        "summary": "Store or replace one provider profile API key in the unlocked vault.",
+        "summary": "Store or replace a provider API key only if its secretRef still matches expectedSecretRef. Pass null for an absent reference.",
         "security": [
           {
             "bearerAuth": []
@@ -2862,7 +2862,7 @@
         },
         "responses": {
           "200": {
-            "description": "Store or replace one provider profile API key in the unlocked vault.",
+            "description": "Store or replace a provider API key only if its secretRef still matches expectedSecretRef. Pass null for an absent reference.",
             "content": {
               "application/json": {
                 "schema": {
@@ -24402,6 +24402,7 @@
                     "server",
                     "gateway",
                     "model-catalog",
+                    "model-preset",
                     "internal-role",
                     "provider",
                     "agent",
@@ -24488,6 +24489,7 @@
                   "server",
                   "gateway",
                   "model-catalog",
+                  "model-preset",
                   "internal-role",
                   "provider",
                   "agent",
@@ -24560,6 +24562,7 @@
               "server",
               "gateway",
               "model-catalog",
+              "model-preset",
               "internal-role",
               "provider",
               "agent",
@@ -24606,6 +24609,7 @@
                   "server",
                   "gateway",
                   "model-catalog",
+                  "model-preset",
                   "internal-role",
                   "provider",
                   "agent",
@@ -24769,6 +24773,7 @@
               "server",
               "gateway",
               "model-catalog",
+              "model-preset",
               "internal-role",
               "provider",
               "agent",
@@ -24815,6 +24820,7 @@
                   "server",
                   "gateway",
                   "model-catalog",
+                  "model-preset",
                   "internal-role",
                   "provider",
                   "agent",
@@ -25013,6 +25019,7 @@
                     "server",
                     "gateway",
                     "model-catalog",
+                    "model-preset",
                     "internal-role",
                     "provider",
                     "agent",
@@ -33800,6 +33807,17 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
+          "expectedSecretRef": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "apiKey": {
             "type": "string",
             "minLength": 1,
@@ -33811,6 +33829,7 @@
           }
         },
         "required": [
+          "expectedSecretRef",
           "apiKey",
           "providerId"
         ],
@@ -193538,6 +193557,45 @@
                         ]
                       }
                     },
+                    "presetEntries": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "provider": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "active",
+                              "unused"
+                            ]
+                          },
+                          "reason": {
+                            "type": "string",
+                            "enum": [
+                              "provider_not_connected",
+                              "provider_non_official_endpoint",
+                              "model_not_listed",
+                              "model_context_unknown",
+                              "model_context_too_small"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "provider",
+                          "model",
+                          "status"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
                     "contract": {
                       "type": "object",
                       "properties": {
@@ -206897,6 +206955,17 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
+          "expectedSecretRef": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "apiKey": {
             "type": "string",
             "minLength": 1,
@@ -206904,6 +206973,7 @@
           }
         },
         "required": [
+          "expectedSecretRef",
           "apiKey"
         ],
         "additionalProperties": false
@@ -206959,5 +207029,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:f504ecde30a0a1cc5c424b35644c38779e5bb3a134482a73c4dae72e9347aff3"
+  "x-openkit-source-digest": "sha256:c9093b7b91fb79c18a633d33e15842d21dac4a4f44752131f08a005cefd82cff"
 }

@@ -2510,6 +2510,37 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     validateOutput: (value: unknown) => value as VaultStoredItem[],
     handler: storedItems,
   },
+  providerRemovalCheck: {
+    kind: 'read',
+    op: 'vault.provider.removal-check',
+    families: ['core'],
+    validateInput: (value: unknown) => VaultReferenceIdSchema.parse(value),
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => z.enum(['absent', 'present']).parse(value),
+    handler: (ctx: StorageReadContext, referenceId: string) => {
+      const [item] = storedItems(ctx, { ownerScope: 'server', referenceId });
+      if (!item) {
+        // The inventory starts from references. A value without its record is not an unused key.
+        if (ctx.tx.get('SELECT 1 FROM vault_material WHERE reference_id = ?', referenceId))
+          refuse('recovery_required', 'provider-key-without-reference');
+        return 'absent' as const;
+      }
+      const { reference, materialVersion } = item;
+      if (
+        reference.secretKind !== 'provider-api-key' ||
+        item.pair ||
+        !(
+          (reference.status === 'active' &&
+            reference.endedAt == null &&
+            materialVersion === reference.currentVersion) ||
+          (reference.status === 'revoked' && materialVersion === null)
+        )
+      )
+        refuse('recovery_required', 'provider-key-state');
+      return 'present' as const;
+    },
+  },
   providerMetadataCheck: {
     kind: 'read',
     op: 'vault.provider.metadata-check',
@@ -4933,6 +4964,15 @@ export type ServerProviderVaultEligibilityResult =
         | 'destination-mismatch'
         | 'restore-confirmation-required';
     };
+
+/** Only a consistent Server item or a confirmed absence permits removing a Provider. */
+export function checkProviderKeyForRemoval(dataRoot: string, referenceId: string) {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    vaultOps.providerRemovalCheck,
+    referenceId
+  );
+}
 
 /**
  * Checks non-secret server provider item eligibility (restore confirmation, status, expiry,

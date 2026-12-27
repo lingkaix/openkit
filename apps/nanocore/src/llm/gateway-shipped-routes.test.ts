@@ -1435,12 +1435,14 @@ it('expands every preset tier to the real first choice from model-presets.jsonc 
 /** A model server that keeps each request and answers `xai ok`. */
 async function modelStub() {
   const capturedPayloads: Array<Record<string, unknown>> = [];
+  const capturedAuthHeaders: Array<string | undefined> = [];
   const stubServer: Server = createServer((req, res) => {
     void (async () => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
       capturedPayloads.push(payload);
+      capturedAuthHeaders.push(req.headers.authorization);
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       if (req.url?.includes('/responses')) {
         const events = [
@@ -1550,7 +1552,7 @@ async function modelStub() {
   const address = stubServer.address();
   if (!address || typeof address === 'string') throw new Error('Stub server unavailable.');
   const stubBaseUrl = `http://127.0.0.1:${address.port}/v1`;
-  return { capturedPayloads, stubBaseUrl };
+  return { capturedPayloads, capturedAuthHeaders, stubBaseUrl };
 }
 
 /** The inference route of one Worker whose Turn started with the logical model `core`. */
@@ -1562,6 +1564,8 @@ function workerInference({
   turn,
   dispatcher,
   resolveGatewayProvider,
+  providerSubscriptionAccountManager,
+  providerCredentialConfigured = () => true,
 }: {
   readonly config: GatewayConfig;
   readonly registry: ProviderRegistry;
@@ -1572,6 +1576,12 @@ function workerInference({
   readonly resolveGatewayProvider: Parameters<
     typeof registerWorkerInferenceRoutes
   >[0]['resolveGatewayProvider'];
+  readonly providerSubscriptionAccountManager?: Parameters<
+    typeof registerWorkerInferenceRoutes
+  >[0]['providerSubscriptionAccountManager'];
+  readonly providerCredentialConfigured?: Parameters<
+    typeof registerWorkerInferenceRoutes
+  >[0]['providerCredentialConfigured'];
 }) {
   const manifest = agentManifest({
     models: { preferredLogicalModelId: 'core', allowedLogicalModelIds: ['core'] },
@@ -1579,7 +1589,10 @@ function workerInference({
   const setupResult = resolveAgentSetup(manifest, {
     gatewayConfig: config,
     providerRegistry: registry,
-    providerCredentialConfigured: () => true,
+    ...(providerSubscriptionAccountManager
+      ? { subscriptionAccounts: providerSubscriptionAccountManager }
+      : {}),
+    providerCredentialConfigured,
     modelPresets: SUPPLIED_MODEL_PRESETS,
     releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
@@ -1668,7 +1681,8 @@ function workerInference({
     coreDb: { dataRoot: fixture.dataRoot },
     isOn: async () => true,
     llmGatewayDispatcher: dispatcher,
-    providerCredentialConfigured: () => true,
+    ...(providerSubscriptionAccountManager ? { providerSubscriptionAccountManager } : {}),
+    providerCredentialConfigured,
     workerControlGateway: controlGateway,
     runtimeConfig: () => liveSnapshot,
     resolveGatewayProvider,
@@ -1682,7 +1696,7 @@ function workerInference({
     }),
     onRawOutputStop: async () => {},
   });
-  return { app, workerInferenceToken };
+  return { app, workerInferenceToken, setupResult };
 }
 
 /** A running Turn that this person started. */
@@ -2037,3 +2051,244 @@ it.each([
     }
   }
 );
+
+it('bounds Worker Responses and Chat Completions output limits (omitted and explicit) to the unstated default in both orders while keeping smaller explicit limits', async () => {
+  const userId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId]);
+  onTestFinished(fixture.close);
+  const { capturedPayloads, stubBaseUrl } = await modelStub();
+  const members = [
+    {
+      model: 'unstated-256k',
+      limit: { context: 256_000 },
+    },
+    {
+      model: 'explicit-48k',
+      limit: { context: 256_000, output: 48_000 },
+    },
+  ] as const;
+  const registry = new ProviderRegistry(
+    members.map(({ model: modelId, limit }) => ({
+      id: modelId,
+      displayName: modelId,
+      kind: 'custom' as const,
+      baseUrl: stubBaseUrl,
+      models: [modelId],
+      modelMetadata: { [modelId]: { limit, modalities: { input: ['text'] } } },
+    }))
+  );
+  const started = await startedTurn(fixture, userId);
+
+  for (const order of [members, [...members].reverse()]) {
+    const config: GatewayConfig = {
+      ...presetGateway(),
+      logicalModels: [
+        {
+          id: 'core',
+          displayName: 'Core',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: order.map(({ model: modelId }) => ({
+            id: modelId,
+            providerProfileId: modelId,
+            providerModel: modelId,
+          })),
+        },
+      ],
+    };
+    const { app, workerInferenceToken, setupResult } = workerInference({
+      config,
+      registry,
+      fixture,
+      ...started,
+      dispatcher: new LLMGatewayProviderDispatcher({ piAiClient: new PiAiGatewayClient() }),
+      resolveGatewayProvider: async (id, nativeModel, _context, profiles) => ({
+        ...(await resolveProviderProfileToLLMConfig(profiles.get(id)!, () => null, nativeModel)),
+        baseUrl: stubBaseUrl,
+      }),
+    });
+    expect(setupResult.setup?.logicalModels.allowed[0]?.modelParameters).toEqual({
+      contextWindow: 256_000,
+      maxOutputTokens: 32_000,
+      inputModalities: ['text'],
+      reasoning: false,
+    });
+
+    const sentLimit = () => {
+      const sent = capturedPayloads.at(-1)!;
+      return sent.max_output_tokens ?? sent.max_completion_tokens ?? sent.max_tokens;
+    };
+    const askResponses = (body: object) =>
+      app.request('/api/worker-inference/v1/responses', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${workerInferenceToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ model: 'core', input: 'Hello', ...body }),
+      });
+    const askChat = (body: object) =>
+      app.request('/api/worker-inference/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${workerInferenceToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'core',
+          messages: [{ role: 'user', content: 'Hello' }],
+          ...body,
+        }),
+      });
+
+    // Responses: omitted -> 32,000; explicit 40,000 -> capped to 32,000; smaller 10,000 -> stays 10,000.
+    expect((await askResponses({})).status).toBe(200);
+    expect(sentLimit()).toBe(32_000);
+    expect((await askResponses({ max_output_tokens: 40_000 })).status).toBe(200);
+    expect(sentLimit()).toBe(32_000);
+    expect((await askResponses({ max_output_tokens: 10_000 })).status).toBe(200);
+    expect(sentLimit()).toBe(10_000);
+
+    // Chat Completions: omitted -> 32,000; explicit 40,000 -> capped to 32,000; smaller 10,000 -> stays 10,000.
+    expect((await askChat({})).status).toBe(200);
+    expect(sentLimit()).toBe(32_000);
+    expect((await askChat({ max_tokens: 40_000 })).status).toBe(200);
+    expect(sentLimit()).toBe(32_000);
+    expect((await askChat({ max_tokens: 10_000 })).status).toBe(200);
+    expect(sentLimit()).toBe(10_000);
+
+    expect(capturedPayloads.splice(0)).toHaveLength(6);
+  }
+});
+
+it('keeps a running Worker on transient shipped subscription bounds and dispatches to the recovered subscription without excluding it', async () => {
+  const userId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId]);
+  onTestFinished(fixture.close);
+  const { capturedPayloads, capturedAuthHeaders, stubBaseUrl } = await modelStub();
+
+  const directOfficial: ProviderProfile = {
+    id: 'openai-official',
+    displayName: 'OpenAI Official',
+    kind: 'direct',
+    vendor: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    secretRef: 'vault_openai',
+    models: [CORE_OPENAI_MODEL],
+    modelMetadata: {
+      [CORE_OPENAI_MODEL]: {
+        limit: { context: 128_000, output: 4_096 },
+        modalities: { input: ['text', 'image'], output: ['text'] },
+      },
+    },
+  };
+  const codexOfficial: ProviderProfile = {
+    id: 'codex-official',
+    displayName: 'OpenAI Codex Official',
+    kind: 'oauth',
+    vendor: 'openai-codex',
+    models: [CORE_CODEX_MODEL],
+    extensions: { openkit: { subscriptionAccount: { accountSlotId: 'codex-slot' } } },
+    modelMetadata: {
+      [CORE_CODEX_MODEL]: {
+        limit: { context: 64_000, output: 2_048 },
+        modalities: { input: ['text'], output: ['text'] },
+      },
+    },
+  };
+
+  let codexUnavailableReason: 'subscription_vault_unavailable' | null =
+    'subscription_vault_unavailable';
+  let openaiConfigured = true;
+  const subscriptionManager = {
+    gatewayUnavailableReason: () => codexUnavailableReason,
+  } as unknown as Parameters<
+    typeof registerWorkerInferenceRoutes
+  >[0]['providerSubscriptionAccountManager'];
+
+  const config: GatewayConfig = {
+    ...presetGateway(),
+    logicalModels: [
+      {
+        id: 'core',
+        displayName: 'Core',
+        contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
+        routes: 'preset',
+      },
+    ],
+  };
+  const registry = new ProviderRegistry([directOfficial, codexOfficial]);
+  const started = await startedTurn(fixture, userId);
+
+  const { app, workerInferenceToken, setupResult } = workerInference({
+    config,
+    registry,
+    fixture,
+    ...started,
+    providerSubscriptionAccountManager: subscriptionManager,
+    providerCredentialConfigured: (ref) => (ref === 'vault_openai' ? openaiConfigured : true),
+    dispatcher: new LLMGatewayProviderDispatcher({ piAiClient: new PiAiGatewayClient() }),
+    resolveGatewayProvider: async (id, nativeModel, _context, profiles) => {
+      const profile = profiles.get(id)!;
+      if (id === 'codex-official') {
+        const resolved = await resolveProviderProfileToLLMConfig(
+          directOfficial,
+          () => 'test-codex-key',
+          CORE_OPENAI_MODEL
+        );
+        return {
+          ...resolved,
+          id: profile.id,
+          displayName: profile.displayName,
+          models: [nativeModel],
+          modelMetadata: profile.modelMetadata,
+          baseUrl: stubBaseUrl,
+        };
+      }
+      return {
+        ...(await resolveProviderProfileToLLMConfig(profile, () => 'test-openai-key', nativeModel)),
+        baseUrl: stubBaseUrl,
+      };
+    },
+  });
+
+  // Setup bounds the Worker to 64k/2048 while Codex is transiently unavailable.
+  expect(setupResult.setup?.logicalModels.allowed[0]?.modelParameters).toEqual({
+    contextWindow: 64_000,
+    maxOutputTokens: 2_048,
+    inputModalities: ['text'],
+    reasoning: true,
+  });
+
+  const ask = (body: object) =>
+    app.request('/api/worker-inference/v1/responses', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${workerInferenceToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ model: 'core', input: 'Hello', ...body }),
+    });
+
+  // While Vault is unavailable, dispatch skips Codex and uses Direct, capping 3,000 to pinned 2,048.
+  const first = await ask({ max_output_tokens: 3_000 });
+  expect(first.status, await first.clone().text()).toBe(200);
+  expect(capturedAuthHeaders).toEqual(['Bearer test-openai-key']);
+  const firstPayload = capturedPayloads.at(-1)!;
+  expect(
+    firstPayload.max_output_tokens ?? firstPayload.max_completion_tokens ?? firstPayload.max_tokens
+  ).toBe(2_048);
+
+  // When Vault recovers mid-Turn and Direct leaves supply, the running Worker fails over
+  // cleanly to Codex because its pinned 64k/2048 contract admits the recovered subscription.
+  codexUnavailableReason = null;
+  openaiConfigured = false;
+  const second = await ask({ max_output_tokens: 1_024 });
+  expect(second.status, await second.clone().text()).toBe(200);
+  expect(capturedAuthHeaders).toEqual(['Bearer test-openai-key', 'Bearer test-codex-key']);
+  const secondPayload = capturedPayloads.at(-1)!;
+  expect(
+    secondPayload.max_output_tokens ??
+      secondPayload.max_completion_tokens ??
+      secondPayload.max_tokens
+  ).toBe(1_024);
+});

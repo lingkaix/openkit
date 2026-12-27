@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
+import { parse } from 'jsonc-parser';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   auditStorageOperations,
@@ -429,7 +430,10 @@ async function prepareChange(operation: VaultChangeCase): Promise<{
     context
   );
   const setKey = (apiKey: string) =>
-    vaultOps['vault.provider-api-key-set']({ providerId: 'openai', apiKey }, context);
+    vaultOps['vault.provider-api-key-set'](
+      { providerId: 'openai', expectedSecretRef: openaiSecretRef(), apiKey },
+      context
+    );
   let target = referenceId;
   if (operation === 'provider-api-key-set again') {
     await setKey(FIRST);
@@ -796,9 +800,18 @@ it('keeps both causes for the operator when an unknown change cannot be recorded
     expect(errors[1]).toBe(unrecorded);
   }));
 
+function openaiSecretRef(): string {
+  return parse(
+    readFileSync(join(fixture.dataRoot, 'config/providers/openai-default.provider.jsonc'), 'utf8')
+  ).secretRef;
+}
+
 describe('the key of a provider', () => {
   const setKey = (apiKey: string) =>
-    operations()['vault.provider-api-key-set']({ providerId: 'openai', apiKey }, context);
+    operations()['vault.provider-api-key-set'](
+      { providerId: 'openai', expectedSecretRef: openaiSecretRef(), apiKey },
+      context
+    );
   const key = async () =>
     (await references()).find(({ secretKind }) => secretKind === 'provider-api-key')!;
   /** What a model call gets: the key, or why there is none. */

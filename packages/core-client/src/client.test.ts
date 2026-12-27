@@ -3919,6 +3919,7 @@ describe('createCoreClient', () => {
     await expect(
       client.operations['vault.provider-api-key-set']({
         providerId: 'xai-api',
+        expectedSecretRef: null,
         ...{ apiKey: 'xai-secret' },
       })
     ).resolves.toEqual({ configured: true, providerId: 'xai-api' });
@@ -3932,7 +3933,11 @@ describe('createCoreClient', () => {
     ]);
     expect(requests[1]?.body).toEqual({});
     expect(requests[3]?.body).toEqual({ authJsonBase64 });
-    expect(requests[4]?.body).toEqual({ providerId: 'xai-api', apiKey: 'xai-secret' });
+    expect(requests[4]?.body).toEqual({
+      providerId: 'xai-api',
+      apiKey: 'xai-secret',
+      expectedSecretRef: null,
+    });
   });
 
   it('rejects an obsolete os-keychain vault response as a protocol violation', async () => {

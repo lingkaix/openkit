@@ -1,17 +1,38 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
+  AgentEnvironmentPackageSchema,
   AuthoredAgentConfigSchema,
   type GatewayConfig,
+  type ModelPresetsConfig,
   type UserConfig,
   type WorkspaceConfig,
 } from '@openkit/config-schema';
-import { describe, expect, it, vi } from 'vitest';
+import { allocateEntityId } from '@openkit/protocol';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import {
+  parseModelPresetsFromText,
+  readSuppliedModelPresetsTemplate,
+} from '../config/model-presets.js';
+import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
+import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import { resolveInternalRoleProfile } from '../internal-agents/profile-resolver.js';
+import { registerLocalSupplyProbe } from '../local-ai/supply.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
+import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import type { AuthoredAgentConfig } from './manifest.js';
 import {
   type AgentSetupResolverDependencies,
   resolveAgentSetup as resolveAgentSetupRaw,
 } from './setup-resolver.js';
+
+const SUPPLIED_MODEL_PRESETS: ModelPresetsConfig = parseModelPresetsFromText(
+  readSuppliedModelPresetsTemplate(),
+  'data-templates/config/model-presets.jsonc'
+)!;
 
 function resolveAgentSetup(
   manifest: AuthoredAgentConfig,
@@ -1068,5 +1089,1008 @@ describe('explicit Codex Login setup metadata', () => {
         message: expect.stringContaining('"beta" is not allowed'),
       }),
     ]);
+  });
+
+  it('starts a real Worker configuration for a single custom model without limit.output or modalities.input and reports informational setup diagnostics', () => {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-worker-fields-'));
+    try {
+      mkdirSync(join(root, 'config', 'providers'), { recursive: true });
+      writeFileSync(
+        join(root, 'config', 'providers', 'custom-local.provider.jsonc'),
+        JSON.stringify({
+          schemaVersion: 1,
+          id: 'custom-local',
+          kind: 'custom',
+          displayName: 'Custom Local',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          models: ['uncatalogued/context-only'],
+          modelMetadata: {
+            'uncatalogued/context-only': {
+              limit: { context: 64_000 },
+            },
+          },
+        })
+      );
+      writeFileSync(
+        join(root, 'config', 'gateway.jsonc'),
+        JSON.stringify({
+          schemaVersion: 1,
+          enabled: true,
+          requiredFeatures: ['gateway.routing.v1'],
+          defaultLogicalModelId: 'custom-chat',
+          logicalModels: [
+            {
+              id: 'custom-chat',
+              displayName: 'Custom Chat',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                {
+                  id: 'primary',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/context-only',
+                },
+              ],
+            },
+          ],
+        })
+      );
+
+      // Save / load succeeds with informational notes (not warnings that block a Worker).
+      const snapshot = loadRuntimeConfig(root);
+      expect(snapshot.diagnostics.filter((entry) => entry.severity !== 'info')).toEqual([]);
+      const outputInfo = snapshot.diagnostics.find(
+        (entry) => entry.code === 'gateway.model_defaulted_output_limit'
+      );
+      expect(outputInfo).toMatchObject({ severity: 'info' });
+      expect(outputInfo?.message).toContain('16000');
+      expect(outputInfo?.message).toContain('DATA_ROOT/config/model-catalog.jsonc');
+      const inputInfo = snapshot.diagnostics.find(
+        (entry) => entry.code === 'gateway.model_defaulted_text_only_input'
+      );
+      expect(inputInfo).toMatchObject({ severity: 'info' });
+      expect(inputInfo?.message).toContain('text-only (["text"])');
+      expect(inputInfo?.message).toContain('DATA_ROOT/config/model-catalog.jsonc');
+
+      // Assistant uses the model with the same bounded contract.
+      const assistant = resolveInternalRoleProfile({
+        roleId: 'assistant',
+        gatewayConfig: snapshot.gatewayConfig,
+        providerRegistry: snapshot.providerRegistry,
+        profilesConfig: snapshot.internalRoleProfiles,
+      });
+      expect(assistant).not.toBeNull();
+      expect(assistant?.logicalModel.id).toBe('custom-chat');
+      expect(assistant?.logicalModel.modelParameters).toEqual({
+        contextWindow: 64_000,
+        maxOutputTokens: 16_000,
+        inputModalities: ['text'],
+        reasoning: false,
+      });
+
+      // Worker setup and AEP succeed for the single custom model without limit.output.
+      const workerResult = resolveAgentSetup(
+        agentConfig({
+          models: {
+            preferredLogicalModelId: 'custom-chat',
+            allowedLogicalModelIds: ['custom-chat'],
+          },
+          runtime: {
+            kind: 'pi',
+            adapter: 'pi',
+            version: '1.0.0',
+            image: {
+              kind: 'reference',
+              ref: 'ghcr.io/openkit/worker-pi:test',
+              pullPolicy: 'never',
+            },
+            binaries: [
+              { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
+              { id: 'node', path: '/usr/local/bin/node' },
+            ],
+          },
+        }),
+        {
+          gatewayConfig: snapshot.gatewayConfig,
+          providerRegistry: snapshot.providerRegistry,
+        }
+      );
+      expect(workerResult.diagnostics).toEqual([]);
+      expect(workerResult.setup).not.toBeNull();
+      const turnId = allocateEntityId('tu');
+      const now = '2026-12-27T05:00:00.000Z';
+      const aep = buildWorkerEnvironmentPackage({
+        snapshotId: 'snap_custom_unstated',
+        launchId: allocateEntityId('launch'),
+        requestId: 'req_custom_unstated',
+        turn: {
+          id: turnId,
+          owner: { kind: 'workspace', workspaceId: allocateEntityId('ws') },
+          threadId: allocateEntityId('th'),
+          status: 'running',
+          triggerActor: { kind: 'user', id: allocateEntityId('usr') },
+          items: [],
+          error: null,
+          configVersion: 1,
+          startedAt: now,
+          completedAt: null,
+          durationMs: null,
+        },
+        inputText: 'Run custom model without limit.output',
+        setup: workerResult.setup!,
+        supply: {
+          environment: {
+            imageDigest: `sha256:${'a'.repeat(64)}`,
+            defaultsDigest: `sha256:${'b'.repeat(64)}`,
+            values: {},
+          },
+          skills: { skills: [], files: [] },
+          teamServers: [],
+          secrets: {
+            credentials: { declarations: [] },
+            vault: { grants: [], references: [] },
+          },
+          secretFiles: [],
+          policy: {
+            rules: {
+              filesystem: { default: 'deny', enforcement: 'openshell', rules: [] },
+              network: { default: 'deny', enforcement: 'openshell', rules: [] },
+            },
+            intent: {
+              additionalFilesystemGrants: [],
+              additionalNetworkEndpoints: [],
+            },
+          },
+          observability: {
+            captureCoverage: { scope: 'server', value: 'off' },
+            audit: { required: true, formats: { preferred: 'ocsf-json' } },
+            evidence: { collectBackendLogs: true, collectSessionFiles: true },
+          },
+        },
+        imageDigest: `sha256:${'a'.repeat(64)}`,
+        workSlotRef: 'slot-1',
+        source: null,
+        context: {
+          id: `context_${turnId}`,
+          kind: 'generated',
+          access: 'read-only',
+          source: { kind: 'generated', pathRef: 'context/test' },
+          target: '/workspace/context',
+          materialization: {
+            strategy: 'filesystem',
+            slotId: 'context',
+            contentDigest: `sha256:${'c'.repeat(64)}`,
+          },
+        },
+        now,
+      });
+      const parsedAep = AgentEnvironmentPackageSchema.parse(aep);
+      expect(parsedAep.llm.routes[0]?.modelParameters).toEqual({
+        contextWindow: 64_000,
+        maxOutputTokens: 16_000,
+        inputModalities: ['text'],
+        reasoning: false,
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses Worker start when reachable members have no common input kind or lack text (naming members, kinds, and momentarily away state), while keeping Assistant usable and ignoring unreachable or settings-unavailable members', () => {
+    onTestFinished(() => registerLocalSupplyProbe(undefined));
+    const root = mkdtempSync(join(tmpdir(), 'openkit-worker-modalities-'));
+    try {
+      mkdirSync(join(root, 'config', 'providers'), { recursive: true });
+      writeFileSync(
+        join(root, 'config', 'providers', 'custom-local.provider.jsonc'),
+        JSON.stringify({
+          schemaVersion: 1,
+          id: 'custom-local',
+          kind: 'custom',
+          displayName: 'Custom Local',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          models: [
+            'uncatalogued/text-default',
+            'uncatalogued/text-image',
+            'uncatalogued/image-only',
+            'uncatalogued/audio-only',
+          ],
+          modelMetadata: {
+            'uncatalogued/text-default': {
+              limit: { context: 64_000, output: 8_000 },
+            },
+            'uncatalogued/text-image': {
+              limit: { context: 64_000, output: 8_000 },
+              modalities: { input: ['text', 'image'] },
+            },
+            'uncatalogued/image-only': {
+              limit: { context: 64_000, output: 8_000 },
+              modalities: { input: ['image'] },
+            },
+            'uncatalogued/audio-only': {
+              limit: { context: 64_000, output: 8_000 },
+              modalities: { input: ['audio'] },
+            },
+          },
+        })
+      );
+      writeFileSync(
+        join(root, 'config', 'providers', 'unkeyed-audio.provider.jsonc'),
+        JSON.stringify({
+          schemaVersion: 1,
+          id: 'unkeyed-audio',
+          kind: 'direct',
+          displayName: 'Unkeyed Audio',
+          baseUrl: 'https://audio.example/v1',
+          secretRef: 'vault://missing',
+          models: ['audio-only'],
+          modelMetadata: {
+            'audio-only': {
+              limit: { context: 64_000, output: 8_000 },
+              modalities: { input: ['audio'] },
+            },
+          },
+        })
+      );
+      writeFileSync(
+        join(root, 'config', 'providers', 'away-audio.provider.jsonc'),
+        JSON.stringify({
+          schemaVersion: 1,
+          id: 'away-audio',
+          kind: 'local',
+          displayName: 'Away Audio',
+          baseUrl: 'http://127.0.0.1:11435/v1',
+          models: ['local-audio'],
+          extensions: { openkit: { localBackend: { backendId: 'llama-cpp' } } },
+          modelMetadata: {
+            'local-audio': {
+              limit: { context: 64_000, output: 8_000 },
+              modalities: { input: ['audio'] },
+            },
+          },
+        })
+      );
+      writeFileSync(
+        join(root, 'config', 'gateway.jsonc'),
+        JSON.stringify({
+          schemaVersion: 1,
+          enabled: true,
+          requiredFeatures: ['gateway.routing.v1'],
+          defaultLogicalModelId: 'text-default',
+          logicalModels: [
+            {
+              id: 'text-default',
+              displayName: 'Text Default',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                {
+                  id: 'primary',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/text-default',
+                },
+              ],
+            },
+            {
+              id: 'image-only',
+              displayName: 'Image Only',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                {
+                  id: 'primary',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/image-only',
+                },
+              ],
+            },
+            {
+              id: 'disjoint-usable',
+              displayName: 'Disjoint Usable',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                {
+                  id: 'a',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/text-image',
+                },
+                {
+                  id: 'b',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/audio-only',
+                },
+              ],
+            },
+            {
+              id: 'disjoint-away',
+              displayName: 'Disjoint Away',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                {
+                  id: 'a',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/text-image',
+                },
+                {
+                  id: 'b',
+                  providerProfileId: 'away-audio',
+                  providerModel: 'local-audio',
+                },
+              ],
+            },
+            {
+              id: 'disjoint-unkeyed',
+              displayName: 'Disjoint Unkeyed',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                {
+                  id: 'a',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/text-image',
+                },
+                {
+                  id: 'b',
+                  providerProfileId: 'unkeyed-audio',
+                  providerModel: 'audio-only',
+                },
+              ],
+            },
+            {
+              id: 'manual-picks-text',
+              displayName: 'Manual Picks Text',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routing: { strategy: 'manual' },
+              routes: [
+                {
+                  id: 'a',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/text-image',
+                },
+                {
+                  id: 'b',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/audio-only',
+                },
+              ],
+            },
+            {
+              id: 'nested-disjoint',
+              displayName: 'Nested Disjoint',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                { id: 'ok', logicalModelId: 'text-default' },
+                { id: 'bad', logicalModelId: 'image-only' },
+              ],
+            },
+          ],
+        })
+      );
+
+      registerLocalSupplyProbe(() => ({
+        available: false,
+        reason: 'local_backend_unhealthy',
+        baseUrl: null,
+      }));
+      const snapshot = loadRuntimeConfig(root);
+      expect(snapshot.diagnostics.filter((entry) => entry.severity === 'error')).toEqual([]);
+      expect(snapshot.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: 'gateway.model_defaulted_text_only_input',
+          severity: 'info',
+          message: expect.stringContaining('text-only (["text"])'),
+        })
+      );
+      expect(snapshot.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: 'gateway.model_incompatible_worker_inputs',
+          severity: 'warning',
+          message: expect.stringContaining('image'),
+        })
+      );
+
+      // Text-default model admits Worker with text-only modalities.
+      const okWorker = resolveAgentSetup(
+        agentConfig({
+          models: {
+            preferredLogicalModelId: 'text-default',
+            allowedLogicalModelIds: ['text-default'],
+          },
+        }),
+        {
+          gatewayConfig: snapshot.gatewayConfig,
+          providerRegistry: snapshot.providerRegistry,
+        }
+      );
+      expect(okWorker.diagnostics).toEqual([]);
+      expect(okWorker.setup?.logicalModels.allowed[0]?.modelParameters).toEqual({
+        contextWindow: 64_000,
+        maxOutputTokens: 8_000,
+        inputModalities: ['text'],
+        reasoning: false,
+      });
+
+      // Single image-only model blocks Worker naming the member and its kind, while Assistant stays usable.
+      const refusedImage = resolveAgentSetup(
+        agentConfig({
+          models: {
+            preferredLogicalModelId: 'image-only',
+            allowedLogicalModelIds: ['image-only'],
+          },
+        }),
+        {
+          gatewayConfig: snapshot.gatewayConfig,
+          providerRegistry: snapshot.providerRegistry,
+        }
+      );
+      expect(refusedImage.setup).toBeNull();
+      expect(refusedImage.diagnostics).toEqual([
+        expect.objectContaining({
+          code: 'agent_setup.model_incompatible_inputs',
+          severity: 'error',
+          message:
+            'Model image-only cannot start a Worker because its reachable members do not accept text input: custom-local/uncatalogued/image-only (image).',
+        }),
+      ]);
+
+      // Disjoint usable members block Worker naming both members and their kinds, while Assistant stays usable.
+      const assistantDisjoint = resolveInternalRoleProfile({
+        roleId: 'assistant',
+        gatewayConfig: { ...snapshot.gatewayConfig, defaultLogicalModelId: 'disjoint-usable' },
+        providerRegistry: snapshot.providerRegistry,
+        profilesConfig: snapshot.internalRoleProfiles,
+      });
+      expect(assistantDisjoint?.logicalModel.id).toBe('disjoint-usable');
+      const refusedDisjoint = resolveAgentSetup(
+        agentConfig({
+          models: {
+            preferredLogicalModelId: 'disjoint-usable',
+            allowedLogicalModelIds: ['disjoint-usable'],
+          },
+        }),
+        {
+          gatewayConfig: snapshot.gatewayConfig,
+          providerRegistry: snapshot.providerRegistry,
+        }
+      );
+      expect(refusedDisjoint.setup).toBeNull();
+      expect(refusedDisjoint.diagnostics).toEqual([
+        expect.objectContaining({
+          code: 'agent_setup.model_incompatible_inputs',
+          severity: 'error',
+          message:
+            'Model disjoint-usable cannot start a Worker because its reachable members have no input kinds in common: custom-local/uncatalogued/text-image (text, image), custom-local/uncatalogued/audio-only (audio).',
+        }),
+      ]);
+
+      // Disjoint momentarily-away local member still blocks Worker naming it as momentarily away, while Assistant stays usable.
+      const assistantAway = resolveInternalRoleProfile({
+        roleId: 'assistant',
+        gatewayConfig: { ...snapshot.gatewayConfig, defaultLogicalModelId: 'disjoint-away' },
+        providerRegistry: snapshot.providerRegistry,
+        profilesConfig: snapshot.internalRoleProfiles,
+      });
+      expect(assistantAway?.logicalModel.id).toBe('disjoint-away');
+      const refusedAway = resolveAgentSetup(
+        agentConfig({
+          models: {
+            preferredLogicalModelId: 'disjoint-away',
+            allowedLogicalModelIds: ['disjoint-away'],
+          },
+        }),
+        {
+          gatewayConfig: snapshot.gatewayConfig,
+          providerRegistry: snapshot.providerRegistry,
+        }
+      );
+      expect(refusedAway.setup).toBeNull();
+      expect(refusedAway.diagnostics).toEqual([
+        expect.objectContaining({
+          code: 'agent_setup.model_incompatible_inputs',
+          severity: 'error',
+          message:
+            'Model disjoint-away cannot start a Worker because its reachable members have no input kinds in common: custom-local/uncatalogued/text-image (text, image), away-audio/local-audio (audio, momentarily away).',
+        }),
+      ]);
+
+      // Unkeyed audio backup, unselected manual audio backup, and disallowed nested image-only branch do NOT block Worker start.
+      const admittedUnkeyed = resolveAgentSetup(
+        agentConfig({
+          models: {
+            preferredLogicalModelId: 'disjoint-unkeyed',
+            allowedLogicalModelIds: ['disjoint-unkeyed'],
+          },
+        }),
+        {
+          gatewayConfig: snapshot.gatewayConfig,
+          providerRegistry: snapshot.providerRegistry,
+          providerCredentialConfigured: () => false,
+        }
+      );
+      expect(admittedUnkeyed.diagnostics).toEqual([]);
+      expect(
+        admittedUnkeyed.setup?.logicalModels.allowed[0]?.modelParameters?.inputModalities
+      ).toEqual(['text', 'image']);
+
+      const admittedManual = resolveAgentSetup(
+        agentConfig({
+          models: {
+            preferredLogicalModelId: 'manual-picks-text',
+            allowedLogicalModelIds: ['manual-picks-text'],
+          },
+        }),
+        {
+          gatewayConfig: snapshot.gatewayConfig,
+          providerRegistry: snapshot.providerRegistry,
+        }
+      );
+      expect(admittedManual.diagnostics).toEqual([]);
+      expect(
+        admittedManual.setup?.logicalModels.allowed[0]?.modelParameters?.inputModalities
+      ).toEqual(['text', 'image']);
+
+      const admittedDisallowedNested = resolveAgentSetup(
+        agentConfig({
+          models: {
+            preferredLogicalModelId: 'nested-disjoint',
+            allowedLogicalModelIds: ['nested-disjoint', 'text-default'],
+          },
+        }),
+        {
+          gatewayConfig: snapshot.gatewayConfig,
+          providerRegistry: snapshot.providerRegistry,
+        }
+      );
+      expect(admittedDisallowedNested.diagnostics).toEqual([]);
+      expect(
+        admittedDisallowedNested.setup?.logicalModels.allowed.find(
+          (entry) => entry.id === 'nested-disjoint'
+        )?.modelParameters?.inputModalities
+      ).toEqual(['text']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('admits Worker setup for multi-route, nested, and manual models with unstated limit.output using one bounded default rule', () => {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-worker-multi-routes-'));
+    try {
+      mkdirSync(join(root, 'config', 'providers'), { recursive: true });
+      writeFileSync(
+        join(root, 'config', 'providers', 'custom-local.provider.jsonc'),
+        JSON.stringify({
+          schemaVersion: 1,
+          id: 'custom-local',
+          kind: 'custom',
+          displayName: 'Custom Local',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          models: [
+            'uncatalogued/missing-a',
+            'uncatalogued/missing-b',
+            'uncatalogued/known-8k',
+            'uncatalogued/known-4k',
+          ],
+          modelMetadata: {
+            'uncatalogued/missing-a': { limit: { context: 64_000 } },
+            'uncatalogued/missing-b': { limit: { context: 64_000 } },
+            'uncatalogued/known-8k': { limit: { context: 64_000, output: 8_000 } },
+            'uncatalogued/known-4k': { limit: { context: 64_000, output: 4_000 } },
+          },
+        })
+      );
+      writeFileSync(
+        join(root, 'config', 'gateway.jsonc'),
+        JSON.stringify({
+          schemaVersion: 1,
+          enabled: true,
+          requiredFeatures: ['gateway.routing.v1'],
+          defaultLogicalModelId: 'two-missing',
+          logicalModels: [
+            {
+              id: 'two-missing',
+              displayName: 'Two Missing',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                {
+                  id: 'a',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/missing-a',
+                },
+                {
+                  id: 'b',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/missing-b',
+                },
+              ],
+            },
+            {
+              id: 'mixed-output',
+              displayName: 'Mixed Output',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                {
+                  id: 'a',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/known-8k',
+                },
+                {
+                  id: 'b',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/missing-b',
+                },
+              ],
+            },
+            {
+              id: 'complete-pair',
+              displayName: 'Complete Pair',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                {
+                  id: 'a',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/known-8k',
+                },
+                {
+                  id: 'b',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/known-4k',
+                },
+              ],
+            },
+            {
+              id: 'manual-default-first',
+              displayName: 'Manual Default First',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routing: { strategy: 'manual' },
+              routes: [
+                {
+                  id: 'a',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/known-8k',
+                },
+                {
+                  id: 'b',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/known-4k',
+                },
+              ],
+            },
+            {
+              id: 'manual-pick-second',
+              displayName: 'Manual Pick Second',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routing: { strategy: 'manual', pick: 'b' },
+              routes: [
+                {
+                  id: 'a',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/known-8k',
+                },
+                {
+                  id: 'b',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/known-4k',
+                },
+              ],
+            },
+          ],
+        })
+      );
+
+      const snapshot = loadRuntimeConfig(root);
+      const checkWorker = (modelId: string) =>
+        resolveAgentSetup(
+          agentConfig({
+            models: {
+              preferredLogicalModelId: modelId,
+              allowedLogicalModelIds: [modelId],
+            },
+          }),
+          {
+            gatewayConfig: snapshot.gatewayConfig,
+            providerRegistry: snapshot.providerRegistry,
+          }
+        );
+
+      for (const [modelId, expectedOutput] of [
+        ['two-missing', 16_000],
+        ['mixed-output', 8_000],
+        ['complete-pair', 4_000],
+        ['manual-default-first', 8_000],
+        ['manual-pick-second', 4_000],
+      ] as const) {
+        const admitted = checkWorker(modelId);
+        expect(admitted.diagnostics, `${modelId} should admit Worker`).toEqual([]);
+        expect(admitted.setup?.logicalModels.allowed[0]?.modelParameters).toEqual({
+          contextWindow: 64_000,
+          maxOutputTokens: expectedOutput,
+          inputModalities: ['text'],
+          reasoning: false,
+        });
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('returns non-blocking informational model default diagnostics from real provider and gateway file writes', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-worker-save-warnings-'));
+    try {
+      mkdirSync(join(root, 'config', 'providers'), { recursive: true });
+      const manager = createRuntimeConfigManager({ dataRoot: root });
+      const fileService = new RuntimeConfigFileService({
+        dataRoot: root,
+        runtimeConfigManager: manager,
+        readRuntimeConfigStatus: () => manager.status(),
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+        userId: 'usr_00000000-0000-7000-8000-000000000001',
+        workspaceIds: [],
+      });
+
+      const providerContent = JSON.stringify(
+        {
+          schemaVersion: 1,
+          id: 'custom-local',
+          kind: 'custom',
+          displayName: 'Custom Local',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          models: ['uncatalogued/context-only'],
+          modelMetadata: {
+            'uncatalogued/context-only': {
+              limit: { context: 64_000 },
+            },
+          },
+        },
+        null,
+        2
+      );
+      await fileService.createFile({
+        id: 'providers/custom-local.provider.jsonc',
+        kind: 'provider',
+        content: providerContent,
+      });
+
+      const gatewayContent = JSON.stringify(
+        {
+          schemaVersion: 1,
+          enabled: true,
+          requiredFeatures: ['gateway.routing.v1'],
+          defaultLogicalModelId: 'custom-chat',
+          logicalModels: [
+            {
+              id: 'custom-chat',
+              displayName: 'Custom Chat',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                {
+                  id: 'primary',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/context-only',
+                },
+              ],
+            },
+          ],
+        },
+        null,
+        2
+      );
+      const gatewayCreated = await fileService.createFile({
+        id: 'gateway.jsonc',
+        kind: 'gateway',
+        content: gatewayContent,
+      });
+      expect(gatewayCreated.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: 'gateway.model_defaulted_output_limit',
+          severity: 'info',
+          message: expect.stringContaining('16000'),
+        })
+      );
+      expect(gatewayCreated.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: 'gateway.model_defaulted_text_only_input',
+          severity: 'info',
+          message: expect.stringContaining('text-only (["text"])'),
+        })
+      );
+
+      // Updating the provider file while gateway.jsonc references it also returns updated info diagnostics.
+      const providerRead = await fileService.readFileAsync('providers/custom-local.provider.jsonc');
+      const providerUpdated = await fileService.updateFile({
+        id: 'providers/custom-local.provider.jsonc',
+        kind: 'provider',
+        expectedRevision: providerRead.file.revision!,
+        content: providerContent.replace('64000', '96000'),
+      });
+      expect(providerUpdated.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: 'gateway.model_defaulted_output_limit',
+          severity: 'info',
+          message: expect.stringContaining('24000'),
+        })
+      );
+    } finally {
+      await shutdownFileWorker();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('caps Worker setup output at the unstated default in both orders alongside a larger explicit sibling and keeps transient shipped subscription bounds', () => {
+    const providers = new ProviderRegistry([
+      {
+        id: 'custom-256k',
+        displayName: 'Custom 256k',
+        kind: 'custom',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        models: ['unstated-256k', 'explicit-48k'],
+        modelMetadata: {
+          'unstated-256k': { limit: { context: 256_000 }, modalities: { input: ['text'] } },
+          'explicit-48k': {
+            limit: { context: 256_000, output: 48_000 },
+            modalities: { input: ['text'] },
+          },
+        },
+      },
+      {
+        id: 'openai-official',
+        displayName: 'OpenAI Official',
+        kind: 'direct',
+        vendor: 'openai',
+        baseUrl: 'https://api.openai.com/v1',
+        secretRef: 'vault_openai',
+        models: ['gpt-6.2-sol'],
+        modelMetadata: {
+          'gpt-6.2-sol': {
+            limit: { context: 128_000, output: 4_096 },
+            modalities: { input: ['text', 'image'], output: ['text'] },
+          },
+        },
+      },
+      {
+        id: 'codex-official',
+        displayName: 'Codex Official',
+        kind: 'oauth',
+        vendor: 'openai-codex',
+        models: ['gpt-6.2-sol'],
+        extensions: { openkit: { subscriptionAccount: { accountSlotId: 'slot-1' } } },
+        modelMetadata: {
+          'gpt-6.2-sol': {
+            limit: { context: 64_000, output: 2_048 },
+            modalities: { input: ['text'], output: ['text'] },
+          },
+        },
+      },
+    ]);
+
+    const gateway: GatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      requiredFeatures: ['gateway.routing.v1'],
+      defaultLogicalModelId: 'order-u-e',
+      logicalModels: [
+        {
+          id: 'order-u-e',
+          displayName: 'Unstated First',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            { id: 'u', providerProfileId: 'custom-256k', providerModel: 'unstated-256k' },
+            { id: 'e', providerProfileId: 'custom-256k', providerModel: 'explicit-48k' },
+          ],
+        },
+        {
+          id: 'order-e-u',
+          displayName: 'Explicit First',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            { id: 'e', providerProfileId: 'custom-256k', providerModel: 'explicit-48k' },
+            { id: 'u', providerProfileId: 'custom-256k', providerModel: 'unstated-256k' },
+          ],
+        },
+        {
+          id: 'manual-u',
+          displayName: 'Manual Unstated',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routing: { strategy: 'manual', pick: 'u' },
+          routes: [
+            { id: 'e', providerProfileId: 'custom-256k', providerModel: 'explicit-48k' },
+            { id: 'u', providerProfileId: 'custom-256k', providerModel: 'unstated-256k' },
+          ],
+        },
+        {
+          id: 'manual-e',
+          displayName: 'Manual Explicit',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routing: { strategy: 'manual', pick: 'e' },
+          routes: [
+            { id: 'u', providerProfileId: 'custom-256k', providerModel: 'unstated-256k' },
+            { id: 'e', providerProfileId: 'custom-256k', providerModel: 'explicit-48k' },
+          ],
+        },
+        {
+          id: 'core',
+          displayName: 'Core',
+          contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
+          routes: 'preset',
+        },
+      ],
+    };
+
+    for (const [modelId, expectedOutput] of [
+      ['order-u-e', 32_000],
+      ['order-e-u', 32_000],
+      ['manual-u', 32_000],
+      ['manual-e', 48_000],
+    ] as const) {
+      const result = resolveAgentSetup(
+        agentConfig({
+          models: { preferredLogicalModelId: modelId, allowedLogicalModelIds: [modelId] },
+        }),
+        { gatewayConfig: gateway, providerRegistry: providers }
+      );
+      expect(result.diagnostics, modelId).toEqual([]);
+      expect(result.setup?.logicalModels.allowed[0]?.modelParameters).toEqual({
+        contextWindow: 256_000,
+        maxOutputTokens: expectedOutput,
+        inputModalities: ['text'],
+        reasoning: false,
+      });
+    }
+
+    const coreAgent = agentConfig({
+      models: { preferredLogicalModelId: 'core', allowedLogicalModelIds: ['core'] },
+    });
+    const transientCore = resolveAgentSetup(coreAgent, {
+      gatewayConfig: gateway,
+      providerRegistry: providers,
+      modelPresets: SUPPLIED_MODEL_PRESETS,
+      subscriptionAccounts: { gatewayUnavailableReason: () => 'subscription_vault_unavailable' },
+      providerCredentialConfigured: () => true,
+    });
+    expect(transientCore.diagnostics).toEqual([]);
+    expect(transientCore.setup?.logicalModels.allowed[0]?.modelParameters).toEqual({
+      contextWindow: 64_000,
+      maxOutputTokens: 2_048,
+      inputModalities: ['text'],
+      reasoning: true,
+    });
+
+    const recoveredCore = resolveAgentSetup(coreAgent, {
+      gatewayConfig: gateway,
+      providerRegistry: providers,
+      modelPresets: SUPPLIED_MODEL_PRESETS,
+      subscriptionAccounts: { gatewayUnavailableReason: () => null },
+      providerCredentialConfigured: () => true,
+    });
+    expect(recoveredCore.diagnostics).toEqual([]);
+    expect(recoveredCore.setup?.logicalModels.allowed[0]?.modelParameters).toEqual(
+      transientCore.setup?.logicalModels.allowed[0]?.modelParameters
+    );
+
+    const loggedOutCore = resolveAgentSetup(coreAgent, {
+      gatewayConfig: gateway,
+      providerRegistry: providers,
+      modelPresets: SUPPLIED_MODEL_PRESETS,
+      subscriptionAccounts: { gatewayUnavailableReason: () => 'subscription_account_logged_out' },
+      providerCredentialConfigured: () => true,
+    });
+    expect(loggedOutCore.diagnostics).toEqual([]);
+    expect(loggedOutCore.setup?.logicalModels.allowed[0]?.modelParameters).toEqual({
+      contextWindow: 128_000,
+      maxOutputTokens: 4_096,
+      inputModalities: ['text', 'image'],
+      reasoning: true,
+    });
+
+    const onlyCodexProviders = new ProviderRegistry([providers.get('codex-official')!]);
+    const blockedCore = resolveAgentSetup(coreAgent, {
+      gatewayConfig: gateway,
+      providerRegistry: onlyCodexProviders,
+      modelPresets: SUPPLIED_MODEL_PRESETS,
+      subscriptionAccounts: { gatewayUnavailableReason: () => 'subscription_vault_unavailable' },
+      providerCredentialConfigured: () => true,
+    });
+    expect(blockedCore.setup).toBeNull();
+    expect(blockedCore.diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: 'agent_setup.logical_model_not_allowed',
+        message: expect.stringContaining('Model "core" has no usable provider now.'),
+      })
+    );
   });
 });

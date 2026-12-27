@@ -8,10 +8,10 @@ import {
   VaultChangeUnknownError,
 } from '../vault/vault-backend.js';
 import { claimVaultValue, VaultClaimError } from '../vault/vault-claim.js';
-import { revokeVaultReference } from '../vault/vault-references.js';
 import {
+  checkProviderKeyForRemoval,
   checkServerProviderVaultEligibilityOffMain,
-  getVaultReferenceOffMain,
+  revokeVaultReferenceOffMain,
 } from '../vault/vault-storage.js';
 import type { ProviderCredentialConfigured, ProviderCredentialResolver } from './registry.js';
 
@@ -250,19 +250,6 @@ export function readVaultReferenceId(secretRef: string): string | null {
   return isEntityId('vault', referenceId) ? referenceId : null;
 }
 
-/** Whether Core knows this reference as a server key in this backend. A removal can be repeated. */
-async function isServerProviderKey(
-  { dataRoot }: VaultDataRootOwner,
-  referenceId: string
-): Promise<boolean> {
-  const reference = await getVaultReferenceOffMain(dataRoot, { ownerScope: 'server' }, referenceId);
-  return (
-    reference?.ownerScope === 'server' &&
-    reference.status !== 'unbound' &&
-    reference.secretKind === 'provider-api-key'
-  );
-}
-
 /**
  * Revokes one exact server key reference before its Provider profile is removed.
  * Core withdraws the reference first. Its material is erased afterwards.
@@ -284,10 +271,13 @@ export async function revokeVaultProviderCredential(
     );
   const backend = input.vaultBackend();
   try {
-    if (!(await isServerProviderKey(input.coreDb, referenceId))) {
-      throw new Error('Vault storage requires inspection.');
-    }
-    await revokeVaultReference(input.coreDb, { referenceId, actor });
+    const { dataRoot } = input.coreDb;
+    if ((await checkProviderKeyForRemoval(dataRoot, referenceId)) === 'absent') return;
+    await revokeVaultReferenceOffMain(dataRoot, {
+      referenceId,
+      actor,
+      owner: { ownerScope: 'server' },
+    });
   } catch (cause) {
     if (isUnknownVaultEnd(cause)) throw new VaultChangeUnknownError({ cause });
     throw new VaultBackendError(

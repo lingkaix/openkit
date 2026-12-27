@@ -1263,8 +1263,8 @@ export class KnowledgeNotebook {
         revision,
         new TextDecoder('utf-8', { fatal: true }).decode(commit)
       );
-    } catch {
-      throw new NotebookError('recovery_required');
+    } catch (cause) {
+      throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
     }
     const blobs: string[] = [];
     for (let index = 0; index < bodies.length; index++) {
@@ -1871,9 +1871,9 @@ export class KnowledgeNotebook {
           signal
         );
         commitByPath = new Map(Object.entries(commits));
-      } catch {
+      } catch (cause) {
         signal?.throwIfAborted();
-        throw new NotebookError('recovery_required');
+        throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
       }
     } else {
       commitByPath = await findIntroducingCommitsStreaming({
@@ -1930,8 +1930,8 @@ export class KnowledgeNotebook {
         let text: string;
         try {
           text = decoder.decode(body);
-        } catch {
-          throw new NotebookError('recovery_required');
+        } catch (cause) {
+          throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
         }
         recordsByCommit.set(id, this.decodeCommit(id, text));
         if (index % 16 === 15) {

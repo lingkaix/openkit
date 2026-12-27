@@ -675,7 +675,11 @@ export class PiAiGatewayClient {
     this.assertExplicitCredential(provider);
     assertChatRequestAdmission(request, false);
 
-    const { knownCost, model } = this.resolveModel(provider, request.model, models);
+    const { knownCost, model, outputLimitUnstated } = this.resolveModel(
+      provider,
+      request.model,
+      models
+    );
     const context = this.toContext(request, model);
     const declaredTools = new Set(context.tools?.map((tool) => tool.name));
     let observedFailure: Error | undefined;
@@ -685,7 +689,7 @@ export class PiAiGatewayClient {
           models,
           model,
           context,
-          this.toStreamOptions(provider, request, transport, model),
+          this.toStreamOptions(provider, request, transport, model, outputLimitUnstated),
           transport,
           async (message, failure) => {
             observedFailure = failure;
@@ -724,7 +728,11 @@ export class PiAiGatewayClient {
     this.assertExplicitCredential(provider);
     assertChatRequestAdmission(request, true);
 
-    const { knownCost, model } = this.resolveModel(provider, request.model, models);
+    const { knownCost, model, outputLimitUnstated } = this.resolveModel(
+      provider,
+      request.model,
+      models
+    );
     const localAbortController = new AbortController();
     const signal = transport.signal
       ? AbortSignal.any([transport.signal, localAbortController.signal])
@@ -732,7 +740,7 @@ export class PiAiGatewayClient {
     const inference = prepareSubscriptionInference(
       models,
       model,
-      this.toStreamOptions(provider, request, { ...transport, signal }, model),
+      this.toStreamOptions(provider, request, { ...transport, signal }, model, outputLimitUnstated),
       signal,
       transport.deadline,
       transport.onProviderHandoff,
@@ -777,7 +785,11 @@ export class PiAiGatewayClient {
     models: Models = this.models
   ): Promise<OpenAICompatibleResponsesResponse> {
     assertResponsesRequestAdmission(request, false);
-    const { knownCost, model } = this.resolveModel(provider, request.model, models);
+    const { knownCost, model, outputLimitUnstated } = this.resolveModel(
+      provider,
+      request.model,
+      models
+    );
     const native = isResponsesApi(model.api) && provider.gatewayCapabilities.responses === 'native';
     const { additionalTools, bridgedFunctionTools, bridgeNames, nativeInput } =
       admitPiResponsesNativeRequest(
@@ -825,7 +837,8 @@ export class PiAiGatewayClient {
             additionalTools,
             native,
             envelope,
-            bridgeNames
+            bridgeNames,
+            outputLimitUnstated
           ),
           transport,
           async (message, failure) => {
@@ -884,7 +897,11 @@ export class PiAiGatewayClient {
     models: Models = this.models
   ): Promise<ReadableStream<Uint8Array>> {
     assertResponsesRequestAdmission(request, true);
-    const { knownCost, model } = this.resolveModel(provider, request.model, models);
+    const { knownCost, model, outputLimitUnstated } = this.resolveModel(
+      provider,
+      request.model,
+      models
+    );
     const native = isResponsesApi(model.api) && provider.gatewayCapabilities.responses === 'native';
     const { additionalTools, bridgedFunctionTools, bridgeNames, nativeInput } =
       admitPiResponsesNativeRequest(request, true, !native, native && provider.adapterId === 'xai');
@@ -917,7 +934,8 @@ export class PiAiGatewayClient {
         additionalTools,
         native,
         envelope,
-        bridgeNames
+        bridgeNames,
+        outputLimitUnstated
       ),
       signal,
       transport.deadline,
@@ -1278,6 +1296,7 @@ export class PiAiGatewayClient {
     };
     return {
       knownCost: merged.complete,
+      outputLimitUnstated: typeof output !== 'number',
       model: {
         ...base,
         cost,
@@ -1304,11 +1323,17 @@ export class PiAiGatewayClient {
     provider: ResolvedLLMProviderConfig,
     request: OpenAICompatibleChatCompletionRequest,
     transport: LLMGatewayTransportContext,
-    model: Model<string>
+    model: Model<string>,
+    outputLimitUnstated = false
   ): StreamOptions & Record<string, unknown> {
     const options: StreamOptions & Record<string, unknown> = { env: {} };
     const cacheRetention = this.cacheRetention(request.prompt_cache_retention);
-    const maxTokens = this.maxTokens(request) ?? contractOutputLimit(model, transport);
+    const maxTokens = contractOutputLimit(
+      model,
+      transport,
+      this.maxTokens(request),
+      outputLimitUnstated
+    );
     const metadata = readRecord(request.metadata);
     const temperature = readNumber(request.temperature);
 
@@ -1399,19 +1424,26 @@ export class PiAiGatewayClient {
     additionalTools: ResponsesAdditionalTools | undefined,
     native: boolean,
     envelope: ResponsesNativeEnvelope,
-    bridgeNames?: ResponsesBridgeNames
+    bridgeNames?: ResponsesBridgeNames,
+    outputLimitUnstated = false
   ): StreamOptions & Record<string, unknown> {
     const options: StreamOptions & Record<string, unknown> = { env: {} };
     if (transport.singleAttempt) options.maxRetries = 0;
     const cacheRetention = this.cacheRetention(request.prompt_cache_retention);
     const reasoning = readRecord(request.reasoning);
     const text = readRecord(request.text);
-    const maxTokens =
-      request.max_output_tokens === undefined
-        ? contractOutputLimit(selectedModel, transport)
-        : request.max_output_tokens;
-    if (maxTokens !== undefined && (!Number.isInteger(maxTokens) || (maxTokens as number) <= 0))
+    const requestedMaxTokens = request.max_output_tokens;
+    if (
+      requestedMaxTokens !== undefined &&
+      (!Number.isInteger(requestedMaxTokens) || (requestedMaxTokens as number) <= 0)
+    )
       throw new GatewayUnsupportedFeatureError('pi-ai max_output_tokens');
+    const maxTokens = contractOutputLimit(
+      selectedModel,
+      transport,
+      requestedMaxTokens as number | undefined,
+      outputLimitUnstated
+    );
     if (
       request.parallel_tool_calls !== undefined &&
       typeof request.parallel_tool_calls !== 'boolean'
@@ -5003,12 +5035,25 @@ function chatStreamEvent(input: {
   })}\n\n`;
 }
 
-/** The contract's output limit, when the selected model could otherwise write more than it. */
+/**
+ * Bounds a Worker request's output tokens to the logical model's contract limit:
+ * explicit caller limits are capped without raising smaller values, and omitted limits
+ * use the contract when the selected model omits `limit.output` or declares a larger one.
+ */
 function contractOutputLimit(
   model: Model<string>,
-  { contractOutputTokens }: LLMGatewayTransportContext
+  { contractOutputTokens }: LLMGatewayTransportContext,
+  requestedMaxTokens?: number,
+  outputLimitUnstated = false
 ): number | undefined {
-  return contractOutputTokens !== undefined && contractOutputTokens < model.maxTokens
+  if (requestedMaxTokens !== undefined) {
+    return contractOutputTokens !== undefined
+      ? Math.min(requestedMaxTokens, contractOutputTokens)
+      : requestedMaxTokens;
+  }
+  return contractOutputTokens !== undefined &&
+    (contractOutputTokens < model.maxTokens ||
+      (outputLimitUnstated && contractOutputTokens <= model.maxTokens))
     ? contractOutputTokens
     : undefined;
 }
@@ -5061,10 +5106,11 @@ function metadataProfile(provider: ResolvedLLMProviderConfig): ProviderProfile {
   };
 }
 
-/** Request-local adapter model plus whether four USD rates are known facts. */
+/** Request-local adapter model plus known-cost and unstated-output-limit facts. */
 interface ResolvedAdapterModel {
   readonly model: Model<string>;
   readonly knownCost: boolean;
+  readonly outputLimitUnstated: boolean;
 }
 
 /**

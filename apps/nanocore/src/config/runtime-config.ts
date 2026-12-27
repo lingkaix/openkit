@@ -53,6 +53,9 @@ import {
 import { carryWorkerImageNotices } from '../diagnostics/setup.js';
 import {
   assertConfiguredModelsHaveKnownContext,
+  defaultUnstatedOutputLimit,
+  hasKnownContext,
+  resolveEffectiveModelMetadata,
   resolveLogicalModelCatalog,
 } from '../llm/logical-models.js';
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
@@ -436,12 +439,37 @@ export function loadRuntimeConfigFromTree(
   tree: ConfigFileTreeSnapshot,
   options: LoadRuntimeConfigOptions = {}
 ): RuntimeConfigSnapshot {
+  const initializedDeployment = tree.layoutMarkerPresent ?? false;
   const serverPath = tree.server?.path ?? join(dataRoot, 'config', 'server.jsonc');
+  if (initializedDeployment && tree.server === null) {
+    throw new BootConfigError(
+      'missing_server_config',
+      'Missing required configuration file DATA_ROOT/config/server.jsonc. Restore DATA_ROOT/config/server.jsonc before starting NanoCore.'
+    );
+  }
   const configLoadResult = parseOpenKitConfigWithDiagnosticsFromText(
     tree.server?.content ?? null,
     serverPath
   );
   const authoredDiagnostics: RuntimeConfigDiagnostic[] = [];
+  if (initializedDeployment && tree.modelCatalog === null) {
+    authoredDiagnostics.push({
+      code: 'config.model_catalog_missing',
+      message:
+        'Configuration file DATA_ROOT/config/model-catalog.jsonc is absent. Deployment model catalog extensions are empty until DATA_ROOT/config/model-catalog.jsonc is created or restored.',
+      severity: 'warning',
+      source: 'DATA_ROOT/config/model-catalog.jsonc',
+    });
+  }
+  if (initializedDeployment && tree.internalRoleProfiles === null) {
+    authoredDiagnostics.push({
+      code: 'config.internal_role_profiles_missing',
+      message:
+        'Configuration file DATA_ROOT/config/internal-role-profiles.jsonc is absent. Internal role profiles are empty until DATA_ROOT/config/internal-role-profiles.jsonc is created or restored.',
+      severity: 'warning',
+      source: 'DATA_ROOT/config/internal-role-profiles.jsonc',
+    });
+  }
   const reportUnknownKey = (key: UnknownConfigKey, path: string): void => {
     authoredDiagnostics.push({
       code: 'authored_config.unknown_key',
@@ -493,6 +521,15 @@ export function loadRuntimeConfigFromTree(
   };
   const agentLoadResult = parseAgentManifestsFromEntries(tree.agents);
   const gatewayDiagnostics: RuntimeConfigDiagnostic[] = [];
+  if (initializedDeployment && tree.gateway === null) {
+    gatewayDiagnostics.push({
+      code: 'config.gateway_missing',
+      message:
+        'Configuration file DATA_ROOT/config/gateway.jsonc is absent. Gateway logical models are empty until DATA_ROOT/config/gateway.jsonc is created or restored.',
+      severity: 'warning',
+      source: 'DATA_ROOT/config/gateway.jsonc',
+    });
+  }
   const gatewayConfig = parseServerScopedConfigText(
     tree.gateway,
     GatewayConfigSchema,
@@ -549,8 +586,7 @@ export function loadRuntimeConfigFromTree(
     ...gatewayCompositionDiagnostics(
       gatewayConfig,
       providerLoadResult.providerRegistry,
-      modelPresets,
-      options
+      modelPresets
     ),
   ];
   const snapshot = createRuntimeConfigSnapshot({
@@ -621,20 +657,25 @@ const gatewayCompositionCodes = {
   invalidLogicalModel: 'gateway.invalid_logical_model',
   missingModelPresets: 'gateway.model_preset_missing',
   delegatedRefreshBlocked: 'credential_delegation_blocked',
+  modelDefaultedOutputLimit: 'gateway.model_defaulted_output_limit',
+  modelDefaultedTextOnlyInput: 'gateway.model_defaulted_text_only_input',
+  modelIncompatibleWorkerInputs: 'gateway.model_incompatible_worker_inputs',
 };
 const effectiveGatewayDiagnosticCodes = new Set([
   gatewayCompositionCodes.speechAsChat,
   gatewayCompositionCodes.invalidLogicalModel,
   gatewayCompositionCodes.missingModelPresets,
   gatewayCompositionCodes.delegatedRefreshBlocked,
+  gatewayCompositionCodes.modelDefaultedOutputLimit,
+  gatewayCompositionCodes.modelDefaultedTextOnlyInput,
+  gatewayCompositionCodes.modelIncompatibleWorkerInputs,
 ]);
 
 /** Checks the exact Gateway and Provider combination without contacting an upstream. */
 function gatewayCompositionDiagnostics(
   gatewayConfig: GatewayConfig,
   providerRegistry: ProviderRegistry,
-  modelPresets: ModelPresetsConfig | null,
-  options: LoadRuntimeConfigOptions
+  modelPresets: ModelPresetsConfig | null
 ): RuntimeConfigDiagnostic[] {
   const gatewayDiagnostics: RuntimeConfigDiagnostic[] = [];
   if (modelPresets === null) {
@@ -650,6 +691,7 @@ function gatewayCompositionDiagnostics(
       });
     }
   }
+  const inspectedModels = new Set<string>();
   for (const model of gatewayConfig.logicalModels) {
     if (!Array.isArray(model.routes)) continue;
     for (const route of model.routes) {
@@ -660,6 +702,41 @@ function gatewayCompositionDiagnostics(
           code: gatewayCompositionCodes.speechAsChat,
           message: `Logical model ${model.id} names speech model ${route.providerModel}.`,
           severity: 'error',
+          source: 'DATA_ROOT/config/gateway.jsonc',
+        });
+        continue;
+      }
+      if (!profile || !profile.models.includes(route.providerModel)) continue;
+      const key = `${route.providerProfileId}\0${route.providerModel}`;
+      if (inspectedModels.has(key)) continue;
+      inspectedModels.add(key);
+      const effective = resolveEffectiveModelMetadata(profile, route.providerModel);
+      if (hasKnownContext(effective) && effective.limit?.output === undefined) {
+        const outputLimit = defaultUnstatedOutputLimit(
+          effective.limit!.context!,
+          model.contextManagement[0]?.compactThreshold ?? 0
+        );
+        gatewayDiagnostics.push({
+          code: gatewayCompositionCodes.modelDefaultedOutputLimit,
+          message: `Model ${route.providerProfileId}/${route.providerModel} does not state limit.output; OpenKit caps replies at ${outputLimit} tokens. Set limit.output in DATA_ROOT/config/model-catalog.jsonc or the provider's modelMetadata to use the model's real limit.`,
+          severity: 'info',
+          source: 'DATA_ROOT/config/gateway.jsonc',
+        });
+      }
+      const declaredInput = effective.modalities?.input;
+      if (declaredInput === undefined) {
+        gatewayDiagnostics.push({
+          code: gatewayCompositionCodes.modelDefaultedTextOnlyInput,
+          message: `Model ${route.providerProfileId}/${route.providerModel} does not state modalities.input; OpenKit treats it as text-only (["text"]). Set modalities.input in DATA_ROOT/config/model-catalog.jsonc or the provider's modelMetadata if the model accepts other input kinds.`,
+          severity: 'info',
+          source: 'DATA_ROOT/config/gateway.jsonc',
+        });
+      } else if (!declaredInput.includes('text')) {
+        const kinds = declaredInput.length > 0 ? declaredInput.join(', ') : 'none';
+        gatewayDiagnostics.push({
+          code: gatewayCompositionCodes.modelIncompatibleWorkerInputs,
+          message: `Model ${route.providerProfileId}/${route.providerModel} declares modalities.input (${kinds}) without "text"; the Assistant can use it, but a Worker cannot start with it.`,
+          severity: 'warning',
           source: 'DATA_ROOT/config/gateway.jsonc',
         });
       }
@@ -687,13 +764,7 @@ function gatewayCompositionDiagnostics(
   }
   try {
     // Structural/contract admission runs on load and reload; missing supply stays silent here.
-    resolveLogicalModelCatalog(
-      gatewayConfig,
-      providerRegistry,
-      options.subscriptionAccounts,
-      options.providerCredentialConfigured,
-      modelPresets
-    );
+    resolveLogicalModelCatalog(gatewayConfig, providerRegistry, undefined, undefined, modelPresets);
   } catch (error) {
     gatewayDiagnostics.push({
       code: gatewayCompositionCodes.invalidLogicalModel,
@@ -807,7 +878,7 @@ export function createRuntimeConfigManager(
       return { snapshot: candidate, plan };
     }
 
-    const snapshot = applySafeRuntimeConfigReload(previous, candidate, plan, options);
+    const snapshot = applySafeRuntimeConfigReload(previous, candidate, plan);
     validateServiceChanges(previous.openKitConfig, snapshot.openKitConfig);
     const diagnostics = runtimeConfigPlanDiagnostics(snapshot);
     return {
@@ -1484,14 +1555,12 @@ function assertCatalogContextRemovalIsValid(
  * @param previous Active runtime config snapshot.
  * @param next Candidate runtime config snapshot loaded from disk.
  * @param plan Semantic reload plan computed for the candidate.
- * @param options Active supply predicates for post-hold validation.
  * @returns Snapshot that exposes only changes safe for the running process.
  */
 function applySafeRuntimeConfigReload(
   previous: RuntimeConfigSnapshot,
   next: RuntimeConfigSnapshot,
-  plan: RuntimeConfigReloadPlan,
-  options: LoadRuntimeConfigOptions
+  plan: RuntimeConfigReloadPlan
 ): RuntimeConfigSnapshot {
   const openKitConfig = cloneJsonValue(next.openKitConfig);
   const restartPaths = new Set(plan.requiresRestart.map((change) => change.path));
@@ -1507,12 +1576,7 @@ function applySafeRuntimeConfigReload(
     );
     diagnostics = [
       ...diagnostics.filter((entry) => !effectiveGatewayDiagnosticCodes.has(entry.code)),
-      ...gatewayCompositionDiagnostics(
-        gatewayConfig,
-        providerRegistry,
-        modelPresets,
-        options
-      ).filter(
+      ...gatewayCompositionDiagnostics(gatewayConfig, providerRegistry, modelPresets).filter(
         (entry) =>
           entry.code !== gatewayCompositionCodes.unknownContext ||
           entry.message !== authoredContextWarning?.message
