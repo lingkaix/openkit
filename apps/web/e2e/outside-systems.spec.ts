@@ -1,10 +1,12 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createCoreClient } from '@openkit/core-client';
+import { allocateEntityId } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import { type Browser, expect, type Page, test } from '@playwright/test';
 import { releaseHostPorts, reserveHostPort } from '../../nanocore/src/test-support/host-port.js';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
@@ -27,6 +29,13 @@ interface InProcessStack {
   readonly webUrl: string;
   readonly primaryWorkspaceId: string;
   readonly otherWorkspaceId: string;
+  readonly localUserId: string;
+  readonly installActionProhibitionAndRestartCore: (input: {
+    readonly statementId: string;
+    readonly workspaceId: string;
+    readonly entryId: string;
+    readonly actionId: string;
+  }) => Promise<void>;
   readonly stop: () => Promise<void>;
 }
 
@@ -37,7 +46,11 @@ function distUrl(relPath: string): string {
   return pathToFileURL(resolve(nanoCoreDist, relPath)).href;
 }
 
-function makeSecretProposal(entryId: string, versionHeader = '2026-01') {
+function makeSecretProposal(
+  entryId: string,
+  versionHeader = '2026-01',
+  readActionId = 'list_tickets'
+) {
   return {
     entryId,
     endpoint: 'https://api.example.test',
@@ -58,7 +71,7 @@ function makeSecretProposal(entryId: string, versionHeader = '2026-01') {
       ],
       actions: [
         {
-          id: 'list_tickets',
+          id: readActionId,
           purpose: 'List tickets for a project.',
           effect: 'read' as const,
           objectType: 'ticket',
@@ -159,7 +172,11 @@ function makeSecretProposal(entryId: string, versionHeader = '2026-01') {
   };
 }
 
-function makeNoSecretProposal(entryId: string, versionHeader = '2026-01') {
+function makeNoSecretProposal(
+  entryId: string,
+  versionHeader = '2026-01',
+  readActionId = 'list_tickets'
+) {
   return {
     entryId,
     endpoint: 'https://api.example.test',
@@ -169,7 +186,7 @@ function makeNoSecretProposal(entryId: string, versionHeader = '2026-01') {
       connectionFields: [],
       actions: [
         {
-          id: 'list_tickets',
+          id: readActionId,
           purpose: 'List tickets for a project.',
           effect: 'read' as const,
           objectType: 'ticket',
@@ -234,6 +251,7 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
   const fixtureRoot = await mkdtemp(join(tmpdir(), 'openkit-outside-e2e-'));
   const dataRoot = join(fixtureRoot, 'data-root');
   await chmod(fixtureRoot, 0o700);
+  const masterKey = randomBytes(32);
 
   const [corePort, webPort] = await Promise.all([reserveHostPort(), reserveHostPort()]);
   const coreUrl = `http://127.0.0.1:${corePort}`;
@@ -241,6 +259,7 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
 
   const [
     { createApp },
+    { recordServerAuditEvent },
     { ensureLocalUserOffMain },
     { prepareListeners },
     { loadBootPolicyKernel },
@@ -249,7 +268,7 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
     { createRuntimeConfigManager, loadRuntimeConfig },
     { readBootReleaseIdentity },
     { FileStorageAdmission },
-    { recordBootPolicySelfCheckDecisions },
+    { recordBootPolicySelfCheckDecisions, recordProductPermissionDecision },
     { prepareDatabases },
     { shutdownCoreStorageClient },
     { admitDataRootForBoot },
@@ -259,6 +278,7 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
     { createVaultUnlockState },
   ] = await Promise.all([
     import(distUrl('app.js')),
+    import(distUrl('audit-events.js')),
     import(distUrl('auth/identity-storage.js')),
     import(distUrl('bootstrap/listeners.js')),
     import(distUrl('bootstrap/policy.js')),
@@ -277,89 +297,116 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
     import(distUrl('vault/vault-unlock-state.js')),
   ]);
 
-  const bootId = createBootId();
-  const stopping = new AbortController();
-  const freshInitialization = await admitDataRootForBoot(dataRoot);
-  const bootReleaseIdentity = readBootReleaseIdentity();
-  ensureConfigTemplateSurface(dataRoot, { releaseWorkerImage: bootReleaseIdentity.workerImage });
-  const initialSnapshot = loadRuntimeConfig(dataRoot, {
-    quarantineMalformedWorkspaceConfig: true,
-    version: 1,
-  });
-  ensureLayout(dataRoot, { releaseWorkerImage: bootReleaseIdentity.workerImage });
-  const listeners = await prepareListeners(
-    { ...process.env, HOST: '127.0.0.1', PORT: String(corePort) },
-    'local',
-    initialSnapshot.openKitConfig
-  );
-  const vault = createVaultUnlockState({ dataRoot });
-  const runtimeConfig = createRuntimeConfigManager({
-    dataRoot,
-    initialSnapshot,
-    checkListenerTlsChange: listeners.checkTlsChange,
-    verifyVaultKeyFile: (path: string) => vault.verifyKeyFile(path),
-  });
-  await prepareDatabases(dataRoot, {
-    freshInitialization,
-    releaseWorkerImage: bootReleaseIdentity.workerImage,
-  });
-  const layout = readDataRootLayoutMarker(dataRoot);
-  await recordBootPolicySelfCheckDecisions({
-    bootId,
-    coreDb: { dataRoot },
-    kernel: loadBootPolicyKernel(),
-  });
-  await vault.unlock({ masterKey: randomBytes(32) });
-  const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization });
-  ensureUserLayout(dataRoot, localUserId);
+  interface LiveCoreHandle {
+    readonly localUserId: string;
+    readonly stopCore: () => Promise<void>;
+  }
 
-  const bootReadiness = computeBootReadinessSnapshot({ bootId });
-  const facts: Record<string, unknown> = {};
-  const composition = composeCore(
-    {
+  async function bootInProcessCore(): Promise<LiveCoreHandle> {
+    const bootId = createBootId();
+    const stopping = new AbortController();
+    const freshInitialization = await admitDataRootForBoot(dataRoot);
+    const bootReleaseIdentity = readBootReleaseIdentity();
+    ensureConfigTemplateSurface(dataRoot, { releaseWorkerImage: bootReleaseIdentity.workerImage });
+    const initialSnapshot = loadRuntimeConfig(dataRoot, {
+      quarantineMalformedWorkspaceConfig: true,
+      version: 1,
+    });
+    if (freshInitialization) {
+      ensureLayout(dataRoot, { releaseWorkerImage: bootReleaseIdentity.workerImage });
+    }
+    const listeners = await prepareListeners(
+      { ...process.env, HOST: '127.0.0.1', PORT: String(corePort) },
+      'local',
+      initialSnapshot.openKitConfig
+    );
+    const vault = createVaultUnlockState({ dataRoot });
+    const runtimeConfig = createRuntimeConfigManager({
       dataRoot,
-      deploymentId: layout.deploymentId,
-      mode: 'local',
-      bootId,
-      releaseIdentity: bootReleaseIdentity.build,
+      initialSnapshot,
+      checkListenerTlsChange: listeners.checkTlsChange,
+      verifyVaultKeyFile: (path: string) => vault.verifyKeyFile(path),
+    });
+    await prepareDatabases(dataRoot, {
+      freshInitialization,
       releaseWorkerImage: bootReleaseIdentity.workerImage,
-      runtimeConfig,
-      vault,
-      fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
-      readiness: () =>
-        computeCurrentReadiness({
-          snapshot: bootReadiness,
-          vaultHealth: vault.backend().health().state,
-          llmGatewayAvailable: false,
-          dataRoot,
-          nanoHostListenerCertificateNotAfter: null,
-        }),
-      listenerPosture: () => listeners.snapshot(),
-      shutdown: stopping.signal,
-      // Existing injected boundary: replaces outbound vendor HTTPS calls without opening the address rule.
-      connectorExchange: async (request: Request) => {
-        recordedCalls.push({
-          method: request.method,
-          url: request.url,
-          authorization: request.headers.get('authorization'),
-          apiVersion: request.headers.get('x-api-version'),
-          tenant: request.headers.get('x-tenant'),
-        });
-        return Response.json({ items: ['tk_101', 'tk_202'] }, { status: 200 });
+    });
+    const layout = readDataRootLayoutMarker(dataRoot);
+    await recordBootPolicySelfCheckDecisions({
+      bootId,
+      coreDb: { dataRoot },
+      kernel: loadBootPolicyKernel(),
+    });
+    await vault.unlock({ masterKey });
+    const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization });
+    ensureUserLayout(dataRoot, localUserId);
+
+    const bootReadiness = computeBootReadinessSnapshot({ bootId });
+    const facts: Record<string, unknown> = {};
+    const composition = composeCore(
+      {
+        dataRoot,
+        deploymentId: layout.deploymentId,
+        mode: 'local',
+        bootId,
+        releaseIdentity: bootReleaseIdentity.build,
+        releaseWorkerImage: bootReleaseIdentity.workerImage,
+        runtimeConfig,
+        vault,
+        fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
+        readiness: () =>
+          computeCurrentReadiness({
+            snapshot: bootReadiness,
+            vaultHealth: vault.backend().health().state,
+            llmGatewayAvailable: false,
+            dataRoot,
+            nanoHostListenerCertificateNotAfter: null,
+          }),
+        listenerPosture: () => listeners.snapshot(),
+        shutdown: stopping.signal,
+        // Existing injected boundary: replaces outbound vendor HTTPS calls without opening the address rule.
+        connectorExchange: async (request: Request) => {
+          recordedCalls.push({
+            method: request.method,
+            url: request.url,
+            authorization: request.headers.get('authorization'),
+            apiVersion: request.headers.get('x-api-version'),
+            tenant: request.headers.get('x-tenant'),
+          });
+          return Response.json({ items: ['tk_101', 'tk_202'] }, { status: 200 });
+        },
       },
-    },
-    facts
-  );
-  for (const mod of composition.modules) {
-    await mod.recover?.();
+      facts
+    );
+    for (const mod of composition.modules) {
+      await mod.recover?.();
+    }
+    await composition.services.admission.readers.personalWorkspace?.(localUserId);
+    const app = createApp({ composition, localUserId });
+    await listeners.open(app);
+    for (const mod of composition.modules) {
+      await mod.start?.();
+    }
+    await waitForUrl(`${coreUrl}/api/health`);
+
+    return {
+      localUserId,
+      stopCore: async () => {
+        stopping.abort();
+        listeners.disconnect();
+        await listeners.closeApp().catch(() => {});
+        for (const mod of [...composition.modules].reverse()) {
+          await mod.stop?.().catch(() => {});
+        }
+        vault.lock();
+        await shutdownFileWorker().catch(() => {});
+        await shutdownCoreStorageClient(dataRoot).catch(() => {});
+      },
+    };
   }
-  await composition.services.admission.readers.personalWorkspace?.(localUserId);
-  const app = createApp({ composition, localUserId });
-  await listeners.open(app);
-  for (const mod of composition.modules) {
-    await mod.start?.();
-  }
-  await waitForUrl(`${coreUrl}/api/health`);
+
+  let liveCore = await bootInProcessCore();
+  const localUserId = liveCore.localUserId;
 
   // Ensure two distinct Workspaces exist so scoping is proven live.
   const coreClient = createCoreClient({ baseUrl: coreUrl });
@@ -403,6 +450,86 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
     webUrl,
     primaryWorkspaceId,
     otherWorkspaceId,
+    localUserId,
+    installActionProhibitionAndRestartCore: async ({
+      statementId,
+      workspaceId,
+      entryId,
+      actionId,
+    }) => {
+      await liveCore.stopCore();
+      const person = { kind: 'human' as const, id: localUserId };
+      const anchor = {
+        kind: 'workspace' as const,
+        owner: { kind: 'workspace' as const, workspaceId },
+        id: workspaceId,
+      };
+      const document = {
+        schemaVersion: 1 as const,
+        statements: [
+          {
+            id: statementId,
+            kind: 'permission' as const,
+            grant: { kind: 'ordinary' as const },
+            state: 'active' as const,
+            effect: 'prohibit' as const,
+            author: person,
+            authority: { kind: 'human' as const, userId: localUserId },
+            authoredAt: '2026-12-27T14:00:00.000Z',
+            scope: {
+              subjects: [person],
+              actions: ['action.read', 'action.execute'],
+              resources: [
+                {
+                  kind: 'action',
+                  workspaceId,
+                  sourceId: entryId,
+                  sourceKind: 'connector',
+                  sourceScope: 'server',
+                  memberName: actionId,
+                },
+              ],
+            },
+            lifetime: { anchor },
+          },
+        ],
+      };
+      const serverConfigPath = join(dataRoot, 'config', 'server.jsonc');
+      const config = JSON.parse(await readFile(serverConfigPath, 'utf8')) as Record<
+        string,
+        unknown
+      >;
+      const existingPolicy = (config.policy as Record<string, unknown> | undefined) ?? {};
+      config.policy = { ...existingPolicy, mediation: document };
+      await writeFile(serverConfigPath, JSON.stringify(config));
+      const policyRevision = policyDigest(document);
+      const decisionId = allocateEntityId('pd');
+      await recordProductPermissionDecision({
+        coreDb: { dataRoot },
+        decisionId,
+        ownerScope: 'server',
+        policyEngineVersion: 'openkit-policy-kernel:v1',
+        policySnapshotId: policyRevision,
+        subjectSummary: person,
+        action: 'workspace.configure',
+        resourceSummary: { kind: 'policy-document', policyRevision },
+        contextSummary: { operation: 'policy.write' },
+        result: 'allow',
+        reasonCode: 'policy_write_admitted',
+        enforcementPoint: 'administration.configuration.apply',
+      });
+      await recordServerAuditEvent(dataRoot, {
+        action: 'policy.write',
+        actor: { kind: 'user', id: localUserId },
+        category: 'system',
+        outcome: 'succeeded',
+        permissionDecisionId: decisionId,
+        resource: 'policy:server',
+        summary: 'Action restriction recorded for outside systems hold test.',
+      });
+      await shutdownCoreStorageClient(dataRoot);
+      liveCore = await bootInProcessCore();
+    },
     stop: async () => {
       if (vite.exitCode === null) {
         vite.kill('SIGTERM');
@@ -417,15 +544,7 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
           });
         });
       }
-      stopping.abort();
-      listeners.disconnect();
-      await listeners.closeApp().catch(() => {});
-      for (const mod of [...composition.modules].reverse()) {
-        await mod.stop?.().catch(() => {});
-      }
-      vault.lock();
-      await shutdownFileWorker().catch(() => {});
-      await shutdownCoreStorageClient(dataRoot).catch(() => {});
+      await liveCore.stopCore();
       releaseHostPorts([corePort, webPort]);
       await rm(fixtureRoot, { recursive: true, force: true }).catch(() => {});
     },
@@ -487,13 +606,12 @@ test.afterAll(async () => {
   stack = null;
 });
 
-test('checks with zero contact, turns on with Vault secret and lost-reply recovery, runs live person reads in Web and CLI, and blocks stale revision', async ({
+test('proves zero-contact check, Vault secret activation, lost replies before and after commit, live Web/CLI reads, stale 409, and real Core Policy hold', async ({
   browser,
 }) => {
   test.setTimeout(180_000);
   const page = await openOutsideSystems(browser, false);
 
-  // Zero nested cards and zero axe violations on initial load.
   expect(await page.locator('.ok-card .ok-card').count()).toBe(0);
   await expectNoSeriousAxeViolations(page, 'Outside systems initial');
 
@@ -506,7 +624,6 @@ test('checks with zero contact, turns on with Vault secret and lost-reply recove
   await expect(page.getByText(`What OpenKit compiled for ${entryId}`)).toBeVisible();
   expect(recordedCalls).toHaveLength(0);
 
-  // Writes listed before reads; author text explicitly marked unverified; zero Worker switch.
   const compiled = page.getByRole('region', { name: 'Compiled Actions' });
   const effectBadges = await compiled.locator('.ok-badge').allTextContents();
   expect(effectBadges).toEqual(['Write', 'Read']);
@@ -516,14 +633,13 @@ test('checks with zero contact, turns on with Vault secret and lost-reply recove
   ).toBeVisible();
   await expect(page.getByRole('switch', { name: /worker/i })).toHaveCount(0);
 
-  // Zero nested cards and axe clean with compiled preview expanded.
   await page.getByRole('button', { name: 'Show exact schemas' }).first().click();
   await expect(page.getByText('Input schema (create_ticket)')).toBeVisible();
   expect(await page.locator('.ok-card .ok-card').count()).toBe(0);
   await expectNoSeriousAxeViolations(page, 'Outside systems reviewed');
 
   // 2. Real step-by-step activation with Server Vault secret + M2 connectorTarget grant,
-  //    plus lost reply on step 4 (select) recovered without repeating steps 1-3.
+  //    AND lost reply AFTER commit on step 4 (select): Core commits, reply dropped before browser.
   let stageRequests = 0;
   let secretRequests = 0;
   let grantRequests = 0;
@@ -543,6 +659,9 @@ test('checks with zero contact, turns on with Vault secret and lost-reply recove
   await page.route('**/api/app/operations/administration.connector-select', async (route) => {
     selectRequests += 1;
     if (selectRequests === 1) {
+      // Deliver the request to real Core so it commits, then drop the HTTP reply back to the browser.
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
       await route.abort('failed');
       return;
     }
@@ -558,12 +677,13 @@ test('checks with zero contact, turns on with Vault secret and lost-reply recove
   await page.getByLabel('Secret value', { exact: true }).fill(canarySecret);
   await page.getByRole('button', { name: 'Turn on outside system' }).click();
 
-  // Lost reply on select: steps 1-3 Saved, step 4 Outcome unknown, Turn on disabled, secret cleared.
+  // Lost reply AFTER commit: steps 1-3 Saved, step 4 Outcome unknown, inputs & recheck locked, secret cleared.
   await expect(page.getByText('Reply lost — check current state first')).toBeVisible();
   const steps = page.getByRole('region', { name: 'Activation steps' });
   await expect(steps.getByText('Saved', { exact: true })).toHaveCount(3);
   await expect(steps.getByText('Outcome unknown')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Check proposal' })).toBeDisabled();
   expect(await page.getByLabel('Secret value', { exact: true }).inputValue()).toBe('');
   expect(await page.locator('body').textContent()).not.toContain(canarySecret);
   expect(stageRequests).toBe(1);
@@ -572,24 +692,17 @@ test('checks with zero contact, turns on with Vault secret and lost-reply recove
   expect(selectRequests).toBe(1);
   expect(recordedCalls).toHaveLength(0);
 
-  // Check current state sends ZERO write requests and confirms step 4 is not active yet.
+  // Check current state sends ZERO write calls and discovers step 4 ALREADY committed!
   await page.getByRole('button', { name: 'Check current state' }).click();
-  await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeEnabled();
+  await expect(page.getByText('Outside system turned on')).toBeVisible();
+  await expect(steps.getByText('Saved', { exact: true })).toHaveCount(4);
   expect(stageRequests).toBe(1);
   expect(secretRequests).toBe(1);
   expect(grantRequests).toBe(1);
   expect(selectRequests).toBe(1);
-
-  // Finishing runs ONLY step 4 (select) — steps 1-3 are NOT repeated!
-  await page.getByRole('button', { name: 'Turn on outside system' }).click();
-  await expect(page.getByText('Outside system turned on')).toBeVisible();
-  expect(stageRequests).toBe(1);
-  expect(secretRequests).toBe(1);
-  expect(grantRequests).toBe(1);
-  expect(selectRequests).toBe(2);
   expect(recordedCalls).toHaveLength(0);
 
-  // 3. Real person read in Web: hits injected connectorExchange with real Vault secret!
+  // 3. Live person read in Web: hits injected connectorExchange with real Vault secret.
   await page.getByRole('button', { name: 'Find read Actions' }).click();
   await expect(page.getByRole('button', { name: 'Run read' })).toBeVisible();
   await page
@@ -612,6 +725,11 @@ test('checks with zero contact, turns on with Vault secret and lost-reply recove
   });
 
   // 4. Command-line parity against the exact same live in-process Core.
+  const cliList = await runCliJson<{
+    data: { revision: number; entries: { id: string }[] };
+  }>(['ops', 'call', 'administration.connector-list', '--input', '-'], {});
+  expect(cliList.data.entries.some((entry) => entry.id === entryId)).toBe(true);
+
   const cliCheck = await runCliJson<{
     data: { entryId: string; actions: { id: string }[] };
   }>(['ops', 'call', 'action.connector-check', '--input', '-'], {
@@ -664,7 +782,6 @@ test('checks with zero contact, turns on with Vault secret and lost-reply recove
   );
   expect(listTicketsPin).toBeTruthy();
 
-  // Separate Workspace without the connector sees zero matching Actions.
   const cliSearchOther = await runCliJson<{
     data: { items: { key: { origin: string; entryId?: string } }[] };
   }>(['ops', 'call', 'action.search', '--input', '-'], {
@@ -678,7 +795,6 @@ test('checks with zero contact, turns on with Vault secret and lost-reply recove
     )
   ).toBe(false);
 
-  // CLI runs the exact same live person read through the real Vault grant.
   const cliRead = await runCliJson<{
     data: { result: { items: string[] }; externallyInfluenced?: boolean };
   }>(['ops', 'call', 'action.read', '--input', '-'], {
@@ -698,23 +814,73 @@ test('checks with zero contact, turns on with Vault secret and lost-reply recove
     tenant: 'north',
   });
 
-  // 5. Real Core HTTP 409 stale revision refusal (no page-only route mock).
+  // 5. Lost reply BEFORE commit (unsent) on step 1 (stage) for a second proposal.
   await page.unroute('**/api/app/operations/administration.connector-stage');
   await page.unroute('**/api/app/operations/vault.server-mcp-secret-create');
   await page.unroute('**/api/app/operations/vault.server-mcp-grant-create');
   await page.unroute('**/api/app/operations/administration.connector-select');
+  let unsentStageRequests = 0;
+  let unsentStageFirstRequestId: string | null = null;
+  let unsentStageSecondRequestId: string | null = null;
+  await page.route('**/api/app/operations/administration.connector-stage', async (route) => {
+    unsentStageRequests += 1;
+    const reqId = route.request().headers()['x-openkit-request-id'] ?? null;
+    if (unsentStageRequests === 1) {
+      unsentStageFirstRequestId = reqId;
+      await route.abort('failed');
+      return;
+    }
+    unsentStageSecondRequestId = reqId;
+    await route.continue();
+  });
+
+  const unsentProposal = makeNoSecretProposal('unsent-tracker');
+  await page.getByLabel('Proposal JSON', { exact: true }).fill(JSON.stringify(unsentProposal));
+  await page.getByRole('button', { name: 'Check proposal' }).click();
+  await expect(page.getByText('What OpenKit compiled for unsent-tracker')).toBeVisible();
+
+  await page.getByText(/compared https:\/\/api\.example\.test/i).click();
+  await page.getByText(/confirmed each Action marked read/i).click();
+  await page.getByText(/I confirm each declared version header/i).click();
+  await page.getByLabel('Account label', { exact: true }).fill('unsent-acct');
+  await page.getByRole('button', { name: 'Turn on outside system' }).click();
+
+  await expect(page.getByText('Reply lost — check current state first')).toBeVisible();
+  expect(unsentStageRequests).toBe(1);
+  expect(unsentStageFirstRequestId).toBeTruthy();
+
+  await page.getByRole('button', { name: 'Check current state' }).click();
+  await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeEnabled();
+  expect(unsentStageRequests).toBe(1);
+
+  await page.getByRole('button', { name: 'Turn on outside system' }).click();
+  await expect(page.getByText('Outside system turned on')).toBeVisible();
+  expect(unsentStageRequests).toBe(2);
+  expect(unsentStageSecondRequestId).toBe(unsentStageFirstRequestId);
+
+  // 6. Real Core HTTP 409 stale revision refusal.
+  await page.unroute('**/api/app/operations/administration.connector-stage');
   const staleProposal = makeNoSecretProposal('stale-tracker');
   await page.getByLabel('Proposal JSON', { exact: true }).fill(JSON.stringify(staleProposal));
   await page.getByRole('button', { name: 'Check proposal' }).click();
   await expect(page.getByText('What OpenKit compiled for stale-tracker')).toBeVisible();
 
   const coreClient = createCoreClient({ baseUrl: stack!.coreUrl });
+  const currentList = await coreClient.operations['administration.connector-list']({});
+  const concurrentProposal = makeNoSecretProposal('concurrent-other');
+  const concurrentCheck = await coreClient.operations['action.connector-check']({
+    workspaceId: stack!.primaryWorkspaceId,
+    ...concurrentProposal,
+  });
   await coreClient.operations['administration.connector-stage']({
     catalogScope: { kind: 'server' },
     entryId: 'concurrent-other',
-    expectedRevision: cliInspect.data.revision,
+    expectedRevision: currentList.revision,
+    expectedProposalDigest: concurrentCheck.proposalDigest,
+    proposedEndpoint: concurrentProposal.endpoint,
+    expectedPolicyWrites: concurrentCheck.policyWrites ?? 0,
     requestId: randomUUID(),
-    declaration: makeNoSecretProposal('concurrent-other').declaration,
+    declaration: concurrentProposal.declaration,
   });
 
   await page.getByText(/compared https:\/\/api\.example\.test/i).click();
@@ -724,11 +890,76 @@ test('checks with zero contact, turns on with Vault secret and lost-reply recove
   await page.getByRole('button', { name: 'Turn on outside system' }).click();
   await expect(page.getByText('Review is out of date')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
+
+  // 7. REAL Core Policy hold refusal (ZERO route mocks):
+  //    Prohibit `list_tickets` on `unsent-tracker` in Server Policy, restart Core on same dataRoot,
+  //    then propose renaming `list_tickets` -> `list_tickets_v2`. Core refuses in check AND select!
+  await stack!.installActionProhibitionAndRestartCore({
+    statementId: 'restricted-list-tickets',
+    workspaceId: stack!.primaryWorkspaceId,
+    entryId: 'unsent-tracker',
+    actionId: 'list_tickets',
+  });
+
+  const renamedProposal = makeNoSecretProposal('unsent-tracker', '2026-01', 'list_tickets_v2');
+  await page.getByLabel('Proposal JSON', { exact: true }).fill(JSON.stringify(renamedProposal));
+  await page.getByRole('button', { name: 'Check proposal' }).click();
+  await expect(page.getByText('Activation held by Policy restrictions')).toBeVisible();
+  await expect(page.getByText(/restricted-list-tickets/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
+
+  // Prove real Core itself refuses activating the held version directly with HTTP 403!
+  const heldCheck = await coreClient.operations['action.connector-check']({
+    workspaceId: stack!.primaryWorkspaceId,
+    ...renamedProposal,
+  });
+  expect(heldCheck.selectionHeld).toBe(true);
+  const heldStaged = await coreClient.operations['administration.connector-stage']({
+    catalogScope: { kind: 'server' },
+    entryId: 'unsent-tracker',
+    expectedRevision: heldCheck.catalogRevision!,
+    expectedProposalDigest: heldCheck.proposalDigest,
+    proposedEndpoint: renamedProposal.endpoint,
+    expectedPolicyWrites: heldCheck.policyWrites!,
+    requestId: randomUUID(),
+    declaration: renamedProposal.declaration,
+  });
+  const heldSelectRes = await fetch(
+    `${stack!.coreUrl}/api/app/operations/administration.connector-select`,
+    {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-openkit-request-id': randomUUID(),
+      },
+      body: JSON.stringify({
+        catalogScope: { kind: 'server' },
+        entryId: 'unsent-tracker',
+        expectedRevision: heldStaged.revision,
+        expectedProposalDigest: heldCheck.proposalDigest,
+        expectedPolicyWrites: heldCheck.policyWrites!,
+        confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
+        versionDigest: heldStaged.versionDigest,
+        connection: {
+          kind: 'http-openapi',
+          connectionId: 'unsent-tracker-main',
+          endpoint: renamedProposal.endpoint,
+          accountId: 'unsent-acct',
+          connectionValues: {},
+          workspaceIds: [stack!.primaryWorkspaceId],
+          audiences: { people: true, workers: false },
+          grants: {},
+        },
+      }),
+    }
+  );
+  expect(heldSelectRes.status).toBe(403);
+  expect(await heldSelectRes.text()).toMatch(/restriction/i);
   expect(recordedCalls).toHaveLength(2);
 
   await page.context().close();
 
-  // 6. Phone 390px: zero horizontal overflow and axe clean.
+  // 8. Phone 390px: zero horizontal overflow and axe clean.
   const phonePage = await openOutsideSystems(browser, true);
   const overflow = await phonePage.evaluate(
     () => document.documentElement.scrollWidth - window.innerWidth

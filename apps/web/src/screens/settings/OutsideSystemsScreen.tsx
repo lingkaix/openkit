@@ -41,9 +41,11 @@ import {
   parseProposalText,
   projectConnectorPreview,
   reconcileActivationFromLiveState,
+  type ServerInspectStatus,
   STEP_ORDER,
   safeOperationMessage,
   shortDigest,
+  uniqueConfirmedVersionHeaders,
 } from './outside-systems-model';
 import { redactSecretShapedText } from './secret-safe';
 
@@ -51,6 +53,8 @@ type ActionSearchItem = OperationOutput<'action.search'>['items'][number];
 type ConnectorSearchItem = ActionSearchItem & {
   readonly key: Extract<ActionSearchItem['key'], { readonly origin: 'connector' }>;
 };
+
+const CONNECTION_ID_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 
 const STEP_LABELS: Readonly<Record<ActivationStepKey, string>> = {
   stage: '1. Save definition version',
@@ -108,6 +112,24 @@ function decodeBase64Utf8(base64: string): string {
   return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 }
 
+function readActionPinId(item: ConnectorSearchItem): string {
+  const scopePart =
+    item.key.scope.kind === 'server' ? 'server' : `workspace:${item.key.scope.workspaceId}`;
+  return `${scopePart}:${item.key.entryId}:${item.key.actionId}:${item.version}:${item.bindingRevision}`;
+}
+
+function collectConnectionValues(
+  fields: readonly { readonly name: string }[],
+  values: Readonly<Record<string, string>>
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const field of fields) {
+    const val = values[field.name]?.trim();
+    if (val) out[field.name] = val;
+  }
+  return out;
+}
+
 /**
  * Review a proposed outside system definition (`http-openapi`), verify Core's compiled
  * view without external contact, turn it on step by step for chosen Workspaces, and
@@ -161,18 +183,28 @@ export function OutsideSystemsScreen() {
   const [hasSecretInput, setHasSecretInput] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Monotonic sequence counters discard late responses from earlier reviews/reconciliations.
+  const checkSeqRef = useRef(0);
+  const reconcileSeqRef = useRef(0);
+
   // Step-by-step activation state.
   const [activation, setActivation] = useState<ActivationRunState | null>(null);
   const [activationError, setActivationError] = useState<string | null>(null);
   const [verifyingState, setVerifyingState] = useState(false);
 
-  // Existing outside system inspector.
+  // Existing outside system inspector & stable disable request identity.
   const [inspectEntryId, setInspectEntryId] = useState('');
   const [inspectBusy, setInspectBusy] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [inspected, setInspected] = useState<ConnectorInspectOutput | null>(null);
   const [disableBusy, setDisableBusy] = useState(false);
   const [disableNotice, setDisableNotice] = useState<string | null>(null);
+  const [disableUnknown, setDisableUnknown] = useState(false);
+  const disableRequestRef = useRef<{
+    readonly entryId: string;
+    readonly expectedRevision: number;
+    readonly requestId: string;
+  } | null>(null);
 
   // Post-activation read verification (person `action.search` / `action.read`, reads only).
   const [readWorkspaceId, setReadWorkspaceId] = useState('');
@@ -205,12 +237,34 @@ export function OutsideSystemsScreen() {
           }));
       } catch (error) {
         if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
-          throw new ApiCallError(error.status, 'Deployment administrator access is required.');
+          throw new ApiCallError(
+            error.status,
+            'Only a Server administrator can view Server Vault secrets.'
+          );
         }
         return [];
       }
     },
   });
+
+  // Installed Server outside systems via `administration.connector-list`.
+  const installedConnectors = useQuery({
+    queryKey: ['settings', 'outside-systems', 'connector-list'],
+    staleTime: 0,
+    retry: false,
+    refetchOnWindowFocus: false,
+    queryFn: async () => {
+      try {
+        return await client.operations['administration.connector-list']({});
+      } catch {
+        return null;
+      }
+    },
+  });
+
+  const unknownStepActive = hasUnknownActivationStep(activation);
+  const unknownStepActiveRef = useRef(unknownStepActive);
+  unknownStepActiveRef.current = unknownStepActive;
 
   const clearSecretField = useCallback(() => {
     if (secretInputRef.current) secretInputRef.current.value = '';
@@ -234,6 +288,15 @@ export function OutsideSystemsScreen() {
     if (!readWorkspaceId && defaultWs) setReadWorkspaceId(defaultWs);
   }, [currentWorkspaceId, workspaceChoices, checkWorkspaceId, readWorkspaceId]);
 
+  const resetReadVerification = useCallback(() => {
+    setReadActions([]);
+    setSelectedReadKey('');
+    setReadArgsText('{}');
+    setReadResult(null);
+    setReadSearchError(null);
+    setReadRunError(null);
+  }, []);
+
   // Deep link loader: `/settings/outside-systems?workspaceId=...&artifactId=...&version=...`
   const deepWs = searchParams.get('workspaceId')?.trim() ?? '';
   const deepArtifactId = searchParams.get('artifactId')?.trim() ?? '';
@@ -242,6 +305,7 @@ export function OutsideSystemsScreen() {
 
   useEffect(() => {
     if (!deepWs || !deepArtifactId || !deepVersionRaw) return;
+    if (unknownStepActiveRef.current) return;
     const artifactVersion = Number.parseInt(deepVersionRaw, 10);
     if (!Number.isSafeInteger(artifactVersion) || artifactVersion < 1) return;
     const key = `${deepWs}:${deepArtifactId}:${artifactVersion}`;
@@ -268,7 +332,21 @@ export function OutsideSystemsScreen() {
           });
           text = decodeBase64Utf8(fileRead.contentBase64);
         }
-        if (cancelled) return;
+        if (cancelled || unknownStepActiveRef.current) return;
+        // Invalidate any prior checked preview, confirmations, and secrets when loading a new Artifact.
+        checkSeqRef.current += 1;
+        reconcileSeqRef.current += 1;
+        clearSecretField();
+        setSelectedSecretRefId('');
+        setPreview(null);
+        setActivation(null);
+        setCheckedDeclaration(null);
+        setConfirmedAddress(false);
+        setConfirmedReads(false);
+        setConfirmedVersionHeaders(false);
+        setDirtySinceCheck(false);
+        resetReadVerification();
+
         setCheckWorkspaceId(deepWs);
         setProposalText(text);
         const parsed = parseProposalText(text, '', '');
@@ -301,11 +379,12 @@ export function OutsideSystemsScreen() {
     return () => {
       cancelled = true;
     };
-  }, [client, deepWs, deepArtifactId, deepVersionRaw]);
+  }, [client, clearSecretField, deepWs, deepArtifactId, deepVersionRaw, resetReadVerification]);
 
   function invalidateUnsavedGrant() {
     setActivation((prev) => {
       if (!prev || prev.steps.select.status === 'saved') return prev;
+      if (hasUnknownActivationStep(prev)) return prev;
       if (prev.steps.grant.status === 'not-needed') return prev;
       return {
         ...prev,
@@ -325,10 +404,12 @@ export function OutsideSystemsScreen() {
   }
 
   function handleSelectExistingSecret(referenceId: string) {
+    if (unknownStepActive) return;
     setSelectedSecretRefId(referenceId);
     if (referenceId) clearSecretField();
     setActivation((prev) => {
       if (!prev || prev.steps.select.status === 'saved') return prev;
+      if (hasUnknownActivationStep(prev)) return prev;
       if (prev.steps.secret.status === 'not-needed') return prev;
       return {
         ...prev,
@@ -362,6 +443,7 @@ export function OutsideSystemsScreen() {
   }
 
   function markInputsChanged() {
+    if (unknownStepActive) return;
     if (preview) setDirtySinceCheck(true);
     setParseError(null);
     setCheckError(null);
@@ -369,6 +451,7 @@ export function OutsideSystemsScreen() {
   }
 
   function applyLoadedProposalText(text: string, notice: string) {
+    if (unknownStepActive) return;
     setProposalText(text);
     const parsed = parseProposalText(text, entryId, endpoint);
     if (parsed.ok) {
@@ -380,7 +463,34 @@ export function OutsideSystemsScreen() {
     markInputsChanged();
   }
 
+  function buildCheckConnectionPayload(
+    targetEndpoint: string,
+    targetAuthKind: 'none' | 'header',
+    grantId: string | null,
+    targetConnId: string,
+    targetAccountId: string,
+    targetWorkspaceIds: readonly string[],
+    connValues: Record<string, string>
+  ): OperationInput<'action.connector-check'>['connection'] | undefined {
+    const cleanConnId = targetConnId.trim();
+    const cleanAcct = targetAccountId.trim();
+    if (!CONNECTION_ID_RE.test(cleanConnId) || !cleanAcct || targetWorkspaceIds.length === 0) {
+      return undefined;
+    }
+    return {
+      kind: 'http-openapi',
+      connectionId: cleanConnId,
+      endpoint: targetEndpoint,
+      accountId: cleanAcct,
+      connectionValues: connValues,
+      workspaceIds: [...targetWorkspaceIds],
+      audiences: { people: true, workers: false },
+      grants: targetAuthKind === 'header' && grantId ? { people: { secret: grantId } } : {},
+    };
+  }
+
   async function readLiveServerCatalogContext(targetEntryId: string): Promise<{
+    readonly status: ServerInspectStatus;
     readonly inspect: ConnectorInspectOutput | null;
     readonly serverRevision: number | null;
   }> {
@@ -389,27 +499,28 @@ export function OutsideSystemsScreen() {
         catalogScope: { kind: 'server' },
         entryId: targetEntryId,
       });
-      return { inspect: inspectResult, serverRevision: inspectResult.revision };
+      return { status: 'found', inspect: inspectResult, serverRevision: inspectResult.revision };
     } catch (error) {
       if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
         throw error;
       }
       if (error instanceof ApiCallError && error.status === 404) {
         try {
-          const mcpList = await client.operations['administration.server-mcp-list']({});
-          return { inspect: null, serverRevision: mcpList.revision };
+          const connectorList = await client.operations['administration.connector-list']({});
+          return { status: 'not-found', inspect: null, serverRevision: connectorList.revision };
         } catch (listError) {
           if (listError instanceof ApiCallError && [401, 403].includes(listError.status)) {
             throw listError;
           }
-          return { inspect: null, serverRevision: null };
+          return { status: 'failed', inspect: null, serverRevision: null };
         }
       }
-      return { inspect: null, serverRevision: null };
+      return { status: 'failed', inspect: null, serverRevision: null };
     }
   }
 
   async function handleCheckProposal() {
+    if (checking || verifyingState || unknownStepActive) return;
     setParseError(null);
     setCheckError(null);
     setActivationError(null);
@@ -427,26 +538,53 @@ export function OutsideSystemsScreen() {
       return;
     }
 
+    const seq = ++checkSeqRef.current;
+    reconcileSeqRef.current += 1;
+
     setEntryId(parsed.entryId);
     setEndpoint(parsed.endpoint);
     setChecking(true);
     try {
+      const switchedTarget =
+        preview !== null &&
+        (preview.entryId !== parsed.entryId || preview.endpoint !== parsed.endpoint);
+      const nextWorkspaces =
+        switchedTarget || selectedWorkspaceIds.length === 0
+          ? [targetWorkspaceId]
+          : selectedWorkspaceIds;
+      const nextConnValues = switchedTarget
+        ? {}
+        : collectConnectionValues(parsed.declarationFields, connectionValues);
+      const checkConnection = !switchedTarget
+        ? buildCheckConnectionPayload(
+            parsed.endpoint,
+            parsed.declaration.authentication.kind,
+            activation?.peopleGrantId ?? null,
+            connectionId,
+            accountId,
+            nextWorkspaces,
+            nextConnValues
+          )
+        : undefined;
+
       const rawPreview = await client.operations['action.connector-check']({
         workspaceId: targetWorkspaceId,
         entryId: parsed.entryId,
         endpoint: parsed.endpoint,
         declaration: parsed.declaration,
+        ...(checkConnection ? { connection: checkConnection } : {}),
       });
+      if (seq !== checkSeqRef.current) return;
 
       let inspect: ConnectorInspectOutput | null = null;
       let serverRevision: number | null = rawPreview.catalogRevision;
       try {
         const live = await readLiveServerCatalogContext(parsed.entryId);
-        inspect = live.inspect;
-        serverRevision = live.serverRevision ?? rawPreview.catalogRevision;
+        if (seq !== checkSeqRef.current) return;
+        if (live.status === 'found') inspect = live.inspect;
+        if (serverRevision === null) serverRevision = live.serverRevision;
       } catch (error) {
         if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
-          // Ordinary members may check a proposal without deployment-admin inspect rights.
           inspect = null;
         }
       }
@@ -455,19 +593,13 @@ export function OutsideSystemsScreen() {
         catalogRevision: serverRevision,
         currentSelection: currentSelectionFromInspect(inspect),
       });
-      const switchedTarget =
-        preview !== null &&
-        (preview.entryId !== parsed.entryId || preview.endpoint !== parsed.endpoint);
       if (switchedTarget || projected.authentication.kind === 'none') {
         clearSecretField();
         setSelectedSecretRefId('');
       }
       if (switchedTarget) {
         setConnectionValues({});
-        setReadActions([]);
-        setSelectedReadKey('');
-        setReadResult(null);
-        setReadRunError(null);
+        resetReadVerification();
       }
       setCheckedDeclaration(parsed.declaration);
       setRequiredConnectionFields(parsed.declarationFields);
@@ -477,9 +609,7 @@ export function OutsideSystemsScreen() {
       setConfirmedAddress(false);
       setConfirmedReads(false);
       setConfirmedVersionHeaders(false);
-      setSelectedWorkspaceIds((prev) =>
-        switchedTarget || prev.length === 0 ? [targetWorkspaceId] : prev
-      );
+      setSelectedWorkspaceIds(nextWorkspaces);
       setConnectionId((prev) =>
         switchedTarget
           ? defaultConnectionId(parsed.entryId)
@@ -495,9 +625,11 @@ export function OutsideSystemsScreen() {
           existingSecretReferenceId: switchedTarget ? null : selectedSecretRefId || null,
           inspect,
           fallbackCatalogRevision: serverRevision,
+          connectionCheckedByCore: Boolean(checkConnection),
         })
       );
     } catch (error) {
+      if (seq !== checkSeqRef.current) return;
       if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
         setAccessDenied(true);
         setPreview(null);
@@ -511,7 +643,7 @@ export function OutsideSystemsScreen() {
         );
       }
     } finally {
-      setChecking(false);
+      if (seq === checkSeqRef.current) setChecking(false);
     }
   }
 
@@ -520,10 +652,23 @@ export function OutsideSystemsScreen() {
    * Calls ONLY read operations — never repeats a write blindly.
    */
   async function handleCheckCurrentState() {
-    if (!preview || !activation || !checkedDeclaration) return;
+    if (!preview || !activation || !checkedDeclaration || verifyingState || checking) return;
     const targetWorkspaceId =
       checkWorkspaceId || selectedWorkspaceIds[0] || currentWorkspaceId || '';
     if (!targetWorkspaceId) return;
+
+    const seq = ++reconcileSeqRef.current;
+    const reviewDigest = preview.proposalDigest;
+    const connValues = collectConnectionValues(requiredConnectionFields, connectionValues);
+    const checkConnection = buildCheckConnectionPayload(
+      preview.endpoint,
+      preview.authentication.kind,
+      activation.peopleGrantId,
+      connectionId,
+      accountId,
+      selectedWorkspaceIds,
+      connValues
+    );
 
     setVerifyingState(true);
     setActivationError(null);
@@ -534,28 +679,33 @@ export function OutsideSystemsScreen() {
           entryId: preview.entryId,
           endpoint: preview.endpoint,
           declaration: checkedDeclaration,
+          ...(checkConnection ? { connection: checkConnection } : {}),
         }),
         readLiveServerCatalogContext(preview.entryId),
       ]);
+      if (seq !== reconcileSeqRef.current) return;
       const freshPreview = projectConnectorPreview(rawPreview, {
-        catalogRevision: live.serverRevision ?? rawPreview.catalogRevision,
+        catalogRevision: rawPreview.catalogRevision ?? live.serverRevision,
         currentSelection: currentSelectionFromInspect(live.inspect),
       });
-      setPreview(freshPreview);
-      setActivation((prev) =>
-        prev
-          ? reconcileActivationFromLiveState(prev, {
-              preview: freshPreview,
-              inspect: live.inspect,
-              serverCatalogRevision: live.serverRevision,
-              expectedWorkspaceIds: selectedWorkspaceIds,
-              expectedAccountId: accountId.trim(),
-              expectedConnectionId: connectionId.trim(),
-            })
-          : null
-      );
-      await serverSecrets.refetch();
+      setPreview((prev) => (prev && prev.proposalDigest === reviewDigest ? freshPreview : prev));
+      setActivation((prev) => {
+        if (!prev || prev.proposalDigest !== reviewDigest) return prev;
+        return reconcileActivationFromLiveState(prev, {
+          preview: freshPreview,
+          inspect: live.inspect,
+          inspectStatus: live.status,
+          serverCatalogRevision: live.serverRevision,
+          expectedWorkspaceIds: selectedWorkspaceIds,
+          expectedAccountId: accountId.trim(),
+          expectedConnectionId: connectionId.trim(),
+          expectedConnectionValues: connValues,
+          connectionCheckedByCore: Boolean(checkConnection),
+        });
+      });
+      await Promise.all([serverSecrets.refetch(), installedConnectors.refetch()]);
     } catch (error) {
+      if (seq !== reconcileSeqRef.current) return;
       if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
         setAccessDenied(true);
         setPreview(null);
@@ -569,7 +719,7 @@ export function OutsideSystemsScreen() {
         );
       }
     } finally {
-      setVerifyingState(false);
+      if (seq === reconcileSeqRef.current) setVerifyingState(false);
     }
   }
 
@@ -622,11 +772,7 @@ export function OutsideSystemsScreen() {
     const rawSecret = secretInputRef.current?.value ?? '';
     clearSecretField();
 
-    const filteredConnValues: Record<string, string> = {};
-    for (const field of requiredConnectionFields) {
-      const val = connectionValues[field.name]?.trim();
-      if (val) filteredConnValues[field.name] = val;
-    }
+    const filteredConnValues = collectConnectionValues(requiredConnectionFields, connectionValues);
 
     const handleStepFailure = (
       step: ActivationStepKey,
@@ -635,6 +781,15 @@ export function OutsideSystemsScreen() {
     ) => {
       const kind = classifyActivationError(error);
       if (kind === 'denied') {
+        const message = safeOperationMessage(
+          error,
+          'Only a Server administrator can turn on an outside system.'
+        );
+        if (error instanceof ApiCallError && error.status === 403 && /restriction/i.test(message)) {
+          updateStep(step, { status: 'failed', detail: message }, { staleReason: message });
+          setActivationError(message);
+          return;
+        }
         setAccessDenied(true);
         setPreview(null);
         setActivation(null);
@@ -666,9 +821,10 @@ export function OutsideSystemsScreen() {
     if (current.steps.stage.status === 'pending' || current.steps.stage.status === 'failed') {
       const stageRequestId = current.steps.stage.requestId ?? createRequestId();
       const expectedRevision = current.observedCatalogRevision;
-      if (expectedRevision === null) {
+      const expectedPolicyWrites = current.observedPolicyWrites;
+      if (expectedRevision === null || expectedPolicyWrites === null) {
         setActivationError(
-          'Could not read the current Server catalog revision. Check current state before continuing.'
+          'Only a Server administrator can turn on an outside system. Run Check proposal as a Server administrator.'
         );
         return;
       }
@@ -682,6 +838,9 @@ export function OutsideSystemsScreen() {
           catalogScope: { kind: 'server' },
           entryId: preview.entryId,
           expectedRevision,
+          expectedProposalDigest: preview.proposalDigest,
+          proposedEndpoint: preview.endpoint,
+          expectedPolicyWrites,
           requestId: stageRequestId,
           declaration: checkedDeclaration,
         });
@@ -817,9 +976,10 @@ export function OutsideSystemsScreen() {
     if (current.steps.select.status === 'pending' || current.steps.select.status === 'failed') {
       const selectRequestId = current.steps.select.requestId ?? createRequestId();
       const expectedRevision = current.observedCatalogRevision;
-      if (expectedRevision === null) {
+      const expectedPolicyWrites = current.observedPolicyWrites;
+      if (expectedRevision === null || expectedPolicyWrites === null) {
         setActivationError(
-          'Could not read the current Server catalog revision. Check current state before continuing.'
+          'Only a Server administrator can turn on an outside system. Run Check proposal as a Server administrator.'
         );
         return;
       }
@@ -834,6 +994,9 @@ export function OutsideSystemsScreen() {
           catalogScope: { kind: 'server' },
           entryId: preview.entryId,
           expectedRevision,
+          expectedProposalDigest: preview.proposalDigest,
+          expectedPolicyWrites,
+          confirmedVersionHeaders: uniqueConfirmedVersionHeaders(preview),
           requestId: selectRequestId,
           versionDigest,
           connection: {
@@ -860,28 +1023,42 @@ export function OutsideSystemsScreen() {
           { observedCatalogRevision: selected.revision }
         );
         setInspectEntryId(preview.entryId);
-        if (selectedWorkspaceIds[0]) setReadWorkspaceId(selectedWorkspaceIds[0]);
+        if (selectedWorkspaceIds[0]) {
+          if (readWorkspaceId !== selectedWorkspaceIds[0]) resetReadVerification();
+          setReadWorkspaceId(selectedWorkspaceIds[0]);
+        }
+        await installedConnectors.refetch();
       } catch (error) {
         handleStepFailure('select', error, 'Could not turn on this outside system.');
       }
     }
   }
 
-  async function handleInspectInstalled() {
-    const target = inspectEntryId.trim();
+  async function handleInspectInstalled(overrideEntryId?: string) {
+    const target = (overrideEntryId ?? inspectEntryId).trim();
     if (!target) {
       setInspectError('Enter the entry ID of an installed outside system.');
       return;
     }
+    if (overrideEntryId) setInspectEntryId(target);
     setInspectBusy(true);
     setInspectError(null);
     setDisableNotice(null);
+    setDisableUnknown(false);
     try {
       const result = await client.operations['administration.connector-inspect']({
         catalogScope: { kind: 'server' },
         entryId: target,
       });
       setInspected(result);
+      if (
+        disableRequestRef.current &&
+        (disableRequestRef.current.entryId !== result.entry.id ||
+          disableRequestRef.current.expectedRevision !== result.revision ||
+          !result.entry.binding?.enabled)
+      ) {
+        disableRequestRef.current = null;
+      }
     } catch (error) {
       setInspected(null);
       if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
@@ -895,27 +1072,66 @@ export function OutsideSystemsScreen() {
   }
 
   async function handleDisableInstalled() {
-    if (!inspected) return;
+    if (!inspected || disableBusy) return;
     setDisableBusy(true);
     setDisableNotice(null);
     setInspectError(null);
+
+    const existing = disableRequestRef.current;
+    const requestId =
+      existing &&
+      existing.entryId === inspected.entry.id &&
+      existing.expectedRevision === inspected.revision
+        ? existing.requestId
+        : createRequestId();
+    disableRequestRef.current = {
+      entryId: inspected.entry.id,
+      expectedRevision: inspected.revision,
+      requestId,
+    };
+
+    let disabledRevision: number;
     try {
       const result = await client.operations['administration.connector-disable']({
         catalogScope: { kind: 'server' },
         entryId: inspected.entry.id,
         expectedRevision: inspected.revision,
-        requestId: createRequestId(),
+        requestId,
       });
-      setDisableNotice(
-        `Turned off ${inspected.entry.id} at catalog revision ${result.revision}. Later calls will stop.`
-      );
+      disabledRevision = result.revision;
+      disableRequestRef.current = null;
+      setDisableUnknown(false);
+    } catch (error) {
+      const kind = classifyActivationError(error);
+      if (kind === 'denied') {
+        setAccessDenied(true);
+      } else if (kind === 'unknown') {
+        setDisableUnknown(true);
+        setInspectError(
+          'Reply lost while turning off this outside system. Inspect the system first to check whether it is already off before trying again.'
+        );
+      } else {
+        disableRequestRef.current = null;
+        setInspectError(safeOperationMessage(error, 'Could not turn off that outside system.'));
+      }
+      setDisableBusy(false);
+      return;
+    }
+
+    setDisableNotice(
+      `Turned off ${inspected.entry.id} at catalog revision ${disabledRevision}. Later calls will stop.`
+    );
+    try {
       const refreshed = await client.operations['administration.connector-inspect']({
         catalogScope: { kind: 'server' },
         entryId: inspected.entry.id,
       });
       setInspected(refreshed);
-    } catch (error) {
-      setInspectError(safeOperationMessage(error, 'Could not turn off that outside system.'));
+      await installedConnectors.refetch();
+    } catch {
+      setInspectError(
+        `Turned off ${inspected.entry.id}, but OpenKit could not reload its updated details. Select Inspect system to refresh.`
+      );
     } finally {
       setDisableBusy(false);
     }
@@ -927,6 +1143,7 @@ export function OutsideSystemsScreen() {
       setReadSearchError('Select a Workspace to search available read Actions.');
       return;
     }
+    const targetEntryId = preview?.entryId ?? inspectEntryId.trim();
     setReadSearchBusy(true);
     setReadSearchError(null);
     setReadRunError(null);
@@ -934,17 +1151,21 @@ export function OutsideSystemsScreen() {
     try {
       const found = await client.operations['action.search']({
         workspaceId: targetWs,
-        query: preview?.entryId ?? '',
+        query: targetEntryId,
         limit: 50,
       });
       const connectorReads = found.items.filter(
         (item): item is ConnectorSearchItem =>
-          item.key.origin === 'connector' && item.effect === 'read'
+          item.key.origin === 'connector' &&
+          item.key.scope.kind === 'server' &&
+          item.effect === 'read' &&
+          (!targetEntryId || item.key.entryId === targetEntryId)
       );
       setReadActions(connectorReads);
       const first = connectorReads[0];
-      setSelectedReadKey(first ? `${first.key.entryId}:${first.key.actionId}` : '');
+      setSelectedReadKey(first ? readActionPinId(first) : '');
     } catch (error) {
+      resetReadVerification();
       setReadSearchError(safeOperationMessage(error, 'Could not list read Actions.'));
     } finally {
       setReadSearchBusy(false);
@@ -953,9 +1174,7 @@ export function OutsideSystemsScreen() {
 
   async function handleRunRead() {
     const targetWs = readWorkspaceId || currentWorkspaceId || workspaceChoices[0]?.id || '';
-    const chosen = readActions.find(
-      (item) => `${item.key.entryId}:${item.key.actionId}` === selectedReadKey
-    );
+    const chosen = readActions.find((item) => readActionPinId(item) === selectedReadKey);
     if (!targetWs || !chosen) {
       setReadRunError('Search for and select a read Action first.');
       return;
@@ -988,6 +1207,9 @@ export function OutsideSystemsScreen() {
         incomplete: response.incomplete === true,
       });
     } catch (error) {
+      if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
+        resetReadVerification();
+      }
       setReadRunError(safeOperationMessage(error, 'The read Action did not complete.'));
     } finally {
       setReadRunBusy(false);
@@ -1011,11 +1233,11 @@ export function OutsideSystemsScreen() {
     selectedSecretRefId,
   });
 
-  const unknownStepActive = hasUnknownActivationStep(activation);
   const completedActivation = isActivationComplete(activation);
   const runningStep = Boolean(
     activation && STEP_ORDER.some((key) => activation.steps[key].status === 'running')
   );
+  const inputsLocked = runningStep || completedActivation || unknownStepActive || verifyingState;
   const activePrimaryAction: 'check' | 'verify' | 'activate' | 'none' = unknownStepActive
     ? 'verify'
     : !preview || dirtySinceCheck
@@ -1043,7 +1265,7 @@ export function OutsideSystemsScreen() {
         <EmptyState
           icon="key"
           title="Outside systems access denied"
-          hint="Current deployment-administrator authority is required to turn on an outside system."
+          hint="Only a Server administrator can turn on an outside system."
         />
       ) : workspacesQuery.isLoading ? (
         <Skeleton lines={6} />
@@ -1068,7 +1290,7 @@ export function OutsideSystemsScreen() {
                   markInputsChanged();
                 }}
                 placeholder="issue-tracker"
-                isDisabled={connection.failed || checking}
+                isDisabled={connection.failed || checking || unknownStepActive || verifyingState}
               />
               <TextField
                 label="HTTPS address"
@@ -1078,7 +1300,7 @@ export function OutsideSystemsScreen() {
                   markInputsChanged();
                 }}
                 placeholder="https://api.example.com"
-                isDisabled={connection.failed || checking}
+                isDisabled={connection.failed || checking || unknownStepActive || verifyingState}
               />
             </div>
 
@@ -1087,10 +1309,10 @@ export function OutsideSystemsScreen() {
                 label="Workspace for check"
                 selectedKey={checkWorkspaceId}
                 onSelectionChange={(key) => {
-                  if (key !== null) setCheckWorkspaceId(String(key));
+                  if (key !== null && !unknownStepActive) setCheckWorkspaceId(String(key));
                 }}
                 items={workspaceChoices}
-                isDisabled={connection.failed || checking}
+                isDisabled={connection.failed || checking || unknownStepActive || verifyingState}
               />
             ) : null}
 
@@ -1110,7 +1332,7 @@ export function OutsideSystemsScreen() {
                   markInputsChanged();
                 }}
                 placeholder='{"entryId":"issue-tracker","endpoint":"https://api.example.com","declaration":{"kind":"http-openapi",...}}'
-                disabled={connection.failed || checking}
+                disabled={connection.failed || checking || unknownStepActive || verifyingState}
                 className="w-full resize-y rounded-ok border border-border bg-card px-3 py-2 font-mono text-xs text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
               />
               <p className="text-xs text-fg-muted">
@@ -1128,7 +1350,7 @@ export function OutsideSystemsScreen() {
               onChange={(event) => {
                 const file = event.currentTarget.files?.[0];
                 event.currentTarget.value = '';
-                if (!file) return;
+                if (!file || unknownStepActive) return;
                 void file.text().then(
                   (text) => applyLoadedProposalText(text, `Loaded file ${file.name}.`),
                   () => setParseError('Could not read that proposal file.')
@@ -1139,14 +1361,20 @@ export function OutsideSystemsScreen() {
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant={activePrimaryAction === 'check' ? 'accent' : 'secondary'}
-                isDisabled={connection.failed || checking || !proposalText.trim()}
+                isDisabled={
+                  connection.failed ||
+                  checking ||
+                  unknownStepActive ||
+                  verifyingState ||
+                  !proposalText.trim()
+                }
                 onPress={() => void handleCheckProposal()}
               >
                 {checking ? 'Checking proposal…' : 'Check proposal'}
               </Button>
               <Button
                 variant="secondary"
-                isDisabled={connection.failed || checking}
+                isDisabled={connection.failed || checking || unknownStepActive || verifyingState}
                 onPress={() => fileInputRef.current?.click()}
               >
                 Upload proposal file
@@ -1396,7 +1624,7 @@ export function OutsideSystemsScreen() {
                 <Switch
                   isSelected={confirmedAddress}
                   onChange={setConfirmedAddress}
-                  isDisabled={runningStep || completedActivation}
+                  isDisabled={inputsLocked}
                 >
                   I compared {preview.endpoint} against an independent vendor source.
                 </Switch>
@@ -1404,7 +1632,7 @@ export function OutsideSystemsScreen() {
                   <Switch
                     isSelected={confirmedReads}
                     onChange={setConfirmedReads}
-                    isDisabled={runningStep || completedActivation}
+                    isDisabled={inputsLocked}
                   >
                     I checked the vendor documentation and confirmed each Action marked read makes
                     no change to the outside system.
@@ -1414,7 +1642,7 @@ export function OutsideSystemsScreen() {
                   <Switch
                     isSelected={confirmedVersionHeaders}
                     onChange={setConfirmedVersionHeaders}
-                    isDisabled={runningStep || completedActivation}
+                    isDisabled={inputsLocked}
                   >
                     I confirm each declared version header only selects the vendor interface version
                     at this destination.
@@ -1435,7 +1663,7 @@ export function OutsideSystemsScreen() {
                     }}
                     placeholder="team-account"
                     description="Identifies which vendor account this connection reaches."
-                    isDisabled={runningStep || completedActivation}
+                    isDisabled={inputsLocked}
                   />
                   <TextField
                     label="Connection ID"
@@ -1446,7 +1674,7 @@ export function OutsideSystemsScreen() {
                     }}
                     placeholder="issue-tracker-main"
                     description="Lowercase letters, numbers, and hyphens."
-                    isDisabled={runningStep || completedActivation}
+                    isDisabled={inputsLocked}
                   />
                 </div>
 
@@ -1456,13 +1684,17 @@ export function OutsideSystemsScreen() {
                       <TextField
                         key={field.name}
                         label={`Connection field: ${field.name}${field.required ? ' (required)' : ''}`}
-                        description={field.description}
+                        description={
+                          field.description
+                            ? `Author note (not verified by OpenKit): ${redactSecretShapedText(field.description)} Do not enter secrets here.`
+                            : 'Author-declared connection value. Do not enter secrets here.'
+                        }
                         value={connectionValues[field.name] ?? ''}
                         onChange={(value) => {
                           setConnectionValues((prev) => ({ ...prev, [field.name]: value }));
                           invalidateUnsavedGrant();
                         }}
-                        isDisabled={runningStep || completedActivation}
+                        isDisabled={inputsLocked}
                       />
                     ))}
                   </div>
@@ -1480,7 +1712,7 @@ export function OutsideSystemsScreen() {
                           <Switch
                             key={ws.id}
                             isSelected={checked}
-                            isDisabled={runningStep || completedActivation}
+                            isDisabled={inputsLocked}
                             onChange={(next) => {
                               setSelectedWorkspaceIds((prev) =>
                                 next
@@ -1522,8 +1754,7 @@ export function OutsideSystemsScreen() {
                         type="password"
                         autoComplete="off"
                         disabled={
-                          runningStep ||
-                          completedActivation ||
+                          inputsLocked ||
                           Boolean(selectedSecretRefId) ||
                           activation.steps.secret.status === 'saved'
                         }
@@ -1549,8 +1780,7 @@ export function OutsideSystemsScreen() {
                           })),
                         ]}
                         isDisabled={
-                          runningStep ||
-                          completedActivation ||
+                          inputsLocked ||
                           (activation.steps.secret.status === 'saved' && !selectedSecretRefId)
                         }
                       />
@@ -1651,7 +1881,13 @@ export function OutsideSystemsScreen() {
                   label="Workspace"
                   selectedKey={readWorkspaceId}
                   onSelectionChange={(key) => {
-                    if (key !== null) setReadWorkspaceId(String(key));
+                    if (key !== null) {
+                      const nextWs = String(key);
+                      if (nextWs !== readWorkspaceId) {
+                        resetReadVerification();
+                        setReadWorkspaceId(nextWs);
+                      }
+                    }
                   }}
                   items={workspaceChoices}
                   isDisabled={connection.failed || readSearchBusy || readRunBusy}
@@ -1674,10 +1910,14 @@ export function OutsideSystemsScreen() {
                   label="Read Action"
                   selectedKey={selectedReadKey}
                   onSelectionChange={(key) => {
-                    if (key !== null) setSelectedReadKey(String(key));
+                    if (key !== null) {
+                      setSelectedReadKey(String(key));
+                      setReadResult(null);
+                      setReadRunError(null);
+                    }
                   }}
                   items={readActions.map((item) => ({
-                    id: `${item.key.entryId}:${item.key.actionId}`,
+                    id: readActionPinId(item),
                     label: `${item.key.entryId} · ${item.key.actionId}`,
                   }))}
                   isDisabled={connection.failed || readRunBusy}
@@ -1729,7 +1969,7 @@ export function OutsideSystemsScreen() {
             ) : null}
           </Card>
 
-          {/* 5. Inspect or turn off an installed outside system */}
+          {/* 5. Installed outside systems & inspect/disable */}
           <Card className="flex flex-col gap-4">
             <div className="flex flex-col gap-1">
               <h2 className="text-lg font-heading text-fg-strong">Inspect an installed system</h2>
@@ -1738,6 +1978,38 @@ export function OutsideSystemsScreen() {
                 off for later calls.
               </p>
             </div>
+            {(installedConnectors.data?.entries.length ?? 0) > 0 ? (
+              <div className="flex flex-col gap-1">
+                {installedConnectors.data!.entries.map((entry) => (
+                  <ListRow key={entry.id} className="flex-wrap">
+                    <div className="min-w-0 flex-1">
+                      <p className="font-mono text-sm font-bold text-fg-strong">{entry.id}</p>
+                      <p className="text-xs text-fg-muted">
+                        {entry.binding &&
+                        'kind' in entry.binding.connection &&
+                        entry.binding.connection.kind === 'http-openapi'
+                          ? `${entry.binding.connection.endpoint} · Account ${redactSecretShapedText(entry.binding.connection.accountId)}`
+                          : 'Saved on Server'}
+                      </p>
+                    </div>
+                    <StatusLight
+                      tone={
+                        entry.removed ? 'neutral' : entry.binding?.enabled ? 'positive' : 'notice'
+                      }
+                      size="sm"
+                    >
+                      {entry.removed ? 'Removed' : entry.binding?.enabled ? 'Active' : 'Inactive'}
+                    </StatusLight>
+                    <ActionButton
+                      isDisabled={connection.failed || inspectBusy}
+                      onPress={() => void handleInspectInstalled(entry.id)}
+                    >
+                      Inspect
+                    </ActionButton>
+                  </ListRow>
+                ))}
+              </div>
+            ) : null}
             <div className="flex flex-wrap items-end gap-2">
               <TextField
                 label="Installed entry ID"
@@ -1799,7 +2071,7 @@ export function OutsideSystemsScreen() {
                 {inspected.entry.binding?.enabled && !inspected.entry.removed ? (
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <ActionButton
-                      isDisabled={connection.failed || disableBusy}
+                      isDisabled={connection.failed || disableBusy || disableUnknown}
                       onPress={() => void handleDisableInstalled()}
                     >
                       {disableBusy ? 'Turning off…' : 'Turn off system'}

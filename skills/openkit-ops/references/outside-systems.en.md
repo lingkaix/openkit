@@ -251,12 +251,15 @@ Use the administrator CLI (`openkit`) with one JSON object on stdin and a unique
 openkit ops describe action.connector-check
 openkit ops call action.connector-check --input - < proposal-check-input.json
 
-# 2. Inspect current Server catalog state before staging (404 when new; use administration.server-mcp-list for revision 0)
+# 2. List installed Server outside systems or inspect one entry for its current catalog revision
+openkit ops call administration.connector-list --input - <<'EOF'
+{}
+EOF
 openkit ops call administration.connector-inspect --input - <<'EOF'
 {"catalogScope":{"kind":"server"},"entryId":"issue-tracker"}
 EOF
 
-# 3. Stage the checked definition (does not change any active connection)
+# 3. Stage the checked definition (pass expectedRevision, expectedProposalDigest, proposedEndpoint, expectedPolicyWrites)
 openkit ops describe administration.connector-stage
 openkit ops call administration.connector-stage --input - < stage-input.json
 
@@ -265,7 +268,7 @@ openkit ops call administration.connector-stage --input - < stage-input.json
 openkit ops describe vault.server-mcp-secret-create
 openkit ops describe vault.server-mcp-grant-create
 
-# 5. Select the reviewed version and connection for chosen Workspaces (people audience)
+# 5. Select the reviewed version and connection (pass expectedRevision, expectedProposalDigest, expectedPolicyWrites, confirmedVersionHeaders)
 openkit ops describe administration.connector-select
 openkit ops call administration.connector-select --input - < select-input.json
 

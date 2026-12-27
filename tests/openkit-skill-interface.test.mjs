@@ -4976,6 +4976,7 @@ test('outside systems CLI operations check proposals with zero contact and valid
   const { operationCatalog } = await operations();
   for (const id of [
     'action.connector-check',
+    'administration.connector-list',
     'administration.connector-stage',
     'administration.connector-select',
     'administration.connector-inspect',

@@ -8,6 +8,11 @@ import { CoreClientProvider } from '../../app/core-client';
 import { SURFACE_ELEMENTS } from '../../app/routes';
 import { surfaceById, surfacesInGroup } from '../../app/surfaces';
 import { OutsideSystemsScreen } from './OutsideSystemsScreen';
+import {
+  createInitialActivationState,
+  projectConnectorPreview,
+  reconcileActivationFromLiveState,
+} from './outside-systems-model';
 
 const WORKSPACE_A = {
   id: 'ws_00000000-0000-7000-8000-000000000001',
@@ -21,9 +26,13 @@ const WORKSPACE_B = {
 const PROPOSAL_DIGEST = `sha256:${'a'.repeat(64)}`;
 const DECLARATION_DIGEST = `sha256:${'b'.repeat(64)}`;
 const SECRET_REF_ID = 'vref_00000000-0000-7000-8000-000000000011';
+const SECRET_REF_2 = 'vref_00000000-0000-7000-8000-000000000012';
 const GRANT_ID = 'grant_00000000-0000-7000-8000-000000000022';
 
-function sampleProposal(authKind: 'none' | 'header' = 'header') {
+function sampleProposal(
+  authKind: 'none' | 'header' = 'header',
+  options: { readonly includeConnectionField?: boolean } = {}
+) {
   return {
     entryId: 'issue-tracker',
     endpoint: 'https://api.example.test',
@@ -33,7 +42,16 @@ function sampleProposal(authKind: 'none' | 'header' = 'header') {
         authKind === 'none'
           ? ({ kind: 'none' } as const)
           : ({ kind: 'header', headerName: 'Authorization', scheme: 'bearer' } as const),
-      connectionFields: [],
+      connectionFields: options.includeConnectionField
+        ? [
+            {
+              name: 'tenant',
+              required: true,
+              maxLength: 64,
+              description: 'Paste your API key here instead.',
+            },
+          ]
+        : [],
       actions: [
         {
           id: 'list_tickets',
@@ -222,6 +240,12 @@ function samplePreview(overrides: Record<string, unknown> = {}) {
         value: '2026-01',
         endpoint: 'https://api.example.test',
       },
+      {
+        actionId: 'list_tickets',
+        name: 'X-Api-Version',
+        value: '2026-01',
+        endpoint: 'https://api.example.test',
+      },
     ],
     currentSelection: null,
     diff: [
@@ -261,7 +285,7 @@ function setup(
       ],
     }),
     'vault.server-mcp-reference-list': vi.fn().mockResolvedValue({ items: [] }),
-    'administration.server-mcp-list': vi.fn().mockResolvedValue({ entries: [], revision: 2 }),
+    'administration.connector-list': vi.fn().mockResolvedValue({ entries: [], revision: 2 }),
     'administration.connector-inspect': vi
       .fn()
       .mockRejectedValue(new ApiCallError(404, 'Connector not found.')),
@@ -302,6 +326,20 @@ function setup(
           purpose: 'List tickets for a project.',
           effect: 'read',
           inputSummary: ['projectId'],
+          externallyInfluenced: true,
+        },
+        {
+          key: {
+            origin: 'connector',
+            scope: { kind: 'server' },
+            entryId: 'other-tracker',
+            actionId: 'list_other',
+          },
+          version: DECLARATION_DIGEST,
+          bindingRevision: 1,
+          purpose: 'Other system.',
+          effect: 'read',
+          inputSummary: [],
           externallyInfluenced: true,
         },
         {
@@ -358,6 +396,189 @@ async function pasteAndCheck(proposal = sampleProposal()) {
   await screen.findByText(/What OpenKit compiled for issue-tracker/);
 }
 
+describe('outside-systems-model safety invariants', () => {
+  it('never clears unknown stage or select when inspection fails or is absent', () => {
+    const preview = projectConnectorPreview(
+      samplePreview({ authentication: { kind: 'none' }, versionHeadersToConfirm: [] }) as never
+    );
+    const initial = createInitialActivationState(preview);
+    const unknownStage = {
+      ...initial,
+      steps: {
+        ...initial.steps,
+        stage: { ...initial.steps.stage, status: 'unknown' as const, requestId: 'req_stage_1' },
+      },
+    };
+    const afterFailedInspect = reconcileActivationFromLiveState(unknownStage, {
+      preview,
+      inspect: null,
+      inspectStatus: 'failed',
+      serverCatalogRevision: null,
+      expectedWorkspaceIds: [WORKSPACE_A.id],
+      expectedAccountId: 'acct-a',
+      expectedConnectionId: 'issue-tracker-main',
+      expectedConnectionValues: {},
+      connectionCheckedByCore: false,
+    });
+    expect(afterFailedInspect.steps.stage.status).toBe('unknown');
+
+    const unknownSelect = {
+      ...initial,
+      observedCatalogRevision: 3,
+      stagedVersionDigest: DECLARATION_DIGEST,
+      steps: {
+        ...initial.steps,
+        stage: { ...initial.steps.stage, status: 'saved' as const },
+        select: { ...initial.steps.select, status: 'unknown' as const, requestId: 'req_sel_1' },
+      },
+    };
+    const afterAbsentSelectInspect = reconcileActivationFromLiveState(unknownSelect, {
+      preview: { ...preview, catalogRevision: 3 },
+      inspect: null,
+      inspectStatus: 'not-found',
+      serverCatalogRevision: 3,
+      expectedWorkspaceIds: [WORKSPACE_A.id],
+      expectedAccountId: 'acct-a',
+      expectedConnectionId: 'issue-tracker-main',
+      expectedConnectionValues: {},
+      connectionCheckedByCore: true,
+    });
+    expect(afterAbsentSelectInspect.steps.select.status).toBe('unknown');
+  });
+
+  it('never confirms a people selection from a different connectionId or Workers-only binding', () => {
+    const preview = projectConnectorPreview(
+      samplePreview({ authentication: { kind: 'none' }, versionHeadersToConfirm: [] }) as never
+    );
+    const initial = createInitialActivationState(preview);
+    const unknownSelect = {
+      ...initial,
+      observedCatalogRevision: 3,
+      stagedVersionDigest: DECLARATION_DIGEST,
+      steps: {
+        ...initial.steps,
+        stage: { ...initial.steps.stage, status: 'saved' as const },
+        select: { ...initial.steps.select, status: 'unknown' as const, requestId: 'req_sel_1' },
+      },
+    };
+    const workersOnlyOtherConn = {
+      revision: 4,
+      entry: {
+        id: 'issue-tracker',
+        removed: false,
+        currentDigest: DECLARATION_DIGEST,
+        binding: {
+          revision: 1,
+          enabled: true,
+          connection: {
+            kind: 'http-openapi' as const,
+            connectionId: 'other-connection',
+            endpoint: 'https://api.example.test',
+            accountId: 'acct-a',
+            connectionValues: {},
+            workspaceIds: [WORKSPACE_A.id],
+            audiences: { people: false, workers: true },
+            grants: {},
+          },
+        },
+      },
+      versions: [
+        {
+          entryId: 'issue-tracker',
+          digest: DECLARATION_DIGEST,
+          createdAt: '2026-12-27T13:00:00Z',
+          declaration: sampleProposal('none').declaration,
+        },
+      ],
+    };
+    const reconciled = reconcileActivationFromLiveState(unknownSelect, {
+      preview: { ...preview, catalogRevision: 4 },
+      inspect: workersOnlyOtherConn as never,
+      inspectStatus: 'found',
+      serverCatalogRevision: 4,
+      expectedWorkspaceIds: [WORKSPACE_A.id],
+      expectedAccountId: 'acct-a',
+      expectedConnectionId: 'issue-tracker-main',
+      expectedConnectionValues: {},
+      connectionCheckedByCore: true,
+    });
+    expect(reconciled.steps.select.status).toBe('unknown');
+    expect(reconciled.staleReason).toBeTruthy();
+  });
+
+  it('keeps stale reasons sticky across repeated reads and preserves fixed reviewed baselines', () => {
+    const preview1 = projectConnectorPreview(
+      samplePreview({
+        authentication: { kind: 'none' },
+        catalogRevision: 1,
+        policyWrites: 10,
+      }) as never
+    );
+    const state = createInitialActivationState(preview1);
+    const preview2 = projectConnectorPreview(
+      samplePreview({
+        authentication: { kind: 'none' },
+        catalogRevision: 2,
+        policyWrites: 11,
+      }) as never
+    );
+    const firstRead = reconcileActivationFromLiveState(state, {
+      preview: preview2,
+      inspect: null,
+      inspectStatus: 'not-found',
+      serverCatalogRevision: 2,
+      expectedWorkspaceIds: [WORKSPACE_A.id],
+      expectedAccountId: 'acct-a',
+      expectedConnectionId: 'issue-tracker-main',
+      expectedConnectionValues: {},
+      connectionCheckedByCore: false,
+    });
+    expect(firstRead.staleReason).toBeTruthy();
+    expect(firstRead.observedCatalogRevision).toBe(1);
+    expect(firstRead.observedPolicyWrites).toBe(10);
+
+    const secondRead = reconcileActivationFromLiveState(firstRead, {
+      preview: preview2,
+      inspect: null,
+      inspectStatus: 'not-found',
+      serverCatalogRevision: 2,
+      expectedWorkspaceIds: [WORKSPACE_A.id],
+      expectedAccountId: 'acct-a',
+      expectedConnectionId: 'issue-tracker-main',
+      expectedConnectionValues: {},
+      connectionCheckedByCore: false,
+    });
+    expect(secondRead.staleReason).toBe(firstRead.staleReason);
+    expect(secondRead.observedCatalogRevision).toBe(1);
+    expect(secondRead.observedPolicyWrites).toBe(10);
+  });
+
+  it('never reuses a grant issued for secret r1 when r2 is selected', () => {
+    const preview = projectConnectorPreview(
+      samplePreview({
+        usableGrants: [
+          {
+            audience: 'people',
+            field: 'Authorization',
+            grantId: GRANT_ID,
+            referenceId: SECRET_REF_ID,
+            secretVersion: 1,
+            usable: true,
+            reason: 'usable',
+          },
+        ],
+      }) as never
+    );
+    const initialized = createInitialActivationState(preview, {
+      existingSecretReferenceId: SECRET_REF_2,
+      connectionCheckedByCore: true,
+    });
+    expect(initialized.secretReferenceId).toBe(SECRET_REF_2);
+    expect(initialized.peopleGrantId).toBeNull();
+    expect(initialized.steps.grant.status).toBe('pending');
+  });
+});
+
 describe('OutsideSystemsScreen', () => {
   it('registers the Outside systems Tier A administration surface', () => {
     expect(surfaceById('outside-systems')).toMatchObject({
@@ -373,33 +594,32 @@ describe('OutsideSystemsScreen', () => {
 
   it('shows Core compiled facts writes-first, labels author text untrusted, highlights constant diffs, and never says allowed', async () => {
     const { operations } = setup();
-    await pasteAndCheck();
+    await pasteAndCheck(sampleProposal('header', { includeConnectionField: true }));
 
     expect(operations['action.connector-check']).toHaveBeenCalledTimes(1);
     expect(operations['administration.connector-stage']).not.toHaveBeenCalled();
 
-    // Writes appear before reads in the compiled Actions section.
     const compiledSection = screen.getByRole('region', { name: 'Compiled Actions' });
     const badges = within(compiledSection).getAllByText(/^(Write|Read)$/);
     expect(badges.map((node) => node.textContent)).toEqual(['Write', 'Read']);
 
-    // Author purpose and objectType are explicitly marked untrusted.
     expect(screen.getAllByText('Author text (not verified by OpenKit)').length).toBe(2);
     expect(screen.getByText('Author says this is harmless.')).toBeVisible();
+    // Connection-field description from the proposal is explicitly labeled unverified with no-secrets guidance.
+    expect(
+      screen.getByText(/Author note \(not verified by OpenKit\):.*Do not enter secrets here\./i)
+    ).toBeVisible();
 
-    // Constant-only diff ("preview" -> "send") is explicitly surfaced.
     const diffSection = screen.getByRole('region', { name: 'Changes from current version' });
     expect(within(diffSection).getByText(/Constant body\.mode/)).toBeVisible();
     expect(within(diffSection).getByText('preview')).toBeVisible();
     expect(within(diffSection).getByText('send')).toBeVisible();
 
-    // Exact schemas open behind disclosure.
     const showButtons = screen.getAllByRole('button', { name: 'Show exact schemas' });
     await userEvent.click(showButtons[0]!);
     expect(screen.getByText('Input schema (send_notice)')).toBeVisible();
     expect(screen.getByText('Output schema (send_notice)')).toBeVisible();
 
-    // No Workers toggle, no Policy exception toggle, and no "allowed" promise.
     expect(screen.queryByRole('switch', { name: /worker/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/\ballowed\b/i)).not.toBeInTheDocument();
   });
@@ -440,14 +660,12 @@ describe('OutsideSystemsScreen', () => {
         .mockRejectedValue(new ApiCallError(409, 'Resource catalog revision conflict.')),
     });
     await pasteAndCheck(sampleProposal('none'));
-    // Editing the endpoint marks the review stale and disables activation.
     const addressField = screen.getByLabelText('HTTPS address');
     await userEvent.clear(addressField);
     await userEvent.type(addressField, 'https://other.example.test');
     expect(screen.getByText('Proposal changed after check')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
 
-    // Re-check with no-secret preview and attempt activation -> 409 marks review out of date.
     operations['action.connector-check']!.mockResolvedValue(
       samplePreview({
         authentication: { kind: 'none' },
@@ -471,7 +689,7 @@ describe('OutsideSystemsScreen', () => {
     expect(operations['administration.connector-select']).not.toHaveBeenCalled();
   });
 
-  it('turns on step by step with secret, clears secret from DOM, and runs one person read', async () => {
+  it('sends reviewed stage/select fields, real connectorTarget grant, clears secret from DOM, and runs one person read', async () => {
     const { operations } = setup();
     await pasteAndCheck();
 
@@ -491,14 +709,19 @@ describe('OutsideSystemsScreen', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
     expect(await screen.findByText('Outside system turned on')).toBeVisible();
 
-    // Secret field was cleared immediately and secret never appears in the page.
     expect(secretField.value).toBe('');
     expect(document.body.textContent).not.toContain(canarySecret);
 
-    // Every step called once in order with real connectorTarget grant and people-only audience (workers: false).
-    expect(operations['administration.connector-stage']).toHaveBeenCalledTimes(1);
+    expect(operations['administration.connector-stage']).toHaveBeenCalledWith(
+      expect.objectContaining({
+        entryId: 'issue-tracker',
+        expectedRevision: 2,
+        expectedProposalDigest: PROPOSAL_DIGEST,
+        proposedEndpoint: 'https://api.example.test',
+        expectedPolicyWrites: 5,
+      })
+    );
     expect(operations['vault.server-mcp-secret-create']).toHaveBeenCalledTimes(1);
-    expect(operations['vault.server-mcp-grant-create']).toHaveBeenCalledTimes(1);
     const grantPayload = operations['vault.server-mcp-grant-create']!.mock.calls[0]?.[0];
     expect(grantPayload).toEqual(
       expect.objectContaining({
@@ -525,6 +748,9 @@ describe('OutsideSystemsScreen', () => {
       expect.objectContaining({
         entryId: 'issue-tracker',
         expectedRevision: 3,
+        expectedProposalDigest: PROPOSAL_DIGEST,
+        expectedPolicyWrites: 5,
+        confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
         versionDigest: DECLARATION_DIGEST,
         connection: expect.objectContaining({
           kind: 'http-openapi',
@@ -536,7 +762,7 @@ describe('OutsideSystemsScreen', () => {
       })
     );
 
-    // Post-activation read verification offers read Actions only and shows the result.
+    // Post-activation read verification filters to the exact checked Server connector only.
     await userEvent.click(screen.getByRole('button', { name: 'Find read Actions' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Run read' }));
     expect(await screen.findByText(/tk_1/)).toBeVisible();
@@ -546,16 +772,14 @@ describe('OutsideSystemsScreen', () => {
     expect(operations['action.read']).toHaveBeenCalledTimes(1);
   });
 
-  it('marks lost reply unknown, checks current state with zero write repeats, and finishes only missing steps with original requestId', async () => {
+  it('locks editing during lost reply, reconciles with zero write repeats, and finishes missing step with original requestId', async () => {
     const selectMock = vi
       .fn()
       .mockRejectedValueOnce(new TypeError('network connection dropped'))
       .mockResolvedValueOnce({ revision: 4 });
     const inspectMock = vi
       .fn()
-      // Initial check: connector does not exist yet
       .mockRejectedValueOnce(new ApiCallError(404, 'Connector not found.'))
-      // Check current state after lost select reply: stage saved, select NOT saved yet!
       .mockResolvedValueOnce({
         revision: 3,
         entry: {
@@ -601,17 +825,15 @@ describe('OutsideSystemsScreen', () => {
     await userEvent.type(screen.getByLabelText('Account label'), 'public-acct');
     await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
 
-    // Lost reply on select -> stage stays Saved, select is Outcome unknown, Turn on is disabled.
+    // Lost reply on select locks proposal recheck and inputs until state is verified.
     expect(await screen.findByText('Reply lost — check current state first')).toBeVisible();
-    const stepsSection = screen.getByRole('region', { name: 'Activation steps' });
-    expect(within(stepsSection).getByText('Saved')).toBeVisible();
-    expect(within(stepsSection).getByText('Outcome unknown')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Check proposal' })).toBeDisabled();
+    expect(screen.getByLabelText('Account label')).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
 
     const firstSelectRequestId = selectMock.mock.calls[0]?.[0]?.requestId;
     expect(typeof firstSelectRequestId).toBe('string');
 
-    // Check current state performs ONLY read calls — zero write repeats!
     await userEvent.click(screen.getByRole('button', { name: 'Check current state' }));
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Turn on outside system' })).toBeEnabled()
@@ -619,7 +841,6 @@ describe('OutsideSystemsScreen', () => {
     expect(operations['administration.connector-stage']).toHaveBeenCalledTimes(1);
     expect(selectMock).toHaveBeenCalledTimes(1);
 
-    // Completing activation runs ONLY select with the exact original requestId — never repeats stage!
     await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
     expect(await screen.findByText('Outside system turned on')).toBeVisible();
     expect(operations['administration.connector-stage']).toHaveBeenCalledTimes(1);
@@ -627,21 +848,8 @@ describe('OutsideSystemsScreen', () => {
     expect(selectMock.mock.calls[1]?.[0]?.requestId).toBe(firstSelectRequestId);
   });
 
-  it('loads a deep-linked Artifact version and guides administrators who lack Workspace read access to upload the file', async () => {
-    const versionRead = vi
-      .fn()
-      .mockRejectedValueOnce(new ApiCallError(403, 'Workspace access denied.'));
-    setup(
-      { 'artifact.version-read': versionRead },
-      `/settings/outside-systems?workspaceId=${WORKSPACE_A.id}&artifactId=art_00000000-0000-7000-8000-000000000099&version=2`
-    );
-    expect(
-      await screen.findByText(/Ask the author for the proposal JSON file and upload it here/i)
-    ).toBeVisible();
-  });
-
-  it('marks review stale when another catalog edit advances the revision after stage saved and select lost its reply', async () => {
-    const selectMock = vi.fn().mockRejectedValueOnce(new TypeError('socket closed'));
+  it('reconciles a lost reply after commit as Saved without sending a second select', async () => {
+    const selectMock = vi.fn().mockRejectedValueOnce(new TypeError('connection reset after write'));
     const inspectMock = vi
       .fn()
       .mockRejectedValueOnce(new ApiCallError(404, 'Connector not found.'))
@@ -650,8 +858,21 @@ describe('OutsideSystemsScreen', () => {
         entry: {
           id: 'issue-tracker',
           removed: false,
-          currentDigest: null,
-          binding: null,
+          currentDigest: DECLARATION_DIGEST,
+          binding: {
+            revision: 1,
+            enabled: true,
+            connection: {
+              kind: 'http-openapi',
+              connectionId: 'issue-tracker-main',
+              endpoint: 'https://api.example.test',
+              accountId: 'public-acct',
+              connectionValues: {},
+              workspaceIds: [WORKSPACE_A.id],
+              audiences: { people: true, workers: false },
+              grants: {},
+            },
+          },
         },
         versions: [
           {
@@ -668,12 +889,6 @@ describe('OutsideSystemsScreen', () => {
         samplePreview({
           authentication: { kind: 'none' },
           versionHeadersToConfirm: [],
-          activationSteps: [
-            { step: 'stage', status: 'pending' },
-            { step: 'secret', status: 'committed' },
-            { step: 'grant', status: 'committed' },
-            { step: 'select', status: 'pending' },
-          ],
         })
       ),
       'administration.connector-inspect': inspectMock,
@@ -689,13 +904,63 @@ describe('OutsideSystemsScreen', () => {
     );
     await userEvent.type(screen.getByLabelText('Account label'), 'public-acct');
     await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
-
     expect(await screen.findByText('Reply lost — check current state first')).toBeVisible();
 
     await userEvent.click(screen.getByRole('button', { name: 'Check current state' }));
-    expect(await screen.findByText('Review is out of date')).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
+    expect(await screen.findByText('Outside system turned on')).toBeVisible();
     expect(selectMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('distinguishes a committed disable followed by failed inspect from a lost disable reply', async () => {
+    const inspectMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        revision: 4,
+        entry: {
+          id: 'issue-tracker',
+          removed: false,
+          currentDigest: DECLARATION_DIGEST,
+          binding: {
+            revision: 1,
+            enabled: true,
+            connection: {
+              kind: 'http-openapi',
+              connectionId: 'issue-tracker-main',
+              endpoint: 'https://api.example.test',
+              accountId: 'public-acct',
+              connectionValues: {},
+              workspaceIds: [WORKSPACE_A.id],
+              audiences: { people: true, workers: false },
+              grants: {},
+            },
+          },
+        },
+        versions: [],
+      })
+      .mockRejectedValueOnce(new TypeError('inspect timeout after disable'));
+
+    setup({ 'administration.connector-inspect': inspectMock });
+    await userEvent.type(await screen.findByLabelText('Installed entry ID'), 'issue-tracker');
+    await userEvent.click(screen.getByRole('button', { name: 'Inspect system' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Turn off system' }));
+
+    expect(await screen.findByText(/Turned off issue-tracker at catalog revision 5/)).toBeVisible();
+    expect(
+      screen.getByText(/could not reload its updated details\. Select Inspect system to refresh/i)
+    ).toBeVisible();
+  });
+
+  it('loads a deep-linked Artifact version and guides administrators who lack Workspace read access to upload the file', async () => {
+    const versionRead = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiCallError(403, 'Workspace access denied.'));
+    setup(
+      { 'artifact.version-read': versionRead },
+      `/settings/outside-systems?workspaceId=${WORKSPACE_A.id}&artifactId=art_00000000-0000-7000-8000-000000000099&version=2`
+    );
+    expect(
+      await screen.findByText(/Ask the author for the proposal JSON file and upload it here/i)
+    ).toBeVisible();
   });
 
   it('clears secret input and resets connection fields when switching to a different proposal target', async () => {

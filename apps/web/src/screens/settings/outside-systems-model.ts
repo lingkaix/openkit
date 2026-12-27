@@ -5,6 +5,7 @@ import { redactSecretShapedText } from './secret-safe';
 export type ConnectorCheckInput = OperationInput<'action.connector-check'>;
 export type ConnectorCheckOutput = OperationOutput<'action.connector-check'>;
 export type ConnectorInspectOutput = OperationOutput<'administration.connector-inspect'>;
+export type ConnectorListOutput = OperationOutput<'administration.connector-list'>;
 export type GeneralConnectorDeclaration = ConnectorCheckInput['declaration'];
 export type GeneralConnectorAuth = ConnectorCheckOutput['authentication'];
 
@@ -98,10 +99,16 @@ export interface ProjectedAffectedRestriction {
 export interface ProjectedCurrentSelection {
   readonly versionDigest: string;
   readonly bindingRevision: number;
+  readonly connectionId: string | null;
   readonly endpoint: string;
   readonly accountId: string;
+  readonly connectionValues: Readonly<Record<string, string>> | null;
   readonly workspaceIds: readonly string[];
   readonly audiences: { readonly people: boolean; readonly workers: boolean };
+  readonly grants: {
+    readonly people?: { readonly secret?: string | undefined } | undefined;
+    readonly workers?: { readonly secret?: string | undefined } | undefined;
+  } | null;
   readonly enabled: boolean;
 }
 
@@ -154,6 +161,9 @@ export type ActivationStepStatus =
   | 'not-needed'
   | 'failed'
   | 'unknown';
+
+/** Explicit result of reading Server connector inspection state. */
+export type ServerInspectStatus = 'found' | 'not-found' | 'failed';
 
 /** State of one step in the activation workflow. */
 export interface ActivationStepRecord {
@@ -220,6 +230,67 @@ function asNumberArray(value: unknown): number[] {
   return Array.isArray(value)
     ? value.filter((item): item is number => typeof item === 'number' && Number.isFinite(item))
     : [];
+}
+
+function equalStringRecord(
+  left: Readonly<Record<string, string>> | null | undefined,
+  right: Readonly<Record<string, string>>
+): boolean {
+  if (!left) return false;
+  const leftKeys = Object.keys(left).sort();
+  const rightKeys = Object.keys(right).sort();
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every((key, index) => key === rightKeys[index] && left[key] === right[key]);
+}
+
+function equalStringSet(left: readonly string[], right: readonly string[]): boolean {
+  const a = [...new Set(left)].sort();
+  const b = [...new Set(right)].sort();
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+/** Deduplicates Core's `versionHeadersToConfirm` into `{ name, value }` pairs for `connector-select`. */
+export function uniqueConfirmedVersionHeaders(
+  preview: Pick<ProjectedConnectorPreview, 'versionHeadersToConfirm'>
+): { readonly name: string; readonly value: string }[] {
+  const seen = new Set<string>();
+  const out: { readonly name: string; readonly value: string }[] = [];
+  for (const header of preview.versionHeadersToConfirm) {
+    const key = `${header.name.toLowerCase()}=${header.value}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ name: header.name, value: header.value });
+  }
+  return out;
+}
+
+function matchingPeopleGrant(
+  preview: ProjectedConnectorPreview,
+  options: {
+    readonly connectionCheckedByCore: boolean;
+    readonly expectedSecretReferenceId: string | null;
+    readonly expectedGrantId?: string | null | undefined;
+  }
+): ProjectedUsableGrant | null {
+  if (!options.connectionCheckedByCore) return null;
+  if (preview.authentication.kind !== 'header') return null;
+  const expectedHeader = preview.authentication.headerName.toLowerCase();
+  for (const grant of preview.usableGrants) {
+    if (grant.audience !== 'people' || !grant.usable || !grant.grantId) continue;
+    const fieldLower = grant.field.toLowerCase();
+    if (fieldLower !== expectedHeader && fieldLower !== 'secret') continue;
+    if (
+      options.expectedSecretReferenceId !== null &&
+      grant.referenceId !== options.expectedSecretReferenceId
+    ) {
+      continue;
+    }
+    if (options.expectedGrantId && grant.grantId !== options.expectedGrantId) {
+      continue;
+    }
+    return grant;
+  }
+  return null;
 }
 
 /**
@@ -502,13 +573,19 @@ export function projectConnectorPreview(
         versionDigest: asString(currentSelObj.versionDigest),
         bindingRevision:
           typeof currentSelObj.bindingRevision === 'number' ? currentSelObj.bindingRevision : 0,
+        connectionId: fallback?.currentSelection?.connectionId ?? null,
         endpoint: asString(currentSelObj.endpoint),
         accountId: asString(currentSelObj.accountId),
-        workspaceIds: asStringArray(currentSelObj.workspaceIds),
+        connectionValues: fallback?.currentSelection?.connectionValues ?? null,
+        workspaceIds:
+          asStringArray(currentSelObj.workspaceIds).length > 0
+            ? asStringArray(currentSelObj.workspaceIds)
+            : (fallback?.currentSelection?.workspaceIds ?? []),
         audiences: {
-          people: asBoolean(currentSelAudiences?.people, true),
+          people: asBoolean(currentSelAudiences?.people, false),
           workers: asBoolean(currentSelAudiences?.workers, false),
         },
+        grants: fallback?.currentSelection?.grants ?? null,
         enabled: true,
       }
     : (fallback?.currentSelection ?? null);
@@ -571,7 +648,7 @@ export function projectConnectorPreview(
   };
 }
 
-/** Projects a general connector selection from `administration.connector-inspect`. */
+/** Projects a complete general connector selection from `administration.connector-inspect`. */
 export function currentSelectionFromInspect(
   inspect: ConnectorInspectOutput | null
 ): ProjectedCurrentSelection | null {
@@ -581,10 +658,16 @@ export function currentSelectionFromInspect(
   return {
     versionDigest: inspect.entry.currentDigest,
     bindingRevision: revision,
+    connectionId: connection.connectionId,
     endpoint: connection.endpoint,
     accountId: connection.accountId,
+    connectionValues: { ...connection.connectionValues },
     workspaceIds: [...connection.workspaceIds],
     audiences: { ...connection.audiences },
+    grants: {
+      ...(connection.grants.people ? { people: { ...connection.grants.people } } : {}),
+      ...(connection.grants.workers ? { workers: { ...connection.grants.workers } } : {}),
+    },
     enabled,
   };
 }
@@ -596,24 +679,39 @@ export function createInitialActivationState(
     readonly existingSecretReferenceId?: string | null | undefined;
     readonly inspect?: ConnectorInspectOutput | null | undefined;
     readonly fallbackCatalogRevision?: number | null | undefined;
+    readonly connectionCheckedByCore?: boolean | undefined;
   } = {}
 ): ActivationRunState {
   const needsSecret = preview.authentication.kind !== 'none';
   const inspect = options.inspect ?? null;
+  const connectionCheckedByCore = options.connectionCheckedByCore === true;
+  const selectedRef = options.existingSecretReferenceId || null;
+
+  // Never let a later unrelated inspection revision silently replace the checked catalog revision.
+  const reviewedCatalogRevision =
+    preview.catalogRevision !== null
+      ? preview.catalogRevision
+      : (inspect?.revision ?? options.fallbackCatalogRevision ?? null);
+  const inspectRevisionMismatch =
+    preview.catalogRevision !== null &&
+    inspect !== null &&
+    inspect.revision !== preview.catalogRevision;
+
   const alreadyStaged =
     preview.coreActivationSteps.some((s) => s.step === 'stage' && s.status === 'committed') ||
     (inspect?.versions.some((version) => version.digest === preview.declarationDigest) ?? false);
-  const existingGrant = preview.usableGrants.find(
-    (grant) => grant.audience === 'people' && grant.usable && grant.grantId
-  );
-  const hasExistingSecretRef = Boolean(options.existingSecretReferenceId);
+
+  const existingGrant = matchingPeopleGrant(preview, {
+    connectionCheckedByCore,
+    expectedSecretReferenceId: selectedRef,
+  });
 
   const stageStep: ActivationStepRecord = alreadyStaged
     ? {
         step: 'stage',
         status: 'saved',
         requestId: null,
-        detail: 'This definition version is already saved in the Server catalog.',
+        detail: 'This definition version is already saved on the Server.',
       }
     : {
         step: 'stage',
@@ -629,19 +727,26 @@ export function createInitialActivationState(
         requestId: null,
         detail: 'No secret is used by this definition.',
       }
-    : hasExistingSecretRef
+    : selectedRef
       ? {
           step: 'secret',
           status: 'saved',
           requestId: null,
           detail: 'Uses the selected Server Vault secret.',
         }
-      : {
-          step: 'secret',
-          status: 'pending',
-          requestId: null,
-          detail: 'Stores the entered secret in the Server Vault.',
-        };
+      : existingGrant?.referenceId
+        ? {
+            step: 'secret',
+            status: 'saved',
+            requestId: null,
+            detail: 'Uses the existing Server Vault secret bound to this connection.',
+          }
+        : {
+            step: 'secret',
+            status: 'pending',
+            requestId: null,
+            detail: 'Stores the entered secret in the Server Vault.',
+          };
 
   const grantStep: ActivationStepRecord = !needsSecret
     ? {
@@ -661,36 +766,36 @@ export function createInitialActivationState(
           step: 'grant',
           status: 'pending',
           requestId: null,
-          detail:
-            'Creates a Vault grant bound to this exact version, address, account, and Workspaces.',
+          detail: 'Limits the secret to this version, address, account, and chosen Workspaces.',
         };
 
-  const selectStep: ActivationStepRecord = preview.coreActivationSteps.some(
-    (s) => s.step === 'select' && s.status === 'committed'
-  )
-    ? {
-        step: 'select',
-        status: 'saved',
-        requestId: null,
-        detail: 'This reviewed version and connection are already active.',
-      }
-    : {
-        step: 'select',
-        status: 'pending',
-        requestId: null,
-        detail: 'Turns on the reviewed version for the chosen Workspaces.',
-      };
+  const selectStep: ActivationStepRecord =
+    connectionCheckedByCore &&
+    preview.coreActivationSteps.some((s) => s.step === 'select' && s.status === 'committed')
+      ? {
+          step: 'select',
+          status: 'saved',
+          requestId: null,
+          detail: 'This reviewed version and connection are already active.',
+        }
+      : {
+          step: 'select',
+          status: 'pending',
+          requestId: null,
+          detail: 'Turns on the reviewed version for the chosen Workspaces.',
+        };
 
   return {
     proposalDigest: preview.proposalDigest,
     declarationDigest: preview.declarationDigest,
-    observedCatalogRevision:
-      inspect?.revision ?? preview.catalogRevision ?? options.fallbackCatalogRevision ?? null,
+    observedCatalogRevision: reviewedCatalogRevision,
     observedPolicyWrites: preview.policyWrites,
     stagedVersionDigest: alreadyStaged ? preview.declarationDigest : null,
-    secretReferenceId: options.existingSecretReferenceId ?? existingGrant?.referenceId ?? null,
+    secretReferenceId: selectedRef ?? existingGrant?.referenceId ?? null,
     peopleGrantId: existingGrant?.grantId ?? null,
-    staleReason: null,
+    staleReason: inspectRevisionMismatch
+      ? 'Another Server catalog change finished while you were reviewing. Run Check proposal again before continuing.'
+      : null,
     steps: {
       stage: stageStep,
       secret: secretStep,
@@ -737,60 +842,92 @@ export function isActivationComplete(state: ActivationRunState | null): boolean 
 
 /**
  * Reconciles an interrupted activation against freshly read live Core state without repeating any write.
- * Detects committed steps, confirms missing steps, and flags stale catalog/Policy revisions.
+ *
+ * Safety invariants:
+ * - A failed or missing inspection read NEVER clears an `unknown` step to `pending`.
+ * - Selection confirmation requires exact equality of version, connectionId, endpoint, accountId,
+ *   connectionValues, workspaceIds, people-only audience (`people: true, workers: false`), and grant.
+ * - Checked catalog/Policy baselines stay fixed across repeated reads; stale reasons stay sticky
+ *   until a fresh review and reconfirmation.
+ * - Grants are matched only against the exact reviewed secret reference and checked connection;
+ *   an unrelated grant never clears an unknown secret creation.
  */
 export function reconcileActivationFromLiveState(
   state: ActivationRunState,
   input: {
     readonly preview: ProjectedConnectorPreview;
     readonly inspect: ConnectorInspectOutput | null;
+    readonly inspectStatus: ServerInspectStatus;
     readonly serverCatalogRevision: number | null;
     readonly expectedWorkspaceIds: readonly string[];
     readonly expectedAccountId: string;
     readonly expectedConnectionId: string;
+    readonly expectedConnectionValues: Readonly<Record<string, string>>;
+    readonly connectionCheckedByCore: boolean;
   }
 ): ActivationRunState {
-  const { preview, inspect, serverCatalogRevision } = input;
-  const latestRevision = inspect?.revision ?? preview.catalogRevision ?? serverCatalogRevision;
+  const { preview, inspect, inspectStatus, serverCatalogRevision } = input;
+  const latestRevision =
+    inspectStatus === 'found' && inspect
+      ? inspect.revision
+      : (preview.catalogRevision ?? serverCatalogRevision);
+
   const alreadyStaged =
-    preview.coreActivationSteps.some((s) => s.step === 'stage' && s.status === 'committed') ||
-    (inspect?.versions.some((version) => version.digest === state.declarationDigest) ?? false);
+    (inspectStatus === 'found' &&
+      (inspect?.versions.some((version) => version.digest === state.declarationDigest) ?? false)) ||
+    preview.coreActivationSteps.some((s) => s.step === 'stage' && s.status === 'committed');
 
-  const liveSelection = currentSelectionFromInspect(inspect) ?? preview.currentSelection;
-  const expectedWorkspacesSorted = [...input.expectedWorkspaceIds].sort();
-  const liveWorkspacesSorted = liveSelection ? [...liveSelection.workspaceIds].sort() : [];
+  // Require the full inspected binding (not a partial preview summary) to prove exact selection.
+  const inspectedSelection =
+    inspectStatus === 'found' ? currentSelectionFromInspect(inspect) : null;
+  const grantMatches =
+    preview.authentication.kind === 'none' ||
+    (state.peopleGrantId !== null &&
+      inspectedSelection?.grants?.people?.secret === state.peopleGrantId);
   const selectionMatches =
-    Boolean(liveSelection?.enabled) &&
-    liveSelection?.versionDigest === state.declarationDigest &&
-    liveSelection?.endpoint === preview.endpoint &&
-    liveSelection?.accountId === input.expectedAccountId &&
-    expectedWorkspacesSorted.length === liveWorkspacesSorted.length &&
-    expectedWorkspacesSorted.every((id, index) => id === liveWorkspacesSorted[index]);
+    inspectedSelection !== null &&
+    inspectedSelection.enabled &&
+    inspectedSelection.versionDigest === state.declarationDigest &&
+    inspectedSelection.connectionId === input.expectedConnectionId &&
+    inspectedSelection.endpoint === preview.endpoint &&
+    inspectedSelection.accountId === input.expectedAccountId &&
+    inspectedSelection.audiences.people &&
+    !inspectedSelection.audiences.workers &&
+    equalStringSet(inspectedSelection.workspaceIds, input.expectedWorkspaceIds) &&
+    equalStringRecord(inspectedSelection.connectionValues, input.expectedConnectionValues) &&
+    grantMatches;
 
-  // Detect winning concurrent edits (Policy changed, proposal held, or catalog moved without our target landing).
   const stageNewlyCommitted = state.steps.stage.status !== 'saved' && alreadyStaged;
   const selectNewlyCommitted = state.steps.select.status !== 'saved' && selectionMatches;
-  let staleReason: string | null = null;
+
+  let computedStaleReason: string | null = null;
   if (preview.selectionHeld) {
-    staleReason =
-      'Policy restrictions now hold this change. Review the affected restrictions before trying again.';
+    computedStaleReason =
+      'Policy restrictions now hold this change. Review the holding rules before trying again.';
   } else if (
     state.observedPolicyWrites !== null &&
     preview.policyWrites !== null &&
     preview.policyWrites !== state.observedPolicyWrites
   ) {
-    staleReason =
-      'Policy changed since this proposal was checked. Review the proposal again before turning it on.';
+    computedStaleReason =
+      'Policy changed since this proposal was checked. Run Check proposal again before turning it on.';
   } else if (
     state.observedCatalogRevision !== null &&
     latestRevision !== null &&
-    latestRevision > state.observedCatalogRevision &&
+    latestRevision !== state.observedCatalogRevision &&
     !stageNewlyCommitted &&
     !selectNewlyCommitted
   ) {
-    staleReason =
-      'Another Server catalog change finished while you were reviewing. Check the proposal again before continuing.';
+    computedStaleReason =
+      'Another Server catalog change finished while you were reviewing. Run Check proposal again before continuing.';
   }
+
+  // Sticky stale reason: repeated checks never erase a detected conflict until fresh review.
+  const staleReason = state.staleReason ?? computedStaleReason;
+  const catalogRevisionUnchanged =
+    state.observedCatalogRevision !== null &&
+    latestRevision !== null &&
+    latestRevision === state.observedCatalogRevision;
 
   const nextSteps: Record<ActivationStepKey, ActivationStepRecord> = {
     stage: { ...state.steps.stage },
@@ -803,14 +940,27 @@ export function reconcileActivationFromLiveState(
     nextSteps.stage = {
       ...nextSteps.stage,
       status: 'saved',
-      detail: 'Confirmed saved in the Server catalog.',
+      detail: 'Confirmed saved on the Server.',
     };
   } else if (nextSteps.stage.status === 'unknown') {
-    nextSteps.stage = {
-      ...nextSteps.stage,
-      status: 'pending',
-      detail: 'Confirmed not saved yet. You can run this step again with the same request ID.',
-    };
+    if (
+      (inspectStatus === 'not-found' || (inspectStatus === 'found' && inspect !== null)) &&
+      staleReason === null &&
+      catalogRevisionUnchanged
+    ) {
+      nextSteps.stage = {
+        ...nextSteps.stage,
+        status: 'pending',
+        detail: 'Confirmed not saved yet. You can run this step again with the same request ID.',
+      };
+    } else {
+      nextSteps.stage = {
+        ...nextSteps.stage,
+        status: 'unknown',
+        detail:
+          'OpenKit could not prove whether the definition saved. Check current state again before continuing.',
+      };
+    }
   }
 
   if (selectionMatches) {
@@ -820,43 +970,55 @@ export function reconcileActivationFromLiveState(
       detail: 'Confirmed active on the Server for the chosen Workspaces.',
     };
   } else if (nextSteps.select.status === 'unknown') {
-    nextSteps.select = {
-      ...nextSteps.select,
-      status: 'pending',
-      detail:
-        'Confirmed not active yet. The previous connection was not changed; you can finish turning it on.',
-    };
+    if (
+      inspectStatus === 'found' &&
+      inspect !== null &&
+      staleReason === null &&
+      catalogRevisionUnchanged
+    ) {
+      nextSteps.select = {
+        ...nextSteps.select,
+        status: 'pending',
+        detail:
+          'Confirmed not active yet. The previous connection was not changed; you can finish turning it on.',
+      };
+    } else {
+      nextSteps.select = {
+        ...nextSteps.select,
+        status: 'unknown',
+        detail:
+          'OpenKit could not prove whether turning on finished. Check current state again before continuing.',
+      };
+    }
   }
 
-  // Note: for secret/grant unknown steps, keep status 'unknown' unless an existing usable grant or
-  // reference is explicitly confirmed, so no secret or grant is blindly created twice!
-  const matchedGrant = preview.usableGrants.find(
-    (grant) => grant.audience === 'people' && grant.usable && grant.grantId
-  );
-  if (matchedGrant?.grantId) {
+  // Only bind grant confirmation to the exact reviewed reference and checked connection;
+  // never treat a grant as proof that an unknown secret creation finished.
+  const matchedGrant = matchingPeopleGrant(preview, {
+    connectionCheckedByCore: input.connectionCheckedByCore,
+    expectedSecretReferenceId: state.secretReferenceId,
+    expectedGrantId: state.peopleGrantId,
+  });
+  if (matchedGrant?.grantId && nextSteps.secret.status === 'saved') {
     nextSteps.grant = {
       ...nextSteps.grant,
       status: 'saved',
-      detail: 'Confirmed active Server Vault grant matches this version and address.',
-    };
-  }
-  if (
-    nextSteps.secret.status === 'unknown' &&
-    (state.secretReferenceId || matchedGrant?.referenceId)
-  ) {
-    nextSteps.secret = {
-      ...nextSteps.secret,
-      status: 'saved',
-      detail: 'Confirmed Server Vault secret is stored.',
+      detail: 'Confirmed active Server Vault grant matches this version, address, and secret.',
     };
   }
 
+  // Advance observedCatalogRevision ONLY when our own step newly committed without a conflict.
+  const nextCatalogRevision =
+    staleReason === null && (stageNewlyCommitted || selectNewlyCommitted) && latestRevision !== null
+      ? latestRevision
+      : state.observedCatalogRevision;
+
   return {
     ...state,
-    observedCatalogRevision: latestRevision ?? state.observedCatalogRevision,
-    observedPolicyWrites: preview.policyWrites ?? state.observedPolicyWrites,
+    observedCatalogRevision: nextCatalogRevision,
+    observedPolicyWrites: state.observedPolicyWrites,
     stagedVersionDigest: alreadyStaged ? state.declarationDigest : state.stagedVersionDigest,
-    secretReferenceId: state.secretReferenceId ?? matchedGrant?.referenceId ?? null,
+    secretReferenceId: state.secretReferenceId,
     peopleGrantId: state.peopleGrantId ?? matchedGrant?.grantId ?? null,
     staleReason,
     steps: nextSteps,
@@ -894,8 +1056,11 @@ export function activationBlocker(input: {
   if (hasUnknownActivationStep(input.activation)) {
     return 'A previous reply was lost. Check current state before continuing.';
   }
-  if (input.activation.observedCatalogRevision === null) {
-    return 'Could not read the current Server catalog revision. Check current state before continuing.';
+  if (
+    input.activation.observedCatalogRevision === null ||
+    input.activation.observedPolicyWrites === null
+  ) {
+    return 'Only a Server administrator can turn on an outside system. Run Check proposal as a Server administrator.';
   }
   if (STEP_ORDER.some((step) => input.activation?.steps[step].status === 'running')) {
     return 'An activation step is currently running.';
