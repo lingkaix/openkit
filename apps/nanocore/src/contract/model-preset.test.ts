@@ -50,12 +50,20 @@ function redirectOpenRouter(baseUrl: string) {
 }
 
 async function connect(core: Core) {
+  const { content } = ok(
+    await core.call(
+      'runtime.file-read',
+      { id: 'providers/openrouter-default.provider.jsonc' },
+      team.administrator.session
+    )
+  );
+  const { secretRef } = parse(content) as { secretRef: string };
   const apiKey = randomUUID();
   neverInReplies(apiKey, 'OpenRouter test key');
   ok(
     await core.call(
       'vault.provider-api-key-set',
-      { providerId: 'openrouter', apiKey },
+      { providerId: 'openrouter', expectedSecretRef: secretRef, apiKey },
       team.administrator.session
     )
   );
