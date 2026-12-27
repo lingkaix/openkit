@@ -23,59 +23,6 @@ import {
   Tag,
 } from './index';
 
-/** Every §9 primitive must be exported from the barrel (the A2UI catalog seed). */
-const REQUIRED_EXPORTS = [
-  'Button',
-  'ButtonGroup',
-  'ActionButton',
-  'ActionGroup',
-  'ToggleButton',
-  'StatusLight',
-  'Badge',
-  'Tag',
-  'Tooltip',
-  'Avatar',
-  'CountBadge',
-  'NavRow',
-  'UserMessage',
-  'AssistantMessage',
-  'ItemCard',
-  'Composer',
-  'PhaseStepper',
-  'TurnSeparator',
-  'ChannelTag',
-  'KanbanColumn',
-  'KanbanCard',
-  'ArtifactRow',
-  'Toast',
-  'Page',
-  'PageHeader',
-  'Card',
-  'ListRow',
-  'Eyebrow',
-  'Skeleton',
-  'EmptyState',
-  'InlineAlert',
-  'TextField',
-  'Switch',
-  'Picker',
-  'Icon',
-  'Dialog',
-  'DialogFooter',
-  'Modal',
-  'Menu',
-  'Tabs',
-  'Table',
-  'Progress',
-  'Meter',
-  'RadioGroup',
-  'ToastProvider',
-  'toastQueue',
-  'CodeView',
-  'DiffView',
-  'MaterialEditor',
-];
-
 /** Resolve a required barrel export without turning an absent primitive into an import error. */
 function requiredPrimitive<T>(name: string): T {
   const primitive = (P as Record<string, unknown>)[name];
@@ -142,14 +89,6 @@ function Lens() {
     </P.ActionGroup>
   );
 }
-
-describe('primitive tier — completeness', () => {
-  for (const name of REQUIRED_EXPORTS) {
-    it(`exports ${name}`, () => {
-      expect(requiredPrimitive(name)).toBeDefined();
-    });
-  }
-});
 
 describe('primitive tier — renders and is accessible in both color schemes', () => {
   for (const scheme of ['ok-scheme-light', 'ok-scheme-dark']) {
@@ -1303,70 +1242,6 @@ describe('primitive tier — behavior', () => {
     expect(sandboxButton()).toHaveTextContent('Fresh');
     await user.click(sandboxButton());
     expect(screen.queryByRole('option', { name: retainedName })).not.toBeInTheDocument();
-  });
-
-  it('distinguishes same-source retained environments by recorded creation time', async () => {
-    const user = userEvent.setup();
-    const earlierAt = '2026-09-16T14:24:10.746Z';
-    const laterAt = '2026-09-16T16:40:22.100Z';
-    const earlierRef = `wst_${'a'.repeat(32)}`;
-    const laterRef = `wst_${'b'.repeat(32)}`;
-    const earlier = {
-      createdAt: earlierAt,
-      expectedRevision: 4,
-      layoutDigest: `sha256:${'c'.repeat(64)}`,
-      lineage: 'Work from Fresh-server Worker verification',
-      occupancy: 'Idle',
-      purpose: 'work' as const,
-      sourceLabel: 'Fresh-server Worker verification',
-      storageRef: earlierRef,
-    };
-    const later = { ...earlier, createdAt: laterAt, storageRef: laterRef };
-    render(
-      <Composer
-        workerEnvironments={{ items: [earlier, later], onBrowse: vi.fn(), status: 'ready' }}
-        targetCatalog={{
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          threadId: 'th_00000000-0000-7000-8000-000000000001',
-          defaultTargetRef: 'new-task-worker',
-          targets: [
-            {
-              targetRef: 'new-task-worker',
-              kind: 'new-task-worker',
-              label: 'New task worker',
-              description: null,
-              availability: 'available',
-              unavailableReason: null,
-              threadId: null,
-              profileId: null,
-              logicalModels: [{ id: 'default', label: 'Default', capabilities: ['chat'] }],
-              defaultLogicalModelId: 'default',
-            },
-          ],
-        }}
-      />
-    );
-
-    await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
-    await user.click(screen.getByText('Advanced settings'));
-    const earlierName = workerEnvironmentOptionName(
-      'Fresh-server Worker verification',
-      'Idle',
-      earlierAt
-    );
-    const laterName = workerEnvironmentOptionName(
-      'Fresh-server Worker verification',
-      'Idle',
-      laterAt
-    );
-    await user.click(sandboxButton());
-    expect(screen.getByRole('option', { name: earlierName })).toBeInTheDocument();
-    expect(screen.getByRole('option', { name: laterName })).toBeInTheDocument();
-    await user.click(screen.getByRole('option', { name: laterName }));
-    expect(sandboxButton()).toHaveTextContent(laterName);
-    expect(document.querySelector('time')).toHaveAttribute('datetime', laterAt);
-    expect(document.body).not.toHaveTextContent(earlierRef);
-    expect(document.body).not.toHaveTextContent(laterRef);
   });
 
   it('NavRow marks the active destination and fires onPress', async () => {

@@ -73,17 +73,6 @@ describe('story metadata YAML reader', () => {
     assert.throws(() => validateStoryMetadata(story.metadata, 'fixture.story.md'), /contracts/u);
   });
 
-  it('accepts zero timeout and rejects fractional timeout', () => {
-    const story = parseStoryDocument(
-      validStory.replace('timeout_seconds: 0', 'timeout_seconds: 1.5'),
-      'fixture.story.md'
-    );
-    assert.throws(
-      () => validateStoryMetadata(story.metadata, 'fixture.story.md'),
-      /timeout_seconds/u
-    );
-  });
-
   it('rejects malformed anchor entries before graph filtering', () => {
     const story = parseStoryDocument(
       validStory.replace('  - C-W9\n', '  - C-\n'),

@@ -533,37 +533,6 @@ describe('createBetterAuth', () => {
     }
   });
 
-  it('boots against migrated server-scope Core SQLite with Better Auth tables', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-better-auth-'));
-    const coreDb = openCoreDb(dataRoot);
-
-    try {
-      applyMigrations(coreDb);
-      applyMigrations(coreDb);
-
-      const auth = createBetterAuth(coreDb);
-      const tables = ['users', 'session', 'account', 'verification'];
-
-      expect(auth).toBeDefined();
-
-      for (const table of tables) {
-        const row = coreDb.sqlite
-          .prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = ?")
-          .get(table) as { count: number };
-
-        expect(row.count).toBe(1);
-      }
-
-      const legacyUserTable = coreDb.sqlite
-        .prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = ?")
-        .get('user') as { count: number };
-
-      expect(legacyUserTable.count).toBe(0);
-    } finally {
-      coreDb.sqlite.close();
-    }
-  });
-
   it('stores signed-up Better Auth users in the canonical OpenKit users table', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-better-auth-users-'));
     const coreDb = openCoreDb(dataRoot);

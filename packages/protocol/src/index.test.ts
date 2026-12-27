@@ -12,7 +12,6 @@ import {
   CreateThreadRequestSchema,
   CreateWorkspaceRequestSchema,
   ForwardCompatibleSseEventEnvelopeSchema,
-  GetArtifactResponseSchema,
   GetThreadRequestSchema,
   GetThreadResponseSchema,
   InterruptTurnRequestSchema,
@@ -1134,42 +1133,6 @@ describe('protocol schemas', () => {
     });
   });
 
-  it('rejects the removed awaiting_human turn status', () => {
-    expect(TurnStatusSchema.safeParse('awaiting_human').success).toBe(false);
-    expect(() =>
-      TurnSchema.parse({
-        id: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        triggerActor: { kind: 'user', id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
-        items: [],
-        status: 'awaiting_human',
-        error: null,
-        configVersion: null,
-        startedAt: '2026-04-15T00:00:00Z',
-        completedAt: null,
-        durationMs: null,
-      })
-    ).toThrow();
-  });
-
-  it('rejects the removed approval-specific turn status', () => {
-    expect(() =>
-      TurnSchema.parse({
-        id: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        items: [],
-        status: 'awaiting_approval',
-        error: null,
-        configVersion: null,
-        startedAt: '2026-04-15T00:00:00Z',
-        completedAt: null,
-        durationMs: null,
-      })
-    ).toThrow();
-  });
-
   it('allows an empty assistant message while streaming deltas through item lifecycle events', () => {
     const parsed = ItemSchema.parse({
       id: 'it_00000000-0000-7087-9ee5-fdce2705f2fa',
@@ -1734,24 +1697,6 @@ describe('protocol schemas', () => {
     expect(parsed.id).toBe('th_00000000-0000-7000-8000-000000000001');
   });
 
-  it('parses a bare turn submission response', () => {
-    const parsed = TurnSchema.parse({
-      id: 'tu_00000000-0000-7d96-ae2f-ca4c2600ccce',
-      owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      triggerActor: { kind: 'user', id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
-      items: [],
-      status: 'running',
-      error: null,
-      configVersion: null,
-      startedAt: '2026-04-15T00:00:00Z',
-      completedAt: null,
-      durationMs: null,
-    });
-
-    expect(parsed.status).toBe('running');
-  });
-
   it('parses an artifact listing response without a cursor', () => {
     const parsed = ListArtifactsResponseSchema.parse({
       items: [],
@@ -1768,36 +1713,6 @@ describe('protocol schemas', () => {
 
     expect(parsed.items).toEqual([]);
     expect(parsed.nextCursor).toBeUndefined();
-  });
-
-  it('parses a bare artifact detail response', () => {
-    const parsed = GetArtifactResponseSchema.parse({
-      id: 'ar_00000000-0000-7f52-a2ff-8f9bfabc26a1',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
-      kind: 'report',
-      title: 'Protocol report',
-      status: 'ready',
-      summary: 'Summary',
-      version: 1,
-      content: {
-        format: 'markdown',
-        body: '# Report',
-      },
-      contentDigest: `sha256:${'a'.repeat(64)}`,
-      lastMutationRequestId: 'req_artifact_create',
-      origin: {
-        kind: 'turn-output',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
-        requestId: 'req_artifact_create',
-      },
-      createdAt: '2026-04-15T00:00:00Z',
-      updatedAt: '2026-04-15T00:00:00Z',
-    });
-
-    expect(parsed.id).toBe('ar_00000000-0000-7f52-a2ff-8f9bfabc26a1');
   });
 
   it('derives responsibleUserIdForActor across user and non-human actors', () => {

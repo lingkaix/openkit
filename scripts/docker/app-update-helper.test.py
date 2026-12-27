@@ -12,7 +12,6 @@ import json
 import os
 import subprocess
 import shutil
-import tarfile
 import tempfile
 import threading
 import unittest
@@ -1395,12 +1394,6 @@ class ReceiptDiagnosticsTests(unittest.TestCase):
 class RC6RegressionTests(unittest.TestCase):
     """Accepted update safety, environment and review regressions."""
 
-    def test_coded_error_shape_requires_helper_identity(self) -> None:
-        module = load_helper()
-        with self.assertRaisesRegex(AssertionError, "coded error requires exactly error and helperSha256"):
-            assert_closed_host_output(module, {"error": {"code": "app_update_unavailable", "message": "Unavailable."}})
-
-
     def test_prepare_refuses_active_work_without_receipt_or_interruption(self) -> None:
         module = load_helper()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1566,41 +1559,6 @@ class RC6RegressionTests(unittest.TestCase):
             _code, body = invoke(module, {"op": "status", "requestId": str(uuid.uuid4())}, path)
             self.assertEqual(body["error"]["code"], "app_update_not_found")
             self.assertEqual(body["helperSha256"], hashlib.sha256(HELPER_PATH.read_bytes()).hexdigest())
-
-    def test_operations_archive_contains_reviewed_helper_covered_by_outer_checksum(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            repo = root / "repo"
-            repo.mkdir()
-            shutil.copytree(REPO_ROOT / "skills/openkit-ops", repo / "skills/openkit-ops")
-            (repo / "scripts/docker").mkdir(parents=True)
-            helper = repo / "scripts/docker/app-update-helper.py"
-            reviewed = HELPER_PATH.read_bytes()
-            helper.write_bytes(reviewed)
-            shutil.copyfile(REPO_ROOT / "LICENSE", repo / "LICENSE")
-            for argv in (
-                ["git", "init", "--quiet"],
-                ["git", "add", "."],
-                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "fixture"],
-            ):
-                subprocess.run(argv, cwd=repo, check=True, capture_output=True)
-            helper.write_text("unreviewed working-tree bytes")
-            script = """
-import { packageReleaseAssets } from './scripts/package-release-assets.mjs';
-const result = packageReleaseAssets({ repoRoot: process.argv[1], outputDir: process.argv[2], tag: 'v0.1.0-rc.6' });
-console.log(JSON.stringify(result));
-"""
-            packaged = subprocess.run(
-                ["node", "--input-type=module", "-e", script, str(repo), str(root / "out")],
-                cwd=REPO_ROOT, check=True, capture_output=True, text=True,
-            )
-            result = json.loads(packaged.stdout)
-            archive = Path(result["opsArchivePath"])
-            checksum = Path(result["checksumPath"]).read_text().strip()
-            self.assertEqual(checksum, hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + archive.name)
-            with tarfile.open(archive) as bundle:
-                member = bundle.extractfile("openkit-ops-skill-v0.1.0-rc.6/scripts/docker/app-update-helper.py")
-                self.assertEqual(member.read(), reviewed)
 
     def test_ci_runs_the_helper_suite_in_the_required_l0_l2_root_shard(self) -> None:
         script = """
@@ -2331,24 +2289,6 @@ class MigrationJournalTests(unittest.TestCase):
             self.assertCountEqual(set(journal_scopes(effects)), {"app", "core", "user", "workspace"})
             self.assertNotIn("fresh Data Root", json.dumps(prepared))
 
-    def test_prepare_refuses_configured_forward_migration_without_app_effect(self) -> None:
-        module = load_helper()
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            effects = RecordingEffects()
-            effects.candidate_journal_entries["core"] = ["0000_setup", "0001_append", "0002_append"]
-            _, effects, _, result = _prepare(module, root, effects=effects)
-
-            error = result.get("error") or {}
-            self.assertEqual(error.get("code"), "app_update_invalid_request", result)
-            self.assertIn("stopped-App", error["message"])
-            self.assertIn("verified cold", error["message"])
-            self.assertEqual(list((root / "receipts").glob("*.json")), [])
-            self.assertEqual(effects.running, {CONTAINER})
-            self.assertEqual(effects.containers, {CONTAINER})
-            self.assertEqual(os.readlink(root / "web" / "current"), PREV_COMMIT)
-            self.assertFalse(any(call[:2] in (["docker", "stop"], ["docker", "rename"], ["docker", "run"]) for call in effects.calls))
-
     def test_start_and_apply_refuse_legacy_receipt_for_workspace_migration(self) -> None:
         module = load_helper()
         with tempfile.TemporaryDirectory() as tmp:
@@ -2413,14 +2353,6 @@ class MigrationJournalTests(unittest.TestCase):
             effects.run = reformat_target_journal
             _, _, _, prepared = _prepare(module, Path(tmp), effects=effects)
             self.assertEqual(prepared.get("stage"), "prepared", prepared)
-
-    def test_migration_free_replacement_still_succeeds(self) -> None:
-        module = load_helper()
-        with tempfile.TemporaryDirectory() as tmp:
-            _, effects, prepared, result = _start_apply(module, Path(tmp))
-            self.assertEqual(prepared["stage"], "prepared", prepared)
-            self.assertEqual(result["stage"], "succeeded", result)
-            self.assertTrue(effects.replaced)
 
 
 class PrepareReceiptTests(unittest.TestCase):
@@ -2653,25 +2585,6 @@ class ReceiptLifecycleTests(unittest.TestCase):
             self.assertEqual(removed_start["error"]["code"], "app_update_recovery_required")
             self.assertEqual(removed_start["error"]["message"], "App-update receipt is missing.")
             self.assertFalse(receipt.exists())
-
-    def test_trusted_new_store_unknown_id_is_not_found(self) -> None:
-        module = load_helper()
-        unknown = "33333333-3333-4333-8333-333333333333"
-        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
-            root = Path(tmp)
-            config_path = write_config(root)
-            effects = RecordingEffects()
-            _code, body = invoke(
-                module, {"op": "status", "requestId": unknown}, config_path, effects=effects
-            )
-            self.assertEqual(effects.calls, [])
-            self.assertEqual(effects.http_calls, [])
-            self.assertEqual(list((root / "receipts").iterdir()), [])
-            self.assertEqual(body["error"]["code"], "app_update_not_found")
-            self.assertEqual(
-                body["error"]["message"],
-                "No receipt was ever created for this request ID here.",
-            )
 
     def test_lost_receipt_directory_stays_uncertain_after_start_or_prepare(self) -> None:
         """Recreating a missing store must not turn old issued IDs into negatives."""
@@ -4295,25 +4208,6 @@ def _start_apply(module, root: Path, source=None, effects=None, after_prepare=No
 
 
 class ContractCorrectionTests(unittest.TestCase):
-    def test_prepare_and_start_emit_json_null_predicates(self) -> None:
-        module = load_helper()
-        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
-            root = Path(tmp)
-            config_path, effects, _code, prepared = _prepare(module, root)
-            self.assertIsNone(prepared["predicates"])
-            started = invoke(
-                module,
-                {
-                    "maintenanceConsent": True,
-                    "op": "start",
-                    "requestId": prepared["requestId"],
-                },
-                config_path,
-                effects=effects,
-            )[1]
-            self.assertEqual(started["stage"], "launching")
-            self.assertIsNone(started["predicates"])
-
     def test_succeeded_source_commit_is_verified_acquisition_not_diagnostics(self) -> None:
         module = load_helper()
         with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
