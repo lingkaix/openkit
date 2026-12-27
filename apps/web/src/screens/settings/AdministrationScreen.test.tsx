@@ -9,6 +9,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { chatKeys } from '../chat/data';
 import { timelineFixture } from '../chat/timeline/tw4fix2-fixture';
 import { useWorkspaceStore } from '../workspace-store';
 import { AdministrationScreen } from './AdministrationScreen';
@@ -1220,7 +1221,12 @@ describe('Administration', () => {
       threadId: ADMIN_THREAD.id,
     };
 
-    async function mount(readTurn: CoreClient['operations']['turn.read'], afterReload: boolean) {
+    async function mount(
+      readTurn: CoreClient['operations']['turn.read'],
+      afterReload: boolean,
+      dashboard?: CoreClient['operations']['thread.dashboard'],
+      submit?: CoreClient['operations']['administration.conversation-submit']
+    ) {
       const user = userEvent.setup();
       const prepare = vi.fn();
       if (!afterReload)
@@ -1231,6 +1237,8 @@ describe('Administration', () => {
         'worker-environment.prepare': prepare,
         'worker-environment.recover': recover,
         'turn.read': readTurn,
+        ...(dashboard ? { 'thread.dashboard': dashboard } : {}),
+        ...(submit ? { 'administration.conversation-submit': submit } : {}),
         'thread.list': vi.fn().mockResolvedValue({ items: [ADMIN_THREAD] }),
         'thread.items': vi.fn().mockImplementation(async () => ({
           items: afterReload || prepare.mock.calls.length ? [AUTHORED_ITEM] : [],
@@ -1257,9 +1265,9 @@ describe('Administration', () => {
           }),
         }),
       });
-      renderScreen(client);
+      const { queryClient } = renderScreen(client);
       await screen.findByText('Agent codex');
-      return { user, prepare, recover };
+      return { user, prepare, recover, queryClient };
     }
 
     async function start(readTurn: CoreClient['operations']['turn.read']) {
@@ -1350,6 +1358,135 @@ describe('Administration', () => {
         expect(prepare.mock.calls[0]?.[0].requestId).not.toBe(AUTHORED_ARTIFACT.origin.requestId);
         expect(recover).not.toHaveBeenCalled();
         await screen.findByRole('button', { name: 'Preparing…' });
+      }
+    );
+
+    it.each([false, true])(
+      'blocks preparation while another administration request runs (stored candidate: %s)',
+      async (stored) => {
+        const dashboard = vi.fn().mockResolvedValue({ serverTime: TIMESTAMP, turns: [] });
+        const { user, prepare, recover, queryClient } = await mount(
+          vi.fn().mockResolvedValue(lostHost),
+          stored,
+          dashboard
+        );
+        const actions = stored ? ['Prepare again', 'Recover result'] : ['Prepare candidate'];
+        const button = (name: string) => screen.getByRole('button', { name });
+        const refresh = async (status: 'running' | 'completed') => {
+          dashboard.mockResolvedValue({
+            serverTime: TIMESTAMP,
+            turns: [{ id: secondTurnId, status, items: [] }],
+          });
+          await act(async () => {
+            await queryClient.invalidateQueries({
+              queryKey: chatKeys.dashboard(QUICK_CHAT.id, ADMIN_THREAD.id),
+            });
+          });
+        };
+        await waitFor(() => {
+          for (const name of actions) expect(button(name)).toBeEnabled();
+        });
+        await refresh('running');
+        const reason =
+          'A request is running in this conversation. Wait for it to finish before sending another.';
+        expect(await screen.findByText(reason)).toBeVisible();
+        for (const name of actions) {
+          expect(button(name)).toBeDisabled();
+          expect(button(name)).toHaveAccessibleDescription(reason);
+          await user.click(button(name));
+        }
+        expect(prepare).not.toHaveBeenCalled();
+        expect(recover).not.toHaveBeenCalled();
+        expect(screen.queryByText(/Preparation outcome unavailable/)).not.toBeInTheDocument();
+        await refresh('completed');
+        await waitFor(() => {
+          expect(screen.queryByText(reason)).not.toBeInTheDocument();
+          for (const name of actions) expect(button(name)).toBeEnabled();
+        });
+      }
+    );
+
+    it('waits for the first dashboard without claiming that a request is running', async () => {
+      let finish!: () => void;
+      const dashboard = vi.fn().mockReturnValue(
+        new Promise((resolve) => {
+          finish = () => resolve({ serverTime: TIMESTAMP, turns: [] });
+        })
+      );
+      const { prepare } = await mount(vi.fn(), false, dashboard);
+      await waitFor(() => expect(dashboard).toHaveBeenCalled());
+      const action = screen.getByRole('button', { name: 'Prepare candidate' });
+      expect(action).toBeDisabled();
+      expect(
+        screen.queryByText(/A request is running in this conversation/)
+      ).not.toBeInTheDocument();
+      expect(prepare).not.toHaveBeenCalled();
+      await act(async () => finish());
+      await waitFor(() => expect(action).toBeEnabled());
+    });
+
+    it.each([false, true])(
+      'holds preparation from submit through the dashboard handoff (stored candidate: %s)',
+      async (stored) => {
+        let accept!: () => void;
+        let observe!: () => void;
+        const turn = { id: secondTurnId, status: 'running', items: [] };
+        const submit = vi.fn().mockReturnValue(
+          new Promise((resolve) => {
+            accept = () =>
+              resolve({
+                outcome: 'accepted',
+                receivingWorkspaceId: QUICK_CHAT.id,
+                receivingThreadId: ADMIN_THREAD.id,
+                turn,
+              });
+          })
+        );
+        const dashboard = vi
+          .fn()
+          .mockResolvedValueOnce({
+            serverTime: TIMESTAMP,
+            turns: [{ ...firstTurn, status: 'completed', items: [] }],
+          })
+          .mockReturnValue(
+            new Promise((resolve) => {
+              observe = () => resolve({ serverTime: TIMESTAMP, turns: [turn] });
+            })
+          );
+        const { user, prepare, recover, queryClient } = await mount(
+          vi.fn().mockResolvedValue(lostHost),
+          stored,
+          dashboard,
+          submit
+        );
+        const actions = stored ? ['Prepare again', 'Recover result'] : ['Prepare candidate'];
+        const button = (name: string) => screen.getByRole('button', { name });
+        const reason =
+          'A request is running in this conversation. Wait for it to finish before sending another.';
+        function expectWaiting() {
+          for (const name of actions) {
+            expect(button(name)).toBeDisabled();
+            expect(button(name)).toHaveAccessibleDescription(reason);
+          }
+        }
+        await user.type(
+          await screen.findByLabelText('Administration message'),
+          'Inspect the server.'
+        );
+        await waitFor(() => {
+          for (const name of actions) expect(button(name)).toBeEnabled();
+        });
+        await user.click(button('Send to administration'));
+        await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+        expectWaiting();
+        await act(async () => accept());
+        await waitFor(() => expect(dashboard).toHaveBeenCalledTimes(2));
+        expectWaiting();
+        await act(async () => observe());
+        await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+        expectWaiting();
+        expect(prepare).not.toHaveBeenCalled();
+        expect(recover).not.toHaveBeenCalled();
       }
     );
 

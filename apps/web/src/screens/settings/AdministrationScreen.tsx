@@ -305,9 +305,9 @@ export function AdministrationScreen() {
     },
   });
   // Core refuses a second request while a Turn of the same Thread runs.
+  const requestInProgress = conversation.isPending || turnInProgress;
   const sendBlocked =
-    conversation.isPending ||
-    turnInProgress ||
+    requestInProgress ||
     connection.failed ||
     !access.isSuccess ||
     Boolean(threadId && !(administrationThread.isSuccess && dashboard.isFetched));
@@ -324,6 +324,12 @@ export function AdministrationScreen() {
   }
 
   const denied = isAccessDenied(access.error);
+  const waitDescription = requestInProgress ? 'administration-turn-wait' : undefined;
+  const waitNotice = waitDescription ? (
+    <span id={waitDescription} className="text-xs text-fg-muted" role="status">
+      A request is running in this conversation. Wait for it to finish before sending another.
+    </span>
+  ) : null;
   const profile = selectAgentProfile({
     entryPath: 'administration',
     loadFailed: Boolean(threadId && administrationThread.isError),
@@ -408,7 +414,9 @@ export function AdministrationScreen() {
                 {conversation.isError ? (
                   <InlineAlert message="Couldn't send that administration request." />
                 ) : null}
-                {profile.state === 'error' ? null : (
+                {profile.state === 'error' ? (
+                  waitNotice
+                ) : (
                   <form
                     className="rounded-ok-lg border border-border bg-card p-3 has-[textarea:focus-visible]:border-accent has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-solid has-[textarea:focus-visible]:outline-offset-2 has-[textarea:focus-visible]:outline-focus"
                     onSubmit={submit}
@@ -423,13 +431,13 @@ export function AdministrationScreen() {
                       className="w-full resize-y bg-transparent text-sm text-fg outline-none placeholder:text-fg-muted disabled:cursor-not-allowed"
                     />
                     <div className="mt-2 flex items-center justify-between gap-3">
-                      <span className="text-xs text-fg-muted" role="status">
-                        {turnInProgress
-                          ? 'A request is running in this conversation. Wait for it to finish before sending another.'
-                          : threadId
+                      {waitNotice ?? (
+                        <span className="text-xs text-fg-muted" role="status">
+                          {threadId
                             ? 'Continuing this private Thread'
                             : 'A private Thread will be created'}
-                      </span>
+                        </span>
+                      )}
                       <Button type="submit" isDisabled={!input.trim() || sendBlocked}>
                         Send to administration
                       </Button>
@@ -455,6 +463,8 @@ export function AdministrationScreen() {
             key={workspaceId ?? 'no-workspace'}
             administrationVisible={currentAccess}
             administrationThreadId={threadId}
+            sendBlocked={sendBlocked}
+            waitDescription={waitDescription}
             administrationWorkspaceId={quickChat?.id ?? null}
             candidate={threadCandidates.data?.environment ?? null}
             candidateBlocked={candidateBlocked}
@@ -476,6 +486,8 @@ export function AdministrationScreen() {
 function WorkerEnvironmentSection({
   administrationVisible,
   administrationThreadId,
+  sendBlocked,
+  waitDescription,
   administrationWorkspaceId,
   candidate,
   candidateBlocked,
@@ -489,6 +501,8 @@ function WorkerEnvironmentSection({
 }: {
   administrationVisible: boolean;
   administrationThreadId: string | null;
+  sendBlocked: boolean;
+  waitDescription: string | undefined;
   administrationWorkspaceId: string | null;
   candidate: EnvironmentCandidate | null;
   candidateBlocked: boolean;
@@ -622,6 +636,8 @@ function WorkerEnvironmentSection({
       <EnvironmentPreparation
         administrationVisible={administrationVisible}
         administrationThreadId={administrationThreadId}
+        sendBlocked={sendBlocked}
+        waitDescription={waitDescription}
         administrationWorkspaceId={administrationWorkspaceId}
         candidate={candidate}
         candidateBlocked={candidateBlocked}
@@ -724,6 +740,8 @@ function WorkerEnvironmentSection({
 function EnvironmentPreparation({
   administrationVisible,
   administrationThreadId,
+  sendBlocked,
+  waitDescription,
   administrationWorkspaceId,
   candidate,
   candidateBlocked,
@@ -736,6 +754,8 @@ function EnvironmentPreparation({
 }: {
   administrationVisible: boolean;
   administrationThreadId: string | null;
+  sendBlocked: boolean;
+  waitDescription: string | undefined;
   administrationWorkspaceId: string | null;
   candidate: EnvironmentCandidate | null;
   candidateBlocked: boolean;
@@ -962,7 +982,8 @@ function EnvironmentPreparation({
     !preparationTurn.running &&
     (observed?.state === 'failed' || observed?.state === 'recovery-required') &&
     (previousPreparation ? previousPreparation.requestId === requestId : !receipt && sameSource);
-  const actionsBlocked = candidateBlocked || candidateHidden || disconnected || preparing;
+  const actionsBlocked =
+    sendBlocked || candidateBlocked || candidateHidden || disconnected || preparing;
   const prepareDisabled =
     actionsBlocked ||
     Boolean(accepted && !preparationTurn) ||
@@ -1125,7 +1146,11 @@ function EnvironmentPreparation({
             />
           ) : null}
           <div className="flex justify-end">
-            <Button isDisabled={prepareDisabled} onPress={submitPrepare}>
+            <Button
+              isDisabled={prepareDisabled}
+              aria-describedby={waitDescription}
+              onPress={submitPrepare}
+            >
               {preparing ? 'Preparing…' : canPrepareAgain ? 'Prepare again' : 'Prepare candidate'}
             </Button>
           </div>
@@ -1165,6 +1190,7 @@ function EnvironmentPreparation({
           <RecoverableCandidateCard
             candidate={displayedCandidate}
             disabled={recoveryDisabled}
+            waitDescription={waitDescription}
             onRecover={() => submitRecovery(displayedCandidate)}
           />
         )
@@ -1185,10 +1211,12 @@ function EnvironmentPreparation({
 function RecoverableCandidateCard({
   candidate,
   disabled,
+  waitDescription,
   onRecover,
 }: {
   candidate: RecoverableCandidate;
   disabled: boolean;
+  waitDescription: string | undefined;
   onRecover: () => void;
 }) {
   return (
@@ -1204,7 +1232,7 @@ function RecoverableCandidateCard({
             {candidate.details.configuration.fileId}
           </p>
         </div>
-        <Button isDisabled={disabled} onPress={onRecover}>
+        <Button isDisabled={disabled} aria-describedby={waitDescription} onPress={onRecover}>
           Recover result
         </Button>
       </div>
