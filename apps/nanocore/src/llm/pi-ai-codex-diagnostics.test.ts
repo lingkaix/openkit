@@ -11,6 +11,7 @@ import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-code
 import { xaiProvider } from '@earendil-works/pi-ai/providers/xai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
+import { projectTurnErrorPresentation } from '../turns/turn-error-presentation.js';
 import { dispatchLogicalModel, gatewayProviderProblem } from './gateway-routes.js';
 import type { ResolvedLogicalModel } from './logical-models.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';
@@ -583,4 +584,145 @@ it('retains a specific quota rejection when the response is HTTP 429', () => {
   });
   expect(failure).toMatchObject({ kind: 'quota_exhausted', settled: true });
   expect(gatewayProviderProblem({ failure })?.code).toBe('gateway_provider_quota_exhausted');
+});
+
+const googleKeyError = {
+  '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+  domain: 'googleapis.com',
+  reason: 'API_KEY_INVALID',
+};
+
+async function stockRejection(
+  adapterId: string,
+  model: string,
+  status: number,
+  details: readonly unknown[],
+  stream = false,
+  contentType = 'application/json'
+) {
+  const models = createDefaultPiAiGatewayModels();
+  const dispatcher = new LLMGatewayProviderDispatcher({
+    piAiClient: new PiAiGatewayClient({ models }),
+  });
+  const fetch = vi.fn(
+    async () =>
+      new Response(
+        JSON.stringify({ error: { code: status, message: 'Private synthetic detail.', details } }),
+        { status, headers: { 'content-type': contentType } }
+      )
+  );
+  vi.stubGlobal('fetch', fetch);
+  const error = await invoke(
+    dispatcher,
+    { ...providerConfig(model), adapterId },
+    'responses',
+    stream,
+    {}
+  ).catch((error) => error);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  if (!(error instanceof Error) || !('failure' in error))
+    throw new Error('Expected a classified provider error.');
+  return error;
+}
+
+it.each([
+  ['google', 'gemini-3.1-flash-lite', 400],
+  ['google', 'gemini-3.1-flash-lite', 401],
+  ['openai', 'gpt-6-luna', 401],
+  ['anthropic', 'claude-haiku-5-5', 401],
+  ['openrouter', 'openai/gpt-6-luna', 401],
+  ['openrouter', 'anthropic/claude-haiku-5.5', 401],
+  ['xai', 'grok-4.7', 401],
+] as const)('explains a refused credential for %s %s (%i)', async (adapter, model, status) => {
+  const error = await stockRejection(
+    adapter,
+    model,
+    status,
+    status === 400 ? [googleKeyError] : []
+  );
+  if (adapter === 'google')
+    expect(error.failure).toEqual({ kind: 'unknown', turnKind: 'auth_rejected', settled: false });
+  const problem = gatewayProviderProblem(error);
+  expect(problem).toEqual({
+    code: 'gateway_provider_authentication_failed',
+    message: refusedRequest,
+  });
+  if (!problem) throw new Error('Missing provider refusal.');
+  expect(projectTurnErrorPresentation(problem)).toMatchObject({
+    class: 'needs-you',
+    summary: refusedRequest,
+  });
+});
+
+it.each([
+  ['google', 'gemini-3.1-flash-lite', 400, []],
+  ['google', 'gemini-3.1-flash-lite', 400, [{ ...googleKeyError, reason: 'INVALID_ARGUMENT' }]],
+  ['google', 'gemini-3.1-flash-lite', 400, [{ ...googleKeyError, domain: 'example.org' }]],
+  ['google', 'gemini-3.1-flash-lite', 400, [{ ...googleKeyError, '@type': 'other' }]],
+  ['google', 'gemini-3.1-flash-lite', 429, [googleKeyError]],
+  ['google', 'gemini-3.1-flash-lite', 503, [googleKeyError]],
+  ['openai', 'gpt-6-luna', 400, [googleKeyError]],
+  ['anthropic', 'claude-haiku-5-5', 400, [googleKeyError]],
+  ['openrouter', 'openai/gpt-6-luna', 400, [googleKeyError]],
+  ['xai', 'grok-4.7', 400, [googleKeyError]],
+] as const)(
+  'does not infer a credential refusal for %s %s (%i, %j)',
+  async (adapter, model, status, details) => {
+    const error = await stockRejection(adapter, model, status, details);
+    if (status === 400) expect(error.failure).toEqual({ kind: 'unknown', settled: false });
+    expect(gatewayProviderProblem(error)?.code).not.toBe('gateway_provider_authentication_failed');
+  }
+);
+
+it.each(['application/json', 'text/event-stream', 'text/event-stream; charset=utf-8'])(
+  'explains the same Google refusal during streaming with %s without settling the call',
+  async (contentType) => {
+    const error = await stockRejection(
+      'google',
+      'gemini-3.1-flash-lite',
+      400,
+      [googleKeyError],
+      true,
+      contentType
+    );
+    expect(error.failure).toEqual({ kind: 'unknown', turnKind: 'auth_rejected', settled: false });
+    expect(gatewayProviderProblem(error)).toEqual({
+      code: 'gateway_provider_authentication_failed',
+      message: refusedRequest,
+    });
+  }
+);
+
+it('requires both the observed Google 400 and the structured reason', () => {
+  const result = {
+    api: 'google-generative-ai',
+    stopReason: 'error',
+    errorMessage: JSON.stringify({ error: { code: 400, details: [googleKeyError] } }),
+  };
+  expect(classifyPiAiFailure(result)).toEqual({ kind: 'unknown', settled: false });
+  expect(
+    classifyPiAiFailure({ ...result, rejectionStatus: 400, errorMessage: 'API_KEY_INVALID' })
+  ).toEqual({ kind: 'unknown', settled: false });
+  expect(classifyPiAiFailure({ ...result, rejectionStatus: 400, rawStopReason: 'SAFETY' })).toEqual(
+    { kind: 'refused', settled: true }
+  );
+  expect(
+    classifyPiAiFailure({ ...result, rejectionStatus: 400, code: 'insufficient_quota' })
+  ).toMatchObject({ kind: 'quota_exhausted', settled: true });
+});
+
+it('does not search arbitrary Google text or nested messages for a credential refusal', () => {
+  const wrap = (message: string) =>
+    JSON.stringify({ error: { code: 400, status: 'Bad Request', message } });
+  const body = JSON.stringify({ error: { details: [googleKeyError] } });
+  for (const errorMessage of [wrap('API_KEY_INVALID'), wrap('Prefix ' + body), wrap(wrap(body))]) {
+    expect(
+      classifyPiAiFailure({
+        api: 'google-generative-ai',
+        stopReason: 'error',
+        rejectionStatus: 400,
+        errorMessage,
+      })
+    ).toEqual({ kind: 'unknown', settled: false });
+  }
 });

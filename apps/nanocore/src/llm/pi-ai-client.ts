@@ -329,6 +329,7 @@ function prepareSubscriptionInference(
     options.onResponse = (response, responseModel) => {
       if (modelsAreEqual(model, responseModel)) {
         rejectionStatus =
+          (model.api === 'google-generative-ai' && response.status === 400) ||
           [401, 402, 404, 429].includes(response.status) ||
           isTransientProviderStatus(response.status)
             ? response.status

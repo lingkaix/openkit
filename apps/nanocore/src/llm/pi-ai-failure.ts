@@ -39,6 +39,37 @@ function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 }
 
+/** The Google adapter keeps the response JSON as its terminal message. */
+function googleRejectedKey(message: string): boolean {
+  try {
+    const body = record(JSON.parse(message));
+    let error = record(body.error);
+    // For non-JSON content types the SDK wraps the response text once.
+    if (
+      error.details === undefined &&
+      error.code === 400 &&
+      typeof error.status === 'string' &&
+      typeof error.message === 'string'
+    ) {
+      const nested = record(JSON.parse(error.message));
+      error = record(nested.error);
+    }
+    const details = error.details;
+    return (
+      Array.isArray(details) &&
+      details.some(
+        (info) =>
+          info?.['@type'] === 'type.googleapis.com/google.rpc.ErrorInfo' &&
+          info.domain === 'googleapis.com' &&
+          info.reason === 'API_KEY_INVALID'
+      )
+    );
+  } catch {
+    // Unstructured provider text cannot establish a credential refusal.
+    return false;
+  }
+}
+
 /** An actual timeout or server error can mention parameters without rejecting their use. */
 export function isTransientProviderStatus(status: unknown): boolean {
   return (
@@ -185,7 +216,13 @@ export function classifyPiAiFailure(input: unknown): PiAiFailure | undefined {
   let turnKind: PiAiFailure['turnKind'];
   if (kind === 'unknown' || kind === 'provider_unavailable') {
     if (source.rejectionStatus === 429) turnKind = 'rate_limited';
-    if (source.rejectionStatus === 401) turnKind = 'auth_rejected';
+    if (
+      source.rejectionStatus === 401 ||
+      (source.rejectionStatus === 400 &&
+        source.api === 'google-generative-ai' &&
+        googleRejectedKey(message))
+    )
+      turnKind = 'auth_rejected';
   }
   return {
     kind,
