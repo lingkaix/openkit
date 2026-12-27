@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   ACTION_APPROVAL_NAMESPACES,
   actionApprovalIds,
-  shouldEndActionApprovalOnTurnEnd,
 } from '../history/action-approval-operations.js';
 import {
   OPENKIT_GENERATIVE_MCP_ID,
@@ -16,7 +15,66 @@ import {
   projectActionDecisionForSurface,
 } from './action-decision.js';
 
-describe('M3 Action lifecycle helpers and contracts', () => {
+function sampleM2Decision(
+  overrides: Partial<M2ActionAuthorityDecision> = {}
+): M2ActionAuthorityDecision {
+  return {
+    decision: 'allow',
+    reasons: [
+      {
+        code: 'allowed_by_write_exception',
+        statementId: 'allow-exact-write',
+        message: 'Matched exact scoped outside-write exception statement.',
+      },
+    ],
+    requiredApprover: null,
+    decisionEvidence: {
+      policyRevision: 'pol_rev_07',
+      policyWrites: 7,
+      evaluatedRules: {
+        version: 1,
+        rules: [],
+      } as unknown as M2ActionAuthorityDecision['decisionEvidence']['evaluatedRules'],
+      kernelEffect: 'allow',
+      matchedExceptionStatementId: 'allow-exact-write',
+      matchedConditionIds: [],
+      subject: {
+        callerKind: 'direct',
+        actualActor: { kind: 'user', id: 'usr_owner' },
+        responsibleUserId: 'usr_owner',
+        originalPersonId: 'usr_owner',
+        issuerUserIds: ['usr_issuer_private'],
+        credentialKind: 'session',
+        sessionId: 'ses_private_secret',
+        tokenId: 'tok_private_secret',
+        isNonmemberAudience: false,
+        isWorker: false,
+      },
+    },
+    invalidatingFacts: {
+      workspaceId: 'ws_demo',
+      actionOrigin: 'connector',
+      connectionId: 'conn-1',
+      connectionRevision: 2,
+      actionId: 'create_ticket',
+      actionVersion: '2026-12-01',
+      effect: 'write',
+      operation: 'action.execute',
+      policyRevision: 'pol_rev_07',
+      policyWrites: 7,
+      responsibleUserId: 'usr_owner',
+      actualActorId: 'usr_owner',
+      credentialId: 'ses_private_secret',
+      accountId: 'team-bot',
+      credentialVersion: 3,
+    },
+    approvalRequirement: null,
+    unknownReason: null,
+    ...overrides,
+  };
+}
+
+describe('M3 Action lifecycle helpers and M2 joined decision projection', () => {
   it('assigns disjoint approval IDs across app, mcp, connector, and call vs read operations', () => {
     const base = { workspaceId: 'ws_demo', requestId: 'req_1' };
     const appWrite = actionApprovalIds({ ...base, appId: 'todo-app' });
@@ -47,63 +105,9 @@ describe('M3 Action lifecycle helpers and contracts', () => {
     );
   });
 
-  it('applies Open rules 1 and 5 for Turn-end disposition of Worker Action approvals', () => {
-    // Open rule 1: unanswered Worker read ends on ANY Turn end.
-    expect(
-      shouldEndActionApprovalOnTurnEnd({
-        operation: 'action.read',
-        requesterKind: 'worker',
-        turnOutcome: 'completed',
-      })
-    ).toBe(true);
-    expect(
-      shouldEndActionApprovalOnTurnEnd({
-        operation: 'action.read',
-        requesterKind: 'worker',
-        turnOutcome: 'failed',
-      })
-    ).toBe(true);
-    expect(
-      shouldEndActionApprovalOnTurnEnd({
-        operation: 'action.read',
-        requesterKind: 'worker',
-        turnOutcome: 'cancelled',
-      })
-    ).toBe(true);
+  it('classifies openkit-generative action_read as Turn-bound and action_call as surviving normal completion', () => {
     expect(toolCallNeedsRunningTurn(OPENKIT_GENERATIVE_MCP_ID, 'action_read')).toBe(true);
-
-    // Open rule 5: pending Worker write survives normal Turn completion, ends on failure/cancel.
-    expect(
-      shouldEndActionApprovalOnTurnEnd({
-        operation: 'action.call',
-        requesterKind: 'worker',
-        turnOutcome: 'completed',
-      })
-    ).toBe(false);
-    expect(
-      shouldEndActionApprovalOnTurnEnd({
-        operation: 'action.call',
-        requesterKind: 'worker',
-        turnOutcome: 'failed',
-      })
-    ).toBe(true);
-    expect(
-      shouldEndActionApprovalOnTurnEnd({
-        operation: 'action.call',
-        requesterKind: 'worker',
-        turnOutcome: 'cancelled',
-      })
-    ).toBe(true);
     expect(toolCallNeedsRunningTurn(OPENKIT_GENERATIVE_MCP_ID, 'action_call')).toBe(false);
-
-    // Person-initiated approvals are unaffected by Worker Turn end.
-    expect(
-      shouldEndActionApprovalOnTurnEnd({
-        operation: 'action.read',
-        requesterKind: 'person',
-        turnOutcome: 'cancelled',
-      })
-    ).toBe(false);
   });
 
   it('exposes all four Action tools in the built-in generative catalog and formats connector approval wording', () => {
@@ -137,53 +141,127 @@ describe('M3 Action lifecycle helpers and contracts', () => {
     expect(readWords.description).not.toContain('cannot undo');
   });
 
-  it('projects M2 ActionAuthorityDecision for Line P without inventing a second evaluator', () => {
-    const baseDecision: M2ActionAuthorityDecision = {
-      decision: 'allow',
-      reasons: [{ code: 'scoped_write_exception', message: 'Matched scoped write exception.' }],
-      requiredApprover: null,
-      decisionEvidence: {
-        decisionId: 'dec_123',
-        policyWrites: 7,
-        statementIds: ['pol_write_exc_1'],
-        exceptionStatementId: 'pol_write_exc_1',
-      },
-      invalidatingFacts: {
-        principalId: 'usr_owner',
-        starterUserId: 'usr_owner',
-        workspaceId: 'ws_demo',
-        actionKey: {
-          origin: 'connector',
-          scope: { kind: 'server' },
-          entryId: 'issue-tracker',
-          actionId: 'create_ticket',
-        },
-        version: `sha256:${'a'.repeat(64)}`,
-        bindingRevision: 2,
-        endpoint: 'https://api.example.test',
-        accountId: 'team-bot',
-        credentialVersions: [{ grantId: 'gr_1', field: 'api_token', secretVersion: 3 }],
-        policyWrites: 7,
-      },
-    };
-
-    const allowedWrite = projectActionDecisionForSurface('action.execute', baseDecision);
+  it('projects actual M2 ActionAuthorityDecision for Line P across exact write exception, version mismatch re-ask, denial, and unknown without fabricating fields or leaking private evidence', () => {
+    // 1) Exact allowed write exception -> exceptionApplied: true
+    const allowedWrite = projectActionDecisionForSurface('action.execute', sampleM2Decision());
     expect(allowedWrite.operation).toBe('write');
     expect(allowedWrite.decision).toBe('allow');
     expect(allowedWrite.exceptionApplied).toBe(true);
+    expect(allowedWrite.matchedExceptionStatementId).toBe('allow-exact-write');
+    expect(allowedWrite.requiredApprover).toBeNull();
+    expect(allowedWrite.defaultOutsideWrite).toBe(false);
     expect(allowedWrite.unknownReason).toBeNull();
 
-    const unknownDecision = projectActionDecisionForSurface('action.read', {
-      ...baseDecision,
-      decision: 'unknown',
-      reasons: [{ code: 'policy_unavailable', message: 'Policy state could not be loaded.' }],
-      unknownReason: 'policy_store_unavailable',
+    // Verify ZERO fabricated fields (no decisionId) and ZERO private evidence leaked to P.
+    const serialized = JSON.stringify(allowedWrite);
+    expect('decisionId' in allowedWrite).toBe(false);
+    expect('subject' in allowedWrite).toBe(false);
+    expect('evaluatedRules' in allowedWrite).toBe(false);
+    expect('credentialId' in allowedWrite.invalidatingFacts).toBe(false);
+    expect(serialized).not.toContain('ses_private_secret');
+    expect(serialized).not.toContain('tok_private_secret');
+    expect(serialized).not.toContain('usr_issuer_private');
+
+    // 2) Changed actionVersion -> M2 asks again with object requiredApprover & defaultOutsideWrite: true
+    const versionMismatchAsk = projectActionDecisionForSurface(
+      'action.execute',
+      sampleM2Decision({
+        decision: 'ask',
+        reasons: [
+          {
+            code: 'approval_required_default_outside_write',
+            message: 'Outside writes require explicit human confirmation by default.',
+          },
+        ],
+        requiredApprover: {
+          kind: 'responsible-person-or-admin',
+          responsibleUserId: 'usr_owner',
+        },
+        decisionEvidence: {
+          ...sampleM2Decision().decisionEvidence,
+          kernelEffect: 'deny',
+          matchedExceptionStatementId: null,
+          matchedConditionIds: [],
+        },
+        invalidatingFacts: {
+          ...sampleM2Decision().invalidatingFacts,
+          actionVersion: '2026-12-02',
+        },
+        approvalRequirement: {
+          policyWrites: 7,
+          conditions: [],
+          defaultOutsideWrite: true,
+        },
+      })
+    );
+    expect(versionMismatchAsk.decision).toBe('ask');
+    expect(versionMismatchAsk.exceptionApplied).toBe(false);
+    expect(versionMismatchAsk.defaultOutsideWrite).toBe(true);
+    expect(versionMismatchAsk.requiredApprover).toEqual({
+      kind: 'responsible-person-or-admin',
+      responsibleUserId: 'usr_owner',
     });
+
+    // 3) Policy denial stays closed
+    const denied = projectActionDecisionForSurface(
+      'action.read',
+      sampleM2Decision({
+        decision: 'deny',
+        reasons: [
+          {
+            code: 'denied_by_policy_prohibition',
+            statementId: 'pol_prohibit_read',
+            message: 'Prohibited by Workspace Policy.',
+          },
+        ],
+        decisionEvidence: {
+          ...sampleM2Decision().decisionEvidence,
+          kernelEffect: 'deny',
+          matchedExceptionStatementId: null,
+          matchedConditionIds: ['pol_prohibit_read'],
+        },
+      })
+    );
+    expect(denied.decision).toBe('deny');
+    expect(denied.exceptionApplied).toBe(false);
+    expect(denied.requiredApprover).toBeNull();
+
+    // 4) Unavailable Policy stays closed as unknown with nullable policyWrites
+    const unknownDecision = projectActionDecisionForSurface(
+      'action.read',
+      sampleM2Decision({
+        decision: 'unknown',
+        reasons: [
+          {
+            code: 'unknown_policy_unavailable',
+            message: 'Workspace Policy could not be read.',
+          },
+        ],
+        decisionEvidence: {
+          ...sampleM2Decision().decisionEvidence,
+          policyRevision: null,
+          policyWrites: null,
+          evaluatedRules: null,
+          kernelEffect: null,
+          matchedExceptionStatementId: null,
+          matchedConditionIds: [],
+        },
+        invalidatingFacts: {
+          ...sampleM2Decision().invalidatingFacts,
+          policyRevision: null,
+          policyWrites: null,
+        },
+        unknownReason: 'policy_snapshot_unavailable',
+      })
+    );
     expect(unknownDecision.operation).toBe('read');
     expect(unknownDecision.decision).toBe('unknown');
+    expect(unknownDecision.policyRevision).toBeNull();
+    expect(unknownDecision.policyWrites).toBeNull();
     expect(unknownDecision.exceptionApplied).toBe(false);
-    expect(unknownDecision.unknownReason).toBe('policy_store_unavailable');
+    expect(unknownDecision.unknownReason).toBe('policy_snapshot_unavailable');
 
+    // 5) Redacted Audit link builder carries zero payloads/secrets
     const link = buildActionAuditLink({
       requestId: 'req_42',
       capabilityCallId: 'cap_42',

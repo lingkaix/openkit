@@ -2,11 +2,14 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import type {
   GeneralConnectorConnection,
   GeneralConnectorDeclaration,
 } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { findActionReceiptOffMain } from '../capability/gateway-storage.js';
 import { checkConnectorProposal, compileGeneralConnector } from '../catalog/connector-compiler.js';
@@ -28,6 +31,7 @@ import {
   type ExternalActionRuntime,
   executeConnectorActionRead,
   executeConnectorActionWrite,
+  findPinnedConnectorAction,
   type WorkerConnectorBindingPin,
 } from '../generative-kernel/external-actions.js';
 import {
@@ -35,9 +39,15 @@ import {
   actionApprovalIds,
   actionApprovalOperations,
 } from '../history/action-approval-operations.js';
+import { createGate, getGate } from '../history/gate.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { cancelTurn, createThread, createTurn, endTurn } from '../history/work-history-writes.js';
 import type { OperationAdmissionOwner } from '../operation-admission.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { OPENKIT_GENERATIVE_MCP_ID } from '../runtime/built-in-tool-servers.js';
+import { workerEntry } from '../runtime/worker-operation-entry.js';
+import { readWorkerConnectorSupply } from '../runtime/worker-supply.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -996,6 +1006,382 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     const outcome = await actionCalls.runApproved(pendingGate!);
     expect(outcome.disposition).not.toBe('approved-executed');
     expect(serverState.calls.length).toBe(callsAtStart);
+
+    await shutdownCoreStorageClient(dataRoot);
+  });
+
+  it('produces real Worker connector pins through readWorkerConnectorSupply -> AEP -> workerEntry and denies unpinned or stale pins', async () => {
+    const dataRoot = await copyRoot(team.dataRoot);
+    const decl = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
+    const digest = compileGeneralConnector(decl).digest;
+    const adminSender = { actor: { kind: 'user' as const, id: team.administrator.userId } };
+
+    // Install one Worker-enabled connector and one people-only connector in the Server catalog.
+    const stWorker = await stageConnectorOffMain(dataRoot, {
+      caller: CORE_CALLER,
+      sender: adminSender,
+      command: {
+        catalogScope: { kind: 'server' },
+        entryId: 'worker-pinned-tracker',
+        expectedRevision: 0,
+        requestId: randomUUID(),
+        declaration: decl,
+      },
+    });
+    const selWorker = await selectConnectorOffMain(dataRoot, {
+      caller: CORE_CALLER,
+      sender: adminSender,
+      authorized: true,
+      command: {
+        catalogScope: { kind: 'server' },
+        entryId: 'worker-pinned-tracker',
+        expectedRevision: stWorker.value.revision,
+        requestId: randomUUID(),
+        versionDigest: digest,
+        connection: {
+          kind: 'http-openapi',
+          connectionId: 'conn-worker-yes',
+          endpoint: 'https://api.example.test',
+          accountId: 'worker-acct',
+          connectionValues: {},
+          workspaceIds: [team.workspaceId],
+          audiences: { people: true, workers: true },
+          grants: {},
+        },
+      },
+    });
+    const stPeople = await stageConnectorOffMain(dataRoot, {
+      caller: CORE_CALLER,
+      sender: adminSender,
+      command: {
+        catalogScope: { kind: 'server' },
+        entryId: 'people-only-tracker',
+        expectedRevision: selWorker.value.revision,
+        requestId: randomUUID(),
+        declaration: decl,
+      },
+    });
+    const selPeople = await selectConnectorOffMain(dataRoot, {
+      caller: CORE_CALLER,
+      sender: adminSender,
+      authorized: true,
+      command: {
+        catalogScope: { kind: 'server' },
+        entryId: 'people-only-tracker',
+        expectedRevision: stPeople.value.revision,
+        requestId: randomUUID(),
+        versionDigest: digest,
+        connection: {
+          kind: 'http-openapi',
+          connectionId: 'conn-people-only',
+          endpoint: 'https://api.example.test',
+          accountId: 'people-acct',
+          connectionValues: {},
+          workspaceIds: [team.workspaceId],
+          audiences: { people: true, workers: false },
+          grants: {},
+        },
+      },
+    });
+
+    // Real production supply producer selects ONLY the Worker-enabled connector with exact version & bindingRevision.
+    const producedPins = await readWorkerConnectorSupply(dataRoot, team.workspaceId);
+    expect(producedPins).toEqual([
+      {
+        scope: 'server',
+        entryId: 'worker-pinned-tracker',
+        version: digest,
+        bindingRevision: 1,
+      },
+    ]);
+
+    const baseEnv = (
+      connectors: AgentEnvironmentPackage['supply']['connectors']
+    ): AgentEnvironmentPackage =>
+      ({
+        snapshotId: 'snap_m3_worker_pins',
+        scope: {
+          workspaceId: team.workspaceId,
+          threadId: allocateEntityId('th'),
+          turnId: allocateEntityId('tu'),
+          launchId: allocateEntityId('launch'),
+          triggerActor: { kind: 'user', id: team.member.userId },
+        },
+        supply: {
+          skills: [],
+          mcpServers: [],
+          services: [],
+          ...(connectors ? { connectors } : {}),
+        },
+      }) as unknown as AgentEnvironmentPackage;
+
+    const toolUse = {
+      authorize: async () => ({}) as never,
+      approvedBy: null,
+      signal: new AbortController().signal,
+      turnMayBeOver: false,
+    };
+
+    // Real workerEntry projects AEP supply.connectors onto OperationInvocationContext.workerConnectorPins.
+    const pinnedInvocation = workerEntry(
+      baseEnv(producedPins),
+      OPERATION_DEFINITIONS['action.read'],
+      randomUUID(),
+      toolUse
+    );
+    expect(pinnedInvocation.kind).toBe('worker');
+    if (pinnedInvocation.kind !== 'worker') throw new Error('Expected worker context');
+    expect(pinnedInvocation.workerConnectorPins).toEqual([
+      {
+        scope: { kind: 'server' },
+        entryId: 'worker-pinned-tracker',
+        version: digest,
+        bindingRevision: 1,
+      },
+    ]);
+
+    const admittedPinned: AdmittedOperationContext = {
+      ...pinnedInvocation,
+      actorRef: { kind: 'agent', id: 'worker-agent', responsibleUserId: team.member.userId },
+      caller: CORE_CALLER,
+      modelRole: 'worker',
+      scope: { kind: 'workspace', workspaceId: team.workspaceId },
+    };
+
+    const vault = createVaultUnlockState({ dataRoot });
+    const runtime: ExternalActionRuntime = {
+      dataRoot,
+      vault,
+      connectorExchange: loopbackExchange,
+    };
+    const key = {
+      origin: 'connector' as const,
+      scope: { kind: 'server' as const },
+      entryId: 'worker-pinned-tracker',
+      actionId: 'list_tickets',
+    };
+
+    serverState.mode = 'ok';
+    const callsBefore = serverState.calls.length;
+    const readOk = await executeConnectorActionRead(
+      runtime,
+      {
+        workspaceId: team.workspaceId,
+        key,
+        version: digest,
+        bindingRevision: 1,
+        arguments: { projectId: 'proj-1' },
+      },
+      admittedPinned
+    );
+    expect(readOk.result).toEqual({ items: ['tk_1', 'tk_2'], nextCursor: 'p2' });
+    expect(serverState.calls.length).toBe(callsBefore + 1);
+
+    // Negative 1: AEP without supply.connectors produces empty workerConnectorPins -> denied with 0 calls.
+    const unpinnedInvocation = workerEntry(
+      baseEnv(undefined),
+      OPERATION_DEFINITIONS['action.read'],
+      randomUUID(),
+      toolUse
+    );
+    const admittedUnpinned: AdmittedOperationContext = {
+      ...(unpinnedInvocation as Extract<typeof unpinnedInvocation, { kind: 'worker' }>),
+      actorRef: { kind: 'agent', id: 'worker-agent', responsibleUserId: team.member.userId },
+      caller: CORE_CALLER,
+      modelRole: 'worker',
+      scope: { kind: 'workspace', workspaceId: team.workspaceId },
+    };
+    expect(
+      await findPinnedConnectorAction(
+        runtime,
+        { workspaceId: team.workspaceId, key, version: digest, bindingRevision: 1 },
+        admittedUnpinned
+      )
+    ).toBeNull();
+    expect(serverState.calls.length).toBe(callsBefore + 1);
+
+    // Negative 2: Catalog advances bindingRevision (1 -> 2) while Turn's frozen pin stays at 1 -> stale denied!
+    await selectConnectorOffMain(dataRoot, {
+      caller: CORE_CALLER,
+      sender: adminSender,
+      authorized: true,
+      command: {
+        catalogScope: { kind: 'server' },
+        entryId: 'worker-pinned-tracker',
+        expectedRevision: selPeople.value.revision,
+        requestId: randomUUID(),
+        versionDigest: digest,
+        connection: {
+          kind: 'http-openapi',
+          connectionId: 'conn-worker-yes-v2',
+          endpoint: 'https://api.example.test',
+          accountId: 'worker-acct-v2',
+          connectionValues: {},
+          workspaceIds: [team.workspaceId],
+          audiences: { people: true, workers: true },
+          grants: {},
+        },
+      },
+    });
+    await expect(
+      executeConnectorActionRead(
+        runtime,
+        {
+          workspaceId: team.workspaceId,
+          key,
+          version: digest,
+          bindingRevision: 1,
+          arguments: { projectId: 'proj-1' },
+        },
+        admittedPinned
+      )
+    ).rejects.toMatchObject({ status: 404 });
+    expect(serverState.calls.length).toBe(callsBefore + 1);
+
+    await shutdownCoreStorageClient(dataRoot);
+  });
+
+  it('enforces Open rules 1 and 5 through the actual running-Turn termination path (endTurn/cancelTurn -> endPendingGatesOfTurn)', async () => {
+    const dataRoot = await copyRoot(team.dataRoot);
+    const coreHistory = workspaceHistory(dataRoot, team.workspaceId, CORE_CALLER);
+    const memberHistory = workspaceHistory(dataRoot, team.workspaceId, {
+      kind: 'user',
+      userId: team.member.userId,
+      isDeploymentAdministrator: false,
+    });
+    const wsTarget = await workspaceTarget(dataRoot, team.workspaceId, { access: 'write' });
+    const gateReader = {
+      actorId: team.member.userId,
+      actorAuthority: {
+        isDeploymentAdministrator: false,
+        policyPermits: true,
+        policyVersionId: 'pol_v1',
+      },
+    };
+
+    const startTurnWithBothApprovals = async (label: string) => {
+      const threadId = allocateEntityId('th');
+      const now = new Date().toISOString();
+      await createThread(memberHistory, {
+        id: threadId,
+        owner: { kind: 'workspace', workspaceId: team.workspaceId },
+        name: `Turn end ${label}`,
+        preview: label,
+        status: 'active',
+        entryPath: 'conversation',
+        visibility: 'workspace',
+        createdAt: now,
+        updatedAt: now,
+      } as never);
+      const turnId = allocateEntityId('tu');
+      await createTurn(memberHistory, {
+        turn: {
+          id: turnId,
+          owner: { kind: 'workspace', workspaceId: team.workspaceId },
+          threadId,
+          triggerActor: { kind: 'user', id: team.member.userId },
+          error: null,
+          configVersion: null,
+          startedAt: null,
+          completedAt: null,
+          durationMs: null,
+        },
+        preview: label,
+        start: true,
+      });
+      const readGateId = allocateEntityId('ar');
+      const writeGateId = allocateEntityId('ar');
+      await createGate(dataRoot, wsTarget, {
+        requestId: readGateId,
+        workspaceId: team.workspaceId,
+        threadId,
+        raisingTurnId: turnId,
+        requestItemId: allocateEntityId('it'),
+        kind: 'approval',
+        requesterKind: 'worker',
+        responsibleUserId: team.member.userId,
+        expectedGeneration: 1,
+        expectedTurnRevision: 2,
+        blocking: false,
+        call: {
+          serverId: OPENKIT_GENERATIVE_MCP_ID,
+          toolName: 'action_read',
+          canonicalArgumentsJson: '{}',
+          argumentsDigest: sha256CanonicalJson({}),
+        },
+        approval: {
+          kind: 'permission',
+          title: 'Read external tickets?',
+          description: 'Policy requires approval before reading.',
+        },
+      });
+      await createGate(dataRoot, wsTarget, {
+        requestId: writeGateId,
+        workspaceId: team.workspaceId,
+        threadId,
+        raisingTurnId: turnId,
+        requestItemId: allocateEntityId('it'),
+        kind: 'approval',
+        requesterKind: 'worker',
+        responsibleUserId: team.member.userId,
+        expectedGeneration: 1,
+        expectedTurnRevision: 2,
+        blocking: false,
+        call: {
+          serverId: OPENKIT_GENERATIVE_MCP_ID,
+          toolName: 'action_call',
+          canonicalArgumentsJson: '{}',
+          argumentsDigest: sha256CanonicalJson({}),
+        },
+        approval: {
+          kind: 'permission',
+          title: 'Create external ticket?',
+          description: 'OpenKit cannot undo this change.',
+        },
+      });
+      return { turnId, readGateId, writeGateId };
+    };
+
+    // 1) Normal Turn completion (T9): unanswered Worker read ENDS (Open rule 1);
+    //    pending Worker write STAYS PENDING (Open rule 5)!
+    const completedRun = await startTurnWithBothApprovals('completed');
+    await endTurn(coreHistory, completedRun.turnId, { outcome: 'completed' });
+    expect(await getGate(dataRoot, wsTarget, completedRun.readGateId, gateReader)).toMatchObject({
+      state: 'ended',
+      ending: 'invalidated',
+      disposition: 'denied-not-executed',
+    });
+    expect(await getGate(dataRoot, wsTarget, completedRun.writeGateId, gateReader)).toMatchObject({
+      state: 'pending',
+    });
+
+    // 2) Turn failure (T10): BOTH read and write pending approvals END!
+    const failedRun = await startTurnWithBothApprovals('failed');
+    await endTurn(coreHistory, failedRun.turnId, { outcome: 'failed' });
+    expect(await getGate(dataRoot, wsTarget, failedRun.readGateId, gateReader)).toMatchObject({
+      state: 'ended',
+      ending: 'invalidated',
+      disposition: 'denied-not-executed',
+    });
+    expect(await getGate(dataRoot, wsTarget, failedRun.writeGateId, gateReader)).toMatchObject({
+      state: 'ended',
+      ending: 'invalidated',
+      disposition: 'denied-not-executed',
+    });
+
+    // 3) Turn cancellation (T11): BOTH read and write pending approvals END!
+    const cancelledRun = await startTurnWithBothApprovals('cancelled');
+    await cancelTurn(memberHistory, cancelledRun.turnId, { outcome: 'cancelled' });
+    expect(await getGate(dataRoot, wsTarget, cancelledRun.readGateId, gateReader)).toMatchObject({
+      state: 'ended',
+      ending: 'invalidated',
+      disposition: 'denied-not-executed',
+    });
+    expect(await getGate(dataRoot, wsTarget, cancelledRun.writeGateId, gateReader)).toMatchObject({
+      state: 'ended',
+      ending: 'invalidated',
+      disposition: 'denied-not-executed',
+    });
 
     await shutdownCoreStorageClient(dataRoot);
   });

@@ -138,12 +138,8 @@ function workerPinnedConnectors(
   context: AdmittedOperationContext
 ): readonly WorkerConnectorBindingPin[] | null {
   if (!isWorkerConnectorActionCaller(context)) return null;
-  const candidate = (
-    context as AdmittedOperationContext & {
-      readonly workerConnectorPins?: readonly WorkerConnectorBindingPin[] | undefined;
-    }
-  ).workerConnectorPins;
-  return candidate ?? [];
+  if (context.kind !== 'worker') return null;
+  return context.workerConnectorPins ?? [];
 }
 
 function workerTurnPinsConnector(

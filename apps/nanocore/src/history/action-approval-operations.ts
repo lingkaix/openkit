@@ -74,23 +74,6 @@ export function actionApprovalIds({
   };
 }
 
-/**
- * Turn-end disposition rule shared with History (`M3 -> M6`, Open rules 1 & 5):
- * - Unanswered Worker read approvals (`action.read`) ALWAYS end when the Turn ends because the
- *   recipient is gone.
- * - Pending Worker write approvals (`action.call`) survive normal Turn completion (`completed`)
- *   and end on Turn failure (`failed`) or cancellation (`cancelled`).
- */
-export function shouldEndActionApprovalOnTurnEnd(input: {
-  readonly operation: 'action.call' | 'action.read';
-  readonly requesterKind: 'person' | 'worker';
-  readonly turnOutcome: 'completed' | 'failed' | 'cancelled';
-}): boolean {
-  if (input.requesterKind !== 'worker') return false;
-  if (input.operation === 'action.read') return true;
-  return input.turnOutcome !== 'completed';
-}
-
 const idsOf = ({ owner: { workspaceId }, appId, requestId, operation }: AskForActionInput) =>
   actionApprovalIds({ workspaceId, appId, requestId, operation });
 
