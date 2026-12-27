@@ -693,11 +693,11 @@ export function CatalogScreen() {
                 isDisabled={writeBlocked}
               />
               <TextField
-                label="Allowed tools"
+                label="Configured tools"
                 value={mcpTools}
                 onChange={setMcpTools}
                 placeholder="echo"
-                description="Comma-separated tool names."
+                description="Comma-separated tool names offered by this server. Policy still decides each call."
                 isDisabled={writeBlocked}
               />
               <Button

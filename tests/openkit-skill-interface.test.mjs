@@ -626,6 +626,7 @@ test('the operations Skill includes the standalone administrator CLI and the pub
     'references/nanocore-data-root-config.en.md',
     'references/nanocore-deployment-modes.en.md',
     'references/nanocore-operations.en.md',
+    'references/outside-systems.en.md',
     'references/sandbox-container-tests.en.md',
     'references/using-openkit.en.md',
     'scripts/openkit',
@@ -4969,4 +4970,112 @@ test('Web OPERATION_DISPOSITIONS never labels an unwired NanoCore operation as l
   assert.deepEqual(findUnwiredLive([{ key: sampleUnwired, kind: 'workflow' }], controlUnwired), [
     `${sampleUnwired} (workflow)`,
   ]);
+});
+
+test('outside systems CLI operations check proposals with zero contact and validate connector stage/select/read schemas', async () => {
+  const { operationCatalog } = await operations();
+  for (const id of [
+    'action.connector-check',
+    'administration.connector-stage',
+    'administration.connector-select',
+    'administration.connector-inspect',
+    'administration.connector-disable',
+    'action.search',
+    'action.describe',
+    'action.read',
+  ]) {
+    const entry = operationCatalog.find((item) => item.id === id);
+    assert.ok(entry, `expected ${id} in CLI operation catalog`);
+  }
+
+  const workspaceId = protocol.allocateEntityId('ws');
+  const proposal = {
+    workspaceId,
+    entryId: 'issue-tracker',
+    endpoint: 'https://api.example.test',
+    declaration: {
+      kind: 'http-openapi',
+      authentication: { kind: 'none' },
+      connectionFields: [],
+      actions: [
+        {
+          id: 'list_tickets',
+          purpose: 'List tickets.',
+          effect: 'read',
+          objectType: 'ticket',
+          targets: ['projectId'],
+          dataClass: 'workspace',
+          openapi: {
+            method: 'GET',
+            path: '/projects/{projectId}/tickets',
+            parameters: [
+              {
+                name: 'projectId',
+                in: 'path',
+                required: true,
+                schema: { type: 'string', maxLength: 64 },
+              },
+            ],
+            response: {
+              successStatus: [200],
+              schema: {
+                type: 'object',
+                properties: {
+                  items: { type: 'array', maxItems: 20, items: { type: 'string', maxLength: 64 } },
+                },
+                required: ['items'],
+              },
+            },
+          },
+        },
+      ],
+    },
+  };
+  const digest = `sha256:${'a'.repeat(64)}`;
+  const stubJson = (body, status = 200) =>
+    commandModule(`
+      globalThis.fetch = async () =>
+        new Response(${JSON.stringify(JSON.stringify(body))}, {
+          status: ${status},
+          headers: { 'content-type': 'application/json' },
+        });
+    `);
+  const checkReply = await runCli(
+    ['ops', 'call', 'action.connector-check', '--input', '-'],
+    {
+      OPENKIT_NANOCORE_TOKEN: ['okt', 'member'].join('_'),
+      OPENKIT_NANOCORE_URL: 'http://127.0.0.1:41234',
+    },
+    JSON.stringify(proposal),
+    [
+      stubJson({
+        proposalDigest: digest,
+        declarationDigest: digest,
+        entryId: 'issue-tracker',
+        endpoint: 'https://api.example.test',
+        authentication: { kind: 'none' },
+        catalogRevision: 0,
+        policyWrites: 0,
+        summary: 'issue-tracker -> https://api.example.test: 0 write Action(s), 1 read Action(s).',
+        actions: [],
+        versionHeadersToConfirm: [],
+        currentSelection: null,
+        diff: [],
+        affectedRestrictions: [],
+        selectionHeld: false,
+        usableGrants: [],
+        activationSteps: [
+          { step: 'stage', status: 'pending' },
+          { step: 'secret', status: 'committed' },
+          { step: 'grant', status: 'committed' },
+          { step: 'select', status: 'pending' },
+        ],
+        reviewChecks: ['Compare endpoint https://api.example.test against an independent source.'],
+      }),
+    ]
+  );
+  assert.equal(checkReply.code, 0, `${checkReply.stdout}\n${checkReply.stderr}`);
+  const parsed = JSON.parse(checkReply.stdout);
+  assert.equal(parsed.data.proposalDigest, digest);
+  assert.equal(parsed.data.selectionHeld, false);
 });

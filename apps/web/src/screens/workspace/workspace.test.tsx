@@ -3689,7 +3689,7 @@ describe('Catalog', () => {
     expect(mcpId).toHaveAttribute('placeholder', 'echo');
     expect(mcpName).toHaveValue('');
     expect(mcpName).toHaveAttribute('placeholder', 'Echo');
-    const mcpTools = screen.getByRole('textbox', { name: 'Allowed tools' });
+    const mcpTools = screen.getByRole('textbox', { name: 'Configured tools' });
     expect(mcpTools).toHaveValue('');
     expect(mcpTools).toHaveAttribute('placeholder', 'echo');
     expect(screen.getByRole('button', { name: 'Add inactive configuration' })).toBeDisabled();
@@ -4308,11 +4308,11 @@ describe('Catalog', () => {
       allowedTools: ['echo'],
       enabled: true,
     });
-    const allowed = screen.getByRole('textbox', { name: 'Echo allowed tools' });
+    const allowed = screen.getByRole('textbox', { name: 'Echo configured tools' });
     expect(allowed).toHaveValue('echo');
     await user.clear(allowed);
     await user.type(allowed, 'read, send');
-    await user.click(screen.getByRole('button', { name: 'Save Echo tool rules' }));
+    await user.click(screen.getByRole('button', { name: 'Save Echo configured tools' }));
     await waitFor(() => expect(updateMcpBinding).toHaveBeenCalledTimes(2));
     expect(updateMcpBinding.mock.calls[1]?.[0]).toMatchObject({
       workspaceId: WORKSPACE_A.id,
@@ -4326,16 +4326,18 @@ describe('Catalog', () => {
       requestId: expect.any(String),
     });
     updateMcpBinding.mockRejectedValueOnce(new ApiCallError(409, 'Binding changed'));
-    await user.click(screen.getByRole('button', { name: 'Save Echo tool rules' }));
-    expect(await screen.findByText(/Tool-rule save could not be confirmed/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save Echo configured tools' }));
+    expect(
+      await screen.findByText(/Configured tools save could not be confirmed/)
+    ).toBeInTheDocument();
     expect(allowed).toHaveValue('read, send');
-    expect(screen.getByRole('button', { name: 'Save Echo tool rules' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Save Echo configured tools' })).toBeDisabled();
     get.mockRejectedValueOnce(new Error('Current binding unavailable'));
-    await user.click(screen.getByRole('button', { name: 'Refresh Echo rules' }));
+    await user.click(screen.getByRole('button', { name: 'Refresh Echo tools' }));
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Refresh Echo rules' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: 'Refresh Echo tools' })).toBeEnabled()
     );
-    expect(screen.getByRole('button', { name: 'Save Echo tool rules' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Save Echo configured tools' })).toBeDisabled();
     const current = await get.mock.results[0]?.value;
     get.mockResolvedValue({
       ...current,
@@ -4347,22 +4349,24 @@ describe('Catalog', () => {
         enabled: true,
       })),
     });
-    await user.click(screen.getByRole('button', { name: 'Refresh Echo rules' }));
+    await user.click(screen.getByRole('button', { name: 'Refresh Echo tools' }));
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Save Echo tool rules' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: 'Save Echo configured tools' })).toBeEnabled()
     );
-    expect(screen.getByRole('textbox', { name: 'Echo allowed tools' })).toHaveValue('read, send');
-    expect(screen.getByText('Current allowed tools: fresh-read')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Echo configured tools' })).toHaveValue(
+      'read, send'
+    );
+    expect(screen.getByText('Current configured tools: fresh-read')).toBeInTheDocument();
     expect(updateMcpBinding).toHaveBeenCalledTimes(3);
     updateMcpBinding.mockRejectedValueOnce(
       new ApiCallError(403, 'Deployment administrator required')
     );
     await user.click(screen.getByRole('button', { name: 'Disable' }));
     expect(await screen.findByRole('button', { name: 'Refresh MCP bindings' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Save Echo tool rules' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Save Echo configured tools' })).toBeDisabled();
     await user.click(screen.getByRole('button', { name: 'Refresh MCP bindings' }));
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Save Echo tool rules' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: 'Save Echo configured tools' })).toBeEnabled()
     );
     expect(screen.getByRole('textbox', { name: 'Echo allowed tools' })).toHaveValue('read, send');
     expect(updateMcpBinding).toHaveBeenCalledTimes(4);

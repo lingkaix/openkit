@@ -1,0 +1,1893 @@
+import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
+import { ApiCallError, createRequestId } from '@openkit/core-client';
+import { useQuery } from '@tanstack/react-query';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { useConnection, useCoreClient } from '../../app/core-client';
+import {
+  ActionButton,
+  Badge,
+  Button,
+  Card,
+  CodeView,
+  DisclosureButton,
+  EmptyState,
+  InlineAlert,
+  ListRow,
+  Page,
+  PageHeader,
+  Picker,
+  Skeleton,
+  StatusLight,
+  Switch,
+  TextField,
+} from '../../primitives';
+import { useWorkspaces } from '../workspace/data';
+import { useCurrentWorkspaceId } from './data';
+import {
+  type ActivationRunState,
+  type ActivationStepKey,
+  type ActivationStepStatus,
+  activationBlocker,
+  type ConnectorInspectOutput,
+  classifyActivationError,
+  createInitialActivationState,
+  currentSelectionFromInspect,
+  type GeneralConnectorDeclaration,
+  hasUnknownActivationStep,
+  isActivationComplete,
+  type ProjectedConnectorPreview,
+  type ProjectedPreviewAction,
+  parseProposalText,
+  projectConnectorPreview,
+  reconcileActivationFromLiveState,
+  STEP_ORDER,
+  safeOperationMessage,
+  shortDigest,
+} from './outside-systems-model';
+import { redactSecretShapedText } from './secret-safe';
+
+type ActionSearchItem = OperationOutput<'action.search'>['items'][number];
+type ConnectorSearchItem = ActionSearchItem & {
+  readonly key: Extract<ActionSearchItem['key'], { readonly origin: 'connector' }>;
+};
+
+const STEP_LABELS: Readonly<Record<ActivationStepKey, string>> = {
+  stage: '1. Save definition version',
+  secret: '2. Store secret in Server Vault',
+  grant: '3. Create destination-bound grant',
+  select: '4. Turn on connection',
+};
+
+function stepTone(
+  status: ActivationStepStatus
+): 'neutral' | 'informative' | 'positive' | 'notice' | 'negative' {
+  switch (status) {
+    case 'saved':
+      return 'positive';
+    case 'running':
+      return 'informative';
+    case 'unknown':
+      return 'notice';
+    case 'failed':
+      return 'negative';
+    default:
+      return 'neutral';
+  }
+}
+
+function stepLabel(status: ActivationStepStatus): string {
+  switch (status) {
+    case 'saved':
+      return 'Saved';
+    case 'running':
+      return 'In progress';
+    case 'not-needed':
+      return 'Not needed';
+    case 'failed':
+      return 'Failed';
+    case 'unknown':
+      return 'Outcome unknown';
+    default:
+      return 'Not started';
+  }
+}
+
+function defaultConnectionId(entryId: string): string {
+  const clean = entryId
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return clean ? `${clean}-main` : 'main';
+}
+
+function decodeBase64Utf8(base64: string): string {
+  const binary = atob(base64);
+  const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+}
+
+/**
+ * Review a proposed outside system definition (`http-openapi`), verify Core's compiled
+ * view without external contact, turn it on step by step for chosen Workspaces, and
+ * verify one read as a signed-in person.
+ */
+export function OutsideSystemsScreen() {
+  const client = useCoreClient();
+  const connection = useConnection();
+  const [searchParams] = useSearchParams();
+  const currentWorkspaceId = useCurrentWorkspaceId();
+  const workspacesQuery = useWorkspaces();
+
+  // Proposal source state (never stores secrets).
+  const [entryId, setEntryId] = useState('');
+  const [endpoint, setEndpoint] = useState('');
+  const [proposalText, setProposalText] = useState('');
+  const [checkWorkspaceId, setCheckWorkspaceId] = useState('');
+  const [sourceNotice, setSourceNotice] = useState<string | null>(null);
+  const [parseError, setParseError] = useState<string | null>(null);
+  const [dirtySinceCheck, setDirtySinceCheck] = useState(false);
+
+  // Checked preview & live Server inspection state.
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState<string | null>(null);
+  const [accessDenied, setAccessDenied] = useState(false);
+  const [checkedDeclaration, setCheckedDeclaration] = useState<GeneralConnectorDeclaration | null>(
+    null
+  );
+  const [requiredConnectionFields, setRequiredConnectionFields] = useState<
+    readonly {
+      readonly name: string;
+      readonly required: boolean;
+      readonly maxLength: number;
+      readonly description?: string | undefined;
+    }[]
+  >([]);
+  const [preview, setPreview] = useState<ProjectedConnectorPreview | null>(null);
+  const [expandedSchemas, setExpandedSchemas] = useState<Readonly<Record<string, boolean>>>({});
+
+  // Administrator review confirmations & activation choices.
+  const [confirmedAddress, setConfirmedAddress] = useState(false);
+  const [confirmedReads, setConfirmedReads] = useState(false);
+  const [confirmedVersionHeaders, setConfirmedVersionHeaders] = useState(false);
+  const [selectedWorkspaceIds, setSelectedWorkspaceIds] = useState<readonly string[]>([]);
+  const [accountId, setAccountId] = useState('');
+  const [connectionId, setConnectionId] = useState('');
+  const [connectionValues, setConnectionValues] = useState<Readonly<Record<string, string>>>({});
+  const [selectedSecretRefId, setSelectedSecretRefId] = useState('');
+  // Secret text lives ONLY in the uncontrolled input ref, never in React state or query cache.
+  const secretInputRef = useRef<HTMLInputElement | null>(null);
+  const [hasSecretInput, setHasSecretInput] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Step-by-step activation state.
+  const [activation, setActivation] = useState<ActivationRunState | null>(null);
+  const [activationError, setActivationError] = useState<string | null>(null);
+  const [verifyingState, setVerifyingState] = useState(false);
+
+  // Existing outside system inspector.
+  const [inspectEntryId, setInspectEntryId] = useState('');
+  const [inspectBusy, setInspectBusy] = useState(false);
+  const [inspectError, setInspectError] = useState<string | null>(null);
+  const [inspected, setInspected] = useState<ConnectorInspectOutput | null>(null);
+  const [disableBusy, setDisableBusy] = useState(false);
+  const [disableNotice, setDisableNotice] = useState<string | null>(null);
+
+  // Post-activation read verification (person `action.search` / `action.read`, reads only).
+  const [readWorkspaceId, setReadWorkspaceId] = useState('');
+  const [readSearchBusy, setReadSearchBusy] = useState(false);
+  const [readSearchError, setReadSearchError] = useState<string | null>(null);
+  const [readActions, setReadActions] = useState<readonly ConnectorSearchItem[]>([]);
+  const [selectedReadKey, setSelectedReadKey] = useState('');
+  const [readArgsText, setReadArgsText] = useState('{}');
+  const [readRunBusy, setReadRunBusy] = useState(false);
+  const [readRunError, setReadRunError] = useState<string | null>(null);
+  const [readResult, setReadResult] = useState<{
+    readonly value: string;
+    readonly incomplete: boolean;
+  } | null>(null);
+
+  // Server Vault references (metadata only) for choosing an existing Server secret.
+  const serverSecrets = useQuery({
+    queryKey: ['settings', 'outside-systems', 'server-secrets'],
+    staleTime: 0,
+    retry: false,
+    refetchOnWindowFocus: false,
+    queryFn: async () => {
+      try {
+        const result = await client.operations['vault.server-mcp-reference-list']({});
+        return result.items
+          .filter((item) => item.status === 'active')
+          .map((item) => ({
+            referenceId: redactSecretShapedText(item.referenceId),
+            currentVersion: item.currentVersion,
+          }));
+      } catch (error) {
+        if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
+          throw new ApiCallError(error.status, 'Deployment administrator access is required.');
+        }
+        return [];
+      }
+    },
+  });
+
+  const clearSecretField = useCallback(() => {
+    if (secretInputRef.current) secretInputRef.current.value = '';
+    setHasSecretInput(false);
+  }, []);
+
+  // Clear secret material on unmount, disconnection, or access denial.
+  useEffect(() => clearSecretField, [clearSecretField]);
+  useEffect(() => {
+    if (connection.failed || accessDenied) clearSecretField();
+  }, [connection.failed, accessDenied, clearSecretField]);
+
+  const workspaceChoices = useMemo(
+    () => (workspacesQuery.data ?? []).map((item) => ({ id: item.id, label: item.name })),
+    [workspacesQuery.data]
+  );
+
+  useEffect(() => {
+    const defaultWs = currentWorkspaceId ?? workspaceChoices[0]?.id ?? '';
+    if (!checkWorkspaceId && defaultWs) setCheckWorkspaceId(defaultWs);
+    if (!readWorkspaceId && defaultWs) setReadWorkspaceId(defaultWs);
+  }, [currentWorkspaceId, workspaceChoices, checkWorkspaceId, readWorkspaceId]);
+
+  // Deep link loader: `/settings/outside-systems?workspaceId=...&artifactId=...&version=...`
+  const deepWs = searchParams.get('workspaceId')?.trim() ?? '';
+  const deepArtifactId = searchParams.get('artifactId')?.trim() ?? '';
+  const deepVersionRaw = searchParams.get('version')?.trim() ?? '';
+  const loadedDeepKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!deepWs || !deepArtifactId || !deepVersionRaw) return;
+    const artifactVersion = Number.parseInt(deepVersionRaw, 10);
+    if (!Number.isSafeInteger(artifactVersion) || artifactVersion < 1) return;
+    const key = `${deepWs}:${deepArtifactId}:${artifactVersion}`;
+    if (loadedDeepKeyRef.current === key) return;
+    loadedDeepKeyRef.current = key;
+
+    let cancelled = false;
+    setSourceNotice('Loading proposal from Workspace Artifact…');
+    setParseError(null);
+    void (async () => {
+      try {
+        const versionRead = await client.operations['artifact.version-read']({
+          workspaceId: deepWs,
+          artifactId: deepArtifactId,
+          artifactVersion,
+        });
+        let text =
+          typeof versionRead.artifact.content === 'string' ? versionRead.artifact.content : '';
+        if (!text.trim()) {
+          const fileRead = await client.operations['artifact.file-read']({
+            workspaceId: deepWs,
+            artifactId: deepArtifactId,
+            artifactVersion,
+          });
+          text = decodeBase64Utf8(fileRead.contentBase64);
+        }
+        if (cancelled) return;
+        setCheckWorkspaceId(deepWs);
+        setProposalText(text);
+        const parsed = parseProposalText(text, '', '');
+        if (parsed.ok) {
+          setEntryId(parsed.entryId);
+          setEndpoint(parsed.endpoint);
+          setParseError(null);
+        }
+        setSourceNotice(`Loaded Artifact version ${artifactVersion}.`);
+        setCheckError(null);
+        setActivationError(null);
+      } catch (error) {
+        if (cancelled) return;
+        if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
+          setSourceNotice(null);
+          setParseError(
+            'You do not have access to read that Workspace Artifact. Ask the author for the proposal JSON file and upload it here.'
+          );
+          return;
+        }
+        setSourceNotice(null);
+        setParseError(
+          safeOperationMessage(
+            error,
+            'Could not load the proposal Artifact. Upload the proposal JSON file instead.'
+          )
+        );
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [client, deepWs, deepArtifactId, deepVersionRaw]);
+
+  function invalidateUnsavedGrant() {
+    setActivation((prev) => {
+      if (!prev || prev.steps.select.status === 'saved') return prev;
+      if (prev.steps.grant.status === 'not-needed') return prev;
+      return {
+        ...prev,
+        peopleGrantId: null,
+        steps: {
+          ...prev.steps,
+          grant: {
+            step: 'grant',
+            status: 'pending',
+            requestId: null,
+            detail:
+              'Creates a Vault grant bound to this exact version, address, account, and Workspaces.',
+          },
+        },
+      };
+    });
+  }
+
+  function handleSelectExistingSecret(referenceId: string) {
+    setSelectedSecretRefId(referenceId);
+    if (referenceId) clearSecretField();
+    setActivation((prev) => {
+      if (!prev || prev.steps.select.status === 'saved') return prev;
+      if (prev.steps.secret.status === 'not-needed') return prev;
+      return {
+        ...prev,
+        secretReferenceId: referenceId || null,
+        peopleGrantId: null,
+        steps: {
+          ...prev.steps,
+          secret: referenceId
+            ? {
+                step: 'secret',
+                status: 'saved',
+                requestId: null,
+                detail: `Uses selected Server Vault secret (${shortDigest(referenceId)}).`,
+              }
+            : {
+                step: 'secret',
+                status: 'pending',
+                requestId: null,
+                detail: 'Stores the entered secret in the Server Vault.',
+              },
+          grant: {
+            step: 'grant',
+            status: 'pending',
+            requestId: null,
+            detail:
+              'Creates a Vault grant bound to this exact version, address, account, and Workspaces.',
+          },
+        },
+      };
+    });
+  }
+
+  function markInputsChanged() {
+    if (preview) setDirtySinceCheck(true);
+    setParseError(null);
+    setCheckError(null);
+    setActivationError(null);
+  }
+
+  function applyLoadedProposalText(text: string, notice: string) {
+    setProposalText(text);
+    const parsed = parseProposalText(text, entryId, endpoint);
+    if (parsed.ok) {
+      setEntryId(parsed.entryId);
+      setEndpoint(parsed.endpoint);
+      setParseError(null);
+    }
+    setSourceNotice(notice);
+    markInputsChanged();
+  }
+
+  async function readLiveServerCatalogContext(targetEntryId: string): Promise<{
+    readonly inspect: ConnectorInspectOutput | null;
+    readonly serverRevision: number | null;
+  }> {
+    try {
+      const inspectResult = await client.operations['administration.connector-inspect']({
+        catalogScope: { kind: 'server' },
+        entryId: targetEntryId,
+      });
+      return { inspect: inspectResult, serverRevision: inspectResult.revision };
+    } catch (error) {
+      if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
+        throw error;
+      }
+      if (error instanceof ApiCallError && error.status === 404) {
+        try {
+          const mcpList = await client.operations['administration.server-mcp-list']({});
+          return { inspect: null, serverRevision: mcpList.revision };
+        } catch {
+          return { inspect: null, serverRevision: 0 };
+        }
+      }
+      return { inspect: null, serverRevision: null };
+    }
+  }
+
+  async function handleCheckProposal() {
+    setParseError(null);
+    setCheckError(null);
+    setActivationError(null);
+    setAccessDenied(false);
+
+    const parsed = parseProposalText(proposalText, entryId, endpoint);
+    if (!parsed.ok) {
+      setParseError(parsed.message);
+      return;
+    }
+    const targetWorkspaceId =
+      checkWorkspaceId || currentWorkspaceId || workspaceChoices[0]?.id || '';
+    if (!targetWorkspaceId) {
+      setParseError('Select a Workspace to run the zero-contact check.');
+      return;
+    }
+
+    setEntryId(parsed.entryId);
+    setEndpoint(parsed.endpoint);
+    setChecking(true);
+    try {
+      const rawPreview = await client.operations['action.connector-check']({
+        workspaceId: targetWorkspaceId,
+        entryId: parsed.entryId,
+        endpoint: parsed.endpoint,
+        declaration: parsed.declaration,
+      });
+
+      let inspect: ConnectorInspectOutput | null = null;
+      let serverRevision: number | null = rawPreview.catalogRevision;
+      try {
+        const live = await readLiveServerCatalogContext(parsed.entryId);
+        inspect = live.inspect;
+        serverRevision = live.serverRevision ?? rawPreview.catalogRevision;
+      } catch (error) {
+        if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
+          // Ordinary members may check a proposal without deployment-admin inspect rights.
+          inspect = null;
+        }
+      }
+
+      const projected = projectConnectorPreview(rawPreview, {
+        catalogRevision: serverRevision,
+        currentSelection: currentSelectionFromInspect(inspect),
+      });
+      setCheckedDeclaration(parsed.declaration);
+      setRequiredConnectionFields(parsed.declarationFields);
+      setPreview(projected);
+      setExpandedSchemas({});
+      setDirtySinceCheck(false);
+      setConfirmedAddress(false);
+      setConfirmedReads(false);
+      setConfirmedVersionHeaders(false);
+      setSelectedWorkspaceIds((prev) => (prev.length > 0 ? prev : [targetWorkspaceId]));
+      setConnectionId((prev) => prev.trim() || defaultConnectionId(parsed.entryId));
+      setAccountId((prev) => prev.trim() || projected.currentSelection?.accountId || '');
+      setActivation(
+        createInitialActivationState(projected, {
+          existingSecretReferenceId: selectedSecretRefId || null,
+          inspect,
+          fallbackCatalogRevision: serverRevision,
+        })
+      );
+    } catch (error) {
+      if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
+        setAccessDenied(true);
+        setPreview(null);
+        setActivation(null);
+      } else {
+        setCheckError(
+          safeOperationMessage(
+            error,
+            'Could not check this proposal. Fix any validation errors and try again.'
+          )
+        );
+      }
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  /**
+   * Read-only state reconciliation after a lost reply or error.
+   * Calls ONLY read operations — never repeats a write blindly.
+   */
+  async function handleCheckCurrentState() {
+    if (!preview || !activation || !checkedDeclaration) return;
+    const targetWorkspaceId =
+      checkWorkspaceId || selectedWorkspaceIds[0] || currentWorkspaceId || '';
+    if (!targetWorkspaceId) return;
+
+    setVerifyingState(true);
+    setActivationError(null);
+    try {
+      const [rawPreview, live] = await Promise.all([
+        client.operations['action.connector-check']({
+          workspaceId: targetWorkspaceId,
+          entryId: preview.entryId,
+          endpoint: preview.endpoint,
+          declaration: checkedDeclaration,
+        }),
+        readLiveServerCatalogContext(preview.entryId),
+      ]);
+      const freshPreview = projectConnectorPreview(rawPreview, {
+        catalogRevision: live.serverRevision ?? rawPreview.catalogRevision,
+        currentSelection: currentSelectionFromInspect(live.inspect),
+      });
+      setPreview(freshPreview);
+      setActivation((prev) =>
+        prev
+          ? reconcileActivationFromLiveState(prev, {
+              preview: freshPreview,
+              inspect: live.inspect,
+              serverCatalogRevision: live.serverRevision,
+              expectedWorkspaceIds: selectedWorkspaceIds,
+              expectedAccountId: accountId.trim(),
+              expectedConnectionId: connectionId.trim(),
+            })
+          : null
+      );
+      await serverSecrets.refetch();
+    } catch (error) {
+      if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
+        setAccessDenied(true);
+        setPreview(null);
+        setActivation(null);
+      } else {
+        setActivationError(
+          safeOperationMessage(
+            error,
+            'Could not read current Server state. Wait and check current state again before retrying any step.'
+          )
+        );
+      }
+    } finally {
+      setVerifyingState(false);
+    }
+  }
+
+  async function handleActivate() {
+    if (!preview || !activation || !checkedDeclaration) return;
+    const blocker = activationBlocker({
+      preview,
+      activation,
+      dirtySinceCheck,
+      disconnected: connection.failed,
+      confirmedAddress,
+      confirmedReads,
+      confirmedVersionHeaders,
+      selectedWorkspaceIds,
+      accountId,
+      connectionId,
+      requiredConnectionFields: requiredConnectionFields
+        .filter((f) => f.required)
+        .map((f) => f.name),
+      connectionValues,
+      hasSecretInput,
+      selectedSecretRefId,
+    });
+    if (blocker) {
+      setActivationError(blocker);
+      return;
+    }
+
+    setActivationError(null);
+    let current = activation;
+    const updateStep = (
+      step: ActivationStepKey,
+      patch: Partial<ActivationRunState['steps'][ActivationStepKey]>,
+      extra?: Partial<ActivationRunState>
+    ) => {
+      current = {
+        ...current,
+        ...extra,
+        steps: {
+          ...current.steps,
+          [step]: {
+            ...current.steps[step],
+            ...patch,
+          },
+        },
+      };
+      setActivation(current);
+    };
+
+    const rawSecret = secretInputRef.current?.value ?? '';
+    clearSecretField();
+
+    const handleStepFailure = (
+      step: ActivationStepKey,
+      error: unknown,
+      fallbackMessage: string
+    ) => {
+      const kind = classifyActivationError(error);
+      if (kind === 'denied') {
+        setAccessDenied(true);
+        setPreview(null);
+        setActivation(null);
+        return;
+      }
+      if (kind === 'stale') {
+        const message = safeOperationMessage(
+          error,
+          'The Server catalog or Policy changed since this proposal was checked. Check the proposal again.'
+        );
+        updateStep(step, { status: 'failed', detail: message }, { staleReason: message });
+        setActivationError(message);
+        return;
+      }
+      if (kind === 'invalid') {
+        const message = safeOperationMessage(error, fallbackMessage);
+        updateStep(step, { status: 'failed', detail: message });
+        setActivationError(message);
+        return;
+      }
+      // Lost reply / transport failure / 5xx: mark ONLY this step unknown and never repeat blindly.
+      const unknownDetail =
+        'Reply lost. OpenKit cannot confirm whether this step finished. Check current state before continuing.';
+      updateStep(step, { status: 'unknown', detail: unknownDetail });
+      setActivationError(unknownDetail);
+    };
+
+    // Step 1: Stage definition version (never changes the serving version).
+    if (current.steps.stage.status === 'pending' || current.steps.stage.status === 'failed') {
+      const stageRequestId = current.steps.stage.requestId ?? createRequestId();
+      const expectedRevision = current.observedCatalogRevision ?? 0;
+      updateStep('stage', {
+        status: 'running',
+        requestId: stageRequestId,
+        detail: 'Saving checked definition version…',
+      });
+      try {
+        const staged = await client.operations['administration.connector-stage']({
+          catalogScope: { kind: 'server' },
+          entryId: preview.entryId,
+          expectedRevision,
+          requestId: stageRequestId,
+          declaration: checkedDeclaration,
+        });
+        updateStep(
+          'stage',
+          {
+            status: 'saved',
+            requestId: stageRequestId,
+            detail: `Saved version ${shortDigest(staged.versionDigest)} at catalog revision ${staged.revision}.`,
+          },
+          {
+            observedCatalogRevision: staged.revision,
+            stagedVersionDigest: staged.versionDigest,
+          }
+        );
+      } catch (error) {
+        handleStepFailure('stage', error, 'Could not save the definition version.');
+        return;
+      }
+    }
+
+    // Step 2: Store secret in Server Vault (only when authentication uses a header secret).
+    if (
+      preview.authentication.kind !== 'none' &&
+      (current.steps.secret.status === 'pending' || current.steps.secret.status === 'failed')
+    ) {
+      if (selectedSecretRefId) {
+        updateStep(
+          'secret',
+          { status: 'saved', detail: 'Using selected Server Vault secret.' },
+          { secretReferenceId: selectedSecretRefId }
+        );
+      } else {
+        if (!rawSecret) {
+          updateStep('secret', {
+            status: 'failed',
+            detail: 'Enter the secret value again to store it in the Server Vault.',
+          });
+          setActivationError('Enter the secret value to store it in the Server Vault.');
+          return;
+        }
+        const secretRequestId = current.steps.secret.requestId ?? createRequestId();
+        updateStep('secret', {
+          status: 'running',
+          requestId: secretRequestId,
+          detail: 'Storing secret in the Server Vault…',
+        });
+        try {
+          const origin = new URL(preview.endpoint).origin;
+          const created = await client.operations['vault.server-mcp-secret-create']({
+            requestId: secretRequestId,
+            material: rawSecret,
+            destinations: [origin],
+          });
+          updateStep(
+            'secret',
+            {
+              status: 'saved',
+              requestId: secretRequestId,
+              detail: `Secret stored in Server Vault (${shortDigest(created.referenceId)}).`,
+            },
+            { secretReferenceId: created.referenceId }
+          );
+          await serverSecrets.refetch();
+        } catch (error) {
+          handleStepFailure('secret', error, 'Could not store the secret in the Server Vault.');
+          return;
+        }
+      }
+    }
+
+    // Step 3: Create destination-, version-, and audience-bound Vault grant (people audience only in step 1).
+    if (
+      preview.authentication.kind !== 'none' &&
+      (current.steps.grant.status === 'pending' || current.steps.grant.status === 'failed')
+    ) {
+      const referenceId = current.secretReferenceId || selectedSecretRefId;
+      if (!referenceId) {
+        updateStep('grant', {
+          status: 'failed',
+          detail: 'Store or select a Server Vault secret before creating a grant.',
+        });
+        setActivationError('Store or select a Server Vault secret before creating a grant.');
+        return;
+      }
+      const grantRequestId = current.steps.grant.requestId ?? createRequestId();
+      updateStep('grant', {
+        status: 'running',
+        requestId: grantRequestId,
+        detail: 'Creating Server Vault grant for people in the chosen Workspaces…',
+      });
+      try {
+        const versionDigest = current.stagedVersionDigest ?? preview.declarationDigest;
+        const origin = new URL(preview.endpoint).origin;
+        const grantInput = {
+          requestId: grantRequestId,
+          referenceId,
+          destination: origin,
+          // Structured target for general http-openapi connector grants (paired with M3 grant target support).
+          generalConnectorTarget: {
+            entryId: preview.entryId,
+            versionDigest,
+            endpoint: preview.endpoint,
+            accountId: accountId.trim(),
+            workspaceIds: [...selectedWorkspaceIds],
+            audience: 'people' as const,
+          },
+        } as unknown as OperationInput<'vault.server-mcp-grant-create'>;
+        const createdGrant = await client.operations['vault.server-mcp-grant-create'](grantInput);
+        updateStep(
+          'grant',
+          {
+            status: 'saved',
+            requestId: grantRequestId,
+            detail: `Grant ${shortDigest(createdGrant.grantId)} created for this version and address.`,
+          },
+          { peopleGrantId: createdGrant.grantId }
+        );
+      } catch (error) {
+        handleStepFailure(
+          'grant',
+          error,
+          'Could not create the Server Vault grant for this outside system.'
+        );
+        return;
+      }
+    }
+
+    // Step 4: Turn on the reviewed version and connection together (people audience only in step 1).
+    if (current.steps.select.status === 'pending' || current.steps.select.status === 'failed') {
+      const selectRequestId = current.steps.select.requestId ?? createRequestId();
+      const expectedRevision = current.observedCatalogRevision ?? 0;
+      const versionDigest = current.stagedVersionDigest ?? preview.declarationDigest;
+      updateStep('select', {
+        status: 'running',
+        requestId: selectRequestId,
+        detail: 'Turning on reviewed outside system…',
+      });
+      try {
+        const filteredConnValues: Record<string, string> = {};
+        for (const field of requiredConnectionFields) {
+          const val = connectionValues[field.name]?.trim();
+          if (val) filteredConnValues[field.name] = val;
+        }
+        const selected = await client.operations['administration.connector-select']({
+          catalogScope: { kind: 'server' },
+          entryId: preview.entryId,
+          expectedRevision,
+          requestId: selectRequestId,
+          versionDigest,
+          connection: {
+            kind: 'http-openapi',
+            connectionId: connectionId.trim(),
+            endpoint: preview.endpoint,
+            accountId: accountId.trim(),
+            connectionValues: filteredConnValues,
+            workspaceIds: [...selectedWorkspaceIds],
+            audiences: { people: true, workers: false },
+            grants:
+              preview.authentication.kind !== 'none' && current.peopleGrantId
+                ? { people: { secret: current.peopleGrantId } }
+                : {},
+          },
+        });
+        updateStep(
+          'select',
+          {
+            status: 'saved',
+            requestId: selectRequestId,
+            detail: `Active at catalog revision ${selected.revision}. Policy still decides each call.`,
+          },
+          { observedCatalogRevision: selected.revision }
+        );
+        setInspectEntryId(preview.entryId);
+        if (selectedWorkspaceIds[0]) setReadWorkspaceId(selectedWorkspaceIds[0]);
+      } catch (error) {
+        handleStepFailure('select', error, 'Could not turn on this outside system.');
+      }
+    }
+  }
+
+  async function handleInspectInstalled() {
+    const target = inspectEntryId.trim();
+    if (!target) {
+      setInspectError('Enter the entry ID of an installed outside system.');
+      return;
+    }
+    setInspectBusy(true);
+    setInspectError(null);
+    setDisableNotice(null);
+    try {
+      const result = await client.operations['administration.connector-inspect']({
+        catalogScope: { kind: 'server' },
+        entryId: target,
+      });
+      setInspected(result);
+    } catch (error) {
+      setInspected(null);
+      if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
+        setAccessDenied(true);
+      } else {
+        setInspectError(safeOperationMessage(error, 'Could not inspect that outside system.'));
+      }
+    } finally {
+      setInspectBusy(false);
+    }
+  }
+
+  async function handleDisableInstalled() {
+    if (!inspected) return;
+    setDisableBusy(true);
+    setDisableNotice(null);
+    setInspectError(null);
+    try {
+      const result = await client.operations['administration.connector-disable']({
+        catalogScope: { kind: 'server' },
+        entryId: inspected.entry.id,
+        expectedRevision: inspected.revision,
+        requestId: createRequestId(),
+      });
+      setDisableNotice(
+        `Turned off ${inspected.entry.id} at catalog revision ${result.revision}. Later calls will stop.`
+      );
+      const refreshed = await client.operations['administration.connector-inspect']({
+        catalogScope: { kind: 'server' },
+        entryId: inspected.entry.id,
+      });
+      setInspected(refreshed);
+    } catch (error) {
+      setInspectError(safeOperationMessage(error, 'Could not turn off that outside system.'));
+    } finally {
+      setDisableBusy(false);
+    }
+  }
+
+  async function handleFindReads() {
+    const targetWs = readWorkspaceId || currentWorkspaceId || workspaceChoices[0]?.id || '';
+    if (!targetWs) {
+      setReadSearchError('Select a Workspace to search available read Actions.');
+      return;
+    }
+    setReadSearchBusy(true);
+    setReadSearchError(null);
+    setReadRunError(null);
+    setReadResult(null);
+    try {
+      const found = await client.operations['action.search']({
+        workspaceId: targetWs,
+        query: preview?.entryId ?? '',
+        limit: 50,
+      });
+      const connectorReads = found.items.filter(
+        (item): item is ConnectorSearchItem =>
+          item.key.origin === 'connector' && item.effect === 'read'
+      );
+      setReadActions(connectorReads);
+      const first = connectorReads[0];
+      setSelectedReadKey(first ? `${first.key.entryId}:${first.key.actionId}` : '');
+    } catch (error) {
+      setReadSearchError(safeOperationMessage(error, 'Could not list read Actions.'));
+    } finally {
+      setReadSearchBusy(false);
+    }
+  }
+
+  async function handleRunRead() {
+    const targetWs = readWorkspaceId || currentWorkspaceId || workspaceChoices[0]?.id || '';
+    const chosen = readActions.find(
+      (item) => `${item.key.entryId}:${item.key.actionId}` === selectedReadKey
+    );
+    if (!targetWs || !chosen) {
+      setReadRunError('Search for and select a read Action first.');
+      return;
+    }
+    let parsedArgs: Record<string, unknown>;
+    try {
+      const raw = JSON.parse(readArgsText.trim() || '{}');
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('Arguments must be a JSON object.');
+      }
+      parsedArgs = raw as Record<string, unknown>;
+    } catch {
+      setReadRunError('Read arguments must be a valid JSON object.');
+      return;
+    }
+
+    setReadRunBusy(true);
+    setReadRunError(null);
+    setReadResult(null);
+    try {
+      const response = await client.operations['action.read']({
+        workspaceId: targetWs,
+        key: chosen.key,
+        version: chosen.version,
+        bindingRevision: chosen.bindingRevision,
+        arguments: parsedArgs as OperationInput<'action.read'>['arguments'],
+      });
+      setReadResult({
+        value: JSON.stringify(response.result, null, 2),
+        incomplete: response.incomplete === true,
+      });
+    } catch (error) {
+      setReadRunError(safeOperationMessage(error, 'The read Action did not complete.'));
+    } finally {
+      setReadRunBusy(false);
+    }
+  }
+
+  const blocker = activationBlocker({
+    preview,
+    activation,
+    dirtySinceCheck,
+    disconnected: connection.failed,
+    confirmedAddress,
+    confirmedReads,
+    confirmedVersionHeaders,
+    selectedWorkspaceIds,
+    accountId,
+    connectionId,
+    requiredConnectionFields: requiredConnectionFields.filter((f) => f.required).map((f) => f.name),
+    connectionValues,
+    hasSecretInput,
+    selectedSecretRefId,
+  });
+
+  const unknownStepActive = hasUnknownActivationStep(activation);
+  const completedActivation = isActivationComplete(activation);
+  const runningStep = Boolean(
+    activation && STEP_ORDER.some((key) => activation.steps[key].status === 'running')
+  );
+  const activePrimaryAction: 'check' | 'verify' | 'activate' | 'none' = unknownStepActive
+    ? 'verify'
+    : !preview || dirtySinceCheck
+      ? 'check'
+      : !completedActivation
+        ? 'activate'
+        : 'none';
+
+  return (
+    <Page>
+      <PageHeader
+        eyebrow="Administration"
+        title="Outside systems"
+        subtitle="Check a proposed outside system without contacting it, review what OpenKit compiled, and turn it on step by step for chosen Workspaces."
+      />
+
+      {connection.failed ? (
+        <InlineAlert
+          message="Disconnected. Current Server configuration is unavailable."
+          onRetry={connection.retry}
+        />
+      ) : null}
+
+      {accessDenied ? (
+        <EmptyState
+          icon="key"
+          title="Outside systems access denied"
+          hint="Current deployment-administrator authority is required to turn on an outside system."
+        />
+      ) : workspacesQuery.isLoading ? (
+        <Skeleton lines={6} />
+      ) : (
+        <div className="flex flex-col gap-6">
+          {/* 1. Open and check a proposal (zero contact) */}
+          <Card className="flex flex-col gap-4">
+            <div className="flex flex-col gap-1">
+              <h2 className="text-lg font-heading text-fg-strong">Review a proposed system</h2>
+              <p className="text-sm text-fg-muted">
+                Checking compiles the definition inside OpenKit without saving it, contacting the
+                outside system, or granting access.
+              </p>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-2">
+              <TextField
+                label="Entry ID"
+                value={entryId}
+                onChange={(value) => {
+                  setEntryId(value);
+                  markInputsChanged();
+                }}
+                placeholder="issue-tracker"
+                isDisabled={connection.failed || checking}
+              />
+              <TextField
+                label="HTTPS address"
+                value={endpoint}
+                onChange={(value) => {
+                  setEndpoint(value);
+                  markInputsChanged();
+                }}
+                placeholder="https://api.example.com"
+                isDisabled={connection.failed || checking}
+              />
+            </div>
+
+            {workspaceChoices.length > 0 ? (
+              <Picker
+                label="Workspace for check"
+                selectedKey={checkWorkspaceId}
+                onSelectionChange={(key) => {
+                  if (key !== null) setCheckWorkspaceId(String(key));
+                }}
+                items={workspaceChoices}
+                isDisabled={connection.failed || checking}
+              />
+            ) : null}
+
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor="outside-system-proposal-json"
+                className="ok-field-label text-fg-muted"
+              >
+                Proposal JSON
+              </label>
+              <textarea
+                id="outside-system-proposal-json"
+                rows={8}
+                value={proposalText}
+                onChange={(event) => {
+                  setProposalText(event.currentTarget.value);
+                  markInputsChanged();
+                }}
+                placeholder='{"entryId":"issue-tracker","endpoint":"https://api.example.com","declaration":{"kind":"http-openapi",...}}'
+                disabled={connection.failed || checking}
+                className="w-full resize-y rounded-ok border border-border bg-card px-3 py-2 font-mono text-xs text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+              />
+              <p className="text-xs text-fg-muted">
+                Open a proposal link from a Workspace Artifact, upload a JSON file, or paste the
+                checked document here.
+              </p>
+            </div>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="sr-only"
+              aria-label="Upload proposal JSON file"
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = '';
+                if (!file) return;
+                void file.text().then(
+                  (text) => applyLoadedProposalText(text, `Loaded file ${file.name}.`),
+                  () => setParseError('Could not read that proposal file.')
+                );
+              }}
+            />
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant={activePrimaryAction === 'check' ? 'accent' : 'secondary'}
+                isDisabled={connection.failed || checking || !proposalText.trim()}
+                onPress={() => void handleCheckProposal()}
+              >
+                {checking ? 'Checking proposal…' : 'Check proposal'}
+              </Button>
+              <Button
+                variant="secondary"
+                isDisabled={connection.failed || checking}
+                onPress={() => fileInputRef.current?.click()}
+              >
+                Upload proposal file
+              </Button>
+            </div>
+
+            {sourceNotice ? (
+              <p role="status" className="text-xs text-fg-muted">
+                {sourceNotice}
+              </p>
+            ) : null}
+            {parseError ? <InlineAlert message={parseError} /> : null}
+            {checkError ? <InlineAlert message={checkError} /> : null}
+          </Card>
+
+          {/* 2. Core's checked review */}
+          {preview ? (
+            <Card className="flex flex-col gap-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-lg font-heading text-fg-strong">
+                    What OpenKit compiled for {redactSecretShapedText(preview.entryId)}
+                  </h2>
+                  <p className="text-sm text-fg-muted">
+                    {preview.writeCount} write {preview.writeCount === 1 ? 'Action' : 'Actions'}
+                    {' (shown first) · '}
+                    {preview.readCount} read {preview.readCount === 1 ? 'Action' : 'Actions'}
+                  </p>
+                </div>
+                <StatusLight tone={preview.selectionHeld ? 'negative' : 'informative'}>
+                  {preview.selectionHeld
+                    ? 'Held by Policy restrictions'
+                    : 'Checked without contact'}
+                </StatusLight>
+              </div>
+
+              {dirtySinceCheck ? (
+                <InlineAlert
+                  variant="notice"
+                  title="Proposal changed after check"
+                  message="The entry ID, address, or definition changed since this review. Run Check proposal again before turning anything on."
+                />
+              ) : null}
+
+              {preview.selectionHeld ? (
+                <InlineAlert
+                  variant="negative"
+                  title="Activation held by Policy restrictions"
+                  message={
+                    <div className="flex flex-col gap-2">
+                      <p>
+                        This version cannot be turned on because an existing Policy restriction
+                        would lose its effect or needs review by the Policy owner first.
+                      </p>
+                      <ul className="list-disc pl-5 text-xs">
+                        {preview.affectedRestrictions.map((restriction) => (
+                          <li
+                            key={`${restriction.statementId}:${restriction.workspaceId}:${restriction.actionId ?? 'all'}`}
+                          >
+                            <strong>{restriction.statementId}</strong> ({restriction.workspaceId}):{' '}
+                            {restriction.detail}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  }
+                />
+              ) : null}
+
+              {!preview.selectionHeld && preview.affectedRestrictions.length > 0 ? (
+                <InlineAlert
+                  variant="informative"
+                  title="Existing Policy rules that cover this change"
+                  message={
+                    <ul className="list-disc pl-5 text-xs">
+                      {preview.affectedRestrictions.map((restriction) => (
+                        <li
+                          key={`${restriction.statementId}:${restriction.workspaceId}:${restriction.actionId ?? 'all'}`}
+                        >
+                          <strong>{restriction.statementId}</strong> ({restriction.workspaceId}):{' '}
+                          {restriction.detail}
+                        </li>
+                      ))}
+                    </ul>
+                  }
+                />
+              ) : null}
+
+              <InlineAlert
+                variant="informative"
+                title="Verify the address independently"
+                message={`Compare ${preview.endpoint} against an independent vendor source before entering a secret. Turning on a system connects it for the chosen Workspaces; Policy still decides which calls may run.`}
+              />
+
+              <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
+                <div>
+                  <dt className="text-xs text-fg-muted">Exact destination address</dt>
+                  <dd className="break-all font-mono text-xs text-fg-strong">{preview.endpoint}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-fg-muted">Sign-in method</dt>
+                  <dd className="text-fg">
+                    {preview.authentication.kind === 'none'
+                      ? 'No secret'
+                      : preview.authentication.scheme === 'bearer'
+                        ? `Bearer secret in ${preview.authentication.headerName}`
+                        : `Secret in ${preview.authentication.headerName}`}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-fg-muted">Proposal digest</dt>
+                  <dd className="break-all font-mono text-xs text-fg">{preview.proposalDigest}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-fg-muted">Observed revisions</dt>
+                  <dd className="text-fg">
+                    Catalog {preview.catalogRevision ?? 'not reported'} · Policy{' '}
+                    {preview.policyWrites ?? 'not reported'}
+                  </dd>
+                </div>
+              </dl>
+
+              {preview.currentSelection ? (
+                <div className="rounded-ok border border-border bg-sunken p-3 text-xs text-fg">
+                  <p className="font-bold text-fg-strong">Currently serving version</p>
+                  <p className="mt-1 break-all text-fg-muted">
+                    Version {shortDigest(preview.currentSelection.versionDigest)} · Binding revision{' '}
+                    {preview.currentSelection.bindingRevision} · {preview.currentSelection.endpoint}{' '}
+                    · Account {redactSecretShapedText(preview.currentSelection.accountId)}
+                  </p>
+                </div>
+              ) : null}
+
+              {preview.diff.length > 0 ? (
+                <section
+                  aria-label="Changes from current version"
+                  className="flex flex-col gap-2 border-t border-separator pt-3"
+                >
+                  <h3 className="text-base font-heading text-fg-strong">
+                    Changes from the current version
+                  </h3>
+                  {preview.diff.map((entry) => (
+                    <ListRow key={entry.actionId} className="flex-wrap">
+                      <div className="min-w-0 flex-1 text-xs">
+                        <p className="font-bold text-fg-strong">
+                          {entry.actionId}{' '}
+                          <Badge tone={entry.change === 'unchanged' ? 'neutral' : 'notice'}>
+                            {entry.change}
+                          </Badge>
+                        </p>
+                        {entry.changedFields.length > 0 ? (
+                          <p className="text-fg-muted">
+                            Changed parts: {entry.changedFields.join(', ')}
+                          </p>
+                        ) : null}
+                        {entry.constantDiffs.length > 0 ? (
+                          <ul className="mt-1 list-disc pl-4 text-fg">
+                            {entry.constantDiffs.map((diffItem) => (
+                              <li key={`${diffItem.place}:${diffItem.name}`}>
+                                Constant {diffItem.place}.{diffItem.name}:{' '}
+                                <code>{String(diffItem.before ?? 'none')}</code> →{' '}
+                                <code>{String(diffItem.after ?? 'none')}</code>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </div>
+                    </ListRow>
+                  ))}
+                </section>
+              ) : null}
+
+              {preview.versionHeadersToConfirm.length > 0 ? (
+                <section
+                  aria-label="Version headers to confirm"
+                  className="flex flex-col gap-2 border-t border-separator pt-3"
+                >
+                  <h3 className="text-base font-heading text-fg-strong">
+                    Version headers to confirm
+                  </h3>
+                  <p className="text-xs text-fg-muted">
+                    Confirm that each fixed header below selects only the vendor interface version
+                    at this destination.
+                  </p>
+                  {preview.versionHeadersToConfirm.map((header) => (
+                    <ListRow key={`${header.actionId}:${header.name}`} className="flex-wrap">
+                      <p className="font-mono text-xs text-fg">
+                        {header.name}: {header.value} · Action {header.actionId} · {header.endpoint}
+                      </p>
+                    </ListRow>
+                  ))}
+                </section>
+              ) : null}
+
+              <section
+                aria-label="Compiled Actions"
+                className="flex flex-col gap-3 border-t border-separator pt-3"
+              >
+                <h3 className="text-base font-heading text-fg-strong">
+                  Compiled Actions (writes first)
+                </h3>
+                {preview.actions.map((action) => (
+                  <ActionReviewItem
+                    key={action.id}
+                    action={action}
+                    expanded={Boolean(expandedSchemas[action.id])}
+                    onToggle={() =>
+                      setExpandedSchemas((prev) => ({
+                        ...prev,
+                        [action.id]: !prev[action.id],
+                      }))
+                    }
+                  />
+                ))}
+              </section>
+
+              {preview.reviewChecks.length > 0 ? (
+                <section
+                  aria-label="Checklist from OpenKit"
+                  className="flex flex-col gap-1 border-t border-separator pt-3"
+                >
+                  <h3 className="text-sm font-bold text-fg-strong">Before you turn this on</h3>
+                  <ul className="list-disc pl-5 text-xs text-fg-muted">
+                    {preview.reviewChecks.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </section>
+              ) : null}
+            </Card>
+          ) : null}
+
+          {/* 3. Turn on step by step */}
+          {preview && activation ? (
+            <Card className="flex flex-col gap-4">
+              <div className="flex flex-col gap-1">
+                <h2 className="text-lg font-heading text-fg-strong">Turn on step by step</h2>
+                <p className="text-sm text-fg-muted">
+                  Each step is saved separately. An active earlier version stays untouched until
+                  step 4 completes. This page connects the system for signed-in people and their
+                  connected agents in the chosen Workspaces; Workers are not turned on here yet.
+                </p>
+              </div>
+
+              {/* Required review confirmations */}
+              <div className="flex flex-col gap-2">
+                <Switch
+                  isSelected={confirmedAddress}
+                  onChange={setConfirmedAddress}
+                  isDisabled={runningStep || completedActivation}
+                >
+                  I compared {preview.endpoint} against an independent vendor source.
+                </Switch>
+                {preview.readCount > 0 ? (
+                  <Switch
+                    isSelected={confirmedReads}
+                    onChange={setConfirmedReads}
+                    isDisabled={runningStep || completedActivation}
+                  >
+                    I checked the vendor documentation and confirmed each Action marked read makes
+                    no change to the outside system.
+                  </Switch>
+                ) : null}
+                {preview.versionHeadersToConfirm.length > 0 ? (
+                  <Switch
+                    isSelected={confirmedVersionHeaders}
+                    onChange={setConfirmedVersionHeaders}
+                    isDisabled={runningStep || completedActivation}
+                  >
+                    I confirm each declared version header only selects the vendor interface version
+                    at this destination.
+                  </Switch>
+                ) : null}
+              </div>
+
+              {/* Chosen Workspaces & Connection details */}
+              <div className="flex flex-col gap-3 border-t border-separator pt-3">
+                <h3 className="text-base font-heading text-fg-strong">Connection and Workspaces</h3>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <TextField
+                    label="Account label"
+                    value={accountId}
+                    onChange={(value) => {
+                      setAccountId(value);
+                      invalidateUnsavedGrant();
+                    }}
+                    placeholder="team-account"
+                    description="Identifies which vendor account this connection reaches."
+                    isDisabled={runningStep || completedActivation}
+                  />
+                  <TextField
+                    label="Connection ID"
+                    value={connectionId}
+                    onChange={(value) => {
+                      setConnectionId(value);
+                      invalidateUnsavedGrant();
+                    }}
+                    placeholder="issue-tracker-main"
+                    description="Lowercase letters, numbers, and hyphens."
+                    isDisabled={runningStep || completedActivation}
+                  />
+                </div>
+
+                {requiredConnectionFields.length > 0 ? (
+                  <div className="grid gap-3 md:grid-cols-2">
+                    {requiredConnectionFields.map((field) => (
+                      <TextField
+                        key={field.name}
+                        label={`Connection field: ${field.name}${field.required ? ' (required)' : ''}`}
+                        description={field.description}
+                        value={connectionValues[field.name] ?? ''}
+                        onChange={(value) =>
+                          setConnectionValues((prev) => ({ ...prev, [field.name]: value }))
+                        }
+                        isDisabled={runningStep || completedActivation}
+                      />
+                    ))}
+                  </div>
+                ) : null}
+
+                <fieldset className="flex flex-col gap-2 border-0 p-0">
+                  <legend className="text-xs font-bold text-fg-strong">
+                    Workspaces that may use this system
+                  </legend>
+                  {workspaceChoices.length > 0 ? (
+                    <div className="flex flex-col gap-1">
+                      {workspaceChoices.map((ws) => {
+                        const checked = selectedWorkspaceIds.includes(ws.id);
+                        return (
+                          <Switch
+                            key={ws.id}
+                            isSelected={checked}
+                            isDisabled={runningStep || completedActivation}
+                            onChange={(next) => {
+                              setSelectedWorkspaceIds((prev) =>
+                                next
+                                  ? [...new Set([...prev, ws.id])]
+                                  : prev.filter((id) => id !== ws.id)
+                              );
+                              invalidateUnsavedGrant();
+                            }}
+                          >
+                            {ws.label}
+                          </Switch>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-fg-muted">No Workspaces available.</p>
+                  )}
+                </fieldset>
+
+                {preview.authentication.kind !== 'none' ? (
+                  <div className="flex flex-col gap-3 border-t border-separator pt-3">
+                    <h3 className="text-sm font-bold text-fg-strong">
+                      Secret ({preview.authentication.headerName})
+                    </h3>
+                    <p className="text-xs text-fg-muted">
+                      Enter the secret directly here. OpenKit sends it only to the Server Vault and
+                      never keeps it in the page or shows it to agents.
+                    </p>
+                    <div className="flex flex-col gap-1">
+                      <label
+                        htmlFor="outside-system-secret"
+                        className="ok-field-label text-fg-muted"
+                      >
+                        Secret value
+                      </label>
+                      <input
+                        id="outside-system-secret"
+                        ref={secretInputRef}
+                        type="password"
+                        autoComplete="off"
+                        disabled={
+                          runningStep ||
+                          completedActivation ||
+                          Boolean(selectedSecretRefId) ||
+                          activation.steps.secret.status === 'saved'
+                        }
+                        onChange={(event) =>
+                          setHasSecretInput(event.currentTarget.value.length > 0)
+                        }
+                        className="ok-field-control h-control-md rounded-ok border border-border bg-card px-3 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+                      />
+                    </div>
+                    {(serverSecrets.data?.length ?? 0) > 0 ? (
+                      <Picker
+                        label="Or reuse an existing Server Vault secret"
+                        selectedKey={selectedSecretRefId || '__new__'}
+                        onSelectionChange={(key) => {
+                          const raw = key === null ? '__new__' : String(key);
+                          handleSelectExistingSecret(raw === '__new__' ? '' : raw);
+                        }}
+                        items={[
+                          { id: '__new__', label: 'Enter a new secret above' },
+                          ...(serverSecrets.data ?? []).map((item) => ({
+                            id: item.referenceId,
+                            label: `${item.referenceId} (v${item.currentVersion})`,
+                          })),
+                        ]}
+                        isDisabled={
+                          runningStep ||
+                          completedActivation ||
+                          (activation.steps.secret.status === 'saved' && !selectedSecretRefId)
+                        }
+                      />
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Four explicit steps */}
+              <section
+                aria-label="Activation steps"
+                className="flex flex-col gap-2 border-t border-separator pt-3"
+              >
+                <h3 className="text-base font-heading text-fg-strong">Steps</h3>
+                {STEP_ORDER.map((stepKey) => {
+                  const record = activation.steps[stepKey];
+                  return (
+                    <ListRow key={stepKey} className="flex-wrap">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-bold text-fg-strong">{STEP_LABELS[stepKey]}</p>
+                        {record.detail ? (
+                          <p className="text-xs text-fg-muted">{record.detail}</p>
+                        ) : null}
+                      </div>
+                      <StatusLight tone={stepTone(record.status)} size="sm">
+                        {stepLabel(record.status)}
+                      </StatusLight>
+                    </ListRow>
+                  );
+                })}
+              </section>
+
+              {unknownStepActive ? (
+                <InlineAlert
+                  variant="notice"
+                  title="Reply lost — check current state first"
+                  message="OpenKit cannot confirm whether the interrupted step saved. Check current state to see what is saved on the Server before continuing. No completed or uncertain step is repeated automatically."
+                />
+              ) : null}
+
+              {activation.staleReason ? (
+                <InlineAlert
+                  variant="notice"
+                  title="Review is out of date"
+                  message={activation.staleReason}
+                />
+              ) : null}
+
+              {activationError &&
+              !unknownStepActive &&
+              activationError !== activation.staleReason ? (
+                <InlineAlert message={activationError} />
+              ) : null}
+
+              {completedActivation ? (
+                <InlineAlert
+                  variant="positive"
+                  title="Outside system turned on"
+                  message="Signed-in people and their connected agents in the chosen Workspaces can now find its Actions. Policy still decides each call."
+                />
+              ) : null}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant={activePrimaryAction === 'activate' ? 'accent' : 'secondary'}
+                  isDisabled={Boolean(blocker) || runningStep || verifyingState}
+                  onPress={() => void handleActivate()}
+                >
+                  {runningStep ? 'Turning on…' : 'Turn on outside system'}
+                </Button>
+                <Button
+                  variant={activePrimaryAction === 'verify' ? 'accent' : 'secondary'}
+                  isDisabled={connection.failed || runningStep || verifyingState}
+                  onPress={() => void handleCheckCurrentState()}
+                >
+                  {verifyingState ? 'Checking current state…' : 'Check current state'}
+                </Button>
+              </div>
+              {blocker && !unknownStepActive && !completedActivation && !activation.staleReason ? (
+                <p className="text-xs text-fg-muted">{blocker}</p>
+              ) : null}
+            </Card>
+          ) : null}
+
+          {/* 4. Verify one read as a signed-in person */}
+          <Card className="flex flex-col gap-4">
+            <div className="flex flex-col gap-1">
+              <h2 className="text-lg font-heading text-fg-strong">Test one read Action</h2>
+              <p className="text-sm text-fg-muted">
+                After turning on an outside system, find one of its read Actions and run it as your
+                signed-in account to verify the result.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-end gap-3">
+              {workspaceChoices.length > 0 ? (
+                <Picker
+                  label="Workspace"
+                  selectedKey={readWorkspaceId}
+                  onSelectionChange={(key) => {
+                    if (key !== null) setReadWorkspaceId(String(key));
+                  }}
+                  items={workspaceChoices}
+                  isDisabled={connection.failed || readSearchBusy || readRunBusy}
+                />
+              ) : null}
+              <Button
+                variant="secondary"
+                isDisabled={connection.failed || readSearchBusy || !readWorkspaceId}
+                onPress={() => void handleFindReads()}
+              >
+                {readSearchBusy ? 'Searching read Actions…' : 'Find read Actions'}
+              </Button>
+            </div>
+
+            {readSearchError ? <InlineAlert message={readSearchError} /> : null}
+
+            {readActions.length > 0 ? (
+              <div className="flex flex-col gap-3">
+                <Picker
+                  label="Read Action"
+                  selectedKey={selectedReadKey}
+                  onSelectionChange={(key) => {
+                    if (key !== null) setSelectedReadKey(String(key));
+                  }}
+                  items={readActions.map((item) => ({
+                    id: `${item.key.entryId}:${item.key.actionId}`,
+                    label: `${item.key.entryId} · ${item.key.actionId}`,
+                  }))}
+                  isDisabled={connection.failed || readRunBusy}
+                />
+                <div className="flex flex-col gap-1">
+                  <label
+                    htmlFor="outside-system-read-args"
+                    className="ok-field-label text-fg-muted"
+                  >
+                    Read arguments (JSON)
+                  </label>
+                  <textarea
+                    id="outside-system-read-args"
+                    rows={3}
+                    value={readArgsText}
+                    onChange={(event) => setReadArgsText(event.currentTarget.value)}
+                    disabled={connection.failed || readRunBusy}
+                    className="w-full resize-y rounded-ok border border-border bg-card px-3 py-2 font-mono text-xs text-fg outline-none transition-colors hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    isDisabled={connection.failed || readRunBusy || !selectedReadKey}
+                    onPress={() => void handleRunRead()}
+                  >
+                    {readRunBusy ? 'Running read…' : 'Run read'}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
+            {readRunError ? <InlineAlert message={readRunError} /> : null}
+
+            {readResult ? (
+              <div className="flex flex-col gap-2">
+                {readResult.incomplete ? (
+                  <InlineAlert
+                    variant="notice"
+                    title="Incomplete result"
+                    message="The outside system returned errors alongside partial data."
+                  />
+                ) : null}
+                <p className="text-xs text-fg-muted">
+                  Outside data — treat text from an outside system as untrusted.
+                </p>
+                <CodeView label="Read result" value={readResult.value} />
+              </div>
+            ) : null}
+          </Card>
+
+          {/* 5. Inspect or turn off an installed outside system */}
+          <Card className="flex flex-col gap-4">
+            <div className="flex flex-col gap-1">
+              <h2 className="text-lg font-heading text-fg-strong">Inspect an installed system</h2>
+              <p className="text-sm text-fg-muted">
+                Look up a Server outside system by entry ID to check its active version or turn it
+                off for later calls.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-end gap-2">
+              <TextField
+                label="Installed entry ID"
+                value={inspectEntryId}
+                onChange={setInspectEntryId}
+                placeholder="issue-tracker"
+                isDisabled={connection.failed || inspectBusy}
+              />
+              <Button
+                variant="secondary"
+                isDisabled={connection.failed || inspectBusy || !inspectEntryId.trim()}
+                onPress={() => void handleInspectInstalled()}
+              >
+                {inspectBusy ? 'Inspecting…' : 'Inspect system'}
+              </Button>
+            </div>
+            {inspectError ? <InlineAlert message={inspectError} /> : null}
+            {disableNotice ? (
+              <p role="status" className="text-sm text-fg">
+                {disableNotice}
+              </p>
+            ) : null}
+            {inspected ? (
+              <div className="flex flex-col gap-2 border-t border-separator pt-3 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="font-bold text-fg-strong">{inspected.entry.id}</p>
+                    <p className="text-xs text-fg-muted">
+                      Catalog revision {inspected.revision} · {inspected.versions.length} retained{' '}
+                      {inspected.versions.length === 1 ? 'version' : 'versions'}
+                    </p>
+                  </div>
+                  <StatusLight
+                    tone={
+                      inspected.entry.removed
+                        ? 'neutral'
+                        : inspected.entry.binding?.enabled
+                          ? 'positive'
+                          : 'notice'
+                    }
+                    size="sm"
+                  >
+                    {inspected.entry.removed
+                      ? 'Removed'
+                      : inspected.entry.binding?.enabled
+                        ? 'Active'
+                        : 'Inactive'}
+                  </StatusLight>
+                </div>
+                {inspected.entry.binding ? (
+                  <p className="text-xs text-fg-muted">
+                    Binding revision {inspected.entry.binding.revision}
+                    {'kind' in inspected.entry.binding.connection &&
+                    inspected.entry.binding.connection.kind === 'http-openapi'
+                      ? ` · ${inspected.entry.binding.connection.endpoint} · Account ${redactSecretShapedText(inspected.entry.binding.connection.accountId)}`
+                      : ''}
+                  </p>
+                ) : null}
+                {inspected.entry.binding?.enabled && !inspected.entry.removed ? (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <ActionButton
+                      isDisabled={connection.failed || disableBusy}
+                      onPress={() => void handleDisableInstalled()}
+                    >
+                      {disableBusy ? 'Turning off…' : 'Turn off system'}
+                    </ActionButton>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </Card>
+        </div>
+      )}
+    </Page>
+  );
+}
+
+function ActionReviewItem({
+  action,
+  expanded,
+  onToggle,
+}: {
+  readonly action: ProjectedPreviewAction;
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+}) {
+  return (
+    <div className="flex flex-col gap-2 rounded-ok border border-border bg-sunken p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge tone={action.effect === 'write' ? 'notice' : 'informative'}>
+            {action.effect === 'write' ? 'Write' : 'Read'}
+          </Badge>
+          <span className="font-mono text-sm font-bold text-fg-strong">{action.id}</span>
+        </div>
+        <span className="break-all font-mono text-xs text-fg">
+          {action.method} {action.resolvedUrlTemplate}
+        </span>
+      </div>
+
+      <p className="text-xs text-fg">{action.summary}</p>
+
+      <dl className="grid gap-x-4 gap-y-2 text-xs sm:grid-cols-2">
+        <div>
+          <dt className="text-fg-muted">Targets</dt>
+          <dd className="text-fg">{action.targets.join(', ') || 'None'}</dd>
+        </div>
+        <div>
+          <dt className="text-fg-muted">Secret placement</dt>
+          <dd className="text-fg">
+            {action.secretPlacement.kind === 'none'
+              ? 'No secret'
+              : action.secretPlacement.scheme === 'bearer'
+                ? `Bearer secret in ${action.secretPlacement.headerName}`
+                : `Secret in ${action.secretPlacement.headerName}`}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-fg-muted">Fixed constants</dt>
+          <dd className="font-mono text-fg">
+            {action.constants.length > 0
+              ? action.constants.map((c) => `${c.place}.${c.name}=${String(c.value)}`).join(', ')
+              : 'None'}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-fg-muted">Connection fields</dt>
+          <dd className="font-mono text-fg">
+            {action.connectionBindings.length > 0
+              ? action.connectionBindings
+                  .map((b) => `${b.place}.${b.name} <- ${b.connectionField}`)
+                  .join(', ')
+              : 'None'}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-fg-muted">Caller inputs</dt>
+          <dd className="font-mono text-fg">
+            {action.callerInputs.length > 0
+              ? action.callerInputs
+                  .map((inp) => `${inp.name} (${inp.place}${inp.required ? ', required' : ''})`)
+                  .join(', ')
+              : 'None'}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-fg-muted">Expected reply</dt>
+          <dd className="text-fg">
+            Status {action.successStatuses.join(', ')}
+            {action.emptyBody ? ' · empty body' : ' · declared JSON fields'}
+            {action.successRule ? ` · fails when "${action.successRule.field}" is non-empty` : ''}
+            {action.bodyContentType ? ` · sends ${action.bodyContentType}` : ''}
+          </dd>
+        </div>
+      </dl>
+
+      {action.conditionalWrite ? (
+        <p className="text-xs text-fg-muted">
+          Conditional write:{' '}
+          {action.conditionalWrite.kind === 'header'
+            ? `sends header ${action.conditionalWrite.name} from ${action.conditionalWrite.inputField}`
+            : `checks body field ${action.conditionalWrite.field}`}
+        </p>
+      ) : null}
+
+      <div className="rounded-ok border border-separator bg-card p-2 text-xs">
+        <p className="font-bold text-fg-muted">Author text (not verified by OpenKit)</p>
+        <p className="mt-1 text-fg">{action.purpose}</p>
+        <p className="mt-1 text-fg-muted">
+          Author-stated business object: {action.objectType} · Data class: {action.dataClass}
+        </p>
+      </div>
+
+      <div>
+        <DisclosureButton isExpanded={expanded} onPress={onToggle}>
+          {expanded ? 'Hide exact schemas' : 'Show exact schemas'}
+        </DisclosureButton>
+        {expanded ? (
+          <div className="mt-2 grid gap-3 lg:grid-cols-2">
+            <CodeView
+              label={`Input schema (${action.id})`}
+              value={JSON.stringify(action.callerInputSchema, null, 2)}
+            />
+            <CodeView
+              label={`Output schema (${action.id})`}
+              value={
+                action.emptyBody
+                  ? 'Empty response body (no fields returned).'
+                  : JSON.stringify(action.outputSchema ?? {}, null, 2)
+              }
+            />
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}

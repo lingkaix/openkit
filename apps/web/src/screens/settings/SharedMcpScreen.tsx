@@ -143,8 +143,11 @@ export function SharedMcpScreen() {
                 {detail.data.entry.bindingRevision}
               </p>
               <p className="text-sm text-fg">
-                Allowed tools ·{' '}
+                Configured tools ·{' '}
                 {detail.data.entry.allowedTools.map(redactSecretShapedText).join(', ') || 'None'}
+              </p>
+              <p className="text-xs text-fg-muted">
+                These tools are configured on the server; Policy decides each call.
               </p>
               {detail.data.versions.map((version) => (
                 <ListRow key={version.digest} className="flex-wrap">
@@ -155,19 +158,8 @@ export function SharedMcpScreen() {
                         ? ' · current'
                         : ''}
                     </p>
-                    {version.declaration.kind === 'stdio' ? (
-                      <dl>
-                        <dt>Retained stdio command</dt>
-                        <dd className="whitespace-pre-wrap">
-                          <code>{redactSecretShapedText(version.declaration.command)}</code>
-                        </dd>
-                        <dt>Arguments</dt>
-                        <dd>
-                          <code>
-                            {JSON.stringify(version.declaration.args.map(redactSecretShapedText))}
-                          </code>
-                        </dd>
-                      </dl>
+                    {version.declaration.kind === 'http' ? (
+                      <p>{redactSecretShapedText(version.declaration.endpoint)}</p>
                     ) : null}
                   </div>
                 </ListRow>

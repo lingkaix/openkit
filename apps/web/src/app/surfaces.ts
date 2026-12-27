@@ -428,6 +428,16 @@ export const SURFACES: Surface[] = [
     wp: 'WP-7',
   },
   {
+    id: 'outside-systems',
+    title: 'Outside systems',
+    path: '/settings/outside-systems',
+    tier: 'A',
+    nav: 'settings-admin',
+    icon: 'connect',
+    board: '10',
+    wp: 'Sprint C',
+  },
+  {
     id: 'vault-admin',
     accountSection: 'vault-admin',
     title: 'Vault administration',

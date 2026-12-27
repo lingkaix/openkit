@@ -106,7 +106,7 @@ export function SharedMcpPanel({
                           : 'available for Agent selection'}
                   </p>
                   <p className="text-xs text-fg-muted">
-                    Allowed tools: {entry.allowedTools.join(', ') || 'none'}
+                    Configured tools: {entry.allowedTools.join(', ') || 'none'}
                   </p>
                   {entry.shadowed ? (
                     <p className="text-xs text-fg-muted">
