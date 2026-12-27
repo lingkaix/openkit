@@ -56,14 +56,12 @@ import {
   DeploymentAdminRequiredError,
   requireAdministratorOperation,
 } from '../policy/operation-authorizer.js';
-import {
-  generalConnectorCapability,
-  isPersonActionGrantEligible,
-} from '../runtime/team-tool-credentials.js';
+import { isPersonActionGrantEligible } from '../runtime/team-tool-credentials.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
+  generalConnectorCapability,
   isActionMcpCapabilityId,
   isActiveServerMcpReference,
   isServerMcpGrant,
@@ -142,6 +140,8 @@ export function createServerMcpOperationImplementations(
           scope: selection.owner,
           entryId: selection.entryId,
           versionDigest: selection.version.digest,
+          connectionId: conn.connectionId,
+          connectionValues: conn.connectionValues,
           endpoint: conn.endpoint,
           accountId: conn.accountId,
           workspaceIds: conn.workspaceIds,
