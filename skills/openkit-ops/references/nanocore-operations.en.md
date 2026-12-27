@@ -450,6 +450,26 @@ For an existing account, refer an email change or a grant or revocation of serve
 
 Do not print token secrets. For automation, follow the [delegated issuance procedure](nanocore-deployment-modes.en.md) and use a named local destination.
 
+## Manage Channels
+
+A Channel leads from one confirmed outside place to the inbox of its owner. Each person manages their own Channels while they are signed in. The Token of an administrator can also use `channel.list`, `channel.close`, `channel.connection-retry` and `channel.connection-remove`, for the Channels of its own owner and the connections that this owner manages. It cannot open, confirm or change a Channel, and it cannot add or change a connection. A Token of any other kind can use none of these operations, as with `caller.read` and `credential.list`.
+
+A connection of a Workspace belongs to the membership of the member who received its key. When this member leaves the Workspace, the connection stops, and it stays stopped if they come back. The same applies after a restore that could not read who the members were. To start it again, a present member who may change the Workspace makes a new key with `channel.connection-update` and gives it to the program. The Channels of the connection stay as they are. A connection of the Server has no such rule: when an administrator leaves, make new keys for the Server connections whose key this person received.
+
+The key of a person's own program is in the list of credentials (`credential.list`, kind `extension-key`), for each person who may manage its connection. The listed `id` names exactly this key and opens nothing; it is not the key. `credential.revoke` with this kind and `id` ends the key: the session of the program and a waiting request end at once, and the key stays refused after a restart. The connection and its Channels stay and wait for a new key. Only a signed-in person can end a key. The Token of an administrator sees the keys that its owner manages, and it can stop a program only with `channel.connection-remove`. If the answer says that OpenKit could not confirm the end, the program may still use the key; repeat the call, which is safe, because it never ends a key that was made later. When the list contains `extensionKeysUnavailable`, OpenKit could not read these keys, and every other credential in the list is complete and can be ended. The Audit of the server names who ended a key, also when a new key replaced it or its connection was removed (`auth.program-key.revoke`). Its first record has the outcome `unknown`, and a second one follows with the answer; without a second record, nobody knows if the key was ended.
+
+To end a Channel in an emergency, use `channel.close`, or `credential.revoke` for its Token. After a revocation the Channel cannot act until its owner resumes it. To stop every Channel into one Workspace, refuse Channels in this Workspace. See `workspace.channels` in the [configuration manual](nanocore-data-root-config.en.md).
+
+### When Channels Are Not Available
+
+The answer `channels_unavailable` (HTTP 503) to an operation on Channels says that Core could not confirm this operation. While the part of Core that owns the records of the Channels is out of service, the programs of the connections get HTTP 503 without a body. The code alone does not say whether a Channel, connection or key has ended. Everything else in OpenKit goes on.
+
+1. Call `channel.list` once more. A single slow answer gives the same code.
+2. If the code comes again, restart Core. Core does not start this part again by itself, neither after it has stopped nor after it could not save its records.
+3. Call `channel.list` again after the restart. If the code is still there, Core may be unable to use the files in `server/extensions/channels` of the Data Root, but the code does not prove this. A deployment backup of OpenKit does not contain these files. Keep the directory unchanged and report the problem with the log of the start.
+
+A change that got this answer can have taken effect, completely or in part. When Channels are available again, look at the Channel or connection with `channel.list` before you repeat the change.
+
 ## Administer Server-shared MCP supply
 
 Use a currently usable deployment-administrator credential. Describe each `administration.server-mcp-*` or `vault.server-mcp-*` operation before calling it through the administrator CLI. Pass one flat JSON object through `--input -`. For mutations, use a unique `requestId` and preserve that identity for exact replay and inspection. Discovery preview has no request identity or replay guarantee. Ordinary Workspace membership and Workspace tokens cannot administer Server supply or material.

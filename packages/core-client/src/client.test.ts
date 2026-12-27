@@ -797,7 +797,7 @@ function accessTokenRecord(overrides: Record<string, unknown> = {}) {
     predecessorTokenId: null,
     rotatedGraceExpiresAt: null,
     lastUsedAt: null,
-    lastUsedChannel: null,
+    lastUsedEntry: null,
     lastUsedSource: null,
     ...overrides,
   };
@@ -2815,7 +2815,7 @@ describe('createCoreClient', () => {
             predecessorTokenId: null,
             rotatedGraceExpiresAt: null,
             lastUsedAt: null,
-            lastUsedChannel: null,
+            lastUsedEntry: null,
             lastUsedSource: null,
           },
         },

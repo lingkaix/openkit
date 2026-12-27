@@ -186,7 +186,7 @@ def token_record(**overrides) -> dict:
         "expiresAt": "2027-09-10T00:00:00.000Z",
         "issuedAt": "2026-09-10T00:00:00.000Z",
         "lastUsedAt": None,
-        "lastUsedChannel": None,
+        "lastUsedEntry": None,
         "lastUsedSource": None,
         "ownerUserId": USER_ADMIN,
         "predecessorTokenId": None,
@@ -4446,13 +4446,13 @@ class ContractCorrectionTests(unittest.TestCase):
             effects.tokens_after = credential_inventory(
                 token_record(
                     lastUsedAt="2026-09-10T01:00:00.000Z",
-                    lastUsedChannel="app-api",
+                    lastUsedEntry="app-api",
                     lastUsedSource="127.0.0.1",
                     tokenId=TOKEN_B,
                 ),
                 token_record(
                     lastUsedAt="2026-09-10T01:02:00.000Z",
-                    lastUsedChannel="app-api",
+                    lastUsedEntry="app-api",
                     lastUsedSource="127.0.0.1",
                     tokenId=TOKEN_A,
                 ),
@@ -4584,11 +4584,11 @@ class ContractCorrectionTests(unittest.TestCase):
             effects = RecordingEffects()
             effects.tokens_contract_invalid = True
             renamed = token_record(tokenId=TOKEN_B)
-            for key in ("lastUsedAt", "lastUsedChannel", "lastUsedSource"):
+            for key in ("lastUsedAt", "lastUsedEntry", "lastUsedSource"):
                 del renamed[key]
-            renamed["lastUsedEntry"] = "channel-general"
+            renamed["lastUsedEndpoint"] = "channel-general"
             bare = token_record(tokenId=TOKEN_A)
-            for key in ("lastUsedAt", "lastUsedChannel", "lastUsedSource"):
+            for key in ("lastUsedAt", "lastUsedEntry", "lastUsedSource"):
                 del bare[key]
             future = credential_inventory_current(renamed, bare)
             future["items"].append(

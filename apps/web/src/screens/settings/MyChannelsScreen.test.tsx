@@ -1,0 +1,1113 @@
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { allocateEntityId } from '@openkit/protocol';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, render, renderHook, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { Profiler, type ReactNode } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { axe } from 'vitest-axe';
+import { CoreClientProvider } from '../../app/core-client';
+import { surfaceById } from '../../app/surfaces';
+import { advanceAccountGeneration } from '../account/generation';
+import { accountAdmissionKey, useAccountMutation } from '../account/session';
+import { MyChannelsScreen } from './MyChannelsScreen';
+import type { Channel, ChannelList, Connection } from './my-channels-model';
+
+const ME = allocateEntityId('usr');
+const SOMEBODY = allocateEntityId('usr');
+const [ALPHA, BETA, LOST_1, LOST_2] = [1, 2, 3, 4].map(() => allocateEntityId('ws'));
+const T1 = '2026-12-26T08:00:00.000Z';
+const T2 = '2026-12-26T08:01:00.000Z';
+const SOON = '2026-12-26T08:10:00.000Z';
+const KEY = 'fixture-key-1111';
+const CODE = 'fixture-code-2222';
+const TYPED = 'fixture-typed-3333';
+
+const bridge: Connection = {
+  id: 'conn-1',
+  name: 'Bridge',
+  program: 'own',
+  owner: { kind: 'user', id: ME },
+  enabled: true,
+  canManage: true,
+  ready: true,
+  input: true,
+  account: null,
+  problem: null,
+  lastRequestAt: null,
+};
+const mailer: Connection = { ...bridge, id: 'conn-2', name: 'Mailer', input: false };
+const open: Channel = {
+  id: 'channel-1',
+  connection: bridge.id,
+  inside: { kind: 'inbox', workspaces: null },
+  outside: { place: 'dm:42', sender: 'alex' },
+  state: 'open',
+  since: T1,
+  expiresAt: '2027-12-26T08:00:00.000Z',
+  problem: null,
+};
+const AGENT: Channel['inside'] = {
+  kind: 'agent',
+  workspace: ALPHA!,
+  thread: allocateEntityId('th'),
+  target: 'worker',
+};
+const waiting: Channel = { ...open, outside: null, state: 'waiting', expiresAt: SOON };
+
+const listOf = (part: Partial<ChannelList> = {}): ChannelList => ({
+  channels: [],
+  connections: [bridge],
+  connectionOwners: [{ kind: 'user', id: ME }],
+  programs: [
+    { id: 'own', name: 'Own program', fields: [] },
+    {
+      id: 'chat',
+      name: 'Chat service',
+      fields: [{ name: 'token', label: 'Token', secret: true, required: true }],
+    },
+  ],
+  ...part,
+});
+
+function held<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((onResolve, onReject) => {
+    resolve = onResolve;
+    reject = onReject;
+  });
+  return { promise, resolve, reject };
+}
+
+/** Does something and lets everything arrive on the page that follows from it at once. */
+const settle = (does: () => void) =>
+  act(async () => {
+    does();
+    await new Promise((done) => setTimeout(done, 5));
+  });
+
+/** A page on an imitated Core whose list a test can change at any time. */
+function setup(list: ChannelList, workspaces: [string, string][] = [[ALPHA!, 'Alpha']]) {
+  const core = {
+    list: vi.fn(async (): Promise<ChannelList> => core.now),
+    now: list,
+    caller: vi.fn(async () => ({ userId: ME, credential: { kind: 'local', scope: null } })),
+    open: vi.fn(async (): Promise<unknown> => ({ channel: waiting, code: CODE })),
+    confirm: vi.fn(async (): Promise<unknown> => open),
+    update: vi.fn(async (): Promise<unknown> => ({ channel: open, code: null })),
+    close: vi.fn(async (): Promise<unknown> => ({ id: open.id })),
+    add: vi.fn(async (): Promise<unknown> => ({ connection: bridge, key: KEY })),
+    change: vi.fn(async (): Promise<unknown> => ({ connection: bridge, key: null })),
+    retry: vi.fn(async (): Promise<unknown> => bridge),
+    remove: vi.fn(async (): Promise<unknown> => ({ id: bridge.id })),
+  };
+  const client = {
+    auth: { email: { signIn: vi.fn(async () => ({})), signOut: vi.fn(async () => ({})) } },
+    core: { meta: vi.fn(async () => ({})) },
+    operations: {
+      'workspace.list': vi.fn(async () => admission),
+      'caller.read': core.caller,
+      'channel.list': core.list,
+      'channel.open': core.open,
+      'channel.confirm': core.confirm,
+      'channel.update': core.update,
+      'channel.close': core.close,
+      'channel.connection-add': core.add,
+      'channel.connection-update': core.change,
+      'channel.connection-retry': core.retry,
+      'channel.connection-remove': core.remove,
+    },
+  } as unknown as CoreClient;
+  const admission = { items: workspaces.map(([id, name]) => ({ workspace: { id, name } })) };
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queryClient.setQueryData(accountAdmissionKey, admission);
+  /** What React committed to the page, one entry for each commit. */
+  const commits: string[] = [];
+  const wrapper = ({ children }: { readonly children: ReactNode }) => (
+    <QueryClientProvider client={queryClient}>
+      <CoreClientProvider client={client}>{children}</CoreClientProvider>
+    </QueryClientProvider>
+  );
+  const show = () =>
+    render(
+      <Profiler id="page" onRender={() => commits.push(document.body.textContent ?? '')}>
+        <MyChannelsScreen />
+      </Profiler>,
+      { wrapper }
+    );
+  const read = () =>
+    act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['settings', 'my-channels'] });
+    });
+  return {
+    core,
+    queryClient,
+    wrapper,
+    commits,
+    user: userEvent.setup(),
+    show,
+    /** The list changes in Core and the page reads it. */
+    async become(next: Partial<ChannelList>) {
+      core.now = { ...core.now, ...next };
+      await read();
+    },
+    /** The account gate has read the Workspaces of the person again. */
+    admit: () => act(() => void queryClient.setQueryData(accountAdmissionKey, { ...admission })),
+    checkIdentity: () =>
+      settle(() => void queryClient.invalidateQueries({ queryKey: ['account', 'session-user'] })),
+  };
+}
+type Page = ReturnType<typeof setup>;
+
+const button = (name: string | RegExp) => screen.getByRole('button', { name });
+const dialog = () => within(screen.getByRole('dialog'));
+const press = (page: Page, name: string | RegExp) => page.user.click(button(name));
+const send = (page: Page, name: string) => page.user.click(dialog().getByRole('button', { name }));
+async function choose(page: Page, row: string, action: string) {
+  await page.user.click(await screen.findByRole('button', { name: `Actions for ${row}` }));
+  await page.user.click(await screen.findByRole('menuitem', { name: action }));
+}
+const ON_BRIDGE = 'channel on connection named Bridge';
+const BRIDGE = 'connection named Bridge';
+const unlocked = () => waitFor(() => expect(button('Add connection')).toBeEnabled());
+
+afterEach(() => vi.restoreAllMocks());
+
+describe('My channels', () => {
+  it('shows the channels and connections of the person, with Close only where nothing else is theirs to do', async () => {
+    expect(surfaceById('channels')).toMatchObject({ path: '/settings/channels', tier: 'A' });
+    const agent: Channel = {
+      ...open,
+      id: 'channel-agent',
+      inside: AGENT,
+    };
+    const unseen = [
+      { ...open, id: 'channel-3', connection: 'hidden-1' },
+      { ...waiting, id: 'channel-4', connection: 'hidden-2' },
+    ];
+    const page = setup(listOf({ channels: [agent, ...unseen] }));
+    const { container } = page.show();
+    expect(
+      await screen.findByRole('button', { name: `Close channel: ${ON_BRIDGE}` })
+    ).toBeEnabled();
+    // Access lasts a year. Without the year a new channel looks as if its access ended today.
+    expect(screen.getAllByText(/^Access valid until .*2027/)).toHaveLength(2);
+    // Channels on connections that the person cannot see read alike and are numbered as one group.
+    for (const number of ['1 of 2', '2 of 2'])
+      expect(
+        button(`Close channel: channel ${number} on a connection that is not available to you`)
+      ).toBeEnabled();
+    expect(screen.queryByRole('button', { name: /^(Actions for channel|Start again)/ })).toBeNull();
+    expect(container.textContent).not.toMatch(/channel-|conn-|hidden-/);
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  describe('after an action', () => {
+    const actions = {
+      add: async (page: Page) => {
+        await press(page, 'Add connection');
+        await page.user.type(dialog().getByLabelText('Name'), 'Second');
+        await send(page, 'Add connection');
+      },
+      open: async (page: Page) => {
+        await press(page, 'Open channel');
+        await send(page, 'Start confirmation');
+      },
+      key: async (page: Page) => {
+        await choose(page, BRIDGE, 'Replace key');
+        await send(page, 'Replace key');
+      },
+      move: async (page: Page) => {
+        await choose(page, ON_BRIDGE, 'Move or start again');
+        await send(page, 'Start confirmation');
+      },
+    };
+
+    it.each([
+      ['add', 'add', 408],
+      ['open', 'open', 500],
+      ['key', 'change', 500],
+      ['move', 'update', 408],
+    ] as const)(
+      'with an unknown outcome (%s) returns to the list and accepts only Close until a newer list',
+      async (name, call, status) => {
+        const page = setup(listOf({ channels: [open] }));
+        const first = page.show();
+        await screen.findByText('dm:42');
+        page.core[call].mockRejectedValueOnce(new ApiCallError(status, 'No answer'));
+        page.core.list.mockRejectedValue(new ApiCallError(503, 'Down'));
+        await actions[name](page);
+        expect(await screen.findByText(/Couldn't confirm whether this was done/)).toBeVisible();
+        expect(screen.queryByRole('dialog')).toBeNull();
+        expect(await screen.findByText(/Couldn't load the current list/)).toBeVisible();
+
+        // Leaving the page and coming back opens nothing.
+        first.unmount();
+        page.show();
+        await screen.findByText(/Couldn't load the current list/);
+        expect(button('Add connection')).toBeDisabled();
+        expect(button('Open channel')).toBeDisabled();
+        await page.user.click(button(`Actions for ${ON_BRIDGE}`));
+        expect(await screen.findByRole('menuitem', { name: 'Pause' })).toHaveAttribute(
+          'aria-disabled',
+          'true'
+        );
+        await page.user.click(screen.getByRole('menuitem', { name: 'Close channel' }));
+        await send(page, 'Close channel');
+        expect(page.core.close).toHaveBeenCalledOnce();
+
+        page.core.list.mockImplementation(async () => page.core.now);
+        await page.user.click(await screen.findByRole('button', { name: 'Try again' }));
+        await unlocked();
+        expect(page.core[call]).toHaveBeenCalledOnce();
+      }
+    );
+
+    it('shows what an unknown addition made before a second one can be sent', async () => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      page.core.add.mockImplementationOnce(async () => {
+        page.core.now = listOf({
+          connections: [bridge, { ...bridge, id: 'conn-9', name: 'Second' }],
+        });
+        throw new ApiCallError(408, 'Too late');
+      });
+      await actions.add(page);
+      expect(
+        await screen.findByRole('button', { name: 'Actions for connection named Second' })
+      ).toBeVisible();
+      await unlocked();
+      await press(page, 'Add connection');
+      expect(dialog().getByLabelText('Name')).toHaveValue('');
+      expect(page.core.add).toHaveBeenCalledOnce();
+    });
+
+    it('does not take a read that began earlier, failed or was cancelled for the newer list', async () => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      const early = held<ChannelList>();
+      page.core.list.mockImplementationOnce(() => early.promise);
+      await press(page, 'Refresh');
+      page.core.list.mockRejectedValueOnce(new ApiCallError(503, 'Down'));
+      await actions.open(page);
+      await screen.findByText(/Couldn't load the current list.*new key or code/);
+      await settle(() => early.resolve(listOf()));
+      expect(button('Add connection')).toBeDisabled();
+      expect(document.body.textContent).not.toContain('(shown once)');
+
+      page.core.now = listOf({ channels: [waiting] });
+      await press(page, 'Try again');
+      expect(await screen.findByText('Confirmation code (shown once)')).toBeVisible();
+      await unlocked();
+    });
+
+    it('does not take an earlier read for the newer list while the person is being checked', async () => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      const early = held<ChannelList>();
+      page.core.list.mockImplementationOnce(() => early.promise);
+      await press(page, 'Refresh');
+      const answer = held<unknown>();
+      page.core.open.mockImplementationOnce(() => answer.promise);
+      await actions.open(page);
+      const check = held<Awaited<ReturnType<typeof page.core.caller>>>();
+      page.core.caller.mockImplementationOnce(() => check.promise);
+      await page.checkIdentity();
+      await waitFor(() => expect(screen.queryByText('Channels')).toBeNull());
+      await settle(() => answer.resolve({ channel: waiting, code: CODE }));
+      await settle(() => early.resolve(listOf()));
+      const newer = held<ChannelList>();
+      page.core.list.mockImplementationOnce(() => newer.promise);
+      await settle(() => check.resolve({ userId: ME, credential: { kind: 'local', scope: null } }));
+      expect(await screen.findByText(/Checking the current list/)).toBeVisible();
+      expect(button('Add connection')).toBeDisabled();
+      await settle(() => newer.resolve(listOf({ channels: [waiting] })));
+      expect(await screen.findByText('Confirmation code (shown once)')).toBeVisible();
+    });
+
+    it.each(['the page was left', 'the list was refused'])(
+      'blocks a repeat until a list after its end, also when %s meanwhile',
+      async (reason) => {
+        const page = setup(listOf());
+        const first = page.show();
+        await unlocked();
+        const answer = held<unknown>();
+        page.core.add.mockImplementationOnce(() => answer.promise);
+        await actions.add(page);
+        if (reason === 'the page was left') {
+          first.unmount();
+          page.show();
+        } else {
+          page.core.list.mockRejectedValueOnce(new ApiCallError(403, 'No'));
+          await page.become({});
+          expect(await screen.findByText('Access denied')).toBeVisible();
+          await page.become({});
+        }
+        // This list succeeded, but it began before the addition has ended.
+        await waitFor(() => expect(button('Refresh')).toBeEnabled());
+        expect(button(`Actions for ${BRIDGE}`)).toBeVisible();
+        expect(screen.queryByRole('dialog')).toBeNull();
+        expect(button('Add connection')).toBeDisabled();
+        const newer = held<ChannelList>();
+        page.core.list.mockImplementationOnce(() => newer.promise);
+        await settle(() => answer.resolve({ connection: bridge, key: KEY }));
+        expect(button('Add connection')).toBeDisabled();
+        await settle(() => newer.resolve(listOf()));
+        await unlocked();
+        // The answer belonged to what has ended: neither its key nor its message appears.
+        expect(document.body.textContent).not.toMatch(/shown once|Connection added/);
+        expect(page.core.add).toHaveBeenCalledOnce();
+      }
+    );
+
+    it('shows and announces that it is running, apart from the reading of the list', async () => {
+      const page = setup(listOf({ channels: [open] }));
+      page.show();
+      await screen.findByText('dm:42');
+      const answer = held<unknown>();
+      page.core.update.mockImplementationOnce(() => answer.promise);
+      await choose(page, ON_BRIDGE, 'Pause');
+      const status = () => screen.getAllByRole('status').map((item) => item.textContent);
+      expect(status()).toContain('Sending your change. Waiting for the answer.');
+      const list = held<ChannelList>();
+      page.core.list.mockImplementationOnce(() => list.promise);
+      await settle(() => answer.resolve({ channel: open, code: null }));
+      await waitFor(() => expect(status()).toContain('Checking the current list…'));
+      expect(status()).not.toContain('Sending your change. Waiting for the answer.');
+      await settle(() => list.resolve(listOf({ channels: [{ ...open, state: 'paused' }] })));
+      await unlocked();
+      expect(status()).not.toContain('Checking the current list…');
+    });
+  });
+
+  describe('a code or key', () => {
+    it('is shown in its row until the row changes, and is kept nowhere else', async () => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      page.core.now = listOf({ channels: [waiting] });
+      await press(page, 'Open channel');
+      await send(page, 'Start confirmation');
+      await screen.findByText('Confirmation code (shown once)');
+      await page.user.click(screen.getByRole('switch', { name: 'Reveal code' }));
+      expect(screen.getByLabelText('Confirmation code')).toHaveValue(CODE);
+      expect(screen.getByText(/Confirmation valid until/)).toBeVisible();
+      const kept = [page.queryClient.getQueryCache(), page.queryClient.getMutationCache()];
+      expect(
+        JSON.stringify(kept.flatMap((cache) => cache.getAll().map(({ state }) => state)))
+      ).not.toContain(CODE);
+
+      // A change of the inside alone keeps it.
+      await page.become({
+        channels: [{ ...waiting, inside: { kind: 'inbox', workspaces: [ALPHA!] } }],
+      });
+      expect(screen.getByLabelText('Confirmation code')).toBeVisible();
+
+      page.commits.length = 0;
+      await page.become({ channels: [{ ...waiting, outside: open.outside }] });
+      expect(button(`Confirm account: ${ON_BRIDGE}`)).toBeEnabled();
+      expect(screen.queryByText('Confirmation code (shown once)')).toBeNull();
+      expect(
+        page.commits.filter((text) => text.includes('dm:42') && text.includes('(shown once)'))
+      ).toEqual([]);
+      await page.become({ channels: [waiting] });
+      expect(screen.queryByText('Confirmation code (shown once)')).toBeNull();
+    });
+
+    it('appears only together with the row that it belongs to', async () => {
+      const page = setup(listOf({ channels: [open] }));
+      page.show();
+      await screen.findByText('dm:42');
+      page.core.update.mockResolvedValueOnce({ channel: { ...waiting, since: T2 }, code: CODE });
+      page.core.now = listOf({ channels: [{ ...waiting, since: T2 }] });
+      await choose(page, ON_BRIDGE, 'Move or start again');
+      await send(page, 'Start confirmation');
+      await screen.findByText('Confirmation code (shown once)');
+      const shown = page.commits.filter((text) => text.includes('(shown once)'));
+      expect(shown.filter((text) => text.includes('dm:42'))).toEqual([]);
+    });
+
+    it.each([
+      ['another start', { ...waiting, since: T2 }],
+      ['an outside end', { ...waiting, outside: open.outside }],
+      ['an ended proof', { ...waiting, expiresAt: null }],
+      ['an open channel', open],
+      ['a closed channel', null],
+    ])('is dropped unseen when the newer list has %s', async (_, channel) => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      page.core.now = listOf({ channels: channel ? [channel] : [] });
+      await press(page, 'Open channel');
+      await send(page, 'Start confirmation');
+      await screen.findByText('Confirmation started.');
+      await unlocked();
+      expect(page.commits.filter((text) => text.includes('(shown once)'))).toEqual([]);
+    });
+
+    it('never comes back after one accepted list contradicted it', async () => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      page.core.change.mockResolvedValueOnce({ connection: bridge, key: KEY });
+      await choose(page, BRIDGE, 'Replace key');
+      await send(page, 'Replace key');
+      await screen.findByText('Connection key (shown once)');
+      // The person may no longer manage it, and may again, before React renders once.
+      const answers = [listOf({ connections: [{ ...bridge, canManage: false }] }), listOf()];
+      const [query] = page.queryClient.getQueryCache().findAll({
+        queryKey: ['settings', 'my-channels'],
+      });
+      await act(async () => {
+        for (const answer of answers) {
+          page.core.list.mockResolvedValueOnce(answer);
+          await query!.fetch(undefined, { cancelRefetch: true });
+        }
+      });
+      expect(button(`Actions for ${BRIDGE}`)).toBeVisible();
+      expect(screen.queryByText('Connection key (shown once)')).toBeNull();
+    });
+
+    it('ends with Done, also when a list confirms it together with the press', async () => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      page.core.change.mockResolvedValueOnce({ connection: bridge, key: KEY });
+      await choose(page, BRIDGE, 'Replace key');
+      await send(page, 'Replace key');
+      await screen.findByText('Connection key (shown once)');
+      const done = button('Done');
+      const isThere = vi.fn();
+      const unsubscribe = page.queryClient.getQueryCache().subscribe((event) => {
+        if (event.type !== 'updated' || event.action.type !== 'success') return;
+        isThere(done.isConnected);
+        done.click();
+      });
+      await page.become({});
+      unsubscribe();
+      expect(isThere).toHaveBeenCalledExactlyOnceWith(true);
+      expect(screen.queryByText('Connection key (shown once)')).toBeNull();
+    });
+
+    it('ends with the sight of its connection, and the row offers Close only', async () => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      page.core.now = listOf({ channels: [waiting] });
+      await press(page, 'Open channel');
+      await send(page, 'Start confirmation');
+      await screen.findByText('Confirmation code (shown once)');
+      await page.become({ connections: [] });
+      const close = 'Close channel: channel on a connection that is not available to you';
+      expect(button(close)).toBeEnabled();
+      expect(screen.queryByRole('button', { name: 'Copy' })).toBeNull();
+      expect(document.body.textContent).not.toMatch(/shown once|this code|the code|valid until/);
+      await press(page, close);
+      expect(dialog().getByText('Connection not available to you')).toBeVisible();
+      expect(document.body.textContent).not.toMatch(/valid until/);
+      await send(page, 'Cancel');
+      await page.become({ connections: [bridge] });
+      expect(button(`Actions for ${ON_BRIDGE}`)).toBeVisible();
+      expect(screen.queryByText('Confirmation code (shown once)')).toBeNull();
+    });
+
+    it('ends for the previous key as soon as a replacement is sent', async () => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      await press(page, 'Add connection');
+      await page.user.type(dialog().getByLabelText('Name'), 'Bridge');
+      await send(page, 'Add connection');
+      await screen.findByText('Connection key (shown once)');
+      await unlocked();
+      page.core.change.mockRejectedValueOnce(new ApiCallError(500, 'No answer'));
+      await choose(page, BRIDGE, 'Replace key');
+      await send(page, 'Replace key');
+      await screen.findByText(/Couldn't confirm whether this was done/);
+      await unlocked();
+      expect(screen.queryByText('Connection key (shown once)')).toBeNull();
+    });
+  });
+
+  describe('the sign-in', () => {
+    it('keeps dialog and code through a check of the same person, hidden while it runs or fails', async () => {
+      const page = setup(listOf({ channels: [waiting], connections: [bridge, mailer] }));
+      page.show();
+      await unlocked();
+      const answer = held<unknown>();
+      page.core.open.mockImplementationOnce(() => answer.promise);
+      await press(page, 'Open channel');
+      await page.user.click(dialog().getByRole('radio', { name: BRIDGE }));
+      await send(page, 'Start confirmation');
+
+      const check = held<Awaited<ReturnType<typeof page.core.caller>>>();
+      page.core.caller.mockImplementationOnce(() => check.promise);
+      await page.checkIdentity();
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(screen.queryByText('Channels')).toBeNull();
+      await settle(() => answer.resolve({ channel: waiting, code: CODE }));
+      await settle(() => check.reject(new ApiCallError(503, 'Down')));
+      expect(await screen.findByText("Couldn't verify your account.")).toBeVisible();
+      expect(screen.queryByText('Channels')).toBeNull();
+      await press(page, 'Try again');
+      expect(await screen.findByText('Confirmation code (shown once)')).toBeVisible();
+
+      await unlocked();
+      await press(page, 'Add connection');
+      await page.user.type(dialog().getByLabelText('Name'), 'Typed before');
+      await page.checkIdentity();
+      expect(await screen.findByLabelText('Name')).toHaveValue('Typed before');
+    });
+
+    it.each([
+      ['Open channel', 'Start confirmation', 'open'],
+      [`Close channel: ${ON_BRIDGE}`, 'Close channel', 'close'],
+    ] as const)(
+      'sends nothing when its check starts together with the press (%s)',
+      async (opener, submit, call) => {
+        const page = setup(listOf({ channels: [{ ...open, inside: AGENT }] }));
+        page.show();
+        await unlocked();
+        await press(page, opener);
+        const pressed = dialog().getByRole('button', { name: submit });
+        const check = held<Awaited<ReturnType<typeof page.core.caller>>>();
+        page.core.caller.mockImplementationOnce(() => check.promise);
+        await settle(() => {
+          void page.queryClient.invalidateQueries({ queryKey: ['account', 'session-user'] });
+          pressed.click();
+        });
+        await settle(() =>
+          check.resolve({ userId: ME, credential: { kind: 'local', scope: null } })
+        );
+        // The same person finds the dialog again, and nothing was sent by itself.
+        expect(await screen.findByRole('dialog')).toBeVisible();
+        expect(page.core[call]).not.toHaveBeenCalled();
+        await waitFor(() => expect(dialog().getByRole('button', { name: submit })).toBeEnabled());
+        await send(page, submit);
+        expect(page.core[call]).toHaveBeenCalledOnce();
+      }
+    );
+
+    it.each([
+      [
+        'another person',
+        async () => ({ userId: SOMEBODY, credential: { kind: 'local', scope: null } }),
+      ],
+      ['a refusal', async () => Promise.reject(new ApiCallError(403, 'No'))],
+    ])('ends dialog and code with %s', async (_, caller) => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      const answer = held<unknown>();
+      page.core.open.mockImplementationOnce(() => answer.promise);
+      await press(page, 'Open channel');
+      await send(page, 'Start confirmation');
+      page.core.now = listOf({
+        connections: [],
+        connectionOwners: [{ kind: 'user', id: SOMEBODY }],
+      });
+      page.core.caller.mockImplementation(caller);
+      await page.checkIdentity();
+      await screen.findByText(/Access denied|No connections yet/);
+      await settle(() => answer.resolve({ channel: waiting, code: CODE }));
+      // The first person comes back: nothing of before is there.
+      page.core.now = listOf({ channels: [waiting] });
+      page.core.caller.mockImplementation(async () => ({
+        userId: ME,
+        credential: { kind: 'local', scope: null },
+      }));
+      await page.checkIdentity();
+      await unlocked();
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(document.body.textContent).not.toContain('(shown once)');
+    });
+
+    it('drops an answer that belongs to an earlier sign-in of the same person', async () => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      const answer = held<unknown>();
+      page.core.open.mockImplementationOnce(() => answer.promise);
+      await press(page, 'Open channel');
+      await send(page, 'Start confirmation');
+      const account = renderHook(() => useAccountMutation(), { wrapper: page.wrapper }).result;
+      for (const operation of ['signOut', 'signIn'] as const)
+        await act(() =>
+          account.current.mutateAsync({ operation, email: '', password: '', name: '' })
+        );
+      page.admit();
+      page.core.now = listOf({ channels: [waiting] });
+      await settle(() => answer.resolve({ channel: waiting, code: CODE }));
+      await unlocked();
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(document.body.textContent).not.toContain('(shown once)');
+    });
+
+    it('says nothing about an answer once the account has changed', async () => {
+      const page = setup(listOf({ channels: [open] }));
+      page.show();
+      const answer = held<unknown>();
+      page.core.update.mockImplementationOnce(() => answer.promise);
+      await choose(page, ON_BRIDGE, 'Pause');
+      advanceAccountGeneration();
+      await settle(() => answer.resolve({ channel: open, code: null }));
+      expect(screen.queryByText('Channel paused.')).toBeNull();
+    });
+
+    it('ends dialog and code once when the list is refused, and then rests', async () => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      await press(page, 'Add connection');
+      page.core.list.mockRejectedValue(new ApiCallError(403, 'No'));
+      await page.become({});
+      expect(await screen.findByText('Access denied')).toBeVisible();
+      const settled = page.commits.length;
+      await act(() => new Promise((done) => setTimeout(done, 150)));
+      expect(page.commits.length).toBe(settled);
+      page.core.list.mockImplementation(async () => page.core.now);
+      await page.become({});
+      await unlocked();
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+
+    it('ends dialog and code with another person who is confirmed only between two renders', async () => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      page.core.change.mockResolvedValueOnce({ connection: bridge, key: KEY });
+      await choose(page, BRIDGE, 'Replace key');
+      await send(page, 'Replace key');
+      await screen.findByText('Connection key (shown once)');
+      await unlocked();
+      await press(page, 'Add connection');
+      const [identity] = page.queryClient
+        .getQueryCache()
+        .findAll({ queryKey: ['account', 'session-user'] });
+      const confirm = (...people: string[]) =>
+        settle(() => {
+          for (const userId of people)
+            page.queryClient.setQueryData(identity!.queryKey, {
+              userId,
+              kind: 'local',
+              name: null,
+            });
+        });
+      await confirm(ME, ME);
+      expect(screen.getByRole('dialog')).toBeVisible();
+      await confirm(SOMEBODY, ME);
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(button(`Actions for ${BRIDGE}`)).toBeVisible();
+      expect(document.body.textContent).not.toContain('(shown once)');
+    });
+
+    it('sends nothing when another person is confirmed together with the press', async () => {
+      const page = setup(listOf({ channels: [{ ...waiting, outside: open.outside }] }));
+      page.show();
+      await unlocked();
+      const [identity] = page.queryClient
+        .getQueryCache()
+        .findAll({ queryKey: ['account', 'session-user'] });
+      act(() => {
+        page.queryClient.setQueryData(identity!.queryKey, {
+          userId: SOMEBODY,
+          kind: 'local',
+          name: null,
+        });
+      });
+      // The page has heard of it, but still shows the rows of the person before.
+      const pressed = button(`Confirm account: ${ON_BRIDGE}`);
+      await settle(() => pressed.click());
+      expect(page.core.confirm).not.toHaveBeenCalled();
+    });
+
+    it('closes nothing when the list is refused together with the press', async () => {
+      const page = setup(listOf({ channels: [open] }));
+      page.show();
+      await choose(page, ON_BRIDGE, 'Close channel');
+      const pressed = dialog().getByRole('button', { name: 'Close channel' });
+      page.core.list.mockRejectedValueOnce(new ApiCallError(403, 'No'));
+      // The press comes with the refusal, before React has rendered it.
+      const isThere = vi.fn();
+      page.queryClient.getQueryCache().subscribe((event) => {
+        if (event.type !== 'updated' || event.action.type !== 'error') return;
+        isThere(pressed.isConnected);
+        pressed.click();
+      });
+      await page.become({});
+      expect(isThere).toHaveBeenCalledExactlyOnceWith(true);
+      expect(await screen.findByText('Access denied')).toBeVisible();
+      expect(page.core.close).not.toHaveBeenCalled();
+    });
+
+    it('refuses a list that holds a personal connection of another person', async () => {
+      const foreign: Connection = { ...bridge, owner: { kind: 'user', id: SOMEBODY } };
+      setup(listOf({ connections: [foreign] })).show();
+      expect(await screen.findByText('Access denied')).toBeVisible();
+    });
+  });
+
+  describe('a dialog', () => {
+    it('holds only what the person entered and sends the current rest', async () => {
+      const page = setup(listOf());
+      page.show();
+      await choose(page, BRIDGE, 'Edit settings');
+      const name = dialog().getByLabelText('Name');
+      await page.user.clear(name);
+      await page.user.type(name, 'Mine');
+      await page.become({ connections: [{ ...bridge, lastRequestAt: T2, problem: 'Note' }] });
+      expect(dialog().queryByText(/This changed/)).toBeNull();
+
+      await page.become({ connections: [{ ...bridge, name: 'Theirs', enabled: false }] });
+      expect(dialog().getByText(/This changed while you were looking/)).toBeVisible();
+      const now = within(dialog().getByRole('region', { name: 'This connection now' }));
+      expect(now.getByText('Theirs')).toBeVisible();
+      expect(now.getByText('Disabled')).toBeVisible();
+      expect(name).toHaveValue('Mine');
+      expect(dialog().getByRole('button', { name: 'Save changes' })).toBeDisabled();
+      await send(page, 'Review again');
+      await send(page, 'Save changes');
+      expect(page.core.change).toHaveBeenCalledWith(
+        { id: bridge.id, change: { kind: 'settings', name: 'Mine', settings: {}, enabled: false } },
+        expect.anything()
+      );
+    });
+
+    it('shows the current Workspaces beside a changed choice', async () => {
+      const inside = (id: string): Channel['inside'] => ({ kind: 'inbox', workspaces: [id] });
+      const page = setup(listOf({ channels: [{ ...open, inside: inside(ALPHA!) }] }), [
+        [ALPHA!, 'Alpha'],
+        [BETA!, 'Beta'],
+      ]);
+      page.show();
+      await choose(page, ON_BRIDGE, 'Choose Workspaces');
+      await page.user.click(dialog().getByRole('switch', { name: 'Workspace named Beta' }));
+      await page.become({ channels: [{ ...open, inside: { kind: 'inbox', workspaces: null } }] });
+      expect(dialog().getByText('Inbox · All your Workspaces')).toBeVisible();
+      await send(page, 'Review again');
+      await send(page, 'Save Workspaces');
+      expect(page.core.update).toHaveBeenCalledWith(
+        {
+          id: open.id,
+          change: { kind: 'inside', inside: { kind: 'inbox', workspaces: [ALPHA, BETA] } },
+        },
+        expect.anything()
+      );
+    });
+
+    it('sends nothing on facts that are gone, and gives the focus back', async () => {
+      const page = setup(listOf({ channels: [open] }));
+      page.show();
+      await choose(page, ON_BRIDGE, 'Close channel');
+      await send(page, 'Cancel');
+      await waitFor(() => expect(button(`Actions for ${ON_BRIDGE}`)).toHaveFocus());
+
+      await choose(page, ON_BRIDGE, 'Close channel');
+      // Closing rests on neither the readiness nor the account of the connection.
+      await page.become({ connections: [{ ...bridge, ready: false, account: 'other' }] });
+      expect(dialog().getByRole('button', { name: 'Close channel' })).toBeEnabled();
+      await page.become({ channels: [] });
+      expect(dialog().getByText(/no longer available/)).toBeVisible();
+      expect(dialog().queryByRole('button', { name: 'Close channel' })).toBeNull();
+      await send(page, 'Cancel');
+      await waitFor(() => expect(screen.getByRole('heading', { level: 1 })).toHaveFocus());
+      expect(page.core.close).not.toHaveBeenCalled();
+    });
+
+    it('sends nothing when a contradicting list arrives together with the press', async () => {
+      const page = setup(listOf({ channels: [open] }));
+      page.show();
+      await choose(page, ON_BRIDGE, 'Close channel');
+      const submit = dialog().getByRole('button', { name: 'Close channel' });
+      const [query] = page.queryClient
+        .getQueryCache()
+        .findAll({ queryKey: ['settings', 'my-channels'] });
+      act(() => {
+        page.queryClient.setQueryData(
+          query!.queryKey,
+          listOf({ channels: [{ ...open, since: T2 }] })
+        );
+        submit.click();
+      });
+      expect(await dialog().findByText(/This changed while you were looking/)).toBeVisible();
+      expect(page.core.close).not.toHaveBeenCalled();
+      await send(page, 'Review again');
+      await send(page, 'Close channel');
+      expect(page.core.close).toHaveBeenCalledOnce();
+    });
+
+    it('is not sent when it was cancelled just before the press', async () => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      await press(page, 'Open channel');
+      const [cancel, submit] = ['Cancel', 'Start confirmation'].map((name) =>
+        dialog().getByRole('button', { name })
+      );
+      await settle(() => {
+        cancel!.click();
+        submit!.click();
+      });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(page.core.open).not.toHaveBeenCalled();
+    });
+
+    it('is sent once when it is pressed twice, and not when the list ends with the press', async () => {
+      const page = setup(listOf());
+      page.show();
+      await unlocked();
+      await press(page, 'Open channel');
+      const submit = () => dialog().getByRole('button', { name: 'Start confirmation' });
+      const pressed = submit();
+      const newer = held<ChannelList>();
+      page.core.list.mockImplementationOnce(() => newer.promise);
+      await settle(() => {
+        void page.queryClient.invalidateQueries({ queryKey: ['settings', 'my-channels'] });
+        pressed.click();
+      });
+      expect(page.core.open).not.toHaveBeenCalled();
+      await settle(() => newer.resolve(listOf()));
+      await waitFor(() => expect(submit()).toBeEnabled());
+      const again = submit();
+      await settle(() => {
+        again.click();
+        again.click();
+      });
+      expect(page.core.open).toHaveBeenCalledOnce();
+    });
+
+    it('stays after a refusal, without the code that was typed', async () => {
+      const row: Channel = { ...waiting, connection: mailer.id, outside: open.outside };
+      const page = setup(listOf({ connections: [mailer], channels: [row] }));
+      page.show();
+      const answer = held<unknown>();
+      page.core.confirm.mockImplementationOnce(() => answer.promise);
+      await page.user.click(
+        await screen.findByRole('button', { name: /^Enter confirmation code/ })
+      );
+      await page.user.type(dialog().getByLabelText('Confirmation code'), TYPED);
+      await send(page, 'Confirm code');
+      expect(page.core.confirm).toHaveBeenCalledWith(
+        { id: row.id, answer: TYPED },
+        expect.anything()
+      );
+      expect(dialog().getByLabelText('Confirmation code')).toHaveValue('');
+      expect(dialog().getByText(/Sending your change/)).toBeVisible();
+      await settle(() => answer.reject(new ApiCallError(400, 'Wrong code.')));
+      expect(await dialog().findByText('Wrong code.')).toBeVisible();
+      expect(dialog().getByLabelText('Confirmation code')).toHaveValue('');
+      expect(page.queryClient.getMutationCache().getAll()).toEqual([]);
+
+      // A code that was typed for an earlier start does not go into the next one.
+      await waitFor(() => expect(dialog().getByLabelText('Confirmation code')).toBeEnabled());
+      await page.user.type(dialog().getByLabelText('Confirmation code'), TYPED);
+      await page.become({ channels: [{ ...row, since: T2 }] });
+      await page.become({ channels: [row] });
+      expect(dialog().getByLabelText('Confirmation code')).toHaveValue('');
+      await page.become({ channels: [{ ...row, expiresAt: null }] });
+      expect(dialog().getByText(/no longer available/)).toBeVisible();
+      await page.become({ channels: [row] });
+      await page.user.type(dialog().getByLabelText('Confirmation code'), TYPED);
+      await send(page, 'Confirm code');
+      expect(await screen.findByText('Confirmed. The channel is open.')).toBeVisible();
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(page.queryClient.getMutationCache().getAll()).toEqual([]);
+    });
+
+    it('says whom the end of a shared connection affects', async () => {
+      const shared: Connection = { ...bridge, owner: { kind: 'server' } };
+      const page = setup(listOf({ connections: [shared] }));
+      page.show();
+      for (const action of ['Remove connection', 'Declare account change']) {
+        await choose(page, BRIDGE, action);
+        expect(dialog().getByText(/channels of other people.*not listed here/)).toBeVisible();
+        expect(dialog().getByText('You have no channel on it yourself.')).toBeVisible();
+        await send(page, 'Cancel');
+      }
+      await page.become({ connections: [bridge], channels: [open] });
+      await choose(page, BRIDGE, 'Remove connection');
+      expect(dialog().queryByText(/other people/)).toBeNull();
+      expect(
+        dialog().getByRole('list', { name: 'Your channels on this connection' })
+      ).toHaveTextContent('dm:42');
+    });
+  });
+
+  describe('what looks alike', () => {
+    it('is numbered outside the free name, in every control and decision', async () => {
+      const connections = [
+        bridge,
+        { ...bridge, id: 'conn-2', name: ' bri\u200Bdge ' },
+        { ...bridge, id: 'conn-3', name: '1 of 2 with this name Bridge' },
+        { ...bridge, id: 'conn-4', name: 'Bridge (1 of 2 with this name)' },
+      ];
+      const covered: Channel['inside'] = {
+        kind: 'inbox',
+        workspaces: [ALPHA!, BETA!, LOST_1!, LOST_2!],
+      };
+      const page = setup(
+        listOf({
+          connections,
+          channels: [
+            { ...open, inside: covered },
+            { ...open, id: 'channel-2', inside: covered },
+          ],
+        }),
+        [
+          [ALPHA!, 'Team'],
+          [BETA!, 'team'],
+        ]
+      );
+      page.show();
+      await screen.findAllByText('dm:42');
+      const names = screen.getAllByRole('button').map((item) => item.getAttribute('aria-label'));
+      const rows = names.filter((name) => name?.startsWith('Actions for'));
+      expect(new Set(rows).size).toBe(6);
+      const row = 'channel 2 of 2 on connection 1 of 2 named Bridge';
+      await choose(page, row, 'Close channel');
+      const now = within(dialog().getByRole('region', { name: 'This channel now' }));
+      expect(now.getByText('Channel 2 of 2')).toBeVisible();
+      expect(now.getByText('connection 1 of 2 named Bridge')).toBeInTheDocument();
+      const covers = now
+        .getAllByRole('listitem')
+        .map((item) => (item.querySelector('.sr-only') ?? item).textContent);
+      expect(covers).toEqual([
+        'Workspace 1 of 2 named Team',
+        'Workspace 2 of 2 named team',
+        'Workspace 1 of 2 that you can no longer see',
+        'Workspace 2 of 2 that you can no longer see',
+      ]);
+      await send(page, 'Cancel');
+
+      await press(page, 'Open channel');
+      const radios = dialog().getAllByRole('radio', { name: /^connection/ });
+      expect(radios.map((radio) => radio.getAttribute('aria-label'))).toEqual([
+        'connection 1 of 2 named Bridge',
+        'connection 2 of 2 named  bri\u200Bdge ',
+        'connection named 1 of 2 with this name Bridge',
+        'connection named Bridge (1 of 2 with this name)',
+      ]);
+      await page.user.click(dialog().getByRole('radio', { name: 'Selected Workspaces only' }));
+      for (const number of ['1 of 2', '2 of 2'])
+        expect(
+          dialog().getByRole('switch', {
+            name: new RegExp(`^Workspace ${number} named team$`, 'i'),
+          })
+        ).toBeVisible();
+    });
+
+    it('is not offered as the owner of a connection before its name is known', async () => {
+      const owners = [ALPHA!, BETA!, LOST_1!, LOST_2!].map((id) => ({
+        kind: 'workspace' as const,
+        id,
+      }));
+      const page = setup(listOf({ connectionOwners: owners }), [
+        [ALPHA!, 'Team'],
+        [BETA!, 'team'],
+      ]);
+      page.show();
+      await unlocked();
+      await press(page, 'Add connection');
+      const offered = within(
+        dialog().getByRole('radiogroup', { name: 'Who manages this connection' })
+      ).getAllByRole('radio');
+      expect(offered.map((radio) => radio.getAttribute('aria-label'))).toEqual([
+        'Workspace 1 of 2 named Team',
+        'Workspace 2 of 2 named team',
+      ]);
+      expect(dialog().getByText(/A new Workspace is not shown yet/)).toBeVisible();
+      await send(page, 'Cancel');
+      await page.become({ connectionOwners: owners.slice(2) });
+      expect(button('Add connection')).toBeDisabled();
+    });
+
+    it('is spelled out character by character, and the exact pair is confirmed', async () => {
+      const pairs = [
+        { sender: '\u00e9e\u0301\u00e9', place: ' room  1' },
+        { sender: '\u00e9\u00e9e\u0301', place: 'room 1' },
+      ];
+      const page = setup(
+        listOf({
+          channels: pairs.map((outside, at) => ({ ...waiting, id: `channel-${at}`, outside })),
+        })
+      );
+      page.show();
+      expect(await screen.findByText('U+00E9 e U+0301 U+00E9')).toBeVisible();
+      expect(screen.getByText('U+00E9 U+00E9 e U+0301')).toBeVisible();
+      expect(screen.getByText('space r o o m space space 1')).toBeVisible();
+      expect(screen.queryByText('r o o m space 1')).toBeNull();
+      await press(page, /^Confirm account: channel 1 of 2/);
+      expect(page.core.confirm).toHaveBeenCalledWith(
+        { id: 'channel-0', answer: pairs[0] },
+        expect.anything()
+      );
+    });
+
+    it('sends a destination exactly as it stands in the field, or not at all', async () => {
+      const page = setup(listOf({ connections: [mailer] }));
+      page.show();
+      await unlocked();
+      await press(page, 'Open channel');
+      const field = dialog().getByLabelText('Destination address');
+      await page.user.type(field, ' a@b.c');
+      expect(dialog().getByText(/Remove the space at the start or the end/)).toBeVisible();
+      expect(field).toHaveValue(' a@b.c');
+      expect(dialog().getByRole('button', { name: 'Start confirmation' })).toBeDisabled();
+      await page.user.clear(field);
+      await page.user.type(field, 'a@b.c');
+      await send(page, 'Start confirmation');
+      expect(page.core.open).toHaveBeenCalledWith(
+        {
+          connection: mailer.id,
+          inside: { kind: 'inbox', workspaces: null },
+          place: 'a@b.c',
+        },
+        expect.anything()
+      );
+    });
+  });
+
+  it('offers the answer that the connection takes, and none that Core would refuse', async () => {
+    const candidate = { ...waiting, outside: open.outside };
+    const page = setup(listOf({ channels: [candidate] }));
+    page.show();
+    expect(await screen.findByRole('button', { name: /^Confirm account/ })).toBeEnabled();
+    const answers = () =>
+      screen
+        .queryAllByRole('button', { name: /^(Confirm account|Enter confirmation|Start again)/ })
+        .map((item) => item.textContent);
+    await page.become({ connections: [{ ...bridge, input: false }] });
+    expect(answers()).toEqual(['Enter confirmation code']);
+    // Nobody knows yet whether the program has taken the message.
+    expect(screen.getByText(/Enter it here once it arrives/)).toBeVisible();
+    expect(document.body.textContent).not.toMatch(/\bsent\b/);
+    await page.become({ connections: [{ ...bridge, input: null }] });
+    expect(answers()).toEqual([]);
+    await page.become({ connections: [bridge], channels: [{ ...candidate, expiresAt: null }] });
+    expect(answers()).toEqual(['Start again']);
+  });
+
+  it('sends nothing offline, closing included, and nothing later by itself', async () => {
+    const page = setup(listOf({ channels: [open] }));
+    page.show();
+    await choose(page, ON_BRIDGE, 'Close channel');
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    // The press comes before the page has heard of it.
+    await send(page, 'Close channel');
+    act(() => void window.dispatchEvent(new Event('offline')));
+    expect(dialog().getByText(/You are offline/)).toBeVisible();
+    expect(dialog().getByRole('button', { name: 'Close channel' })).toBeDisabled();
+    online.mockReturnValue(true);
+    await act(async () => void window.dispatchEvent(new Event('online')));
+    await waitFor(() =>
+      expect(dialog().getByRole('button', { name: 'Close channel' })).toBeEnabled()
+    );
+    expect(page.core.close).not.toHaveBeenCalled();
+    await send(page, 'Close channel');
+    expect(page.core.close).toHaveBeenCalledOnce();
+  });
+});

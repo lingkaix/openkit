@@ -1,3 +1,4 @@
+import { blockOpenChannelRefusals } from '../workspace/channel-refusal-at-start.js';
 import { createDailyWorkspaceBackups } from '../workspace/daily-backups.js';
 import { createDataRootAdminOperationImplementations } from '../workspace/data-root-admin-operations.js';
 import {
@@ -40,6 +41,7 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
         },
       });
       await recoverWorkspaceLifecyclesOffMain(dataRoot, services.shutdown, { fileAdmission });
+      await blockOpenChannelRefusals(dataRoot, runtimeConfig.blockChannels);
     },
     start: dailyBackups.start,
     stop: async () => {

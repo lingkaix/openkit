@@ -42,11 +42,6 @@ import {
   disableCatalogToolsOnRestore,
   inspectConfirmedEnabledSupplyDigestsInTx,
 } from '../catalog/supply-copy.js';
-import {
-  type RestoreChannelBindingsSnapshot,
-  readChannelBindingsForRestoreInTx,
-  reconcileChannelsOnRestoreInTx,
-} from '../channels/discord-storage.js';
 import { BootConfigError } from '../config/mode.js';
 import {
   type RestoreNanoHostCredentialsSnapshot,
@@ -128,9 +123,6 @@ export interface RestoreReconciliationCounts {
   readonly narrowedAccessTokens: number;
   readonly endedHostEnrolments: number;
   readonly endedHostTokens: number;
-  readonly endedChannelBindings: number;
-  readonly endedChannelChallenges: number;
-  readonly endedChannelDisclosures: number;
   readonly updatedWorkspaceOwners: number;
   readonly removedWorkspaceMembers: number;
   readonly revokedWorkspaceInvitations: number;
@@ -169,7 +161,6 @@ interface WorkspaceRegistryRestoreRow {
 interface ReplacedCoreInspection {
   readonly betterAuth: RestoreBetterAuthSnapshot;
   readonly accessTokens: RestoreAccessTokenSnapshot;
-  readonly channelBindings: RestoreChannelBindingsSnapshot;
   readonly workspaceRegistry: ReadonlyMap<string, WorkspaceRegistryRestoreRow>;
   readonly serverPolicyAdmissions: RestoreServerPolicyAdmissionsSnapshot;
   readonly hasRecordedNanoHostOwner: boolean;
@@ -790,14 +781,12 @@ export async function reconcileStagedRestoreEndings(input: {
               'account',
               'openkit_access_tokens',
               'server_settings',
-              'channel_account_bindings',
               'workspace_registry',
               'permission_decisions',
               'audit_events',
             ]);
             const betterAuth = readBetterAuthSnapshotForRestoreInTx(tx);
             const accessTokens = readAccessTokenSnapshotForRestoreInTx(tx, now, 'replaced');
-            const channelBindings = readChannelBindingsForRestoreInTx(tx);
             const registryRows = tx.all<WorkspaceRegistryRestoreRow>(
               `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision
              FROM workspace_registry`
@@ -814,7 +803,6 @@ export async function reconcileStagedRestoreEndings(input: {
             return {
               betterAuth,
               accessTokens,
-              channelBindings,
               workspaceRegistry: new Map(registryRows.map((row) => [row.workspace_id, row])),
               serverPolicyAdmissions,
               hasRecordedNanoHostOwner,
@@ -828,7 +816,7 @@ export async function reconcileStagedRestoreEndings(input: {
           throw new Error(inspectionMessage('replaced Core database', error), { cause: error });
         unreadableOwners.set(
           'core',
-          `Core database (users, passwords, Tokens, channel pairings, Workspace ownership) could not be read (${error.reason}); backup time is ${input.backupCreatedAt}.`
+          `Core database (users, passwords, Tokens, Workspace ownership) could not be read (${error.reason}); backup time is ${input.backupCreatedAt}.`
         );
         unreadableOwners.set(
           'server-policy',
@@ -1013,7 +1001,7 @@ export async function reconcileStagedRestoreEndings(input: {
       }
     }
 
-    // 1. Reconcile staged Core database (Better Auth, Workspace owners, Access Tokens, Channels, Policy admissions, Scheduler claims, Server Supply).
+    // 1. Reconcile staged Core database (Better Auth, Workspace owners, Access Tokens, Policy admissions, Scheduler claims, Server Supply).
     const restoreSystemActor = {
       kind: 'system' as const,
       id: 'openkit-restore',
@@ -1057,11 +1045,6 @@ export async function reconcileStagedRestoreEndings(input: {
         replacedCore?.accessTokens ?? null,
         now
       );
-      const channelResult = reconcileChannelsOnRestoreInTx(
-        tx,
-        replacedCore?.channelBindings ?? null,
-        now
-      );
 
       if (presentServerPolicy) {
         reconcileServerPolicyAdmissionsOnRestoreInTx(tx, presentServerPolicy.admissions);
@@ -1088,7 +1071,6 @@ export async function reconcileStagedRestoreEndings(input: {
       return {
         betterAuthResult,
         tokenResult,
-        channelResult,
         schedulerResult,
         disabledServerTargets,
         activeUserIds: new Set(activeUsers.map((row) => row.id)),
@@ -1292,9 +1274,6 @@ export async function reconcileStagedRestoreEndings(input: {
       narrowedAccessTokens: coreOutcome.tokenResult.narrowedAccessTokens,
       endedHostEnrolments: nanoHostResult.endedHostEnrolments,
       endedHostTokens: nanoHostResult.endedHostTokens,
-      endedChannelBindings: coreOutcome.channelResult.endedChannelBindings,
-      endedChannelChallenges: coreOutcome.channelResult.endedChannelChallenges,
-      endedChannelDisclosures: coreOutcome.channelResult.endedChannelDisclosures,
       updatedWorkspaceOwners,
       removedWorkspaceMembers,
       revokedWorkspaceInvitations,

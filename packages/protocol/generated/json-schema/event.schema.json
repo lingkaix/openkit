@@ -159,6 +159,10 @@
                   ],
                   "additionalProperties": false
                 },
+                "channels": {
+                  "type": "string",
+                  "const": "off"
+                },
                 "createdAt": {
                   "type": "string",
                   "minLength": 1

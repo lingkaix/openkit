@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ControlAccessTokenPrincipalRefSchema,
   createOpenKitAccessTokenSecret,
   evaluateOpenKitAccessTokenUsability,
   hashOpenKitAccessTokenSecret,
@@ -29,6 +30,28 @@ describe('OpenKit access token helpers', () => {
     expect(verifyOpenKitAccessTokenSecret(token, hash)).toBe(true);
     expect(verifyOpenKitAccessTokenSecret(createOpenKitAccessTokenSecret(), hash)).toBe(false);
     expect(verifyOpenKitAccessTokenSecret('not-a-token', hash)).toBe(false);
+  });
+
+  it('keeps ordinary integration principals unbound and rejects unknown or damaged Channel authority', () => {
+    const principal = { kind: 'integration', id: 'client' };
+    const channel = { id: 'channel', ends: `sha256:${'a'.repeat(64)}` };
+    expect(ControlAccessTokenPrincipalRefSchema.parse(principal)).toEqual(principal);
+    expect(ControlAccessTokenPrincipalRefSchema.parse({ ...principal, channel })).toEqual({
+      ...principal,
+      channel,
+    });
+    for (const extra of [
+      { binding: channel },
+      { channel: null },
+      { channel: {} },
+      { channel: { ...channel, id: '' } },
+      { channel: { ...channel, ends: 'sha256:abc' } },
+      { channel: { ...channel, other: true } },
+      { channel, delegation: 'operations' },
+    ])
+      expect(
+        ControlAccessTokenPrincipalRefSchema.safeParse({ ...principal, ...extra }).success
+      ).toBe(false);
   });
 
   it('enforces the closed v1 scope shapes', () => {

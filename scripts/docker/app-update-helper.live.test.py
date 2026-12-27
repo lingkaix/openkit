@@ -197,7 +197,7 @@ FIXTURE_TOKEN = {
     "predecessorTokenId": None,
     "rotatedGraceExpiresAt": None,
     "lastUsedAt": None,
-    "lastUsedChannel": None,
+    "lastUsedEntry": None,
     "lastUsedSource": None,
 }
 # credential.list response (packages/app-api-schemas/src/inbound-credentials.ts).

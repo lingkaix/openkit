@@ -1367,16 +1367,20 @@ function runWriteHandler(
   readCtx: StorageReadContext,
   payload: unknown,
   grant: unknown
-): unknown {
+) {
+  let pendingRequest = false;
   if (entry.effects) {
     const effects = entry.effects(readCtx, payload);
     assertSynchronousValue(effects);
     declareLifecycleEffects(ctx.tx, effects);
+    pendingRequest = effects.some(
+      (effect) => effect.object === 'Gate' && effect.endsIn.includes('Pending')
+    );
   }
-  const value = entry.handler(ctx, payload, grant);
-  assertSynchronousValue(value);
+  const written = entry.handler(ctx, payload, grant);
+  assertSynchronousValue(written);
   assertLifecycleEffects(ctx.tx);
-  return value;
+  return { written, pendingRequest };
 }
 
 /**
@@ -1419,6 +1423,8 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
   readonly value: TResult;
   /** Turns whose event stream grew. A caller wakes their live readers after the commit. */
   readonly grownTurnStreams?: readonly string[];
+  /** A hint to reread attention, never an assertion that the request is still waiting. */
+  readonly pendingRequest?: boolean;
 } {
   const ready =
     prepared ?? prepareRegisteredStorageRequest(registry, 'write', op, scope, dbKey, payload);
@@ -1555,7 +1561,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         if (options?.replayOnly) return { replayed: false, value: undefined as TResult };
 
         const requested = readRequestedKey(entry, readCtx, input, derived.responseId);
-        const written = runWriteHandler(entry, ctx, readCtx, input, writeGrant);
+        const { written, pendingRequest } = runWriteHandler(entry, ctx, readCtx, input, writeGrant);
 
         const expiresAt =
           derived.ttlMs === null ? null : new Date(nowMs + derived.ttlMs).toISOString();
@@ -1629,6 +1635,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           replayed: false,
           value: value as TResult,
           grownTurnStreams: grownTurnStreams(tx),
+          ...(pendingRequest && { pendingRequest }),
         };
       }
 
@@ -1639,7 +1646,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         'authorize'
       );
       const requested = readRequestedKey(entry, readCtx, input, undefined);
-      const written = runWriteHandler(entry, ctx, readCtx, input, writeGrant);
+      const { written, pendingRequest } = runWriteHandler(entry, ctx, readCtx, input, writeGrant);
       const value = buildAnswer(
         entry,
         readTx,
@@ -1652,6 +1659,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         replayed: false,
         value: value as TResult,
         grownTurnStreams: grownTurnStreams(tx),
+        ...(pendingRequest && { pendingRequest }),
       };
     },
     {

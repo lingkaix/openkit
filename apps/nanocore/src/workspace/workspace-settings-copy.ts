@@ -6,7 +6,13 @@ import {
 import { readRetainedV1 } from '@openkit/protocol';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
-import type { WorkspaceCopy, WorkspaceRecords } from '../storage/workspace-copy.js';
+import { decisions } from '../policy/policy-copy.js';
+import type {
+  WorkspaceCopy,
+  WorkspaceRecords,
+  WorkspaceRestore,
+} from '../storage/workspace-copy.js';
+import { hasOpenChannelRefusal, keepChannelRefusal } from './channel-refusal.js';
 
 const SETTINGS = 'config/workspace.jsonc';
 const DATA_SOURCES = 'config/data-sources.jsonc';
@@ -15,6 +21,25 @@ const readSettings = (copy: WorkspaceCopy) =>
   readRetainedV1(parseJsoncObject(copy.readText(SETTINGS), SETTINGS), (value) =>
     WorkspaceConfigSchema.parse(value)
   );
+
+/** The present settings are read at their place, because `replaced` is also missing when only the database is damaged. */
+function keepPresentRefusal(restore: WorkspaceRestore): void {
+  const { copy, replaced, liveRoot, channelsBlocked, now, restoredBy } = restore;
+  const { tx, root, workspaceId } = copy;
+  const history = replaced?.isReadable(decisions.name) ? replaced.tx : null;
+  keepChannelRefusal(
+    {
+      ...{ tx, root, workspaceId, now: new Date(now), requestId: restoredBy.requestId },
+      actor: { kind: 'user', id: restoredBy.userId },
+    },
+    {
+      root: liveRoot,
+      // Core can know an attempt that Audit does not hold. Records that cannot be read can hold one.
+      hasOpenRefusal:
+        channelsBlocked || history === null || hasOpenChannelRefusal(history, workspaceId),
+    }
+  );
+}
 
 /** The Workspace itself: its record, its name and its settings. */
 const settings: WorkspaceRecords = {
@@ -36,6 +61,7 @@ const settings: WorkspaceRecords = {
     if (copy.files.has(DATA_SOURCES))
       parseWorkspaceDataSourceCatalog(parseJsoncObject(copy.readText(DATA_SOURCES), DATA_SOURCES));
   },
+  restore: keepPresentRefusal,
   exports: {
     written: ['control_workspaces', 'config'],
     write: async (copy, out) => {

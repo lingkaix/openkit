@@ -71,6 +71,27 @@ export function createHistoryModule(
   const attention: AttentionSource = async (request) => {
     const { workspaceId } = request;
     const actor = publicOperationActor(request.context);
+    const inbox =
+      actor.kind === 'token' &&
+      actor.tokenId &&
+      resolveWorkspaceAuthoritySnapshot(dataRoot)?.tokensById[actor.tokenId]?.principalRef?.channel;
+    // Admission allowed this Token to read attention, not to act on a request. Only the
+    // responsible person's requests can reach an inbox, even for an administrator.
+    if (inbox) {
+      return pendingRequestAttention(
+        dataRoot,
+        request,
+        {
+          actorId: actor.userId,
+          actorAuthority: {
+            isDeploymentAdministrator: false,
+            policyPermits: true,
+            policyVersionId: policyVersion(services.runtimeConfig.current(), workspaceId),
+          },
+        },
+        async () => false
+      );
+    }
     const actorAuthority = await evaluate({
       actor,
       workspaceId,
@@ -205,7 +226,7 @@ export function createHistoryModule(
 }
 
 /** Identifies the Policy that is in force for one Workspace. */
-function policyVersion(
+export function policyVersion(
   config: ReturnType<CoreServices['runtimeConfig']['current']>,
   workspaceId: string
 ): string {
