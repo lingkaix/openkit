@@ -9,6 +9,7 @@ import {
   keepCurrentVault,
   keepShareHistory,
   projectWholeDeploymentVaultRestoreReset,
+  projectWorkspaceSavedSecrets,
   projectWorkspaceVaultRestoreReset,
   readVaultRestoreSideMetadata,
 } from '../vault/vault-port.js';
@@ -68,6 +69,14 @@ function makeWorkspaceVaultDb() {
     all: <T>(sql: string, ...params: unknown[]) => sqlite.prepare(sql).all(...params) as T[],
   };
   return { sqlite, tx, store: controlStoreFor(sqlite) };
+}
+
+function seedSecret(db: Database.Database, id: string, version: number, content = true) {
+  db.prepare(`INSERT INTO vault_references (reference_id,display_name,secret_kind,backend_locator,status,current_version,created_at,updated_at)
+    VALUES (?, 'secret', 'api-key', ?, 'active', ?, ?, ?)`).run(id, `loc-${id}`, version, AT, NOW);
+  if (content)
+    db.prepare(`INSERT INTO vault_material (reference_id,material_version,format_version,nonce,ciphertext,created_at)
+    VALUES (?, ?, 1, ?, ?, ?)`).run(id, version, Buffer.alloc(12, 1), Buffer.alloc(16, 2), AT);
 }
 
 function makeUserVaultDb() {
@@ -345,6 +354,110 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
         .prepare('SELECT status, ended_reason FROM vault_references WHERE reference_id=?')
         .get(refKept)
     ).toEqual({ status: 'revoked', ended_reason: 'restore' });
+  });
+
+  it('distinguishes present Vault, accepted damage and missing proof without exposing values (A-VLT-30)', () => {
+    const copy = makeWorkspaceVaultDb();
+    const live = makeWorkspaceVaultDb();
+    const copyOnly = allocateEntityId('vault');
+    const missing = allocateEntityId('vault');
+    const withdrawn = allocateEntityId('vault');
+    const unbound = allocateEntityId('vault');
+    seedSecret(copy.sqlite, copyOnly, 1);
+    seedSecret(copy.sqlite, missing, 1, false);
+    seedSecret(copy.sqlite, unbound, 1, false);
+    copy.sqlite
+      .prepare(
+        "UPDATE vault_references SET status='unbound',current_version=0,backend_locator=NULL WHERE reference_id=?"
+      )
+      .run(unbound);
+    seedSecret(copy.sqlite, withdrawn, 1);
+    seedSecret(live.sqlite, withdrawn, 1, false);
+    live.sqlite
+      .prepare(
+        "UPDATE vault_references SET status='revoked',ended_at=?,ended_by_json=?,ended_reason='withdrawn' WHERE reference_id=?"
+      )
+      .run(NOW, JSON.stringify({ kind: 'user', id: adminId }), withdrawn);
+    const queries: string[] = [];
+    const observed = (tx: typeof copy.tx) => ({
+      get<T>(sql: string, ...args: unknown[]) {
+        queries.push(sql);
+        return tx.get<T>(sql, ...args);
+      },
+      all<T>(sql: string, ...args: unknown[]) {
+        queries.push(sql);
+        return tx.all<T>(sql, ...args);
+      },
+    });
+    const inspect = (current: typeof live.tx | null | undefined) =>
+      projectWorkspaceSavedSecrets({
+        copy: observed(copy.tx),
+        current: current && observed(current),
+      });
+    const unknown = {
+      savedSecrets: 'unknown',
+      usableCopyOnlySecretCount: null,
+      missingCopySecretContentCount: null,
+    };
+    expect(inspect(undefined)).toEqual(unknown);
+    expect(inspect(null)).toEqual({
+      savedSecrets: 'copy',
+      usableCopyOnlySecretCount: null,
+      missingCopySecretContentCount: 2,
+    });
+    expect(inspect(live.tx)).toEqual({
+      savedSecrets: 'current',
+      usableCopyOnlySecretCount: 1,
+      missingCopySecretContentCount: 2,
+    });
+    expect(queries.join(' ')).not.toMatch(/nonce|ciphertext|display_name|SELECT \*/i);
+    copy.sqlite
+      .prepare('UPDATE vault_material SET material_version=2 WHERE reference_id=?')
+      .run(copyOnly);
+    expect(inspect(live.tx)).toEqual(unknown);
+    copy.sqlite
+      .prepare('UPDATE vault_material SET material_version=1 WHERE reference_id=?')
+      .run(copyOnly);
+    const unboundIds = copy.store.write((tx) =>
+      keepCurrentVault(tx, live.tx, { restoreId: 'rest-content', now: NOW })
+    );
+    expect(unboundIds.sort()).toEqual([unbound, missing].sort());
+    expect(copy.tx.all('SELECT reference_id FROM vault_material')).toEqual([
+      { reference_id: copyOnly },
+    ]);
+    expect(
+      copy.tx.get('SELECT status FROM vault_references WHERE reference_id=?', withdrawn)
+    ).toEqual({ status: 'revoked' });
+    live.sqlite.exec('DROP TABLE vault_material');
+    expect(inspect(live.tx)).toEqual(unknown);
+  });
+
+  it('projects the same live-only item and live rotation as the actual Workspace merge (A-VLT-30)', () => {
+    const copy = makeWorkspaceVaultDb();
+    const live = makeWorkspaceVaultDb();
+    const added = allocateEntityId('vault');
+    const rotated = allocateEntityId('vault');
+    seedSecret(live.sqlite, added, 1);
+    seedSecret(copy.sqlite, rotated, 1);
+    seedSecret(live.sqlite, rotated, 2);
+    const projection = projectWorkspaceVaultRestoreReset({
+      copy: copy.tx,
+      replaced: live.tx,
+      backupStartedAt: AT,
+    });
+    const unbound = copy.store.write((tx) =>
+      keepCurrentVault(tx, live.tx, { restoreId: 'rest-live', now: NOW })
+    );
+    expect(unbound).toEqual([]);
+    for (const [id, version] of [
+      [added, 1],
+      [rotated, 2],
+    ] as const) {
+      expect(
+        copy.tx.get('SELECT material_version FROM vault_material WHERE reference_id=?', id)
+      ).toEqual({ material_version: version });
+    }
+    expect(projection.unboundReferenceIds).toEqual(unbound);
   });
 
   it('supplies one shared non-secret Vault side metadata reader and pure record-level comparator without reading vault_material or issuing a second live read', () => {
