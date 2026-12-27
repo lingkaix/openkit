@@ -303,6 +303,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'workspace.resource-access-request', disposition: { kind: 'roadmap', issue: 954 } },
   { key: 'workspace.repository-supply', disposition: { kind: 'live', surface: 'settings' } },
   { key: 'workspace.resources', disposition: { kind: 'live', surface: 'needs-you' } },
+  { key: 'workspace.restore-confirm', disposition: { kind: 'roadmap', issue: 954 } },
   { key: 'workspace.unarchive', disposition: { kind: 'roadmap', issue: 1050 } },
   { key: 'workspace.update', disposition: { kind: 'live', surface: 'settings' } },
 ];

@@ -12,7 +12,9 @@ import {
 } from '@openkit/storage';
 import {
   acquireDataRootLock,
+  acquireReadOnlyDataRootLock,
   type DataRootLock,
+  DataRootLockError,
   dataRootLockPath,
   rebindDataRootLock,
   releaseReplacedDataRootLock,
@@ -24,6 +26,7 @@ import {
   listDataRootEntitiesReadOnly,
 } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { measurePeakSqliteFamilyBytes } from '../storage/migrate.js';
 import {
   assertDatabasesAdmitted,
   assertTargetOwnersCovered,
@@ -31,6 +34,11 @@ import {
   type VerifiedDataRootBackup,
   verifyDataRootInventory,
 } from './data-root-backup.js';
+import {
+  type RestoreReconciliationReport,
+  reconcileStagedRestoreEndings,
+  resolveReplacesSource,
+} from './data-root-restore-endings.js';
 
 const STOPPED_HOLD_GUIDE = 'See Recover A Stopped Restore Hold in the NanoCore operations guide.';
 const UNREADABLE_REPLACED_INVENTORY_NOTE =
@@ -61,10 +69,12 @@ export interface ReplacedDataRootInfo {
   readonly usersOnlyInReplaced: readonly ReplacedDataRootUser[];
 }
 
-/** Verified restore result including the kept replaced Data Root when one existed. */
+/** Verified restore result including the kept replaced Data Root and access reconciliation report. */
 export interface RestoreDataRootBackupResult extends VerifiedDataRootBackup {
   /** Kept copy of the replaced Data Root beside the target, or null when restoring onto an empty target. */
   readonly replacedDataRoot: ReplacedDataRootInfo | null;
+  /** Access-ending reconciliation counts, Audit event ID, and operator notices. */
+  readonly reconciliation: RestoreReconciliationReport;
 }
 
 /** Input for restoring one verified data-root backup. */
@@ -79,6 +89,10 @@ export interface RestoreDataRootBackupInput {
   targetLock?: DataRootLock;
   /** Whether the target held existing deployment data before the CLI created its lock directory. */
   replaceExistingTarget?: boolean;
+  /** Explicit replaced Data Root path or `'none'` when the target does not identify the same deployment. */
+  replaces?: string;
+  /** Unreadable owner identifiers explicitly accepted for backup access by the operator. */
+  allowBackupAccessFor?: readonly string[];
 }
 
 interface RestoreInProgressMarker {
@@ -256,8 +270,10 @@ export async function restoreDataRootBackup(
   let predecessor: 'original' | 'unacknowledged' | 'moved' = 'original';
   let published = false;
   let publicationLock: DataRootLock | undefined;
+  let replacesLock: DataRootLock | undefined;
   let releaseTargetLockRetention: (() => void) | undefined;
   let targetLockReleased = false;
+  let reconciliation: RestoreReconciliationReport;
   const moveAsidePath = replaceExistingTarget ? replacedRoot : emptyLockShell;
 
   try {
@@ -271,9 +287,19 @@ export async function restoreDataRootBackup(
     if (stagingParent !== targetParent)
       ensureCanonicalDirectory(stagingParent, 0o777, 'retry-creation');
 
+    // Resolve --replaces before copying so bad sources fail fast and free-space checks include private inspection copies.
+    const replacesSource = resolveReplacesSource({
+      backupRoot,
+      dataRoot: input.dataRoot,
+      stagingRoot,
+      replaceExistingTarget,
+      sourceDeploymentId: verified.manifest.sourceDeploymentId,
+      replaces: input.replaces,
+    });
+
     // Remove any leftover staging tree from an interrupted copy before measuring free disk space.
     fsSync.rmSync(stagingRoot, { recursive: true, force: true });
-    await assertRestoreFreeSpace(stagingParent, backupRoot, verified);
+    await assertRestoreFreeSpace(stagingParent, backupRoot, verified, replacesSource.replacedPath);
     copyBackupTree(backupRoot, stagingRoot);
 
     try {
@@ -281,8 +307,46 @@ export async function restoreDataRootBackup(
         readDataRootLayoutMarker(stagingRoot).deploymentId !== verified.manifest.sourceDeploymentId
       )
         throw new Error('Backup manifest deployment does not match the staged Data Root.');
-      await assertTargetOwnersCovered(verified.manifest.contentInventory, input.dataRoot);
       await assertDatabasesAdmitted(stagingRoot, verified.manifest.contentInventory);
+      if (replacesSource.mode === 'target') {
+        await assertTargetOwnersCovered(verified.manifest.contentInventory, input.dataRoot);
+      }
+      if (replacesSource.lockDistinctPath) {
+        assertPathOutsideRoot(
+          replacesSource.lockDistinctPath,
+          stagingRoot,
+          'Replaced data root must be outside the restore staging root.'
+        );
+        assertPathOutsideRoot(
+          replacesSource.lockDistinctPath,
+          backupRoot,
+          'Replaced data root must be outside the backup root.'
+        );
+        assertPathOutsideRoot(
+          replacesSource.lockDistinctPath,
+          replacedRoot,
+          'Replaced data root must be separate from the newly kept replaced data root.'
+        );
+        try {
+          replacesLock = acquireReadOnlyDataRootLock(replacesSource.lockDistinctPath);
+        } catch (lockError) {
+          if (lockError instanceof DataRootLockError) {
+            throw new Error(
+              `Refusing to restore because the replaced Data Root appears to be in use by NanoCore: ${replacesSource.lockDistinctPath}`,
+              { cause: lockError }
+            );
+          }
+          throw lockError;
+        }
+      }
+      const backupCreatedAt = verified.manifest.backupCompletedAt ?? verified.manifest.createdAt;
+      reconciliation = await reconcileStagedRestoreEndings({
+        stagingRoot,
+        replacesSource,
+        backupId: verified.manifest.id,
+        backupCreatedAt,
+        allowBackupAccessFor: input.allowBackupAccessFor,
+      });
       if (input.targetLock) {
         const publicationLockPath = dataRootLockPath(stagingRoot);
         ensureCanonicalDirectory(dirname(publicationLockPath), 0o777, 'retry-creation');
@@ -384,28 +448,40 @@ export async function restoreDataRootBackup(
         ? await buildReplacedDataRootInfo(resolve(replacedRoot), resolve(input.dataRoot))
         : null;
 
-    return { ...verified, replacedDataRoot };
+    return { ...verified, replacedDataRoot, reconciliation };
   } finally {
     try {
-      if (publicationLock) releaseReplacedDataRootLock(publicationLock);
+      if (replacesLock) replacesLock.release();
     } finally {
-      releaseTargetLockRetention?.();
+      try {
+        if (publicationLock) releaseReplacedDataRootLock(publicationLock);
+      } finally {
+        releaseTargetLockRetention?.();
+      }
     }
   }
 }
 
-/** Verifies destination free space before copying or moving any files. */
+/** Verifies destination free space before copying or moving any files, including private inspection copies. */
 async function assertRestoreFreeSpace(
   stagingParent: string,
   backupRoot: string,
-  verified: VerifiedDataRootBackup
+  verified: VerifiedDataRootBackup,
+  replacedRoot: string | null
 ): Promise<void> {
   const manifestPath = join(backupRoot, DATA_ROOT_BACKUP_MANIFEST_FILE);
   const manifestBytes = BigInt(fsSync.lstatSync(manifestPath).size);
-  const requiredBytes = verified.manifest.contentInventory.reduce(
+  const backupBytes = verified.manifest.contentInventory.reduce(
     (sum, entry) => sum + BigInt(entry.bytes),
     manifestBytes
   );
+  const backupPeakDbBytes = measurePeakSqliteFamilyBytes(backupRoot);
+  const replacedPeakDbBytes = measurePeakSqliteFamilyBytes(replacedRoot);
+  let peakPrivateCopyBytes = backupPeakDbBytes;
+  if (replacedPeakDbBytes > peakPrivateCopyBytes) {
+    peakPrivateCopyBytes = replacedPeakDbBytes;
+  }
+  const requiredBytes = backupBytes + peakPrivateCopyBytes;
   const stats = await fsPromises.statfs(stagingParent, { bigint: true });
   const availableBytes = stats.bsize > 0n && stats.bavail >= 0n ? stats.bavail * stats.bsize : 0n;
   if (stats.bsize <= 0n || stats.bavail < 0n || availableBytes < requiredBytes) {

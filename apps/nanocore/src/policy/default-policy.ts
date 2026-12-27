@@ -392,6 +392,7 @@ const ENTRY_CLASS_RULES = [
       'vault.secret-rotate',
       'vault.secret-revoke',
       'vault.secret-emergency-revoke',
+      'workspace.restore-confirm',
       'vault.withdrawal-preview',
       'vault.grant-create',
       'vault.grant-narrow',

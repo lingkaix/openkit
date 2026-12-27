@@ -1,4 +1,4 @@
-import { RequestIdSchema, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import {
   WorkspaceBackupIdSchema,
   WorkspaceMoveTargetSchema,
@@ -9,7 +9,6 @@ import {
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
 
-const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const localBackup = { workspaceId: WorkspaceIdSchema, backupId: WorkspaceBackupIdSchema };
 const ownedRecovery = {
   workspaceId: WorkspaceIdSchema,
@@ -36,7 +35,7 @@ const administration = {
 
 /**
  * Closed online snapshot contracts. Capture, verify, download, restore, remove and the recovery of a stopped
- * restore are composed. The MOVE verbs stay uncomposed until their complete implementation.
+ * restore are composed.
  * Server admission supplies current administrator authority; the lifecycle owner performs try-freeze.
  */
 export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
@@ -112,36 +111,6 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
         ),
     }),
   },
-  'workspace.move-out': {
-    stability: 'release-coupled',
-    ...administration,
-    binding: 'json',
-    mutating: true,
-    description: 'Seal one prepared operational backup and its exact moved-out Workspace revision.',
-    inputSchema: z.strictObject({ ...localBackup, expectedRevision: count.min(1) }),
-    outputSchema: WorkspaceSnapshotReportSchema,
-  },
-  'workspace.move-in': {
-    stability: 'release-coupled',
-    ...administration,
-    binding: 'streaming',
-    mutating: true,
-    binaryRequestBody: {
-      mediaType: 'application/octet-stream',
-      description:
-        'The complete sealed operational Workspace backup bundle, verified before target freeze; not an analytical archive.',
-    },
-    description: 'Verify and admit one streamed MOVE bundle with an injective account map.',
-    inputSchema: z.strictObject({
-      workspaceId: WorkspaceIdSchema,
-      requestId: RequestIdSchema,
-      targetOwnerId: UserIdSchema.optional(),
-      memberMappings: z.array(
-        z.strictObject({ sourceAccountId: UserIdSchema, targetAccountId: UserIdSchema })
-      ),
-    }),
-    outputSchema: WorkspaceSnapshotReportSchema,
-  },
   'workspace.recovery-inspect': {
     stability: 'release-coupled',
     ...administration,
@@ -175,21 +144,6 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
       'Abandon a stopped restore, so that the Workspace is Archived again as it was before the restore.',
     inputSchema: z.strictObject(ownedRecovery),
     outputSchema: WorkspaceRecoveryReportSchema,
-  },
-  'workspace.move-reactivate': {
-    stability: 'release-coupled',
-    ...administration,
-    binding: 'json',
-    mutating: true,
-    description:
-      'Reactivate the exact moved-out revision after explicit target-fencing and copy-retirement acknowledgement.',
-    inputSchema: z.strictObject({
-      ...localBackup,
-      expectedRevision: count.min(1),
-      acknowledgeTargetFenced: z.boolean(),
-      acknowledgeCopiesRetired: z.boolean(),
-    }),
-    outputSchema: WorkspaceSnapshotReportSchema,
   },
 } as const satisfies Record<string, OperationDefinition>;
 

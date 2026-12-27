@@ -549,7 +549,8 @@ export const VAULT_OPERATION_DEFINITIONS = {
   },
   'vault.reference-rebind': {
     stability: 'release-coupled',
-    description: 'Rebind one imported workspace vault reference.',
+    description:
+      'Create a new Vault item from an unbound Workspace reference. The original stays unbound.',
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,

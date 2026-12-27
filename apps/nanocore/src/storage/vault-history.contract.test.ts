@@ -64,12 +64,15 @@ it('preserves who created an item and who first withdrew it and its grant', asyn
     expect((await getVaultGrantOffMain(dataRoot, owner, grantId))?.status).toBe('revoked');
     // An older copy can say unbound even when the ending survived.
     workspace.exec("UPDATE vault_references SET status='unbound'");
+    const fresh = allocateEntityId('vault');
     await expect(
       rebindWorkspaceVaultReferenceOffMain(dataRoot, {
-        referenceId,
+        actor,
+        sourceReferenceId: referenceId,
+        referenceId: fresh,
         workspaceId,
         currentVersion: 1,
-        sealed: fixtureMaterial(owner, referenceId, 1),
+        sealed: fixtureMaterial(owner, fresh, 1),
       })
     ).rejects.toThrow();
     // A revoked row from before the upgrade has no evidence of who ended it.

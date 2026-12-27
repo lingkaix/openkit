@@ -120,6 +120,7 @@ const UNBOUND_SAME_KIND = {
 
 const REBOUND_REFERENCE = {
   ...UNBOUND_REFERENCE,
+  referenceId: 'vault_00000000-0000-7527-84d6-f93e78bfd619',
   currentVersion: 1,
   status: 'active' as const,
 };
@@ -146,13 +147,18 @@ const EMPTY_VAULT_B = VaultAdminListWorkspaceReferencesResponseSchema.parse({
 
 const REBOUND_LIST = VaultAdminListWorkspaceReferencesResponseSchema.parse({
   workspaceId: WORKSPACE.id,
-  items: [REBOUND_REFERENCE],
+  items: [UNBOUND_REFERENCE, REBOUND_REFERENCE],
+});
+
+const ALREADY_ACTIVE_LIST = VaultAdminListWorkspaceReferencesResponseSchema.parse({
+  workspaceId: WORKSPACE.id,
+  items: [{ ...REBOUND_REFERENCE, referenceId: UNBOUND_REFERENCE.referenceId }],
 });
 
 const REBIND_MUTATION = VaultAdminRebindWorkspaceReferenceResponseSchema.parse({
   currentVersion: 1,
   ownerScope: 'workspace',
-  referenceId: UNBOUND_REFERENCE.referenceId,
+  referenceId: REBOUND_REFERENCE.referenceId,
   secretKind: 'repository-credential',
   status: 'active',
   workspaceId: WORKSPACE.id,
@@ -628,7 +634,20 @@ describe('Portability', () => {
 
     reboundVault.resolve(REBOUND_LIST);
     expect(await screen.findByText('Active', { exact: true })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /rebind/i })).toBeNull();
+    expect(REBIND_MUTATION.referenceId).not.toBe(UNBOUND_REFERENCE.referenceId);
+    const created = screen.getByText(REBIND_MUTATION.referenceId, { exact: true });
+    expect(created.parentElement).toHaveTextContent('New item created');
+    expect(created.parentElement?.parentElement).toHaveTextContent('Active');
+    expect(
+      screen.queryByRole('button', {
+        name: `Rebind ${REBOUND_REFERENCE.secretKind} ${REBOUND_REFERENCE.referenceId}`,
+      })
+    ).toBeNull();
+    expect(
+      screen.getByText(UNBOUND_REFERENCE.referenceId, { exact: true }).parentElement?.parentElement
+    ).toHaveTextContent('Unbound');
+    expect(rebindControl()).toBeEnabled();
+    expect(vaultMaterialInput()).toHaveValue('');
     expect(listWorkspaceVaultReferences.mock.calls).toEqual([
       [{ workspaceId: WORKSPACE.id }],
       [{ workspaceId: WORKSPACE.id }],
@@ -770,7 +789,7 @@ describe('Portability', () => {
     const listWorkspaceVaultReferences = vi
       .fn()
       .mockResolvedValueOnce(VAULT_LIST)
-      .mockResolvedValue(REBOUND_LIST);
+      .mockResolvedValue(ALREADY_ACTIVE_LIST);
     const rebindWorkspaceVaultReference = vi
       .fn()
       .mockRejectedValue(privateFailure(409, 'vault_reference_not_unbound'));
@@ -1490,8 +1509,8 @@ describe('Portability', () => {
     const dialog = await screen.findByRole('dialog', { name: /confirm/i });
     expect(dialog).toHaveTextContent(UNBOUND_REFERENCE.secretKind);
     expect(dialog).toHaveTextContent(UNBOUND_REFERENCE.referenceId);
-    expect(dialog).toHaveTextContent(/becomes active/i);
-    expect(dialog).toHaveTextContent(/cannot be rebound again/i);
+    expect(dialog).toHaveTextContent(/create a new item/i);
+    expect(dialog).toHaveTextContent(/inherits no grants/i);
     assertNoLeakedInternals(queryClient, 'cache');
     await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -1514,8 +1533,8 @@ describe('Portability', () => {
     await user.type(vaultMaterialInput(), ASCII_VAULT_MATERIAL);
     await user.click(rebindControl());
     const confirmDialog = await screen.findByRole('dialog', { name: /confirm/i });
-    expect(confirmDialog).toHaveTextContent(/becomes active/i);
-    expect(confirmDialog).toHaveTextContent(/cannot be rebound again/i);
+    expect(confirmDialog).toHaveTextContent(/create a new item/i);
+    expect(confirmDialog).toHaveTextContent(/inherits no grants/i);
     await user.click(within(confirmDialog).getByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
       expect(client.operations['vault.reference-rebind']).toHaveBeenCalledTimes(1)

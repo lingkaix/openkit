@@ -144,7 +144,7 @@ export function useExportWorkspace() {
 }
 
 /**
- * Rebinds one unbound vault reference, then rereads the shared Settings Vault owner.
+ * Creates an item from an unbound reference. The refreshed list retains the original.
  *
  * Vault material is held in an ephemeral ref scoped to one workspace and reference and is never copied into TanStack mutation variables or cache.
  *
@@ -181,7 +181,7 @@ export function useRebindWorkspaceVaultReference() {
   return {
     ...mutation,
     /**
-     * Encodes material into the scoped hold, then rebinds one reference.
+     * Encodes material into the scoped hold, then submits the source reference.
      *
      * @param workspaceId Selected Workspace that owns the reference.
      * @param referenceId Public reference identity.

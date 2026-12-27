@@ -33,6 +33,7 @@ import {
   copyRoot,
   disposeCores,
   ok,
+  openSession,
   runRestoreCommand,
   startCore,
 } from '../test-support/core-process.js';
@@ -2132,7 +2133,9 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         '--backup-root',
         backupCopy,
         '--data-root',
-        restoredRoot
+        restoredRoot,
+        '--replaces',
+        core.dataRoot
       );
       expect(restoreRes.code, restoreRes.output).toBe(0);
 
@@ -2153,14 +2156,22 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         identified: true,
       });
       await restoredHost.connect();
+      const restoredOwner = await openSession(restoredCore, 'owner');
+      const restoredAdministrator = await openSession(restoredCore, 'administrator');
+      const restoredSeed = {
+        ...seed,
+        team: { ...seed.team, owner: restoredOwner, administrator: restoredAdministrator },
+      };
 
       // ZERO manual begin-stop calls — restored Core settles the Draining Sandbox automatically!
-      await expect.poll(() => countOpenSandboxes(restoredCore, seed), PATIENCE).toBe(0);
+      await expect.poll(() => countOpenSandboxes(restoredCore, restoredSeed), PATIENCE).toBe(0);
 
       // Fresh work completes cleanly on the restored deployment!
-      const fresh = await startTask(restoredCore, workspaceId, owner);
-      expect((await endOfTask(restoredCore, restoredHost, fresh, owner)).status).toBe('completed');
-      await expect.poll(() => countOpenSandboxes(restoredCore, seed), PATIENCE).toBe(0);
+      const fresh = await startTask(restoredCore, workspaceId, restoredOwner);
+      expect((await endOfTask(restoredCore, restoredHost, fresh, restoredOwner)).status).toBe(
+        'completed'
+      );
+      await expect.poll(() => countOpenSandboxes(restoredCore, restoredSeed), PATIENCE).toBe(0);
       expect(restoredHost.failure).toBeUndefined();
 
       await restoredHost.disconnect();

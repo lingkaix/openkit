@@ -16,7 +16,8 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
-import { storedBytes } from '../test-support/vault-values.js';
+import { installWorkspaceMoveCopy, storedBytes } from '../test-support/vault-values.js';
+import { workspaceBackupDir } from '../workspace/workspace-backup-bundle.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { oldSecret } from './test-support/legacy-vault.js';
 
@@ -108,8 +109,8 @@ it('an interrupted replacement changes nothing, and files ahead of Core close on
   ok(await grant(other));
 });
 
-// A-VLT-7. Only a reference that was live when copied may take a new value.
-it('keeps both earlier and recorded withdrawals through backup and restore and permits only the live item to be rebound', async () => {
+// A-VLT-7. A restore keeps the state of each item.
+it('keeps both earlier and recorded withdrawals and the live item through backup and restore', async () => {
   const { workspaceId, administrator } = team;
   const copy = await startCore({
     dataRoot: await copyRoot(team.dataRoot),
@@ -141,8 +142,12 @@ it('keeps both earlier and recorded withdrawals through backup and restore and p
       body: { code: 'vault_reference_not_unbound' },
     });
   }
-  expect(status(live)).toBe('unbound');
-  expect(ok(await rebind(live)).status).toBe('active');
+  expect(status(live)).toBe('active');
+  expect(await rebind(live)).toMatchObject({
+    status: 409,
+    body: { code: 'vault_reference_not_unbound' },
+  });
+  ok(await call('vault.grant-create', { referenceId: live, injectionPath: 'runtime-env' }));
 }, 120_000);
 
 // A-VLT-7. The actor admitted to delete a profile also ends its key.
@@ -297,7 +302,28 @@ function holdWorkspaceValues(dataRoot: string, workspaceId: string, generation: 
 }
 
 // A-VLT-2 and A-VLT-7. A live reader keeps the previous snapshot through a withdrawal.
-// Acceptance #16 & #17: withdrawing an unbound secret after Workspace restore, and locked-Vault erasure.
+it('withdraws a Workspace item that has no value after a move', async () => {
+  const dataRoot = await copyRoot(team.dataRoot);
+  const { workspaceId, administrator } = team;
+  installWorkspaceMoveCopy(dataRoot, workspaceId);
+  const copy = await startCore({ dataRoot, mode: 'server', identified: true });
+  const { items } = ok(
+    await copy.call('vault.reference-list', { workspaceId }, administrator.session)
+  );
+  expect(items).toContainEqual(
+    expect.objectContaining({ referenceId: secrets.other, status: 'unbound' })
+  );
+  expect(
+    ok(
+      await copy.call(
+        'vault.secret-revoke',
+        { workspaceId, referenceId: secrets.other },
+        administrator.session
+      )
+    )
+  ).toMatchObject({ status: 'revoked', storedValueErased: true });
+}, 120_000);
+
 it('withdraws restored and locked values and waits for a reader before confirming erasure', async () => {
   const dataRoot = await copyRoot(team.dataRoot);
   let core = await startCore({ dataRoot, mode: 'server', identified: true });
@@ -307,7 +333,7 @@ it('withdraws restored and locked values and waits for a reader before confirmin
   );
   const workspaceId = (createdWs.workspaceId ?? createdWs.id) as string;
 
-  // A Workspace backup omits encrypted values, including the bytes in free pages.
+  // A backup keeps the encrypted value. The export leaves it out.
   const restoreSecret = ok(
     await core.call(
       'vault.secret-create',
@@ -328,8 +354,9 @@ it('withdraws restored and locked values and waits for a reader before confirmin
   const { exportId } = ok(
     await core.call('workspace.export', { workspaceId }, administrator.session)
   );
-  for (const copyId of [backupId, exportId]) {
-    const copy = await storedBytes(core, copyId);
+  expect((await storedBytes(core, backupId)).includes(original)).toBe(true);
+  {
+    const copy = await storedBytes(core, exportId);
     expect(copy.includes(restoreSecret.referenceId)).toBe(true);
     expect(copy.includes(original)).toBe(false);
     expect(copy.includes(original.toString('base64'))).toBe(false);
@@ -347,19 +374,27 @@ it('withdraws restored and locked values and waits for a reader before confirmin
   ).items as { referenceId: string; status: string }[];
   expect(
     refsAfterRestore.find((item) => item.referenceId === restoreSecret.referenceId)?.status
-  ).toBe('unbound');
-  const revokedUnbound = ok(
+  ).toBe('active');
+  const revokedRestored = ok(
     await core.call(
       'vault.secret-revoke',
       { workspaceId, referenceId: restoreSecret.referenceId },
       owner.session
     )
   );
-  expect(revokedUnbound).toMatchObject({
+  expect(revokedRestored).toMatchObject({
     status: 'revoked',
     storedValueErased: true,
   });
-  expect((await storedBytes(core)).includes(original)).toBe(false);
+  expect(revokedRestored.backupInventoryComplete).toBe(true);
+  expect(revokedRestored.backups).toContainEqual(
+    expect.objectContaining({ backupId, kind: 'backup' })
+  );
+  const retained = revokedRestored.backups.map(({ backupId: id }: { backupId: string }) =>
+    workspaceBackupDir(dataRoot, workspaceId, id)
+  );
+  expect((await storedBytes(core, undefined, retained)).includes(original)).toBe(false);
+  expect((await storedBytes(core, backupId)).includes(original)).toBe(true);
 
   // A locked Vault can remove an encrypted value without opening it.
   const lockedSecret = ok(

@@ -5,9 +5,11 @@ import { allocateEntityId, RequestIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   type WorkspaceRestoreKnowledgeSchemaChange,
+  type WorkspaceRestoreVault,
   type WorkspaceSnapshotReport,
   WorkspaceSnapshotReportSchema,
 } from '@openkit/protocol/retained';
+import type { Actor } from '../auth/identity.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { FileAdmissionError, type FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
@@ -122,6 +124,22 @@ export function mapBackupWorkerError(error: unknown): never {
   throwWorkspaceError(error);
 }
 
+export async function confirmWorkspaceRestore(
+  dataRoot: string,
+  actor: Actor,
+  input: { workspaceId: string; restoreId: string }
+) {
+  const reply = await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.restoreConfirm,
+    {
+      ...input,
+      actor,
+    }
+  );
+  return reply.value;
+}
+
 export function buildSnapshotReport(input: {
   readonly command: WorkspaceSnapshotReport['command'];
   readonly disposition: WorkspaceSnapshotReport['disposition'];
@@ -129,6 +147,7 @@ export function buildSnapshotReport(input: {
   readonly manifestDigest: string;
   readonly currentRevision?: number | undefined;
   readonly interruptedTurnIds?: readonly string[] | undefined;
+  readonly vault?: WorkspaceRestoreVault | undefined;
   readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
 }): WorkspaceSnapshotReport {
   const totalBytes = input.manifest.inventory.reduce((sum, entry) => sum + entry.bytes, 0);
@@ -192,6 +211,7 @@ export function buildSnapshotReport(input: {
       source: { kind: 'live-workspace' },
       interruptedTurnIds: [...(input.interruptedTurnIds ?? [])],
       unknownEffectTurnIds: [],
+      ...(input.vault ? { vault: input.vault } : {}),
       ...(input.knowledgeSchemaChange !== undefined
         ? { knowledgeSchemaChange: input.knowledgeSchemaChange }
         : {}),
@@ -741,6 +761,7 @@ export async function restoreWorkspaceBackupOffMain(
             manifestDigest: verified.manifestDigest,
             currentRevision: existingReceipt.record.registryRevision,
             interruptedTurnIds: existingReceipt.interruptedTurnIds,
+            vault: existingReceipt.vault,
             knowledgeSchemaChange: existingReceipt.knowledgeSchemaChange,
           });
         }
@@ -805,6 +826,7 @@ export async function restoreWorkspaceBackupOffMain(
             readonly committedW7Rev: number;
             readonly currentRevision: number;
             readonly interruptedTurnIds: readonly string[];
+            readonly vault?: WorkspaceRestoreVault | undefined;
             readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
           };
           try {
@@ -887,6 +909,7 @@ export async function restoreWorkspaceBackupOffMain(
                     w7Revision ?? inspection.w7?.toRevision ?? inspection.w1.toRevision - 1,
                   currentRevision: inspection.record?.registryRevision ?? inspection.w1.toRevision,
                   interruptedTurnIds: inspection.w1.interruptedTurnIds,
+                  vault: inspection.w1.vault,
                   knowledgeSchemaChange: inspection.w1.knowledgeSchemaChange,
                 };
               } else {
@@ -927,6 +950,7 @@ export async function restoreWorkspaceBackupOffMain(
             manifestDigest: verified.manifestDigest,
             currentRevision: committedW1.currentRevision,
             interruptedTurnIds: committedW1.interruptedTurnIds,
+            vault: committedW1.vault,
             knowledgeSchemaChange: committedW1.knowledgeSchemaChange,
           });
         },

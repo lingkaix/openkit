@@ -39,13 +39,23 @@ import {
   type WorkspaceRegistryStatus,
   type WorkspaceRestoreKnowledgeSchemaChange,
   WorkspaceRestoreKnowledgeSchemaChangeSchema,
+  type WorkspaceRestoreVault,
+  WorkspaceRestoreVaultSchema,
   WorkspaceSnapshotSelectionSchema,
 } from '@openkit/protocol/retained';
 import { readCanonicalTextFile, writeCanonicalFileAtomic } from '@openkit/storage';
 import { z } from 'zod';
 import { appendAuditEvent, auditEventFromRow, prepareAuditEvent } from '../audit-events.js';
+import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
-import { resolveSessionDeploymentAdminTokenIdInTx } from '../auth/identity-tx.js';
+import {
+  currentAccessTokenActorInTx,
+  isCredentialUsableInTx,
+  isCurrentDeploymentAdministratorInTx,
+  permitsNativeEntryInTx,
+  presentControlFacts,
+  resolveSessionDeploymentAdminTokenIdInTx,
+} from '../auth/identity-tx.js';
 import {
   projectWorkspaceInvitationRow,
   projectWorkspaceMemberRow,
@@ -142,12 +152,14 @@ import {
   type StorageCaller,
   type UserStorageCaller,
 } from '../storage/storage-caller.js';
+import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 import {
   coreTarget,
   nanohostTarget,
   workspaceTargetOperations,
 } from '../storage/workspace-target.js';
 import { sealWorkspaceVaultInTx } from '../vault/vault-derived-native.js';
+import { workspaceVaultRestoreId } from '../vault/vault-restore-merge.js';
 import {
   DATABASE_CHECK,
   ServerWorkspaceBackupPurposeSchema,
@@ -1445,6 +1457,13 @@ const workspaceRestoreCommand = ({
   ...(acceptDamagedState ? { acceptDamagedState } : {}),
 });
 
+const RestoreConfirmationSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  restoreId: z.string().regex(/^[0-9a-f]{64}(?![\s\S])/),
+  actor: ControlCoreSharingActorSchema,
+});
+type RestoreConfirmation = z.infer<typeof RestoreConfirmationSchema>;
+
 const WorkspaceRestoreReceiptReadSchema = z.strictObject({
   ...WORKSPACE_RESTORE_COMMAND,
   requestId: RequestIdSchema,
@@ -1538,6 +1557,7 @@ const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   /** The request that finishes a stopped restore, and who had asked for that restore. */
   finish: z.strictObject({ requestId: RequestIdSchema, requestedBy: UserIdSchema }).optional(),
   interruptedTurnIds: z.array(z.string().min(1)).default([]),
+  vault: WorkspaceRestoreVaultSchema.optional(),
   knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
 });
 
@@ -6467,6 +6487,96 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     },
   },
 
+  restoreConfirm: {
+    kind: 'write',
+    op: 'workspace.restore-confirm',
+    families: ['core'],
+    validateInput: (payload: unknown) => RestoreConfirmationSchema.parse(payload),
+    bindSubject: () => 'core',
+    authorize: (ctx, input: RestoreConfirmation) => {
+      const actor = presentControlFacts(input.actor);
+      const row = readRegistryRow(ctx.tx, input.workspaceId);
+      if (
+        !row ||
+        row.lifecycle_state === 'deleted' ||
+        !isCanonicalUserActiveInTx(ctx.tx, actor.userId) ||
+        (actor.kind === 'local' &&
+          !ctx.tx.get("SELECT 1 FROM users WHERE id=? AND kind='local'", actor.userId)) ||
+        (actor.kind === 'session' && !actor.sessionId) ||
+        !isCredentialUsableInTx(ctx.tx, actor) ||
+        !permitsNativeEntryInTx(ctx.tx, actor, 'workspace.restore-confirm') ||
+        !(
+          (actor.kind !== 'token' && row.owner_user_id === actor.userId) ||
+          isCurrentDeploymentAdministratorInTx(ctx.tx, actor)
+        )
+      ) {
+        return { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
+      }
+      return { allowed: true as const, grant: null };
+    },
+    receipt: { mode: 'none' },
+    answer: {
+      requested: (_ctx, input: RestoreConfirmation) => `${input.workspaceId}:${input.restoreId}`,
+      key: (result: { workspaceId: string; restoreId: string }) =>
+        `${result.workspaceId}:${result.restoreId}`,
+    },
+    validateOutput: (value: unknown) =>
+      z
+        .strictObject({
+          workspaceId: WorkspaceIdSchema,
+          restoreId: z.string(),
+          confirmedAt: z.iso.datetime(),
+        })
+        .parse(value),
+    handler: (ctx, { actor: entry, workspaceId, restoreId }: RestoreConfirmation) => {
+      const row = ctx.tx.get<{
+        confirmed_at: string | null;
+        confirmed_by_json: string | null;
+        unreadable_owners_json: string;
+      }>(
+        `SELECT confirmed_at,confirmed_by_json,unreadable_owners_json FROM vault_restores
+          WHERE restore_id=? AND kind='workspace' AND workspace_id=?`,
+        restoreId,
+        workspaceId
+      );
+      if (
+        !row ||
+        !z.array(z.string()).parse(JSON.parse(row.unreadable_owners_json)).includes(workspaceId)
+      )
+        throw refusal('conflict', 'workspace-restore-confirm', 'execute');
+      if ((row.confirmed_at === null) !== (row.confirmed_by_json === null))
+        throw refusal('recovery_required', 'workspace-restore-confirm', 'execute');
+      if (row.confirmed_at !== null)
+        return { workspaceId, restoreId, confirmedAt: row.confirmed_at };
+      const actor = presentControlFacts(entry);
+      const principal =
+        actor.kind === 'token'
+          ? currentAccessTokenActorInTx(ctx.tx, actor)
+          : { kind: 'user' as const, id: actor.userId };
+      ctx.tx.run(
+        `UPDATE vault_restores SET confirmed_by_json=?,confirmed_at=? WHERE restore_id=?`,
+        JSON.stringify({ principal, credentialKind: actor.kind }),
+        ctx.now,
+        restoreId
+      );
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId,
+          actor: principal,
+          authentication: auditAuthenticationFromActor(actor),
+          category: 'command',
+          action: 'workspace.restore-confirm',
+          resource: `restore:${restoreId}`,
+          severity: 'info',
+          outcome: 'succeeded',
+          summary: 'Confirmed the credentials after a Workspace restore.',
+        })
+      );
+      return { workspaceId, restoreId, confirmedAt: ctx.now };
+    },
+  },
+
   restoreReceiptRead: {
     kind: 'read',
     op: 'workspace.lifecycle.restore-receipt-read',
@@ -6509,6 +6619,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             status: z.literal('match'),
             record: CoreWorkspaceRegistryRecordSchema,
             interruptedTurnIds: z.array(z.string().min(1)),
+            vault: WorkspaceRestoreVaultSchema.optional(),
             knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
           }),
         ])
@@ -6526,6 +6637,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           readonly status: 'match';
           readonly record: CoreWorkspaceRegistryRecord;
           readonly interruptedTurnIds: readonly string[];
+          readonly vault?: WorkspaceRestoreVault | undefined;
           readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
         } => {
       const requestKey = storageIdempotencyKey('workspace.restore', input.query.requestId, {
@@ -6589,6 +6701,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             readonly sourceBackupId?: unknown;
             readonly backupId?: unknown;
             readonly interruptedTurnIds?: unknown;
+            readonly vault?: unknown;
             readonly knowledgeSchemaChange?: unknown;
           };
           const recordedBackup =
@@ -6625,6 +6738,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             status: 'match',
             record: projectRegistryRow(row),
             interruptedTurnIds,
+            ...(parsedIntent.vault !== undefined
+              ? { vault: WorkspaceRestoreVaultSchema.parse(parsedIntent.vault) }
+              : {}),
             ...(knowledgeSchemaChange !== undefined ? { knowledgeSchemaChange } : {}),
           };
         }
@@ -6773,6 +6889,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
               toRevision: z.number().int().positive(),
               preservationManifestDigest: SealedBackupDigestSchema.nullable(),
               interruptedTurnIds: z.array(z.string().min(1)),
+              vault: WorkspaceRestoreVaultSchema.optional(),
               knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
             })
             .nullable(),
@@ -6976,6 +7093,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
                   )
                     ? [...w1Intent.interruptedTurnIds]
                     : [],
+                ...(w1Intent.vault !== undefined
+                  ? { vault: WorkspaceRestoreVaultSchema.parse(w1Intent.vault) }
+                  : {}),
                 ...(w1Intent.knowledgeSchemaChange !== undefined
                   ? (() => {
                       const parsedSchemaChange =
@@ -7766,6 +7886,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
 
       // Fast metadata-only seal and identity proof on the shared writer (full verification ran on the file worker).
       const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
+      let needsConfirmation: boolean;
+      let backupStartedAt: string;
       let keptAsFound: boolean;
       try {
         const { manifest } = verifyServerWorkspaceBackupSealSync({
@@ -7783,6 +7905,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           mayBeAsFound: true,
         });
         keptAsFound = manifest.asFound !== undefined;
+        const failed = manifest.asFound?.failedChecks ?? [];
+        needsConfirmation = failed.includes(DATABASE_CHECK) || failed.includes('Vault history');
       } catch (error) {
         logRedactedErrorCause('workspace-restore-preservation-unverified', error);
         throw new StorageOperationRefusalError(
@@ -7805,7 +7929,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         activate.generation
       );
       try {
-        verifyServerWorkspaceBackupSealSync({
+        const source = verifyServerWorkspaceBackupSealSync({
           bundleDir: resolveDataRootPath(
             dataRoot,
             'server',
@@ -7820,6 +7944,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           expectedPurposes: ['backup', 'preservation'],
           expectedManifestDigest: activate.sourceManifestDigest,
         });
+        backupStartedAt = source.manifest.createdAt;
         const proof = activate.placementProof;
         const liveStat = lstatSync(workspaceRoot, { bigint: true, throwIfNoEntry: false });
         const dbStat = lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
@@ -7889,6 +8014,25 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if ((restoredKind === 'personal') !== reservedPersonal) {
         throw refusal('conflict', 'workspace-restore-kind-mismatch', 'execute');
       }
+      const confirmation = activate.vault?.confirmation;
+      if (needsConfirmation !== Boolean(confirmation))
+        throw refusal('recovery_required', 'workspace-vault-report', 'execute');
+      if (confirmation) {
+        const id = workspaceVaultRestoreId(activate.workspaceId, actorUserId, activate.requestId);
+        if (confirmation.restoreId !== id || confirmation.backupStartedAt !== backupStartedAt)
+          throw refusal('recovery_required', 'workspace-vault-report', 'execute');
+        ctx.tx.run(
+          `INSERT INTO vault_restores
+          (restore_id,kind,workspace_id,backup_id,backup_started_at,restored_at,unreadable_owners_json)
+          VALUES (?,'workspace',?,?,?,?,?)`,
+          id,
+          activate.workspaceId,
+          activate.backupId,
+          backupStartedAt,
+          ctx.now,
+          JSON.stringify([activate.workspaceId])
+        );
+      }
       const restoreInputHash = sha256CanonicalJson(workspaceRestoreCommand(activate));
       runLifecycleTransition(ctx.tx, {
         object: 'Workspace',
@@ -7942,6 +8086,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           placedLiveIno: activate.placementProof.liveIno,
           placedDbIno: activate.placementProof.dbIno,
           interruptedTurnIds: [...activate.interruptedTurnIds],
+          ...(activate.vault ? { vault: activate.vault } : {}),
           ...(activate.knowledgeSchemaChange !== undefined
             ? { knowledgeSchemaChange: activate.knowledgeSchemaChange }
             : {}),

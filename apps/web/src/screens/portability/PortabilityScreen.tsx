@@ -174,8 +174,7 @@ function ProjectVault({
     vaultRebind.submit(workspaceId, referenceId, material);
   }
 
-  const unboundHint =
-    'Credential references that need a new secret (for example after a Workspace MOVE) will appear here.';
+  const unboundHint = 'Unbound references that you can use to create a new item will appear here.';
 
   return (
     <section className="flex flex-col gap-3" aria-label="Vault references">
@@ -196,6 +195,11 @@ function ProjectVault({
             <div className="min-w-0 flex-1">
               <p className="text-sm text-fg">{reference.secretKind}</p>
               <p className="text-xs text-fg-muted">{reference.referenceId}</p>
+              {vaultRebind.data?.referenceId === reference.referenceId ? (
+                <p role="status" className="text-xs text-fg-muted">
+                  New item created
+                </p>
+              ) : null}
             </div>
             <StatusLight tone={reference.status === 'active' ? 'positive' : 'notice'}>
               {portabilityVaultStatusLabel(reference.status)}
@@ -214,7 +218,8 @@ function ProjectVault({
               >
                 <Dialog title={`Confirm rebind ${reference.secretKind}`}>
                   <p>
-                    Reference {reference.referenceId} becomes active and cannot be rebound again.
+                    Create a new item from {reference.referenceId}. The original stays unbound. The
+                    new item inherits no grants.
                   </p>
                   <DialogFooter>
                     <Button slot="close" variant="secondary" onPress={() => setVaultMaterial('')}>
@@ -253,7 +258,7 @@ function PortabilityHeader({ stale = false }: { stale?: boolean }) {
     <PageHeader
       eyebrow="Administration"
       title="Portability"
-      subtitle="Export a Workspace under administrator authority, download the portable archive, and rebind credential references that need a new secret."
+      subtitle="Export a Workspace under administrator authority, download the portable archive, and create new Vault items from unbound references."
       actions={stale ? <StatusLight tone="notice">Status may be stale</StatusLight> : null}
     />
   );

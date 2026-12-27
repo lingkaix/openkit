@@ -66,6 +66,7 @@ export interface StoredWorkspaceBackup {
   readonly manifestDigest: string;
   /** How many files of finished Workers were lost when the backup was made. */
   readonly lostWorkerFiles: number;
+  readonly asFound?: true;
 }
 
 /** Lists the backups of a Workspace, the newest first, and names what is no readable backup. */
@@ -92,6 +93,7 @@ export function listWorkspaceBackups({
       const lostWorkerFiles = lostWorkerFilesOf(manifest).length;
       backups.push({
         ...{ backupId, purpose, createdAt, capturedRevision, request, manifestDigest },
+        ...(manifest.asFound ? { asFound: true as const } : {}),
         lostWorkerFiles,
       });
     } catch {

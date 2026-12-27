@@ -367,6 +367,8 @@ export {
   WorkspaceRelativePathSchema,
   type WorkspaceRestoreKnowledgeSchemaChange,
   WorkspaceRestoreKnowledgeSchemaChangeSchema,
+  type WorkspaceRestoreVault,
+  WorkspaceRestoreVaultSchema,
   type WorkspaceSnapshotReport,
   WorkspaceSnapshotReportSchema,
   WorkspaceSnapshotSelectionSchema,

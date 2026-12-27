@@ -2,6 +2,7 @@ import type { WorkspaceRecoveryReport, WorkspaceSnapshotSelection } from '@openk
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type {
   WorkspaceRestoreKnowledgeSchemaChange,
+  WorkspaceRestoreVault,
   WorkspaceRetirementResponseSchema,
 } from '@openkit/protocol/retained';
 import type { z } from 'zod';
@@ -350,9 +351,10 @@ export async function finishWorkspaceRecovery(
               budget.signal()
             );
             let interruptedTurnIds: readonly string[];
+            let vault: WorkspaceRestoreVault | undefined;
             let knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChange | undefined;
             try {
-              ({ interruptedTurnIds, knowledgeSchemaChange } = await placeRestore(dataRoot, {
+              ({ interruptedTurnIds, vault, knowledgeSchemaChange } = await placeRestore(dataRoot, {
                 ...known,
                 caller,
                 finish: { requestId, requestedBy: known.requestedBy },
@@ -367,6 +369,7 @@ export async function finishWorkspaceRecovery(
               restore = await readRestore(dataRoot, again);
               if (!restore.w1) throw error;
               interruptedTurnIds = restore.w1.interruptedTurnIds;
+              vault = restore.w1.vault;
               knowledgeSchemaChange = restore.w1.knowledgeSchemaChange;
             }
             const { capture } = buildSnapshotReport({
@@ -374,6 +377,7 @@ export async function finishWorkspaceRecovery(
               disposition: 'restored',
               ...known.verified,
               interruptedTurnIds,
+              vault,
               knowledgeSchemaChange,
             });
             made = { capture };

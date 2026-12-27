@@ -13,6 +13,7 @@ import {
   type ReplacedDataRootInfo,
   restoreDataRootBackup,
 } from './data-root-restore.js';
+import type { RestoreReconciliationReport } from './data-root-restore-endings.js';
 
 /** Parsed arguments for the stopped-server data-root restore CLI. */
 export interface DataRootRestoreCliArgs {
@@ -22,6 +23,10 @@ export interface DataRootRestoreCliArgs {
   dataRoot: string;
   /** Optional same-filesystem staging root. */
   stagingRoot?: string;
+  /** Explicit replaced Data Root path or `'none'` when the target does not identify the same deployment. */
+  replaces?: string;
+  /** Unreadable owner identifiers explicitly accepted for backup access by the operator. */
+  allowBackupAccessFor?: string[];
 }
 
 /** Operator-safe restore summary printed by the CLI. */
@@ -38,10 +43,14 @@ export interface DataRootRestoreCliSummary {
   checkedFiles: string[];
   /** Plain-language notice explaining that forgets and masks made after this backup were lost. */
   notice: string;
+  /** Operator notices produced by access-ending reconciliation (including temporary credentials warning). */
+  notices: readonly string[];
   /** True after the target data root replacement completed. */
   restored: true;
   /** Kept copy of the replaced Data Root when one existed; null when restoring onto an empty target. */
   replacedDataRoot: ReplacedDataRootInfo | null;
+  /** Access-ending reconciliation counts, Audit event ID, and operator statement status. */
+  reconciliation: RestoreReconciliationReport;
 }
 
 /** Parses stopped-server data-root restore CLI arguments. */
@@ -50,8 +59,18 @@ export function parseDataRootRestoreArgs(argv: readonly string[]): DataRootResto
   const backupRoot = requireOneFlag(flags, '--backup-root');
   const dataRoot = requireOneFlag(flags, '--data-root');
   const stagingRoot = optionalOneFlag(flags, '--staging-root');
+  const replaces = optionalOneFlag(flags, '--replaces');
+  const allowBackupAccessFor = parseAllowBackupAccessFor(
+    flags.get('--allow-backup-access-for') ?? []
+  );
 
-  return { backupRoot, dataRoot, ...(stagingRoot ? { stagingRoot } : {}) };
+  return {
+    backupRoot,
+    dataRoot,
+    ...(stagingRoot ? { stagingRoot } : {}),
+    ...(replaces ? { replaces } : {}),
+    ...(allowBackupAccessFor.length > 0 ? { allowBackupAccessFor } : {}),
+  };
 }
 
 /** Runs the stopped-server data-root restore CLI (`openkit-restore`). */
@@ -90,8 +109,10 @@ export async function runDataRootRestoreCli(
       consistency: restored.manifest.consistency,
       checkedFiles: restored.checkedFiles,
       notice: `Restored backup from ${backupCreatedAt}. Every forget and mask made after this backup was lost and must be made again.`,
+      notices: restored.reconciliation.notices,
       restored: true,
       replacedDataRoot: restored.replacedDataRoot,
+      reconciliation: restored.reconciliation,
     };
 
     write(`${JSON.stringify(summary, null, 2)}\n`);
@@ -99,6 +120,20 @@ export async function runDataRootRestoreCli(
   } finally {
     releaseReplacedDataRootLock(lock);
   }
+}
+
+function parseAllowBackupAccessFor(rawValues: readonly string[]): string[] {
+  const owners: string[] = [];
+  for (const raw of rawValues) {
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed) {
+        throw new Error('Empty owner name in --allow-backup-access-for.');
+      }
+      if (!owners.includes(trimmed)) owners.push(trimmed);
+    }
+  }
+  return owners;
 }
 
 function parseFlagValues(argv: readonly string[]): Map<string, string[]> {
@@ -119,7 +154,15 @@ function parseFlagValues(argv: readonly string[]): Map<string, string[]> {
   }
 
   for (const flag of flags.keys()) {
-    if (!['--backup-root', '--data-root', '--staging-root'].includes(flag)) {
+    if (
+      ![
+        '--backup-root',
+        '--data-root',
+        '--staging-root',
+        '--replaces',
+        '--allow-backup-access-for',
+      ].includes(flag)
+    ) {
       throw new Error(`Unknown restore flag: ${flag}`);
     }
   }

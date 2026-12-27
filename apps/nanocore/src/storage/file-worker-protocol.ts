@@ -1,6 +1,9 @@
 import type { AgentEnvironmentPackage, WorkspaceExportManifest } from '@openkit/config-schema';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
-import type { WorkspaceRestoreKnowledgeSchemaChange } from '@openkit/protocol/retained';
+import type {
+  WorkspaceRestoreKnowledgeSchemaChange,
+  WorkspaceRestoreVault,
+} from '@openkit/protocol/retained';
 import type {
   ConfigDeleteInput,
   ConfigListInput,
@@ -721,6 +724,7 @@ export interface FileWorkerStageWorkspaceRestoreResult {
   readonly totalBytes: number;
   readonly fileCount: number;
   readonly interruptedTurnIds: readonly string[];
+  readonly vault: WorkspaceRestoreVault;
   readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
 }
 

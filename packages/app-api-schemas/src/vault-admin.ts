@@ -7,7 +7,11 @@ import {
   VaultReferenceIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
-import { handsOutSecretValue, InjectionVisibilitySchema } from '@openkit/protocol/retained';
+import {
+  handsOutSecretValue,
+  InjectionVisibilitySchema,
+  WorkspaceBackupIdSchema,
+} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { addRawSecretIssues } from './raw-secrets.js';
 import { WorkspaceVaultGrantSchema } from './vault-injection.js';
@@ -141,9 +145,23 @@ const KeptCredentialSchema = {
   ),
 };
 
+const retainedCopies = {
+  backups: z
+    .array(
+      z.strictObject({
+        backupId: WorkspaceBackupIdSchema,
+        createdAt: z.iso.datetime(),
+        kind: z.enum(['backup', 'preservation', 'asFound']),
+      })
+    )
+    .describe('Earlier copies that may still hold the encrypted value.'),
+  backupInventoryComplete: z.boolean(),
+};
+
 /** A revoked Workspace secret, whether its stored material was erased, and who keeps it for a while. */
 export const RevokeWorkspaceVaultSecretResponseSchema =
   VaultAdminWorkspaceReferenceSchema.safeExtend({
+    ...retainedCopies,
     storedValueErased: z.boolean(),
     providerRevocationUrl: z.string().nullable(),
     ...KeptCredentialSchema,
@@ -156,6 +174,7 @@ export const RevokeWorkspaceVaultGrantResponseSchema =
 /** Emergency revocation of a Workspace secret: stops holders and reports who was stopped and who may still have the value. */
 export const EmergencyRevokeWorkspaceVaultSecretResponseSchema =
   VaultAdminWorkspaceReferenceSchema.safeExtend({
+    ...retainedCopies,
     storedValueErased: z.boolean(),
     stoppedTurns: CredentialHoldersSchema,
     stillMayHave: CredentialHoldersSchema,

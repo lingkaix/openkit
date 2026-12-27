@@ -44,6 +44,7 @@ import {
   verifyWorkspaceCopy,
   WorkspaceCopy,
 } from '../storage/workspace-copy.js';
+import { makeVaultHistoryInert } from '../vault/vault-portable.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { assertWorkspaceArchiveFilePath } from './workspace-archive.js';
 import {
@@ -140,9 +141,7 @@ export function walkWorkspaceSourceForBackupSync(input: {
     readonly mode: number;
   }> = [];
   const directories: Array<{ readonly path: string; readonly mode: number }> = [];
-  const omissions: ServerWorkspaceBackupOmission[] = [
-    { what: 'vault-secret-material', reason: 'vault-scrubbed-on-copy' },
-  ];
+  const omissions: ServerWorkspaceBackupOmission[] = [];
 
   const visit = (dirAbs: string, relPrefix: string): void => {
     const entries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) =>
@@ -578,6 +577,10 @@ const UNREADABLE = new Set([
   'EPERM',
 ]);
 
+function keepsValues(purpose: ServerWorkspaceBackupPurpose | 'export') {
+  return purpose === 'backup' || purpose === 'preservation';
+}
+
 /**
  * Copies the databases, files and directories of a Workspace that nobody writes to.
  *
@@ -587,7 +590,8 @@ const UNREADABLE = new Set([
 export async function copyWorkspaceTree(
   walked: WalkedWorkspaceBackupSource,
   stageDir: string,
-  unreadable?: Map<string, unknown>
+  unreadable?: Map<string, unknown>,
+  purpose: ServerWorkspaceBackupPurpose | 'export' = 'export'
 ): Promise<ReturnType<typeof measureTree>> {
   const target = (path: string) => {
     const absolute = join(stageDir, ...path.split('/'));
@@ -599,9 +603,9 @@ export async function copyWorkspaceTree(
     {
       relPath: PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
       sourcePath: walked.selectedWorkspaceDbPath,
-      scrubVault: true,
+      scrubVault: keepsValues(purpose) ? undefined : makeVaultHistoryInert,
     },
-    ...walked.liveLightAppDbs.map((database) => ({ ...database, scrubVault: false })),
+    ...walked.liveLightAppDbs.map((database) => ({ ...database, scrubVault: undefined })),
   ];
   for (const { relPath, sourcePath, scrubVault } of databases) {
     const copy = target(relPath);
@@ -679,7 +683,7 @@ export async function captureWorkspaceBackupAsync(
     input,
     async (stageDir) => {
       const unreadable = new Map<string, unknown>();
-      const staged = await copyWorkspaceTree(walked, stageDir, unreadable);
+      const staged = await copyWorkspaceTree(walked, stageDir, unreadable, purpose);
       for (const [path, error] of unreadable)
         console.warn(`Workspace ${workspaceId}: the disk did not give back ${path}.`, error);
       // The owners read the copy before its manifest is written, so the manifest names every loss.
@@ -706,6 +710,9 @@ export async function captureWorkspaceBackupAsync(
         directories: [...walked.directories],
         omissions: [
           ...walked.omissions,
+          ...(keepsValues(purpose)
+            ? []
+            : [{ what: 'vault-secret-material', reason: 'vault-scrubbed-on-copy' } as const]),
           ...(input.omittedVolumes ?? []).map((volumeRef) => ({
             what: `worker-volume:${volumeRef}`,
             reason: 'host-retained-volume-not-in-backup',

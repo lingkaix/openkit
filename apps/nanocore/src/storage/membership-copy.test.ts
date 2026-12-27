@@ -1,6 +1,10 @@
 import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
-import { membershipCopy } from '../auth/membership-copy.js';
+import {
+  membershipCopy,
+  readWorkspaceMembershipForRestoreInTx,
+  reconcileWorkspaceMembershipOnRestoreInTx,
+} from '../auth/membership-copy.js';
 import { controlStoreFor } from './control-store.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { restoreWorkspaceRecords } from './workspace-copy.js';
@@ -177,4 +181,64 @@ it('carries the current membership and starts a new one even for an active owner
   expect(id(backup)).toEqual(id(live));
   restore(backup, live, ['members and invitations']);
   expect(id(backup)).not.toEqual(id(live));
+});
+
+it('whole-deployment restore carries the present membership_id for members active on both sides and rotates on removed owner return', () => {
+  const backup = people(
+    [
+      ['owner', 'removed', 2],
+      ['member', 'active', 1],
+    ],
+    []
+  );
+  const live = people(
+    [
+      ['owner', 'active', 3],
+      ['member', 'active', 4],
+    ],
+    []
+  );
+  const memberIdOf = (db: People, userId: string) =>
+    db.sqlite
+      .prepare('SELECT membership_id FROM workspace_members WHERE user_id = ?')
+      .pluck()
+      .get(userId) as string;
+
+  const liveMemberId = memberIdOf(live, 'member');
+  const liveOwnerId = memberIdOf(live, 'owner');
+  expect(memberIdOf(backup, 'member')).not.toBe(liveMemberId);
+  expect(memberIdOf(backup, 'owner')).not.toBe(liveOwnerId);
+
+  const snapshot = readWorkspaceMembershipForRestoreInTx(live.tx, 'ws');
+  const store = controlStoreFor(backup.sqlite);
+  store.write((tx) => {
+    reconcileWorkspaceMembershipOnRestoreInTx(tx, {
+      mode: 'compare',
+      workspaceId: 'ws',
+      replaced: snapshot,
+      presentOwnerUserId: 'owner',
+      activeUserIds: new Set(['owner', 'member']),
+      now: new Date('2026-12-26T18:00:00.000Z'),
+    });
+  });
+
+  expect(memberIdOf(backup, 'member')).toBe(liveMemberId);
+  expect(memberIdOf(backup, 'owner')).toBe(liveOwnerId);
+  expect(backup.members()).toEqual([
+    { id: 'member', status: 'active', revision: 5 },
+    { id: 'owner', status: 'active', revision: 3 },
+  ]);
+
+  const backupRemovedOwner = people([['owner', 'removed', 2]], []);
+  const oldOwnerId = memberIdOf(backupRemovedOwner, 'owner');
+  controlStoreFor(backupRemovedOwner.sqlite).write((tx) => {
+    reconcileWorkspaceMembershipOnRestoreInTx(tx, {
+      mode: 'deleted',
+      workspaceId: 'ws',
+      presentOwnerUserId: 'owner',
+      activeUserIds: new Set(['owner']),
+      now: new Date('2026-12-26T18:00:00.000Z'),
+    });
+  });
+  expect(memberIdOf(backupRemovedOwner, 'owner')).not.toBe(oldOwnerId);
 });

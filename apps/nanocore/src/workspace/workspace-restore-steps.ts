@@ -1,4 +1,7 @@
-import type { WorkspaceRestoreKnowledgeSchemaChange } from '@openkit/protocol/retained';
+import type {
+  WorkspaceRestoreKnowledgeSchemaChange,
+  WorkspaceRestoreVault,
+} from '@openkit/protocol/retained';
 import { invalidateWorkspaceMembershipSnapshot } from '../auth/identity-port.js';
 import {
   refuseScope,
@@ -109,6 +112,7 @@ export async function placeRestore(
 ): Promise<{
   readonly currentRevision: number;
   readonly interruptedTurnIds: readonly string[];
+  readonly vault: WorkspaceRestoreVault;
   readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
 }> {
   const { command, requestId, replaced, verified, budget } = input;
@@ -198,6 +202,7 @@ export async function placeRestore(
         requestId,
         ...(input.finish ? { finish: input.finish } : {}),
         interruptedTurnIds: [...staged.interruptedTurnIds],
+        vault: staged.vault,
         ...(staged.knowledgeSchemaChange !== undefined
           ? { knowledgeSchemaChange: staged.knowledgeSchemaChange }
           : {}),
@@ -207,6 +212,7 @@ export async function placeRestore(
   return {
     currentRevision: activated.value.registryRevision,
     interruptedTurnIds: staged.interruptedTurnIds,
+    vault: staged.vault,
     ...(staged.knowledgeSchemaChange !== undefined
       ? { knowledgeSchemaChange: staged.knowledgeSchemaChange }
       : {}),

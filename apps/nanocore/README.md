@@ -123,9 +123,11 @@ A stopped-server command takes the lock of the Data Root, so it refuses while Na
 | Restore a backup of the whole Data Root | `pnpm --filter @openkit/nanocore run data-root:restore -- --backup-root <backup> --data-root <target>` | `openkit-restore` |
 | Give a locked-out administrator access again | `pnpm --filter @openkit/nanocore run operator -- admin recovery-users --data-root <root>`, then `admin recover-access` | `openkit-operator` |
 
+During whole-deployment restore, `openkit-restore` compares access with the deployment being replaced. A refusal names the affected owners when a required file is missing or its contents are invalid. If a read, copy or check fails, correct the reported problem and run the command again. For a newer record, configuration or Policy format, use the release of the deployment being replaced.
+
 Telemetry is written to files below the server logs of the Data Root, bounded in size and age. `OTEL_EXPORTER_OTLP_ENDPOINT` adds an export, and `OTEL_SDK_DISABLED=true` turns both off. It never decides work, and a failure of it stops none.
 
-The [Vault](src/vault/README.md) keeps the creator and the first ending of a secret with its reference. The Vault stores the encrypted value with its reference. A Workspace copy omits the values and preserves withdrawals. The first unlock after an upgrade moves values from old files for each available owner. Membership identity changes each time a person joins a Workspace.
+The [Vault](src/vault/README.md) keeps the creator and the first ending of a secret with its reference. The Vault stores the encrypted value with its reference. A Workspace backup keeps encrypted values. Restore preserves known withdrawals and ends every grant. Exports and moves omit values. The first unlock after an upgrade moves values from old files for each available owner. Membership identity changes each time a person joins a Workspace.
 
 ## Change NanoCore
 

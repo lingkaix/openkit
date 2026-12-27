@@ -8,6 +8,11 @@ import {
 import { describe, expect, it } from 'vitest';
 
 import {
+  RestoreSourceUnreadableError,
+  restoreRecord,
+} from '../workspace/data-root-restore-record.js';
+import {
+  decodePermissionDecisionRowV1,
   NotebookAdmissionRetainedV1Schema,
   projectPermissionDecision,
   readAuditEventRowV1,
@@ -482,5 +487,18 @@ describe('independent version-one Policy and Audit decoders', () => {
         { document: 'server', statementId: 'r1', digest: digestB, role: 'matched' },
       ])
     ).toThrow();
+  });
+
+  it('routes evaluated_rules_json decoding through the injected restore record decoder', () => {
+    const fields = restoreRecord('Server Policy decision', 1);
+    expect(() =>
+      decodePermissionDecisionRowV1({ ...decisionRow, evaluated_rules_json: '{bad json' }, fields)
+    ).toThrow(RestoreSourceUnreadableError);
+    expect(() =>
+      decodePermissionDecisionRowV1(
+        { ...decisionRow, evaluated_rules_json: JSON.stringify({ schemaVersion: 1, entries: [] }) },
+        fields
+      )
+    ).toThrow(RestoreSourceUnreadableError);
   });
 });

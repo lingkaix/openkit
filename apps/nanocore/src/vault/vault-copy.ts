@@ -11,7 +11,7 @@ import {
   type VaultReferenceRow,
   type VaultUseRow,
 } from './vault-native-codecs.js';
-import { carryOverOpenStopWishesInTx } from './vault-storage.js';
+import { keepCurrentVault, workspaceVaultRestoreId } from './vault-restore-merge.js';
 
 /** The columns of a grant that say who could use which secret for what. */
 const EXPORTED_GRANT = `grant_id, issuance, vault_reference_id, reference_scope, reference_owner_id,
@@ -19,22 +19,31 @@ const EXPORTED_GRANT = `grant_id, issuance, vault_reference_id, reference_scope,
   allowed_injection_paths, lifetime, policy_decision_id, approval_id, status, created_at, expires_at,
   schema_version`;
 
-/**
- * Carries over open emergency stop wishes from the live Workspace database into a restored
- * generation so a restore from an older backup never forgets an unproved holder stop.
- */
-function keepOpenStopWishes({ copy, replaced }: WorkspaceRestore): void {
-  if (!replaced?.isReadable(vault.name)) return;
-  carryOverOpenStopWishesInTx(copy.tx, replaced.tx);
+function restoreVault(restore: WorkspaceRestore) {
+  const { copy, replaced, restoredBy, now } = restore;
+  const current = replaced?.isReadable(vault.name) ? replaced.tx : null;
+  const restoreId = workspaceVaultRestoreId(
+    copy.workspaceId,
+    restoredBy.userId,
+    restoredBy.requestId
+  );
+  restore.unboundReferences = keepCurrentVault(copy.tx, current, { restoreId, now });
 }
 
-/** Which secrets the Workspace had and who used them. A copy never holds a secret. */
 const vault: WorkspaceRecords = {
   name: 'Vault history',
   tables: ['vault_references', 'vault_grants', 'vault_use_records', 'vault_material'],
   paths: [],
-  restore: keepOpenStopWishes,
+  restore: restoreVault,
   verify: (copy) => {
+    if (
+      copy.tx.get(`SELECT 1 FROM vault_material AS value LEFT JOIN vault_references AS item
+      ON item.reference_id=value.reference_id WHERE item.reference_id IS NULL
+      OR value.material_version<>item.current_version OR value.format_version<>1
+      OR typeof(value.nonce)<>'blob' OR length(value.nonce)<>12
+      OR typeof(value.ciphertext)<>'blob' OR length(value.ciphertext)<16 LIMIT 1`)
+    )
+      throw new Error('The Vault has an unreadable stored value.');
     for (const row of copy.rows<VaultReferenceRow>('vault_references')) mapVaultReferenceRow(row);
     for (const row of copy.rows<VaultGrantRow>(
       'vault_grants',

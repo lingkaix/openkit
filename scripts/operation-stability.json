@@ -1739,6 +1739,10 @@
       "state": "active",
       "digest": "sha256:2491bb8cb22608cf0b0da8c46d9d653cdc0dd1c5284197a1b57a4027bfbd8708"
     },
+    "workspace.restore-confirm": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "workspace.retire-quarantined": {
       "stability": "settled",
       "state": "active",

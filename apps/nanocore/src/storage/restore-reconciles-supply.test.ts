@@ -1,0 +1,586 @@
+// openkit-test-platform: posix
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
+import {
+  type Caller,
+  type Core,
+  copyRoot,
+  disposeCores,
+  fixtureRoot,
+  ok,
+  openSession,
+  runRestoreCommand,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
+import { openOperator } from '../test-support/stored-credentials.js';
+
+afterAll(async () => {
+  await disposeCores();
+});
+
+async function createAndEnableWorkspaceMcp(
+  core: Core,
+  workspaceId: string,
+  operator: Caller,
+  input: {
+    readonly id: string;
+    readonly expectedRevision: number;
+    readonly displayName: string;
+    readonly allowedTools: readonly string[];
+    readonly endpoint: string;
+  }
+): Promise<{
+  readonly mcpId: string;
+  readonly bindingRevision: number;
+  readonly revision: number;
+}> {
+  const created = ok(
+    await core.call(
+      'catalog.mcp-create',
+      {
+        workspaceId,
+        id: input.id,
+        expectedRevision: input.expectedRevision,
+        displayName: input.displayName,
+        allowedTools: [...input.allowedTools],
+        declaration: { kind: 'http', endpoint: input.endpoint },
+      },
+      operator
+    )
+  ) as { revision: number; entry: { id: string; bindingRevision: number } };
+  const bound = ok(
+    await core.call(
+      'catalog.mcp-binding',
+      {
+        workspaceId,
+        expectedRevision: created.revision,
+        mcpId: created.entry.id,
+        allowedTools: [...input.allowedTools],
+        bindingRevision: created.entry.bindingRevision,
+        enabled: true,
+        schemaPolicy: 'tracking',
+        timeoutMs: 10_000,
+      },
+      operator
+    )
+  ) as { revision: number };
+  const listed = ok(await core.call('catalog.mcp-list', { workspaceId }, operator)) as {
+    items: Array<{ id: string; bindingRevision: number }>;
+  };
+  const entry = listed.items.find((item) => item.id === created.entry.id);
+  expect(entry).toBeDefined();
+  return {
+    mcpId: created.entry.id,
+    bindingRevision: entry!.bindingRevision,
+    revision: bound.revision,
+  };
+}
+
+async function createAndEnableServerMcp(
+  core: Core,
+  operator: Caller,
+  input: {
+    readonly id: string;
+    readonly displayName: string;
+    readonly allowedTools: readonly string[];
+    readonly endpoint: string;
+  }
+): Promise<{ readonly mcpId: string }> {
+  const listed = ok(await core.call('administration.server-mcp-list', {}, operator)) as {
+    revision: number;
+  };
+  ok(
+    await core.call(
+      'administration.server-mcp-create',
+      {
+        id: input.id,
+        displayName: input.displayName,
+        allowedTools: [...input.allowedTools],
+        declaration: { kind: 'http', endpoint: input.endpoint },
+        expectedRevision: listed.revision,
+      },
+      operator
+    )
+  );
+  const read = ok(
+    await core.call('administration.server-mcp-read', { mcpId: input.id }, operator)
+  ) as { revision: number; entry: { bindingRevision: number }; credentialBindings: unknown[] };
+  ok(
+    await core.call(
+      'administration.server-mcp-update-binding',
+      {
+        mcpId: input.id,
+        expectedRevision: read.revision,
+        bindingRevision: read.entry.bindingRevision,
+        allowedTools: [...input.allowedTools],
+        enabled: true,
+        schemaPolicy: 'tracking',
+        timeoutMs: 10_000,
+        credentialBindings: read.credentialBindings,
+      },
+      operator
+    )
+  );
+  return { mcpId: input.id };
+}
+
+describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', () => {
+  it('keeps unchanged Workspace and Server tools on, switches off disabled or narrowed tools, handles unreadable replaced catalogs without refusal, and switches all off with --replaces none', async () => {
+    const team = await seedTeam();
+    const { workspaceId, administrator } = team;
+
+    let core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+    const operator = await openOperator(core, administrator);
+    // Create 3 enabled Workspace MCPs: one stays unchanged, one is disabled after backup, one has allowedTools narrowed.
+    const wsKept = await createAndEnableWorkspaceMcp(core, workspaceId, operator, {
+      id: 'ws-kept',
+      expectedRevision: 0,
+      displayName: 'WS Kept Tool',
+      allowedTools: ['search_docs', 'read_doc'],
+      endpoint: 'https://ws-kept.example.invalid/mcp',
+    });
+    const wsDisabled = await createAndEnableWorkspaceMcp(core, workspaceId, operator, {
+      id: 'ws-disabled',
+      expectedRevision: wsKept.revision,
+      displayName: 'WS Disabled Tool',
+      allowedTools: ['search_docs'],
+      endpoint: 'https://ws-disabled.example.invalid/mcp',
+    });
+    const wsNarrowed = await createAndEnableWorkspaceMcp(core, workspaceId, operator, {
+      id: 'ws-narrowed',
+      expectedRevision: wsDisabled.revision,
+      displayName: 'WS Narrowed Tool',
+      allowedTools: ['search_docs', 'read_doc'],
+      endpoint: 'https://ws-narrowed.example.invalid/mcp',
+    });
+
+    // Create 3 enabled Server MCPs: one stays unchanged, one is disabled after backup, one has allowedTools narrowed.
+    const srvKept = await createAndEnableServerMcp(core, operator, {
+      id: 'srv-kept',
+      displayName: 'Server Kept Tool',
+      allowedTools: ['list_items', 'get_item'],
+      endpoint: 'https://srv-kept.example.invalid/mcp',
+    });
+    const srvDisabled = await createAndEnableServerMcp(core, operator, {
+      id: 'srv-disabled',
+      displayName: 'Server Disabled Tool',
+      allowedTools: ['list_items'],
+      endpoint: 'https://srv-disabled.example.invalid/mcp',
+    });
+    const srvNarrowed = await createAndEnableServerMcp(core, operator, {
+      id: 'srv-narrowed',
+      displayName: 'Server Narrowed Tool',
+      allowedTools: ['list_items', 'get_item'],
+      endpoint: 'https://srv-narrowed.example.invalid/mcp',
+    });
+
+    // Take backup while all 6 tools are enabled.
+    const { backupId } = ok(await core.call('backup.create', {}, administrator.session)) as {
+      backupId: string;
+    };
+    const backupRoot = join(`${team.dataRoot}.backups`, backupId);
+
+    // After backup: disable wsDisabled + srvDisabled, and narrow allowedTools on wsNarrowed + srvNarrowed.
+    {
+      const wsDisRes = ok(
+        await core.call(
+          'catalog.mcp-binding',
+          {
+            workspaceId,
+            expectedRevision: wsNarrowed.revision,
+            mcpId: wsDisabled.mcpId,
+            allowedTools: ['search_docs'],
+            bindingRevision: wsDisabled.bindingRevision,
+            enabled: false,
+            schemaPolicy: 'tracking',
+            timeoutMs: 10_000,
+          },
+          operator
+        )
+      ) as { revision: number };
+      ok(
+        await core.call(
+          'catalog.mcp-binding',
+          {
+            workspaceId,
+            expectedRevision: wsDisRes.revision,
+            mcpId: wsNarrowed.mcpId,
+            allowedTools: ['search_docs'],
+            bindingRevision: wsNarrowed.bindingRevision,
+            enabled: true,
+            schemaPolicy: 'tracking',
+            timeoutMs: 10_000,
+          },
+          operator
+        )
+      );
+
+      const srvDisRead = ok(
+        await core.call('administration.server-mcp-read', { mcpId: srvDisabled.mcpId }, operator)
+      ) as { revision: number; entry: { bindingRevision: number }; credentialBindings: unknown[] };
+      ok(
+        await core.call(
+          'administration.server-mcp-update-binding',
+          {
+            mcpId: srvDisabled.mcpId,
+            expectedRevision: srvDisRead.revision,
+            bindingRevision: srvDisRead.entry.bindingRevision,
+            allowedTools: ['list_items'],
+            enabled: false,
+            schemaPolicy: 'tracking',
+            timeoutMs: 10_000,
+            credentialBindings: srvDisRead.credentialBindings,
+          },
+          operator
+        )
+      );
+      const srvNarRead = ok(
+        await core.call('administration.server-mcp-read', { mcpId: srvNarrowed.mcpId }, operator)
+      ) as { revision: number; entry: { bindingRevision: number }; credentialBindings: unknown[] };
+      ok(
+        await core.call(
+          'administration.server-mcp-update-binding',
+          {
+            mcpId: srvNarrowed.mcpId,
+            expectedRevision: srvNarRead.revision,
+            bindingRevision: srvNarRead.entry.bindingRevision,
+            allowedTools: ['list_items'],
+            enabled: true,
+            schemaPolicy: 'tracking',
+            timeoutMs: 10_000,
+            credentialBindings: srvNarRead.credentialBindings,
+          },
+          operator
+        )
+      );
+    }
+    await core.stop();
+
+    // Case 1, 2 & 3: Ordinary restore comparing against the modified deployment.
+    const comparedRoot = await copyRoot(team.dataRoot);
+    const comparedBackup = await copyRoot(backupRoot);
+    const comparedRun = await runRestoreCommand(
+      '--backup-root',
+      comparedBackup,
+      '--data-root',
+      comparedRoot
+    );
+    expect(comparedRun.code, comparedRun.output).toBe(0);
+    const comparedSummary = JSON.parse(comparedRun.output) as {
+      notices: string[];
+      reconciliation: {
+        disabledSupplyTargets: Array<{
+          scope: string;
+          workspaceId: string | null;
+          targetKind: string;
+          targetId: string;
+        }>;
+        counts: { disabledSupplyTargets: number };
+      };
+    };
+    expect(comparedSummary.reconciliation.counts.disabledSupplyTargets).toBe(4);
+    expect(comparedSummary.reconciliation.disabledSupplyTargets).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          scope: 'server',
+          workspaceId: null,
+          targetKind: 'mcp',
+          targetId: srvDisabled.mcpId,
+        }),
+        expect.objectContaining({
+          scope: 'server',
+          workspaceId: null,
+          targetKind: 'mcp',
+          targetId: srvNarrowed.mcpId,
+        }),
+        expect.objectContaining({
+          scope: 'workspace',
+          workspaceId,
+          targetKind: 'mcp',
+          targetId: wsDisabled.mcpId,
+        }),
+        expect.objectContaining({
+          scope: 'workspace',
+          workspaceId,
+          targetKind: 'mcp',
+          targetId: wsNarrowed.mcpId,
+        }),
+      ])
+    );
+    expect(
+      comparedSummary.notices.some(
+        (n) => n.includes(srvDisabled.mcpId) && n.includes(srvNarrowed.mcpId)
+      )
+    ).toBe(true);
+    expect(
+      comparedSummary.notices.some(
+        (n) =>
+          n.includes(workspaceId) && n.includes(wsDisabled.mcpId) && n.includes(wsNarrowed.mcpId)
+      )
+    ).toBe(true);
+
+    core = await startCore({ dataRoot: comparedRoot, mode: 'server', identified: true });
+    try {
+      const ownerAfter = await openSession(core, 'owner', 'sign-in');
+      const adminAfter = await openSession(core, 'administrator', 'sign-in');
+      const operatorAfter = await openOperator(core, adminAfter);
+
+      // Confirmed reads prove publication Audit lineage is intact and exact enabled states match!
+      const wsCatalog = ok(
+        await core.call('catalog.mcp-list', { workspaceId }, ownerAfter.session)
+      ) as { items: Array<{ id: string; enabled: boolean; allowedTools: string[] }> };
+      const wsById = new Map(wsCatalog.items.map((entry) => [entry.id, entry]));
+      expect(wsById.get(wsKept.mcpId)?.enabled).toBe(true);
+      expect(wsById.get(wsDisabled.mcpId)?.enabled).toBe(false);
+      expect(wsById.get(wsNarrowed.mcpId)?.enabled).toBe(false);
+      // Narrowed tool kept its backup allowedTools (did NOT silently take over present terms) and is OFF.
+      expect(wsById.get(wsNarrowed.mcpId)?.allowedTools).toEqual(['search_docs', 'read_doc']);
+
+      const srvCatalog = ok(
+        await core.call('administration.server-mcp-list', {}, operatorAfter)
+      ) as { entries: Array<{ id: string; enabled: boolean; allowedTools: string[] }> };
+      const srvById = new Map(srvCatalog.entries.map((entry) => [entry.id, entry]));
+      expect(srvById.get(srvKept.mcpId)?.enabled).toBe(true);
+      expect(srvById.get(srvDisabled.mcpId)?.enabled).toBe(false);
+      expect(srvById.get(srvNarrowed.mcpId)?.enabled).toBe(false);
+      expect(srvById.get(srvNarrowed.mcpId)?.allowedTools).toEqual(['list_items', 'get_item']);
+    } finally {
+      await core.stop();
+    }
+
+    // Case 4: Unreadable/corrupted replaced Workspace catalog switches all tools in that Workspace OFF
+    // without refusing the restore!
+    const corruptCatalogRoot = await copyRoot(team.dataRoot);
+    await writeFile(
+      join(corruptCatalogRoot, 'workspaces', workspaceId, 'catalog', 'catalog.json'),
+      '{not-valid-json'
+    );
+    const corruptRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(backupRoot),
+      '--data-root',
+      corruptCatalogRoot
+    );
+    expect(corruptRun.code, corruptRun.output).toBe(0);
+    const corruptSummary = JSON.parse(corruptRun.output) as {
+      reconciliation: {
+        disabledSupplyTargets: Array<{ scope: string; targetId: string }>;
+      };
+    };
+    // All 3 Workspace MCPs (including wsKept!) switched OFF because replaced Workspace catalog was unreadable.
+    expect(
+      corruptSummary.reconciliation.disabledSupplyTargets
+        .filter((t) => t.scope === 'workspace')
+        .map((t) => t.targetId)
+        .sort()
+    ).toEqual([wsDisabled.mcpId, wsKept.mcpId, wsNarrowed.mcpId].sort());
+
+    // Case 5: `--replaces none` switches ALL 6 tools (Workspace + Server) OFF without refusal.
+    const noneRoot = join(await fixtureRoot(), 'restored-none-supply');
+    const noneRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(backupRoot),
+      '--data-root',
+      noneRoot,
+      '--replaces',
+      'none'
+    );
+    expect(noneRun.code, noneRun.output).toBe(0);
+    const noneSummary = JSON.parse(noneRun.output) as {
+      reconciliation: { counts: { disabledSupplyTargets: number } };
+    };
+    expect(noneSummary.reconciliation.counts.disabledSupplyTargets).toBe(6);
+
+    const recoveryOutput = join(await fixtureRoot(), 'recover-none-supply.json');
+    const recoveryExpiresAt = new Date(Date.now() + 3_600_000).toISOString();
+    await runOpenKitOperatorCli(
+      [
+        'admin',
+        'recover-access',
+        '--data-root',
+        noneRoot,
+        '--owner-user-id',
+        administrator.userId,
+        '--expires-at',
+        recoveryExpiresAt,
+        '--output',
+        recoveryOutput,
+        '--confirm',
+        `issue-server-admin-token:${administrator.userId}:${recoveryExpiresAt}`,
+      ],
+      { write: () => undefined }
+    );
+    core = await startCore({ dataRoot: noneRoot, mode: 'server', identified: true });
+    try {
+      const ownerAfter = await openSession(core, 'owner', 'sign-in');
+      const adminAfter = await openSession(core, 'administrator', 'sign-in');
+      const operatorAfter = await openOperator(core, adminAfter);
+      const wsCatalog = ok(
+        await core.call('catalog.mcp-list', { workspaceId }, ownerAfter.session)
+      ) as { items: Array<{ id: string; enabled: boolean }> };
+      expect(wsCatalog.items.every((entry) => entry.enabled === false)).toBe(true);
+      const srvCatalog = ok(
+        await core.call('administration.server-mcp-list', {}, operatorAfter)
+      ) as { entries: Array<{ id: string; enabled: boolean }> };
+      expect(srvCatalog.entries.every((entry) => entry.enabled === false)).toBe(true);
+    } finally {
+      await core.stop();
+    }
+  }, 180_000);
+
+  it('keeps unchanged MCP personActions on, clears personActions when removed after backup, and clears all with --replaces none', async () => {
+    const team = await seedTeam();
+    const { workspaceId, administrator } = team;
+    const personTool = {
+      name: 'search_docs',
+      effect: 'read' as const,
+      definition: {
+        name: 'search_docs',
+        inputSchema: {
+          type: 'object',
+          properties: { query: { type: 'string' } },
+          additionalProperties: false,
+        },
+      },
+    };
+
+    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+    const operator = await openOperator(core, administrator);
+
+    const openPersonOnlyMcp = async (id: string, expectedRevision: number) => {
+      const created = ok(
+        await core.call(
+          'catalog.mcp-create',
+          {
+            workspaceId,
+            id,
+            expectedRevision,
+            displayName: `Person MCP ${id}`,
+            allowedTools: ['search_docs'],
+            declaration: { kind: 'http', endpoint: `https://${id}.example.invalid/mcp` },
+          },
+          operator
+        )
+      ) as { revision: number; entry: { id: string; bindingRevision: number } };
+      const bound = ok(
+        await core.call(
+          'catalog.mcp-binding',
+          {
+            workspaceId,
+            expectedRevision: created.revision,
+            mcpId: created.entry.id,
+            allowedTools: ['search_docs'],
+            bindingRevision: created.entry.bindingRevision,
+            enabled: false,
+            schemaPolicy: 'tracking',
+            timeoutMs: 10_000,
+            personActions: { tools: [personTool], credentialBindings: [] },
+          },
+          operator
+        )
+      ) as { revision: number };
+      const listed = ok(await core.call('catalog.mcp-list', { workspaceId }, operator)) as {
+        items: Array<{ id: string; bindingRevision: number }>;
+      };
+      const entry = listed.items.find((item) => item.id === created.entry.id);
+      expect(entry).toBeDefined();
+      return {
+        mcpId: created.entry.id,
+        bindingRevision: entry!.bindingRevision,
+        revision: bound.revision,
+      };
+    };
+
+    const kept = await openPersonOnlyMcp('ws-person-kept', 0);
+    const closed = await openPersonOnlyMcp('ws-person-closed', kept.revision);
+
+    const { backupId } = ok(await core.call('backup.create', {}, administrator.session)) as {
+      backupId: string;
+    };
+    const backupRoot = join(`${team.dataRoot}.backups`, backupId);
+
+    // Close personActions on ws-person-closed after backup while leaving ws-person-kept unchanged.
+    ok(
+      await core.call(
+        'catalog.mcp-binding',
+        {
+          workspaceId,
+          expectedRevision: closed.revision,
+          mcpId: closed.mcpId,
+          allowedTools: ['search_docs'],
+          bindingRevision: closed.bindingRevision,
+          enabled: false,
+          schemaPolicy: 'tracking',
+          timeoutMs: 10_000,
+          personActions: null,
+        },
+        operator
+      )
+    );
+    await core.stop();
+
+    const readBindings = async (dataRoot: string) => {
+      const raw = JSON.parse(
+        await readFile(join(dataRoot, 'workspaces', workspaceId, 'catalog', 'catalog.json'), 'utf8')
+      ) as {
+        mcp: { bindings: Array<{ entryId: string; enabled: boolean; personActions?: unknown }> };
+      };
+      return new Map(raw.mcp.bindings.map((binding) => [binding.entryId, binding]));
+    };
+
+    const comparedRoot = await copyRoot(team.dataRoot);
+    const comparedRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(backupRoot),
+      '--data-root',
+      comparedRoot
+    );
+    expect(comparedRun.code, comparedRun.output).toBe(0);
+    const comparedSummary = JSON.parse(comparedRun.output) as {
+      reconciliation: {
+        disabledSupplyTargets: Array<{
+          scope: string;
+          workspaceId: string | null;
+          targetId: string;
+        }>;
+      };
+    };
+    expect(comparedSummary.reconciliation.disabledSupplyTargets).toEqual([
+      expect.objectContaining({
+        scope: 'workspace',
+        workspaceId,
+        targetId: closed.mcpId,
+      }),
+    ]);
+    const comparedBindings = await readBindings(comparedRoot);
+    expect(comparedBindings.get(kept.mcpId)?.enabled).toBe(false);
+    expect(comparedBindings.get(kept.mcpId)?.personActions).toBeDefined();
+    expect(comparedBindings.get(closed.mcpId)?.enabled).toBe(false);
+    expect(comparedBindings.get(closed.mcpId)?.personActions).toBeUndefined();
+
+    const noneRoot = join(await fixtureRoot(), 'restored-none-person-actions');
+    const noneRun = await runRestoreCommand(
+      '--backup-root',
+      await copyRoot(backupRoot),
+      '--data-root',
+      noneRoot,
+      '--replaces',
+      'none'
+    );
+    expect(noneRun.code, noneRun.output).toBe(0);
+    const noneSummary = JSON.parse(noneRun.output) as {
+      reconciliation: {
+        disabledSupplyTargets: Array<{ targetId: string }>;
+      };
+    };
+    expect(noneSummary.reconciliation.disabledSupplyTargets.map((t) => t.targetId).sort()).toEqual(
+      [closed.mcpId, kept.mcpId].sort()
+    );
+    const noneBindings = await readBindings(noneRoot);
+    expect(noneBindings.get(kept.mcpId)?.personActions).toBeUndefined();
+    expect(noneBindings.get(closed.mcpId)?.personActions).toBeUndefined();
+  }, 180_000);
+});

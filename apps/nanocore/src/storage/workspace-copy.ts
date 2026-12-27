@@ -143,6 +143,7 @@ export interface WorkspaceRestore {
   readonly restoredBy: { readonly userId: string; readonly requestId: string };
   /** Turns that the backup caught at work. Their owner ends them and names them here. */
   readonly interruptedTurnIds: string[];
+  unboundReferences?: string[] | undefined;
   /** Comparison of the restored and replaced Knowledge Scope Schemas, filled by the Knowledge owner. */
   knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
 }
@@ -328,6 +329,7 @@ export function restoreWorkspaceRecords(
         copy: new WorkspaceCopy(workspaceId, root, files, tx, true),
       };
       records.restore!(stepRestore);
+      if (stepRestore.unboundReferences) restore.unboundReferences = stepRestore.unboundReferences;
       if (stepRestore.knowledgeSchemaChange !== undefined) {
         restore.knowledgeSchemaChange = stepRestore.knowledgeSchemaChange;
       }

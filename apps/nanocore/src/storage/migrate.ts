@@ -2,24 +2,36 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  constants as fsConstants,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  type Stats,
   statSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { access, lstat, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { copyFileForCut, createPrivateTree, removePrivateTree } from '@openkit/storage';
 import Database from 'better-sqlite3';
 import { BetterSQLiteSession } from 'drizzle-orm/better-sqlite3';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { BootConfigError } from '../config/mode.js';
-import { makeVaultHistoryInert } from '../vault/vault-portable.js';
-import { controlStoreFor, type StorageReadTx, type StorageWriteTx } from './control-store.js';
+import { RestoreSourceUnreadableError } from '../workspace/data-root-restore-record.js';
+import {
+  controlStoreFor,
+  type StorageReadTx,
+  type StorageWriteTx,
+  type SyncValue,
+} from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import type { StorageOwner, StorageUnavailable } from './storage-owner.js';
@@ -964,8 +976,11 @@ export function finishRestoredWorkspaceGeneration(
       throw new Error(`Another database is at the place of the restore: ${targetPath}${suffix}`);
   const copied = new Database(`${targetPath}.creating`, { fileMustExist: true });
   finishWorkspaceGeneration(targetPath, copied, (sqlite) => {
+    sqlite.pragma('secure_delete = ON');
     const store = controlStoreFor(sqlite);
     change((work) => store.write(work));
+    // Rebuild the private file before the final checkpoint removes the previous pages.
+    sqlite.exec('VACUUM');
   });
 }
 
@@ -1209,7 +1224,7 @@ export function isProvenSqliteSidecarPath(
 export function snapshotSqliteToPortableCopy(
   sourcePath: string,
   destinationPath: string,
-  options?: { readonly scrubVault?: boolean | undefined }
+  options?: { readonly scrubVault?: ((copy: Database.Database) => void) | undefined }
 ): void {
   mkdirSync(dirname(destinationPath), { recursive: true });
   rmSync(destinationPath, { force: true });
@@ -1220,13 +1235,14 @@ export function snapshotSqliteToPortableCopy(
     source.close();
   }
   chmodSync(destinationPath, 0o600);
-  if (options?.scrubVault) {
+  const scrubVault = options?.scrubVault;
+  if (scrubVault) {
     const dest = new Database(destinationPath, { fileMustExist: true });
     try {
       dest.pragma('secure_delete = ON');
       dest
         .transaction(() => {
-          makeVaultHistoryInert(dest);
+          scrubVault(dest);
         })
         .immediate();
       dest.exec('VACUUM');
@@ -1408,6 +1424,174 @@ export function readWorkspaceMemberStatusInGenerationReadOnly(
       | { readonly status: 'active' | 'removed'; readonly revision: number }
       | undefined;
     return row ?? null;
+  } finally {
+    sqlite.close();
+  }
+}
+
+// A missing entry is a fact about the directory. A failed lookup alone proves nothing.
+export async function restoreFileStat(path: string): Promise<Stats | undefined> {
+  try {
+    return await lstat(path);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException)?.code !== 'ENOENT') throw cause;
+    const parent = dirname(path);
+    if (parent === path) throw cause;
+    const directory = await restoreFileStat(parent);
+    if (directory && (await readdir(parent)).includes(basename(path))) throw cause;
+    return undefined;
+  }
+}
+
+function checkRestoreIntegrity(sqlite: Database.Database): void {
+  let result: unknown;
+  try {
+    result = sqlite.pragma('integrity_check', { simple: true });
+  } catch (cause) {
+    if (
+      cause instanceof Database.SqliteError &&
+      (cause.code === 'SQLITE_NOTADB' || cause.code === 'SQLITE_CORRUPT')
+    ) {
+      throw new RestoreSourceUnreadableError(`SQLite error (${cause.code})`, { cause });
+    }
+    throw cause;
+  }
+  if (typeof result !== 'string' || !result.trim())
+    throw new Error('SQLite returned no integrity result.');
+  if (result !== 'ok') throw new RestoreSourceUnreadableError('SQLite integrity check failed');
+}
+
+/**
+ * Measures the largest SQLite database family (base + optional WAL/journal sidecars) in a Data Root
+ * so restore free-space checks account for peak private read-only inspection copies.
+ */
+export function measurePeakSqliteFamilyBytes(root: string | null): bigint {
+  if (!root) return 0n;
+  let peak = 0n;
+  const familyBytes = (sqlitePath: string): bigint => {
+    let total = 0n;
+    for (const candidate of [sqlitePath, `${sqlitePath}-wal`, `${sqlitePath}-journal`]) {
+      const stat = lstatSync(candidate, { throwIfNoEntry: false });
+      if (stat?.isFile()) total += BigInt(stat.size);
+    }
+    return total;
+  };
+  const scan = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        scan(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith('.sqlite')) {
+        const bytes = familyBytes(fullPath);
+        if (bytes > peak) peak = bytes;
+      }
+    }
+  };
+  for (const sub of ['server', 'workspaces']) {
+    const path = join(root, sub);
+    if (lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) scan(path);
+  }
+  return peak;
+}
+
+/**
+ * Copies one SQLite database and any committed WAL/journal sidecars into a private temporary
+ * directory, verifies SQLite integrity without ever writing to the source directory (so read-only
+ * disks are accepted), and runs `read` inside a `query_only = ON` read view.
+ *
+ * Only a verified missing or invalid file, a failed integrity check, or explicit record
+ * rejection establishes damage. Access, copy and query failures stop the inspection.
+ */
+export async function withPrivateReadOnlyDatabase<T>(
+  sourceDbPath: string,
+  read: (tx: StorageReadTx) => T | Promise<T>,
+  scratchParentDir: string = tmpdir()
+): Promise<T> {
+  const files: { path: string; suffix: string; size: number }[] = [];
+  for (const suffix of ['', '-wal', '-journal']) {
+    const path = sourceDbPath + suffix;
+    const stat = await restoreFileStat(path);
+    if (!stat) {
+      if (suffix) continue;
+      throw new RestoreSourceUnreadableError('database: file is missing');
+    }
+    if (!stat.isFile()) {
+      const subject = suffix ? `database ${suffix} sidecar` : 'database path';
+      throw new RestoreSourceUnreadableError(`${subject} is not a regular file`);
+    }
+    if (!suffix && stat.size === 0)
+      throw new RestoreSourceUnreadableError('database file is empty');
+    await access(path, fsConstants.R_OK);
+    files.push({ path, suffix, size: stat.size });
+  }
+
+  // Creating the private copy tree and copying bytes into it are local staging operations:
+  // ENOSPC, EROFS, or destination permission errors must NOT be masked as an unreadable source.
+  const inspectionRoot = await createPrivateTree(scratchParentDir, '.openkit-restore-ro-');
+  const copiedPath = join(inspectionRoot, basename(sourceDbPath));
+  let sqlite: Database.Database | undefined;
+  try {
+    for (const file of files) {
+      await copyFileForCut({
+        sourcePath: file.path,
+        destinationPath: copiedPath + file.suffix,
+        maxBytes: file.size,
+      });
+    }
+
+    // Only SQLite recovery of a private WAL or journal needs a writable copy.
+    sqlite = new Database(copiedPath, { fileMustExist: true, readonly: files.length === 1 });
+    checkRestoreIntegrity(sqlite);
+    sqlite.pragma('query_only = ON');
+    return await read(createStagingReadTx(sqlite));
+  } finally {
+    try {
+      sqlite?.close();
+    } finally {
+      await removePrivateTree(inspectionRoot);
+    }
+  }
+}
+
+/**
+ * Runs one atomic `ControlStore.write` transaction against a staged, stopped-server SQLite
+ * database without altering its migration ledger, then checkpoints and returns it to clean
+ * `DELETE` journal mode.
+ */
+export function withStagedDatabaseWrite<T>(
+  stagedDbPath: string,
+  scope: 'core' | 'workspace' | 'nanohost',
+  write: (tx: StorageWriteTx) => SyncValue<T>
+): SyncValue<T> {
+  const sqlite = new Database(stagedDbPath, { fileMustExist: true });
+  try {
+    const store = controlStoreFor(sqlite);
+    const binding =
+      scope === 'core'
+        ? ({ ownerModule: 'Workspace', scope: 'core', allowedObjects: ['Workspace'] } as const)
+        : undefined;
+    const result = store.write(write, binding ? { binding } : undefined);
+    const checkpoint = sqlite.pragma('wal_checkpoint(TRUNCATE)') as Array<{
+      readonly busy: number;
+      readonly log: number;
+      readonly checkpointed: number;
+    }>;
+    if (
+      !Array.isArray(checkpoint) ||
+      checkpoint.length !== 1 ||
+      checkpoint[0]!.busy !== 0 ||
+      checkpoint[0]!.log !== checkpoint[0]!.checkpointed
+    ) {
+      throw new Error(`Staged ${scope} database failed truncating WAL checkpoint.`);
+    }
+    if (sqlite.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+      throw new Error(`Staged ${scope} database requires clean DELETE journal closure.`);
+    }
+    if (sqlite.pragma('integrity_check', { simple: true }) !== 'ok') {
+      throw new Error(`Staged ${scope} database failed integrity check.`);
+    }
+    return result;
   } finally {
     sqlite.close();
   }

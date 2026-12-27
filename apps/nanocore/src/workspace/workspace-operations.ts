@@ -111,6 +111,7 @@ import {
 import type { ReloadRestoredWorkspace } from './workspace-restore-steps.js';
 import {
   captureWorkspaceBackupOffMain,
+  confirmWorkspaceRestore,
   downloadWorkspaceBackupOffMain,
   restoreWorkspaceBackupOffMain,
   verifyWorkspaceBackupOffMain,
@@ -1829,6 +1830,22 @@ export function createWorkspaceOperations(
           recheck: context.recheckAdmission,
           signal: context.signal,
         });
+      } catch (error) {
+        throwWorkspaceError(error);
+      }
+    },
+
+    'workspace.restore-confirm': async (value, context) => {
+      try {
+        if (
+          context.kind !== 'public' ||
+          context.modelRole !== null ||
+          context.ingress === 'remote-mcp'
+        )
+          throw accessDenied();
+        const actor = context.actor;
+        await context.recheckAdmission?.();
+        return await confirmWorkspaceRestore(dataRoot, actor, value);
       } catch (error) {
         throwWorkspaceError(error);
       }

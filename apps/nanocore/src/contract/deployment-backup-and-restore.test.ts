@@ -21,6 +21,7 @@ import {
   runRestoreCommand,
   seedTeam,
   startCore,
+  WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import {
   lastToolResult,
@@ -57,20 +58,25 @@ function start(dataRoot: string): Promise<Core> {
 async function call(
   core: Core,
   operation: string,
-  input: Readonly<Record<string, unknown>>
+  input: Readonly<Record<string, unknown>>,
+  caller: Caller = team.administrator.session
 ): Promise<Reply> {
   const deadline = Date.now() + 30_000;
   for (;;) {
-    const reply = await core.call(operation, input, team.administrator.session);
+    const reply = await core.call(operation, input, caller);
     if (reply.body?.code !== 'workspace_frozen' || Date.now() > deadline) return reply;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
 
-async function readContent(core: Core, reads = content): Promise<unknown[]> {
+async function readContent(
+  core: Core,
+  reads = content,
+  caller: Caller = team.administrator.session
+): Promise<unknown[]> {
   const bodies: unknown[] = [];
   for (const { operation, input, marker } of reads) {
-    const reply = await call(core, operation, input);
+    const reply = await call(core, operation, input, caller);
     expect(ok(reply) && reply.raw).toContain(marker);
     bodies.push(reply.body);
   }
@@ -83,8 +89,22 @@ async function workCopy() {
   return { backupRoot, dataRoot: join(dirname(backupRoot), 'restored') };
 }
 
-const restore = ({ backupRoot, dataRoot }: { backupRoot: string; dataRoot: string }) =>
-  runRestoreCommand('--backup-root', backupRoot, '--data-root', dataRoot);
+const restore = ({
+  backupRoot,
+  dataRoot,
+  replaces,
+}: {
+  backupRoot: string;
+  dataRoot: string;
+  replaces?: string;
+}) =>
+  runRestoreCommand(
+    '--backup-root',
+    backupRoot,
+    '--data-root',
+    dataRoot,
+    ...(replaces === undefined ? [] : ['--replaces', replaces])
+  );
 
 /** Every file below a directory, which may not exist. */
 async function filesIn(root: string): Promise<string[]> {
@@ -156,7 +176,7 @@ describe('a backup of the whole deployment', () => {
     const manifest = JSON.parse(
       await readFile(join(target.backupRoot, 'openkit-data-root-backup.json'), 'utf8')
     ) as { backupCompletedAt: string };
-    const { code, output } = await restore(target);
+    const { code, output } = await restore({ ...target, replaces: made.dataRoot });
     expect(code, output).toBe(0);
     const report = JSON.parse(output) as {
       backupCreatedAt: string;
@@ -175,7 +195,8 @@ describe('a backup of the whole deployment', () => {
         await core.kill();
         core = await start(target.dataRoot);
       }
-      expect(await readContent(core)).toEqual(original);
+      const restoredAdmin = await openSession(core, 'administrator', 'sign-in');
+      expect(await readContent(core, content, restoredAdmin.session)).toEqual(original);
       const { workspaceId, owner, member, outsider } = team;
       for (const [name, person] of Object.entries({ owner, member, outsider })) {
         const { userId, session } = await openSession(core, name);
@@ -183,7 +204,7 @@ describe('a backup of the whole deployment', () => {
         const { status } = await core.call('workspace.read', { workspaceId }, session);
         expect(status, name).toBe(name === 'outsider' ? 403 : 200);
       }
-      const listed = await call(core, 'workspace.list', {});
+      const listed = await call(core, 'workspace.list', {}, restoredAdmin.session);
       expect(ok(listed) && listed.raw).not.toContain('Created after the backup');
     }
   });
@@ -192,9 +213,11 @@ describe('a backup of the whole deployment', () => {
     // A-FLT-57, A-STO-31
     const { reads, bodies } = knowledge();
     const target = await workCopy();
-    const { code, output } = await restore(target);
+    const { code, output } = await restore({ ...target, replaces: made.dataRoot });
     expect(code, output).toBe(0);
-    expect(await readContent(await start(target.dataRoot), reads)).toEqual(bodies);
+    const core = await start(target.dataRoot);
+    const restoredAdmin = await openSession(core, 'administrator', 'sign-in');
+    expect(await readContent(core, reads, restoredAdmin.session)).toEqual(bodies);
   });
 
   it('gives back the text of each notebook and what waits for a decision', async () => {
@@ -222,11 +245,21 @@ describe('a backup of the whole deployment', () => {
 
     const restored = join(dirname(dataRoot), 'restored');
     const backupRoot = join(`${dataRoot}.backups`, backupId);
-    const { code, output } = await restore({ backupRoot, dataRoot: restored });
+    const { code, output } = await restore({ backupRoot, dataRoot: restored, replaces: dataRoot });
     expect(code, output).toBe(0);
     core = await open(restored);
+    const restoredTeam = {
+      ...team,
+      administrator: await openSession(core, 'administrator', 'sign-in'),
+      owner: await openSession(core, 'owner', 'sign-in'),
+    };
+    const restoredNotebooks = openThreeNotebooks({
+      core: () => core,
+      provider,
+      team: restoredTeam,
+    });
     for (const name of THREE_NOTEBOOKS) {
-      const notebook = notebooks[name];
+      const notebook = restoredNotebooks[name];
       const seen = waiting.get(name)!;
       expect(await notebook.holding('granite'), name).toEqual(['crane']);
       expect(await notebook.read(seen.proposalId), name).toEqual(seen);
@@ -242,11 +275,15 @@ describe('a backup of the whole deployment', () => {
       const target = await workCopy();
       const file = join(target.backupRoot, path);
       await (how === 'changed' ? appendFile(file, 'x') : unlink(file));
-      const { code, output } = await restore(target);
+      const { code, output } = await restore({ ...target, replaces: 'none' });
       expect(code, `${path}: ${output}`).not.toBe(0);
       expect(await filesIn(target.dataRoot)).toEqual([]);
       // The refusal does not stand in the way of an intact backup.
-      const retry = await restore({ backupRoot: made.backupRoot, dataRoot: target.dataRoot });
+      const retry = await restore({
+        backupRoot: made.backupRoot,
+        dataRoot: target.dataRoot,
+        replaces: made.dataRoot,
+      });
       expect(retry.code, retry.output).toBe(0);
     }
   });
@@ -376,17 +413,17 @@ describe('a backup of the whole deployment', () => {
       const { session } = administrator;
       const id = 'server.jsonc';
       const { content, file: state } = ok(await core.call('runtime.file-read', { id }, session));
-      const server = { ...JSON.parse(content).server, cors: { origins: [origin] } };
+      const server = { ...JSON.parse(content).server, cors: { origins: [WEB_ORIGIN, origin] } };
       const next = JSON.stringify({ ...JSON.parse(content), server });
       const change = { id, kind: 'server', content: next, expectedRevision: state.revision };
       ok(await core.call('runtime.file-update', change, session));
     });
     /** How many changes of the configuration the Audit of a deployment names. */
-    const recordedChanges = async (from: Core) => {
+    const recordedChanges = async (from: Core, caller: Caller) => {
       let count = 0;
       for (let cursor: string | undefined; ; ) {
         const input = { limit: 100, ...(cursor === undefined ? {} : { cursor }) };
-        const listed = ok(await call(from, 'audit.server-list', input));
+        const listed = ok(await call(from, 'audit.server-list', input, caller));
         const actions = listed.auditEvents.map(({ action }: { action: string }) => action);
         count += actions.filter((action: string) => action === 'server.config.update').length;
         if (!listed.nextCursor) return count;
@@ -414,16 +451,33 @@ describe('a backup of the whole deployment', () => {
     for (const { backupId, before } of backups) {
       const restored = join(dirname(dataRoot), `restored-${backupId}`);
       const backupRoot = join(`${dataRoot}.backups`, backupId);
-      const { code, output } = await restore({ backupRoot, dataRoot: restored });
+      const { code, output } = await restore({
+        backupRoot,
+        dataRoot: restored,
+        replaces: dataRoot,
+      });
       expect(code, output).toBe(0);
       core = await start(restored);
+      const reopenedSessions = new Map<Caller, Caller>([
+        [administrator.session, (await openSession(core, 'administrator', 'sign-in')).session],
+        [owner.session, (await openSession(core, 'owner', 'sign-in')).session],
+        [member.session, (await openSession(core, 'member', 'sign-in')).session],
+        [outsider.session, (await openSession(core, 'outsider', 'sign-in')).session],
+      ]);
+      const reopenedAdmin = reopenedSessions.get(administrator.session)!;
       for (const { operation, input, reader, marker } of before) {
-        const reply = await core.call(operation, { ...input }, reader);
+        const reply = await core.call(
+          operation,
+          { ...input },
+          reopenedSessions.get(reader) ?? reader
+        );
         expect(ok(reply) && reply.raw).toContain(marker);
       }
-      const { content } = ok(await call(core, 'runtime.file-read', { id: 'server.jsonc' }));
+      const { content } = ok(
+        await call(core, 'runtime.file-read', { id: 'server.jsonc' }, reopenedAdmin)
+      );
       const last = /web-(\d+)\.example/.exec(content);
-      expect(await recordedChanges(core)).toBe(last ? Number(last[1]) + 1 : 0);
+      expect(await recordedChanges(core, reopenedAdmin)).toBe(last ? Number(last[1]) + 1 : 0);
       await core.stop();
     }
   });
@@ -453,7 +507,11 @@ describe('a backup of the whole deployment', () => {
       if (acknowledged !== undefined) expect(names).toContain(acknowledged);
       for (const name of names) {
         const target = join(dirname(dataRoot), `restored-${name}`);
-        const { code } = await restore({ backupRoot: join(backups, name), dataRoot: target });
+        const { code } = await restore({
+          backupRoot: join(backups, name),
+          dataRoot: target,
+          replaces: dataRoot,
+        });
         // A backup that Core never reported as complete is either whole or refused.
         if (name === acknowledged) expect(code).toBe(0);
         if (code !== 0) {
@@ -461,7 +519,8 @@ describe('a backup of the whole deployment', () => {
           continue;
         }
         core = await start(target);
-        expect(await readContent(core)).toEqual(original);
+        const reopenedAdmin = await openSession(core, 'administrator', 'sign-in');
+        expect(await readContent(core, content, reopenedAdmin.session)).toEqual(original);
         await core.stop();
       }
     }
@@ -561,16 +620,22 @@ describe('a backup of the whole deployment', () => {
     expect(preUseRestore.code, preUseRestore.output).toBe(0);
     expect(existsSync(join(dataRoot, 'server', 'knowledge', 'knowledge.sqlite'))).toBe(false);
     core = await start(dataRoot);
+    const reopenedAdmin = await openSession(core, 'administrator', 'sign-in');
     const retrieval = ok(
-      await call(core, 'knowledge.retrieval', {
-        workspaceId: inTheBackup.id,
-        query: 'beacon',
-        sourceScope: 'server',
-      })
+      await call(
+        core,
+        'knowledge.retrieval',
+        {
+          workspaceId: inTheBackup.id,
+          query: 'beacon',
+          sourceScope: 'server',
+        },
+        reopenedAdmin.session
+      )
     );
     expect(retrieval.selected).toEqual([]);
     expect(retrieval.notebookRevision).toBeNull();
-    ok(await call(core, 'audit.server-list', { limit: 10 }));
+    ok(await call(core, 'audit.server-list', { limit: 10 }, reopenedAdmin.session));
     expect(existsSync(join(dataRoot, 'server', 'knowledge', 'knowledge.sqlite'))).toBe(false);
     await core.stop();
 
@@ -598,7 +663,11 @@ describe('a backup of the whole deployment', () => {
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
     const emptyTarget = join(dirname(postUseBackupCopy), 'restored-missing-sk');
-    const refused = await restore({ backupRoot: postUseBackupCopy, dataRoot: emptyTarget });
+    const refused = await restore({
+      backupRoot: postUseBackupCopy,
+      dataRoot: emptyTarget,
+      replaces: 'none',
+    });
     expect(refused.code, refused.output).not.toBe(0);
     expect(refused.output).toContain('server/knowledge/knowledge.sqlite');
     expect(refused.output).not.toContain('server/db/core.sqlite');
@@ -648,7 +717,7 @@ describe('a backup of the whole deployment', () => {
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
     const manifestBefore = await readFile(manifestPath);
 
-    const refused = await restore(target);
+    const refused = await restore({ ...target, replaces: 'none' });
     expect(refused.code, refused.output).not.toBe(0);
     expect(refused.output).toContain(
       'This backup was made by a different version of OpenKit and this version cannot restore it.'

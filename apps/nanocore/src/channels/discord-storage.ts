@@ -22,6 +22,7 @@ import {
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
+  type StorageWriteTx,
   storageIdempotencyKey,
 } from '../storage/core-write-operation-table.js';
 import { parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
@@ -486,3 +487,89 @@ export const discordStorage = defineOwnerStorageOperations('Channels', {
     handler: (ctx, input: z.output<typeof disclosure>) => disclosed(ctx.tx, input),
   },
 });
+
+interface ChannelAccountBindingRow {
+  readonly revision: string;
+  readonly channel_kind: string;
+  readonly external_account_id: string;
+  readonly user_id: string;
+  readonly paired_at: number;
+  readonly revoked_at: number | null;
+}
+
+/** Read-only snapshot of Discord channel pairings from a replaced Core database for restore reconciliation. */
+export interface RestoreChannelBindingsSnapshot {
+  readonly rows: readonly ChannelAccountBindingRow[];
+}
+
+/** Result counts from reconciling Discord pairings, challenges, and disclosures during whole-deployment restore. */
+export interface ReconcileChannelsOnRestoreResult {
+  readonly endedChannelBindings: number;
+  readonly endedChannelChallenges: number;
+  readonly endedChannelDisclosures: number;
+}
+
+/** Reads channel account bindings from one read-only Core database for restore comparison. */
+export function readChannelBindingsForRestoreInTx(
+  tx: StorageReadTx
+): RestoreChannelBindingsSnapshot {
+  const rows = tx.all<ChannelAccountBindingRow>(
+    `SELECT revision, channel_kind, external_account_id, user_id, paired_at, revoked_at
+     FROM channel_account_bindings`
+  );
+  return { rows };
+}
+
+/**
+ * Reconciles channel pairings, open pairing challenges, and disclosures in a staged Core restore
+ * database. Challenges and disclosures always end; pairings stay active only when active with the
+ * same revision and identity on both sides and an active User (A-IDN-13, A-FLT-74).
+ */
+export function reconcileChannelsOnRestoreInTx(
+  stagedTx: StorageWriteTx,
+  replaced: RestoreChannelBindingsSnapshot | null,
+  now: Date
+): ReconcileChannelsOnRestoreResult {
+  const nowMs = now.getTime();
+  const endedChannelChallenges = stagedTx.run(
+    'UPDATE channel_pairing_challenges SET consumed_at = ? WHERE consumed_at IS NULL',
+    nowMs
+  ).changes;
+  const endedChannelDisclosures = stagedTx.run('DELETE FROM channel_disclosures').changes;
+
+  if (!replaced) {
+    const endedChannelBindings = stagedTx.run(
+      'UPDATE channel_account_bindings SET revoked_at = ? WHERE revoked_at IS NULL',
+      nowMs
+    ).changes;
+    return { endedChannelBindings, endedChannelChallenges, endedChannelDisclosures };
+  }
+
+  const replacedByRevision = new Map(replaced.rows.map((row) => [row.revision, row]));
+  const stagedActive = stagedTx.all<ChannelAccountBindingRow>(
+    `SELECT revision, channel_kind, external_account_id, user_id, paired_at, revoked_at
+     FROM channel_account_bindings
+     WHERE revoked_at IS NULL`
+  );
+  let endedChannelBindings = 0;
+  for (const row of stagedActive) {
+    const present = replacedByRevision.get(row.revision);
+    const activeOnBoth =
+      isCanonicalUserActiveInTx(stagedTx, row.user_id) &&
+      present !== undefined &&
+      present.revoked_at === null &&
+      present.channel_kind === row.channel_kind &&
+      present.external_account_id === row.external_account_id &&
+      present.user_id === row.user_id;
+    if (!activeOnBoth) {
+      stagedTx.run(
+        'UPDATE channel_account_bindings SET revoked_at = ? WHERE revision = ? AND revoked_at IS NULL',
+        present?.revoked_at ?? nowMs,
+        row.revision
+      );
+      endedChannelBindings += 1;
+    }
+  }
+
+  return { endedChannelBindings, endedChannelChallenges, endedChannelDisclosures };
+}

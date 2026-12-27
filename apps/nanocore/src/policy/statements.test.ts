@@ -2,6 +2,7 @@ import type { PolicyBindingV1, PolicyDocumentV1 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import { describe, expect, it } from 'vitest';
 import {
+  checkPolicyDocument,
   preparePolicyDocument,
   selectHumanActionConditions,
   selectHumanToolConditions,
@@ -742,26 +743,32 @@ describe('Policy groups in restrictions (sprint-access 4.2)', () => {
     expect(validDoc.groups).toEqual([{ id: 'contractors', members: [userB] }]);
 
     // User container with group subject is explicitly refused, naming accepted forms.
-    expect(() =>
-      validatePolicyDocument({
-        schemaVersion: 1,
-        groups: [{ id: 'contractors', members: [userB] }],
-        statements: [
-          {
-            ...serverProhibit,
-            scope: {
-              ...serverProhibit.scope,
-              resources: [
-                {
-                  kind: 'container',
-                  container: { owner: { kind: 'user', userId: userB }, kind: 'user', id: userB },
-                },
-              ],
-            },
+    const userContainerGroupDoc = {
+      schemaVersion: 1,
+      groups: [{ id: 'contractors', members: [userB] }],
+      statements: [
+        {
+          ...serverProhibit,
+          scope: {
+            ...serverProhibit.scope,
+            resources: [
+              {
+                kind: 'container',
+                container: { owner: { kind: 'user', userId: userB }, kind: 'user', id: userB },
+              },
+            ],
           },
-        ],
-      })
-    ).toThrow(/user-container restrictions.*Server and Workspace container prohibitions/);
+        },
+      ],
+    };
+    const checked = checkPolicyDocument(userContainerGroupDoc);
+    expect(checked).toBeInstanceOf(Error);
+    expect((checked as Error).message).toMatch(
+      /user-container restrictions.*Server and Workspace container prohibitions/
+    );
+    expect(() => validatePolicyDocument(userContainerGroupDoc)).toThrow(
+      /user-container restrictions.*Server and Workspace container prohibitions/
+    );
   });
 
   it('treats member-only group edits as statement changes, updates effective digests, and evaluates Tool/Action conditions and scope containment via one owner', () => {

@@ -99,7 +99,7 @@ describe('once-per-revision Policy validation and compilation cache (policy-vali
       schemaVersion: 1,
       statements: Array.from({ length: 20 }, (_, i) => makeActionProhibition(i)),
     };
-    const parseSpy = vi.spyOn(PolicyDocumentV1Schema, 'parse');
+    const parseSpy = vi.spyOn(PolicyDocumentV1Schema, 'safeParse');
     try {
       const frozen = validatePolicyDocument(rawDoc);
       expect(parseSpy).toHaveBeenCalledTimes(1);
@@ -210,7 +210,7 @@ describe('once-per-revision Policy validation and compilation cache (policy-vali
     // registerCompiledPolicyDocument accelerates compiledPolicyDocument without bypassing validatePolicyDocument.
     const registered = registerCompiledPolicyDocument(frozenA);
     expect(compiledPolicyDocument(registered).authorIds).toEqual([adminId]);
-    const parseSpy = vi.spyOn(PolicyDocumentV1Schema, 'parse');
+    const parseSpy = vi.spyOn(PolicyDocumentV1Schema, 'safeParse');
     try {
       expect(() => validatePolicyDocument(registered)).toThrow(
         'This Policy form must remain inactive.'

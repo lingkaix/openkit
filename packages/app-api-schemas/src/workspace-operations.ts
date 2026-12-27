@@ -86,6 +86,28 @@ export const WORKSPACE_OPERATION_DEFINITIONS = {
     policyOperation: 'workspace.lifecycle',
     mutating: true,
   },
+  'workspace.restore-confirm': {
+    stability: 'release-coupled',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    description:
+      'Confirm one Workspace restore after checking the credentials. This gives back no permission.',
+    inputSchema: z.strictObject({
+      ...workspaceSelector,
+      restoreId: z.string().regex(/^[0-9a-f]{64}(?![\s\S])/),
+    }),
+    outputSchema: z.strictObject({
+      ...workspaceSelector,
+      restoreId: z.string(),
+      confirmedAt: z.iso.datetime(),
+    }),
+    credentials: ['local-user', 'user-session', 'deployment-administrator'],
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    policyOperation: 'workspace.lifecycle',
+    mutating: true,
+  },
   'workspace.archive': {
     ...lifecycleCommand,
     outputSchema: lifecycleCommand.outputSchema.extend({

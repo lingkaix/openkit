@@ -202,6 +202,8 @@ const ReferenceRevokeInputSchema = VaultOwnerTargetSchema.extend({
 
 const ReferenceRebindInputSchema = z
   .object({
+    sourceReferenceId: z.string().min(1),
+    actor: ActorRefSchema,
     referenceId: z.string().min(1),
     workspaceId: z.string().min(1),
     sealed: StoredMaterialSchema,
@@ -652,7 +654,8 @@ function markReferenceStopWishesInTx(
     readonly used_at: string;
   }>(
     `SELECT use_id, grant_id, plan_id, launch_id, used_at FROM vault_use_records
-     WHERE vault_reference_id = ? AND outcome = 'succeeded' AND launch_id IS NOT NULL`,
+     WHERE vault_reference_id = ? AND outcome = 'succeeded' AND launch_id IS NOT NULL
+       AND holder_end_proof IS NOT 'not-followed'`,
     input.referenceId
   );
   let markedCount = 0;
@@ -683,43 +686,40 @@ function markReferenceStopWishesInTx(
   return { markedCount, launchIds: [...launchIds] };
 }
 
-/**
- * Carries over open emergency stop wishes (`stop_requested_at IS NOT NULL`) from a replaced live
- * Workspace database into a restored generation so an older backup never forgets an unproved stop.
- * Lives in `vault-storage.ts` so `vault_use_records` has one single writer across the repository.
- */
-export function carryOverOpenStopWishesInTx(tx: StorageWriteTx, replaced: StorageReadTx): void {
-  const openWishes = replaced.all<VaultUseRow>(
-    'SELECT * FROM vault_use_records WHERE stop_requested_at IS NOT NULL'
+export function forgetCopiedHolders(copy: { exec(sql: string): unknown }) {
+  copy.exec(`UPDATE vault_use_records SET holder_place_json=NULL, stop_requested_at=NULL,
+    holder_end_proof='not-followed'`);
+}
+
+/** Owner databases have different columns. Copy their complete rows, including additive fields. */
+export function writeRestoredVaultRow(
+  tx: StorageWriteTx,
+  table: 'vault_references' | 'vault_grants' | 'vault_use_records',
+  row: Record<string, unknown>
+) {
+  const [insert, key] = {
+    vault_references: ['INSERT INTO vault_references', 'reference_id'],
+    vault_grants: ['INSERT INTO vault_grants', 'grant_id'],
+    vault_use_records: ['INSERT INTO vault_use_records', 'use_id'],
+  }[table];
+  const columns = Object.keys(row);
+  if (columns.some((column) => !/^[a-z][a-z0-9_]*$/.test(column)))
+    throw new Error('Invalid Vault column.');
+  const names = columns.map((column) => `"${column}"`);
+  tx.run(
+    `${insert} (${names.join(',')}) VALUES (${names.map(() => '?').join(',')})
+    ON CONFLICT(${key}) DO UPDATE SET ${names.map((name) => `${name}=excluded.${name}`).join(',')}`,
+    ...columns.map((name) => row[name])
   );
-  for (const row of openWishes) {
-    mapVaultUseRow(row);
-    tx.run(
-      `INSERT INTO vault_use_records (
-        use_id, owner_scope, workspace_id, vault_reference_id, material_version,
-        resolving_path, grant_id, plan_id, receipt_id, launch_id, capability_call_id, outcome,
-        failure_code, audit_event_id, used_at, stop_requested_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(use_id) DO UPDATE SET
-        stop_requested_at = COALESCE(vault_use_records.stop_requested_at, excluded.stop_requested_at)`,
-      row.use_id,
-      row.owner_scope,
-      row.workspace_id,
-      row.vault_reference_id,
-      row.material_version,
-      row.resolving_path,
-      row.grant_id,
-      row.plan_id,
-      row.receipt_id,
-      row.launch_id,
-      row.capability_call_id,
-      row.outcome,
-      row.failure_code,
-      row.audit_event_id,
-      row.used_at,
-      row.stop_requested_at ?? null
-    );
-  }
+}
+
+export function endRestoredGrants(tx: StorageWriteTx, restoreId: string, now: string) {
+  tx.run(
+    `UPDATE vault_grants SET status='revoked', ended_reason='restore',
+    ended_at=?, ended_by_json=? WHERE status='active' AND ended_at IS NULL`,
+    now,
+    JSON.stringify({ kind: 'system', id: restoreId, responsibleUserId: null })
+  );
 }
 
 function stampOwner<T extends object>(
@@ -2214,16 +2214,22 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         workspaceId: payload.workspaceId,
       };
       const timestamp = payload.now ?? new Date().toISOString();
-      const rebound = ctx.tx.run(
-        `UPDATE vault_references
-         SET backend_locator = NULL, status = 'active', current_version = ?, updated_at = ?
+      const created = ctx.tx.run(
+        `INSERT INTO vault_references (reference_id,display_name,secret_kind,status,current_version,
+          created_at,updated_at,created_by_json,fields_json,workers_may_hold,people_may_see,
+          destinations_json,expires_at)
+         SELECT ?,display_name,secret_kind,'active',?,?,?,?,fields_json,workers_may_hold,
+          people_may_see,destinations_json,expires_at FROM vault_references
          WHERE reference_id = ? AND status = 'unbound' AND ended_at IS NULL`,
+        payload.referenceId,
         payload.currentVersion,
         timestamp,
-        payload.referenceId
+        timestamp,
+        JSON.stringify(payload.actor),
+        payload.sourceReferenceId
       );
-      if (rebound.changes !== 1) {
-        if (!readVaultReferenceInTx(ctx.tx, owner, payload.referenceId))
+      if (created.changes !== 1) {
+        if (!readVaultReferenceInTx(ctx.tx, owner, payload.sourceReferenceId))
           refuse('vault_reference_not_found', 'reference-exists');
         refuse('vault_reference_conflict', 'reference-not-unbound');
       }
@@ -3237,7 +3243,8 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         const result = ctx.tx.run(
           `UPDATE vault_use_records
            SET stop_requested_at = COALESCE(stop_requested_at, ?)
-           WHERE plan_id = ? AND launch_id = ? AND outcome = 'succeeded'`,
+           WHERE plan_id = ? AND launch_id = ? AND outcome = 'succeeded'
+             AND holder_end_proof IS NOT 'not-followed'`,
           payload.requestedAt,
           payload.planId,
           payload.launchId
@@ -4049,6 +4056,8 @@ export async function rebindWorkspaceVaultReferenceOffMain(
   const { value } = await decidedWrite(
     () =>
       getCoreStorageClient(dataRoot).write(target, vaultOps.referenceRebind, {
+        actor: input.actor,
+        sourceReferenceId: input.sourceReferenceId,
         referenceId: input.referenceId,
         workspaceId: input.workspaceId,
         sealed: input.sealed,

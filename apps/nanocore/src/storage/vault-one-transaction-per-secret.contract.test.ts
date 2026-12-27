@@ -6,6 +6,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { revokeVaultProviderCredential } from '../providers/vault-credential-resolver.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
+import { makeVaultHistoryInert } from '../vault/vault-portable.js';
 import {
   advanceVaultReferenceOffMain,
   createVaultReferenceOffMain,
@@ -136,7 +137,7 @@ it('withdraws while locked, waits for a pinned reader and proves erasure on a re
       (f) => existsSync(f) && readFileSync(f).includes(bytes)
     );
   const copy = join(dataRoot, 'copy.sqlite');
-  snapshotSqliteToPortableCopy(workspace.name, copy, { scrubVault: true });
+  snapshotSqliteToPortableCopy(workspace.name, copy, { scrubVault: makeVaultHistoryInert });
   expect(readFileSync(copy).includes(bytes)).toBe(false);
   workspace.exec('BEGIN');
   read();

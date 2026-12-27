@@ -25,7 +25,7 @@ import {
   revokeVaultProviderCredential,
 } from '../providers/vault-credential-resolver.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   FileWorkerError,
   fileWorkerVault,
@@ -35,15 +35,11 @@ import { ensureConfigTemplateSurface, userDbPath } from '../storage/fs-layout.js
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { oldSecretFiles } from '../test-support/legacy-vault.js';
+import { installWorkspaceMoveCopy } from '../test-support/vault-values.js';
 import {
   createLocalWorkspaceFixture,
   type WorkspaceFixture,
 } from '../test-support/workspace-fixture.js';
-import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
-import {
-  captureWorkspaceBackupOffMain,
-  restoreWorkspaceBackupOffMain,
-} from '../workspace/workspace-snapshot-service.js';
 import { createServerMcpVaultOperationImplementations } from './server-mcp-vault-operations.js';
 import { recordVaultAdminAuditEvent } from './vault-admin-audit-events.js';
 import {
@@ -333,33 +329,6 @@ async function approveGrant(asked: {
   });
 }
 
-/** Captures and restores the Workspace, which leaves its Vault references imported and unbound. */
-async function restoreWorkspaceWithImportedVault(): Promise<void> {
-  const { dataRoot, workspaceId } = fixture;
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: true };
-  const backupId = allocateEntityId('wsbak');
-  await captureWorkspaceBackupOffMain(dataRoot, {
-    caller,
-    workspaceId,
-    backupId,
-    purpose: 'backup',
-    requestId: randomUUID(),
-  });
-  await archiveWorkspaceOffMain(dataRoot, {
-    caller,
-    workspaceId,
-    requestId: randomUUID(),
-    modelRole: null,
-  });
-  await restoreWorkspaceBackupOffMain(dataRoot, {
-    caller,
-    workspaceId,
-    backupId,
-    requestId: randomUUID(),
-    acknowledgeLostSafety: true,
-  });
-}
-
 /** Makes what the change needs. `target` is the reference that it changes, when it changes one. */
 async function prepareChange(
   operation: VaultChangeCase
@@ -414,8 +383,6 @@ async function prepareChange(
     return { change: async () => changes[operation]!(), target: referenceId };
   }
 
-  // An imported Workspace knows its secret and has no material for it. Capture and restore make
-  // exactly that shape, because a portable backup omits the material of the Vault.
   let unbound = '';
   if (operation === 'reference-rebind') {
     unbound = (
@@ -424,7 +391,9 @@ async function prepareChange(
         context
       )
     ).referenceId;
-    await restoreWorkspaceWithImportedVault();
+    await shutdownCoreStorageClient(dataRoot);
+    installWorkspaceMoveCopy(dataRoot, workspaceId);
+    expect((await secrets())[unbound]).toBe('unbound');
   }
 
   const secret = { workspaceId, secretKind: 'api-key', material: FIRST } as const;
@@ -505,7 +474,7 @@ async function prepareChange(
     'login-quarantine': () => vaultOps['vault.login-quarantine']({ referenceId: login }, personal),
     'login-release': () => vaultOps['vault.login-release']({ referenceId: login }, personal),
   };
-  return { change: async () => changes[operation]!(), target };
+  return { change: async () => changes[operation]!(), target: unbound || target };
 }
 
 /** What a change does with a secret. A change of a grant or of a login fence leaves every secret as it is. */
@@ -564,6 +533,10 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
     const now = await secrets();
     const isNew = ([id, seen]: [string, string]) => before[id] !== seen;
     const changed = Object.entries(now).filter(isNew);
+    if (operation === 'reference-rebind') {
+      expect(now[target]).toBe('unbound');
+      expect(changed.map(([id]) => id)).not.toContain(target);
+    }
     if (effect === 'creates') expect(changed.map(([, seen]) => seen)).toEqual([given]);
     else if (effect === 'replaces') expect(changed).toEqual([[target, given]]);
     else if (effect === 'withdraws') expect(changed).toEqual([[target, 'revoked']]);

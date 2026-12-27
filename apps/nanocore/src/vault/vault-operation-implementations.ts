@@ -55,6 +55,7 @@ import {
   listOpenExecutionSandboxesOffMain,
   openSandboxLaunchesOf,
 } from '../runtime/execution-turn-storage-ops.js';
+import { fileWorkerListWorkspaceBackups } from '../storage/file-worker-client.js';
 import { refreshCodexLoginMaterial } from './codex-login-refresh.js';
 import {
   buildWithdrawalPreview,
@@ -1607,6 +1608,7 @@ export function createVaultOperationImplementations(dependencies: {
         );
         return {
           ...projectReference(value),
+          ...(await retainedBackups(coreDb.dataRoot, workspaceId)),
           storedValueErased,
           providerRevocationUrl: providerRevocationUrlForSecretKind(value.secretKind),
           keptByTurns,
@@ -2160,12 +2162,13 @@ export function createVaultOperationImplementations(dependencies: {
         return vaultFailure('Vault backend is not available.', 'vault_backend_not_available', 423);
       }
 
+      const newReferenceId = allocateEntityId('vault');
       const rebind = () =>
         backend.store(
           {
             material: Buffer.from(input.materialBase64, 'base64'),
             metadata: { ownerScope: 'workspace', workspaceId },
-            referenceId,
+            referenceId: newReferenceId,
           },
           (currentVersion, sealed) =>
             publicMutation(
@@ -2173,7 +2176,9 @@ export function createVaultOperationImplementations(dependencies: {
               {
                 sealed,
                 currentVersion,
-                referenceId,
+                actor: c.actorRef,
+                sourceReferenceId: referenceId,
+                referenceId: newReferenceId,
                 workspaceId,
               },
               c,
@@ -2422,6 +2427,7 @@ export function createVaultOperationImplementations(dependencies: {
       );
       return {
         ...projectReference(value),
+        ...(await retainedBackups(coreDb.dataRoot, workspaceId)),
         storedValueErased,
         stoppedTurns,
         stillMayHave,
@@ -2577,6 +2583,23 @@ function projectLogin(reference: VaultReferenceRecord): VaultLoginView {
     quarantined: reference.login.quarantined,
     observations: null,
   };
+}
+
+async function retainedBackups(dataRoot: string, workspaceId: string) {
+  try {
+    const { backups, unreadable } = await fileWorkerListWorkspaceBackups({ dataRoot, workspaceId });
+    return {
+      backups: backups.flatMap(({ backupId, createdAt, purpose, asFound }) =>
+        purpose === 'backup' || purpose === 'preservation'
+          ? [{ backupId, createdAt, kind: asFound ? ('asFound' as const) : purpose }]
+          : []
+      ),
+      backupInventoryComplete: unreadable.length === 0,
+    };
+  } catch (error) {
+    logRedactedErrorCause('workspace.backup_inventory_unavailable', error);
+    return { backups: [], backupInventoryComplete: false };
+  }
 }
 
 /** Select public metadata explicitly, excluding backend locators and display content; native Workspace creation and ownership checks establish the narrower type, and shared framing validates it. */

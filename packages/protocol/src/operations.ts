@@ -1628,6 +1628,14 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'workspace',
     },
   },
+  'workspace.restore-confirm': {
+    binding: 'json',
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    mutating: true,
+    policyOperation: 'workspace.lifecycle',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'independent', owner: 'workspace' },
+  },
   'workspace.archive': {
     binding: 'json',
     scope: {

@@ -88,6 +88,9 @@ function isWorkspaceContainer(
   );
 }
 
+/** A named feature can be absent from this release even in a well-formed document. */
+export class UnavailablePolicyFeature extends Error {}
+
 /** Derives supported points from the same operation definition, without another registry. */
 export function policyOperationDefinition(operation: string): {
   readonly policyOperation: OperationPolicy;
@@ -96,6 +99,14 @@ export function policyOperationDefinition(operation: string): {
     'stages' | 'modes' | 'participantKinds' | 'gateResults' | 'gateFailures'
   >;
 } {
+  const definition = checkPolicyOperation(operation);
+  if (definition instanceof Error) throw definition;
+  return definition;
+}
+
+function checkPolicyOperation(
+  operation: string
+): ReturnType<typeof policyOperationDefinition> | Error {
   if (operation === 'mcp.definition.approve')
     return {
       policyOperation: OPERATION_METADATA['approval.respond'].policyOperation,
@@ -108,12 +119,12 @@ export function policyOperationDefinition(operation: string): {
       },
     };
   if (!Object.hasOwn(OPERATION_METADATA, operation))
-    throw new Error('Policy operation is unavailable.');
+    return new UnavailablePolicyFeature('Policy operation is unavailable.');
   const definition = (OPERATION_METADATA as Readonly<Record<string, OperationMetadata>>)[
     operation
   ]!;
   const points = definition.insertionPoints;
-  if (!points) throw new Error('Policy insertion points are unavailable.');
+  if (!points) return new UnavailablePolicyFeature('Policy insertion points are unavailable.');
   return { policyOperation: definition.policyOperation, points };
 }
 
@@ -208,16 +219,20 @@ export function groupWithoutSwitch(
   statement: PolicyDocumentV1['statements'][number]
 ): string | null {
   const control = serverControl(statement);
+  if (control instanceof Error) throw control;
   return control?.kind === 'route-group-switch' && GROUPS_WITHOUT_SWITCH.has(control.id)
     ? control.id
     : null;
 }
 
 /** Reserved Server controls activate fixed narrowing templates, never a requesting Agent grant. */
-function serverControl(statement: PolicyDocumentV1['statements'][number]): {
-  kind: 'route-group-switch' | 'context-preset';
-  id: string;
-} | null {
+function serverControl(statement: PolicyDocumentV1['statements'][number]):
+  | {
+      kind: 'route-group-switch' | 'context-preset';
+      id: string;
+    }
+  | null
+  | Error {
   const resources = [...statement.scope.resources];
   if (statement.kind === 'binding') resources.push(...statement.inputDisclosure.resources);
   const kinds = new Set(
@@ -232,7 +247,7 @@ function serverControl(statement: PolicyDocumentV1['statements'][number]): {
   const kind = kinds.has('context-preset') ? 'context-preset' : 'route-group-switch';
   const label = kind === 'context-preset' ? 'Context presets' : 'Route-group switches';
   if (statement.kind !== 'permission')
-    throw new Error(`${label} require an ordinary human permission.`);
+    return new Error(`${label} require an ordinary human permission.`);
   const subject = statement.scope.subjects[0];
   const resource = statement.scope.resources[0];
   const anchor = statement.lifetime.anchor;
@@ -259,11 +274,11 @@ function serverControl(statement: PolicyDocumentV1['statements'][number]): {
     (kind === 'route-group-switch' && statement.lifetime.notAfter !== undefined) ||
     statement.lifetime.uses !== undefined
   )
-    throw new Error(`${label} require exact human Server control scope and lifetime.`);
+    return new Error(`${label} require exact human Server control scope and lifetime.`);
   const id = resource.container.id;
   if (kind === 'context-preset') {
     if (!SHIPPED_CONTEXT_PRESETS.some((preset) => preset === id))
-      throw new Error('Context preset is unavailable.');
+      return new UnavailablePolicyFeature('Context preset is unavailable.');
   } else if (
     !GROUPS_WITHOUT_SWITCH.has(id) &&
     ![...Object.values(OPERATION_METADATA), ...Object.values(NON_API_EXPOSURE_METADATA)].some(
@@ -273,7 +288,7 @@ function serverControl(statement: PolicyDocumentV1['statements'][number]): {
         descriptor.exposure.group === id
     )
   )
-    throw new Error('Route-group switch group is unavailable.');
+    return new UnavailablePolicyFeature('Route-group switch group is unavailable.');
   return { kind, id };
 }
 
@@ -299,9 +314,18 @@ function isServerSecurityReviewBinding(binding: PolicyBindingV1): boolean {
  * frozen revisions hit in O(1), while any mutable caller-owned input always validates fresh.
  */
 export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
+  const document = checkPolicyDocument(input);
+  if (document instanceof Error) throw document;
+  return document;
+}
+
+/** Returns only schema or semantic rejections. An exception is a failure to check the document. */
+export function checkPolicyDocument(input: unknown): PolicyDocumentV1 | Error {
   const cached = getValidatedPolicyDocument(input);
   if (cached) return cached.document;
-  const document = PolicyDocumentV1Schema.parse(input);
+  const parsed = PolicyDocumentV1Schema.safeParse(input);
+  if (!parsed.success) return parsed.error;
+  const document = parsed.data;
   const positions = new Set<string>();
   const exposureGroups = new Set<string>();
   const contextPresets = new Set<string>();
@@ -315,7 +339,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
       scopes.some((scope) => scope.subjects.some((subject) => subject.kind === 'process')) &&
       (statement.kind !== 'permission' || statement.effect !== 'prohibit')
     )
-      throw new Error('Process selectors are only available for prohibitions.');
+      return new Error('Process selectors are only available for prohibitions.');
     if (
       statement.kind === 'permission' &&
       statement.grant.kind === 'worker-environment-maintenance'
@@ -343,7 +367,9 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
         anchor.id !== resource.container.id ||
         statement.lifetime.uses !== undefined
       )
-        throw new Error('Worker maintenance requires the human author and one exact Server Agent.');
+        return new Error(
+          'Worker maintenance requires the human author and one exact Server Agent.'
+        );
       continue;
     }
     if (statement.kind === 'permission' && statement.grant.kind === 'repair.model-call') {
@@ -367,10 +393,12 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
         anchor.id !== 'server' ||
         statement.lifetime.uses !== undefined
       )
-        throw new Error('Repair allocation requires its exact human-authored Server Policy scope.');
+        return new Error(
+          'Repair allocation requires its exact human-authored Server Policy scope.'
+        );
       if (statement.state === 'active') {
         if (activeRepairAllocation)
-          throw new Error('Only one Server repair allocation can be active.');
+          return new Error('Only one Server repair allocation can be active.');
         activeRepairAllocation = true;
       }
       continue;
@@ -384,7 +412,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
         statement.lifetime.notAfter !== undefined ||
         statement.lifetime.uses !== undefined)
     )
-      throw new Error('Quarantine requires an ordinary prohibition without expiry or uses.');
+      return new Error('Quarantine requires an ordinary prohibition without expiry or uses.');
     if (
       statement.scope.resources.some(
         (resource) =>
@@ -394,6 +422,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
       const subject = statement.scope.subjects[0];
       const resource = statement.scope.resources[0];
       const anchor = statement.lifetime.anchor;
+      const reason = 'Containment requires its exact reviewed human Server permission template.';
       if (
         statement.kind !== 'permission' ||
         statement.effect !== 'allow' ||
@@ -409,25 +438,25 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
         statement.scope.resources.length !== 1 ||
         resource?.kind !== 'container' ||
         resource.container.owner.kind !== 'server' ||
-        resource.container.id !== policyDigest(SECURITY_CONTAINMENT_LIMITS) ||
         anchor.owner.kind !== 'server' ||
         anchor.kind !== 'server' ||
         anchor.id !== 'server' ||
         statement.lifetime.uses !== undefined
       )
-        throw new Error(
-          'Containment requires its exact reviewed human Server permission template.'
-        );
+        return new Error(reason);
+      if (resource.container.id !== policyDigest(SECURITY_CONTAINMENT_LIMITS))
+        return new UnavailablePolicyFeature(reason);
       continue;
     }
     const control = serverControl(statement);
+    if (control instanceof Error) return control;
     if (control) {
       if (control.kind === 'route-group-switch') {
         if (exposureGroups.has(control.id))
-          throw new Error('Duplicate route-group switch control.');
+          return new Error('Duplicate route-group switch control.');
         exposureGroups.add(control.id);
       } else if (statement.state === 'active') {
-        if (contextPresets.has(control.id)) throw new Error('Duplicate active context preset.');
+        if (contextPresets.has(control.id)) return new Error('Duplicate active context preset.');
         contextPresets.add(control.id);
       }
       continue;
@@ -445,7 +474,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
         statement.scope.subjects[0]?.kind !== 'agent' ||
         statement.scope.subjects[0].id !== statement.agentId
       )
-        throw new Error(
+        return new Error(
           'Agent identity requires an explicit human root and its own finite native domain.'
         );
       const anchor = statement.lifetime.anchor;
@@ -476,7 +505,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
           )
         )
       )
-        throw new Error('Agent domain requires one exact native scope.');
+        return new Error('Agent domain requires one exact native scope.');
       continue;
     }
     // Goal activation is admitted separately against its jointly approved request.
@@ -494,7 +523,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
         anchor.kind !== 'goal' ||
         anchor.id !== source.goalId
       )
-        throw new Error('Active Goal domain requires its human author and exact Goal anchor.');
+        return new Error('Active Goal domain requires its human author and exact Goal anchor.');
       continue;
     }
     if (statement.kind === 'permission' && statement.grant.kind === 'worker-git-read-maintenance') {
@@ -519,7 +548,9 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
         anchor.id !== resource.container.id ||
         statement.lifetime.uses !== undefined
       )
-        throw new Error('Finite maintenance requires its human root and exact Server Agent scope.');
+        return new Error(
+          'Finite maintenance requires its human root and exact Server Agent scope.'
+        );
       continue;
     }
     if (
@@ -530,6 +561,14 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
       const anchor = statement.lifetime.anchor;
       const subject = statement.scope.subjects[0];
       const workspaceId = anchor.owner.kind === 'workspace' ? anchor.owner.workspaceId : null;
+      const reason =
+        'Delegated Goal permission requires its native Coordinator and Workspace scope.';
+      if (
+        statement.scope.actions.some(
+          (action) => !Object.hasOwn(PRODUCT_OPERATION_ACCESS_RIGHTS, action)
+        )
+      )
+        return new UnavailablePolicyFeature(reason);
       if (
         (statement.effect !== 'allow' && statement.effect !== 'prohibit') ||
         statement.author.kind !== 'agent' ||
@@ -539,9 +578,6 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
         subject.id === statement.author.id ||
         anchor.owner.kind !== 'workspace' ||
         !['goal', 'thread', 'turn'].includes(anchor.kind) ||
-        statement.scope.actions.some(
-          (action) => !Object.hasOwn(PRODUCT_OPERATION_ACCESS_RIGHTS, action)
-        ) ||
         statement.scope.resources.some((resource) =>
           resource.kind === 'mcp-tool'
             ? resource.workspaceId !== workspaceId
@@ -549,9 +585,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
               resource.container.owner.workspaceId !== workspaceId
         )
       )
-        throw new Error(
-          'Delegated Goal permission requires its native Coordinator and Workspace scope.'
-        );
+        return new Error(reason);
       // The native reader checks the exact current root. A withdrawn or replaced
       // root suspends this permission; it must not prevent that root's withdrawal.
       continue;
@@ -579,7 +613,9 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
           (resource) => policyResourceWorkspace(resource) !== workspaceId
         )
       )
-        throw new Error('Process prohibitions require their exact human-authored Workspace scope.');
+        return new Error(
+          'Process prohibitions require their exact human-authored Workspace scope.'
+        );
       continue;
     }
     if (
@@ -599,7 +635,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
           anchor.owner.workspaceId
         )
       )
-        throw new Error('Human delegated-refresh allowance requires one exact Workspace scope.');
+        return new Error('Human delegated-refresh allowance requires one exact Workspace scope.');
       continue;
     }
     if (
@@ -617,7 +653,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
           (resource) => resource.kind === 'container' && resource.container.owner.kind === 'user'
         )
       )
-        throw new Error(
+        return new Error(
           'Group subjects are not supported on user-container restrictions. Use named human subjects on user containers; groups are accepted in Server and Workspace container prohibitions, Workspace Tool restrictions, Workspace Action restrictions, and Workspace resource prohibitions.'
         );
       const subjectIds = new Set(
@@ -635,6 +671,14 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
           return kind === 'user' && id === owner.userId && subjectIds.has(owner.userId);
         return owner.kind === 'workspace' && kind === 'workspace' && id === owner.workspaceId;
       };
+      const reason =
+        'Human Server prohibitions require named human or group subjects, closed product operations, canonical container resources, and no finite uses.';
+      if (
+        statement.scope.actions.some(
+          (action) => !Object.hasOwn(PRODUCT_OPERATION_ACCESS_RIGHTS, action)
+        )
+      )
+        return new UnavailablePolicyFeature(reason);
       if (
         statement.author.kind !== 'human' ||
         statement.author.id !== statement.authority.userId ||
@@ -644,14 +688,9 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
         statement.scope.subjects.some(
           (subject) => subject.kind !== 'human' && subject.kind !== 'group'
         ) ||
-        statement.scope.actions.some(
-          (action) => !Object.hasOwn(PRODUCT_OPERATION_ACCESS_RIGHTS, action)
-        ) ||
         statement.scope.resources.some((resource) => !validResource(resource))
       )
-        throw new Error(
-          'Human Server prohibitions require named human or group subjects, closed product operations, canonical container resources, and no finite uses.'
-        );
+        return new Error(reason);
       continue;
     }
     if (
@@ -662,12 +701,17 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
     ) {
       const anchor = statement.lifetime.anchor;
       const workspaceId = anchor.owner.kind === 'workspace' ? anchor.owner.workspaceId : null;
+      const reason =
+        'Human Action conditions require human or group subjects and the exact Workspace, without finite uses. Only action.execute can require approval.';
       if (
         statement.scope.actions.some(
           (action) =>
             !isActionConditionRight(action) ||
             !ACTION_CONDITION_EFFECTS[action].some((effect) => effect === statement.effect)
-        ) ||
+        )
+      )
+        return new UnavailablePolicyFeature(reason);
+      if (
         statement.author.kind !== 'human' ||
         statement.author.id !== statement.authority.userId ||
         anchor.owner.kind !== 'workspace' ||
@@ -681,9 +725,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
           (resource) => !isWorkspaceContainer(resource, workspaceId ?? '')
         )
       )
-        throw new Error(
-          'Human Action conditions require human or group subjects and the exact Workspace, without finite uses. Only action.execute can require approval.'
-        );
+        return new Error(reason);
       continue;
     }
     if (
@@ -706,48 +748,54 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
           (resource) => resource.kind !== 'mcp-tool' || resource.workspaceId !== workspaceId
         )
       )
-        throw new Error(
+        return new Error(
           'Human Tool conditions require exact Workspace Tool scope without finite uses.'
         );
       continue;
     }
     // Other forms stay declarations until their native authority consumer exists.
-    if (statement.kind !== 'binding') throw new Error('This Policy form must remain inactive.');
-    const { points: native, policyOperation } = policyOperationDefinition(statement.operation);
-    if (native.modes.length === 0) throw new Error('Policy binding operation is unavailable.');
+    if (statement.kind !== 'binding')
+      return new UnavailablePolicyFeature('This Policy form must remain inactive.');
+    const definition = checkPolicyOperation(statement.operation);
+    if (definition instanceof Error) return definition;
+    const { points: native, policyOperation } = definition;
+    if (native.modes.length === 0)
+      return new UnavailablePolicyFeature('Policy binding operation is unavailable.');
     if (!native.stages.includes(statement.stage) || !native.modes.includes(statement.mode))
-      throw new Error('Policy binding stage or mode is unavailable.');
+      return new UnavailablePolicyFeature('Policy binding stage or mode is unavailable.');
     const stage = { observe: 'completed', advise: 'propose', transform: 'propose', gate: 'decide' };
     if (
       !native.participantKinds.includes(statement.participant.kind) ||
       (statement.participant.kind === 'agent' &&
         (statement.mode !== 'gate' || statement.stage !== 'decide'))
     )
-      throw new Error('Agent participation is only available for the I16 deciding gate.');
+      return new UnavailablePolicyFeature(
+        'Agent participation is only available for the I16 deciding gate.'
+      );
     if (statement.stage !== stage[statement.mode])
-      throw new Error('Policy mode is at the wrong stage.');
+      return new Error('Policy mode is at the wrong stage.');
     // I16 has no resolvable safe output owner for advice or replacement bodies.
     // Refuse both active and shadow admission before any proposal can be disclosed.
     if (statement.mode === 'transform' || statement.mode === 'advise')
-      throw new Error('I16 safe participant output reference is unavailable.');
+      return new UnavailablePolicyFeature('I16 safe participant output reference is unavailable.');
     if (statement.mode === 'observe' && statement.lifetime.uses !== undefined)
-      throw new Error('Finite-use completed observation is unavailable.');
+      return new UnavailablePolicyFeature('Finite-use completed observation is unavailable.');
     if (
       statement.author.kind !== 'human' ||
       statement.authority.kind !== 'human' ||
       statement.author.id !== statement.authority.userId
     )
-      throw new Error('Active participant authority requires its admitted human author.');
+      return new Error('Active participant authority requires its admitted human author.');
     if (
       native.participantKinds.includes('agent') &&
       statement.scope.subjects.some((subject) => subject.kind !== 'human')
     )
-      throw new Error('Agent principal authority is not active.');
+      return new UnavailablePolicyFeature('Agent principal authority is not active.');
     if (
       statement.mode === 'gate' &&
       !native.gateFailures.includes(statement.failure as 'error' | 'escalate-to-human')
     )
-      throw new Error('Policy gate failure disposition is unavailable.');
+      return new UnavailablePolicyFeature('Policy gate failure disposition is unavailable.');
     const resources = statement.scope.resources;
     const workspaceIds = new Set(resources.map(policyResourceWorkspace));
     const anchor = statement.lifetime.anchor;
@@ -771,7 +819,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
           ['workspace', 'turn'].includes(anchor.kind) &&
           (anchor.kind !== 'workspace' || anchor.id === anchor.owner.workspaceId)));
     if (!userOwner && !workspaceOwner)
-      throw new Error(
+      return new Error(
         'Active binding requires one Workspace transaction owner and a current Workspace or Turn anchor.'
       );
     if (
@@ -779,9 +827,9 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
         (action) => !expandRestrictedOperations([action]).includes(policyOperation)
       )
     )
-      throw new Error('Policy binding requires its registered action.');
+      return new UnavailablePolicyFeature('Policy binding requires its registered action.');
     if (!policyScopeContains(statement.scope, statement.inputDisclosure))
-      throw new Error('Participant input disclosure exceeds its admitted binding scope.');
+      return new Error('Participant input disclosure exceeds its admitted binding scope.');
     const position = JSON.stringify([
       statement.operation,
       statement.stage,
@@ -789,7 +837,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
       statement.order,
     ]);
     if (positions.has(position))
-      throw new Error('Active binding order must be explicit and unique.');
+      return new Error('Active binding order must be explicit and unique.');
     positions.add(position);
   }
   if (
@@ -803,27 +851,27 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
           statement.author.id !== 'goal-coordinator')
     )
   )
-    throw new Error('This delegated Policy form is unavailable.');
+    return new UnavailablePolicyFeature('This delegated Policy form is unavailable.');
   const agents = document.statements.filter(
     (s): s is PolicyAgentPrincipalV1 => s.kind === 'agent-principal' && s.state === 'active'
   );
   if (new Set(agents.map((s) => s.agentId)).size !== agents.length)
-    throw new Error('Active agent identities must be unique.');
+    return new Error('Active agent identities must be unique.');
   for (const agent of agents) {
     const seen = new Set<string>();
     let current: PolicyAgentPrincipalV1 | undefined = agent;
     while (current) {
-      if (seen.has(current.agentId)) throw new Error('Agent responsibility chain is cyclic.');
+      if (seen.has(current.agentId)) return new Error('Agent responsibility chain is cyclic.');
       seen.add(current.agentId);
       if (current.responsibleHumanId !== agent.responsibleHumanId)
-        throw new Error('Agent responsibility chain changes its terminal human.');
+        return new Error('Agent responsibility chain changes its terminal human.');
       if (current.responsibility.kind === 'human') {
         if (current.responsibility.id !== agent.responsibleHumanId)
-          throw new Error('Agent responsibility must end at its declared human.');
+          return new Error('Agent responsibility must end at its declared human.');
         break;
       }
       current = agents.find((s) => s.agentId === current!.responsibility.id);
-      if (!current) throw new Error('Agent responsibility chain is unavailable.');
+      if (!current) return new Error('Agent responsibility chain is unavailable.');
     }
   }
   for (const binding of document.statements) {
@@ -835,7 +883,7 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
       continue;
     let agent = agents.find((value) => value.agentId === binding.participant.id);
     if (!agent || policyDigest(agent) !== binding.participant.version)
-      throw new Error('Agent binding must pin its active declaration.');
+      return new Error('Agent binding must pin its active declaration.');
     // The chain was checked above; every edge also limits the declared disclosure domain.
     for (;;) {
       if (
@@ -844,10 +892,10 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
           binding.inputDisclosure
         )
       )
-        throw new Error('Agent input disclosure exceeds its current declared domain.');
+        return new Error('Agent input disclosure exceeds its current declared domain.');
       if (agent.responsibility.kind === 'human') break;
       const next = agents.find((value) => value.agentId === agent!.responsibility.id);
-      if (!next) throw new Error('Agent responsibility chain is unavailable.');
+      if (!next) return new Error('Agent responsibility chain is unavailable.');
       agent = next;
     }
   }

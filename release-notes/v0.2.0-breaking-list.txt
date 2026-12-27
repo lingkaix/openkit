@@ -195,3 +195,7 @@
 - `goal.plan.approve` `sha256:c5d93679b062ceb2e1ceebde6ef1e75e9576b7d39eeae71bcb6a06c22442f7b7` → `sha256:6fb9eac0941162244431b7963e91218b8f890146dca8609448a293fd1d8c24ae` — Each Task linked to a Goal now requires `intentRevision`, the revision under which the Coordinator assigned the work.
 - `goal.read` `sha256:454c445417265c8ce024ac71795a9df7c47c21e15eed6df0b33579c2a59ade4f` → `sha256:7a0f360498aac5fff696eb4eae8c1090e4abc0cc2752b8497f823ab725c234e6` — Each Task linked to a Goal now requires `intentRevision`, the revision under which the Coordinator assigned the work.
 - `thread.dashboard` `sha256:4fc18b0cc5c6efdafeccda468c3788e437998ed3745b0b0e03ba82f410996d99` → `sha256:069be9373153af22909370d28cebdd653928bedb0d18784cbeec277826541528` — Additive optional `now.sandboxDrain` reports when a live Turn's shared Sandbox is draining and its derived cutoff (`cutoffAt` is null when no cutoff is recorded); nothing is stored (A-SBX-34).
+# Retire the uncomposed workspace.move-out, workspace.move-in and workspace.move-reactivate operation definitions. The move bundle purpose remains available.
+# A Workspace backup now includes encrypted secret values. Keep the master key separate from the backup.
+# `vault.reference-rebind` creates a new item with a new ID and no grants. The original item stays unbound.
+# `vault.secret-revoke` and `vault.secret-emergency-revoke` list earlier Workspace backups that may still hold the encrypted value.

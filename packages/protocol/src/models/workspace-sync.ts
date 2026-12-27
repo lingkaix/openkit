@@ -8,6 +8,7 @@ import {
   RequestIdSchema,
   TurnIdSchema,
   UserIdSchema,
+  VaultReferenceIdSchema,
   WorkspaceIdSchema,
 } from '../common/ids.js';
 import { TimestampSchema } from '../common/timestamps.js';
@@ -565,6 +566,18 @@ export const WorkspaceRestoreKnowledgeSchemaChangeSchema = z.strictObject({
   replacedSchemaDigest: snapshotDigest.nullable(),
 });
 
+export const WorkspaceRestoreVaultSchema = z.strictObject({
+  unboundReferenceIds: z.array(VaultReferenceIdSchema),
+  confirmation: z
+    .strictObject({
+      restoreId: z.string().regex(/^[0-9a-f]{64}(?![\s\S])/),
+      backupStartedAt: TimestampSchema,
+      warning: snapshotText,
+    })
+    .optional(),
+});
+export type WorkspaceRestoreVault = z.infer<typeof WorkspaceRestoreVaultSchema>;
+
 /** Path-free report projection; original operational bundle verification stays with its owner. */
 export const WorkspaceSnapshotReportSchema = z.strictObject({
   command: z.enum([
@@ -654,6 +667,7 @@ export const WorkspaceSnapshotReportSchema = z.strictObject({
         .optional(),
       interruptedTurnIds: z.array(TurnIdSchema),
       unknownEffectTurnIds: z.array(TurnIdSchema),
+      vault: WorkspaceRestoreVaultSchema.optional(),
       knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
     })
     .optional(),

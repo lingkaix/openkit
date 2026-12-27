@@ -4,7 +4,7 @@
 
 What the records mean is defined in [Protocol](../../docs/core/protocol.md) and [Core Concepts](../../docs/core/core-concepts.md). When the format of retained data may change is defined in [Contract Evolution](../../docs/core/contract-evolution.md).
 
-The Vault administration evidence of an older Audit event can include its file backend. New events retain the evidence kind alone.
+The Vault administration evidence of an older Audit event can include its file backend. New events retain the evidence kind alone. A Workspace restore report names items left without a value and identifies a restore that needs confirmation.
 
 ## Boundaries
 

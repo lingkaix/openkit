@@ -133,7 +133,9 @@ describe('later-version backups are refused with the shared different-version me
         '--backup-root',
         deploymentBackupRoot,
         '--data-root',
-        targetRoot
+        targetRoot,
+        '--replaces',
+        'none'
       );
       expect(refusedDeployment.code, refusedDeployment.output).not.toBe(0);
       expect(refusedDeployment.output).toContain(NEWER_VERSION_BACKUP_MESSAGE);
@@ -170,7 +172,9 @@ describe('later-version backups are refused with the shared different-version me
         '--backup-root',
         alteredBackupRoot,
         '--data-root',
-        alteredTarget
+        alteredTarget,
+        '--replaces',
+        'none'
       );
       expect(refusedAltered.code, refusedAltered.output).not.toBe(0);
       expect(refusedAltered.output).toContain('schema does not match');

@@ -42,6 +42,7 @@ import {
   syncTreeBottomUpSync,
 } from '../storage/stored-trees.js';
 import { type ReplacedWorkspace, restoreWorkspaceRecords } from '../storage/workspace-copy.js';
+import { workspaceVaultRestoreId } from '../vault/vault-restore-merge.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import {
   DATABASE_CHECK,
@@ -157,6 +158,7 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
 
   const interruptedTurnIds: string[] = [];
   const restoreState: {
+    unboundReferences?: string[] | undefined;
     knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
   } = {};
   const failed = new Set(input.failedChecks);
@@ -171,9 +173,11 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
         now: new Date().toISOString(),
         restoredBy: input.restoredBy,
         interruptedTurnIds,
+        unboundReferences: undefined as string[] | undefined,
         knowledgeSchemaChange: undefined as WorkspaceRestoreKnowledgeSchemaChange | undefined,
       };
       restoreWorkspaceRecords(WORKSPACE_RECORDS, write, params);
+      restoreState.unboundReferences = params.unboundReferences;
       restoreState.knowledgeSchemaChange = params.knowledgeSchemaChange;
     });
   if (!failed.has(DATABASE_CHECK)) {
@@ -207,6 +211,22 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
     totalBytes: staged.totalBytes,
     fileCount: staged.files.length,
     interruptedTurnIds,
+    vault: {
+      unboundReferenceIds: restoreState.unboundReferences ?? [],
+      ...(failed.has(DATABASE_CHECK) || failed.has('Vault history')
+        ? {
+            confirmation: {
+              restoreId: workspaceVaultRestoreId(
+                input.workspaceId,
+                input.restoredBy.userId,
+                input.restoredBy.requestId
+              ),
+              backupStartedAt: verified.manifest.createdAt,
+              warning: `Credential changes after ${verified.manifest.createdAt} are unknown. Check each credential before you give it a permission again.`,
+            },
+          }
+        : {}),
+    },
     ...(restoreState.knowledgeSchemaChange !== undefined
       ? { knowledgeSchemaChange: restoreState.knowledgeSchemaChange }
       : {}),

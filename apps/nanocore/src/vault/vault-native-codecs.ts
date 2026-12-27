@@ -171,12 +171,14 @@ export interface RevokeVaultReferenceInput {
   readonly now?: () => string;
 }
 
-/** Input used to bind local material to one imported workspace vault reference. */
+/** Create a new item from an imported Workspace reference. */
 export interface RebindWorkspaceVaultReferenceInput {
+  readonly sourceReferenceId: string;
+  readonly actor: ActorRef;
   readonly sealed: StoredMaterial;
   /** Workspace that owns the reference. */
   readonly workspaceId: string;
-  /** Reference to bind. */
+  /** Fresh ID used when sealing the value. */
   readonly referenceId: string;
   /** Current material version returned by the backend. */
   readonly currentVersion: number;

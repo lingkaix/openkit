@@ -21,10 +21,11 @@ export const WorkspacePolicyDocumentSchema = PolicyDocumentV1Schema.superRefine(
   const boundaries = new Set<string>();
   const permissions: string[] = [];
   for (const [index, statement] of document.statements.entries()) {
-    const invalid = () =>
+    const invalid = (unavailableOperation = false) =>
       ctx.addIssue({
         code: 'custom',
         path: ['statements', index],
+        ...(unavailableOperation ? { params: { unavailableWorkspaceOperation: true } } : {}),
         message: 'Unsupported Workspace Policy scope, constraint or boundary.',
       });
     if (statement.kind !== 'permission' && statement.kind !== 'managed-boundary') {
@@ -68,10 +69,13 @@ export const WorkspacePolicyDocumentSchema = PolicyDocumentV1Schema.superRefine(
       if (
         !['ordinary', 'agent-process'].includes(statement.grant.kind) ||
         (statement.state === 'active' && !['allow', 'prohibit'].includes(statement.effect)) ||
-        !validSubject ||
-        statement.scope.actions.some((action) => !ProductOperationSchema.safeParse(action).success)
+        !validSubject
       )
         invalid();
+      else if (
+        statement.scope.actions.some((action) => !ProductOperationSchema.safeParse(action).success)
+      )
+        invalid(true);
       if (statement.state === 'active') permissions.push(key);
     }
   }
@@ -83,6 +87,11 @@ export const WorkspacePolicyDocumentSchema = PolicyDocumentV1Schema.superRefine(
         message: 'An active permission requires its managed boundary.',
       });
 });
+
+/** Identifies the catalog check among the issues of a Workspace document or configuration. */
+export function isUnavailableWorkspaceOperation(issue: z.ZodError['issues'][number]): boolean {
+  return issue.code === 'custom' && issue.params?.unavailableWorkspaceOperation === true;
+}
 
 const validatedWorkspacePolicies = new WeakMap<
   object,
@@ -113,15 +122,27 @@ export function parseWorkspacePolicyDocument(
   workspaceId: string,
   value: unknown
 ): PolicyDocumentV1 {
+  const document = checkWorkspacePolicyDocument(workspaceId, value);
+  if (document instanceof Error) throw document;
+  return document;
+}
+
+/** Returns an explicit rejection for invalid input. Unexpected validator failures propagate. */
+export function checkWorkspacePolicyDocument(
+  workspaceId: string,
+  value: unknown
+): PolicyDocumentV1 | Error {
   if (value !== null && typeof value === 'object') {
     const cached = validatedWorkspacePolicies.get(value);
     if (cached && cached.workspaceId === workspaceId) return cached.document;
   }
-  const document = WorkspacePolicyDocumentSchema.parse(value);
+  const parsed = WorkspacePolicyDocumentSchema.safeParse(value);
+  if (!parsed.success) return parsed.error;
+  const document = parsed.data;
   for (const statement of document.statements) {
     const anchor = statement.lifetime.anchor;
     if (anchor.owner.kind !== 'workspace' || anchor.owner.workspaceId !== workspaceId)
-      throw new Error('Workspace Policy belongs to a different owner.');
+      return new Error('Workspace Policy belongs to a different owner.');
   }
   const frozen = deepFreezeWorkspacePolicy(document);
   validatedWorkspacePolicies.set(frozen, { workspaceId, document: frozen });

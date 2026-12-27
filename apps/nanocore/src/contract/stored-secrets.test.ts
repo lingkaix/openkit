@@ -23,6 +23,7 @@ import {
   type RegisteredTool,
   registerTool,
 } from '../test-support/stored-credentials.js';
+import { installWorkspaceMoveCopy } from '../test-support/vault-values.js';
 
 const CATALOG = OPERATION_REGISTRY as unknown as Readonly<
   Record<string, { readonly mutating: boolean }>
@@ -228,23 +229,8 @@ describe('a stored secret', () => {
       )
     );
     const referenceId = stored.referenceId as string;
-    const backupId = 'wsbak_01a29bf6-0000-7000-8000-000000000099';
-    ok(
-      await core.call(
-        'workspace.backup-capture',
-        { workspaceId, backupId, purpose: 'backup' },
-        administrator.session
-      )
-    );
-    ok(await core.call('workspace.archive', { workspaceId }, administrator.session));
-    ok(
-      await core.call(
-        'workspace.backup-restore',
-        { workspaceId, backupId, acknowledgeLostSafety: true },
-        administrator.session
-      )
-    );
     await core.stop();
+    installWorkspaceMoveCopy(core.dataRoot, workspaceId);
     core = await start(core.dataRoot);
     const beforeRebind = ok(
       await core.call('vault.reference-list', { workspaceId }, administrator.session)
@@ -282,12 +268,16 @@ describe('a stored secret', () => {
       )
     );
     expect(adminRebound.status).toBe('active');
+    expect(adminRebound.referenceId).not.toBe(referenceId);
     const afterAdmin = ok(
       await core.call('vault.reference-list', { workspaceId }, administrator.session)
     ) as { items: { referenceId: string; status: string }[] };
     expect(afterAdmin.items.find((entry) => entry.referenceId === referenceId)?.status).toBe(
-      'active'
+      'unbound'
     );
+    expect(
+      afterAdmin.items.find((entry) => entry.referenceId === adminRebound.referenceId)?.status
+    ).toBe('active');
   });
 
   it('lets the Workspace owner and an administrator withdraw Workspace secrets and grants while refusing a member and the owner of another Workspace', async () => {
