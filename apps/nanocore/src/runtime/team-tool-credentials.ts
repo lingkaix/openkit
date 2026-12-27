@@ -8,13 +8,7 @@ import type {
   LegacyConnectorAction,
   ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
-import {
-  type ActorRef,
-  type AuditEvent,
-  compareCodeUnits,
-  responsibleUserIdForActor,
-} from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { type ActorRef, type AuditEvent, responsibleUserIdForActor } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { WorkerMcpGatewayCredentials } from '../capability/worker-mcp-gateway.js';
 import { connectorOriginForRegion } from '../catalog/action-http.js';
@@ -23,6 +17,7 @@ import { normalizeExactOrigin, originOfEndpoint } from '../vault/destination.js'
 import { allowsGrantUse } from '../vault/grant-use.js';
 import {
   actionMcpCapability,
+  generalConnectorCapability,
   isActionMcpCapabilityId,
   isActiveServerMcpReference,
   isServerMcpGrant,
@@ -210,32 +205,6 @@ export interface ConnectorActionCredentialUse {
   readonly callId: string;
   readonly actor: ActorRef;
   readonly delegatedBy?: AuditEvent['delegatedBy'];
-}
-
-/** Exact destination-, version-, account-, and audience-bound capability target for a general connector grant. */
-export function generalConnectorCapability(input: {
-  readonly scope: ResourceCatalogOwner;
-  readonly entryId: string;
-  readonly versionDigest: string;
-  readonly endpoint: string;
-  readonly accountId: string;
-  readonly workspaceIds: readonly string[];
-  readonly audience: 'people' | 'workers';
-  readonly headerName: string;
-  readonly scheme: 'bearer' | 'raw';
-}): string {
-  return `server-connector:${sha256CanonicalJson({
-    kind: 'http-openapi',
-    scope: input.scope,
-    entryId: input.entryId,
-    versionDigest: input.versionDigest,
-    endpoint: input.endpoint,
-    accountId: input.accountId,
-    workspaceIds: input.workspaceIds.toSorted(compareCodeUnits),
-    audience: input.audience,
-    headerName: input.headerName.toLowerCase(),
-    scheme: input.scheme,
-  })}`;
 }
 
 /** One general HTTP-OpenAPI connector call opening its audience-bound Vault credential (or none). */
@@ -773,6 +742,8 @@ export async function inspectGeneralConnectorGrant(
     scope: pin.key.scope,
     entryId: pin.key.entryId,
     versionDigest: pin.version,
+    connectionId: pin.connection.connectionId,
+    connectionValues: pin.connection.connectionValues,
     endpoint: pin.connection.endpoint,
     accountId: pin.connection.accountId,
     workspaceIds: pin.connection.workspaceIds,
@@ -903,6 +874,8 @@ export async function openGeneralConnectorCredentials(
     scope: use.pin.key.scope,
     entryId: use.pin.key.entryId,
     versionDigest: use.pin.version,
+    connectionId: use.pin.connection.connectionId,
+    connectionValues: use.pin.connection.connectionValues,
     endpoint: use.pin.connection.endpoint,
     accountId: use.pin.connection.accountId,
     workspaceIds: use.pin.connection.workspaceIds,

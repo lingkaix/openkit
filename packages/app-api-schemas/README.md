@@ -47,6 +47,8 @@ An operation whose result contains a one-time secret declares `returnsOneTimeSec
 
 `vault.server-mcp-grant-create` accepts an optional `connectorTarget` with the Server catalog `entryId`, the staged `versionDigest`, the `slot` (`appKey` or `secretKey`) and the `connection`. The connection names `connectionId`, `region`, `corporationId`, the exact `workspaceIds` audience, and optional `shopIds` (omitting `shopIds` denies all shop reads and keeps the digest unchanged). Do not send grant ids in the target, and do not combine it with `targetAgentId`, `targetLaunchId`, `targetCapabilityId`, or `actionMcpTarget`. Use a different active Server reference for each slot. The returned grant carries its derived capability id. A request without `connectorTarget` gives no connector access.
 
+For an HTTP OpenAPI connector, use the same `connectorTarget` with `slot: 'secret'`, one `audience` (`people` or `workers`), and the staged `authentication` header name and scheme. Its `connection` names `kind: 'http-openapi'`, `connectionId`, `endpoint`, `accountId`, `connectionValues` and `workspaceIds`. Do not supply `destination`: Core derives the origin from the approved endpoint. The two audiences require separate grants.
+
 `vault.grant-create` and `vault.server-mcp-grant-create` also accept an optional `actionMcpTarget` (`serverId`, `endpoint`, `slot`) mutually exclusive with Worker and connector targets. It mints an endpoint-bound `action-mcp:<sha256>` grant used only by `personActions` opened on `catalog.mcp-binding` or `administration.server-mcp-update-binding`, and never by Workers.
 
 ## Commands

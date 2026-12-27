@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -14,6 +15,8 @@ import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule } from '../composition/gateway.js';
 import { createVaultModule } from '../composition/vault.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { generalConnectorCapability } from '../vault/server-mcp-authority.js';
+import { claimVaultValue } from '../vault/vault-claim.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath } from './fs-layout.js';
@@ -75,20 +78,8 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
     }
   });
 
-  it('wires createGatewayModule -> createVaultModule to read confirmed Server connector versions off Main without calling loadResourceCatalog on Main', async () => {
-    const adminA = allocateEntityId('usr');
-    const fixture = createStorageFixture([adminA]);
-    let coreDb: Database.Database = fixture.core;
-    const originalClose = fixture.close;
-    fixtures.push({
-      ...fixture,
-      close: async () => {
-        if (fixture.workspace.open) fixture.workspace.close();
-        if (coreDb.open) coreDb.close();
-        await originalClose();
-      },
-    });
-    coreDb
+  async function setup(fixture: StorageFixture, adminA: string) {
+    fixture.core
       .prepare(
         `INSERT OR IGNORE INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
          VALUES (?, ?, ?, 1, 'human', 'active', ?, ?)`
@@ -135,6 +126,216 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       );
     };
 
+    return { serverOps, vaultOps, gateway, secretCreate, grantCreate, runVaultServer, unlockState };
+  }
+
+  it('issues distinct people and Worker grants only for the staged header and exact connection (A-VLT-3/32/33)', async () => {
+    const admin = allocateEntityId('usr');
+    const fixture = createStorageFixture([admin]);
+    fixtures.push(fixture);
+    const { serverOps, vaultOps, gateway, secretCreate, grantCreate, runVaultServer, unlockState } =
+      await setup(fixture, admin);
+    const scope = { kind: 'server' } as const;
+    const entryId = 'issues';
+    const authentication = {
+      kind: 'header',
+      headerName: 'Authorization',
+      scheme: 'bearer',
+    } as const;
+    try {
+      const { versionDigest } = await serverOps['administration.connector-stage'](
+        {
+          catalogScope: scope,
+          entryId,
+          expectedRevision: 0,
+          requestId: randomUUID(),
+          declaration: {
+            kind: 'http-openapi',
+            authentication,
+            connectionFields: [{ name: 'org', required: true, maxLength: 64 }],
+            actions: [
+              {
+                id: 'list_issues',
+                purpose: 'List issues',
+                effect: 'read',
+                objectType: 'Issue',
+                targets: ['org'],
+                dataClass: 'workspace',
+                openapi: {
+                  method: 'GET',
+                  path: '/orgs/{org}/issues',
+                  parameters: [
+                    { name: 'org', in: 'path', required: true, schema: { connectionField: 'org' } },
+                  ],
+                  response: {
+                    successStatus: [200],
+                    schema: {
+                      type: 'object',
+                      properties: { ok: { type: 'boolean' } },
+                      required: ['ok'],
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+        makeServerContext(admin)
+      );
+      const destination = 'https://issues.example.org';
+      const { referenceId } = await runVaultServer((ctx) =>
+        secretCreate(
+          { requestId: randomUUID(), material: randomUUID(), destinations: [destination] },
+          ctx
+        )
+      );
+      const connection = {
+        kind: 'http-openapi' as const,
+        connectionId: 'team',
+        endpoint: `${destination}/api`,
+        accountId: 'account',
+        connectionValues: { org: 'team' },
+        workspaceIds: [fixture.workspaceId],
+      };
+      const target = {
+        entryId,
+        versionDigest,
+        slot: 'secret' as const,
+        connection,
+        authentication,
+        audience: 'people' as const,
+      };
+      const schema = SERVER_MCP_OPERATION_DEFINITIONS['vault.server-mcp-grant-create'].inputSchema;
+      const request = { requestId: randomUUID(), referenceId, connectorTarget: target };
+      const issue = (input: unknown) =>
+        runVaultServer((ctx) => grantCreate(schema.parse(input), ctx));
+      const people = await issue(request);
+      const worker = await issue({
+        ...request,
+        requestId: randomUUID(),
+        connectorTarget: { ...target, audience: 'workers' },
+      });
+      expect((await issue(request)).grantId).toBe(people.grantId);
+      const facts = {
+        scope,
+        entryId,
+        versionDigest,
+        ...connection,
+        ...authentication,
+        audience: 'people' as const,
+      };
+      const capabilityId = generalConnectorCapability(facts);
+      expect(people).toMatchObject({
+        targetCapabilityId: capabilityId,
+        destination,
+        allowedInjectionPaths: ['gateway-only'],
+        targetLaunchId: null,
+        targetAgentId: null,
+      });
+      expect(worker.targetCapabilityId).toBe(
+        generalConnectorCapability({ ...facts, audience: 'workers' })
+      );
+      expect(worker.targetCapabilityId).not.toBe(capabilityId);
+      for (const extra of [
+        { destination },
+        { targetCapabilityId: 'mcp.call-tool' },
+        { targetAgentId: 'agent' },
+      ]) {
+        expect(schema.safeParse({ ...request, ...extra }).success).toBe(false);
+      }
+      for (const change of [
+        { authentication: { kind: 'header', scheme: 'raw', headerName: 'X-Auth' } },
+        { versionDigest: `sha256:${'0'.repeat(64)}` },
+      ]) {
+        await expect(
+          issue({ ...request, requestId: randomUUID(), connectorTarget: { ...target, ...change } })
+        ).rejects.toMatchObject({ code: 'not_found' });
+      }
+      await expect(
+        issue({
+          ...request,
+          requestId: randomUUID(),
+          connectorTarget: {
+            ...target,
+            connection: { ...connection, endpoint: 'https://other.example.org/api' },
+          },
+        })
+      ).rejects.toMatchObject({ code: 'invalid_request' });
+      const claim = async (grantId: string, capabilityId: string, expectedVersion: number) => {
+        const result = await claimVaultValue({
+          dataRoot: fixture.dataRoot,
+          backend: unlockState.backend()!,
+          owner: { ownerScope: 'server' },
+          consumerWorkspaceId: fixture.workspaceId,
+          grantOwnerScope: 'server',
+          referenceId,
+          resolvingPath: 'grant',
+          grantId,
+          injectionPath: 'gateway-only',
+          destination,
+          capabilityId,
+          expectedVersion,
+          responsibleUserId: admin,
+        });
+        result.value.fill(0);
+        return result.reference.currentVersion;
+      };
+      expect(await claim(people.grantId, capabilityId, 1)).toBe(1);
+      for (const change of [
+        { audience: 'workers' as const },
+        { accountId: 'other' },
+        { endpoint: `${destination}/other` },
+        { connectionId: 'other' },
+        { connectionValues: { org: 'other' } },
+        { workspaceIds: [] },
+        { versionDigest: `sha256:${'1'.repeat(64)}` },
+      ]) {
+        await expect(
+          claim(people.grantId, generalConnectorCapability({ ...facts, ...change }), 1)
+        ).rejects.toMatchObject({ refusalCode: 'grant-inactive' });
+      }
+      await runVaultServer((ctx) =>
+        vaultOps['vault.server-mcp-secret-rotate']!(
+          { requestId: randomUUID(), referenceId, material: randomUUID() },
+          ctx
+        )
+      );
+      await expect(claim(people.grantId, capabilityId, 1)).rejects.toMatchObject({
+        refusalCode: 'version-expired',
+      });
+      expect(await claim(people.grantId, capabilityId, 2)).toBe(2);
+      await runVaultServer((ctx) =>
+        vaultOps['vault.server-mcp-grant-revoke']!(
+          { requestId: randomUUID(), grantId: people.grantId },
+          ctx
+        )
+      );
+      await expect(claim(people.grantId, capabilityId, 2)).rejects.toMatchObject({
+        refusalCode: 'grant-inactive',
+      });
+      expect(await claim(worker.grantId, worker.targetCapabilityId!, 2)).toBe(2);
+    } finally {
+      await gateway.stop?.();
+    }
+  });
+
+  it('wires createGatewayModule -> createVaultModule to read confirmed Server connector versions off Main without calling loadResourceCatalog on Main', async () => {
+    const adminA = allocateEntityId('usr');
+    const fixture = createStorageFixture([adminA]);
+    let coreDb: Database.Database = fixture.core;
+    const originalClose = fixture.close;
+    fixtures.push({
+      ...fixture,
+      close: async () => {
+        if (fixture.workspace.open) fixture.workspace.close();
+        if (coreDb.open) coreDb.close();
+        await originalClose();
+      },
+    });
+    const { serverOps, gateway, secretCreate, grantCreate, runVaultServer } = await setup(
+      fixture,
+      adminA
+    );
     const stagedA1 = await serverOps['administration.connector-stage'](
       {
         catalogScope: { kind: 'server' },

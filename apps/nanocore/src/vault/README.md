@@ -36,6 +36,7 @@ The transaction in `vault-storage.ts` changes the reference and its encrypted va
 - `vault-backend.ts` defines the Vault operations. `vault-unlock-state.ts` owns the key and serializes changes and unlocks. A lock invalidates earlier handles.
 - `vault-database.ts` verifies the deployment key and checks erasure after withdrawal.
 - `vault-references.ts` and `vault-grants.ts` own non-secret durable Vault records.
+- `server-mcp-authority.ts` binds a Server connector grant to the confirmed catalog version and connection. For HTTP OpenAPI, `generalConnectorCapability` includes the endpoint, account, connection ID and values, Workspace list, header and one audience. The Gateway checks that target again at use.
 - `vault-claim.ts` owns `claimVaultValue` (the single serialized claim step across all value-opening sites), delivery proof recording, and holder closure after an Epoch change or restart.
 - `destination.ts` owns item destination normalization, tool-server origin validation (`A-VLT-33`), and field/destination grant checks.
 - `program-place.ts` owns Worker and Core program holder places and known holder-end proof codecs.
@@ -46,7 +47,7 @@ The transaction in `vault-storage.ts` changes the reference and its encrypted va
 
 - `ended-credential-uses.ts` is the one step for a change that takes a credential, or its earlier material, out of use: it closes the open uses before anybody gets an answer, also when nobody knows whether the change is stored. A step that fails too stays visible beside the lost answer. Every Server MCP rotation, revocation and narrowing passes it through `changeCredential` in `server-mcp-vault-operations.ts`, which always closes the shared sessions, and so does the removal of a subscription account. Ordinary Workspace withdrawals pass through `withdrawOrdinary` and emergency withdrawals pass through `withdrawEmergency`.
 
-- `credential-holders.ts` owns the single holder finder `findCredentialHolders` shared by `vault.withdrawal-preview`, ordinary withdrawal, and emergency withdrawal, using the recorded holder kind and filtering visible holder Turns by viewer Thread access.
+- `vault-port.ts` is the native-worker-safe Vault public port (`evaluateVaultAccess` for P9 through `evaluatePolicyKernel`, plus `projectWorkspaceVaultRestoreReset` and `projectWholeDeploymentVaultRestoreReset` re-exported from `vault-restore-merge.ts`). `credential-holders.ts` owns the Main-side holder finder `findCredentialHolders` and redacted M4/M5 release-input projection `inspectVaultHolderReleaseInput` shared by `vault.withdrawal-preview`, ordinary withdrawal, and emergency withdrawal, using the recorded holder kind and filtering visible holder Turns by viewer Thread access.
 
 
 - A change runs under `asFileWriter`, so it waits while a copy of the whole deployment is made. The copy holds all of a change or nothing of it, and a read does not wait for it.

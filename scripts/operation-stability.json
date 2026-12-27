@@ -1491,7 +1491,7 @@
     "vault.server-mcp-grant-create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:724ec31a7909d480e25999a1a02c7d0a2ac7227f69b55a3c423a188db03da817"
+      "digest": "sha256:f6dbf4f086af39d44a20f24826a72885c5996bc9ba98237cbdcf3ca6d38f20e9"
     },
     "vault.server-mcp-grant-list": {
       "stability": "release-coupled",
@@ -1796,7 +1796,7 @@
     "workspace.resource-access-request": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:bd2ebb3894ba6d52bf6b343451f15a2c47125ae1b1dd686a32c54f4975e999f4"
+      "digest": "sha256:0955708f00abc963b42f4105c77ae73f5abb9683e60dedfd4c0dc08c02e39696"
     },
     "workspace.resources": {
       "stability": "settled",

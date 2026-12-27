@@ -137,6 +137,17 @@ export const PolicyPermissionScopeSubjectV1Schema = z.discriminatedUnion('kind',
   PolicyProcessSelectorV1Schema,
   PolicyGroupSelectorV1Schema,
 ]);
+/** Exact external Action selector: one Workspace, Action origin, Connection, Action and version. */
+export const PolicyExternalActionResourceV1Schema = z
+  .object({
+    kind: z.literal('external-action'),
+    workspaceId: WorkspaceIdSchema,
+    actionOrigin: z.enum(['mcp', 'connector']),
+    connectionId: z.string().min(1),
+    actionId: z.string().min(1),
+    actionVersion: z.string().min(1),
+  })
+  .strict();
 /** Native resource selectors are explicit, rather than inferred from a path or operation. */
 export const PolicyResourceV1Schema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('container'), container: PolicyContainerV1Schema }).strict(),
@@ -148,7 +159,10 @@ export const PolicyResourceV1Schema = z.discriminatedUnion('kind', [
       toolName: z.string().min(1),
     })
     .strict(),
+  PolicyExternalActionResourceV1Schema,
 ]);
+/** Exact external Action resource selector type. */
+export type PolicyExternalActionResourceV1 = z.infer<typeof PolicyExternalActionResourceV1Schema>;
 /** An empty selector set matches nothing; omission never means every subject or resource. */
 export const PolicyScopeV1Schema = z
   .object({

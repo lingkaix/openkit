@@ -398,6 +398,47 @@
                                 "toolName"
                               ],
                               "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "external-action"
+                                },
+                                "workspaceId": {
+                                  "type": "string",
+                                  "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "actionOrigin": {
+                                  "type": "string",
+                                  "enum": [
+                                    "mcp",
+                                    "connector"
+                                  ]
+                                },
+                                "connectionId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "actionId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "actionVersion": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "workspaceId",
+                                "actionOrigin",
+                                "connectionId",
+                                "actionId",
+                                "actionVersion"
+                              ],
+                              "additionalProperties": false
                             }
                           ]
                         }
@@ -784,6 +825,47 @@
                                 "workspaceId",
                                 "serverId",
                                 "toolName"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "external-action"
+                                },
+                                "workspaceId": {
+                                  "type": "string",
+                                  "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "actionOrigin": {
+                                  "type": "string",
+                                  "enum": [
+                                    "mcp",
+                                    "connector"
+                                  ]
+                                },
+                                "connectionId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "actionId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "actionVersion": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "workspaceId",
+                                "actionOrigin",
+                                "connectionId",
+                                "actionId",
+                                "actionVersion"
                               ],
                               "additionalProperties": false
                             }
@@ -1182,6 +1264,47 @@
                                 "workspaceId",
                                 "serverId",
                                 "toolName"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "external-action"
+                                },
+                                "workspaceId": {
+                                  "type": "string",
+                                  "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "actionOrigin": {
+                                  "type": "string",
+                                  "enum": [
+                                    "mcp",
+                                    "connector"
+                                  ]
+                                },
+                                "connectionId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "actionId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "actionVersion": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "workspaceId",
+                                "actionOrigin",
+                                "connectionId",
+                                "actionId",
+                                "actionVersion"
                               ],
                               "additionalProperties": false
                             }
@@ -1782,6 +1905,47 @@
                                 "toolName"
                               ],
                               "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "external-action"
+                                },
+                                "workspaceId": {
+                                  "type": "string",
+                                  "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "actionOrigin": {
+                                  "type": "string",
+                                  "enum": [
+                                    "mcp",
+                                    "connector"
+                                  ]
+                                },
+                                "connectionId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "actionId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "actionVersion": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "workspaceId",
+                                "actionOrigin",
+                                "connectionId",
+                                "actionId",
+                                "actionVersion"
+                              ],
+                              "additionalProperties": false
                             }
                           ]
                         }
@@ -2270,6 +2434,47 @@
                                 "toolName"
                               ],
                               "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "external-action"
+                                },
+                                "workspaceId": {
+                                  "type": "string",
+                                  "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "actionOrigin": {
+                                  "type": "string",
+                                  "enum": [
+                                    "mcp",
+                                    "connector"
+                                  ]
+                                },
+                                "connectionId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "actionId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "actionVersion": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "workspaceId",
+                                "actionOrigin",
+                                "connectionId",
+                                "actionId",
+                                "actionVersion"
+                              ],
+                              "additionalProperties": false
                             }
                           ]
                         }
@@ -2702,6 +2907,47 @@
                                 "workspaceId",
                                 "serverId",
                                 "toolName"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "external-action"
+                                },
+                                "workspaceId": {
+                                  "type": "string",
+                                  "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "actionOrigin": {
+                                  "type": "string",
+                                  "enum": [
+                                    "mcp",
+                                    "connector"
+                                  ]
+                                },
+                                "connectionId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "actionId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "actionVersion": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "workspaceId",
+                                "actionOrigin",
+                                "connectionId",
+                                "actionId",
+                                "actionVersion"
                               ],
                               "additionalProperties": false
                             }
