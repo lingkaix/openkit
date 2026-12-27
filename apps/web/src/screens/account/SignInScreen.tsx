@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { type FormEvent, type ReactNode, useState } from 'react';
+import { Link, useInRouterContext } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import type { Surface } from '../../app/surfaces';
 import {
@@ -122,6 +123,7 @@ export function AccountBoundary({
 /** Email/password account gate backed only by existing Core Client auth operations. */
 export function SignInScreen() {
   const client = useCoreClient();
+  const inRouter = useInRouterContext();
   const [mode, setMode] = useState<'signIn' | 'signUp'>('signIn');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -334,22 +336,42 @@ export function SignInScreen() {
               <InlineAlert message={failure ?? mutation.error.message} />
             ) : null}
             {!bootstrapRequired ? (
-              <p className="text-sm text-fg-muted">
-                Setting up a new server?{' '}
-                <ActionButton
-                  type="button"
-                  isQuiet
-                  isDisabled={formBusy}
-                  onPress={() => {
-                    setMode('signUp');
-                    setBootstrapRequired(true);
-                    setPassword('');
-                    mutation.reset();
-                  }}
-                >
-                  Use bootstrap token
-                </ActionButton>
-              </p>
+              <div className="flex flex-col gap-1 text-sm text-fg-muted">
+                <p>
+                  Setting up a new server?{' '}
+                  <ActionButton
+                    type="button"
+                    isQuiet
+                    isDisabled={formBusy}
+                    onPress={() => {
+                      setMode('signUp');
+                      setBootstrapRequired(true);
+                      setPassword('');
+                      mutation.reset();
+                    }}
+                  >
+                    Use bootstrap token
+                  </ActionButton>
+                </p>
+                <p>
+                  Have a setup code from an administrator?{' '}
+                  {inRouter ? (
+                    <Link
+                      to="/?register=1"
+                      className="font-medium text-accent underline underline-offset-2 hover:text-accent-hover"
+                    >
+                      Set up your account
+                    </Link>
+                  ) : (
+                    <a
+                      href="/?register=1"
+                      className="font-medium text-accent underline underline-offset-2 hover:text-accent-hover"
+                    >
+                      Set up your account
+                    </a>
+                  )}
+                </p>
+              </div>
             ) : null}
             <div className="flex items-center justify-between gap-3 pt-1">
               <ActionButton

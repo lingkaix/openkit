@@ -135,6 +135,10 @@ describe('server bootstrap sign-up', () => {
 
     const user = userEvent.setup();
     await screen.findByRole('form', { name: /account access/i });
+    expect(screen.getByRole('link', { name: 'Set up your account' })).toHaveAttribute(
+      'href',
+      '/?register=1'
+    );
     expect(screen.queryByLabelText('Bootstrap token')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Use bootstrap token' }));
     await user.type(screen.getByRole('textbox', { name: 'Name' }), NAME);

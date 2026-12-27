@@ -17,6 +17,7 @@ import {
   Skeleton,
   StatusLight,
 } from '../../primitives';
+import { useFileDraft } from './file-draft';
 
 type RuntimeConfigFileList = Awaited<ReturnType<CoreClient['operations']['runtime.file-list']>>;
 type RuntimeConfigFileSummary = RuntimeConfigFileList['files'][number];
@@ -44,11 +45,6 @@ export function ConfigurationScreen() {
   const queryClient = useQueryClient();
   const [filesVisible, setFilesVisible] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [draft, setDraft] = useState('');
-  const [savedContent, setSavedContent] = useState('');
-  const [revision, setRevision] = useState<string | null>(null);
-  const [validation, setValidation] = useState<RuntimeConfigValidation | null>(null);
-  const [reload, setReload] = useState<RuntimeConfigReload | null>(null);
 
   const files = useQuery({
     queryKey: ['settings', 'configuration', 'files'],
@@ -58,88 +54,54 @@ export function ConfigurationScreen() {
   });
 
   useEffect(() => {
-    const listed = files.data?.files ?? [];
-    if (!listed.some((file) => file.id === selectedId)) {
-      setSelectedId(listed[0]?.id ?? null);
-    }
+    if (!selectedId) setSelectedId(files.data?.files[0]?.id ?? null);
   }, [files.data?.files, selectedId]);
 
-  const selectedFile = files.data?.files.find((file) => file.id === selectedId) ?? null;
-  const file = useQuery({
-    queryKey: ['settings', 'configuration', 'file', selectedId],
-    queryFn: () => client.operations['runtime.file-read']({ id: selectedId as string }),
-    enabled: Boolean(selectedId && files.isSuccess),
-    gcTime: 0,
-    retry: false,
-  });
-
-  useEffect(() => {
-    if (!file.data) return;
-    setDraft(file.data.content);
-    setSavedContent(file.data.content);
-    setRevision(file.data.file.revision);
-    setValidation(null);
-    setReload(null);
-  }, [file.data]);
-
-  const dirty = draft !== savedContent;
+  const editor = useFileDraft(
+    client,
+    selectedId,
+    ['settings', 'configuration', 'file', selectedId],
+    (content) => content,
+    (_, value) => value
+  );
+  const { read: file, current, save: saveFile } = editor;
+  const listed = files.data?.files.find((file) => file.id === selectedId);
+  const selectedFile = current?.base.file ?? listed;
+  const draft = current?.value ?? '';
+  // Until the write settles, typing the original text can itself be an edit of the submission.
+  const dirty =
+    saveFile.isPending || Boolean(editor.issue) || draft !== (current?.base.content ?? '');
   const validateDraft = useMutation({
     mutationFn: () =>
       client.operations['runtime.validate']({
         files: [{ id: selectedId as string, content: draft }],
         mode: 'safe',
       }),
-    onSuccess: setValidation,
   });
-  const saveFile = useMutation({
-    mutationFn: async () => {
-      const content = draft;
-      const checked = await client.operations['runtime.validate']({
-        files: [{ id: selectedId as string, content }],
-        mode: 'safe',
-      });
-      if (!checked.valid) return { checked, content, written: null };
-      const written = await client.operations['runtime.file-update']({
-        id: selectedId as string,
-        kind: selectedFile?.kind as RuntimeConfigFileSummary['kind'],
-        content,
-        expectedRevision: revision,
-      });
-      return { checked, content, written };
-    },
-    onSuccess: (result) => {
-      setValidation(result.checked);
-      if (!result.written) return;
-      setSavedContent(result.content);
-      setRevision(result.written.file.revision);
-      // Keep the saved revision local; a background read must not replace a newer draft.
-      void queryClient.invalidateQueries({
-        queryKey: ['settings', 'configuration', 'file', selectedId],
-        exact: true,
-        refetchType: 'none',
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ['settings', 'configuration', 'files'],
-      });
-    },
-  });
+  const validation =
+    validateDraft.data ?? (!dirty || !saveFile.data?.revision ? saveFile.data?.checked : null);
+  const cannotSave = !listed || !dirty || editor.blocked || validateDraft.isPending;
+  function save() {
+    if (cannotSave) return;
+    validateDraft.reset();
+    editor.submit(() => {
+      void queryClient.invalidateQueries({ queryKey: ['settings', 'configuration', 'files'] });
+    });
+  }
   const applyConfiguration = useMutation({
     mutationFn: () => client.operations['runtime.reload']({ dryRun: false, mode: 'safe' }),
-    onSuccess: setReload,
   });
+  const cannotApply = !listed || dirty || editor.blocked || applyConfiguration.isPending;
   const tree = useMemo(() => buildConfigTree(files.data?.files ?? []), [files.data?.files]);
 
   /** Opens another file only after resolving any unsaved draft. */
   function selectFile(id: string) {
     if (id === selectedId) return;
     if (dirty && !window.confirm('Discard the unsaved configuration draft?')) return;
+    editor.discard();
+    validateDraft.reset();
+    applyConfiguration.reset();
     setSelectedId(id);
-  }
-
-  /** Explicitly replaces the editor with the server file after draft confirmation. */
-  function reloadFile() {
-    if (dirty && !window.confirm('Discard the unsaved configuration draft?')) return;
-    void file.refetch();
   }
 
   const adminDenied = isAdminDenied(files.error);
@@ -183,7 +145,7 @@ export function ConfigurationScreen() {
           message="Couldn't load deployment configuration."
           onRetry={() => void files.refetch()}
         />
-      ) : files.data?.files.length === 0 ? (
+      ) : files.data?.files.length === 0 && !current ? (
         <EmptyState
           icon="file"
           title="No configuration files"
@@ -217,14 +179,15 @@ export function ConfigurationScreen() {
             </div>
 
             <div className="flex min-w-0 flex-col gap-3">
-              {file.isLoading ? (
+              {file.isLoading && !current ? (
                 <Skeleton lines={8} />
               ) : file.isError ? (
                 <InlineAlert
                   message="Couldn't load this configuration file."
-                  onRetry={() => void file.refetch()}
+                  onRetry={editor.check}
                 />
-              ) : selectedFile && file.data ? (
+              ) : null}
+              {selectedFile && current && !isAdminDenied(file.error) ? (
                 <Card className="flex min-w-0 flex-col gap-3">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">
@@ -236,14 +199,23 @@ export function ConfigurationScreen() {
                       </p>
                     </div>
                     <StatusLight tone={dirty ? 'notice' : 'positive'}>
-                      {saveFile.isPending ? 'Saving' : dirty ? 'Unsaved' : 'Saved'}
+                      {editor.issue === 'unknown'
+                        ? 'Save unconfirmed'
+                        : saveFile.isPending
+                          ? 'Saving'
+                          : dirty
+                            ? 'Unsaved'
+                            : 'Saved'}
                     </StatusLight>
                   </div>
 
                   <JsoncEditor
                     label={`${selectedFile.path} source`}
                     value={draft}
-                    onChange={setDraft}
+                    onChange={(value) => {
+                      editor.edit(value);
+                      validateDraft.reset();
+                    }}
                   />
 
                   {validation ? <ValidationResult result={validation} /> : null}
@@ -253,34 +225,40 @@ export function ConfigurationScreen() {
                       onRetry={() => validateDraft.mutate()}
                     />
                   ) : null}
-                  {saveFile.isError ? (
+                  {!listed ? (
+                    <InlineAlert message="This file is no longer listed. Your edits are still here." />
+                  ) : null}
+                  {editor.notice((content) => content)}
+                  {saveFile.isError && !editor.issue ? (
                     <InlineAlert
-                      message={saveErrorMessage(saveFile.error)}
-                      onRetry={() => saveFile.mutate()}
+                      message="Couldn't save this configuration file."
+                      onRetry={cannotSave ? undefined : save}
                     />
                   ) : null}
                   {applyConfiguration.isError ? (
                     <InlineAlert
                       message="Couldn't apply the saved configuration."
-                      onRetry={() => applyConfiguration.mutate()}
+                      onRetry={cannotApply ? undefined : () => applyConfiguration.mutate()}
                     />
                   ) : null}
-                  {reload ? <ReloadResult result={reload} /> : null}
+                  {applyConfiguration.data ? (
+                    <ReloadResult result={applyConfiguration.data} />
+                  ) : null}
 
                   <div className="flex flex-wrap justify-end gap-2">
                     <ActionButton
                       isQuiet
                       size="sm"
                       isDisabled={file.isFetching || saveFile.isPending}
-                      onPress={reloadFile}
+                      onPress={editor.check}
                     >
                       Reload file
                     </ActionButton>
                     <ActionButton
                       isQuiet
                       size="sm"
-                      isDisabled={!dirty || saveFile.isPending}
-                      onPress={() => setDraft(savedContent)}
+                      isDisabled={!dirty || editor.blocked}
+                      onPress={editor.discard}
                     >
                       Reset draft
                     </ActionButton>
@@ -292,17 +270,13 @@ export function ConfigurationScreen() {
                     >
                       Validate draft
                     </Button>
-                    <Button
-                      size="sm"
-                      isDisabled={!dirty || saveFile.isPending || validateDraft.isPending}
-                      onPress={() => saveFile.mutate()}
-                    >
+                    <Button size="sm" isDisabled={cannotSave} onPress={save}>
                       Save file
                     </Button>
                     <Button
                       variant="secondary"
                       size="sm"
-                      isDisabled={dirty || saveFile.isPending || applyConfiguration.isPending}
+                      isDisabled={cannotApply}
                       onPress={() => applyConfiguration.mutate()}
                     >
                       Apply saved configuration
@@ -614,12 +588,4 @@ function ReloadResult({ result }: { result: RuntimeConfigReload }) {
 /** Checks whether a failed list read needs an explicit deployment-admin credential. */
 function isAdminDenied(error: unknown): boolean {
   return error instanceof ApiCallError && (error.status === 401 || error.status === 403);
-}
-
-/** Converts an optimistic-write conflict into actionable editor copy. */
-function saveErrorMessage(error: unknown): string {
-  if (error instanceof ApiCallError && error.status === 409) {
-    return 'This file changed after it was opened. Reload it before saving your draft.';
-  }
-  return "Couldn't save this configuration file.";
 }

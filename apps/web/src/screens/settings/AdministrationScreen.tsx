@@ -1115,7 +1115,8 @@ function EnvironmentPreparation({
           ) : null}
           {!administrationThreadId ? (
             <p className="text-sm text-fg-muted">
-              Start the private administration conversation before preparing an environment.
+              Send a first message in the private administration conversation above and wait for its
+              reply. Once that conversation has started, Prepare candidate becomes available.
             </p>
           ) : null}
           {currentAttempt && prepare.isError && prepare.variables?.mode === 'recover' ? (
