@@ -9,6 +9,7 @@ import {
   keepCurrentVault,
   keepShareHistory,
   projectWholeDeploymentVaultRestoreReset,
+  projectWorkspaceGrantEndCount,
   projectWorkspaceSavedSecrets,
   projectWorkspaceVaultRestoreReset,
   readVaultRestoreSideMetadata,
@@ -354,6 +355,112 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
         .prepare('SELECT status, ended_reason FROM vault_references WHERE reference_id=?')
         .get(refKept)
     ).toEqual({ status: 'revoked', ended_reason: 'restore' });
+  });
+
+  it.each(['both', 'copy-ended', 'current-ended', 'copy-only', 'current-only'] as const)(
+    'matches real restore grant endings for %s (A-VLT-30)',
+    (scenario) => {
+      const copy = makeWorkspaceVaultDb();
+      const current = makeWorkspaceVaultDb();
+      const id = allocateEntityId('grant');
+      const ref = allocateEntityId('vault');
+      const seed = (db: Database.Database) => {
+        db.prepare(
+          `INSERT INTO vault_grants (grant_id,issuance,vault_reference_id,reference_scope,reference_owner_id,reference_generation,subject_summary,allowed_injection_paths,lifetime,status,created_at,schema_version) VALUES (?,'target',?,'workspace',?,1,'s','["gateway-only"]','workspace','active',?,1)`
+        ).run(id, ref, workspaceId, AT);
+      };
+      if (scenario !== 'current-only') seed(copy.sqlite);
+      if (scenario !== 'copy-only') seed(current.sqlite);
+      const previous =
+        scenario === 'copy-ended' ? copy : scenario === 'current-ended' ? current : null;
+      if (previous)
+        previous.sqlite
+          .prepare(
+            `UPDATE vault_grants SET status='revoked',ended_reason='withdrawn',ended_at=?,ended_by_json=?`
+          )
+          .run(AT, JSON.stringify({ kind: 'user', id: adminId }));
+      const selection = projectWorkspaceGrantEndCount({ copy: copy.tx, current: current.tx });
+      const predicted = projectWorkspaceVaultRestoreReset({
+        copy: copy.tx,
+        replaced: current.tx,
+        backupStartedAt: AT,
+      }).endedGrantIds.length;
+      copy.store.write((tx) =>
+        keepCurrentVault(tx, current.tx, { restoreId: 'check-ending', now: NOW })
+      );
+      const actual = copy.tx.all(
+        "SELECT grant_id FROM vault_grants WHERE ended_reason='restore' AND ended_at=?",
+        NOW
+      );
+      expect(actual).toEqual(previous ? [] : [{ grant_id: id }]);
+      expect(predicted).toBe(actual.length);
+      expect(selection).toEqual({
+        activeGrantCountToEnd: actual.length,
+        grantDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      });
+    }
+  );
+
+  it('keeps a current-only expired grant inactive without a restore ending (A-VLT-30)', () => {
+    const copy = makeWorkspaceVaultDb();
+    const current = makeWorkspaceVaultDb();
+    const id = allocateEntityId('grant');
+    current.sqlite
+      .prepare(
+        `INSERT INTO vault_grants (grant_id,issuance,vault_reference_id,reference_scope,reference_owner_id,reference_generation,subject_summary,allowed_injection_paths,lifetime,status,created_at,expires_at,schema_version) VALUES (?,'target',?,'workspace',?,1,'s','["gateway-only"]','workspace','expired',?,'2026-12-14T00:00:00.000Z',1)`
+      )
+      .run(id, allocateEntityId('vault'), workspaceId, AT);
+    const selection = projectWorkspaceGrantEndCount({ copy: copy.tx, current: current.tx });
+    copy.store.write((tx) =>
+      keepCurrentVault(tx, current.tx, { restoreId: 'check-expiry', now: NOW })
+    );
+    expect(
+      copy.tx.get(
+        'SELECT status,ended_at,ended_by_json,ended_reason FROM vault_grants WHERE grant_id=?',
+        id
+      )
+    ).toEqual({ status: 'expired', ended_at: null, ended_by_json: null, ended_reason: null });
+    expect(selection?.activeGrantCountToEnd).toBe(0);
+  });
+
+  it('binds both grant histories even at equal counts and rejects insufficient evidence (A-VLT-30)', () => {
+    const copy = makeWorkspaceVaultDb();
+    const current = makeWorkspaceVaultDb();
+    const select = () => projectWorkspaceGrantEndCount({ copy: copy.tx, current: current.tx });
+    const empty = select();
+    expect(empty?.activeGrantCountToEnd).toBe(0);
+    for (const unavailable of [null, undefined])
+      expect(projectWorkspaceGrantEndCount({ copy: copy.tx, current: unavailable })).toBeNull();
+    const id = allocateEntityId('grant');
+    current.sqlite
+      .prepare(
+        `INSERT INTO vault_grants (grant_id,issuance,vault_reference_id,reference_scope,reference_owner_id,reference_generation,subject_summary,allowed_injection_paths,lifetime,status,created_at,schema_version,ended_at,ended_reason,ended_by_json) VALUES (?,'target',?,'workspace',?,1,'s','["gateway-only"]','workspace','revoked',?,1,?,'withdrawn',?)`
+      )
+      .run(
+        id,
+        allocateEntityId('vault'),
+        workspaceId,
+        AT,
+        NOW,
+        JSON.stringify({ kind: 'user', id: adminId })
+      );
+    const prior = select();
+    expect(prior?.activeGrantCountToEnd).toBe(0);
+    expect(prior?.grantDigest).not.toBe(empty?.grantDigest);
+    expect(
+      projectWorkspaceGrantEndCount({ copy: current.tx, current: copy.tx })?.grantDigest
+    ).not.toBe(prior?.grantDigest);
+    current.sqlite.prepare('UPDATE vault_grants SET grant_id=?').run(allocateEntityId('grant'));
+    expect(select()?.grantDigest).not.toBe(prior?.grantDigest);
+    current.sqlite.prepare("UPDATE vault_grants SET ended_by_json='{}'").run();
+    expect(select()).toBeNull();
+    expect(projectWorkspaceGrantEndCount({ copy: current.tx, current: copy.tx })).toBeNull();
+    current.sqlite
+      .prepare("UPDATE vault_grants SET ended_by_json=?,status='active'")
+      .run(JSON.stringify({ kind: 'user', id: adminId }));
+    expect(select()).toBeNull();
+    current.sqlite.exec('ALTER TABLE vault_grants RENAME TO unavailable_grants');
+    expect(select()).toBeNull();
   });
 
   it('distinguishes present Vault, accepted damage and missing proof without exposing values (A-VLT-30)', () => {

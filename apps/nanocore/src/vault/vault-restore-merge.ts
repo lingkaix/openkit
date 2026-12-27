@@ -208,6 +208,62 @@ export function hasReadableEndingActors(tx: StorageReadTx): boolean {
   return true;
 }
 
+function savedEndingWins(
+  saved: Pick<Ending, 'ended_at'> | undefined,
+  live: Pick<Ending, 'ended_at'>
+) {
+  return saved?.ended_at && (!live.ended_at || saved.ended_at < live.ended_at);
+}
+
+type GrantState = Pick<Ending, 'status' | 'ended_at'> & { grant_id: string };
+function grantStates(tx: StorageReadTx) {
+  const grants = tx.all<GrantState>(
+    'SELECT grant_id,status,ended_at FROM vault_grants ORDER BY grant_id'
+  );
+  for (const grant of grants) {
+    if (
+      !grant.grant_id ||
+      !(
+        ((grant.status === 'active' || grant.status === 'expired') && grant.ended_at === null) ||
+        ((grant.status === 'revoked' || grant.status === 'expired') &&
+          grant.ended_at !== null &&
+          Number.isFinite(Date.parse(grant.ended_at)))
+      )
+    )
+      throw new Error('Vault grant ending is inconsistent.');
+  }
+  return grants;
+}
+function grantsToEnd(copy: GrantState[], current: GrantState[]) {
+  const merged = new Map(copy.map((row) => [row.grant_id, row]));
+  for (const live of current) {
+    if (!savedEndingWins(merged.get(live.grant_id), live)) merged.set(live.grant_id, live);
+  }
+  return [...merged.values()]
+    .filter((row) => row.status === 'active' && row.ended_at === null)
+    .map((row) => row.grant_id);
+}
+
+/** Bind both verified grant histories, not just the number still active when the merge ends grants. */
+export function projectWorkspaceGrantEndCount(input: {
+  readonly copy: StorageReadTx;
+  readonly current: StorageReadTx | null | undefined;
+}): { readonly activeGrantCountToEnd: number; readonly grantDigest: string } | null {
+  if (!input.current) return null;
+  try {
+    if (!hasReadableEndingActors(input.copy) || !hasReadableEndingActors(input.current))
+      return null;
+    const copy = grantStates(input.copy);
+    const current = grantStates(input.current);
+    return {
+      activeGrantCountToEnd: grantsToEnd(copy, current).length,
+      grantDigest: sha256CanonicalJson({ copy, current }),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function ended(row: Pick<Ending, 'status' | 'ended_at'>) {
   return row.status === 'revoked' || row.ended_at !== null;
 }
@@ -405,7 +461,10 @@ export function projectWorkspaceVaultRestoreReset(input: {
     });
   }
 
-  const endedGrantIds = new Set<string>();
+  const endedGrantIds = grantsToEnd(
+    grantStates(copy),
+    readableReplaced ? grantStates(readableReplaced) : []
+  );
   const unboundReferenceIds = new Set<string>();
   const preservedWithdrawalReferenceIds = new Set<string>();
   const openHolderUseIds = new Set<string>();
@@ -427,19 +486,6 @@ export function projectWorkspaceVaultRestoreReset(input: {
     if (ended(winner)) continue;
     if (winner.status === 'unbound' || winner.material_version === null)
       unboundReferenceIds.add(id);
-  }
-
-  for (const grant of rows<Ending & { grant_id: string }>(copy, 'vault_grants', 'grant_id')) {
-    if (!ended(grant)) endedGrantIds.add(grant.grant_id);
-  }
-  if (readableReplaced) {
-    for (const grant of rows<Ending & { grant_id: string }>(
-      readableReplaced,
-      'vault_grants',
-      'grant_id'
-    )) {
-      if (!ended(grant)) endedGrantIds.add(grant.grant_id);
-    }
   }
 
   const collectHolders = (tx: StorageReadTx) => {
@@ -578,7 +624,7 @@ export function keepCurrentVault(
     }
     for (const live of rows<Ending>(replaced, 'vault_grants', 'grant_id')) {
       const saved = copy.get<Ending>('SELECT * FROM vault_grants WHERE grant_id=?', live.grant_id);
-      if (saved?.ended_at && (!live.ended_at || saved.ended_at < live.ended_at)) {
+      if (saved && savedEndingWins(saved, live)) {
         live.ended_at = saved.ended_at;
         live.ended_reason = saved.ended_reason;
         live.ended_by_json = saved.ended_by_json;
