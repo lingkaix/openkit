@@ -3,10 +3,13 @@ import type { CoreClient, GetArtifactResponse } from '@openkit/core-client';
 import { ApiCallError, createRequestId } from '@openkit/core-client';
 import type { GoalView } from '@openkit/protocol/retained';
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useRef } from 'react';
+import { useMemo, useRef, useSyncExternalStore } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { accountGeneration } from '../account/generation';
+import { useAccountIdentity } from '../account/session';
 import { workspaceKeys } from '../workspace/data';
+import type { GoalAgentChoice } from './goal-authority';
+import type { LoadedGoalEntry } from './goal-board-view';
 
 export { useCurrentWorkspaceId } from '../chat/data';
 /** One server-owned, version-keyed Artifact Review projection. */
@@ -27,6 +30,152 @@ export const goalKeys = {
   reviews: (workspaceId: string, artifactId: string) =>
     ['artifact-reviews', workspaceId, artifactId] as const,
 };
+const EMPTY_AGENTS: readonly GoalAgentChoice[] = [];
+
+/** Lists enabled Worker agents available in one Workspace for explicit Goal permission selection. */
+export function useGoalWorkspaceAgents(workspaceId: string | null, enabled: boolean) {
+  const client = useCoreClient();
+  const hasOp = typeof client.operations?.['workspace.resources'] === 'function';
+  const query = useQuery<readonly GoalAgentChoice[]>({
+    queryKey: ['goal-workspace-agents', workspaceId ?? ''],
+    enabled: enabled && Boolean(workspaceId) && hasOp,
+    retry: false,
+    queryFn: async ({ signal }) => {
+      const response = await client.operations['workspace.resources'](
+        { workspaceId: workspaceId as string },
+        { signal }
+      );
+      return response.agents
+        .filter((agent) => agent.status === 'enabled' && agent.id !== 'goal-coordinator')
+        .map((agent) => ({ id: agent.id, name: agent.name }));
+    },
+  });
+  return {
+    agents: query.data ?? EMPTY_AGENTS,
+    isLoading: hasOp && enabled && Boolean(workspaceId) && query.isPending,
+    isError: query.isError,
+    refetch: () => void query.refetch(),
+  };
+}
+
+/**
+ * Resolves the signed-in user ID for Goal authority gating. Fails closed (`null`) whenever identity
+ * is pending, errored, or unverified so non-responsible readers never see permission controls.
+ */
+export function useGoalViewerUserId(enabled: boolean): string | null {
+  const client = useCoreClient();
+  const identity = useAccountIdentity();
+  const hasCallerRead = typeof client.operations?.['caller.read'] === 'function';
+  const fallbackCaller = useQuery<string | null>({
+    queryKey: ['goal-viewer-caller', accountGeneration()],
+    enabled: enabled && !identity.isSuccess && !identity.isError && hasCallerRead,
+    retry: false,
+    gcTime: 0,
+    queryFn: async ({ signal }) => {
+      const caller = await client.operations['caller.read']({}, { signal });
+      return caller.userId;
+    },
+  });
+  if (identity.isSuccess) return identity.data.userId;
+  if (identity.isError) return null;
+  if (fallbackCaller.isSuccess) return fallbackCaller.data;
+  return null;
+}
+
+function extractEntriesFromUnknown(raw: unknown, out: LoadedGoalEntry[], seen: Set<string>): void {
+  if (!raw || typeof raw !== 'object') return;
+  const record = raw as Record<string, unknown>;
+  const directEntry = record.goalEntry;
+  const detailEntry =
+    record.detail &&
+    typeof record.detail === 'object' &&
+    'item' in record.detail &&
+    record.detail.item &&
+    typeof record.detail.item === 'object'
+      ? (record.detail.item as Record<string, unknown>).goalEntry
+      : undefined;
+  const entry = (directEntry ?? detailEntry) as Record<string, unknown> | undefined;
+  if (entry && (entry.kind === 'summary' || entry.kind === 'decision')) {
+    const body = typeof entry.body === 'string' ? entry.body.trim() : '';
+    const rationale = typeof entry.rationale === 'string' ? entry.rationale.trim() : null;
+    const cardId = typeof entry.cardId === 'string' ? entry.cardId : null;
+    const scope =
+      entry.scope === 'card' || entry.scope === 'line' || entry.scope === 'goal'
+        ? entry.scope
+        : undefined;
+    const itemId =
+      typeof record.id === 'string' ? record.id : `${entry.kind}:${cardId ?? ''}:${body}`;
+    if (body && !seen.has(itemId)) {
+      seen.add(itemId);
+      out.push({ kind: entry.kind, cardId, scope, body, rationale });
+    }
+    return;
+  }
+  for (const key of ['items', 'runs', 'narrative', 'steps', 'pages'] as const) {
+    const list = record[key];
+    if (Array.isArray(list)) {
+      for (const item of list) extractEntriesFromUnknown(item, out, seen);
+    }
+  }
+  if (record.itemWindow && typeof record.itemWindow === 'object') {
+    extractEntriesFromUnknown(record.itemWindow, out, seen);
+  }
+}
+
+/** Reads already-loaded summary and decision Goal entries from the thread query cache (no new call). */
+export function useLoadedGoalFeedEntries(
+  workspaceId: string | null,
+  threadId: string
+): readonly LoadedGoalEntry[] {
+  const cache = useQueryClient();
+  const snapshotKey = useSyncExternalStore(
+    (onStoreChange) => {
+      let alive = true;
+      let queued = false;
+      const unsubscribe = cache.getQueryCache().subscribe(() => {
+        if (!alive || queued) return;
+        queued = true;
+        queueMicrotask(() => {
+          queued = false;
+          if (alive) onStoreChange();
+        });
+      });
+      return () => {
+        alive = false;
+        unsubscribe();
+      };
+    },
+    () => {
+      if (!workspaceId || !threadId) return '';
+      const queries = [
+        ...cache.getQueryCache().findAll({ queryKey: ['thread-timeline', workspaceId, threadId] }),
+        ...cache
+          .getQueryCache()
+          .findAll({ queryKey: ['thread-timeline-items', workspaceId, threadId] }),
+        ...cache.getQueryCache().findAll({ queryKey: ['thread-items', workspaceId, threadId] }),
+      ];
+      return queries.map((q) => `${q.queryHash}:${q.state.dataUpdatedAt}`).join('|');
+    }
+  );
+  return useMemo(() => {
+    void snapshotKey;
+    if (!workspaceId || !threadId) return [];
+    const entries: LoadedGoalEntry[] = [];
+    const seen = new Set<string>();
+    const queries = [
+      ...cache.getQueryCache().findAll({ queryKey: ['thread-timeline', workspaceId, threadId] }),
+      ...cache
+        .getQueryCache()
+        .findAll({ queryKey: ['thread-timeline-items', workspaceId, threadId] }),
+      ...cache.getQueryCache().findAll({ queryKey: ['thread-items', workspaceId, threadId] }),
+    ];
+    for (const query of queries) {
+      extractEntriesFromUnknown(query.state.data, entries, seen);
+    }
+    return entries;
+  }, [cache, snapshotKey, threadId, workspaceId]);
+}
+
 /** Reads only current owner projections; reading never proposes or admits work. */
 export function useGoalView(workspaceId: string | null, threadId: string) {
   const client = useCoreClient();
