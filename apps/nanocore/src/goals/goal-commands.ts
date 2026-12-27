@@ -510,55 +510,76 @@ function commandAuthority(input: Change) {
   }
 }
 
-/** The board and grant used here are the ones inside the mutation transaction. */
-function directActionAllowed(
+type GoalCommandAuthorization =
+  | {
+      readonly allowed: true;
+      readonly mode: 'direct' | 'propose';
+      readonly coordinatorOutput: string | null;
+    }
+  | { readonly allowed: false; readonly check: string };
+
+/**
+ * Single binding-entry scope guard shared by Coordinator (delegated subtree or whole Goal) and
+ * Worker (own delegated card only). Decides whether a binding `goal.entry.add` fits the writer's
+ * granted card boundary, including the scope and card of any replaced active decision.
+ */
+function bindingEntryAllowedInScope(
   tx: StorageReadTx,
   row: GoalRow,
-  command: Change,
-  nowMs: number
+  input: Extract<Change, { operation: 'goal.entry.add' }>,
+  scope: { readonly rootCardId: string | null; readonly exactCardOnly: boolean }
 ): boolean {
-  const action = commandAuthority(command);
-  if (action.kind === 'person') return !coordinatorTurnOf(command);
-  if (action.kind === 'open') return command.operation !== BOARD_CHANGE_APPROVAL;
-  const { input } = action;
-  if (input.actor.userId !== row.goal.responsibleUserId) return false;
-  if (!coordinatorTurnOf(input)) return true;
-  const grant = resolveCurrentGoalDelegation(row, nowMs);
-  if (!grant) return false;
-  const { rootCardId } = grant.delegation.source;
-  if (input.operation === 'goal.entry.add') {
-    const { entry } = input;
-    const { workspaceId, threadId, goalId } = row.goal;
-    const cards = new Map(readCards(tx, goalId).map((card) => [card.cardId, card]));
-    const inScope = (cardId: string | null) =>
-      rootCardId === null || (!!cardId && cardInsideSubtree(cards, cardId, rootCardId));
-    if (entry.kind === 'review' || entry.kind === 'summary' || entry.kind === 'measurement')
-      return inScope(entry.cardId);
-    if (
-      entry.kind !== 'decision' ||
-      !inScope(entry.cardId) ||
-      (rootCardId !== null && entry.scope !== 'card')
-    )
-      return false;
-    if (!entry.replacesItemId) return true;
-    const owner = { kind: 'workspace' as const, workspaceId };
-    const output = readThreadRow(tx, owner, threadId)?.thread;
-    if (!output) return false;
-    const readable = [threadId, ...readTaskLinks(tx, goalId).map((link) => link.threadId)].filter(
-      (id) => {
-        const origin = readThreadRow(tx, owner, id)?.thread;
-        return origin && mayUseThreadForDestination(origin, input.caller, { output });
-      }
-    );
-    const prior = activeGoalDecisionsInTx(tx, workspaceId, goalId, readable).find(
-      (item) => item.id === entry.replacesItemId
-    )?.goalEntry;
-    return (
-      prior?.kind === 'decision' &&
-      (rootCardId === null || prior.scope === 'card') &&
-      inScope(prior.cardId)
-    );
+  const { entry } = input;
+  const { workspaceId, threadId, goalId } = row.goal;
+  const cards = new Map(readCards(tx, goalId).map((card) => [card.cardId, card]));
+  const inScope = (cardId: string | null): boolean => {
+    if (scope.rootCardId === null) return true;
+    if (!cardId) return false;
+    return scope.exactCardOnly
+      ? cardId === scope.rootCardId
+      : cardInsideSubtree(cards, cardId, scope.rootCardId);
+  };
+  if (entry.kind === 'review' || entry.kind === 'summary' || entry.kind === 'measurement') {
+    return inScope(entry.cardId);
   }
+  if (
+    entry.kind !== 'decision' ||
+    !inScope(entry.cardId) ||
+    (scope.rootCardId !== null && entry.scope !== 'card')
+  ) {
+    return false;
+  }
+  if (!entry.replacesItemId) return true;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const outputThreadId = input.targetThreadId ?? threadId;
+  const output = readThreadRow(tx, owner, outputThreadId)?.thread;
+  if (!output) return false;
+  const readable = [threadId, ...readTaskLinks(tx, goalId).map((link) => link.threadId)].filter(
+    (id) => {
+      const origin = readThreadRow(tx, owner, id)?.thread;
+      return origin && mayUseThreadForDestination(origin, input.caller, { output });
+    }
+  );
+  const prior = activeGoalDecisionsInTx(tx, workspaceId, goalId, readable).find(
+    (item) => item.id === entry.replacesItemId
+  )?.goalEntry;
+  return (
+    prior?.kind === 'decision' &&
+    (scope.rootCardId === null || prior.scope === 'card') &&
+    inScope(prior.cardId)
+  );
+}
+
+/** Whether a delegated Coordinator may apply a board mutation directly without a pending request. */
+function boardMutationDirectAllowed(
+  tx: StorageReadTx,
+  row: GoalRow,
+  input: Exclude<
+    Extract<ReturnType<typeof commandAuthority>, { readonly kind: 'binding' }>['input'],
+    { readonly operation: 'goal.entry.add' }
+  >,
+  rootCardId: string | null
+): boolean {
   const operations =
     input.operation === BOARD_CHANGE_APPROVAL
       ? input.operations
@@ -582,6 +603,140 @@ function directActionAllowed(
     );
   }
   return false;
+}
+
+/**
+ * Single authoritative write guard for every Goal command after `goal.create`.
+ *
+ * Identifies whether the writer is a Coordinator, a Worker, the responsible person, or another
+ * writing Workspace member, classifies the command once via `commandAuthority`, and checks the
+ * writer's live authority and scope in one place.
+ */
+function authorizeGoalCommand(
+  tx: StorageReadTx,
+  row: GoalRow,
+  command: Change,
+  nowMs: number,
+  options: { readonly verifyRuntime?: boolean | undefined } = {}
+): GoalCommandAuthorization {
+  const verifyRuntime = options.verifyRuntime !== false;
+  const { goal } = row;
+  const coordinatorTurnId = coordinatorTurnOf(command);
+  const workerTurnId =
+    'workerTurnId' in command && command.workerTurnId ? command.workerTurnId : null;
+  if (coordinatorTurnId && workerTurnId) {
+    return { allowed: false, check: 'goal-writer' };
+  }
+  const action = commandAuthority(command);
+
+  if (coordinatorTurnId) {
+    if (command.actor.userId !== goal.responsibleUserId) {
+      return { allowed: false, check: 'goal-responsible-person' };
+    }
+    const coordinatorOutput = verifyRuntime
+      ? requireRunningCoordinator(tx, row, coordinatorTurnId, command.caller, true)
+      : null;
+    if (action.kind === 'person') {
+      return { allowed: false, check: 'goal-board-authority' };
+    }
+    if (
+      coordinatorOutput &&
+      coordinatorOutput !== goal.threadId &&
+      command.operation === COMPLETION_ACCEPTANCE
+    ) {
+      return { allowed: false, check: 'goal-board-authority' };
+    }
+    if (action.kind === 'open') {
+      return {
+        allowed: true,
+        mode: command.operation === BOARD_CHANGE_APPROVAL ? 'propose' : 'direct',
+        coordinatorOutput,
+      };
+    }
+    const { input } = action;
+    const grant = resolveCurrentGoalDelegation(row, nowMs);
+    if (!grant) {
+      return command.operation === BOARD_CHANGE_APPROVAL
+        ? { allowed: true, mode: 'propose', coordinatorOutput }
+        : { allowed: false, check: 'goal-board-authority' };
+    }
+    const { rootCardId } = grant.delegation.source;
+    const allowedDirect =
+      input.operation === 'goal.entry.add'
+        ? bindingEntryAllowedInScope(tx, row, input, { rootCardId, exactCardOnly: false })
+        : boardMutationDirectAllowed(tx, row, input, rootCardId);
+    if (allowedDirect) {
+      return { allowed: true, mode: 'direct', coordinatorOutput };
+    }
+    return command.operation === BOARD_CHANGE_APPROVAL
+      ? { allowed: true, mode: 'propose', coordinatorOutput }
+      : { allowed: false, check: 'goal-board-authority' };
+  }
+
+  if (workerTurnId) {
+    const owner = { kind: 'workspace' as const, workspaceId: goal.workspaceId };
+    const target = 'targetThreadId' in command ? command.targetThreadId : undefined;
+    const link = target ? readTaskLink(tx, target) : null;
+    const worker = target ? readActiveTurnRow(tx, owner, target)?.turn : null;
+    if (
+      !link ||
+      link.goalId !== goal.goalId ||
+      !worker?.agentId ||
+      link.turnId !== workerTurnId ||
+      worker.id !== workerTurnId ||
+      command.actor.userId !== goal.responsibleUserId ||
+      !('workerIntentRevision' in command) ||
+      command.workerIntentRevision !== goal.intentRevision
+    ) {
+      return { allowed: false, check: 'goal-worker-authority' };
+    }
+    if (verifyRuntime) {
+      requireTaskGrant(tx, row, link.cardId, worker.agentId, nowMs);
+    }
+    if (command.operation === 'goal.card.create') {
+      return action.kind === 'open'
+        ? { allowed: true, mode: 'direct', coordinatorOutput: null }
+        : { allowed: false, check: 'goal-board-authority' };
+    }
+    if (command.operation === 'goal.entry.add') {
+      if (command.entry.cardId !== link.cardId) {
+        return { allowed: false, check: 'goal-board-authority' };
+      }
+      if (action.kind === 'open') {
+        return { allowed: true, mode: 'direct', coordinatorOutput: null };
+      }
+      return bindingEntryAllowedInScope(tx, row, command, {
+        rootCardId: link.cardId,
+        exactCardOnly: true,
+      })
+        ? { allowed: true, mode: 'direct', coordinatorOutput: null }
+        : { allowed: false, check: 'goal-board-authority' };
+    }
+    return { allowed: false, check: 'goal-board-authority' };
+  }
+
+  if (command.actor.userId === goal.responsibleUserId) {
+    return {
+      allowed: true,
+      mode:
+        command.operation === BOARD_CHANGE_APPROVAL && !command.applyDirectly
+          ? 'propose'
+          : 'direct',
+      coordinatorOutput: null,
+    };
+  }
+
+  if (command.operation === 'goal.conversation.link') {
+    return { allowed: true, mode: 'direct', coordinatorOutput: null };
+  }
+  if (action.kind === 'open' && command.operation !== COMPLETION_ACCEPTANCE) {
+    return {
+      allowed: true,
+      mode: command.operation === BOARD_CHANGE_APPROVAL ? 'propose' : 'direct',
+      coordinatorOutput: null,
+    };
+  }
+  return { allowed: false, check: 'goal-responsible-person' };
 }
 
 function hostTurnOnThread(
@@ -859,7 +1014,8 @@ function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
     return [{ object: 'Goal', subjectKey, expectedVersion, endsIn: ['Active'] }];
   if (input.operation === BOARD_CHANGE_APPROVAL) {
     const { pendingRequestId, turnId, createNewTurn, itemId } = boardChangeIds(ctx.tx, input);
-    if (directActionAllowed(ctx.tx, row, input, Date.now())) {
+    const auth = authorizeGoalCommand(ctx.tx, row, input, Date.now(), { verifyRuntime: false });
+    if (auth.allowed && auth.mode === 'direct') {
       const cancels = input.operations.flatMap((op) =>
         op.op === 'card.cut'
           ? stopCardEffects(reader, row, op.cardId)
@@ -1212,29 +1368,6 @@ function collectAffectedCardRevisions(
   return [...affected.entries()].map(([cardId, rev]) => ({ cardId, revision: rev }));
 }
 
-/**
- * A Workspace member who can write in the Workspace and read the Goal may propose a card
- * (`disposition: 'proposed'`), propose a pending board change batch (`!applyDirectly`), write
- * notes/entries (other than human review acceptance), and open a linked conversation Thread.
- * Accepting, ordering, starting, editing, cutting, and approving stay with the responsible person.
- */
-function isAllowedForNonResponsibleMember(input: Change): boolean {
-  if (input.operation === 'goal.entry.add') {
-    return (
-      input.entry.kind === 'note' ||
-      (input.entry.kind === 'review' && input.entry.outcome === 'finding')
-    );
-  }
-  if (input.operation === 'goal.conversation.link') return true;
-  if (input.operation === 'goal.card.create') {
-    return input.disposition === 'proposed';
-  }
-  if (input.operation === BOARD_CHANGE_APPROVAL) {
-    return !input.applyDirectly;
-  }
-  return false;
-}
-
 function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary | undefined {
   if (input.operation === 'goal.create') {
     create(ctx, input);
@@ -1243,52 +1376,19 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
   const { tx, now, generation } = ctx;
   const row = current(tx, input);
   const { goal } = row;
-  if (input.actor.userId !== goal.responsibleUserId && !isAllowedForNonResponsibleMember(input)) {
+  const auth = authorizeGoalCommand(tx, row, input, Date.parse(now));
+  if (!auth.allowed) {
     throw new StorageOperationRefusalError('forbidden', {
       owner: 'History',
-      check: 'goal-responsible-person',
+      check: auth.check,
       stage: 'execute',
     });
   }
   if (input.operation === 'goal.cancel') return cancel(ctx, input, row);
   const { goalId, workspaceId, threadId, requestId } = input;
   const coordinatorTurnId = coordinatorTurnOf(input);
-  const coordinatorOutput = coordinatorTurnId
-    ? requireRunningCoordinator(tx, row, coordinatorTurnId, input.caller, true)
-    : null;
-  if (
-    coordinatorOutput &&
-    coordinatorOutput !== threadId &&
-    input.operation === COMPLETION_ACCEPTANCE
-  )
-    throw new StorageOperationRefusalError('forbidden');
-  if ('workerTurnId' in input && input.workerTurnId) {
-    const owner = { kind: 'workspace' as const, workspaceId };
-    const target = input.targetThreadId;
-    const link = target && readTaskLink(tx, target);
-    const worker = target ? readActiveTurnRow(tx, owner, target)?.turn : null;
-    if (
-      coordinatorTurnId ||
-      !link ||
-      link.goalId !== goalId ||
-      !worker?.agentId ||
-      link.turnId !== input.workerTurnId ||
-      worker.id !== input.workerTurnId ||
-      input.actor.userId !== goal.responsibleUserId ||
-      input.workerIntentRevision !== goal.intentRevision ||
-      (input.operation === 'goal.card.create' && input.disposition !== 'proposed')
-    )
-      throw new StorageOperationRefusalError('forbidden');
-    requireTaskGrant(tx, row, link.cardId, worker.agentId, Date.parse(now));
-  }
-  const direct = directActionAllowed(tx, row, input, Date.parse(now));
-  if (!direct && input.operation !== BOARD_CHANGE_APPROVAL) {
-    throw new StorageOperationRefusalError('forbidden', {
-      owner: 'History',
-      check: 'goal-board-authority',
-      stage: 'execute',
-    });
-  }
+  const { coordinatorOutput } = auth;
+  const direct = auth.mode === 'direct';
   const statusOnly =
     input.operation === 'goal.entry.add' &&
     (input.entry.kind === 'measurement' ||
