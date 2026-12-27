@@ -649,6 +649,8 @@ interface LiveSharedSandbox {
 export interface WorkerTurnRunner {
   readonly turnExecution: TurnExecution;
   readonly waitingResults: () => WaitingResults;
+  /** Current limit of each attempt this runner owns. A queued Turn has no placement limit yet. */
+  readonly attemptDeadlines: () => ReadonlyMap<string, number | null>;
   beginAutomationTurn(input: {
     readonly workspaceId: string;
     readonly threadId: string;
@@ -1706,6 +1708,7 @@ export function createWorkerTurnRunner(deps: {
       readonly launchId: string;
       /** Ends everything that the job does before it sends the start of the Turn. */
       readonly placement: AbortController;
+      readonly progress: { readonly attemptId: string; readonly deadlineAt: number | null };
     }
   >();
   function isSandboxOwnedByActiveRun(sandboxRuntimeId: string): boolean {
@@ -3333,8 +3336,12 @@ export function createWorkerTurnRunner(deps: {
     let backendSessionId: string = allocateEntityId('sbxi');
     let incarnationId: string = nanoHostIncarnationIdFromBackendSessionId(backendSessionId);
     const placementController = new AbortController();
+    const progress = { attemptId, deadlineAt: null as number | null };
     sandboxOfJob.set(turnId, {
-      ...{ sandboxRuntimeId: incarnationId, launchId, placement: placementController },
+      sandboxRuntimeId: incarnationId,
+      launchId,
+      placement: placementController,
+      progress,
     });
     const inputText = workerInput.text;
     let deliveredInputText = submittedInput(workerInput, { launchId, leaseId: attemptId });
@@ -4325,6 +4332,7 @@ export function createWorkerTurnRunner(deps: {
           shutdown
         );
         attemptId = nextAttemptId;
+        progress.attemptId = nextAttemptId;
         launchId = nextLaunchId;
         packageSnapshotId = nextPackageSnapshotId;
         deliveredInputText = submittedInput(workerInput, { launchId, leaseId: attemptId });
@@ -4417,6 +4425,7 @@ export function createWorkerTurnRunner(deps: {
           sandboxRuntimeId: incarnationId,
           launchId,
           placement: placementController,
+          progress,
         });
         return true;
       } catch (error) {
@@ -4867,6 +4876,7 @@ export function createWorkerTurnRunner(deps: {
               sandboxRuntimeId: incarnationId,
               launchId,
               placement: placementController,
+              progress,
             });
             break;
           }
@@ -4950,6 +4960,7 @@ export function createWorkerTurnRunner(deps: {
           createCredentialBindings: workerSupply.secretFiles,
         };
         creatorCompatibilityKey = computeSandboxCompatibilityKeyV2(creatorManifest);
+        progress.deadlineAt = Date.now() + ALLOC_DEADLINE_MS;
         const sandboxAllocation = {
           sandboxRuntimeId: incarnationId,
           sandboxBindingRef,
@@ -4958,7 +4969,7 @@ export function createWorkerTurnRunner(deps: {
           originPhysicalEpoch: slot.physicalEpoch,
           imageDigest,
           requestCreate: nameCreate,
-          allocDeadlineAt: new Date(Date.now() + ALLOC_DEADLINE_MS).toISOString(),
+          allocDeadlineAt: new Date(progress.deadlineAt).toISOString(),
           maxActiveTurns: effectiveMaxActiveTurns,
         };
 
@@ -5049,6 +5060,7 @@ export function createWorkerTurnRunner(deps: {
             error instanceof RetryableSandboxSlotUnavailableError ||
             waitableCapacityRefusalKind(error) !== null
           ) {
+            progress.deadlineAt = null;
             await waitForV1Capacity(turnId, untilStopped);
             if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
             const refreshedLayout = await ensureReadyEpochAndImageLayout({
@@ -5293,6 +5305,7 @@ export function createWorkerTurnRunner(deps: {
 
       // Single placement & launch allowance covering sandbox.create through turn.start (A3).
       const placementDeadlineAt = Date.now() + STARTUP_BUDGET_MS;
+      progress.deadlineAt = placementDeadlineAt;
       const endPlacementWithCore = endWithCore(placementController);
       const placementTimer = setTimeout(() => {
         timedOutByBudget = true;
@@ -6016,6 +6029,8 @@ export function createWorkerTurnRunner(deps: {
         }
         if (!activeRunRecord.interruptedByStop) activeRunRecord.instructions = 'open';
         turnStartAcknowledged = true;
+        // Core records acceptance before delivery. Only the Harness reply ends the placement wait.
+        progress.deadlineAt = executionDeadlineAt;
         activeRunRecord.isStarted = true;
         // First, because a Worker that is lost before this leaves nothing that the next one can go on with.
         // A failure here is repeated, and reported, when the Worker is done.
@@ -6463,6 +6478,7 @@ export function createWorkerTurnRunner(deps: {
           if (canDisposeIndividually) {
             // Exact per-Worker close (J1 -> J2): preserve shared Sandbox and all siblings!
             const closeRef = `member-close:${participantId}:${attemptId}`;
+            progress.deadlineAt = Date.now() + STOP_DEADLINE_MS;
             await mutateExecutionSandboxLifecycleOffMain(
               dataRoot,
               {
@@ -6470,7 +6486,7 @@ export function createWorkerTurnRunner(deps: {
                 sandboxRuntimeId: incarnationId,
                 participantId,
                 closeRef,
-                closeDeadlineAt: new Date(Date.now() + STOP_DEADLINE_MS).toISOString(),
+                closeDeadlineAt: new Date(progress.deadlineAt).toISOString(),
               },
               shutdown
             );
@@ -6652,13 +6668,14 @@ export function createWorkerTurnRunner(deps: {
             },
             shutdown
           );
+        progress.deadlineAt = Date.now() + STOP_DEADLINE_MS;
         await mutateExecutionSandboxLifecycleOffMain(
           dataRoot,
           {
             kind: 'begin-stop',
             sandboxRuntimeId: incarnationId,
             stopRequestId,
-            stopDeadlineAt: new Date(Date.now() + STOP_DEADLINE_MS).toISOString(),
+            stopDeadlineAt: new Date(progress.deadlineAt).toISOString(),
           },
           shutdown
         );
@@ -7456,6 +7473,14 @@ export function createWorkerTurnRunner(deps: {
 
   return {
     turnExecution,
+    attemptDeadlines() {
+      const deadlines = new Map<string, number | null>();
+      for (const { claim } of queue) deadlines.set(claim.attemptId, null);
+      for (const { progress } of sandboxOfJob.values()) {
+        deadlines.set(progress.attemptId, progress.deadlineAt);
+      }
+      return deadlines;
+    },
     waitingResults: () => {
       const endings = [...waitingEndings.values()];
       const refused = endings.filter(({ refusal }) => refusal === 'database');

@@ -4,7 +4,10 @@ import {
   operationHttpPath,
 } from '@openkit/app-api-schemas';
 import { type AttentionSource, openThreadAction } from '../entry/attention.js';
-import { listOpenWorkerAttemptsOffMain } from './execution-turn-storage-ops.js';
+import {
+  listOpenWorkerAttemptsOffMain,
+  type OpenWorkerAttemptSummary,
+} from './execution-turn-storage-ops.js';
 import type { CoreSchedulerQueueEntry } from './scheduler-records.js';
 import { listWorkspaceSchedulerAdmissionsOffMain } from './scheduler-storage-ops.js';
 import { listWorkspaceWorkerRecoveryOffMain } from './worker-checkpoint-storage-ops.js';
@@ -35,21 +38,48 @@ function schedulerAdmissionActions(entry: CoreSchedulerQueueEntry): HumanAttenti
   ];
 }
 
+function needsRecovery(
+  attempt: OpenWorkerAttemptSummary,
+  deadline: number | null | undefined
+): boolean {
+  if (attempt.phase === 'open') {
+    if (attempt.terminalCause !== null) return true;
+    // Only a queued or preparing claim can still be waiting for its first limit.
+    if (deadline === null && attempt.disposition === 'not_accepted') return false;
+  } else if (attempt.disposition === 'unknown') {
+    // After a failed close, the runner may still be cleaning up an unconfirmed result.
+    return true;
+  }
+  // An earlier Core's attempt has no live owner, even when its limit has not passed.
+  return deadline == null || Date.now() >= deadline;
+}
+
 /**
  * Execution-owned human attention rows for one Workspace:
- * queued/denied scheduler admissions, unresolved closing/unknown execution attempts,
+ * queued/denied scheduler admissions, overdue or unresolved execution attempts,
  * and recoverable worker checkpoints (offering retry only when the retry command accepts it).
  *
  * `presentAttention` hides Threads the caller may not see, adds Turn origin, bounds texts, and sorts.
  */
-export function createExecutionAttentionSource(dataRoot: string): AttentionSource {
+export function createExecutionAttentionSource(
+  dataRoot: string,
+  attemptDeadlines?: () => ReadonlyMap<string, number | null>
+): AttentionSource {
   return async ({ workspaceId, threadIds, context }) => {
+    const before = attemptDeadlines?.();
     const [admissions, attempts, checkpoints] = await Promise.all([
       listWorkspaceSchedulerAdmissionsOffMain(dataRoot, {
         workspaceId,
         statuses: ['queued', 'denied'],
       }),
-      listOpenWorkerAttemptsOffMain(dataRoot, context.signal),
+      listOpenWorkerAttemptsOffMain(dataRoot, context.signal).then((open) => {
+        const after = attemptDeadlines?.();
+        return open.filter((attempt) => {
+          // The stored row can outlive its job in this read. Prefer the current limit, including a capacity wait.
+          const id = attempt.attemptId;
+          return needsRecovery(attempt, after?.has(id) ? after.get(id) : before?.get(id));
+        });
+      }),
       listWorkspaceWorkerRecoveryOffMain(dataRoot, workspaceId, context.caller, context.signal),
     ]);
 
@@ -89,7 +119,6 @@ export function createExecutionAttentionSource(dataRoot: string): AttentionSourc
     for (const attempt of attempts) {
       if (attempt.workspaceId !== workspaceId) continue;
       if (threadIds && !threadIds.includes(attempt.threadId)) continue;
-      if (attempt.phase !== 'closing' && attempt.disposition !== 'unknown') continue;
       rows.push({
         id: `execution-attempt:${attempt.attemptId}`,
         kind: 'blocked_turn',

@@ -140,6 +140,9 @@ function sha256Hex(value: string): string {
 
 interface StartedHarnessTurn {
   readonly turnId: string;
+  readonly attemptId: string;
+  readonly limitBeforeAck: number | null | undefined;
+  readonly executionDeadline: number;
   readonly launchId: string;
   readonly snapshotId: string;
   readonly sandboxBindingRef: string;
@@ -302,6 +305,9 @@ async function setupDrainScanRunner() {
         const snapshotId = snapshotByTurn.get(turnId) ?? '';
         const started: StartedHarnessTurn = {
           turnId,
+          attemptId: String(body.leaseId),
+          limitBeforeAck: runner.attemptDeadlines().get(String(body.leaseId)),
+          executionDeadline: Date.parse(String(body.deadline)),
           launchId,
           snapshotId,
           sandboxBindingRef,
@@ -650,6 +656,7 @@ async function setupDrainScanRunner() {
     refuseCloseLaunchIds,
     onCloseAttempt,
     enqueueAndStart,
+    attemptDeadlines: runner.attemptDeadlines,
     isDurablyDraining,
     close: async () => {
       fault.failListAlways = false;
@@ -662,6 +669,20 @@ async function setupDrainScanRunner() {
     },
   };
 }
+
+it('switches recovery attention from placement to execution only when the Harness acknowledges turn.start', async () => {
+  const ctx = await setupDrainScanRunner();
+  try {
+    const turn = await ctx.enqueueAndStart('Run beyond the placement limit');
+    expect(turn.limitBeforeAck).toBeLessThan(turn.executionDeadline);
+    await expect
+      .poll(() => ctx.attemptDeadlines().get(turn.attemptId))
+      .toBe(turn.executionDeadline);
+    turn.finish();
+  } finally {
+    await ctx.close();
+  }
+});
 
 describe('WorkerTurnRunner scheduled drain retry on scan failure (A-SBX-34)', () => {
   it('leaves an active sibling running across a short scan outage, persists durable Draining on recovery, and keeps admission closed', async () => {

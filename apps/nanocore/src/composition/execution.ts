@@ -1155,7 +1155,7 @@ export function createExecutionModule(
         };
       },
     },
-    attention: createExecutionAttentionSource(dataRoot),
+    attention: createExecutionAttentionSource(dataRoot, turnRunner.attemptDeadlines),
     recover: async () => {
       // No decision about a Host can run now, so the state of each Host tells what came of its request.
       await settleHostFencesOffMain(dataRoot, {

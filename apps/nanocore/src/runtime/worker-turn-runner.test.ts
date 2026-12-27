@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
+import type { AttentionListRow } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import {
@@ -398,6 +399,44 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     );
     expect(peerBeforeExpiry.status).toBe(409);
     expect(peerBeforeExpiry.body).toMatchObject({ code: 'worker_recovery_stale' });
+    await host.disconnect();
+    await core.stop();
+  });
+
+  it('does not request recovery during live placement or a normal Sandbox stop', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    let placing = false;
+    host.mayOpenSandbox = () => {
+      placing = true;
+      return false;
+    };
+    host.stops = false;
+    host.worker = completeTurn;
+    const task = await startWorkerTask(core, workspaceId, owner);
+    const recovery = async () => {
+      const { items } = ok(await core.call('attention.list', { workspaceId }, owner.session));
+      return items.filter(
+        (row: AttentionListRow) =>
+          row.turnId === task.turnId && row.source.type === 'execution_attempt'
+      );
+    };
+    await eventually('Host asked to create the Sandbox', async () => placing || undefined, host);
+    expect(await recovery()).toEqual([]);
+    host.mayOpenSandbox = () => true;
+    await eventually(
+      'Core waiting for stop proof',
+      async () => {
+        const sandboxes = await listOpenExecutionSandboxesOffMain(core.dataRoot);
+        return sandboxes.find(
+          (sandbox) => sandbox.turnId === task.turnId && sandbox.stopDeadlineAt
+        );
+      },
+      host
+    );
+    expect(await recovery()).toEqual([]);
+    host.stops = true;
+    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
     await host.disconnect();
     await core.stop();
   });
