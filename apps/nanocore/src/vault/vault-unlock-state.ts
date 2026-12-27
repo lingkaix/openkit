@@ -16,6 +16,7 @@ import {
   type VaultStoreInput,
   vaultOwnerOf,
 } from './vault-backend.js';
+import { openVault, proveVaultErasure } from './vault-database.js';
 import { notifyVaultEnding, type VaultEndingDispatchResult } from './vault-endings.js';
 import {
   openMaterial,
@@ -24,7 +25,6 @@ import {
   sealMaterial,
   sealMaterialFields,
 } from './vault-material.js';
-import { openVault, proveVaultErasure } from './vault-move.js';
 import { vaultReferenceFieldsOf } from './vault-native-codecs.js';
 import {
   readVaultItem,
@@ -36,8 +36,6 @@ import {
 export interface CreateVaultUnlockStateInput {
   /** The deployment whose Vault this is. */
   readonly dataRoot: string;
-  /** Optional deterministic clock. */
-  readonly now?: () => string;
 }
 
 /** Where an unlock takes the key from: the raw bytes of a person, or a file on the host. */
@@ -98,7 +96,6 @@ class VaultKey {
 }
 
 const LOCKED = 'Vault is locked.';
-const clock = () => new Date().toISOString();
 
 async function loadKey(dataRoot: string, keyFilePath: string) {
   try {
@@ -140,7 +137,7 @@ class ProcessVaultUnlockState implements VaultUnlockState {
     try {
       const key = await loadKey(dataRoot, keyFilePath);
       try {
-        await openVault(dataRoot, key, false, clock);
+        await openVault(dataRoot, key, false);
       } finally {
         key.fill(0);
       }
@@ -171,7 +168,7 @@ class ProcessVaultUnlockState implements VaultUnlockState {
     try {
       const vault = new Vault(dataRoot, key, this.#inTurn, this.#betweenChanges);
       await this.#inTurn(async () => {
-        vault.inspection = await openVault(dataRoot, key.bytes, true, this.#input.now ?? clock);
+        await openVault(dataRoot, key.bytes, true);
         await vault.checkKnownSecrets();
       });
       if (this.#locks !== locks) throw new VaultBackendError('vault-locked', LOCKED);
@@ -211,7 +208,6 @@ class ProcessVaultUnlockState implements VaultUnlockState {
 
 class Vault implements VaultBackend {
   #known: ReadonlyMap<string, KnownServerSecret> | null = null;
-  inspection: Awaited<ReturnType<typeof openVault>>;
   constructor(
     private readonly dataRoot: string,
     private readonly key: VaultKey,
@@ -221,7 +217,7 @@ class Vault implements VaultBackend {
 
   health(): ReturnType<VaultBackend['health']> {
     return this.key.isActive
-      ? { state: 'available', diagnostic: this.inspection?.diagnostic ?? 'Vault is unlocked.' }
+      ? { state: 'available', diagnostic: 'Vault is unlocked.' }
       : { state: 'locked', diagnostic: LOCKED };
   }
 
@@ -315,10 +311,6 @@ class Vault implements VaultBackend {
     (await this.resolve(input)).fill(0);
   }
 
-  hasUnclaimedEntry(referenceId: string) {
-    return this.inspection?.unclaimed.has(referenceId) ?? false;
-  }
-
   async listReferences(): Promise<VaultReferenceInventoryEntry[]> {
     if (!this.key.isActive) throw new VaultBackendError('vault-locked', LOCKED);
     const owner = { ownerScope: 'server' } as const;
@@ -385,15 +377,7 @@ class Vault implements VaultBackend {
       };
       const sealed = sealMaterialFields(this.key.bytes, identity, declarations, fields);
       try {
-        const record = await commit(version, { ...sealed, providerSubscriptionAccount: pair });
-        if (existing)
-          await fileWorkerVault({
-            kind: 'erase',
-            dataRoot: this.dataRoot,
-            ids: [referenceId],
-            owner: metadata,
-          }).catch((error) => logRedactedErrorCause('vault_previous_value_kept', error));
-        return record;
+        return await commit(version, { ...sealed, providerSubscriptionAccount: pair });
       } finally {
         if (metadata.ownerScope === 'server') await this.checkKnownSecrets();
       }
@@ -427,15 +411,7 @@ class Vault implements VaultBackend {
       };
       const sealed = sealMaterial(this.key.bytes, identity, material);
       try {
-        const record = await commit(version, { ...sealed, providerSubscriptionAccount: pair });
-        if (existing)
-          await fileWorkerVault({
-            kind: 'erase',
-            dataRoot: this.dataRoot,
-            ids: [referenceId],
-            owner: metadata,
-          }).catch((error) => logRedactedErrorCause('vault_previous_value_kept', error));
-        return record;
+        return await commit(version, { ...sealed, providerSubscriptionAccount: pair });
       } finally {
         if (metadata.ownerScope === 'server') await this.checkKnownSecrets();
       }

@@ -31,10 +31,8 @@ import {
   claimVaultValue,
   closeProgramHoldersByPlaceOffMain,
   closeWorkerHoldersByLaterEpochOffMain,
-  ensureLegacyWorkerHoldersBackfilledOffMain,
   recordVaultHolderEndedOffMain,
   recordVaultUseDeliveredOffMain,
-  resetLegacyHolderBackfillCacheForTest,
   VaultClaimError,
 } from '../vault/vault-claim.js';
 import {
@@ -86,11 +84,10 @@ const WORKER_PLACE: WorkerHolderPlace = {
   sandboxIncarnationId: 'sbx_00000000-0000-7000-8000-000000000001',
 };
 
-describe('Vault single-step claim, one-commit endings, holder proofs, and upgrade backfill', () => {
+describe('Vault single-step claim, one-commit endings and holder proofs', () => {
   const fixtures: StorageFixture[] = [];
 
   afterEach(async () => {
-    resetLegacyHolderBackfillCacheForTest();
     while (fixtures.length > 0) {
       await fixtures.pop()!.close();
     }
@@ -299,6 +296,7 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
       resolvingPath: 'grant',
       grantId,
       injectionPath: 'runtime-token',
+      holderKind: 'worker',
       helperProtocol: 'git',
       helperHost: 'github.com',
       actor: ADMIN_ACTOR,
@@ -502,7 +500,7 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
     });
 
     const launchId = 'launch_00000000-0000-7000-8000-000000000010';
-    const claimed = await claimVaultValue({
+    const claim = {
       dataRoot: fixture.dataRoot,
       backend: unlock.backend(),
       owner: wsOwner,
@@ -512,11 +510,16 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
       injectionPath: 'runtime-file',
       target: '/run/secrets/s',
       launchId,
-      holderKind: 'worker',
       holderId: launchId,
       holderPlace: WORKER_PLACE,
       actor: ADMIN_ACTOR,
-    });
+    } as const;
+    for (const holder of [{}, { holderKind: 'program' }] as const) {
+      await expect(claimVaultValue({ ...claim, ...holder })).rejects.toMatchObject({
+        refusalCode: 'holder-mismatch',
+      });
+    }
+    const claimed = await claimVaultValue({ ...claim, holderKind: 'worker' });
 
     // Stamp delivery proof and emergency stop wish.
     await recordVaultUseDeliveredOffMain(fixture.dataRoot, wsOwner, {
@@ -802,72 +805,6 @@ describe('Vault single-step claim, one-commit endings, holder proofs, and upgrad
     const grantAfter = await getVaultGrantOffMain(fixture.dataRoot, wsOwner, grantId);
     expect(grantAfter?.status).toBe('revoked');
     expect(grantAfter?.endedReason).toBe('replaced-after-expiry');
-  });
-
-  it('backfills pre-upgrade non-tool Worker uses as holder_kind=unknown while keeping tool calls non-holders', async () => {
-    const { fixture, backend } = await setupFixture();
-    const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
-    const refId = allocateEntityId('vault');
-    await backend.store(
-      { referenceId: refId, material: 'legacy-secret', metadata: wsOwner },
-      async (_v, sealed) =>
-        (
-          await createVaultReferenceOffMain(fixture.dataRoot, {
-            ...wsOwner,
-            actor: ADMIN_ACTOR,
-            referenceId: refId,
-            displayName: 'Legacy Secret',
-            secretKind: 'custom',
-            sealed,
-          })
-        ).reference
-    );
-    const grantId = allocateEntityId('grant');
-    await createVaultGrantOffMain(fixture.dataRoot, {
-      ...wsOwner,
-      grantId,
-      vaultReferenceId: refId,
-      allowedInjectionPaths: ['runtime-file', 'gateway-only'],
-      lifetime: 'workspace',
-    });
-
-    // Simulate two pre-upgrade rows: one Worker file use (no capability_call_id), one tool call (with capability_call_id).
-    const workerUseId = allocateEntityId('vu');
-    const toolUseId = allocateEntityId('vu');
-    const legacyLaunchId = 'launch_00000000-0000-7000-8000-000000000099';
-    await createVaultUseRecordOffMain(fixture.dataRoot, {
-      useId: workerUseId,
-      ownerScope: 'workspace',
-      workspaceId: fixture.workspaceId,
-      vaultReferenceId: refId,
-      materialVersion: 1,
-      resolvingPath: 'grant',
-      grantId,
-      launchId: legacyLaunchId,
-      outcome: 'succeeded',
-      usedAt: '2026-12-25T10:00:00.000Z',
-    });
-    await createVaultUseRecordOffMain(fixture.dataRoot, {
-      useId: toolUseId,
-      ownerScope: 'workspace',
-      workspaceId: fixture.workspaceId,
-      vaultReferenceId: refId,
-      materialVersion: 1,
-      resolvingPath: 'grant',
-      grantId,
-      launchId: legacyLaunchId,
-      capabilityCallId: 'cap_00000000-0000-7000-8000-000000000099',
-      outcome: 'succeeded',
-      usedAt: '2026-12-25T10:01:00.000Z',
-    });
-
-    const res = await ensureLegacyWorkerHoldersBackfilledOffMain(fixture.dataRoot, wsOwner);
-    expect(res.markedUnknown).toBe(1);
-
-    const workerUse = await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, workerUseId);
-    const toolUse = await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, toolUseId);
-    expect(workerUse?.holderKind).toBe('unknown');
-    expect(toolUse?.holderKind).toBeNull();
   });
 
   it('refuses provider key claims until an open whole-deployment restore is confirmed', async () => {

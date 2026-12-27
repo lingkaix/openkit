@@ -56,10 +56,6 @@ export type {
   VaultGrantStatus,
 } from './vault-grants.js';
 export { vaultGrants } from './vault-grants.js';
-export type { InjectionVisibility, VaultInjectionPlanStatus } from './vault-injection-plans.js';
-export { vaultInjectionPlans } from './vault-injection-plans.js';
-export type { VaultInjectionReceiptRevocationStatus } from './vault-injection-receipts.js';
-export { vaultInjectionReceipts } from './vault-injection-receipts.js';
 export type {
   VaultReferenceOwnerScope,
   VaultReferenceStatus,

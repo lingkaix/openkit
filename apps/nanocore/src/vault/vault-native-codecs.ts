@@ -1,13 +1,10 @@
 import {
-  AgentEnvironmentCredentialDeclarationSchema,
-  AgentEnvironmentPackageSchema,
   ProviderSubscriptionAccountSlotIdSchema,
   SubscriptionProviderIdSchema,
 } from '@openkit/config-schema';
 import {
   type ActorRef,
   ActorRefSchema,
-  ExecutionAttemptIdSchema,
   isEntityId,
   KernelAuditEventSchema,
   NanoHostPhysicalEpochSchema,
@@ -15,20 +12,12 @@ import {
   readRetainedV1,
 } from '@openkit/protocol';
 import { VAULT_OPERATION_IDS } from '@openkit/protocol/operations';
-import {
-  InjectionVisibilitySchema,
-  OpenKitAccessTokenScopeSchema,
-  type VaultCredentialExposureClass,
-  VaultCredentialExposureClassSchema,
-} from '@openkit/protocol/retained';
+import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import type { CoreDb } from '../storage/db.js';
 import type {
-  InjectionVisibility,
   VaultGrantLifetime,
   VaultGrantOwnerScope,
   VaultGrantStatus,
-  VaultInjectionPlanStatus,
-  VaultInjectionReceiptRevocationStatus,
   VaultReferenceOwnerScope,
   VaultReferenceStatus,
   VaultUseOutcome,
@@ -908,8 +897,8 @@ export function assertIssuance(value: unknown): asserts value is VaultGrantRecor
     throw new Error('Invalid canonical VaultGrant issuance.');
 }
 
-/** Holder kinds recorded on a `vault_use_records` row; null when the value stayed in Core. */
-export type VaultUseHolderKind = 'worker' | 'program' | 'unknown';
+/** Holder kinds recorded on a `vault_use_records` row; null for Core use or display to a person. */
+export type VaultUseHolderKind = 'worker' | 'program';
 
 /** Durable non-secret vault use record. */
 export interface VaultUseRecord {
@@ -929,10 +918,6 @@ export interface VaultUseRecord {
   readonly resolvingPath: VaultUseResolvingPath;
   /** Vault grant id when grant-based. */
   readonly grantId: string | null;
-  /** Injection plan id when plan-based (historical; retired in v0.2.0). */
-  readonly planId: string | null;
-  /** Injection receipt id when receipt-linked (historical; retired in v0.2.0). */
-  readonly receiptId: string | null;
   /** launch ID when available. */
   readonly launchId: string | null;
   /** Capability call id when available. */
@@ -986,8 +971,6 @@ export interface VaultUseRow {
   readonly material_version: number | null;
   readonly resolving_path: VaultUseResolvingPath;
   readonly grant_id: string | null;
-  readonly plan_id?: string | null;
-  readonly receipt_id?: string | null;
   readonly launch_id: string | null;
   readonly capability_call_id: string | null;
   readonly outcome: VaultUseOutcome;
@@ -1027,10 +1010,6 @@ export interface CreateVaultUseRecordInput {
   readonly resolvingPath: VaultUseResolvingPath;
   /** Vault grant id when grant-based. */
   readonly grantId?: string | null;
-  /** Injection plan id when plan-based. */
-  readonly planId?: string | null;
-  /** Injection receipt id when receipt-linked. */
-  readonly receiptId?: string | null;
   /** launch ID when available. */
   readonly launchId?: string | null;
   /** Capability call id when available. */
@@ -1079,10 +1058,6 @@ export function assertVaultUseResolution(input: CreateVaultUseRecordInput): void
   if (input.resolvingPath === 'grant' && !input.grantId) {
     throw new Error('Grant-based vault use records require grantId.');
   }
-
-  if (input.resolvingPath === 'plan' && !input.planId) {
-    throw new Error('Plan-based vault use records require planId.');
-  }
 }
 
 /**
@@ -1099,8 +1074,6 @@ export function vaultUseSelectSql(): string {
     material_version,
     resolving_path,
     grant_id,
-    plan_id,
-    receipt_id,
     launch_id,
     capability_call_id,
     outcome,
@@ -1160,8 +1133,6 @@ export function mapVaultUseRow(row: VaultUseRow): VaultUseRecord {
     materialVersion: row.material_version,
     outcome: row.outcome,
     ownerScope: row.owner_scope,
-    planId: row.plan_id ?? null,
-    receiptId: row.receipt_id ?? null,
     resolvingPath: row.resolving_path,
     shareId: row.share_id ?? null,
     stopRequestedAt: row.stop_requested_at ?? null,
@@ -1176,7 +1147,6 @@ export function mapVaultUseRow(row: VaultUseRow): VaultUseRecord {
   return record;
 }
 
-/** Checks only the named entity links; plan and receipt selectors retain their owners. */
 export function assertVaultUseIdentifiers(
   record: CreateVaultUseRecordInput | VaultUseRecord
 ): void {
@@ -1195,231 +1165,6 @@ export function assertVaultUseIdentifiers(
   ) {
     throw new Error('VaultUse identifiers are not canonical.');
   }
-}
-
-/** Durable non-secret injection plan record. */
-export interface VaultInjectionPlanRecord {
-  /** Stable injection plan id. */
-  readonly planId: string;
-  /** Vault grant authorized by this plan. */
-  readonly grantId: string;
-  /** Agent Environment Package snapshot id when applicable. */
-  readonly packageSnapshotId: string | null;
-  /** Capability id when applicable. */
-  readonly capabilityId: string | null;
-  /** Non-secret injection visibility class. */
-  readonly injectionVisibility: InjectionVisibility;
-  /** Runtime target path when visible as a file. */
-  readonly targetPath: string | null;
-  /** Runtime environment variable name when visible as env. */
-  readonly targetEnvVarName: string | null;
-  /** Expiration behavior summary. */
-  readonly expirationBehavior: string;
-  /** Revocation behavior summary. */
-  readonly revocationBehavior: string;
-  /** Redaction rule summary. */
-  readonly redactionRule: string;
-  /** Backend capability requirement summary. */
-  readonly backendCapabilityRequirement: string;
-  /** Injection plan lifecycle status. */
-  readonly status: VaultInjectionPlanStatus;
-  /** ISO timestamp for plan creation. */
-  readonly createdAt: string;
-}
-
-/** Raw SQLite row for one injection plan. */
-export interface VaultInjectionPlanRow {
-  readonly plan_id: string;
-  readonly grant_id: string;
-  readonly package_snapshot_id: string | null;
-  readonly capability_id: string | null;
-  readonly injection_visibility: InjectionVisibility;
-  readonly target_path: string | null;
-  readonly target_env_var_name: string | null;
-  readonly expiration_behavior: string;
-  readonly revocation_behavior: string;
-  readonly redaction_rule: string;
-  readonly backend_capability_requirement: string;
-  readonly status: VaultInjectionPlanStatus;
-  readonly created_at: string;
-}
-
-/** Input used to create one non-secret injection plan. */
-export interface CreateVaultInjectionPlanInput {
-  /** Hash-only native Identity issuance proof, never retained in the plan. */
-  readonly identityMaterial?: { readonly tokenHash: string; readonly materialVersion: number };
-  /** Stable injection plan id. */
-  readonly planId: string;
-  /** Vault grant authorized by this plan. */
-  readonly grantId: string;
-  /** Agent Environment Package snapshot id when applicable. */
-  readonly packageSnapshotId?: string | null;
-  /** Capability id when applicable. */
-  readonly capabilityId?: string | null;
-  /** Non-secret injection visibility class. */
-  readonly injectionVisibility: InjectionVisibility;
-  /** Runtime target path when visible as a file. */
-  readonly targetPath?: string | null;
-  /** Runtime environment variable name when visible as env. */
-  readonly targetEnvVarName?: string | null;
-  /** Expiration behavior summary. */
-  readonly expirationBehavior: string;
-  /** Revocation behavior summary. */
-  readonly revocationBehavior: string;
-  /** Redaction rule summary. */
-  readonly redactionRule: string;
-  /** Backend capability requirement summary. */
-  readonly backendCapabilityRequirement: string;
-  /** Optional deterministic clock. */
-  readonly now?: () => string;
-}
-
-/**
- * Validates injection visibility target fields.
- *
- * @param input Injection plan creation input.
- * @throws Error when target fields are inconsistent.
- */
-export function assertVaultInjectionPlanTargets(input: CreateVaultInjectionPlanInput): void {
-  if (input.injectionVisibility === 'runtime-file' && !input.targetPath) {
-    throw new Error('Runtime-file injection plans require targetPath.');
-  }
-
-  if (input.injectionVisibility === 'runtime-env' && !input.targetEnvVarName) {
-    throw new Error('Runtime-env injection plans require targetEnvVarName.');
-  }
-
-  if (
-    input.injectionVisibility === 'gateway-only' &&
-    (input.targetPath || input.targetEnvVarName)
-  ) {
-    throw new Error('Gateway-only injection plans cannot include runtime targets.');
-  }
-}
-
-/**
- * Maps one storage row into an injection plan record.
- *
- * @param row SQLite injection plan row.
- * @returns Injection plan record.
- */
-export function mapVaultInjectionPlanRow(row: VaultInjectionPlanRow): VaultInjectionPlanRecord {
-  return {
-    backendCapabilityRequirement: row.backend_capability_requirement,
-    capabilityId: row.capability_id,
-    createdAt: row.created_at,
-    expirationBehavior: row.expiration_behavior,
-    grantId: row.grant_id,
-    injectionVisibility: row.injection_visibility,
-    packageSnapshotId: row.package_snapshot_id,
-    planId: row.plan_id,
-    redactionRule: row.redaction_rule,
-    revocationBehavior: row.revocation_behavior,
-    status: row.status,
-    targetEnvVarName: row.target_env_var_name,
-    targetPath: row.target_path,
-  };
-}
-
-/** Durable non-secret injection receipt record. */
-export interface VaultInjectionReceiptRecord {
-  /** Stable injection receipt id. */
-  readonly receiptId: string;
-  /** Injection plan used by this receipt. */
-  readonly planId: string;
-  /** Vault grant used by this receipt. */
-  readonly grantId: string;
-  /** launch ID when the receipt belongs to an AgentSession. */
-  readonly launchId: string | null;
-  /** Capability call id when the receipt belongs to one capability call. */
-  readonly capabilityCallId: string | null;
-  /** Redacted backend summary. */
-  readonly backendSummary: string;
-  /** ISO timestamp when injection happened. */
-  readonly injectedAt: string;
-  /** ISO timestamp when injected material expires. */
-  readonly expiresAt: string | null;
-  /** Attempt that received the authority, if recorded at delivery. */
-  readonly attemptId: string | null;
-  /** Authority transferred by the delivery, if classified at delivery. */
-  readonly exposureClass: VaultCredentialExposureClass | null;
-  /** Actual local exposure end time, not the issuer's expiry time. */
-  readonly exposureEndedAt: string | null;
-  /** Revocation status projection. */
-  readonly revocationStatus: VaultInjectionReceiptRevocationStatus;
-  /** Linked audit event id when available. */
-  readonly auditEventId: string | null;
-}
-
-/** Raw SQLite row for one injection receipt. */
-export interface VaultInjectionReceiptRow {
-  readonly receipt_id: string;
-  readonly plan_id: string;
-  readonly grant_id: string;
-  readonly launch_id: string | null;
-  readonly capability_call_id: string | null;
-  readonly backend_summary: string;
-  readonly injected_at: string;
-  readonly expires_at: string | null;
-  readonly attempt_id: string | null;
-  readonly exposure_class: VaultCredentialExposureClass | null;
-  readonly exposure_ended_at: string | null;
-  readonly revocation_status: VaultInjectionReceiptRevocationStatus;
-  readonly audit_event_id: string | null;
-}
-
-/** Input used to create one non-secret injection receipt. */
-export interface CreateVaultInjectionReceiptInput {
-  /** Stable injection receipt id. */
-  readonly receiptId: string;
-  /** Injection plan used by this receipt. */
-  readonly planId: string;
-  /** Vault grant used by this receipt. */
-  readonly grantId: string;
-  /** launch ID when the receipt belongs to an AgentSession. */
-  readonly launchId?: string | null;
-  /** Capability call id when the receipt belongs to one capability call. */
-  readonly capabilityCallId?: string | null;
-  /** Redacted backend summary. */
-  readonly backendSummary: string;
-  /** ISO timestamp when injection happened. */
-  readonly injectedAt: string;
-  /** ISO timestamp when injected material expires. */
-  readonly expiresAt?: string | null;
-  /** Original attempt selected by the consuming authority. */
-  readonly attemptId?: string | null;
-  /** Class observed by the delivery owner. */
-  readonly exposureClass?: VaultCredentialExposureClass | null;
-  /** Revocation status projection. */
-  readonly revocationStatus: VaultInjectionReceiptRevocationStatus;
-  /** Linked audit event id when available. */
-  readonly auditEventId?: string | null;
-}
-
-/**
- * Maps one storage row into an injection receipt record.
- *
- * @param row SQLite injection receipt row.
- * @returns Injection receipt record.
- */
-export function mapVaultInjectionReceiptRow(
-  row: VaultInjectionReceiptRow
-): VaultInjectionReceiptRecord {
-  return {
-    launchId: row.launch_id,
-    auditEventId: row.audit_event_id,
-    backendSummary: row.backend_summary,
-    capabilityCallId: row.capability_call_id,
-    expiresAt: row.expires_at,
-    attemptId: row.attempt_id,
-    exposureClass: VaultCredentialExposureClassSchema.nullable().parse(row.exposure_class),
-    exposureEndedAt: row.exposure_ended_at,
-    grantId: row.grant_id,
-    injectedAt: row.injected_at,
-    planId: row.plan_id,
-    receiptId: row.receipt_id,
-    revocationStatus: row.revocation_status,
-  };
 }
 
 import { z } from 'zod';
@@ -1574,44 +1319,14 @@ export const narrowingFields = {
     })
     .strict(),
 };
-export const planFields = {
-  planId: z.string(),
-  grantId: z.string(),
-  packageSnapshotId: optionalString,
-  capabilityId: optionalString,
-  injectionVisibility: InjectionVisibilitySchema,
-  targetPath: optionalString,
-  targetEnvVarName: optionalString,
-  expirationBehavior: z.string(),
-  revocationBehavior: z.string(),
-  redactionRule: z.string(),
-  backendCapabilityRequirement: z.string(),
-  now: clock,
-};
-export const receiptFields = {
-  receiptId: z.string(),
-  planId: z.string(),
-  grantId: z.string(),
-  launchId: optionalString,
-  capabilityCallId: optionalString,
-  backendSummary: z.string(),
-  injectedAt: z.string(),
-  expiresAt: optionalString,
-  attemptId: ExecutionAttemptIdSchema.nullish(),
-  exposureClass: VaultCredentialExposureClassSchema.nullish(),
-  revocationStatus: z.enum(['active', 'revoked', 'expired', 'stale-session']),
-  auditEventId: optionalString,
-};
 export const useFields = {
   useId: z.string(),
   ownerScope: z.enum(['server', 'workspace', 'user']),
   workspaceId: optionalString,
   vaultReferenceId: z.string(),
   materialVersion: z.number().nullable().optional(),
-  resolvingPath: z.enum(['grant', 'plan', 'admin', 'provider', 'person']),
+  resolvingPath: z.enum(['grant', 'admin', 'provider', 'person']),
   grantId: optionalString,
-  planId: optionalString,
-  receiptId: optionalString,
   launchId: optionalString,
   capabilityCallId: optionalString,
   outcome: z.enum(['succeeded', 'failed', 'denied']),
@@ -1656,19 +1371,6 @@ export const VaultReferenceRecordSchema = z
         message: 'Harness Logins require a canonical User-owned reference.',
       });
   }) satisfies z.ZodType<VaultReferenceRecord>;
-/** Complete retained plan, preserving the original lifecycle and clock on replay. */
-export const VaultInjectionPlanRecordSchema = z
-  .object({
-    ...planFields,
-    packageSnapshotId: nullableString,
-    capabilityId: nullableString,
-    targetPath: nullableString,
-    targetEnvVarName: nullableString,
-    status: z.enum(['active', 'revoked', 'expired']),
-    createdAt: z.string(),
-  })
-  .omit({ now: true }) satisfies z.ZodType<VaultInjectionPlanRecord>;
-
 /** Existing administrator action names; neither arbitrary Audit nor a new operation family. */
 export const VAULT_ADMIN_ACTIONS = [
   'vault.workspace_create',
@@ -1827,63 +1529,6 @@ const serverMcpReceipt = z
   .strict();
 
 /** Exact consumer facts used by the shared current predicate; unrelated AEP bytes stay off the wire. */
-const credentialConsumer = z
-  .object({
-    scope: AgentEnvironmentPackageSchema.shape.scope,
-    snapshotId: AgentEnvironmentPackageSchema.shape.snapshotId,
-    agent: AgentEnvironmentPackageSchema.shape.agent.pick({ agentId: true }),
-  })
-  .strict();
-const bindingAuthority = z
-  .object({
-    consumer: credentialConsumer,
-    declaration: AgentEnvironmentCredentialDeclarationSchema,
-    materialVersion: z.number(),
-  })
-  .strict();
-/** Actual invocation facts, never a carried permission decision. */
-export const VaultBindingRequesterSchema = z.discriminatedUnion('kind', [
-  vaultRequester.options[0].extend({ actorRef: ActorRefSchema }),
-  vaultRequester.options[1].extend({ actor: ActorRefSchema }),
-]);
-export const VaultBindingCoreAuthoritySchema = z
-  .object({ workspaceId: z.string(), requester: VaultBindingRequesterSchema, revision: z.string() })
-  .strict();
-/** Original canonical execution coordinates; no header, token, material or carried allow decision. */
-export const HarnessLoginContextSchema = z
-  .object({
-    workspaceId: z.string().min(1).max(512),
-    threadId: z.string().min(1).max(512),
-    launchId: z.string().min(1).max(512),
-    harnessHandleId: z.string().min(1).max(512),
-    packageSnapshotId: z.string().min(1).max(512),
-    turnId: z.string().min(1).max(512),
-    leaseId: z.string().min(1).max(512),
-    turnSequence: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
-    runtimeTargetId: z.string().min(1).max(512),
-    physicalEpoch: NanoHostPhysicalEpochSchema,
-    connectionGeneration: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  })
-  .strict();
-/** Exact original access delivery lineage, repeated by the deciding native owner. */
-export const HarnessLoginNativeEffectSchema = z
-  .object({
-    context: HarnessLoginContextSchema,
-    referenceId: z.string().refine((value) => isEntityId('vault', value)),
-    grantId: z.string().min(1).max(512),
-    planId: z.string().min(1).max(512),
-    receiptId: z.string().min(1).max(512),
-    materialGeneration: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-    accountId: z
-      .string()
-      .min(1)
-      .max(256)
-      .refine((value) => !/[\0\r\n]/.test(value)),
-    now: z.iso
-      .datetime({ precision: 3 })
-      .refine((value) => value.length === 24 && new Date(value).toISOString() === value),
-  })
-  .strict();
 /** Original consumed native close coordinates and the Core close-ACK clock captured by that lifecycle callback. */
 export const HarnessLoginRemovalSchema = z
   .object({
@@ -1910,79 +1555,7 @@ export const HarnessLoginRemovalSchema = z
 /** Closed original Vault stages. Clock callbacks and material never cross this private wire. */
 export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('thread-login-remove'), record: HarnessLoginRemovalSchema }).strict(),
-  z
-    .object({
-      kind: z.literal('reference-login-observe'),
-      record: HarnessLoginNativeEffectSchema.extend({
-        observations: HarnessLoginObservationsSchema,
-      }),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('mcp-receipts-complete'),
-      record: z.object({ receipts: z.array(z.object(receiptFields).strict()) }).strict(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('binding-revoke-withdraw'),
-      record: z
-        .object({
-          receiptId: z.string(),
-          planId: z.string(),
-          launchId: z.string(),
-          plan: VaultInjectionPlanRecordSchema,
-          coreAuthority: VaultBindingCoreAuthoritySchema,
-        })
-        .strict(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('binding-revoke-receipts-complete'),
-      record: z
-        .object({
-          planId: z.string(),
-          receiptId: z.string().min(1).optional(),
-          expectedVersion: z.number().int().positive().safe().optional(),
-          expectedWriterGeneration: z.number().int().nonnegative().safe().optional(),
-          removal: z.enum(['proven', 'fenced']),
-        })
-        .strict(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('binding-revoke-plan-complete'),
-      record: z.object({ planId: z.string() }).strict(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('binding-replace-complete'),
-      record: z
-        .object({
-          previousReceiptId: z.string(),
-          receipt: z.object(receiptFields).strict(),
-          authority: bindingAuthority,
-          coreAuthority: VaultBindingCoreAuthoritySchema,
-        })
-        .strict(),
-    })
-    .strict(),
   z.object({ kind: z.literal('server-mcp-command-receipt'), record: serverMcpReceipt }).strict(),
-  z
-    .object({
-      kind: z.literal('preview-receipt-create'),
-      record: z
-        .object({
-          referenceId: z.string(),
-          receipt: z.object(receiptFields).omit({ revocationStatus: true }).strict(),
-        })
-        .strict(),
-    })
-    .strict(),
   z
     .object({
       kind: z.literal('reviewed-grant-issue'),
@@ -2148,43 +1721,6 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
     .object({ kind: z.literal('grant-narrow'), record: z.object(narrowingFields).strict() })
     .strict(),
   z.object({ kind: z.literal('use-create'), record: z.object(useFields).strict() }).strict(),
-  z
-    .object({
-      kind: z.literal('plan-create'),
-      record: z
-        .object({
-          ...planFields,
-          identityMaterial: z
-            .object({
-              tokenHash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-              materialVersion: z.number().int().positive(),
-            })
-            .strict()
-            .optional(),
-        })
-        .strict(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('receipt-create'),
-      record: z
-        .object({
-          ...receiptFields,
-          expectedVersion: z.number().int().positive().safe().optional(),
-          expectedWriterGeneration: z.number().int().nonnegative().safe().optional(),
-          workerAuthority: z
-            .object({
-              consumer: credentialConsumer,
-              declarations: z.array(AgentEnvironmentCredentialDeclarationSchema),
-              materialVersion: z.number().int().positive().safe().optional(),
-            })
-            .strict()
-            .optional(),
-        })
-        .strict(),
-    })
-    .strict(),
 ]);
 /** One existing stage's closed typed facts; no SQL, callbacks or material. */
 export type ControlVaultInput = z.infer<typeof ControlVaultInputSchema>;
@@ -2197,32 +1733,7 @@ type PlainVaultClock<Record> = Record extends unknown
 /** Main call inputs admitted to `ControlStoreWorkerClient.vault`; strictly plain data (no clock functions). */
 export interface ControlVaultMainInputMap {
   'thread-login-remove': Extract<ControlVaultInput, { kind: 'thread-login-remove' }>['record'];
-  'reference-login-observe': Extract<
-    ControlVaultInput,
-    { kind: 'reference-login-observe' }
-  >['record'];
-  'mcp-receipts-complete': Extract<ControlVaultInput, { kind: 'mcp-receipts-complete' }>['record'];
-  'binding-revoke-withdraw': Extract<
-    ControlVaultInput,
-    { kind: 'binding-revoke-withdraw' }
-  >['record'];
-  'binding-revoke-receipts-complete': Extract<
-    ControlVaultInput,
-    { kind: 'binding-revoke-receipts-complete' }
-  >['record'];
-  'binding-revoke-plan-complete': Extract<
-    ControlVaultInput,
-    { kind: 'binding-revoke-plan-complete' }
-  >['record'];
-  'binding-replace-complete': Extract<
-    ControlVaultInput,
-    { kind: 'binding-replace-complete' }
-  >['record'];
   'server-mcp-command-receipt': z.infer<typeof serverMcpReceipt>;
-  'preview-receipt-create': Extract<
-    ControlVaultInput,
-    { kind: 'preview-receipt-create' }
-  >['record'];
   'reviewed-grant-issue': Extract<ControlVaultInput, { kind: 'reviewed-grant-issue' }>['record'];
   'workspace-grant-narrow': Extract<
     ControlVaultInput,
@@ -2265,16 +1776,4 @@ export interface ControlVaultMainInputMap {
     readonly now?: string;
   };
   'use-create': PlainVaultClock<CreateVaultUseRecordInput>;
-  'plan-create': PlainVaultClock<CreateVaultInjectionPlanInput>;
-  'receipt-create': PlainVaultClock<
-    CreateVaultInjectionReceiptInput & {
-      readonly expectedVersion?: number;
-      readonly expectedWriterGeneration?: number;
-      readonly workerAuthority?: {
-        readonly materialVersion?: number;
-        readonly consumer: z.infer<typeof credentialConsumer>;
-        readonly declarations: readonly import('@openkit/config-schema').AgentEnvironmentCredentialDeclaration[];
-      };
-    }
-  >;
 }

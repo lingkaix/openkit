@@ -449,22 +449,6 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 400,
     message: 'Vault grant narrowing constraints are invalid.',
   },
-  vault_plan_not_found: {
-    status: 404,
-    message: 'Vault injection plan not found.',
-  },
-  vault_plan_conflict: {
-    status: 409,
-    message: 'Vault injection plan conflict.',
-  },
-  vault_receipt_not_found: {
-    status: 404,
-    message: 'Vault injection receipt not found.',
-  },
-  vault_receipt_conflict: {
-    status: 409,
-    message: 'Vault injection receipt conflict.',
-  },
   vault_use_not_found: {
     status: 404,
     message: 'Vault use record not found.',

@@ -135,16 +135,7 @@ export const KernelAuditEvidenceSchema = z.discriminatedUnion('kind', [
     redactedEvidenceRefs: z
       .array(
         z.strictObject({
-          kind: z.enum([
-            'audit',
-            'policy',
-            'grant',
-            'package',
-            'scheduler-attempt',
-            'vault-plan',
-            'vault-grant',
-            'vault-receipt',
-          ]),
+          kind: z.enum(['audit', 'policy', 'grant', 'package', 'scheduler-attempt', 'vault-grant']),
           ref: z.string().min(1).max(512),
         })
       )

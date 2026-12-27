@@ -26,15 +26,10 @@ import {
 } from '../providers/vault-credential-resolver.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import {
-  FileWorkerError,
-  fileWorkerVault,
-  shutdownFileWorker,
-} from '../storage/file-worker-client.js';
+import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { ensureConfigTemplateSurface, userDbPath } from '../storage/fs-layout.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { oldSecretFiles } from '../test-support/legacy-vault.js';
 import { installWorkspaceMoveCopy } from '../test-support/vault-values.js';
 import {
   createLocalWorkspaceFixture,
@@ -50,7 +45,6 @@ import {
 
 import { createVaultOperationImplementations } from './vault-operation-implementations.js';
 import type { VaultReferenceRecord } from './vault-references.js';
-import type { VaultStep } from './vault-steps.js';
 import * as vaultStorage from './vault-storage.js';
 import {
   createVaultGrantOffMain,
@@ -61,7 +55,6 @@ import {
 } from './vault-storage.js';
 import { createVaultUnlockState } from './vault-unlock-state.js';
 
-vi.mock('../storage/file-worker-client.js', { spy: true });
 vi.mock('./vault-storage.js', { spy: true });
 vi.mock('./vault-admin-audit-events.js', { spy: true });
 
@@ -108,7 +101,6 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.restoreAllMocks();
-  vi.mocked(fileWorkerVault).mockReset();
   vi.mocked(recordVaultAdminAuditEvent).mockReset();
   await shutdownFileWorker();
   await fixture.close();
@@ -127,18 +119,6 @@ const operations = () => {
     closeMcpCredentialGrants: async () => {},
   });
 };
-
-async function failFileStep(kind: VaultStep['kind'], times = 1): Promise<void> {
-  const { fileWorkerVault: ask } = await vi.importActual<
-    typeof import('../storage/file-worker-client.js')
-  >('../storage/file-worker-client.js');
-  let failures = 0;
-  vi.mocked(fileWorkerVault).mockImplementation(async (step, secrets) => {
-    if (step.kind !== kind || failures === times) return ask(step, secrets);
-    failures += 1;
-    throw new FileWorkerError('recovery_required', 'The file step was not made.');
-  });
-}
 
 /** The steps that store each kind of change, with the function around the write. */
 const WRITES = {
@@ -834,7 +814,15 @@ describe('the key of a provider', () => {
     }
   };
   it.each([
-    ['is withdrawn when its file cannot be erased', () => failFileStep('erase'), null],
+    [
+      'is withdrawn even when both checkpoint attempts fail',
+      () =>
+        vi
+          .spyOn(getCoreStorageClient(fixture.dataRoot), 'checkpoint')
+          .mockResolvedValueOnce(false)
+          .mockResolvedValueOnce(false),
+      null,
+    ],
     [
       'can be withdrawn when nobody knows whether it was',
       () => loseStorage('referenceRevoke'),
@@ -845,7 +833,7 @@ describe('the key of a provider', () => {
       await setKey(FIRST);
       const { referenceId } = await key();
       expect(await use(referenceId)).toBe(FIRST);
-      await disturb();
+      const checkpoint = await disturb();
       const remove = () =>
         revokeVaultProviderCredential(
           { coreDb: { dataRoot: fixture.dataRoot }, vaultBackend: () => vault.backend() },
@@ -853,7 +841,10 @@ describe('the key of a provider', () => {
           context.actorRef
         );
       if (code) await expect(remove()).rejects.toMatchObject({ code, status: 409 });
-      else await remove();
+      else {
+        await remove();
+        expect(checkpoint).toHaveBeenCalledTimes(2);
+      }
       expect(await use(referenceId)).toBe('reference-revoked');
       // The same request completes the removal.
       await remove();
@@ -931,20 +922,6 @@ describe('the key of a provider', () => {
     };
   };
 
-  it('leaves an earlier entry without a record for inspection when the profile names its ID', () =>
-    asAdministrator(async () => {
-      const { dataRoot } = fixture;
-      const { input, file } = oldSecretFiles(dataRoot, MASTER_KEY, { ownerScope: 'server' });
-      profile().write(input.referenceId);
-      await vault.unlock({ masterKey: MASTER_KEY });
-      await expect(setKey(SECOND)).rejects.toMatchObject({
-        code: 'provider_api_key_recovery_required',
-        status: 409,
-      });
-      await vault.unlock({ masterKey: MASTER_KEY });
-      expect(existsSync(file)).toBe(true);
-    }));
-
   it('is shown to an administrator as a use finds it, and reading it repairs nothing', () =>
     asAdministrator(async () => {
       await setKey(FIRST);
@@ -966,7 +943,6 @@ describe('the key of a provider', () => {
       expect(await core.planned()).toBe('applied');
       vault.lock();
       expect(await core.planned()).toBe('requires-restart');
-      vi.mocked(fileWorkerVault).mockReset();
       await vault.unlock({ masterKey: MASTER_KEY });
       expect(await core.planned()).toBe('applied');
     }));
@@ -981,7 +957,6 @@ describe('the key of a provider', () => {
       await disturb(core);
       profile().remove();
       expect(await core.planned()).toBe('requires-restart');
-      vi.mocked(fileWorkerVault).mockReset();
       await vault.unlock({ masterKey: MASTER_KEY });
       expect(await core.planned()).toBe('requires-restart');
       await revokeVaultProviderCredential(

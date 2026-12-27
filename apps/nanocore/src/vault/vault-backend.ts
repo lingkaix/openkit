@@ -184,8 +184,6 @@ export interface VaultBackend {
   ): Promise<VaultReferenceRecord>;
   /** Destroys the material of a reference that Core has withdrawn. Returns true when erased or absent, false when not erased yet. */
   erase(input: VaultEraseInput): Promise<boolean>;
-  /** An authored provider reference may still name an unresolved entry from the upgrade. */
-  hasUnclaimedEntry(referenceId: string): boolean;
   /** Lists Server references, including withdrawn subscription accounts. */
   listReferences(): Promise<VaultReferenceInventoryEntry[]>;
   /**

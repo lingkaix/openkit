@@ -2,7 +2,6 @@ import {
   type CredentialHolderProgram,
   type CredentialHolders,
   type CredentialHolderTurn,
-  handsOutSecretValue,
   providerRevocationUrlForSecretKind,
   type VaultValueExposure,
   type WithdrawalAffectedBinding,
@@ -25,7 +24,6 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { isHolderEndProofKnown } from './program-place.js';
-import { ensureLegacyWorkerHoldersBackfilledOffMain } from './vault-claim.js';
 import type { VaultReferenceRecord, VaultUseRecord } from './vault-native-codecs.js';
 import {
   findVaultReferenceOffMain,
@@ -82,21 +80,6 @@ export interface CredentialHoldersInspection {
   readonly unread: readonly unknown[];
 }
 
-/**
- * Single shared predicate deciding whether one recorded Vault use stayed inside Core (never handed
- * secret bytes to a Worker or program). Pre-upgrade rows without `injectionPath` fail closed as
- * value-bearing unless `capabilityCallId` proves an MCP gateway call.
- */
-export function isMediatedVaultUse(
-  use: Pick<VaultUseRecord, 'holderKind' | 'injectionPath' | 'capabilityCallId'>
-): boolean {
-  if (use.holderKind !== null && use.holderKind !== undefined) return false;
-  if (use.injectionPath !== null && use.injectionPath !== undefined) {
-    return !handsOutSecretValue(use.injectionPath);
-  }
-  return use.capabilityCallId !== null;
-}
-
 const SECRET_FILES_IMPACT_SUMMARY =
   'If OpenKit has not taken the files of these Workers, because it restarted or because the secret stands in one of them, no Worker starts in their directories again and the files there are not published. You then have to make a new Task or Automation.';
 
@@ -142,19 +125,7 @@ async function readUseOf(
         const filter = isGrant
           ? { grantId: credential.grantId }
           : { vaultReferenceId: credential.referenceId };
-        let rows = await listVaultUseRecordsOffMain(dataRoot, owner, filter);
-        if (
-          rows.some(
-            (use) =>
-              use.outcome === 'succeeded' &&
-              use.holderKind === null &&
-              use.launchId !== null &&
-              !isMediatedVaultUse(use)
-          )
-        ) {
-          await ensureLegacyWorkerHoldersBackfilledOffMain(dataRoot, owner).catch(() => undefined);
-          rows = await listVaultUseRecordsOffMain(dataRoot, owner, filter);
-        }
+        const rows = await listVaultUseRecordsOffMain(dataRoot, owner, filter);
         for (const use of rows) {
           if (share && use.shareId !== share.shareId) continue;
           evidence.push(use);
@@ -355,7 +326,7 @@ export async function findCredentialHolders(
       continue;
     }
 
-    if (isMediatedVaultUse(item)) {
+    if (item.holderKind == null) {
       if (item.injectionPath === 'gateway-only' || item.injectionPath === null) {
         gatewayExposure = true;
       }
@@ -363,7 +334,6 @@ export async function findCredentialHolders(
       continue;
     }
 
-    // Value-bearing Worker use (`worker`, `unknown`, or fail-closed legacy row without holderKind).
     if (item.launchId) {
       withValueLaunchIds.add(item.launchId);
     } else if (!isHolderEndProofKnown(item.holderEndedAt, item.holderEndProof)) {

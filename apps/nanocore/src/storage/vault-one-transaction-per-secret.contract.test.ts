@@ -1,9 +1,19 @@
 // openkit-test-platform: posix
+
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { revokeVaultProviderCredential } from '../providers/vault-credential-resolver.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import { makeVaultHistoryInert } from '../vault/vault-portable.js';
@@ -13,8 +23,10 @@ import {
   revokeVaultReferenceOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { getCoreStorageClient } from './core-write-entry.js';
 import { snapshotSqliteToPortableCopy } from './migrate.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { workspaceTarget } from './workspace-target.js';
 
 // A-VLT-1, A-VLT-2, A-VLT-7, A-VLT-16. Check the stored outcome after an interruption.
 let fixture: StorageFixture;
@@ -27,6 +39,7 @@ beforeEach(() => {
   state = createVaultUnlockState(fixture);
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
   state.lock();
   await fixture.close();
 });
@@ -160,6 +173,40 @@ it('withdraws while locked, waits for a pinned reader and proves erasure on a re
   expect(inFiles()).toBe(false);
 });
 
+it.each([true, false])(
+  'keeps a Workspace freeze waiting through the erasure retry (checkpoint succeeds: %s)',
+  async (succeeds) => {
+    fixture.workspace.close();
+    await state.unlock({ masterKey });
+    const { input } = await create();
+    const { dataRoot, workspaceId } = fixture;
+    await revokeVaultReferenceOffMain(dataRoot, { actor, ...input });
+    const client = getCoreStorageClient(dataRoot);
+    const checkpoint = client.checkpoint.bind(client);
+    const busy = Promise.withResolvers<void>();
+    const order: string[] = [];
+    vi.spyOn(client, 'checkpoint')
+      .mockImplementationOnce(async () => {
+        busy.resolve();
+        return false;
+      })
+      .mockImplementationOnce(async (target) => {
+        const done = await checkpoint(target);
+        order.push('retry');
+        if (!succeeds) throw new Error('Checkpoint interrupted.');
+        return done;
+      });
+    const proof = state.backend().erase(input);
+    await busy.promise;
+    const freeze = client.withWorkspaceFreeze(workspaceId, async () => {
+      order.push('freeze');
+    });
+    const [erased] = await Promise.all([proof, freeze]);
+    expect(order).toEqual(['retry', 'freeze']);
+    expect(erased).toBe(succeeds);
+  }
+);
+
 it('keeps the administrator who removed a provider on the withdrawn credential', async () => {
   await state.unlock({ masterKey });
   const { reference } = await create(allocateEntityId('vault'), true);
@@ -225,4 +272,61 @@ it('keeps a committed withdrawal through a stop and refuses erasure proof while 
   unlinkSync(copy);
   rmdirSync(predecessor);
   expect(await repeat()).toBe(true);
+});
+
+it('names an unreadable owner when the first key check cannot be made', async () => {
+  fixture.workspace.close();
+  const target = await workspaceTarget(fixture.dataRoot, fixture.workspaceId);
+  renameSync(target.dbPath, `${target.dbPath}.away`);
+  await expect(state.unlock({ masterKey })).rejects.toThrow(fixture.workspaceId);
+  expect(state.backend().health().state).toBe('locked');
+});
+
+it('ignores a late sign-in after cancellation and accepts the next completed sign-in', async () => {
+  const { dataRoot } = fixture;
+  await state.unlock({ masterKey });
+  const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' } as const;
+  const accounts = new ProviderSubscriptionAccountManager({
+    coreDb: { dataRoot },
+    vaultBackend: () => state.backend(),
+    onReferenceRevoked: async () => {},
+  });
+  await accounts.createAccount(pair);
+  const handle = await accounts.getPairHandle(pair);
+  const oauth = handle.models.getProvider(pair.subscriptionProviderId)!.auth.oauth!;
+  let cancel = true;
+  vi.spyOn(oauth, 'login').mockImplementation(async (interaction) => {
+    interaction.notify({
+      type: 'device_code',
+      userCode: 'TEST-CODE',
+      verificationUri: 'https://auth.example.invalid/device',
+    });
+    if (cancel)
+      await new Promise<void>((resolve) =>
+        interaction.signal!.addEventListener('abort', () => resolve(), { once: true })
+      );
+    // Even if the provider finishes after cancellation, Core must ignore its answer.
+    return {
+      type: 'oauth' as const,
+      access: 'synthetic-new',
+      refresh: 'synthetic-refresh',
+      expires: Date.now() + 3600000,
+      accountId: pair.accountSlotId,
+    };
+  });
+  const started = await accounts.startLogin(pair);
+  const cancelled = await accounts.cancelLogin(pair, started.interaction!.interactionId);
+
+  expect(cancelled.status).toBe('logged_out');
+  expect(await handle.credentials.read(pair.subscriptionProviderId)).toBeUndefined();
+
+  cancel = false;
+  await accounts.startLogin(pair);
+  await vi.waitFor(async () => expect((await accounts.getStatus(pair)).status).toBe('logged_in'), {
+    timeout: 10000,
+  });
+  expect(await handle.credentials.read(pair.subscriptionProviderId)).toMatchObject({
+    type: 'oauth',
+    access: 'synthetic-new',
+  });
 });

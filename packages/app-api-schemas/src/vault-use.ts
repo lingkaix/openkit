@@ -10,7 +10,7 @@ import {
 import { z } from 'zod';
 import { addRawSecretIssues } from './raw-secrets.js';
 
-const VaultUseHolderKindSchema = z.enum(['worker', 'program', 'unknown']);
+const VaultUseHolderKindSchema = z.enum(['worker', 'program']);
 
 const VaultUseSharedExtraFields = {
   consumerWorkspaceId: WorkspaceIdSchema.nullable().optional(),
@@ -36,10 +36,8 @@ export const WorkspaceVaultUseRecordSchema = z
     workspaceId: WorkspaceIdSchema,
     vaultReferenceId: VaultReferenceIdSchema,
     materialVersion: z.number().int().positive().nullable(),
-    resolvingPath: z.enum(['grant', 'plan', 'admin', 'provider', 'person']),
+    resolvingPath: z.enum(['grant', 'admin', 'provider', 'person']),
     grantId: VaultGrantIdSchema.nullable(),
-    planId: z.string().min(1).nullable(),
-    receiptId: z.string().min(1).nullable(),
     launchId: LaunchIdSchema.nullable(),
     capabilityCallId: CapabilityCallIdSchema.nullable(),
     outcome: z.enum(['succeeded', 'failed', 'denied']),
@@ -61,10 +59,8 @@ export const ServerVaultUseRecordSchema = z
     workspaceId: z.null(),
     vaultReferenceId: VaultReferenceIdSchema,
     materialVersion: z.number().int().positive().nullable(),
-    resolvingPath: z.enum(['grant', 'plan', 'admin', 'provider', 'person']),
+    resolvingPath: z.enum(['grant', 'admin', 'provider', 'person']),
     grantId: VaultGrantIdSchema.nullable(),
-    planId: z.string().min(1).nullable(),
-    receiptId: z.string().min(1).nullable(),
     launchId: LaunchIdSchema.nullable(),
     capabilityCallId: CapabilityCallIdSchema.nullable(),
     outcome: z.enum(['succeeded', 'failed', 'denied']),

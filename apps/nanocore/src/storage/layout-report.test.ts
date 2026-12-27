@@ -58,6 +58,7 @@ describe('storage layout report', () => {
         'workspace_0005_vault_owner_values',
         'workspace_0006_drop_unused_fields',
         'workspace_0007_vault_use_open_stop_wish_idx',
+        'workspace_0008_drop_old_vault_forms',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
@@ -68,6 +69,7 @@ describe('storage layout report', () => {
         'core_0005_vault_owner_values',
         'core_0006_drop_unused_fields',
         'core_0007_vault_use_open_stop_wish_idx',
+        'core_0008_drop_old_vault_forms',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(report.serverDb.appliedMigrations).not.toContain(
@@ -106,6 +108,7 @@ describe('storage layout report', () => {
         'core_0005_vault_owner_values',
         'core_0006_drop_unused_fields',
         'core_0007_vault_use_open_stop_wish_idx',
+        'core_0008_drop_old_vault_forms',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([
@@ -121,6 +124,7 @@ describe('storage layout report', () => {
                 'user_0004_vault_owner_values',
                 'user_0005_drop_unused_fields',
                 'user_0006_vault_use_open_stop_wish_idx',
+                'user_0007_drop_old_vault_forms',
               ],
             }),
           },
@@ -141,6 +145,7 @@ describe('storage layout report', () => {
               'workspace_0005_vault_owner_values',
               'workspace_0006_drop_unused_fields',
               'workspace_0007_vault_use_open_stop_wish_idx',
+              'workspace_0008_drop_old_vault_forms',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),

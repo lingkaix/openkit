@@ -425,12 +425,14 @@ async function writePreparedCredential(authSourcePath, dataRoot, keyFilePath) {
   const nanoCoreModule = (relativePath) =>
     import(pathToFileURL(join(repoRoot, 'apps/nanocore/dist', relativePath)).href);
   const [
+    { shutdownCoreStorageClient },
     { openCoreDb },
     { applyMigrations },
     { loadEncryptedFileVaultKeyFile },
     { createVaultUnlockState },
     { ProviderSubscriptionAccountManager },
   ] = await Promise.all([
+    nanoCoreModule('storage/core-write-entry.js'),
     nanoCoreModule('storage/db.js'),
     nanoCoreModule('storage/migrate.js'),
     nanoCoreModule('vault/vault-key-file.js'),
@@ -445,11 +447,8 @@ async function writePreparedCredential(authSourcePath, dataRoot, keyFilePath) {
   try {
     applyMigrations(coreDb);
     masterKey = loadEncryptedFileVaultKeyFile({ dataRoot, keyFilePath });
-    vaultState = createVaultUnlockState({
-      backendKind: 'encrypted-file',
-      storeDir: join(dataRoot, 'server', 'vault'),
-    });
-    vaultState.unlock({ masterKey });
+    vaultState = createVaultUnlockState({ dataRoot });
+    await vaultState.unlock({ masterKey });
     const manager = new ProviderSubscriptionAccountManager({
       coreDb,
       vaultBackend: () => vaultState.backend(),
@@ -472,6 +471,7 @@ async function writePreparedCredential(authSourcePath, dataRoot, keyFilePath) {
     } finally {
       masterKey?.fill(0);
       coreDb.sqlite.close();
+      await shutdownCoreStorageClient(dataRoot);
     }
   }
 }

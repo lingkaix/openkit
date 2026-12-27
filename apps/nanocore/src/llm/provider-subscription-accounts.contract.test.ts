@@ -10,11 +10,8 @@ import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule, type GatewayModule } from '../composition/gateway.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import {
-  FileWorkerError,
-  fileWorkerVault,
-  shutdownFileWorker,
-} from '../storage/file-worker-client.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   createWorkspaceFixture,
@@ -24,7 +21,6 @@ import * as vaultStorage from '../vault/vault-storage.js';
 import { createVaultUnlockState, type VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { ProviderSubscriptionAccountManager } from './provider-subscription-accounts.js';
 
-vi.mock('../storage/file-worker-client.js', { spy: true });
 vi.mock('../vault/vault-storage.js', { spy: true });
 
 const CHECK_MS = 5 * 60_000;
@@ -142,7 +138,6 @@ describe('the use of limit resets that expire soon', () => {
   afterEach(async () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
-    vi.mocked(fileWorkerVault).mockReset();
     await shutdownFileWorker();
     await fixture.close();
   });
@@ -294,7 +289,7 @@ describe('the use of limit resets that expire soon', () => {
   });
 
   // The anchor is A-VLT-13 in docs/core/vault.md.
-  it.each(['file', 'record'] as const)(
+  it.each(['checkpoint', 'record'] as const)(
     'ends the open uses of a removed account before the answer, also when its %s does not follow',
     async (step) => {
       const pair = { subscriptionProviderId: PROVIDER, accountSlotId: 'b-first' } as const;
@@ -306,16 +301,17 @@ describe('the use of limit resets that expire soon', () => {
           ended.push(referenceId);
         },
       });
-      if (step === 'file') {
-        const { fileWorkerVault: ask } = await vi.importActual<
-          typeof import('../storage/file-worker-client.js')
-        >('../storage/file-worker-client.js');
-        vi.mocked(fileWorkerVault).mockImplementation(async (request, secrets) => {
-          if (request.kind !== 'erase') return ask(request, secrets);
-          throw new FileWorkerError('recovery_required', 'The file is still there.');
-        });
-        await accounts.deleteAccount(pair);
-        vi.mocked(fileWorkerVault).mockReset();
+      if (step === 'checkpoint') {
+        const checkpoint = vi
+          .spyOn(getCoreStorageClient(fixture.dataRoot), 'checkpoint')
+          .mockResolvedValueOnce(false)
+          .mockResolvedValueOnce(false);
+        try {
+          await accounts.deleteAccount(pair);
+          expect(checkpoint).toHaveBeenCalledTimes(2);
+        } finally {
+          checkpoint.mockRestore();
+        }
       } else {
         await loseStorage('revokeVaultReferenceOffMain');
         await expect(accounts.deleteAccount(pair)).rejects.toMatchObject({

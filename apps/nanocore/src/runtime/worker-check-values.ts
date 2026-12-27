@@ -7,11 +7,7 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import { secretsForCredentialHelpers } from '../vault/credential-helper-use.js';
 import { allowsGrantUse } from '../vault/grant-use.js';
 import { VaultBackendError } from '../vault/vault-backend.js';
-import {
-  claimVaultValue,
-  ensureLegacyWorkerHoldersBackfilledOffMain,
-  VaultClaimError,
-} from '../vault/vault-claim.js';
+import { claimVaultValue, VaultClaimError } from '../vault/vault-claim.js';
 import type { VaultGrantRecord } from '../vault/vault-grants.js';
 import {
   getVaultGrantOffMain,
@@ -213,9 +209,6 @@ export async function inspectEarlierSecretsMetadata(
   workers: readonly UncollectedWorker[]
 ): Promise<EarlierSecretsMetadataResult> {
   const owner = { ownerScope: 'workspace', workspaceId } as const;
-  if (workers.length > 0) {
-    await ensureLegacyWorkerHoldersBackfilledOffMain(dataRoot, owner);
-  }
   const resolvable: ResolvableSecretUse[] = [];
   for (const { launchId, packageSnapshotId } of workers) {
     const uses = await listWorkspaceWorkerUsesOffMain(dataRoot, workspaceId, { launchId });
@@ -232,10 +225,10 @@ export async function inspectEarlierSecretsMetadata(
     >();
     for (const use of uses) {
       // Gateway-only and SSH-agent signing never put secret bytes inside the Sandbox.
-      if (use.holderKind === null && use.injectionPath !== null) continue;
+      if (use.holderKind !== 'worker') continue;
       const injectionPath = use.injectionPath ?? 'runtime-file';
       const isAsked = injectionPath === 'runtime-token';
-      if (!isAsked && !INSIDE_SANDBOX.includes(injectionPath) && use.holderKind !== 'unknown') {
+      if (!isAsked && !INSIDE_SANDBOX.includes(injectionPath)) {
         continue;
       }
       if (!use.grantId) {
@@ -429,7 +422,7 @@ async function currentGrant(
   const allows = (grant: VaultGrantRecord) =>
     grant.shareId === original.shareId &&
     allowsGrantUse(grant, {
-      // Core wrote the plan only after it checked the Agent, so that name needs no second look here.
+      // Core recorded the use only after it checked the Agent, so that name needs no second look here.
       agentId: original.targetAgentId ?? grant.targetAgentId ?? '',
       launchId,
       injectionPath,

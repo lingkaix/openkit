@@ -27,13 +27,10 @@ import {
   advanceVaultReferenceOffMain,
   changeVaultCredentialWriterOffMain,
   createVaultGrantOffMain,
-  createVaultInjectionPlanOffMain,
-  createVaultInjectionReceiptOffMain,
   createVaultReferenceOffMain,
-  getVaultInjectionPlanOffMain,
-  getVaultInjectionReceiptOffMain,
   getVaultReferenceOffMain,
   listVaultGrantsOffMain,
+  revokeVaultGrantOffMain,
   revokeVaultReferenceOffMain,
   sealWorkspaceVaultOffMain,
 } from '../vault/vault-storage.js';
@@ -169,12 +166,10 @@ async function setupVaultFixture(): Promise<{
 }
 
 describe('Vault rows only the storage owner can arrange', () => {
-  it('seals active Workspace Vault plans, receipts, and run-bound tokens atomically (RG-B5)', async () => {
+  it('revokes run-bound tokens by grant and by Workspace lineage when sealing the Vault (RG-B5)', async () => {
     const { dataRoot, coreDb, workspaceId, ownerUserId } = await setupVaultFixture();
     const referenceId = allocateEntityId('vault');
     const grantId = allocateEntityId('grant');
-    const planId = `plan_${randomUUID()}`;
-    const receiptId = `receipt_${randomUUID()}`;
     const tokenId = allocateEntityId('tok');
     const now = new Date().toISOString();
 
@@ -199,26 +194,7 @@ describe('Vault rows only the storage owner can arrange', () => {
       allowedInjectionPaths: ['gateway-only'],
       lifetime: 'workspace',
     });
-    await createVaultInjectionPlanOffMain(dataRoot, {
-      planId,
-      grantId,
-      injectionVisibility: 'gateway-only',
-      expirationBehavior: 'fail-closed',
-      revocationBehavior: 'immediate-revoke',
-      redactionRule: 'no-secret-material',
-      backendCapabilityRequirement: 'gateway',
-      now: () => now,
-    });
-    await createVaultInjectionReceiptOffMain(dataRoot, {
-      receiptId,
-      planId,
-      grantId,
-      capabilityCallId: allocateEntityId('cap'),
-      backendSummary: 'encrypted-file',
-      injectedAt: now,
-      revocationStatus: 'active',
-    });
-    const runSubject = {
+    const runSubject = (grantId: string, workspaceId: string) => ({
       kind: 'automation',
       id: `auto_${randomUUID()}`,
       responsibleUserId: ownerUserId,
@@ -231,39 +207,50 @@ describe('Vault rows only the storage owner can arrange', () => {
         packageSnapshotId: `pkg_${randomUUID()}`,
       },
       attemptId: `att_${randomUUID()}`,
-      planId,
+      planId: randomUUID(),
       grantId,
       referenceId,
       materialVersion: 1,
-      receiptId,
-    };
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO openkit_access_tokens (
+      receiptId: randomUUID(),
+    });
+    const insert = coreDb.sqlite.prepare(
+      `INSERT INTO openkit_access_tokens (
            token_id, token_hash, owner_user_id, scope, workspace_ids_json, status,
            issued_at, expires_at, run_subject_json
          ) VALUES (?, ?, ?, 'workspace', ?, 'active', ?, ?, ?)`
-      )
-      .run(
-        tokenId,
-        `sha256:${'0'.repeat(64)}`,
+    );
+    const otherGrant = allocateEntityId('tok');
+    const otherWorkspace = allocateEntityId('tok');
+    for (const [id, subject, digit] of [
+      [tokenId, runSubject(grantId, workspaceId), '0'],
+      [otherGrant, runSubject(allocateEntityId('grant'), workspaceId), '1'],
+      [otherWorkspace, runSubject(allocateEntityId('grant'), allocateEntityId('ws')), '2'],
+    ] as const) {
+      insert.run(
+        id,
+        `sha256:${digit.repeat(64)}`,
         ownerUserId,
-        JSON.stringify([workspaceId]),
+        JSON.stringify([subject.lineage.workspaceId]),
         now,
         new Date(Date.now() + 3600_000).toISOString(),
-        JSON.stringify(runSubject)
+        JSON.stringify(subject)
       );
+    }
+    const revokedAt = coreDb.sqlite
+      .prepare('SELECT revoked_at FROM openkit_access_tokens WHERE token_id = ?')
+      .pluck();
+    await revokeVaultGrantOffMain(dataRoot, {
+      actor: { kind: 'system', id: 'core', responsibleUserId: null },
+      grantId,
+      owner: { ownerScope: 'workspace', workspaceId },
+    });
+    expect(revokedAt.get(tokenId)).toEqual(expect.any(String));
+    expect(revokedAt.get(otherGrant)).toBeNull();
+    expect(revokedAt.get(otherWorkspace)).toBeNull();
 
     await sealWorkspaceVaultOffMain(dataRoot, workspaceId);
-
-    expect((await getVaultInjectionPlanOffMain(dataRoot, planId))?.status).toBe('revoked');
-    expect((await getVaultInjectionReceiptOffMain(dataRoot, receiptId))?.revocationStatus).toBe(
-      'stale-session'
-    );
-    const tokenRow = coreDb.sqlite
-      .prepare('SELECT revoked_at FROM openkit_access_tokens WHERE token_id = ?')
-      .get(tokenId) as { revoked_at: string | null };
-    expect(tokenRow.revoked_at).not.toBeNull();
+    expect(revokedAt.get(otherGrant)).toEqual(expect.any(String));
+    expect(revokedAt.get(otherWorkspace)).toBeNull();
   });
   it('serves Vault and Server MCP operations with zero Main SQLite prepares and zero secret leakage', async () => {
     const { dataRoot, coreDb, workspaceDb, workspaceId, localActor, context, unlockState } =

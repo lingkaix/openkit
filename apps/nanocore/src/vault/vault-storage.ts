@@ -11,11 +11,6 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import {
-  handsOutSecretValue,
-  InjectionVisibilitySchema,
-  VaultCredentialExposureClassSchema,
-} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, auditEventFromRow, type PreparedAuditEvent } from '../audit-events.js';
 import { revokeOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
@@ -67,20 +62,16 @@ import {
   type VaultHolderEndProof,
   type VaultHolderPlace,
   VaultHolderPlaceSchema,
-  WorkerHolderPlaceSchema,
 } from './program-place.js';
 import { notifyVaultEnding } from './vault-endings.js';
 import {
   type AdvanceActiveVaultReferenceVersionInput,
   assertAllowedInjectionPaths,
   assertVaultGrantScope,
-  assertVaultInjectionPlanTargets,
   assertVaultReferenceScope,
   assertVaultUseIdentifiers,
   assertVaultUseResolution,
   type CreateVaultGrantInput,
-  type CreateVaultInjectionPlanInput,
-  type CreateVaultInjectionReceiptInput,
   type CreateVaultReferenceInput,
   type CreateVaultReferenceResult,
   type CreateVaultUseRecordInput,
@@ -88,8 +79,6 @@ import {
   HarnessLoginObservationsSchema,
   isKnownVaultFieldType,
   mapVaultGrantRow,
-  mapVaultInjectionPlanRow,
-  mapVaultInjectionReceiptRow,
   mapVaultReferenceRow,
   mapVaultUseRow,
   type NarrowVaultGrantConstraints,
@@ -109,10 +98,6 @@ import {
   VaultGrantNarrowingError,
   type VaultGrantRecord,
   type VaultGrantRow,
-  type VaultInjectionPlanRecord,
-  type VaultInjectionPlanRow,
-  type VaultInjectionReceiptRecord,
-  type VaultInjectionReceiptRow,
   type VaultReferenceRecord,
   type VaultReferenceRow,
   type VaultUseRecord,
@@ -122,6 +107,7 @@ import {
   vaultReferenceFieldsOf,
   vaultReferencePeopleMaySee,
   vaultReferenceWorkersMayHold,
+  vaultUseSelectSql,
 } from './vault-native-codecs.js';
 import { deleteVaultValue, writeVaultValue } from './vault-value-rows.js';
 
@@ -132,7 +118,7 @@ export interface VaultOwnerScopeTarget {
   readonly userId?: string | null | undefined;
 }
 
-/** Origin coordinates persisted on grants, plans, and receipts to bind a record to its home generation. */
+/** Origin coordinates persisted on grants to bind a record to its home generation. */
 export interface VaultSupplyOrigin {
   readonly scope: 'server' | 'workspace' | 'user';
   readonly id: string;
@@ -240,20 +226,12 @@ const ReferenceEditInputSchema = VaultOwnerTargetSchema.extend({
   audit: PreparedAuditSchema.optional(),
 }).strict();
 
-const ExcludedMediatedPlanSchema = z
-  .object({
-    planId: z.string().min(1),
-    grantId: z.string().min(1),
-  })
-  .strict();
-
 const ReferenceRevokeInputSchema = VaultOwnerTargetSchema.extend({
   providerSubscriptionAccount: SubscriptionPairSchema.optional(),
   actor: ActorRefSchema,
   referenceId: z.string().min(1),
   now: z.string().min(1).optional(),
   markStopRequestedAt: z.string().min(1).optional(),
-  excludePlans: z.array(ExcludedMediatedPlanSchema).optional(),
   openLaunchIds: z.array(z.string().min(1)).optional(),
   markUsedAtOrAfter: z.string().min(1).optional(),
   audit: PreparedAuditSchema.optional(),
@@ -375,82 +353,15 @@ const GrantNarrowCommandInputSchema = GrantNarrowInputSchema.extend({
   requestId: z.string().min(1),
 }).strict();
 
-const PlanGetInputSchema = z.object({ planId: z.string().min(1) }).strict();
-const PlanListInputSchema = z
-  .object({
-    grantId: z.string().min(1).optional(),
-    capabilityId: z.string().min(1).optional(),
-    packageSnapshotId: z.string().min(1).optional(),
-    status: z.enum(['active', 'revoked', 'expired']).optional(),
-  })
-  .strict();
-const PlanCreateInputSchema = z
-  .object({
-    planId: z.string().min(1),
-    grantId: z.string().min(1),
-    grantOrigin: VaultOriginSchema.optional(),
-    materialVersion: z.number().int().positive().optional(),
-    packageSnapshotId: z.string().nullable().optional(),
-    capabilityId: z.string().nullable().optional(),
-    injectionVisibility: InjectionVisibilitySchema,
-    targetPath: z.string().nullable().optional(),
-    targetEnvVarName: z.string().nullable().optional(),
-    expirationBehavior: z.string().min(1),
-    revocationBehavior: z.string().min(1),
-    redactionRule: z.string().min(1),
-    backendCapabilityRequirement: z.string().min(1),
-    identityMaterial: z
-      .object({
-        tokenHash: z.string().min(1),
-        materialVersion: z.number().int().positive(),
-      })
-      .strict()
-      .optional(),
-    now: z.string().min(1).optional(),
-  })
-  .strict();
-
-const ReceiptGetInputSchema = z.object({ receiptId: z.string().min(1) }).strict();
-const ReceiptListInputSchema = z
-  .object({
-    planId: z.string().min(1).optional(),
-    grantId: z.string().min(1).optional(),
-    launchId: z.string().min(1).optional(),
-    revocationStatus: z.enum(['active', 'revoked', 'expired', 'stale-session']).optional(),
-  })
-  .strict();
-
-const ReceiptCreateInputSchema = z
-  .object({
-    receiptId: z.string().min(1),
-    planId: z.string().min(1),
-    grantId: z.string().min(1),
-    grantOrigin: VaultOriginSchema.optional(),
-    launchId: z.string().nullable().optional(),
-    capabilityCallId: z.string().nullable().optional(),
-    backendSummary: z.string().min(1),
-    injectedAt: z.string().min(1),
-    expiresAt: z.string().nullable().optional(),
-    attemptId: z.string().nullable().optional(),
-    exposureClass: VaultCredentialExposureClassSchema.nullable().optional(),
-    revocationStatus: z.enum(['active', 'revoked', 'expired', 'stale-session']),
-    auditEventId: z.string().nullable().optional(),
-    expectedVersion: z.number().int().positive().optional(),
-    audit: PreparedAuditSchema.optional(),
-  })
-  .strict();
-
 const UseGetInputSchema = z.object({ dbKey: z.string().min(1), useId: z.string().min(1) }).strict();
 const UseListInputSchema = z
   .object({
     dbKey: z.string().min(1),
     vaultReferenceId: z.string().min(1).optional(),
     grantId: z.string().min(1).optional(),
-    planId: z.string().min(1).optional(),
-    receiptId: z.string().min(1).optional(),
     launchId: z.string().min(1).optional(),
     connectionId: z.string().min(1).optional(),
-    holderKind: z.enum(['worker', 'program', 'unknown']).optional(),
+    holderKind: z.enum(['worker', 'program']).optional(),
     outcome: z.enum(['succeeded', 'failed', 'denied']).optional(),
     openStopWishOnly: z.boolean().optional(),
     openHolderOnly: z.boolean().optional(),
@@ -458,17 +369,6 @@ const UseListInputSchema = z
   .strict();
 
 const UseStopWishInputSchema = z.discriminatedUnion('action', [
-  z
-    .object({
-      action: z.literal('mark-plan-launch'),
-      ownerScope: z.enum(['server', 'workspace', 'user']),
-      workspaceId: z.string().min(1).optional(),
-      userId: z.string().min(1).optional(),
-      planId: z.string().min(1),
-      launchId: z.string().min(1),
-      requestedAt: z.string().min(1),
-    })
-    .strict(),
   z
     .object({
       action: z.literal('mark-use-ids'),
@@ -487,7 +387,6 @@ const UseStopWishInputSchema = z.discriminatedUnion('action', [
       userId: z.string().min(1).optional(),
       referenceId: z.string().min(1),
       requestedAt: z.string().min(1),
-      excludePlans: z.array(ExcludedMediatedPlanSchema).optional(),
       openLaunchIds: z.array(z.string().min(1)).optional(),
       markUsedAtOrAfter: z.string().min(1).optional(),
     })
@@ -513,10 +412,8 @@ const UseCreateInputSchema = z
     userId: z.string().nullable().optional(),
     vaultReferenceId: z.string().min(1),
     materialVersion: z.number().int().positive().nullable().optional(),
-    resolvingPath: z.enum(['grant', 'plan', 'admin', 'provider', 'person']),
+    resolvingPath: z.enum(['grant', 'admin', 'provider', 'person']),
     grantId: z.string().nullable().optional(),
-    planId: z.string().nullable().optional(),
-    receiptId: z.string().nullable().optional(),
     launchId: z.string().nullable().optional(),
     capabilityCallId: z.string().nullable().optional(),
     outcome: z.enum(['succeeded', 'failed', 'denied']),
@@ -530,7 +427,7 @@ const UseCreateInputSchema = z
     injectionPath: z.string().min(1).nullable().optional(),
     target: z.string().min(1).nullable().optional(),
     connectionId: z.string().min(1).nullable().optional(),
-    holderKind: z.enum(['worker', 'program', 'unknown']).nullable().optional(),
+    holderKind: z.enum(['worker', 'program']).nullable().optional(),
     holderId: z.string().min(1).nullable().optional(),
     holderPlace: VaultHolderPlaceSchema.nullable().optional(),
     deliveredAt: z.string().min(1).nullable().optional(),
@@ -561,6 +458,7 @@ export type VaultClaimRefusalCode =
   | 'grant-not-found'
   | 'grant-inactive'
   | 'grant-destination-missing'
+  | 'holder-mismatch'
   | 'connection-mismatch'
   | 'share-required'
   | 'share-inactive'
@@ -710,23 +608,9 @@ const ConnectionRemoveInputSchema = VaultOwnerTargetSchema.extend({
   now: z.string().min(1).optional(),
 }).strict();
 
-const LegacyWorkerPlacementEntrySchema = z
-  .object({
-    launchId: z.string().min(1),
-    holderId: z.string().min(1).nullable().optional(),
-    place: WorkerHolderPlaceSchema,
-    endedAt: z.string().min(1).nullable().optional(),
-  })
-  .strict();
-
-const UseBackfillLegacyHoldersInputSchema = VaultOwnerTargetSchema.extend({
-  placements: z.array(LegacyWorkerPlacementEntrySchema),
-}).strict();
-
 const CascadeGrantInputSchema = z
   .object({
     grantId: z.string().min(1),
-    origin: VaultOriginSchema,
     now: z.string().min(1).optional(),
   })
   .strict();
@@ -744,43 +628,6 @@ const ThreadLoginReadInputSchema = z
     threadId: z.string().min(1),
   })
   .strict();
-
-const BindingMutateInputSchema = z.discriminatedUnion('action', [
-  z
-    .object({
-      action: z.literal('revoke-withdraw-recovery'),
-      planId: z.string().min(1),
-      launchId: z.string().min(1),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('revoke-receipts-complete'),
-      receiptIds: z.array(z.string().min(1)).min(1),
-      revocationStatus: z.enum(['revoked', 'stale-session']),
-      exposureEndedAt: z.string().nullable().optional(),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('revoke-plan-complete'),
-      planId: z.string().min(1),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('replace-complete'),
-      previousReceiptId: z.string().min(1),
-      receipt: ReceiptCreateInputSchema,
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('mcp-receipts-complete'),
-      receipts: z.array(ReceiptCreateInputSchema).min(1),
-    })
-    .strict(),
-]);
 
 const AuditLookupInputSchema = z.discriminatedUnion('kind', [
   z
@@ -869,135 +716,36 @@ function grantSelectColumns(ownerScope: 'server' | 'workspace' | 'user'): string
 `;
 }
 
-const PLAN_COLUMNS = `
-  plan_id,
-  grant_id,
-  package_snapshot_id,
-  capability_id,
-  injection_visibility,
-  target_path,
-  target_env_var_name,
-  expiration_behavior,
-  revocation_behavior,
-  redaction_rule,
-  backend_capability_requirement,
-  status,
-  created_at
-`;
-
-const RECEIPT_COLUMNS = `
-  receipt_id,
-  plan_id,
-  grant_id,
-  launch_id,
-  capability_call_id,
-  backend_summary,
-  injected_at,
-  expires_at,
-  attempt_id,
-  exposure_class,
-  exposure_ended_at,
-  revocation_status,
-  audit_event_id
-`;
-
-function useSelectColumns(scope: 'core' | 'workspace' | 'user' | 'server'): string {
-  const hasLegacyPlanCols = scope !== 'user';
-  return `
-  use_id,
-  owner_scope,
-  workspace_id,
-  vault_reference_id,
-  material_version,
-  resolving_path,
-  grant_id,
-  ${hasLegacyPlanCols ? 'plan_id, receipt_id,' : 'NULL AS plan_id, NULL AS receipt_id,'}
-  launch_id,
-  capability_call_id,
-  outcome,
-  failure_code,
-  audit_event_id,
-  used_at,
-  stop_requested_at,
-  consumer_workspace_id,
-  share_id,
-  field,
-  injection_path,
-  target,
-  connection_id,
-  holder_kind,
-  holder_id,
-  holder_place_json,
-  delivered_at,
-  delivery_proof_json,
-  value_expires_at,
-  holder_ended_at,
-  holder_end_proof
-`;
-}
-
 const OPEN_HOLDER_SQL = "holder_ended_at IS NULL AND holder_end_proof IS NOT 'not-followed'";
 
-/**
- * Marks `stop_requested_at` on every succeeded launch-linked use of a reference except uses whose
- * recorded injection plan is proven to use the secret only through OpenKit (`excludePlans`).
- * Uses the same plan-level decision as `findCredentialHolders`; unreadable or missing plans are
- * not excluded and fail closed as value holders. Missing `vault_use_records` fails closed.
- */
+/** Request a stop only for launches with an open Worker holder. */
 function markReferenceStopWishesInTx(
   tx: StorageWriteTx,
-  scope: 'core' | 'workspace' | 'user',
   input: {
     readonly referenceId: string;
     readonly requestedAt: string;
-    readonly excludePlans?:
-      | readonly { readonly planId: string; readonly grantId: string }[]
-      | undefined;
     readonly openLaunchIds?: readonly string[] | undefined;
     readonly markUsedAtOrAfter?: string | undefined;
   }
 ): { readonly markedCount: number; readonly launchIds: readonly string[] } {
-  const excludedPlanGrant = new Map(
-    (input.excludePlans ?? []).map(({ planId, grantId }) => [planId, grantId])
-  );
   const openLaunches = input.openLaunchIds ? new Set(input.openLaunchIds) : null;
-  const planCol = scope === 'user' ? 'NULL AS plan_id' : 'plan_id';
   const rows = tx.all<{
     readonly use_id: string;
-    readonly grant_id: string | null;
-    readonly plan_id: string | null;
     readonly launch_id: string;
-    readonly capability_call_id: string | null;
     readonly used_at: string;
-    readonly injection_path: string | null;
-    readonly holder_kind: string | null;
   }>(
-    `SELECT use_id, grant_id, ${planCol}, launch_id, capability_call_id, used_at, injection_path, holder_kind
+    `SELECT use_id, launch_id, used_at
      FROM vault_use_records
      WHERE vault_reference_id = ?
        AND outcome = 'succeeded'
        AND launch_id IS NOT NULL
+       AND holder_kind = 'worker'
        AND ${OPEN_HOLDER_SQL}`,
     input.referenceId
   );
   let markedCount = 0;
   const launchIds = new Set<string>();
   for (const row of rows) {
-    // Mediated uses that stayed inside Core never handed secret bytes to a Worker.
-    if (
-      row.holder_kind === null &&
-      ((row.injection_path !== null && !handsOutSecretValue(row.injection_path)) ||
-        (row.injection_path === null && row.capability_call_id !== null))
-    ) {
-      continue;
-    }
-    if (
-      row.plan_id !== null &&
-      row.grant_id !== null &&
-      excludedPlanGrant.get(row.plan_id) === row.grant_id
-    ) {
-      continue;
-    }
     if (
       openLaunches !== null &&
       !openLaunches.has(row.launch_id) &&
@@ -1088,7 +836,7 @@ function originFromContext(
   refuse('invalid_request', 'vault-origin', 'validate');
 }
 
-function ownerDbKey(owner: VaultOwnerScopeTarget): string {
+export function ownerDbKey(owner: VaultOwnerScopeTarget): string {
   if (owner.ownerScope === 'workspace' && owner.workspaceId) {
     return `workspace:${owner.workspaceId}`;
   }
@@ -1189,34 +937,8 @@ function listVaultGrantsInTx(
   return rows.map((row) => mapVaultGrantRow(stampOwner(row, owner)));
 }
 
-function readVaultPlanInTx(tx: StorageReadTx, planId: string): VaultInjectionPlanRecord | null {
-  const row = tx.get<VaultInjectionPlanRow>(
-    `SELECT ${PLAN_COLUMNS} FROM vault_injection_plans WHERE plan_id = ?`,
-    planId
-  );
-  return row ? mapVaultInjectionPlanRow(row) : null;
-}
-
-function readVaultReceiptInTx(
-  tx: StorageReadTx,
-  receiptId: string
-): VaultInjectionReceiptRecord | null {
-  const row = tx.get<VaultInjectionReceiptRow>(
-    `SELECT ${RECEIPT_COLUMNS} FROM vault_injection_receipts WHERE receipt_id = ?`,
-    receiptId
-  );
-  return row ? mapVaultInjectionReceiptRow(row) : null;
-}
-
-function readVaultUseInTx(
-  tx: StorageReadTx,
-  useId: string,
-  scope: 'core' | 'workspace' | 'user' = 'core'
-): VaultUseRecord | null {
-  const row = tx.get<VaultUseRow>(
-    `SELECT ${useSelectColumns(scope)} FROM vault_use_records WHERE use_id = ?`,
-    useId
-  );
+function readVaultUseInTx(tx: StorageReadTx, useId: string): VaultUseRecord | null {
+  const row = tx.get<VaultUseRow>(`${vaultUseSelectSql()} WHERE use_id = ?`, useId);
   return row ? mapVaultUseRow(row) : null;
 }
 
@@ -1242,209 +964,26 @@ function writeCredentialWriterInTx(
   );
 }
 
-function ownerOfVaultOrigin(origin: VaultSupplyOrigin | undefined): StorageRecordOwner | null {
-  if (!origin || origin.scope === 'server') return null;
-  return origin.scope === 'workspace'
-    ? { scope: 'workspace', workspaceId: origin.id }
-    : { scope: 'user', userId: origin.id };
-}
-
-function ownerTargetForOrigin(origin: VaultSupplyOrigin): VaultOwnerScopeTarget {
-  if (origin.scope === 'workspace') {
-    return { ownerScope: 'workspace', workspaceId: origin.id };
-  }
-  if (origin.scope === 'user') {
-    return { ownerScope: 'user', userId: origin.id };
-  }
-  return { ownerScope: 'server' };
-}
-
-/**
- * Verifies live authoritative grant, reference, and Workspace generation facts directly from the
- * owning database (`ctx.tx` for server-owned grants; `ctx.ownerTx` via `readsOwnerOf` for
- * Workspace/User grants) inside the single serialized Core storage worker turn.
- */
-function assertLiveSupplyInTx(
-  coreTx: StorageReadTx,
-  ownerTx: StorageReadTx | undefined,
-  input: {
-    readonly grantId: string;
-    readonly origin: VaultSupplyOrigin;
-    readonly expectedMaterialVersion?: number | undefined;
-  }
-): { readonly materialVersion: number } {
-  const { grantId, origin, expectedMaterialVersion } = input;
-  if (origin.scope === 'server') {
-    const grant = readVaultGrantInTx(coreTx, { ownerScope: 'server' }, grantId);
-    if (!grant) refuse('vault_grant_not_found', 'server-grant-exists');
-    const reference = readVaultReferenceInTx(
-      coreTx,
-      { ownerScope: 'server' },
-      grant.vaultReferenceId
-    );
-    if (
-      grant.issuance !== 'target' ||
-      grant.status !== 'active' ||
-      !reference ||
-      reference.status !== 'active' ||
-      reference.login?.quarantined ||
-      !Number.isSafeInteger(reference.currentVersion) ||
-      reference.currentVersion < 1 ||
-      (grant.expiresAt !== null && !(Date.parse(grant.expiresAt) > Date.now()))
-    ) {
-      refuse('vault_grant_not_active', 'server-supply-inactive');
-    }
-    if (
-      expectedMaterialVersion !== undefined &&
-      reference.currentVersion !== expectedMaterialVersion
-    ) {
-      refuse('vault_grant_not_active', 'server-material-version-superseded');
-    }
-    return { materialVersion: reference.currentVersion };
-  }
-
-  if (!ownerTx) {
-    refuse('vault_grant_not_active', 'owner-db-unavailable');
-  }
-  if (origin.scope === 'workspace') {
-    const ws = coreTx.get<{
-      status: string;
-      lifecycle_state: string;
-      active_db_generation: number | null;
-    }>(
-      `SELECT status, lifecycle_state, active_db_generation
-       FROM workspace_registry
-       WHERE workspace_id = ?`,
-      origin.id
-    );
-    if (
-      !ws ||
-      ws.status !== 'active' ||
-      ws.lifecycle_state !== 'active' ||
-      ws.active_db_generation !== origin.generation
-    ) {
-      refuse('vault_grant_not_active', 'workspace-generation-not-current');
-    }
-  }
-  const ownerTarget = ownerTargetForOrigin(origin);
-  const grant = readVaultGrantInTx(ownerTx, ownerTarget, grantId);
-  if (
-    !grant ||
-    grant.issuance !== 'target' ||
-    grant.status !== 'active' ||
-    (grant.expiresAt !== null && !(Date.parse(grant.expiresAt) > Date.now()))
-  ) {
-    refuse('vault_grant_not_active', 'owner-grant-inactive');
-  }
-  const refMeta = ownerTx.get<{
-    readonly reference_scope: string;
-    readonly reference_owner_id: string;
-  }>('SELECT reference_scope, reference_owner_id FROM vault_grants WHERE grant_id = ?', grantId);
-  if (refMeta?.reference_scope === 'user' && origin.scope === 'workspace') {
-    const userRow = coreTx.get<{ readonly status: string }>(
-      'SELECT status FROM users WHERE id = ?',
-      refMeta.reference_owner_id
-    );
-    if (
-      userRow?.status !== 'active' ||
-      expectedMaterialVersion === undefined ||
-      !Number.isSafeInteger(expectedMaterialVersion) ||
-      expectedMaterialVersion < 1
-    ) {
-      refuse('vault_grant_not_active', 'owner-user-reference-inactive');
-    }
-    return { materialVersion: expectedMaterialVersion };
-  }
-  const reference =
-    refMeta?.reference_scope === 'server'
-      ? readVaultReferenceInTx(coreTx, { ownerScope: 'server' }, grant.vaultReferenceId)
-      : readVaultReferenceInTx(ownerTx, ownerTarget, grant.vaultReferenceId);
-  if (
-    !reference ||
-    reference.status !== 'active' ||
-    reference.login?.quarantined ||
-    !Number.isSafeInteger(reference.currentVersion) ||
-    reference.currentVersion < 1
-  ) {
-    refuse('vault_grant_not_active', 'owner-reference-inactive');
-  }
-  if (
-    expectedMaterialVersion !== undefined &&
-    reference.currentVersion !== expectedMaterialVersion
-  ) {
-    refuse('vault_grant_not_active', 'material-version-superseded');
-  }
-  return { materialVersion: reference.currentVersion };
-}
-
-/**
- * Atomically revokes run-bound tokens, active injection plans, and projects active injection receipts
- * for one grant inside a Core write transaction.
- */
+/** Revoke the run credentials issued under this grant. */
 export function cascadeGrantRevocationInTx(
   tx: StorageWriteTx,
   grantId: string,
-  origin: VaultSupplyOrigin,
   now = new Date()
 ): void {
   const tokens = tx.all<{ tokenId: string }>(
     `SELECT t.token_id AS tokenId
      FROM openkit_access_tokens t
-     JOIN vault_injection_plans p
-       ON p.plan_id = json_extract(t.run_subject_json, '$.planId')
-      AND p.grant_id = json_extract(t.run_subject_json, '$.grantId')
      WHERE t.run_subject_json IS NOT NULL
        AND t.revoked_at IS NULL
-       AND p.grant_id = ?
-       AND p.grant_scope = ?
-       AND p.grant_owner_id = ?
-       AND p.grant_generation = ?`,
-    grantId,
-    origin.scope,
-    origin.id,
-    origin.generation
+       AND json_extract(t.run_subject_json, '$.grantId') = ?`,
+    grantId
   );
   for (const row of tokens) {
     revokeOpenKitAccessTokenRecordInTx(tx, row.tokenId, now);
   }
-  tx.run(
-    `UPDATE vault_injection_plans
-     SET status = 'revoked'
-     WHERE grant_id = ? AND status = 'active'
-       AND grant_scope = ? AND grant_owner_id = ? AND grant_generation = ?`,
-    grantId,
-    origin.scope,
-    origin.id,
-    origin.generation
-  );
-  tx.run(
-    `UPDATE vault_injection_receipts
-     SET revocation_status = CASE WHEN EXISTS (
-       SELECT 1 FROM vault_injection_plans AS plan
-       WHERE plan.plan_id = vault_injection_receipts.plan_id
-         AND plan.grant_id = vault_injection_receipts.grant_id
-         AND (
-           plan.injection_visibility = 'gateway-only'
-           OR (
-             plan.backend_capability_requirement = 'worker-control'
-             AND plan.injection_visibility = 'external-handle'
-           )
-         )
-     ) THEN 'revoked' ELSE 'stale-session' END
-     WHERE revocation_status = 'active'
-       AND grant_id = ? AND grant_scope = ? AND grant_owner_id = ? AND grant_generation = ?`,
-    grantId,
-    origin.scope,
-    origin.id,
-    origin.generation
-  );
 }
 
-/**
- * RG-B5: Single Core-transaction seam for Workspace deletion.
- * Revokes every active run-bound access token, injection plan, and marks active injection receipts
- * stale-session across every retired generation of the Workspace. Never attests guest byte removal.
- */
+/** Revoke every run credential of this Workspace in its deletion transaction. */
 export function sealWorkspaceVaultInTx(
   tx: StorageWriteTx,
   workspaceId: string,
@@ -1453,197 +992,14 @@ export function sealWorkspaceVaultInTx(
   const tokens = tx.all<{ tokenId: string }>(
     `SELECT t.token_id AS tokenId
      FROM openkit_access_tokens t
-     JOIN vault_injection_plans p
-       ON p.plan_id = json_extract(t.run_subject_json, '$.planId')
-      AND p.grant_id = json_extract(t.run_subject_json, '$.grantId')
      WHERE t.run_subject_json IS NOT NULL
        AND t.revoked_at IS NULL
-       AND p.grant_scope = 'workspace'
-       AND p.grant_owner_id = ?`,
+       AND json_extract(t.run_subject_json, '$.lineage.workspaceId') = ?`,
     workspaceId
   );
   for (const row of tokens) {
     revokeOpenKitAccessTokenRecordInTx(tx, row.tokenId, now);
   }
-  tx.run(
-    `UPDATE vault_injection_plans
-     SET status = 'revoked'
-     WHERE grant_scope = 'workspace' AND grant_owner_id = ? AND status = 'active'`,
-    workspaceId
-  );
-  tx.run(
-    `UPDATE vault_injection_receipts
-     SET revocation_status = 'stale-session'
-     WHERE grant_scope = 'workspace' AND grant_owner_id = ? AND revocation_status = 'active'`,
-    workspaceId
-  );
-}
-
-function assertReceiptActorInTx(
-  tx: StorageReadTx,
-  payload: z.infer<typeof ReceiptCreateInputSchema>,
-  plan: VaultInjectionPlanRecord
-): void {
-  if (payload.launchId || payload.capabilityCallId) return;
-  if (
-    payload.auditEventId &&
-    plan.packageSnapshotId === null &&
-    plan.capabilityId === 'mcp.list-tools' &&
-    plan.injectionVisibility === 'gateway-only' &&
-    ['mcp-gateway:http', 'mcp-gateway:stdio'].includes(plan.backendCapabilityRequirement)
-  ) {
-    const event = tx.get<{ actor_json: string }>(
-      `SELECT * FROM audit_events
-       WHERE audit_event_id = ?
-         AND action = 'administration.mcp-discovery-preview.delivery'
-         AND outcome = 'succeeded'
-         AND vault_grant_id = ?
-         AND resource = ?
-         AND request_id IS NOT NULL`,
-      payload.auditEventId,
-      payload.grantId,
-      `vault-injection-plan:${payload.planId}`
-    );
-    if (event) {
-      const { actor, authentication } = readAuditEventRowV1(event);
-      if (
-        actor?.kind === 'integration' &&
-        actor.responsibleUserId &&
-        authentication?.credentialKind === 'token' &&
-        authentication.credentialId === actor.id
-      ) {
-        return;
-      }
-      if (actor?.kind === 'user') return;
-    }
-  }
-  refuse('invalid_request', 'receipt-actor-required', 'validate');
-}
-
-function insertVaultReceiptInTx(
-  tx: StorageWriteTx,
-  ownerTx: StorageReadTx | undefined,
-  payload: z.infer<typeof ReceiptCreateInputSchema>,
-  /** A replacement delivers a newer version of the secret under the plan of the first delivery. */
-  isReplacement = false
-): VaultInjectionReceiptRecord {
-  const planRow = tx.get<
-    VaultInjectionPlanRow & {
-      readonly grant_scope: 'server' | 'workspace' | 'user';
-      readonly grant_owner_id: string;
-      readonly grant_generation: number;
-      readonly material_version: number;
-    }
-  >(
-    `SELECT ${PLAN_COLUMNS}, grant_scope, grant_owner_id, grant_generation, material_version
-     FROM vault_injection_plans WHERE plan_id = ?`,
-    payload.planId
-  );
-  if (!planRow) {
-    refuse('vault_plan_not_found', 'plan-exists');
-  }
-  if (planRow.grant_id !== payload.grantId) {
-    refuse('invalid_request', 'receipt-grant-mismatch', 'validate');
-  }
-  assertReceiptActorInTx(tx, payload, mapVaultInjectionPlanRow(planRow));
-  if (
-    !isReplacement &&
-    // A program that asks again gets the version that is current then, under the plan of the start.
-    planRow.backend_capability_requirement !== 'worker-control' &&
-    payload.expectedVersion !== undefined &&
-    payload.expectedVersion !== planRow.material_version
-  ) {
-    refuse('vault_receipt_conflict', 'material-version-mismatch');
-  }
-  const existing = readVaultReceiptInTx(tx, payload.receiptId);
-  if (existing) {
-    if (
-      existing.planId !== payload.planId ||
-      existing.grantId !== payload.grantId ||
-      existing.launchId !== (payload.launchId ?? null) ||
-      existing.capabilityCallId !== (payload.capabilityCallId ?? null) ||
-      existing.backendSummary !== payload.backendSummary ||
-      existing.injectedAt !== payload.injectedAt ||
-      existing.expiresAt !== (payload.expiresAt ?? null) ||
-      existing.attemptId !== (payload.attemptId ?? null) ||
-      existing.exposureClass !== (payload.exposureClass ?? null) ||
-      existing.auditEventId !== (payload.auditEventId ?? null) ||
-      (existing.revocationStatus === 'active' && payload.revocationStatus !== 'active')
-    ) {
-      refuse('vault_receipt_conflict', 'receipt-identity-conflict');
-    }
-    return existing;
-  }
-  if (payload.revocationStatus === 'active') {
-    if (planRow.status !== 'active') {
-      refuse('vault_grant_not_active', 'plan-not-active');
-    }
-    const planOrigin: VaultSupplyOrigin = {
-      scope: planRow.grant_scope,
-      id: planRow.grant_owner_id,
-      generation: planRow.grant_generation,
-    };
-    if (
-      planOrigin.scope !== 'server' &&
-      (!payload.grantOrigin ||
-        payload.grantOrigin.scope !== planOrigin.scope ||
-        payload.grantOrigin.id !== planOrigin.id ||
-        payload.grantOrigin.generation !== planOrigin.generation)
-    ) {
-      refuse('vault_grant_not_active', 'receipt-origin-mismatch');
-    }
-    assertLiveSupplyInTx(tx, ownerTx, {
-      grantId: payload.grantId,
-      origin: planOrigin,
-      expectedMaterialVersion: payload.expectedVersion ?? planRow.material_version,
-    });
-  }
-
-  const inserted = tx.run(
-    `INSERT INTO vault_injection_receipts (
-      receipt_id,
-      plan_id,
-      grant_id,
-      grant_scope,
-      grant_owner_id,
-      grant_generation,
-      launch_id,
-      capability_call_id,
-      backend_summary,
-      injected_at,
-      expires_at,
-      attempt_id,
-      exposure_class,
-      revocation_status,
-      audit_event_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    payload.receiptId,
-    payload.planId,
-    payload.grantId,
-    planRow.grant_scope,
-    planRow.grant_owner_id,
-    planRow.grant_generation,
-    payload.launchId ?? null,
-    payload.capabilityCallId ?? null,
-    payload.backendSummary,
-    payload.injectedAt,
-    payload.expiresAt ?? null,
-    payload.attemptId ?? null,
-    payload.exposureClass ?? null,
-    payload.revocationStatus,
-    payload.auditEventId ?? null
-  );
-  if (inserted.changes !== 1) {
-    refuse('vault_receipt_conflict', 'receipt-insert-conflict');
-  }
-  if (payload.audit) {
-    appendAuditEvent(tx, payload.audit as PreparedAuditEvent);
-  }
-  const stored = readVaultReceiptInTx(tx, payload.receiptId);
-  if (!stored) {
-    refuse('vault_receipt_not_found', 'receipt-readback');
-  }
-  return stored;
 }
 
 function assertGrantMatchesCreatePayload(
@@ -2045,7 +1401,6 @@ function narrowGrantRecordInTx(
 ): {
   readonly revokedGrant: VaultGrantRecord;
   readonly grant: VaultGrantRecord;
-  readonly origin: VaultSupplyOrigin;
 } {
   const original = readVaultGrantInTx(ctx.tx, payload, payload.grantId);
   const timestamp = payload.now ?? new Date().toISOString();
@@ -2242,9 +1597,8 @@ function narrowGrantRecordInTx(
   if (inserted.changes !== 1 || retired.changes !== 1) {
     refuse('vault_grant_not_active', 'narrow-atomic-swap');
   }
-  const origin = originFromContext(ctx, payload);
   if (ctx.scope === 'core') {
-    cascadeGrantRevocationInTx(ctx.tx, original.grantId, origin, new Date(timestamp));
+    cascadeGrantRevocationInTx(ctx.tx, original.grantId, new Date(timestamp));
   }
   if (payload.audit) {
     // Only the server database keeps Vault administration evidence.
@@ -2258,22 +1612,19 @@ function narrowGrantRecordInTx(
   const revokedGrant = readVaultGrantInTx(ctx.tx, payload, original.grantId);
   const grant = readVaultGrantInTx(ctx.tx, payload, replacementGrantId);
   if (!revokedGrant || !grant) refuse('vault_grant_not_found', 'narrow-readback');
-  return { revokedGrant, grant, origin };
+  return { revokedGrant, grant };
 }
 
 function insertVaultUseRowInTx(
   tx: StorageWriteTx,
-  scope: 'core' | 'workspace' | 'user',
   row: {
     readonly useId: string;
     readonly ownerScope: 'server' | 'workspace' | 'user';
     readonly workspaceId: string | null;
     readonly vaultReferenceId: string;
     readonly materialVersion: number | null;
-    readonly resolvingPath: 'grant' | 'plan' | 'admin' | 'provider' | 'person';
+    readonly resolvingPath: 'grant' | 'admin' | 'provider' | 'person';
     readonly grantId: string | null;
-    readonly planId?: string | null;
-    readonly receiptId?: string | null;
     readonly launchId: string | null;
     readonly capabilityCallId: string | null;
     readonly outcome: 'succeeded' | 'failed' | 'denied';
@@ -2287,7 +1638,7 @@ function insertVaultUseRowInTx(
     readonly injectionPath?: string | null;
     readonly target?: string | null;
     readonly connectionId?: string | null;
-    readonly holderKind?: 'worker' | 'program' | 'unknown' | null;
+    readonly holderKind?: 'worker' | 'program' | null;
     readonly holderId?: string | null;
     readonly holderPlace?: VaultHolderPlace | null;
     readonly deliveredAt?: string | null;
@@ -2299,55 +1650,15 @@ function insertVaultUseRowInTx(
 ) {
   const holderPlaceJson = row.holderPlace ? JSON.stringify(row.holderPlace) : null;
   const deliveryProofJson = row.deliveryProof ? JSON.stringify(row.deliveryProof) : null;
-  if (scope === 'user') {
-    return tx.run(
-      `INSERT INTO vault_use_records (
-        use_id, owner_scope, workspace_id, vault_reference_id, material_version,
-        resolving_path, grant_id, launch_id, capability_call_id, outcome,
-        failure_code, audit_event_id, used_at, stop_requested_at,
-        consumer_workspace_id, share_id, field, injection_path, target, connection_id,
-        holder_kind, holder_id, holder_place_json, delivered_at, delivery_proof_json,
-        value_expires_at, holder_ended_at, holder_end_proof
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      row.useId,
-      row.ownerScope,
-      null,
-      row.vaultReferenceId,
-      row.materialVersion,
-      row.resolvingPath,
-      row.grantId,
-      row.launchId,
-      row.capabilityCallId,
-      row.outcome,
-      row.failureCode,
-      row.auditEventId,
-      row.usedAt,
-      row.stopRequestedAt ?? null,
-      row.consumerWorkspaceId ?? null,
-      row.shareId ?? null,
-      row.field ?? null,
-      row.injectionPath ?? null,
-      row.target ?? null,
-      row.connectionId ?? null,
-      row.holderKind ?? null,
-      row.holderId ?? null,
-      holderPlaceJson,
-      row.deliveredAt ?? null,
-      deliveryProofJson,
-      row.valueExpiresAt ?? null,
-      row.holderEndedAt ?? null,
-      row.holderEndProof ?? null
-    );
-  }
   return tx.run(
     `INSERT INTO vault_use_records (
       use_id, owner_scope, workspace_id, vault_reference_id, material_version,
-      resolving_path, grant_id, plan_id, receipt_id, launch_id, capability_call_id, outcome,
+      resolving_path, grant_id, launch_id, capability_call_id, outcome,
       failure_code, audit_event_id, used_at, stop_requested_at,
       consumer_workspace_id, share_id, field, injection_path, target, connection_id,
       holder_kind, holder_id, holder_place_json, delivered_at, delivery_proof_json,
       value_expires_at, holder_ended_at, holder_end_proof
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     row.useId,
     row.ownerScope,
     row.ownerScope === 'workspace' ? row.workspaceId : null,
@@ -2355,8 +1666,6 @@ function insertVaultUseRowInTx(
     row.materialVersion,
     row.resolvingPath,
     row.grantId,
-    row.planId ?? null,
-    row.receiptId ?? null,
     row.launchId,
     row.capabilityCallId,
     row.outcome,
@@ -2409,6 +1718,17 @@ function earliestIso(values: readonly (string | null | undefined)[]): string | n
     earliestMs = earliestMs === undefined ? ms : Math.min(earliestMs, ms);
   }
   return earliestMs === undefined ? null : new Date(earliestMs).toISOString();
+}
+
+export function deliversValueToWorker(
+  injectionPath: string | null | undefined,
+  helperProtocol: string | null | undefined
+): boolean {
+  return (
+    injectionPath === 'runtime-file' ||
+    injectionPath === 'runtime-env' ||
+    (injectionPath === 'runtime-token' && helperProtocol !== 'ssh-agent')
+  );
 }
 
 function injectionPathRequiresWorkersMayHold(
@@ -2518,7 +1838,7 @@ function executeVaultClaimInTx(
     extra?: { readonly shareId?: string | null; readonly field?: string | null }
   ): VaultClaimStorageResult => {
     const outcome = BACKEND_FAILURE_REFUSALS.has(refusalCode) ? 'failed' : 'denied';
-    insertVaultUseRowInTx(ctx.tx, scope, {
+    insertVaultUseRowInTx(ctx.tx, {
       useId: payload.useId,
       ownerScope: payload.ownerScope,
       workspaceId: payload.ownerScope === 'workspace' ? (payload.workspaceId ?? null) : null,
@@ -2543,7 +1863,7 @@ function executeVaultClaimInTx(
       holderPlace: null,
     });
     writeUseAudit(outcome, refusalCode, message);
-    const use = readVaultUseInTx(ctx.tx, payload.useId, scope);
+    const use = readVaultUseInTx(ctx.tx, payload.useId);
     if (!use) refuse('vault_use_not_found', 'claim-refusal-readback');
     return { ok: false, refusalCode, message, use };
   };
@@ -2970,6 +2290,17 @@ function executeVaultClaimInTx(
     }
   }
 
+  const recipient = payload.checkOnlyFileLeak
+    ? null
+    : payload.injectionPath === 'core-connection'
+      ? 'program'
+      : deliversValueToWorker(payload.injectionPath, payload.helperProtocol)
+        ? 'worker'
+        : null;
+  if ((payload.holderKind ?? null) !== recipient) {
+    return refuseClaim('holder-mismatch', 'The holder must match the delivery path.');
+  }
+
   // 8. Record succeeded use + linked Audit event atomically and return sealed material.
   const valueExpiresAt = earliestIso([
     reference.expiresAt,
@@ -2977,7 +2308,7 @@ function executeVaultClaimInTx(
     shareExpiresAt,
     payload.valueExpiresAt,
   ]);
-  const inserted = insertVaultUseRowInTx(ctx.tx, scope, {
+  const inserted = insertVaultUseRowInTx(ctx.tx, {
     useId: payload.useId,
     ownerScope: payload.ownerScope,
     workspaceId: payload.ownerScope === 'workspace' ? (payload.workspaceId ?? null) : null,
@@ -3006,7 +2337,7 @@ function executeVaultClaimInTx(
     refuse('vault_use_conflict', 'claim-use-insert');
   }
   writeUseAudit('succeeded', null, 'Vault reference claimed.');
-  const use = readVaultUseInTx(ctx.tx, payload.useId, scope);
+  const use = readVaultUseInTx(ctx.tx, payload.useId);
   if (!use) refuse('vault_use_not_found', 'claim-use-readback');
   return {
     ok: true,
@@ -3020,26 +2351,10 @@ function executeVaultClaimInTx(
 }
 
 /** Sealed Vault storage operations registered in the storage worker (`storage-operations/vault.ts`). */
-const HomesSchema = z.strictObject({ forMove: z.boolean().optional() });
+const HomesSchema = z.strictObject({ existingUsersOnly: z.boolean().optional() });
 const FindMaterial = VaultOwnerTargetSchema.extend({ referenceId: z.string().min(1).optional() });
-const MoveMaterial = VaultOwnerTargetSchema.extend({
-  entries: z.array(
-    z.strictObject({
-      referenceId: z.string().min(1),
-      version: z.number().int().positive(),
-      locator: z.string().nullable(),
-      result: z.discriminatedUnion('kind', [
-        z.strictObject({ kind: z.literal('moved'), sealed: StoredMaterialSchema }),
-        z.strictObject({ kind: z.literal('withdrawn'), pair: SubscriptionPairSchema }),
-        z.strictObject({ kind: z.literal('damaged') }),
-      ]),
-    })
-  ),
-});
-export type VaultMove = z.infer<typeof MoveMaterial>['entries'][number];
 export interface VaultStoredItem {
   reference: VaultReferenceRecord;
-  locator: string | null;
   materialVersion: number | null;
   pair: StoredMaterial['providerSubscriptionAccount'];
   sealed?: SealedValue;
@@ -3100,7 +2415,6 @@ function storedItems(
   );
   return rows.map((row) => ({
     reference: mapVaultReferenceRow(stampOwner(row, input)),
-    locator: row.backend_locator,
     materialVersion: row.material_version,
     pair:
       row.subscription_provider_id == null
@@ -3148,58 +2462,7 @@ function keyCheck(tx: StorageReadTx) {
   );
 }
 
-const migrationActor: ActorRef = { kind: 'system', id: 'core', responsibleUserId: null };
-
-function moveOwner(ctx: StorageWriteContext, input: z.infer<typeof MoveMaterial>) {
-  const unboundLogins: string[] = [];
-  const moved: string[] = [];
-  const now = new Date().toISOString();
-  for (const { referenceId, version, locator, result } of input.entries) {
-    const current = ctx.tx.get<{
-      status: string;
-      current_version: number;
-      backend_locator: string | null;
-      secret_kind: string;
-    }>(
-      `SELECT status,current_version,backend_locator,secret_kind FROM vault_references WHERE reference_id=?
-       AND NOT EXISTS(SELECT 1 FROM vault_material WHERE reference_id=?)`,
-      referenceId,
-      referenceId
-    );
-    if (!current || current.current_version !== version || current.backend_locator !== locator)
-      continue;
-    if (result.kind === 'withdrawn') {
-      if (current.status !== 'revoked' || current.secret_kind !== 'provider-subscription-oauth')
-        continue;
-      setSubscription(ctx.tx, referenceId, result.pair);
-    } else {
-      if (current.status !== 'active') continue;
-      if (result.kind === 'damaged') {
-        ctx.tx.run(
-          "UPDATE vault_references SET status='unbound', updated_at=? WHERE reference_id=?",
-          now,
-          referenceId
-        );
-        const actor = JSON.stringify(migrationActor);
-        if (ctx.scope === 'user') unboundLogins.push(referenceId);
-        for (const grant of listVaultGrantsInTx(ctx.tx, input, {
-          vaultReferenceId: referenceId,
-          onlyTarget: true,
-        })) {
-          if (grant.status === 'active') endGrant(ctx.tx, grant.grantId, now, actor, 'unbound');
-        }
-        continue;
-      }
-      putMaterial(ctx.tx, referenceId, version, result.sealed, now);
-    }
-    ctx.tx.run(
-      'UPDATE vault_references SET backend_locator=NULL WHERE reference_id=?',
-      referenceId
-    );
-    moved.push(referenceId);
-  }
-  return { owner: ownerDbKey(input), moved, unboundLogins };
-}
+const coreActor: ActorRef = { kind: 'system', id: 'core', responsibleUserId: null };
 
 export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
   keyRead: {
@@ -3321,26 +2584,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       return { authorized: true };
     },
   },
-  materialMove: {
-    kind: 'write',
-    op: 'vault.material.move',
-    families: ['core', 'workspace', 'user'],
-    whileArchived: true,
-    validateInput: (value: unknown) => MoveMaterial.parse(value),
-    bindSubject: (input: z.infer<typeof MoveMaterial>) => ownerDbKey(input),
-    authorize: (ctx: StorageReadContext, input: z.infer<typeof MoveMaterial>) => {
-      assertTargetMatchesOwner(ctx, input);
-      return { allowed: true as const, grant: null };
-    },
-    validateOutput: (value: unknown) => value as ReturnType<typeof moveOwner>,
-    answer: {
-      requested: (_ctx: StorageReadContext, input: z.infer<typeof MoveMaterial>) =>
-        ownerDbKey(input),
-      key: (result: ReturnType<typeof moveOwner>) => result.owner,
-    },
-    receipt: { mode: 'none' },
-    handler: moveOwner,
-  },
   homesList: {
     kind: 'read',
     op: 'vault.homes.list',
@@ -3362,7 +2605,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
          ORDER BY workspace_id ASC`
       );
       // Opening a User database for the first time creates it. Boot records the existing ones.
-      const users = input.forMove
+      const users = input.existingUsersOnly
         ? ctx.tx.all<{ id: string }>(
             'SELECT id FROM users WHERE EXISTS (SELECT 1 FROM server_settings WHERE key = ? || users.id) ORDER BY id',
             userDatabaseRecordPrefix
@@ -3620,7 +2863,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       if (wasExpired) {
         // Replacing an already-expired item ends all existing grants and shares in the same transaction
         // so expired permissions never wake up (`A-VLT-32`).
-        const actorJson = JSON.stringify(payload.actor ?? payload.audit?.actor ?? migrationActor);
+        const actorJson = JSON.stringify(payload.actor ?? payload.audit?.actor ?? coreActor);
         for (const grant of listVaultGrantsInTx(ctx.tx, payload, {
           vaultReferenceId: payload.referenceId,
           onlyTarget: true,
@@ -3798,7 +3041,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       value as {
         readonly reference: VaultReferenceRecord;
         readonly revokedGrantIds: readonly string[];
-        readonly origin: VaultSupplyOrigin;
         readonly stopRequestedLaunchIds: readonly string[];
       },
     answer: {
@@ -3861,24 +3103,17 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       }
       let stopRequestedLaunchIds: readonly string[] = [];
       if (payload.markStopRequestedAt) {
-        stopRequestedLaunchIds = markReferenceStopWishesInTx(
-          ctx.tx,
-          ctx.scope as 'core' | 'workspace' | 'user',
-          {
-            referenceId: payload.referenceId,
-            requestedAt: payload.markStopRequestedAt,
-            excludePlans: payload.excludePlans,
-            openLaunchIds: payload.openLaunchIds,
-            markUsedAtOrAfter: payload.markUsedAtOrAfter,
-          }
-        ).launchIds;
+        stopRequestedLaunchIds = markReferenceStopWishesInTx(ctx.tx, {
+          referenceId: payload.referenceId,
+          requestedAt: payload.markStopRequestedAt,
+          openLaunchIds: payload.openLaunchIds,
+          markUsedAtOrAfter: payload.markUsedAtOrAfter,
+        }).launchIds;
       }
-      const origin = originFromContext(ctx, payload);
-      // When revoking on Core (server scope), cascade plans, run-bound tokens, and receipts in the SAME tx.
       if (ctx.scope === 'core') {
         const nowDate = new Date(timestamp);
         for (const grantId of revokedGrantIds) {
-          cascadeGrantRevocationInTx(ctx.tx, grantId, origin, nowDate);
+          cascadeGrantRevocationInTx(ctx.tx, grantId, nowDate);
         }
       }
       if (payload.audit) {
@@ -3886,7 +3121,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       }
       const stored = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
       if (!stored) refuse('vault_reference_not_found', 'reference-readback');
-      return { reference: stored, revokedGrantIds, origin, stopRequestedLaunchIds };
+      return { reference: stored, revokedGrantIds, stopRequestedLaunchIds };
     },
   },
 
@@ -3983,7 +3218,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       const timestamp = payload.now ?? new Date().toISOString();
       if (payload.action === 'delegate') {
         if (writer.mode !== 'core') refuse('credential_family_busy', 'writer-already-delegated');
-        if (ctx.scope === 'core' && readVaultReceiptInTx(ctx.tx, payload.receiptId)) {
+        if (ctx.scope === 'core' && readVaultUseInTx(ctx.tx, payload.receiptId)) {
           refuse('credential_family_busy', 'receipt-already-exists');
         }
         writeCredentialWriterInTx(
@@ -4004,7 +3239,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           writer.state !== 'pending' ||
           writer.holder !== payload.receiptId ||
           payload.neverSentReceiptId !== payload.receiptId ||
-          (ctx.scope === 'core' && readVaultReceiptInTx(ctx.tx, payload.receiptId))
+          (ctx.scope === 'core' && readVaultUseInTx(ctx.tx, payload.receiptId))
         ) {
           refuse('credential_family_busy', 'writer-release-precondition');
         }
@@ -4469,8 +3704,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       assertTargetMatchesOwner(ctx, payload);
       return { allowed: true as const, grant: null };
     },
-    validateOutput: (value: unknown) =>
-      value as { readonly grant: VaultGrantRecord; readonly origin: VaultSupplyOrigin },
+    validateOutput: (value: unknown) => value as { readonly grant: VaultGrantRecord },
     answer: {
       requested: (_ctx: StorageReadContext, payload: z.infer<typeof GrantRevokeInputSchema>) =>
         payload.grantId,
@@ -4489,17 +3723,16 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           payload.reason ?? 'withdrawn'
         );
       }
-      const origin = originFromContext(ctx, payload);
       if (ctx.scope === 'core') {
         const nowDate = payload.now ? new Date(payload.now) : new Date();
-        cascadeGrantRevocationInTx(ctx.tx, payload.grantId, origin, nowDate);
+        cascadeGrantRevocationInTx(ctx.tx, payload.grantId, nowDate);
       }
       if (payload.audit) {
         appendAuditEvent(ctx.tx, payload.audit as PreparedAuditEvent);
       }
       const stored = readVaultGrantInTx(ctx.tx, payload, payload.grantId);
       if (!stored) refuse('vault_grant_not_found', 'grant-readback');
-      return { grant: stored, origin };
+      return { grant: stored };
     },
   },
 
@@ -4523,7 +3756,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       value as {
         readonly revokedGrant: VaultGrantRecord;
         readonly grant: VaultGrantRecord;
-        readonly origin: VaultSupplyOrigin;
       },
     answer: {
       requested: (_ctx: StorageReadContext, payload: z.infer<typeof GrantNarrowInputSchema>) =>
@@ -4627,351 +3859,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     ): void => {
       narrowGrantRecordInTx(ctx, payload, payload.replacementGrantId);
     },
-  },
-
-  planSupplyRead: {
-    kind: 'read',
-    op: 'vault.plan.supply-read',
-    families: ['core'],
-    validateInput: (payload: unknown): z.infer<typeof PlanGetInputSchema> =>
-      PlanGetInputSchema.parse(payload),
-    bindSubject: () => 'core',
-    authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: (value: unknown) =>
-      value as {
-        readonly plan: VaultInjectionPlanRecord;
-        readonly grantScope: 'server' | 'workspace' | 'user';
-        readonly grantOwnerId: string;
-        readonly grantGeneration: number;
-        readonly materialVersion: number;
-      } | null,
-    handler: (ctx: StorageReadContext, payload: z.infer<typeof PlanGetInputSchema>) => {
-      const row = ctx.tx.get<
-        VaultInjectionPlanRow & {
-          readonly grant_scope: 'server' | 'workspace' | 'user';
-          readonly grant_owner_id: string;
-          readonly grant_generation: number;
-          readonly material_version: number;
-        }
-      >(
-        `SELECT ${PLAN_COLUMNS}, grant_scope, grant_owner_id, grant_generation, material_version
-         FROM vault_injection_plans WHERE plan_id = ?`,
-        payload.planId
-      );
-      if (!row) return null;
-      return {
-        plan: mapVaultInjectionPlanRow(row),
-        grantScope: row.grant_scope,
-        grantOwnerId: row.grant_owner_id,
-        grantGeneration: row.grant_generation,
-        materialVersion: row.material_version,
-      };
-    },
-  },
-
-  planGet: {
-    kind: 'read',
-    op: 'vault.plan.get',
-    families: ['core'],
-    validateInput: (payload: unknown): z.infer<typeof PlanGetInputSchema> =>
-      PlanGetInputSchema.parse(payload),
-    bindSubject: () => 'core',
-    authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: (value: unknown) => value as VaultInjectionPlanRecord | null,
-    handler: (ctx: StorageReadContext, payload: z.infer<typeof PlanGetInputSchema>) =>
-      readVaultPlanInTx(ctx.tx, payload.planId),
-  },
-
-  planList: {
-    kind: 'read',
-    op: 'vault.plan.list',
-    families: ['core'],
-    validateInput: (payload: unknown): z.infer<typeof PlanListInputSchema> =>
-      PlanListInputSchema.parse(payload),
-    bindSubject: () => 'core',
-    authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: (value: unknown) => value as VaultInjectionPlanRecord[],
-    handler: (ctx: StorageReadContext, payload: z.infer<typeof PlanListInputSchema>) => {
-      const where: string[] = [];
-      const params: unknown[] = [];
-      if (payload.grantId) {
-        where.push('grant_id = ?');
-        params.push(payload.grantId);
-      }
-      if (payload.capabilityId) {
-        where.push('capability_id = ?');
-        params.push(payload.capabilityId);
-      }
-      if (payload.packageSnapshotId) {
-        where.push('package_snapshot_id = ?');
-        params.push(payload.packageSnapshotId);
-      }
-      if (payload.status) {
-        where.push('status = ?');
-        params.push(payload.status);
-      }
-      const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-      const rows = ctx.tx.all<VaultInjectionPlanRow>(
-        `SELECT ${PLAN_COLUMNS} FROM vault_injection_plans ${clause} ORDER BY created_at ASC, plan_id ASC`,
-        ...params
-      );
-      return rows.map(mapVaultInjectionPlanRow);
-    },
-  },
-
-  planCreate: {
-    kind: 'write',
-    op: 'vault.plan.create',
-    families: ['core'],
-    readsOwnerOf: (payload: z.infer<typeof PlanCreateInputSchema>) =>
-      ownerOfVaultOrigin(payload.grantOrigin),
-    validateInput: (payload: unknown): z.infer<typeof PlanCreateInputSchema> => {
-      const parsed = PlanCreateInputSchema.parse(payload);
-      try {
-        assertVaultInjectionPlanTargets({
-          planId: parsed.planId,
-          grantId: parsed.grantId,
-          packageSnapshotId: parsed.packageSnapshotId ?? null,
-          capabilityId: parsed.capabilityId ?? null,
-          injectionVisibility: parsed.injectionVisibility,
-          targetPath: parsed.targetPath ?? null,
-          targetEnvVarName: parsed.targetEnvVarName ?? null,
-          expirationBehavior: parsed.expirationBehavior,
-          revocationBehavior: parsed.revocationBehavior,
-          redactionRule: parsed.redactionRule,
-          backendCapabilityRequirement: parsed.backendCapabilityRequirement,
-        });
-      } catch (cause) {
-        refuse('invalid_request', 'plan-targets', 'validate', cause);
-      }
-      if (parsed.identityMaterial) {
-        refuse('vault_feature_disabled', 'run-bound-token-disabled', 'validate');
-      }
-      return parsed;
-    },
-    bindSubject: () => 'core',
-    authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: (value: unknown) => value as VaultInjectionPlanRecord,
-    answer: {
-      requested: (_ctx: StorageReadContext, payload: z.infer<typeof PlanCreateInputSchema>) =>
-        payload.planId,
-      key: (result: VaultInjectionPlanRecord) => result.planId,
-    },
-    receipt: { mode: 'none' },
-    handler: (
-      ctx: StorageWriteContext,
-      payload: z.infer<typeof PlanCreateInputSchema>
-    ): VaultInjectionPlanRecord => {
-      const previousRow = ctx.tx.get<
-        VaultInjectionPlanRow & {
-          readonly grant_scope: 'server' | 'workspace' | 'user';
-          readonly grant_owner_id: string;
-          readonly grant_generation: number;
-          readonly material_version: number;
-        }
-      >(
-        `SELECT ${PLAN_COLUMNS}, grant_scope, grant_owner_id, grant_generation, material_version
-         FROM vault_injection_plans WHERE plan_id = ?`,
-        payload.planId
-      );
-      const previous = previousRow ? mapVaultInjectionPlanRow(previousRow) : null;
-      if (!previousRow) {
-        const origin: VaultSupplyOrigin = payload.grantOrigin ?? {
-          scope: 'server',
-          id: 'server',
-          generation: 1,
-        };
-        const { materialVersion } = assertLiveSupplyInTx(ctx.tx, ctx.ownerTx, {
-          grantId: payload.grantId,
-          origin,
-          expectedMaterialVersion: payload.materialVersion,
-        });
-        const timestamp = payload.now ?? new Date().toISOString();
-        ctx.tx.run(
-          `INSERT OR IGNORE INTO vault_injection_plans (
-            plan_id,
-            grant_id,
-            grant_scope,
-            grant_owner_id,
-            grant_generation,
-            material_version,
-            package_snapshot_id,
-            capability_id,
-            injection_visibility,
-            target_path,
-            target_env_var_name,
-            expiration_behavior,
-            revocation_behavior,
-            redaction_rule,
-            backend_capability_requirement,
-            status,
-            created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
-          payload.planId,
-          payload.grantId,
-          origin.scope,
-          origin.id,
-          origin.generation,
-          materialVersion,
-          payload.packageSnapshotId ?? null,
-          payload.capabilityId ?? null,
-          payload.injectionVisibility,
-          payload.targetPath ?? null,
-          payload.targetEnvVarName ?? null,
-          payload.expirationBehavior,
-          payload.revocationBehavior,
-          payload.redactionRule,
-          payload.backendCapabilityRequirement,
-          timestamp
-        );
-      }
-      const storedRow =
-        previousRow ??
-        ctx.tx.get<
-          VaultInjectionPlanRow & {
-            readonly grant_scope: 'server' | 'workspace' | 'user';
-            readonly grant_owner_id: string;
-            readonly grant_generation: number;
-            readonly material_version: number;
-          }
-        >(
-          `SELECT ${PLAN_COLUMNS}, grant_scope, grant_owner_id, grant_generation, material_version
-           FROM vault_injection_plans WHERE plan_id = ?`,
-          payload.planId
-        );
-      const stored = previous ?? (storedRow ? mapVaultInjectionPlanRow(storedRow) : null);
-      if (!stored || !storedRow) refuse('vault_plan_not_found', 'plan-readback');
-      if (
-        stored.grantId !== payload.grantId ||
-        stored.packageSnapshotId !== (payload.packageSnapshotId ?? null) ||
-        stored.capabilityId !== (payload.capabilityId ?? null) ||
-        stored.injectionVisibility !== payload.injectionVisibility ||
-        stored.targetPath !== (payload.targetPath ?? null) ||
-        stored.targetEnvVarName !== (payload.targetEnvVarName ?? null) ||
-        stored.expirationBehavior !== payload.expirationBehavior ||
-        stored.revocationBehavior !== payload.revocationBehavior ||
-        stored.redactionRule !== payload.redactionRule ||
-        stored.backendCapabilityRequirement !== payload.backendCapabilityRequirement ||
-        (payload.materialVersion !== undefined &&
-          storedRow.material_version !== payload.materialVersion) ||
-        (payload.grantOrigin !== undefined &&
-          (storedRow.grant_scope !== payload.grantOrigin.scope ||
-            storedRow.grant_owner_id !== payload.grantOrigin.id ||
-            storedRow.grant_generation !== payload.grantOrigin.generation))
-      ) {
-        refuse('vault_plan_conflict', 'plan-identity-conflict');
-      }
-      return stored;
-    },
-  },
-
-  receiptGet: {
-    kind: 'read',
-    op: 'vault.receipt.get',
-    families: ['core'],
-    validateInput: (payload: unknown): z.infer<typeof ReceiptGetInputSchema> =>
-      ReceiptGetInputSchema.parse(payload),
-    bindSubject: () => 'core',
-    authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: (value: unknown) => value as VaultInjectionReceiptRecord | null,
-    handler: (ctx: StorageReadContext, payload: z.infer<typeof ReceiptGetInputSchema>) =>
-      readVaultReceiptInTx(ctx.tx, payload.receiptId),
-  },
-
-  receiptList: {
-    kind: 'read',
-    op: 'vault.receipt.list',
-    families: ['core'],
-    validateInput: (payload: unknown): z.infer<typeof ReceiptListInputSchema> =>
-      ReceiptListInputSchema.parse(payload),
-    bindSubject: () => 'core',
-    authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: (value: unknown) => value as VaultInjectionReceiptRecord[],
-    handler: (ctx: StorageReadContext, payload: z.infer<typeof ReceiptListInputSchema>) => {
-      const where: string[] = [];
-      const params: unknown[] = [];
-      if (payload.planId) {
-        where.push('plan_id = ?');
-        params.push(payload.planId);
-      }
-      if (payload.grantId) {
-        where.push('grant_id = ?');
-        params.push(payload.grantId);
-      }
-      if (payload.launchId) {
-        where.push('launch_id = ?');
-        params.push(payload.launchId);
-      }
-      if (payload.revocationStatus) {
-        where.push('revocation_status = ?');
-        params.push(payload.revocationStatus);
-      }
-      const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-      const rows = ctx.tx.all<VaultInjectionReceiptRow>(
-        `SELECT ${RECEIPT_COLUMNS} FROM vault_injection_receipts ${clause} ORDER BY injected_at ASC, receipt_id ASC`,
-        ...params
-      );
-      return rows.map(mapVaultInjectionReceiptRow);
-    },
-  },
-
-  /**
-   * Plans and receipts in one read. A withdrawal updates both in one write, so two reads can pair
-   * the plan from before it with the receipt from after it.
-   */
-  exportList: {
-    kind: 'read',
-    op: 'vault.injection.export-list',
-    families: ['core'],
-    validateInput: (payload: unknown): z.infer<typeof EmptyInputSchema> =>
-      EmptyInputSchema.parse(payload),
-    bindSubject: () => 'core',
-    authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: (value: unknown) =>
-      value as {
-        readonly plans: VaultInjectionPlanRecord[];
-        readonly receipts: VaultInjectionReceiptRecord[];
-      },
-    handler: (
-      ctx: StorageReadContext
-    ): {
-      readonly plans: VaultInjectionPlanRecord[];
-      readonly receipts: VaultInjectionReceiptRecord[];
-    } => ({
-      plans: ctx.tx
-        .all<VaultInjectionPlanRow>(
-          `SELECT ${PLAN_COLUMNS} FROM vault_injection_plans ORDER BY created_at ASC, plan_id ASC`
-        )
-        .map(mapVaultInjectionPlanRow),
-      receipts: ctx.tx
-        .all<VaultInjectionReceiptRow>(
-          `SELECT ${RECEIPT_COLUMNS} FROM vault_injection_receipts ORDER BY injected_at ASC, receipt_id ASC`
-        )
-        .map(mapVaultInjectionReceiptRow),
-    }),
-  },
-
-  receiptCreate: {
-    kind: 'write',
-    op: 'vault.receipt.create',
-    families: ['core'],
-    readsOwnerOf: (payload: z.infer<typeof ReceiptCreateInputSchema>) =>
-      ownerOfVaultOrigin(payload.grantOrigin),
-    validateInput: (payload: unknown): z.infer<typeof ReceiptCreateInputSchema> =>
-      ReceiptCreateInputSchema.parse(payload),
-    bindSubject: () => 'core',
-    authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: (value: unknown) => value as VaultInjectionReceiptRecord,
-    answer: {
-      requested: (_ctx: StorageReadContext, payload: z.infer<typeof ReceiptCreateInputSchema>) =>
-        payload.receiptId,
-      key: (result: VaultInjectionReceiptRecord) => result.receiptId,
-    },
-    receipt: { mode: 'none' },
-    handler: (
-      ctx: StorageWriteContext,
-      payload: z.infer<typeof ReceiptCreateInputSchema>
-    ): VaultInjectionReceiptRecord => insertVaultReceiptInTx(ctx.tx, ctx.ownerTx, payload),
   },
 
   claim: {
@@ -5226,7 +4113,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         }>(
           `SELECT use_id, holder_place_json FROM vault_use_records
            WHERE outcome = 'succeeded'
-             AND holder_kind IN ('worker', 'unknown')
+             AND holder_kind = 'worker'
              AND ${OPEN_HOLDER_SQL}
              AND holder_place_json IS NOT NULL`
         );
@@ -5676,81 +4563,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     },
   },
 
-  useBackfillLegacyHolders: {
-    kind: 'write',
-    op: 'vault.use.backfill-legacy-holders',
-    families: ['core', 'workspace', 'user'],
-    validateInput: (payload: unknown): z.infer<typeof UseBackfillLegacyHoldersInputSchema> =>
-      UseBackfillLegacyHoldersInputSchema.parse(payload),
-    bindSubject: (payload: z.infer<typeof UseBackfillLegacyHoldersInputSchema>) =>
-      ownerDbKey(payload),
-    authorize: (
-      ctx: StorageReadContext,
-      payload: z.infer<typeof UseBackfillLegacyHoldersInputSchema>
-    ) => {
-      assertTargetMatchesOwner(ctx, payload);
-      return { allowed: true as const, grant: null };
-    },
-    validateOutput: (value: unknown) =>
-      value as { readonly markedUnknown: number; readonly placesFilled: number },
-    answer: ANSWERS_NO_RECORD,
-    receipt: { mode: 'none' },
-    handler: (
-      ctx: StorageWriteContext,
-      payload: z.infer<typeof UseBackfillLegacyHoldersInputSchema>
-    ) => {
-      // Mark pre-upgrade non-tool Worker uses as `holder_kind = 'unknown'`.
-      // Tool calls carry `capability_call_id IS NOT NULL` and new Core-only claims carry `injection_path IS NOT NULL`.
-      const marked = ctx.tx.run(
-        `UPDATE vault_use_records
-         SET holder_kind = 'unknown'
-         WHERE outcome = 'succeeded'
-           AND launch_id IS NOT NULL
-           AND capability_call_id IS NULL
-           AND injection_path IS NULL
-           AND holder_kind IS NULL
-           AND ${OPEN_HOLDER_SQL}`
-      );
-      let placesFilled = 0;
-      if (payload.placements.length > 0) {
-        const byLaunch = new Map(payload.placements.map((entry) => [entry.launchId, entry]));
-        const openUnknown = ctx.tx.all<{
-          readonly use_id: string;
-          readonly launch_id: string;
-        }>(
-          `SELECT use_id, launch_id FROM vault_use_records
-           WHERE outcome = 'succeeded'
-             AND holder_kind = 'unknown'
-             AND launch_id IS NOT NULL
-             AND holder_place_json IS NULL
-             AND ${OPEN_HOLDER_SQL}`
-        );
-        for (const row of openUnknown) {
-          const match = byLaunch.get(row.launch_id);
-          if (!match) continue;
-          const res = ctx.tx.run(
-            `UPDATE vault_use_records
-             SET holder_id = COALESCE(holder_id, ?),
-                 holder_place_json = ?,
-                 holder_ended_at = COALESCE(holder_ended_at, ?),
-                 holder_end_proof = CASE
-                   WHEN holder_ended_at IS NULL AND ? IS NOT NULL THEN COALESCE(holder_end_proof, 'release')
-                   ELSE holder_end_proof
-                 END
-             WHERE use_id = ? AND holder_place_json IS NULL`,
-            match.holderId ?? row.launch_id,
-            JSON.stringify(match.place),
-            match.endedAt ?? null,
-            match.endedAt ?? null,
-            row.use_id
-          );
-          placesFilled += res.changes;
-        }
-      }
-      return { markedUnknown: marked.changes, placesFilled };
-    },
-  },
-
   useGet: {
     kind: 'read',
     op: 'vault.use.get',
@@ -5761,7 +4573,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     authorize: () => ({ allowed: true as const, grant: null }),
     validateOutput: (value: unknown) => value as VaultUseRecord | null,
     handler: (ctx: StorageReadContext, payload: z.infer<typeof UseGetInputSchema>) =>
-      readVaultUseInTx(ctx.tx, payload.useId, ctx.scope as 'core' | 'workspace' | 'user'),
+      readVaultUseInTx(ctx.tx, payload.useId),
   },
 
   useList: {
@@ -5774,7 +4586,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     authorize: () => ({ allowed: true as const, grant: null }),
     validateOutput: (value: unknown) => value as VaultUseRecord[],
     handler: (ctx: StorageReadContext, payload: z.infer<typeof UseListInputSchema>) => {
-      const scope = ctx.scope as 'core' | 'workspace' | 'user';
       const where: string[] = [];
       const params: unknown[] = [];
       if (payload.vaultReferenceId) {
@@ -5784,14 +4595,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       if (payload.grantId) {
         where.push('grant_id = ?');
         params.push(payload.grantId);
-      }
-      if (payload.planId && scope !== 'user') {
-        where.push('plan_id = ?');
-        params.push(payload.planId);
-      }
-      if (payload.receiptId && scope !== 'user') {
-        where.push('receipt_id = ?');
-        params.push(payload.receiptId);
       }
       if (payload.launchId) {
         where.push('launch_id = ?');
@@ -5817,7 +4620,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       }
       const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
       const rows = ctx.tx.all<VaultUseRow>(
-        `SELECT ${useSelectColumns(scope)} FROM vault_use_records ${clause} ORDER BY used_at ASC, use_id ASC`,
+        `${vaultUseSelectSql()} ${clause} ORDER BY used_at ASC, use_id ASC`,
         ...params
       );
       return rows.map(mapVaultUseRow);
@@ -5839,18 +4642,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (ctx: StorageWriteContext, payload: z.infer<typeof UseStopWishInputSchema>) => {
-      if (payload.action === 'mark-plan-launch') {
-        if (ctx.scope === 'user') return { markedCount: 0 };
-        const result = ctx.tx.run(
-          `UPDATE vault_use_records
-           SET stop_requested_at = COALESCE(stop_requested_at, ?)
-           WHERE plan_id = ? AND launch_id = ? AND outcome = 'succeeded' AND ${OPEN_HOLDER_SQL}`,
-          payload.requestedAt,
-          payload.planId,
-          payload.launchId
-        );
-        return { markedCount: result.changes };
-      }
       if (payload.action === 'mark-use-ids') {
         let markedCount = 0;
         for (const useId of [...new Set(payload.useIds)]) {
@@ -5866,17 +4657,12 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         return { markedCount };
       }
       if (payload.action === 'mark-reference') {
-        const { markedCount } = markReferenceStopWishesInTx(
-          ctx.tx,
-          ctx.scope as 'core' | 'workspace' | 'user',
-          {
-            referenceId: payload.referenceId,
-            requestedAt: payload.requestedAt,
-            excludePlans: payload.excludePlans,
-            openLaunchIds: payload.openLaunchIds,
-            markUsedAtOrAfter: payload.markUsedAtOrAfter,
-          }
-        );
+        const { markedCount } = markReferenceStopWishesInTx(ctx.tx, {
+          referenceId: payload.referenceId,
+          requestedAt: payload.requestedAt,
+          openLaunchIds: payload.openLaunchIds,
+          markUsedAtOrAfter: payload.markUsedAtOrAfter,
+        });
         return { markedCount };
       }
       // Preserves `stop_requested_at`: settling a proved stop requires an explicit positive proof.
@@ -5916,8 +4702,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           materialVersion: parsed.materialVersion ?? null,
           resolvingPath: parsed.resolvingPath,
           grantId: parsed.grantId ?? null,
-          planId: parsed.planId ?? null,
-          receiptId: parsed.receiptId ?? null,
           launchId: parsed.launchId ?? null,
           capabilityCallId: parsed.capabilityCallId ?? null,
           outcome: parsed.outcome,
@@ -5933,8 +4717,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           materialVersion: parsed.materialVersion ?? null,
           resolvingPath: parsed.resolvingPath,
           grantId: parsed.grantId ?? null,
-          planId: parsed.planId ?? null,
-          receiptId: parsed.receiptId ?? null,
           launchId: parsed.launchId ?? null,
           capabilityCallId: parsed.capabilityCallId ?? null,
           outcome: parsed.outcome,
@@ -5964,7 +4746,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       payload: z.infer<typeof UseCreateInputSchema>
     ): VaultUseRecord => {
       const scope = ctx.scope as 'core' | 'workspace' | 'user';
-      const existing = readVaultUseInTx(ctx.tx, payload.useId, scope);
+      const existing = readVaultUseInTx(ctx.tx, payload.useId);
       if (existing) {
         if (
           existing.ownerScope !== payload.ownerScope ||
@@ -5973,8 +4755,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           existing.materialVersion !== (payload.materialVersion ?? null) ||
           existing.resolvingPath !== payload.resolvingPath ||
           existing.grantId !== (payload.grantId ?? null) ||
-          existing.planId !== (payload.planId ?? null) ||
-          existing.receiptId !== (payload.receiptId ?? null) ||
           existing.launchId !== (payload.launchId ?? null) ||
           existing.capabilityCallId !== (payload.capabilityCallId ?? null) ||
           existing.outcome !== payload.outcome ||
@@ -5986,7 +4766,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         }
         return existing;
       }
-      const inserted = insertVaultUseRowInTx(ctx.tx, scope, {
+      const inserted = insertVaultUseRowInTx(ctx.tx, {
         useId: payload.useId,
         ownerScope: payload.ownerScope,
         workspaceId: payload.workspaceId ?? null,
@@ -5994,8 +4774,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         materialVersion: payload.materialVersion ?? null,
         resolvingPath: payload.resolvingPath,
         grantId: payload.grantId ?? null,
-        planId: payload.planId ?? null,
-        receiptId: payload.receiptId ?? null,
         launchId: payload.launchId ?? null,
         capabilityCallId: payload.capabilityCallId ?? null,
         outcome: payload.outcome,
@@ -6025,7 +4803,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         const base = payload.audit as PreparedAuditEvent;
         appendAuditEvent(ctx.tx, scope === 'user' ? { ...base, workspaceId: null } : base);
       }
-      const stored = readVaultUseInTx(ctx.tx, payload.useId, scope);
+      const stored = readVaultUseInTx(ctx.tx, payload.useId);
       if (!stored) refuse('vault_use_not_found', 'use-readback');
       return stored;
     },
@@ -6046,7 +4824,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       cascadeGrantRevocationInTx(
         ctx.tx,
         payload.grantId,
-        payload.origin,
         payload.now ? new Date(payload.now) : new Date()
       );
       return null;
@@ -6096,120 +4873,6 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         payload.now ? new Date(payload.now) : new Date()
       );
       return null;
-    },
-  },
-
-  bindingMutate: {
-    kind: 'write',
-    op: 'vault.binding.mutate',
-    families: ['core'],
-    readsOwnerOf: (
-      payload: z.infer<typeof BindingMutateInputSchema>
-    ): StorageRecordOwner | null => {
-      if (payload.action === 'replace-complete') {
-        return ownerOfVaultOrigin(payload.receipt.grantOrigin);
-      }
-      if (payload.action === 'mcp-receipts-complete') {
-        const nonServer = payload.receipts
-          .map((receipt) => ownerOfVaultOrigin(receipt.grantOrigin))
-          .filter((owner): owner is StorageRecordOwner => owner !== null);
-        return nonServer[0] ?? null;
-      }
-      return null;
-    },
-    validateInput: (payload: unknown): z.infer<typeof BindingMutateInputSchema> => {
-      const parsed = BindingMutateInputSchema.parse(payload);
-      if (parsed.action === 'mcp-receipts-complete') {
-        const keys = new Set(
-          parsed.receipts
-            .map((receipt) => ownerOfVaultOrigin(receipt.grantOrigin))
-            .filter((owner): owner is StorageRecordOwner => owner !== null)
-            .map((owner) =>
-              owner.scope === 'workspace'
-                ? `workspace:${owner.workspaceId}`
-                : owner.scope === 'user'
-                  ? `user:${owner.userId}`
-                  : owner.scope
-            )
-        );
-        if (keys.size > 1) {
-          refuse('invalid_request', 'binding-mutate-mixed-owners', 'validate');
-        }
-      }
-      return parsed;
-    },
-    bindSubject: () => 'core',
-    authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: () => null,
-    answer: ANSWERS_NO_RECORD,
-    receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, payload: z.infer<typeof BindingMutateInputSchema>) => {
-      switch (payload.action) {
-        case 'revoke-withdraw-recovery': {
-          ctx.tx.run(
-            "UPDATE vault_injection_receipts SET revocation_status = 'stale-session' WHERE plan_id = ? AND launch_id = ? AND revocation_status = 'active'",
-            payload.planId,
-            payload.launchId
-          );
-          ctx.tx.run(
-            "UPDATE vault_injection_plans SET status = 'revoked' WHERE plan_id = ? AND status = 'active'",
-            payload.planId
-          );
-          return null;
-        }
-        case 'revoke-receipts-complete': {
-          for (const receiptId of payload.receiptIds) {
-            if (payload.exposureEndedAt !== undefined) {
-              ctx.tx.run(
-                `UPDATE vault_injection_receipts
-                 SET revocation_status = ?, exposure_ended_at = COALESCE(exposure_ended_at, ?)
-                 WHERE receipt_id = ? AND revocation_status = 'active'`,
-                payload.revocationStatus,
-                payload.exposureEndedAt,
-                receiptId
-              );
-            } else {
-              ctx.tx.run(
-                `UPDATE vault_injection_receipts
-                 SET revocation_status = ?
-                 WHERE receipt_id = ? AND revocation_status = 'active'`,
-                payload.revocationStatus,
-                receiptId
-              );
-            }
-          }
-          return null;
-        }
-        case 'revoke-plan-complete': {
-          ctx.tx.run(
-            "UPDATE vault_injection_plans SET status = 'revoked' WHERE plan_id = ?",
-            payload.planId
-          );
-          return null;
-        }
-        case 'replace-complete': {
-          insertVaultReceiptInTx(ctx.tx, ctx.ownerTx, payload.receipt, true);
-          const changed = ctx.tx.run(
-            "UPDATE vault_injection_receipts SET revocation_status = 'revoked' WHERE receipt_id = ? AND revocation_status = 'active'",
-            payload.previousReceiptId
-          );
-          if (changed.changes !== 1) {
-            refuse('vault_receipt_conflict', 'binding-replace-previous');
-          }
-          return null;
-        }
-        case 'mcp-receipts-complete': {
-          for (const receipt of payload.receipts) {
-            const plan = readVaultPlanInTx(ctx.tx, receipt.planId);
-            const revocationStatus =
-              plan?.status === 'revoked' && plan.injectionVisibility === 'gateway-only'
-                ? 'revoked'
-                : receipt.revocationStatus;
-            insertVaultReceiptInTx(ctx.tx, ctx.ownerTx, { ...receipt, revocationStatus });
-          }
-          return null;
-        }
-      }
     },
   },
 
@@ -6360,10 +5023,10 @@ async function decidedWrite<T>(
 
 export async function listVaultHomesOffMain(
   dataRoot: string,
-  forMove = false
+  existingUsersOnly = false
 ): Promise<VaultHomesInventory> {
   return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), vaultOps.homesList, {
-    forMove,
+    existingUsersOnly,
   });
 }
 
@@ -6648,45 +5311,19 @@ async function finishWithdrawal<T>(
  */
 async function workspaceGrantsOf(
   dataRoot: string,
-  vaultReferenceId: string,
-  availableOnly = false
-): Promise<{ readonly grant: VaultGrantRecord; readonly origin: VaultSupplyOrigin }[]> {
-  const found: { grant: VaultGrantRecord; origin: VaultSupplyOrigin }[] = [];
-  for (const { workspaceId, generation, lifecycleState } of (await listVaultHomesOffMain(dataRoot))
-    .workspaces) {
-    if (availableOnly && lifecycleState !== 'active') continue;
+  vaultReferenceId: string
+): Promise<VaultGrantRecord[]> {
+  const found: VaultGrantRecord[] = [];
+  for (const { workspaceId } of (await listVaultHomesOffMain(dataRoot)).workspaces) {
     const owner = { ownerScope: 'workspace', workspaceId } as const;
     const filter = { vaultReferenceId, onlyTarget: true };
-    let leave: (() => void) | undefined;
     try {
-      if (availableOnly) leave = getCoreStorageClient(dataRoot).enterWorkspace(workspaceId);
-      const grants = await listVaultGrantsOffMain(dataRoot, owner, filter);
-      const origin = { scope: 'workspace', id: workspaceId, generation } as const;
-      for (const grant of grants) found.push({ grant, origin });
+      found.push(...(await listVaultGrantsOffMain(dataRoot, owner, filter)));
     } catch {
       // The login is already closed in the database of its owner.
-    } finally {
-      leave?.();
     }
   }
   return found;
-}
-
-/** Correct the grant lists that can be reached after the owner has closed a damaged Login. */
-export async function endUnboundLoginGrants(dataRoot: string, referenceId: string): Promise<void> {
-  for (const { grant, origin } of await workspaceGrantsOf(dataRoot, referenceId, true)) {
-    if (grant.status !== 'active') continue;
-    try {
-      await revokeVaultGrantOffMain(dataRoot, {
-        grantId: grant.grantId,
-        owner: { ownerScope: 'workspace', workspaceId: origin.id },
-        actor: migrationActor,
-        reason: 'unbound',
-      });
-    } catch (error) {
-      logRedactedErrorCause('vault_references_need_inspection', error, { referenceId });
-    }
-  }
 }
 
 export async function revokeVaultReferenceOffMain(
@@ -6698,9 +5335,6 @@ export async function revokeVaultReferenceOffMain(
     readonly owner?: VaultOwnerScopeTarget | undefined;
     readonly now?: (() => string) | string | undefined;
     readonly markStopRequestedAt?: string | undefined;
-    readonly excludePlans?:
-      | readonly { readonly planId: string; readonly grantId: string }[]
-      | undefined;
     readonly openLaunchIds?: readonly string[] | undefined;
     readonly markUsedAtOrAfter?: string | undefined;
     readonly onStopWishMarkFailed?: ((error: unknown) => void) | undefined;
@@ -6729,7 +5363,6 @@ export async function revokeVaultReferenceOffMain(
     ...(input.markStopRequestedAt !== undefined
       ? { markStopRequestedAt: input.markStopRequestedAt }
       : {}),
-    ...(input.excludePlans !== undefined ? { excludePlans: [...input.excludePlans] } : {}),
     ...(input.openLaunchIds !== undefined ? { openLaunchIds: [...input.openLaunchIds] } : {}),
     ...(input.markUsedAtOrAfter !== undefined
       ? { markUsedAtOrAfter: input.markUsedAtOrAfter }
@@ -6761,7 +5394,6 @@ export async function revokeVaultReferenceOffMain(
         if (!isDefiniteUncommittedWriteError(secondError)) throw secondError;
         const {
           markStopRequestedAt: _omitWish,
-          excludePlans: _omitExcl,
           openLaunchIds: _omitOpen,
           markUsedAtOrAfter: _omitAfter,
           ...revokeOnly
@@ -6784,7 +5416,6 @@ export async function revokeVaultReferenceOffMain(
   let value: {
     readonly reference: VaultReferenceRecord;
     readonly revokedGrantIds: readonly string[];
-    readonly origin: VaultSupplyOrigin;
   };
   try {
     ({ value } = await decidedWrite(
@@ -6814,20 +5445,20 @@ export async function revokeVaultReferenceOffMain(
     outcome: 'stored',
   });
   if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
-  // The server database holds its grants, plans and receipts together, so that write did everything.
+  // The server write already revoked the associated run credentials.
   if (owner.ownerScope === 'server') return value.reference;
   return finishWithdrawal(value.reference, async (attempt) => {
     for (const grantId of value.revokedGrantIds)
-      await attempt(() => cascadeGrantRevocationOffMain(dataRoot, grantId, value.origin, nowStr));
+      await attempt(() => cascadeGrantRevocationOffMain(dataRoot, grantId, nowStr));
     if (owner.ownerScope !== 'user') return;
-    for (const { grant, origin } of await workspaceGrantsOf(dataRoot, input.referenceId))
+    for (const grant of await workspaceGrantsOf(dataRoot, input.referenceId))
       await attempt(() =>
         grant.status === 'revoked'
-          ? cascadeGrantRevocationOffMain(dataRoot, grant.grantId, origin, nowStr)
+          ? cascadeGrantRevocationOffMain(dataRoot, grant.grantId, nowStr)
           : revokeVaultGrantOffMain(dataRoot, {
               grantId: grant.grantId,
               actor: request.actor,
-              owner: { ownerScope: 'workspace', workspaceId: origin.id },
+              owner: { ownerScope: 'workspace', workspaceId: grant.workspaceId! },
               now: nowStr,
             })
       );
@@ -6925,10 +5556,8 @@ export async function setVaultLoginStateOffMain(
   );
   if (!input.quarantined) return value;
   return finishWithdrawal(value, async (attempt) => {
-    for (const { grant, origin } of await workspaceGrantsOf(dataRoot, input.referenceId))
-      await attempt(() =>
-        cascadeGrantRevocationOffMain(dataRoot, grant.grantId, origin, input.now)
-      );
+    for (const grant of await workspaceGrantsOf(dataRoot, input.referenceId))
+      await attempt(() => cascadeGrantRevocationOffMain(dataRoot, grant.grantId, input.now));
   });
 }
 
@@ -7224,7 +5853,7 @@ export async function revokeVaultGrantOffMain(
     reason: input.reason,
     ...(nowStr !== undefined ? { now: nowStr } : {}),
   };
-  let value: { readonly grant: VaultGrantRecord; readonly origin: VaultSupplyOrigin };
+  let value: { readonly grant: VaultGrantRecord };
   try {
     ({ value } = await decidedWrite(
       () =>
@@ -7261,18 +5890,9 @@ export async function revokeVaultGrantOffMain(
   if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
   if (owner.ownerScope === 'server') return value.grant;
   return finishWithdrawal(value.grant, (attempt) =>
-    attempt(() => cascadeGrantRevocationOffMain(dataRoot, input.grantId, value.origin, nowStr))
+    attempt(() => cascadeGrantRevocationOffMain(dataRoot, input.grantId, nowStr))
   );
 }
-
-/** The database that a grant of a Workspace or a person lives in. */
-const originOfGrant = (
-  { workspaceId, userId }: VaultGrantRecord,
-  target: StorageDbTarget
-): VaultSupplyOrigin =>
-  workspaceId
-    ? { scope: 'workspace', id: workspaceId, generation: target.generation ?? 1 }
-    : { scope: 'user', id: userId!, generation: 1 };
 
 export async function narrowVaultGrantOffMain(
   dataRoot: string,
@@ -7345,7 +5965,6 @@ export async function narrowVaultGrantOffMain(
     let value: {
       readonly revokedGrant: VaultGrantRecord;
       readonly grant: VaultGrantRecord;
-      readonly origin: VaultSupplyOrigin;
     };
     try {
       ({ value } = await decidedWrite(
@@ -7355,9 +5974,7 @@ export async function narrowVaultGrantOffMain(
             getVaultGrantOffMain(dataRoot, sourceGrant, input.grantId),
             getVaultGrantOffMain(dataRoot, sourceGrant, input.replacementGrantId),
           ]);
-          return revokedGrant && grant
-            ? { value: { revokedGrant, grant, origin: originOfGrant(sourceGrant, target) } }
-            : null;
+          return revokedGrant && grant ? { value: { revokedGrant, grant } } : null;
         }
       ));
     } catch (error) {
@@ -7386,7 +6003,7 @@ export async function narrowVaultGrantOffMain(
     const narrowed = { revokedGrant: value.revokedGrant, grant: value.grant };
     if (sourceGrant.ownerScope === 'server') return narrowed;
     return await finishWithdrawal(narrowed, (attempt) =>
-      attempt(() => cascadeGrantRevocationOffMain(dataRoot, input.grantId, value.origin, nowStr))
+      attempt(() => cascadeGrantRevocationOffMain(dataRoot, input.grantId, nowStr))
     );
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error) {
@@ -7589,12 +6206,7 @@ export async function narrowVaultGrantCommandOffMain(
       input.onEndingDispatchFailed?.();
     }
     if (!replayed && sourceGrant.ownerScope !== 'server') {
-      await cascadeGrantRevocationOffMain(
-        dataRoot,
-        input.grantId,
-        originOfGrant(sourceGrant, target),
-        nowStr
-      );
+      await cascadeGrantRevocationOffMain(dataRoot, input.grantId, nowStr);
     }
     return value;
   } catch (error) {
@@ -7608,242 +6220,6 @@ export async function narrowVaultGrantCommandOffMain(
     }
     throw error;
   }
-}
-
-export async function getVaultInjectionPlanOffMain(
-  dataRoot: string,
-  planId: string
-): Promise<VaultInjectionPlanRecord | null> {
-  return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), vaultOps.planGet, { planId });
-}
-
-export async function listVaultInjectionPlansOffMain(
-  dataRoot: string,
-  filter?: {
-    readonly grantId?: string;
-    readonly capabilityId?: string;
-    readonly packageSnapshotId?: string;
-    readonly status?: 'active' | 'revoked' | 'expired';
-  }
-): Promise<VaultInjectionPlanRecord[]> {
-  return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), vaultOps.planList, filter ?? {});
-}
-
-export async function createVaultInjectionPlanOffMain(
-  dataRoot: string,
-  input: CreateVaultInjectionPlanInput & {
-    readonly grantOwner?: VaultOwnerScopeTarget | undefined;
-  }
-): Promise<VaultInjectionPlanRecord> {
-  let grantOrigin: VaultSupplyOrigin | undefined;
-  let materialVersion: number | undefined;
-  const existing = await getVaultInjectionPlanOffMain(dataRoot, input.planId);
-  if (!existing) {
-    const grant = input.grantOwner
-      ? await getVaultGrantOffMain(dataRoot, input.grantOwner, input.grantId)
-      : await findVaultGrantOffMain(dataRoot, input.grantId);
-    if (!grant) throw new Error(`Vault grant not found: ${input.grantId}`);
-    if (grant.issuance !== 'target') {
-      throw new Error('Vault grant is portable-import history and cannot authorize effects.');
-    }
-    if (grant.ownerScope !== 'server') {
-      const ref =
-        (await getVaultReferenceOffMain(dataRoot, grant, grant.vaultReferenceId)) ??
-        (await findVaultReferenceOffMain(dataRoot, grant.vaultReferenceId));
-      if (
-        grant.status !== 'active' ||
-        !ref ||
-        ref.status !== 'active' ||
-        ref.login?.quarantined ||
-        !Number.isSafeInteger(ref.currentVersion) ||
-        ref.currentVersion < 1 ||
-        (grant.expiresAt !== null && !(Date.parse(grant.expiresAt) > Date.now()))
-      ) {
-        throw new StorageOperationRefusalError('vault_grant_not_active', {
-          owner: 'Vault',
-          check: 'non-server-plan-supply-active',
-          stage: 'execute',
-        });
-      }
-      if (grant.ownerScope === 'workspace' && grant.workspaceId) {
-        const wsTarget = await workspaceTarget(dataRoot, grant.workspaceId, { access: 'write' });
-        grantOrigin = {
-          scope: 'workspace',
-          id: grant.workspaceId,
-          generation: wsTarget.generation ?? 1,
-        };
-      } else if (grant.ownerScope === 'user' && grant.userId) {
-        grantOrigin = { scope: 'user', id: grant.userId, generation: 1 };
-      }
-      materialVersion = ref.currentVersion;
-    }
-  }
-  const { value } = await getCoreStorageClient(dataRoot).write(
-    coreTarget(dataRoot),
-    vaultOps.planCreate,
-    {
-      planId: input.planId,
-      grantId: input.grantId,
-      ...(grantOrigin !== undefined ? { grantOrigin } : {}),
-      ...(materialVersion !== undefined ? { materialVersion } : {}),
-      ...(input.packageSnapshotId !== undefined
-        ? { packageSnapshotId: input.packageSnapshotId }
-        : {}),
-      ...(input.capabilityId !== undefined ? { capabilityId: input.capabilityId } : {}),
-      injectionVisibility: input.injectionVisibility,
-      ...(input.targetPath !== undefined ? { targetPath: input.targetPath } : {}),
-      ...(input.targetEnvVarName !== undefined ? { targetEnvVarName: input.targetEnvVarName } : {}),
-      expirationBehavior: input.expirationBehavior,
-      revocationBehavior: input.revocationBehavior,
-      redactionRule: input.redactionRule,
-      backendCapabilityRequirement: input.backendCapabilityRequirement,
-      ...(input.identityMaterial !== undefined ? { identityMaterial: input.identityMaterial } : {}),
-      ...(input.now !== undefined
-        ? { now: typeof input.now === 'function' ? input.now() : input.now }
-        : {}),
-    }
-  );
-  return value;
-}
-
-/** One plan with the version of the material that it was made for. */
-export async function getVaultPlanSupplyOffMain(dataRoot: string, planId: string) {
-  return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), vaultOps.planSupplyRead, {
-    planId,
-  });
-}
-
-async function resolvePlanOriginOffMain(
-  dataRoot: string,
-  planId: string
-): Promise<VaultSupplyOrigin | undefined> {
-  const planSupply = await getVaultPlanSupplyOffMain(dataRoot, planId);
-  if (!planSupply || planSupply.grantScope === 'server') return undefined;
-  return {
-    scope: planSupply.grantScope,
-    id: planSupply.grantOwnerId,
-    generation: planSupply.grantGeneration,
-  };
-}
-
-export async function getVaultInjectionReceiptOffMain(
-  dataRoot: string,
-  receiptId: string
-): Promise<VaultInjectionReceiptRecord | null> {
-  return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), vaultOps.receiptGet, {
-    receiptId,
-  });
-}
-
-/** The plans and the receipts as one read, so a withdrawal cannot change only one of them. */
-export async function listVaultInjectionExportOffMain(dataRoot: string): Promise<{
-  readonly plans: VaultInjectionPlanRecord[];
-  readonly receipts: VaultInjectionReceiptRecord[];
-}> {
-  return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), vaultOps.exportList, {});
-}
-
-export async function listVaultInjectionReceiptsOffMain(
-  dataRoot: string,
-  filter?: {
-    readonly planId?: string;
-    readonly grantId?: string;
-    readonly launchId?: string;
-    readonly revocationStatus?: 'active' | 'revoked' | 'expired' | 'stale-session';
-  }
-): Promise<VaultInjectionReceiptRecord[]> {
-  return getCoreStorageClient(dataRoot).read(
-    coreTarget(dataRoot),
-    vaultOps.receiptList,
-    filter ?? {}
-  );
-}
-
-/** One receipt as storage takes it, with the origin of its grant. */
-async function receiptInput(
-  dataRoot: string,
-  input: CreateVaultInjectionReceiptInput & { readonly expectedVersion?: number | undefined }
-) {
-  const grantOrigin =
-    input.revocationStatus === 'active'
-      ? await resolvePlanOriginOffMain(dataRoot, input.planId)
-      : undefined;
-  return {
-    receiptId: input.receiptId,
-    planId: input.planId,
-    grantId: input.grantId,
-    ...(grantOrigin !== undefined ? { grantOrigin } : {}),
-    ...(input.launchId !== undefined ? { launchId: input.launchId } : {}),
-    ...(input.capabilityCallId !== undefined ? { capabilityCallId: input.capabilityCallId } : {}),
-    backendSummary: input.backendSummary,
-    injectedAt: input.injectedAt,
-    ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
-    ...(input.attemptId !== undefined ? { attemptId: input.attemptId } : {}),
-    ...(input.exposureClass !== undefined ? { exposureClass: input.exposureClass } : {}),
-    revocationStatus: input.revocationStatus,
-    ...(input.auditEventId !== undefined ? { auditEventId: input.auditEventId } : {}),
-    ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
-  };
-}
-
-export async function createVaultInjectionReceiptOffMain(
-  dataRoot: string,
-  input: CreateVaultInjectionReceiptInput & {
-    readonly expectedVersion?: number | undefined;
-    readonly audit?: PreparedAuditEvent | undefined;
-  }
-): Promise<VaultInjectionReceiptRecord> {
-  const { value } = await getCoreStorageClient(dataRoot).write(
-    coreTarget(dataRoot),
-    vaultOps.receiptCreate,
-    {
-      ...(await receiptInput(dataRoot, input)),
-      ...(input.audit !== undefined ? { audit: input.audit } : {}),
-    }
-  );
-  return value;
-}
-
-/** Stores the receipt of a newer version of a secret, and ends the one before it in the same write. */
-export async function replaceVaultInjectionReceiptOffMain(
-  dataRoot: string,
-  {
-    previousReceiptId,
-    receipt,
-  }: {
-    readonly previousReceiptId: string;
-    readonly receipt: CreateVaultInjectionReceiptInput & { readonly expectedVersion: number };
-  }
-): Promise<void> {
-  const input = await receiptInput(dataRoot, receipt);
-  await decidedWrite<true>(
-    async () => {
-      await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.bindingMutate, {
-        action: 'replace-complete',
-        previousReceiptId,
-        receipt: input,
-      });
-      return true;
-    },
-    async () => ((await getVaultInjectionReceiptOffMain(dataRoot, receipt.receiptId)) ? true : null)
-  );
-}
-
-/**
- * Revokes one use of a secret at the start of a Worker: its plan, and the one receipt that counts. The
- * receipt then says that the Worker had the secret, because this alone takes nothing out of a Sandbox.
- */
-/** Ends those of these receipts that still count. A receipt that does not exist stays absent. */
-export async function endVaultInjectionReceiptsOffMain(
-  dataRoot: string,
-  receiptIds: readonly string[],
-  revocationStatus: 'revoked' | 'stale-session'
-): Promise<void> {
-  await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.bindingMutate, {
-    action: 'revoke-receipts-complete',
-    receiptIds: [...receiptIds],
-    revocationStatus,
-  });
 }
 
 export type VaultClaimMaterialInput = Omit<z.infer<typeof VaultClaimInputSchema>, 'now'> & {
@@ -7997,26 +6373,6 @@ export async function markVaultHolderEndedOffMain(
   return value;
 }
 
-/** Backfills pre-upgrade non-tool Worker uses with `holder_kind = 'unknown'` and Sandbox place facts. */
-export async function backfillLegacyWorkerHoldersOffMain(
-  dataRoot: string,
-  owner: VaultOwnerScopeTarget,
-  placements: readonly z.infer<typeof LegacyWorkerPlacementEntrySchema>[]
-): Promise<{ readonly markedUnknown: number; readonly placesFilled: number }> {
-  const target = await resolveVaultTarget(dataRoot, owner, 'write');
-  const { value } = await getCoreStorageClient(dataRoot).write(
-    target,
-    vaultOps.useBackfillLegacyHolders,
-    {
-      ownerScope: owner.ownerScope,
-      ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
-      ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
-      placements: [...placements],
-    }
-  );
-  return value;
-}
-
 export async function getVaultUseRecordOffMain(
   dataRoot: string,
   owner: VaultOwnerScopeTarget,
@@ -8027,43 +6383,6 @@ export async function getVaultUseRecordOffMain(
     dbKey: target.dbKey,
     useId,
   });
-}
-
-/** Closes a plan and all of its active receipts for one launch after crash recovery of a binding stop wish. */
-export async function recoverRevokedVaultBindingOffMain(
-  dataRoot: string,
-  binding: { readonly planId: string; readonly launchId: string }
-): Promise<void> {
-  await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.bindingMutate, {
-    action: 'revoke-withdraw-recovery',
-    planId: binding.planId,
-    launchId: binding.launchId,
-  });
-}
-
-/** Marks an open emergency stop wish on the Workspace or Core Vault use rows for one plan and launch. */
-export async function markPlanLaunchStopRequestedOffMain(
-  dataRoot: string,
-  input: {
-    readonly ownerScope: 'server' | 'workspace' | 'user';
-    readonly workspaceId?: string | null;
-    readonly userId?: string | null;
-    readonly planId: string;
-    readonly launchId: string;
-    readonly requestedAt?: string;
-  }
-): Promise<{ readonly markedCount: number }> {
-  const target = await resolveVaultTarget(dataRoot, input, 'write');
-  const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.useStopWish, {
-    action: 'mark-plan-launch',
-    ownerScope: input.ownerScope,
-    ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
-    ...(input.userId ? { userId: input.userId } : {}),
-    planId: input.planId,
-    launchId: input.launchId,
-    requestedAt: input.requestedAt ?? new Date().toISOString(),
-  });
-  return value as { readonly markedCount: number };
 }
 
 /** Marks an open emergency stop wish on exact `vault_use_records` rows (`vault.binding-revoke`). */
@@ -8093,7 +6412,6 @@ export async function markReferenceStopRequestedOffMain(
   input: {
     readonly referenceId: string;
     readonly requestedAt?: string;
-    readonly excludePlans?: readonly { readonly planId: string; readonly grantId: string }[];
     readonly openLaunchIds?: readonly string[];
     readonly markUsedAtOrAfter?: string;
   }
@@ -8106,7 +6424,6 @@ export async function markReferenceStopRequestedOffMain(
     ...(owner.userId ? { userId: owner.userId } : {}),
     referenceId: input.referenceId,
     requestedAt: input.requestedAt ?? new Date().toISOString(),
-    ...(input.excludePlans ? { excludePlans: [...input.excludePlans] } : {}),
     ...(input.openLaunchIds ? { openLaunchIds: [...input.openLaunchIds] } : {}),
     ...(input.markUsedAtOrAfter ? { markUsedAtOrAfter: input.markUsedAtOrAfter } : {}),
   });
@@ -8237,20 +6554,7 @@ export async function hasOpenStopRequestForLaunchOffMain(
 function isUnreconciledWorkerHolderUse(row: VaultUseRecord): boolean {
   if (row.outcome !== 'succeeded') return false;
   if (row.holderEndedAt != null || row.holderEndProof != null) return false;
-  if (
-    row.resolvingPath === 'admin' ||
-    row.resolvingPath === 'provider' ||
-    row.resolvingPath === 'person'
-  ) {
-    return false;
-  }
-  if (row.holderKind === 'program') return false;
-  if (row.holderKind === 'worker' || row.holderKind === 'unknown') return true;
-  if (row.launchId === null) return false;
-  if (row.injectionPath !== null && row.injectionPath !== undefined) {
-    return handsOutSecretValue(row.injectionPath);
-  }
-  return row.capabilityCallId === null;
+  return row.holderKind === 'worker';
 }
 
 /** Uses stay with the item, including after consent ends. A Workspace can see only its own deliveries. */
@@ -8296,11 +6600,9 @@ export async function listVaultUseRecordsOffMain(
   filter?: {
     readonly vaultReferenceId?: string;
     readonly grantId?: string;
-    readonly planId?: string;
-    readonly receiptId?: string;
     readonly launchId?: string;
     readonly connectionId?: string;
-    readonly holderKind?: 'worker' | 'program' | 'unknown';
+    readonly holderKind?: 'worker' | 'program';
     readonly outcome?: 'succeeded' | 'failed' | 'denied';
     readonly openStopWishOnly?: boolean;
     readonly openHolderOnly?: boolean;
@@ -8410,8 +6712,6 @@ export async function createVaultUseRecordOffMain(
     ...(input.materialVersion !== undefined ? { materialVersion: input.materialVersion } : {}),
     resolvingPath: input.resolvingPath,
     ...(input.grantId !== undefined ? { grantId: input.grantId } : {}),
-    ...(input.planId !== undefined ? { planId: input.planId } : {}),
-    ...(input.receiptId !== undefined ? { receiptId: input.receiptId } : {}),
     ...(input.launchId !== undefined ? { launchId: input.launchId } : {}),
     ...(input.capabilityCallId !== undefined ? { capabilityCallId: input.capabilityCallId } : {}),
     outcome: input.outcome,
@@ -8443,12 +6743,10 @@ export async function createVaultUseRecordOffMain(
 export async function cascadeGrantRevocationOffMain(
   dataRoot: string,
   grantId: string,
-  origin: VaultSupplyOrigin,
   now?: string
 ): Promise<void> {
   await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.supplyCascadeGrant, {
     grantId,
-    origin,
     ...(now !== undefined ? { now } : {}),
   });
 }

@@ -111,7 +111,6 @@ export async function subscriptions(now = () => new Date().toISOString()) {
   const dataRoot = fixture.dataRoot;
   const vault = createVaultUnlockState({
     dataRoot,
-    now,
   });
   await vault.unlock({ masterKey: Buffer.alloc(32, 23) });
   const manager = new ProviderSubscriptionAccountManager({

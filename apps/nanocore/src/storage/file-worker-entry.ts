@@ -106,7 +106,6 @@ import {
 } from '../runtime/agent-environment-snapshot-errors.js';
 import { readWorkerTranscript } from '../runtime/worker-transcript-reading.js';
 import { containsQueryInFields, parseSearchQuery } from '../search-text.js';
-import { removeSecretsOfWorkspaces } from '../vault/legacy-vault.js';
 import { runVaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
 import {
   sealDataRootBackup,
@@ -1892,13 +1891,6 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'remove-deleted-workspace': {
       return removeDeletedWorkspace(request);
-    }
-
-    case 'remove-secrets-of-workspaces': {
-      return removeSecretsOfWorkspaces(
-        join(request.dataRoot, 'server', 'vault'),
-        request.workspaceIds
-      );
     }
 
     case 'read-worker-transcript':

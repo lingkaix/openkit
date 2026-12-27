@@ -188,9 +188,7 @@ storage/migrate.ts 200ce508a7a2c6a1 | Control storage maps native failures to ex
 hosts/nanohost-desired-objects-codecs.ts a434639688f0bedf 7eac8c7773312b4f | The desired object codec creates a typed decoding fault with its own options.
 vault/codex-login-refresh.ts 795b2342d500fc35 | Raw provider and decoder failures may contain authentication JSON. Only a sanitized classification may escape.
 vault/codex-login-refresh.ts fbb50e034db84164 | Login refresh sanitizes the provider failure to keep credential bytes private.
-vault/vault-encrypted-file-store.ts fdf97473b2dcacf4 8349498972d7892e f915635a53961b8c 3dd5241efacdddb1 1d07fa0fbc5ca900 | Vault format validation delegates cause handling to the encrypted store factory.
 vault/vault-key-file.ts 2bc7e0c024f49dbd | The Vault key file owner handles cause options behind its secure read refusal.
-vault/vault-store-directory.ts 6c2dede5e9c5d465 | Vault directory validation uses the secure directory error factory.
 worker-environments/worker-environment-operations.ts 19b696ee97d75fcf 19b696ee97d75fcf | Environment purge uses its decision error mapper to preserve refusal semantics.
 workspace/repository-supply.ts 839ecdd1341aa6a7 | Repository acquisition delegates policy classification to the supply owner.
 `

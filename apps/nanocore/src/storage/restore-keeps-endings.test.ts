@@ -612,8 +612,6 @@ describe('whole-deployment restore preserves access endings', () => {
       'nanohost_runtime_targets',
       'vault_references',
       'vault_grants',
-      'vault_injection_plans',
-      'vault_injection_receipts',
       'vault_use_records',
     ]);
     const covered = new Set(Object.keys(coreAccessCoverage));

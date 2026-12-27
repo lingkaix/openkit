@@ -1,37 +1,19 @@
 // openkit-test-platform: posix
-import { randomBytes } from 'node:crypto';
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
-import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
-import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
-import { prepareDatabases } from './boot-preparation.js';
-import { shutdownCoreStorageClient } from './core-write-entry.js';
-import {
-  coreDbPath,
-  ensureLayout,
-  ensureWorkspaceLayout,
-  userDbPath,
-  workspaceGenerationPath,
-} from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
-import { oldSecret } from './test-support/legacy-vault.js';
 
 const at = '2026-12-01T00:00:00.000Z';
 
-function previousJournal(root: string, scope: 'user' | 'core' | 'workspace') {
+function previousJournal(
+  root: string,
+  scope: 'user' | 'core' | 'workspace',
+  before = '_vault_owner_records'
+) {
   const source = fileURLToPath(new URL(`../../drizzle/${scope}`, import.meta.url));
   const prior = join(root, scope);
   mkdirSync(join(prior, 'meta'), { recursive: true });
@@ -40,7 +22,7 @@ function previousJournal(root: string, scope: 'user' | 'core' | 'workspace') {
   );
   const entries: typeof journal.entries = [];
   for (const entry of journal.entries) {
-    if (entry.tag.endsWith('_vault_owner_records')) break;
+    if (entry.tag.endsWith(before)) break;
     entries.push(entry);
     copyFileSync(join(source, `${entry.tag}.sql`), join(prior, `${entry.tag}.sql`));
   }
@@ -196,95 +178,90 @@ it('keeps the items, grants, use history and memberships of a populated deployme
   }
 });
 
-// A-STO-35, A-VLT-2 and A-VLT-7. The copy has only the previous journals and encrypted files.
-it('upgrades a whole deployment with Server, Workspace and disabled User values before the first unlock', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'upgrade-deployment-'));
-  const dataRoot = join(root, 'deployment');
-  const workspaceId = allocateEntityId('ws');
-  const userId = allocateEntityId('usr');
-  const masterKey = randomBytes(32);
-  const vault = createVaultUnlockState({ dataRoot });
-  const cwd = process.cwd();
-  const original = join(root, 'drizzle');
-  try {
-    for (const scope of ['core', 'workspace', 'user'] as const) previousJournal(original, scope);
-    process.chdir(root);
-    ensureLayout(dataRoot);
-    await prepareDatabases(dataRoot, {
-      freshInitialization: true,
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
-    ensureWorkspaceLayout(dataRoot, workspaceId);
-    const workspacePath = workspaceGenerationPath(
-      join(dataRoot, 'workspaces', workspaceId),
-      workspaceId,
-      1
-    );
-    const userPath = userDbPath(dataRoot, userId);
-    mkdirSync(dirname(userPath), { recursive: true });
-    const core = new Database(coreDbPath(dataRoot));
-    const workspace = new Database(workspacePath);
-    const user = new Database(userPath);
-    const arrange = () => {
-      core
-        .prepare(
-          "INSERT INTO users(id,display_name,email,status,disabled_at) VALUES (?,'Example','example','disabled',?)"
-        )
-        .run(userId, at);
-      core
-        .prepare(
-          "INSERT INTO workspace_registry(workspace_id,owner_user_id,status,lifecycle_state,active_db_generation,revision,created_at,updated_at) VALUES (?,?,'active','active',1,1,?,?)"
-        )
-        .run(workspaceId, userId, at, at);
-      applyNativeScopeMigrations(workspace, 'workspace');
-      workspace
-        .prepare(
-          'INSERT INTO control_workspaces(id,schema_version,revision,record_json) VALUES (?,1,1,?)'
-        )
-        .run(workspaceId, JSON.stringify({ id: workspaceId, kind: 'general' }));
-      applyNativeScopeMigrations(user, 'user');
-      return [
-        oldSecret(core, dataRoot, masterKey, { ownerScope: 'server' }, { priorJournal: true }),
-        oldSecret(
-          workspace,
-          dataRoot,
-          masterKey,
-          { ownerScope: 'workspace', workspaceId },
-          { priorJournal: true }
-        ),
-        oldSecret(
-          user,
-          dataRoot,
-          masterKey,
-          { ownerScope: 'user', userId },
-          { priorJournal: true }
-        ),
-      ];
-    };
-    const items = (() => {
-      try {
-        return arrange();
-      } finally {
-        core.close();
-        workspace.close();
-        user.close();
-      }
-    })();
-    process.chdir(cwd);
-    await prepareDatabases(dataRoot, {
-      freshInitialization: false,
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
-    for (const item of items) expect(existsSync(item.file)).toBe(true);
-    const opened = await vault.unlock({ masterKey });
-    for (const item of items) {
-      expect(existsSync(item.file)).toBe(false);
-      expect(Buffer.from(await opened.resolve(item.input)).equals(item.material)).toBe(true);
+it.each(['core', 'workspace', 'user'] as const)(
+  'preserves %s uses, delivery evidence and open stop requests across the owner table rebuild',
+  (scope) => {
+    const root = mkdtempSync(join(tmpdir(), 'use-upgrade-'));
+    const db = new Database(':memory:');
+    try {
+      applyNativeScopeMigrations(db, scope, previousJournal(root, scope, '_drop_old_vault_forms'));
+      if (scope === 'workspace')
+        db.exec(
+          `INSERT INTO control_workspaces (id,schema_version,revision,record_json) VALUES ('ws',1,1,'{"id":"ws"}')`
+        );
+      const columns =
+        'use_id, owner_scope, workspace_id, vault_reference_id, resolving_path, outcome, used_at, holder_kind, holder_id, launch_id, delivered_at, delivery_proof_json, stop_requested_at, holder_ended_at, holder_end_proof';
+      const insert = db.prepare(
+        `INSERT INTO vault_use_records (${columns}) VALUES (?, ?, ?, 'item', ?, 'succeeded', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      const owner = scope === 'core' ? 'server' : scope;
+      const ws = scope === 'workspace' ? 'ws' : null;
+      insert.run(
+        'worker',
+        owner,
+        ws,
+        'grant',
+        at,
+        'worker',
+        'attempt',
+        'launch',
+        at,
+        '{"kind":"host-file"}',
+        at,
+        null,
+        null
+      );
+      insert.run(
+        'program',
+        owner,
+        ws,
+        'grant',
+        at,
+        'program',
+        'session',
+        null,
+        at,
+        null,
+        null,
+        at,
+        'exit'
+      );
+      insert.run(
+        'display',
+        owner,
+        ws,
+        'person',
+        at,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      );
+      const uses = () =>
+        db.prepare(`SELECT ${columns} FROM vault_use_records ORDER BY use_id`).all();
+      const before = uses();
+      applyNativeScopeMigrations(db, scope);
+      expect(uses()).toEqual(before);
+      expect(db.pragma('integrity_check', { simple: true })).toBe('ok');
+      expect(() => db.exec("UPDATE vault_use_records SET holder_kind = 'person'")).toThrow(/CHECK/);
+      expect(() => db.exec("UPDATE vault_use_records SET resolving_path = 'other'")).toThrow(
+        /CHECK/
+      );
+      expect(
+        db
+          .prepare(
+            `SELECT use_id FROM vault_use_records INDEXED BY vault_use_records_open_stop_wish_idx WHERE stop_requested_at IS NOT NULL AND holder_ended_at IS NULL`
+          )
+          .pluck()
+          .all()
+      ).toEqual(['worker']);
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true });
     }
-  } finally {
-    process.chdir(cwd);
-    vault.lock();
-    await shutdownCoreStorageClient(dataRoot);
-    rmSync(root, { recursive: true, force: true });
   }
-});
+);

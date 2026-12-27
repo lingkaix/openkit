@@ -803,18 +803,20 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
             randomUUID()
           )
         );
-        const plans = ok(
-          await core.call('vault.injection-plan-list', { workspaceId }, administrator.session)
-        ).items as readonly { readonly planId: string }[];
-        const plan = plans.find((p) =>
-          p.planId.startsWith(`plan_${secretTurn.package.snapshotId}_`)
+        const uses = ok(await core.call('vault.use-list', { workspaceId }, administrator.session))
+          .vaultUseRecords as readonly {
+          useId: string;
+          launchId: string | null;
+          vaultReferenceId: string;
+          outcome: string;
+        }[];
+        const use = uses.find(
+          (row) =>
+            row.launchId === secretTurn.lineage.launchId &&
+            row.vaultReferenceId === referenceId &&
+            row.outcome === 'succeeded'
         );
-        expect(plan).toBeDefined();
-        const receipts = ok(
-          await core.call('vault.injection-receipt-list', { workspaceId }, administrator.session)
-        ).items as readonly { readonly planId: string; readonly receiptId: string }[];
-        const receipt = receipts.find((r) => r.planId === plan!.planId);
-        expect(receipt).toBeDefined();
+        expect(use).toBeDefined();
         const replaceRequestId = randomUUID();
         ok(
           await core.call(
@@ -822,8 +824,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
             {
               workspaceId,
               bindingThreadId: secretTask.threadId,
-              planId: plan!.planId,
-              expectedReceiptId: receipt!.receiptId,
+              useId: use!.useId,
               materialVersion: 2,
               requestId: replaceRequestId,
             },

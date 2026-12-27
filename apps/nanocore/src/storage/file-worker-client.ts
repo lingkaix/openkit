@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { type Transferable, Worker } from 'node:worker_threads';
+import { Worker } from 'node:worker_threads';
 import type { AgentEnvironmentPackage, KnowledgeMount } from '@openkit/config-schema';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import type {
@@ -49,7 +49,7 @@ import type {
   ReadTranscriptResult,
 } from '../runtime/worker-transcript-reading.js';
 import type {} from '../storage-operations/workspace.js';
-import { changesVault, type VaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
+import type { VaultStep, VaultStepAnswer } from '../vault/vault-steps.js';
 import type {
   DataRootBackupPostureSummary,
   SealDataRootBackupInput,
@@ -206,11 +206,6 @@ type FileWorkerCallRequest =
       readonly dataRoot: string;
       readonly workspaceId: string;
     }
-  | {
-      readonly kind: 'remove-secrets-of-workspaces';
-      readonly dataRoot: string;
-      readonly workspaceIds: readonly string[];
-    }
   | { readonly kind: 'vault'; readonly step: VaultStep }
   | { readonly kind: 'subscription-account'; readonly step: SubscriptionAccountStep }
   | Omit<Extract<FileWorkerRequest, { kind: 'match-history-items' }>, 'id'>;
@@ -219,7 +214,6 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
   if (request.kind === 'exec-notebook-git') return request.mutating;
   if (request.kind === 'measure-derived-tree') return request.ensure;
-  if (request.kind === 'vault') return changesVault(request.step);
   if (request.kind === 'subscription-account') return changesSubscriptionAccounts(request.step);
   return (
     request.kind === 'write-atomic' ||
@@ -252,8 +246,7 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'sync-workspace-config-name' ||
     request.kind === 'remove-unused-deletion-copies' ||
     request.kind === 'seal-workspace-deletion-closure' ||
-    request.kind === 'remove-deleted-workspace' ||
-    request.kind === 'remove-secrets-of-workspaces'
+    request.kind === 'remove-deleted-workspace'
   );
 }
 
@@ -370,7 +363,6 @@ class SharedFileWorkerClient {
   async call<T>(
     request: FileWorkerCallRequest,
     signal?: AbortSignal,
-    transferList?: readonly Transferable[],
     onAbortAfterPost?: () => void
   ): Promise<T> {
     if (signal?.aborted) {
@@ -390,7 +382,7 @@ class SharedFileWorkerClient {
     slot.worker.ref();
 
     try {
-      slot.worker.postMessage({ ...request, id } as FileWorkerRequest, transferList);
+      slot.worker.postMessage({ ...request, id } as FileWorkerRequest);
     } catch (error) {
       slot.pending.delete(id);
       if (slot.pending.size === 0 && this.slot === slot) {
@@ -1331,7 +1323,6 @@ export function fileWorkerPrepareBackupDownloadStream(
   return sharedFileWorker.call<FileWorkerBackupDownloadPlan>(
     { kind: 'prepare-backup-download-stream', ...input, streamId },
     signal,
-    undefined,
     () => {
       // Post close synchronously on the same worker FIFO so abandoned preparations release their
       // slot immediately after registration before any queued follow-up prepare executes.
@@ -1466,18 +1457,6 @@ export function fileWorkerRemoveDeletedWorkspace(
   return sharedFileWorker.call({ kind: 'remove-deleted-workspace', ...victim }, signal);
 }
 
-/** Removes the stored secrets of deleted Workspaces. They stand in the Vault of the deployment. */
-export function fileWorkerRemoveSecretsOfWorkspaces(
-  dataRoot: string,
-  workspaceIds: readonly string[],
-  signal?: AbortSignal
-): Promise<void> {
-  return sharedFileWorker.call(
-    { kind: 'remove-secrets-of-workspaces', dataRoot, workspaceIds },
-    signal
-  );
-}
-
 /** Reads the private copies of a Worker's transcript. Their size bounds the time that this takes. */
 export function fileWorkerReadWorkerTranscript(
   transcript: ReadTranscriptInput
@@ -1485,17 +1464,8 @@ export function fileWorkerReadWorkerTranscript(
   return sharedFileWorker.call({ kind: 'read-worker-transcript', transcript });
 }
 
-/** Runs one step on the files of the Vault. The secrets of the step move to the worker. */
-export function fileWorkerVault(
-  step: VaultStep,
-  secrets: readonly Uint8Array<ArrayBuffer>[] = [],
-  signal?: AbortSignal
-): Promise<VaultStepAnswer> {
-  return sharedFileWorker.call(
-    { kind: 'vault', step },
-    signal,
-    secrets.map(({ buffer }) => buffer)
-  );
+export function fileWorkerVault(step: VaultStep, signal?: AbortSignal): Promise<VaultStepAnswer> {
+  return sharedFileWorker.call({ kind: 'vault', step }, signal);
 }
 
 /** Observes deployment data-root backup posture off-Main. */

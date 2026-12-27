@@ -342,7 +342,7 @@ type PairInspection =
       readonly coreReference: VaultReferenceRecord;
     }
   | {
-      /** Legacy binding with complete Vault absence and no competing account binding. */
+      /** The account names a missing Vault reference. */
       readonly kind: 'missing-material';
       /** Durable account authority. */
       readonly record: ProviderSubscriptionAccountRecord;
@@ -2212,18 +2212,10 @@ export class ProviderSubscriptionAccountManager {
         record,
       };
 
-    // Before the value moves, only the account record may know the slot. It proves
-    // which unavailable credential can be withdrawn, never which value to open.
-    const earlier = inventory.find(({ reference }) => reference.referenceId === referenceId);
-    if (
-      earlier &&
-      (earlier.providerSubscriptionAccount || !isExactCoreReference(earlier.reference, referenceId))
-    )
+    if (inventory.some(({ reference }) => reference.referenceId === referenceId))
       throw persistenceError();
     await this.assertNoCompetingBinding(pair, referenceId);
-    return earlier
-      ? { coreReference: earlier.reference, kind: 'ended', record }
-      : { coreReference: null, kind: 'missing-material', record };
+    return { coreReference: null, kind: 'missing-material', record };
   }
 
   /** Refuses recovery when any other account can claim the same reference. */

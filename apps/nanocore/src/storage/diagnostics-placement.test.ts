@@ -321,12 +321,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
     const originalJsonParse = JSON.parse;
     const jsonParseSpy = vi.spyOn(JSON, 'parse').mockImplementation((...args) => {
       const stack = new Error().stack ?? '';
-      if (
-        isMainThread &&
-        (stack.includes('vault-encrypted-file-store') ||
-          stack.includes('legacy-vault') ||
-          stack.includes('provider-subscription-account'))
-      ) {
+      if (isMainThread && stack.includes('provider-subscription-account')) {
         mainThreadStorageJsonParses += 1;
       }
       return originalJsonParse(...args);

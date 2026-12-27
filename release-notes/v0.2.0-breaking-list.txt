@@ -221,3 +221,9 @@
 # `vault.reference-rebind` creates a new item with a new ID and no grants. The original item stays unbound.
 # `vault.secret-revoke` and `vault.secret-emergency-revoke` list earlier Workspace backups that may still hold the encrypted value.
 # An update does not add, replace or restore supplied provider and Agent files. New defaults arrive only with a fresh installation.
+
+## Vault use records and encrypted values
+
+- Vault uses identify each attempt by `useId`. Core drops `vault_injection_plans` and `vault_injection_receipts`. The owner databases drop `plan_id`, `receipt_id` and the `plan` resolution path. App API use records omit `planId` and `receiptId`.
+- A holder is a Worker or connection program. Core use and display to a person have no holder. The `unknown` holder kind and the first-use backfill are removed.
+- Vault reads encrypted values from the owner database. Start with a fresh Data Root. Unlock does not convert older encrypted files.

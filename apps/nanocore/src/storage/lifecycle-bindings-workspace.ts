@@ -267,32 +267,12 @@ export function isReservedPersonalWorkspaceInTx(
 }
 
 function isWorkspaceVaultSealedInTx(tx: StorageReadTx, workspaceId: string): boolean {
-  const activePlan = tx.get<{ readonly ok: number }>(
-    `SELECT 1 AS ok
-     FROM vault_injection_plans
-     WHERE grant_scope = 'workspace' AND grant_owner_id = ? AND status = 'active'
-     LIMIT 1`,
-    workspaceId
-  );
-  if (activePlan) return false;
-  const activeReceipt = tx.get<{ readonly ok: number }>(
-    `SELECT 1 AS ok
-     FROM vault_injection_receipts
-     WHERE grant_scope = 'workspace' AND grant_owner_id = ? AND revocation_status = 'active'
-     LIMIT 1`,
-    workspaceId
-  );
-  if (activeReceipt) return false;
   const activeToken = tx.get<{ readonly ok: number }>(
     `SELECT 1 AS ok
      FROM openkit_access_tokens t
-     JOIN vault_injection_plans p
-       ON p.plan_id = json_extract(t.run_subject_json, '$.planId')
-      AND p.grant_id = json_extract(t.run_subject_json, '$.grantId')
      WHERE t.run_subject_json IS NOT NULL
        AND t.revoked_at IS NULL
-       AND p.grant_scope = 'workspace'
-       AND p.grant_owner_id = ?
+       AND json_extract(t.run_subject_json, '$.lineage.workspaceId') = ?
      LIMIT 1`,
     workspaceId
   );

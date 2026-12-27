@@ -16,7 +16,7 @@ A quarantined Login is visible in the list of Logins and in the Audit of its per
 
 - Secret material must remain inside backend-private values and must never enter logs, diagnostics, durable evidence, or public responses.
 
-- VaultGrant metadata requires immutable `issuance: target | imported-history`. Normal issuance writes `target`. `makeVaultHistoryInert` (`vault-portable.ts`) writes `imported-history` into the portable copy of a Workspace, including when the source record claims `target`; no other path writes it. Canonical readers refuse missing or unknown provenance, and duplicate issuance cannot upgrade imported history. Injection plans, Worker MCP and AEP preparation require target issuance before effects and retain each consuming owner's current-authority predicate. Reference rebind, restart and re-export do not promote a historical grant. Entity IDs use the shared Protocol allocator; their shape grants no authority.
+- VaultGrant metadata requires immutable `issuance: target | imported-history`. Normal issuance writes `target`. `makeVaultHistoryInert` (`vault-portable.ts`) writes `imported-history` into the portable copy of a Workspace, including when the source record claims `target`; no other path writes it. Canonical readers refuse missing or unknown provenance, and duplicate issuance cannot upgrade imported history. Vault claims, Worker MCP and AEP preparation require target issuance before effects and retain each consuming owner's current-authority predicate. Reference rebind, restart and re-export do not promote a historical grant. Entity IDs use the shared Protocol allocator; their shape grants no authority.
 
 ## How a Change Is Decided
 
@@ -25,27 +25,25 @@ The transaction in `vault-storage.ts` changes the reference and its encrypted va
 - `vault-material.ts` binds each value to the identity and version that the requesting owner supplies. The provider and slot of a subscription account are private parts of that identity. The record retains them after withdrawal.
 - A Workspace restore keeps the latest known items and use records and ends every grant. If the replaced Vault was unreadable, the report names the backup start and the restore to confirm with `workspace.restore-confirm`. Entering a value for an unbound reference creates a new item with its own ID and no grants.
 - A withdrawal deletes the row even while locked. A complete checkpoint started after the commit and a check for remaining live copies decide `storedValueErased`. Repeat the withdrawal if a reader still holds the log open. A backup has its own lifetime.
-- `vault-move.ts` moves older values when the key is available. Each owner gets one transaction. The next unlock repeats missing work and removes leftover files of committed values. A held database and an earlier version in its grace period wait. A missing entry, one that cannot be authenticated or one for another owner or version makes the item unbound and ends its grants. Enter the value as a new item. When the old publication state or location disagrees with the record, the item stays listed and cannot be used. Replace its value to use its grants again. In both cases Core leaves the old files for inspection.
 - An interrupted operation can lack a separate Audit event. If a provider invalidated a previous credential before a refused refresh commit, the person signs in again.
 
 ## File Map
 
 - `vault-backend.ts` defines the Vault operations. `vault-unlock-state.ts` owns the key and serializes changes and unlocks. A lock invalidates earlier handles.
-- `legacy-vault.ts`, `vault-encrypted-file-store.ts` and `vault-store-directory.ts` read and remove old entries. Workspace deletion removes remaining entries even while locked. See [Storage](../storage/README.md).
+- `vault-database.ts` verifies the deployment key and checks erasure after withdrawal.
 - `vault-references.ts` and `vault-grants.ts` own non-secret durable Vault records.
-- `vault-claim.ts` owns `claimVaultValue` (the single serialized claim step across all value-opening sites), delivery proof recording, later-epoch and restart holder closure, and first-open upgrade backfill of pre-upgrade Worker holders.
+- `vault-claim.ts` owns `claimVaultValue` (the single serialized claim step across all value-opening sites), delivery proof recording, and holder closure after an Epoch change or restart.
 - `destination.ts` owns item destination normalization, tool-server origin validation (`A-VLT-33`), and field/destination grant checks.
 - `program-place.ts` owns Worker and Core program holder places and known holder-end proof codecs.
 - `connection-secrets.ts` owns the internal `core-connection` port for channel connection programs and `vault-endings.ts` owns awaited ending wake-ups.
-- `vault-steps.ts` gives the file worker the key source and the one-way upgrade steps.
+- `vault-steps.ts` gives the file worker the key source and a check for Workspace restore copies.
 
 - `recorded-vault-change.ts` is the one place that decides how a change of the Vault ended (`succeeded`, `failed` or `unknown`) and writes its one Audit event. The steps below it only return or throw. A record that is written in the same transaction as its change stays there: the narrowing of a grant and the changes of Server MCP secrets and grants. The grant of a shared Login has its record there too, and only a failure or an unknown end is written to the Audit of the person. The creation and the rotation of a Server MCP secret use both, under one Audit id: the transaction holds the record of a change that is made, and a failure gets its record afterwards.
 
 - `ended-credential-uses.ts` is the one step for a change that takes a credential, or its earlier material, out of use: it closes the open uses before anybody gets an answer, also when nobody knows whether the change is stored. A step that fails too stays visible beside the lost answer. Every Server MCP rotation, revocation and narrowing passes it through `changeCredential` in `server-mcp-vault-operations.ts`, which always closes the shared sessions, and so does the removal of a subscription account. Ordinary Workspace withdrawals pass through `withdrawOrdinary` and emergency withdrawals pass through `withdrawEmergency`.
 
-- `credential-holders.ts` owns the single holder finder `findCredentialHolders` shared by `vault.withdrawal-preview`, ordinary withdrawal, and emergency withdrawal, classifying paths through `handsOutSecretValue` from `@openkit/app-api-schemas` and filtering visible holder Turns by viewer Thread access.
+- `credential-holders.ts` owns the single holder finder `findCredentialHolders` shared by `vault.withdrawal-preview`, ordinary withdrawal, and emergency withdrawal, using the recorded holder kind and filtering visible holder Turns by viewer Thread access.
 
-- The file worker reads the key source and the old files. It receives a key copy for one upgrade step, returns only sealed values and metadata from the move, and wipes the key and clear bytes. The storage worker receives only sealed values.
 
 - A change runs under `asFileWriter`, so it waits while a copy of the whole deployment is made. The copy holds all of a change or nothing of it, and a read does not wait for it.
 

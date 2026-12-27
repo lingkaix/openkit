@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -19,52 +19,57 @@ import { openOperator, placeVaultKey } from '../test-support/stored-credentials.
 import { installWorkspaceMoveCopy, storedBytes } from '../test-support/vault-values.js';
 import { workspaceBackupDir } from '../workspace/workspace-backup-bundle.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { oldSecret } from './test-support/legacy-vault.js';
 
-// A-VLT-7, A-VLT-13, A-VLT-15 and A-VLT-16. Start with committed and disputed legacy entries.
+// A-VLT-7, A-VLT-13, A-VLT-15 and A-VLT-16. Start with current owner records and one missing value.
 let core: Core;
 let team: Awaited<ReturnType<typeof seedTeam>>;
-const secrets = { interrupted: '', disputed: '', other: '', withdrawn: '' };
+const secrets = { activeItem: '', missing: '', other: '', withdrawn: '' };
 
 beforeAll(async () => {
   team = await seedTeam();
   const { dataRoot, workspaceId } = team;
-  const key = await readFile(await placeVaultKey(dataRoot));
+  await placeVaultKey(dataRoot);
+  const setup = await startCore({ dataRoot, mode: 'server', identified: true });
+  try {
+    for (const name of ['activeItem', 'missing', 'other', 'withdrawn'] as const) {
+      const created = ok(
+        await setup.call(
+          'vault.secret-create',
+          { workspaceId, secretKind: 'github-token', material: randomUUID(), workersMayHold: true },
+          team.administrator.session
+        )
+      );
+      secrets[name] = created.referenceId as string;
+    }
+    ok(
+      await setup.call(
+        'vault.secret-revoke',
+        { workspaceId, referenceId: secrets.withdrawn },
+        team.administrator.session
+      )
+    );
+  } finally {
+    await setup.stop();
+  }
   const db = new Database(
     workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1),
     { fileMustExist: true }
   );
   try {
-    secrets.withdrawn = oldSecret(
-      db,
-      dataRoot,
-      key,
-      { ownerScope: 'workspace', workspaceId },
-      { withdrawn: true }
-    ).input.referenceId;
-    for (const name of ['interrupted', 'disputed', 'other'] as const) {
-      const second =
-        name === 'interrupted' ? 'prepared' : name === 'disputed' ? 'ahead' : undefined;
-      secrets[name] = oldSecret(
-        db,
-        dataRoot,
-        key,
-        { ownerScope: 'workspace', workspaceId },
-        second ? { second } : {}
-      ).input.referenceId;
-    }
+    expect(
+      db.prepare('DELETE FROM vault_material WHERE reference_id = ?').run(secrets.missing).changes
+    ).toBe(1);
   } finally {
     db.close();
-    key.fill(0);
   }
   core = await startCore({ dataRoot: await copyRoot(dataRoot), mode: 'server', identified: true });
 }, 120_000);
 
 afterAll(disposeCores);
 
-it('an interrupted replacement changes nothing, and files ahead of Core close only their own secret', async () => {
+it('missing material blocks only its own item until a new value is stored', async () => {
   const { workspaceId, administrator, owner } = team;
-  const { interrupted, disputed, other } = secrets;
+  const { activeItem, missing, other } = secrets;
   const call = (operation: string, input: object) =>
     core.call(operation, { workspaceId, ...input }, administrator.session);
   const grant = (referenceId: string) =>
@@ -83,7 +88,6 @@ it('an interrupted replacement changes nothing, and files ahead of Core close on
     return core.call('vault.grant-request', input, owner.session, requestId);
   };
 
-  // Core never stored version 2, so it discards what was prepared, and the first value works.
   const items = async () =>
     ok(await call('vault.reference-list', {})).items as {
       referenceId: string;
@@ -91,26 +95,25 @@ it('an interrupted replacement changes nothing, and files ahead of Core close on
       status: string;
     }[];
   const item = async (id: string) => (await items()).find((r) => r.referenceId === id);
-  expect(await item(interrupted)).toMatchObject({ status: 'active', currentVersion: 1 });
-  ok(await grant(interrupted));
-  ok(await ask(interrupted));
-  ok(await call('vault.secret-rotate', { referenceId: interrupted, material: 'second value' }));
-  expect(await item(interrupted)).toMatchObject({ status: 'active', currentVersion: 2 });
-  ok(await grant(interrupted));
+  expect(await item(activeItem)).toMatchObject({ status: 'active', currentVersion: 1 });
+  ok(await grant(activeItem));
+  ok(await ask(activeItem));
+  ok(await call('vault.secret-rotate', { referenceId: activeItem, material: 'second value' }));
+  expect(await item(activeItem)).toMatchObject({ status: 'active', currentVersion: 2 });
+  ok(await grant(activeItem));
 
-  // Nothing proves which value was meant here, so Core uses neither and keeps both files.
-  expect((await grant(disputed)).status).toBe(409);
-  expect((await ask(disputed)).status).toBe(409);
-  expect(await item(disputed)).toMatchObject({ status: 'active' });
-  ok(await call('vault.secret-rotate', { referenceId: disputed, material: 'replacement' }));
-  ok(await grant(disputed));
+  expect((await grant(missing)).status).toBe(409);
+  expect((await ask(missing)).status).toBe(409);
+  expect(await item(missing)).toMatchObject({ status: 'active' });
+  ok(await call('vault.secret-rotate', { referenceId: missing, material: 'replacement' }));
+  ok(await grant(missing));
   ok(await grant(other));
   ok(await ask(other));
 
-  expect(ok(await call('vault.secret-revoke', { referenceId: disputed }))).toMatchObject({
+  expect(ok(await call('vault.secret-revoke', { referenceId: missing }))).toMatchObject({
     storedValueErased: true,
   });
-  expect((await grant(disputed)).status).toBeGreaterThanOrEqual(400);
+  expect((await grant(missing)).status).toBeGreaterThanOrEqual(400);
   ok(await grant(other));
 });
 
@@ -124,7 +127,7 @@ it('keeps both earlier and recorded withdrawals and the live item through backup
   });
   const call = (operation: string, input: object = {}) =>
     copy.call(operation, { workspaceId, ...input }, administrator.session);
-  const withdrawn = secrets.interrupted;
+  const withdrawn = secrets.activeItem;
   const live = secrets.other;
   ok(await call('vault.secret-revoke', { referenceId: withdrawn }));
   const backupId = allocateEntityId('wsbak');
@@ -207,7 +210,7 @@ it('lists, removes and replaces unavailable subscription credentials independent
   const dataRoot = join(await fixtureRoot(), 'data');
   await mkdir(join(dataRoot, 'config'), { recursive: true, mode: 0o700 });
   await writeFile(join(dataRoot, 'config', 'server.jsonc'), JSON.stringify({ schemaVersion: 1 }));
-  const key = await readFile(await placeVaultKey(dataRoot));
+  await placeVaultKey(dataRoot);
   let local = await startCore({ dataRoot });
   const provider = { subscriptionProviderId: 'xai' } as const;
   const pair = (accountSlotId: string) => ({ ...provider, accountSlotId });
@@ -224,36 +227,34 @@ it('lists, removes and replaces unavailable subscription credentials independent
       },
     });
   for (const id of ['bad', 'good', 'waiting']) await call('account-create', pair(id));
-  await signIn('good');
+  for (const id of ['bad', 'good', 'waiting']) await signIn(id);
   await local.stop();
   const db = new Database(coreDbPath(dataRoot), { fileMustExist: true });
-  const seed = async (id: string) => {
-    const item = oldSecret(
-      db,
-      dataRoot,
-      key,
-      { ownerScope: 'server', providerSubscriptionAccount: pair(id) },
-      // One committed entry never published its state, so only the account can identify its slot.
-      id === 'waiting' ? { second: 'ahead' } : { prepared: true }
-    );
-    const path = join(
-      dataRoot,
-      'server/files/provider-subscriptions/xai/accounts',
-      id,
-      'account.json'
-    );
-    const record = JSON.parse(await readFile(path, 'utf8'));
-    await writeFile(
-      path,
-      JSON.stringify({ ...record, status: 'logged_in', vaultReferenceId: item.input.referenceId })
-    );
-    return item;
-  };
-  const [bad, waiting] = await Promise.all([seed('bad'), seed('waiting')]).finally(() => {
+  const select = `SELECT reference_id FROM vault_references WHERE subscription_account_slot_id = ?`;
+  try {
+    // Leave the bytes in place so each account removal must erase its own value.
+    for (const id of ['bad', 'waiting']) {
+      expect(
+        db
+          .prepare(
+            `UPDATE vault_references SET status = 'unbound' WHERE subscription_account_slot_id = ?`
+          )
+          .run(id).changes
+      ).toBe(1);
+    }
+  } finally {
     db.close();
-    key.fill(0);
-  });
-  await writeFile(bad.file, '{');
+  }
+  const retained = (id: string) => {
+    const inspect = new Database(coreDbPath(dataRoot), { readonly: true });
+    try {
+      return inspect
+        .prepare(`SELECT 1 FROM vault_material WHERE reference_id = (${select})`)
+        .get(id);
+    } finally {
+      inspect.close();
+    }
+  };
   local = await startCore({ dataRoot });
   const accounts = async () => (await call('account-list', provider)).accounts;
   expect(await accounts()).toMatchObject([
@@ -262,10 +263,12 @@ it('lists, removes and replaces unavailable subscription credentials independent
     { accountSlotId: 'waiting', status: 'unavailable' },
   ]);
   expect((await call('account-status', pair('waiting'))).status).toBe('unavailable');
+  expect(retained('bad')).toBeDefined();
   await call('account-delete', pair('bad'));
-  expect(existsSync(bad.dir)).toBe(false);
+  expect(retained('bad')).toBeUndefined();
+  expect(retained('waiting')).toBeDefined();
   expect((await call('account-logout', pair('waiting'))).status).toBe('logged_out');
-  expect(existsSync(waiting.dir)).toBe(false);
+  expect(retained('waiting')).toBeUndefined();
   await signIn('waiting');
   expect(await accounts()).toMatchObject([
     { accountSlotId: 'good', status: 'logged_in' },

@@ -249,7 +249,6 @@ async function createKeyHandoverHarness(baseUrl: string, routes = [leaf('primary
   const { dataRoot, workspaceId } = fixture;
   const vault = createVaultUnlockState({
     dataRoot,
-    now: () => new Date().toISOString(),
   });
   await vault.unlock({ masterKey: Buffer.alloc(32, 17) });
   cleanups.push(async () => {

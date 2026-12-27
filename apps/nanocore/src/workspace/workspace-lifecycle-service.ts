@@ -16,7 +16,6 @@ import { type CoreStorageClient, getCoreStorageClient } from '../storage/core-wr
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import {
   fileWorkerRemoveDeletedWorkspace,
-  fileWorkerRemoveSecretsOfWorkspaces,
   fileWorkerRemoveUnusedDeletionCopies,
   fileWorkerSealWorkspaceDeletionClosure,
 } from '../storage/file-worker-client.js';
@@ -722,7 +721,7 @@ export async function deleteWorkspaceOffMain(
 }
 
 /**
- * Removes the stored secrets of deleted Workspaces and what is left at their places. One that
+ * Removes the remaining files and databases of deleted Workspaces. One that
  * cannot be removed keeps no other. Core tries again while it runs and whenever it starts, until it has
  * recorded that nothing is left.
  *
@@ -752,11 +751,6 @@ async function cleanUpDeletedWorkspaces(
       for (const workspaceId of affected) if (!left.has(workspaceId)) left.set(workspaceId, end);
     }
   };
-  await attempt(
-    'stored secrets',
-    fileWorkerRemoveSecretsOfWorkspaces(dataRoot, workspaceIds, shutdown),
-    workspaceIds
-  );
   const core = coreTarget(dataRoot);
   const { goneWorkspacesRead, goneWorkspaceRecord } = workspaceStorageOperations.ops;
   const remove = async (victim: DeletedWorkspace, isGone: boolean) => {

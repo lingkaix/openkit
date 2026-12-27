@@ -5,7 +5,7 @@ import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-cor
 export type VaultUseOwnerScope = 'server' | 'workspace' | 'user';
 
 /** Durable vault use resolution paths. */
-export type VaultUseResolvingPath = 'grant' | 'plan' | 'admin' | 'provider' | 'person';
+export type VaultUseResolvingPath = 'grant' | 'admin' | 'provider' | 'person';
 
 /** Durable vault use outcomes. */
 export type VaultUseOutcome = 'succeeded' | 'failed' | 'denied';
@@ -30,10 +30,6 @@ export const vaultUseRecords = sqliteTable(
     resolvingPath: text('resolving_path').$type<VaultUseResolvingPath>().notNull(),
     /** Vault grant id when grant-based. */
     grantId: text('grant_id'),
-    /** Injection plan id when plan-based. */
-    planId: text('plan_id'),
-    /** Injection receipt id when receipt-linked. */
-    receiptId: text('receipt_id'),
     /** launch ID when available. */
     launchId: text('launch_id'),
     /** Capability call id when available. */
@@ -54,7 +50,7 @@ export const vaultUseRecords = sqliteTable(
     injectionPath: text('injection_path'),
     target: text('target'),
     connectionId: text('connection_id'),
-    holderKind: text('holder_kind', { enum: ['worker', 'program', 'unknown'] }),
+    holderKind: text('holder_kind', { enum: ['worker', 'program'] }),
     holderId: text('holder_id'),
     holderPlaceJson: text('holder_place_json'),
     deliveredAt: text('delivered_at'),
@@ -64,6 +60,15 @@ export const vaultUseRecords = sqliteTable(
     holderEndProof: text('holder_end_proof'),
   },
   (table) => [
+    check(
+      'use_records_resolving_path',
+      sql`${table.resolvingPath} IN ('grant', 'admin', 'provider', 'person')`
+    ),
+    check('use_records_holder_kind', sql`${table.holderKind} IN ('worker', 'program')`),
+    check(
+      'use_records_stop_request',
+      sql`${table.stopRequestedAt} IS NULL OR length(${table.stopRequestedAt}) > 0`
+    ),
     check(
       'use_records_holderPlace_json',
       sql`${table.holderPlaceJson} IS NULL OR json_valid(${table.holderPlaceJson})`
@@ -78,7 +83,6 @@ export const vaultUseRecords = sqliteTable(
       table.materialVersion,
       table.outcome
     ),
-    index('vault_use_records_resolution_idx').on(table.grantId, table.planId, table.receiptId),
     index('vault_use_records_actor_idx').on(table.launchId, table.capabilityCallId),
     index('vault_use_records_open_stop_wish_idx')
       .on(table.launchId)

@@ -22,8 +22,8 @@ import {
 
 /*
  * End-to-end HTTP contracts for multi-field Vault items, size/item limits, exact tool-server
- * destinations, HTTP redirect refusal, and clean Workspace export without retired plan/receipt
- * files or Host places. Anchors: A-VLT-9, A-VLT-10, A-VLT-32, A-VLT-33, A-EVD-12.
+ * destinations, HTTP redirect refusal, and clean Workspace export without values,
+ * stop wishes or Host places. Anchors: A-VLT-9, A-VLT-10, A-VLT-32, A-VLT-33, A-EVD-12.
  */
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -283,8 +283,8 @@ describe('exact tool-server destination enforcement and redirect refusal (A-VLT-
   });
 });
 
-describe('Workspace export excludes retired injection files and Host places (A-VLT-9, A-EVD-12)', () => {
-  it('writes vault_use_records without retired plan/receipt files, holder places, or stop wishes', async () => {
+describe('Workspace export excludes values and Host places (A-VLT-9, A-EVD-12)', () => {
+  it('writes vault_use_records without values, holder places or stop wishes', async () => {
     const { workspaceId, administrator } = team;
     const originA = new URL(upstreamA.url).origin;
     const wsTool = await registerTool(
@@ -314,8 +314,6 @@ describe('Workspace export excludes retired injection files and Host places (A-V
     const exported = ok(
       await core.call('workspace.export', { workspaceId }, administrator.session)
     ) as { exportId: string; checkedFiles: string[] };
-    expect(exported.checkedFiles).not.toContain('records/vault-injection-plans.jsonl');
-    expect(exported.checkedFiles).not.toContain('records/vault-injection-receipts.jsonl');
     expect(exported.checkedFiles).toContain('records/tables/vault_use_records.jsonl');
 
     const tree = await walkLiveTree(core.dataRoot);

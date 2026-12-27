@@ -497,7 +497,7 @@ export function wireStorageWorker(
   const accessOf = (
     entry: PreparedStorageWriteRequest['entry'] | PreparedStorageReadRequest['entry']
   ): Access => {
-    if (entry.kind === 'read' || entry.whileArchived) return 'read';
+    if (entry.kind === 'read') return 'read';
     return entry.whileArchiving ? 'drain' : 'write';
   };
 

@@ -30,7 +30,6 @@ export async function inspectVaultKeyFilePostureOffMain(input: {
       dataRoot: input.dataRoot,
       keyFilePath: input.keyFilePath,
     },
-    [],
     input.signal
   );
   if (!answer.keyFileMode) {

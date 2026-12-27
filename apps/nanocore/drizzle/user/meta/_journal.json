@@ -50,6 +50,13 @@
       "when": 1798400000000,
       "tag": "0006_vault_use_open_stop_wish_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1798400001000,
+      "tag": "0007_drop_old_vault_forms",
+      "breakpoints": true
     }
   ]
 }

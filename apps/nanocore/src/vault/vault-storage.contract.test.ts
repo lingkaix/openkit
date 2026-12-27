@@ -22,11 +22,9 @@ import { VaultGrantNarrowingError } from './vault-grants.js';
 import { createVaultOperationImplementations } from './vault-operation-implementations.js';
 import {
   createVaultGrantOffMain,
-  createVaultInjectionPlanOffMain,
   createVaultReferenceOffMain,
   createVaultUseRecordOffMain,
   getVaultGrantOffMain,
-  getVaultInjectionPlanOffMain,
   getVaultUseRecordOffMain,
   listVaultGrantsOffMain,
   narrowVaultGrantOffMain,
@@ -83,12 +81,11 @@ async function setupVaultFixture(): Promise<{
 }
 
 describe('Vault Tier 1 storage contracts', () => {
-  it('enforces strictly monotonic grant narrowing with atomic audit and cascades prior plans', async () => {
+  it('enforces strictly monotonic grant narrowing with atomic audit', async () => {
     const { dataRoot, workspaceId, ownerUserId } = await setupVaultFixture();
     const referenceId = allocateEntityId('vault');
     const wideGrantId = allocateEntityId('grant');
     const narrowGrantId = allocateEntityId('grant');
-    const planId = `plan_${randomUUID()}`;
 
     await createVaultReferenceOffMain(dataRoot, {
       sealed: fixtureMaterial(
@@ -111,16 +108,6 @@ describe('Vault Tier 1 storage contracts', () => {
       allowedInjectionPaths: ['gateway-only'],
       lifetime: 'workspace',
     });
-    await createVaultInjectionPlanOffMain(dataRoot, {
-      planId,
-      grantId: wideGrantId,
-      injectionVisibility: 'gateway-only',
-      expirationBehavior: 'fail-closed',
-      revocationBehavior: 'immediate-revoke',
-      redactionRule: 'no-secret-material',
-      backendCapabilityRequirement: 'gateway',
-    });
-
     // No-op narrowing refuses with 400 and leaves original grant active.
     await expect(
       narrowVaultGrantOffMain(dataRoot, {
@@ -136,7 +123,7 @@ describe('Vault Tier 1 storage contracts', () => {
         ?.status
     ).toBe('active');
 
-    // Strictly narrower replacement revokes predecessor, writes linked audit, and cascades prior plan.
+    // Strictly narrower replacement revokes predecessor and writes linked audit.
     const narrowAudit = prepareAuditEvent({
       workspaceId,
       actor: { kind: 'user', id: ownerUserId },
@@ -156,7 +143,6 @@ describe('Vault Tier 1 storage contracts', () => {
     expect(narrowed.revokedGrant.status).toBe('revoked');
     expect(narrowed.grant.grantId).toBe(narrowGrantId);
     expect(narrowed.grant.targetCapabilityId).toBe('mcp.list-tools');
-    expect((await getVaultInjectionPlanOffMain(dataRoot, planId))?.status).toBe('revoked');
 
     const wsAudits = await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER);
     expect(

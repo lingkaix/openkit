@@ -167,6 +167,24 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
         })
       ).rejects.toMatchObject({ refusalCode: 'connection-mismatch' });
 
+      for (const holder of [{}, { holderKind: 'worker' }] as const) {
+        await expect(
+          claimVaultValue({
+            dataRoot: fixture.dataRoot,
+            backend: unlock.backend(),
+            owner,
+            referenceId: stored.referenceId,
+            resolvingPath: 'grant',
+            grantId: tokenGrantId,
+            field: 'botToken',
+            injectionPath: 'core-connection',
+            connectionId,
+            ...holder,
+            destination: 'https://discord.com',
+          })
+        ).rejects.toMatchObject({ refusalCode: 'holder-mismatch' });
+      }
+
       // Matching registered session succeeds for both fields (origin and host:port), and refuses wrong destination.
       const sessionId = `sess_${owner.ownerScope}_1`;
       port.registerSession({ sessionId, connectionId, owner });

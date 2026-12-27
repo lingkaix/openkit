@@ -1344,7 +1344,7 @@ test('cleans a SIGTERM-ignoring same-group descendant after its leader exits bef
       stdout: () => {},
     });
   `;
-  const runner = spawn(process.execPath, ['--input-type=module', '-e', childSource], {
+  const runner = spawn(process.execPath, ['-e', childSource], {
     env: {
       ...process.env,
       ...enabledRunnerEnv(source.path, join(testRoot, 'evidence')),

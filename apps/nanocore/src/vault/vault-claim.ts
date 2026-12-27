@@ -3,14 +3,7 @@ import type { OperationOutput } from '@openkit/app-api-schemas';
 import { type ActorRef, type AuditEvent, allocateEntityId } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { prepareAuditEvent } from '../audit-events.js';
-import { readNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
-import { listOpenExecutionSandboxesOffMain } from '../runtime/execution-turn-storage-ops.js';
-import type {
-  ProgramHolderPlace,
-  VaultHolderEndProof,
-  VaultHolderPlace,
-  WorkerHolderPlace,
-} from './program-place.js';
+import type { ProgramHolderPlace, VaultHolderEndProof, VaultHolderPlace } from './program-place.js';
 import {
   type VaultBackend,
   VaultBackendError,
@@ -25,7 +18,6 @@ import {
   vaultReferenceFieldsOf,
 } from './vault-native-codecs.js';
 import {
-  backfillLegacyWorkerHoldersOffMain,
   claimVaultMaterialOffMain,
   type EndedStopWishUseSummary,
   listVaultHomesOffMain,
@@ -33,6 +25,7 @@ import {
   markVaultHolderEndedOffMain,
   markVaultUseDecryptionFailedOffMain,
   markVaultUseDeliveredOffMain,
+  ownerDbKey,
   type VaultClaimRefusalCode,
   type VaultOwnerScopeTarget,
 } from './vault-storage.js';
@@ -133,88 +126,6 @@ export interface ClaimVaultValueResult {
   readonly valueExpiresAt: string | null;
 }
 
-const backfilledOwners = new Map<string, Set<string>>();
-
-function ownerCacheKey(owner: VaultOwnerScopeTarget): string {
-  if (owner.ownerScope === 'workspace' && owner.workspaceId) {
-    return `workspace:${owner.workspaceId}`;
-  }
-  if (owner.ownerScope === 'user' && owner.userId) {
-    return `user:${owner.userId}`;
-  }
-  return 'core';
-}
-
-/** Clears the per-process backfill memo (used in tests simulating Core restarts). */
-export function resetLegacyHolderBackfillCacheForTest(dataRoot?: string): void {
-  if (dataRoot === undefined) {
-    backfilledOwners.clear();
-  } else {
-    backfilledOwners.delete(dataRoot);
-  }
-}
-
-/**
- * Ensures pre-upgrade non-tool Worker uses in `owner` have `holder_kind = 'unknown'` and their
- * Worker Sandbox place (`hostId`, `receiptStoreId`, `physicalEpoch`, `sandboxIncarnationId`)
- * populated on first database open before the first claim.
- */
-export async function ensureLegacyWorkerHoldersBackfilledOffMain(
-  dataRoot: string,
-  owner: VaultOwnerScopeTarget
-): Promise<{ readonly markedUnknown: number; readonly placesFilled: number }> {
-  let set = backfilledOwners.get(dataRoot);
-  if (!set) {
-    set = new Set();
-    backfilledOwners.set(dataRoot, set);
-  }
-  const key = ownerCacheKey(owner);
-  if (set.has(key)) return { markedUnknown: 0, placesFilled: 0 };
-
-  const placements: Array<{
-    readonly launchId: string;
-    readonly holderId: string | null;
-    readonly place: WorkerHolderPlace;
-  }> = [];
-  try {
-    const sandboxes = await listOpenExecutionSandboxesOffMain(dataRoot);
-    const seen = new Set<string>();
-    const receiptStoreByTarget = new Map<string, string | null>();
-    for (const sandbox of sandboxes) {
-      if (!sandbox.originPhysicalEpoch) continue;
-      let receiptStoreId = receiptStoreByTarget.get(sandbox.runtimeTargetId);
-      if (receiptStoreId === undefined) {
-        const target = await readNanoHostRuntimeTargetOffMain(dataRoot, sandbox.runtimeTargetId);
-        receiptStoreId = target?.receiptStoreId ?? null;
-        receiptStoreByTarget.set(sandbox.runtimeTargetId, receiptStoreId);
-      }
-      if (!receiptStoreId) continue;
-      const place: WorkerHolderPlace = {
-        kind: 'worker',
-        hostId: sandbox.runtimeTargetId,
-        receiptStoreId,
-        physicalEpoch: sandbox.originPhysicalEpoch,
-        sandboxIncarnationId: sandbox.sandboxRuntimeId,
-      };
-      for (const member of sandbox.members) {
-        if (seen.has(member.launchId)) continue;
-        seen.add(member.launchId);
-        placements.push({ launchId: member.launchId, holderId: member.attemptId, place });
-      }
-      for (const launchId of sandbox.historicalLaunchIds) {
-        if (seen.has(launchId)) continue;
-        seen.add(launchId);
-        placements.push({ launchId, holderId: launchId, place });
-      }
-    }
-  } catch (error) {
-    logRedactedErrorCause('vault.legacy_holder_sandbox_lookup_failed', error, { owner: key });
-  }
-  const result = await backfillLegacyWorkerHoldersOffMain(dataRoot, owner, placements);
-  set.add(key);
-  return result;
-}
-
 /**
  * Claims one declared Vault field in a single serialized storage step and decrypts it in memory.
  *
@@ -241,8 +152,6 @@ function claim(input: ClaimVaultValueInput): Promise<ClaimVaultValueResult>;
 async function claim(
   input: ClaimVaultValueInput | PersonClaim
 ): Promise<ClaimVaultValueResult | OperationOutput<'vault.secret-reveal'>> {
-  await ensureLegacyWorkerHoldersBackfilledOffMain(input.dataRoot, input.owner);
-
   if (input.resolvingPath === 'person') await input.recheck();
   const explicitNow = input.now ? input.now() : undefined;
   const useId = (input.createUseId ?? (() => allocateEntityId('vu')))();
@@ -459,7 +368,7 @@ export async function closeWorkerHoldersByLaterEpochOffMain(
       endedStopWishUses.push(...res.endedStopWishUses);
     } catch (error) {
       logRedactedErrorCause('vault.later_epoch_close_failed', error, {
-        owner: ownerCacheKey(owner),
+        owner: ownerDbKey(owner),
       });
     }
   }
@@ -502,7 +411,7 @@ export async function closeProgramHoldersByPlaceOffMain(
       endedStopWishUses.push(...res.endedStopWishUses);
     } catch (error) {
       logRedactedErrorCause('vault.program_place_close_failed', error, {
-        owner: ownerCacheKey(owner),
+        owner: ownerDbKey(owner),
       });
     }
   }

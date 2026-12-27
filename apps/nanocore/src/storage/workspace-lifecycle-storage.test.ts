@@ -1523,32 +1523,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       workspaceId: sealTarget.id,
     });
     const sealRev = sealReg.kind === 'registry' ? sealReg.record!.registryRevision : 0;
-
-    // Seed active Vault plan + active receipt for sealTarget and verify W8 seals both atomically.
     const nowIso = new Date().toISOString();
-    const coreSeed = openCoreDb(dataRoot);
-    try {
-      coreSeed.sqlite
-        .prepare(
-          `INSERT INTO vault_injection_plans (
-             plan_id, grant_id, grant_scope, grant_owner_id, grant_generation,
-             material_version, capability_id, injection_visibility,
-             expiration_behavior, revocation_behavior, redaction_rule,
-             backend_capability_requirement, status, created_at
-           ) VALUES (?, ?, 'workspace', ?, 1, 1, 'mcp.call', 'gateway-only', 'reject', 'revoke', 'redact', 'mcp-gateway:http', 'active', ?)`
-        )
-        .run('vip_1', 'vg_1', sealTarget.id, nowIso);
-      coreSeed.sqlite
-        .prepare(
-          `INSERT INTO vault_injection_receipts (
-             receipt_id, plan_id, grant_id, grant_scope, grant_owner_id, grant_generation,
-             backend_summary, injected_at, revocation_status
-           ) VALUES (?, ?, ?, 'workspace', ?, 1, 'gateway', ?, 'active')`
-        )
-        .run('vir_1', 'vip_1', 'vg_1', sealTarget.id, nowIso);
-    } finally {
-      coreSeed.sqlite.close();
-    }
 
     const delReqId = randomUUID();
     const deleted = await deleteWorkspaceOffMain(dataRoot, {
@@ -1571,12 +1546,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         lifecycle_state: string;
         active_db_generation: number | null;
       };
-      const plan = coreAfterDelete.sqlite
-        .prepare('SELECT status FROM vault_injection_plans WHERE plan_id = ?')
-        .get('vip_1') as { status: string };
-      const receipt = coreAfterDelete.sqlite
-        .prepare('SELECT revocation_status FROM vault_injection_receipts WHERE receipt_id = ?')
-        .get('vir_1') as { revocation_status: string };
       const deleteAudit = coreAfterDelete.sqlite
         .prepare(
           `SELECT COUNT(*) AS count FROM audit_events WHERE workspace_id = ? AND action = 'workspace.delete' AND request_id = ?`
@@ -1587,8 +1556,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         lifecycle_state: 'deleted',
         active_db_generation: null,
       });
-      expect(plan.status).toBe('revoked');
-      expect(receipt.revocation_status).toBe('stale-session');
       expect(deleteAudit.count).toBe(1);
     } finally {
       coreAfterDelete.sqlite.close();

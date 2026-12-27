@@ -219,7 +219,7 @@ const INCOMPLETE_HOLDERS: CredentialHolders = { turns: [], hiddenCount: 0, compl
 /**
  * Ordinary withdrawal cleanup: closes shared Gateway sessions of the credential without stopping any
  * Worker, and returns the uniform holder list of Workers that already have or may have the value
- * (A-VLT-13). Unreadable Workspace or plan records mark `complete: false` rather than failing the
+ * (A-VLT-13). Unreadable Workspace or use records mark `complete: false` rather than failing the
  * withdrawal.
  */
 export async function closeRevokedCredentialBindings(
@@ -2293,14 +2293,6 @@ export function createVaultOperationImplementations(dependencies: {
         }
 
         const reference = await findVaultReferenceOffMain(coreDb.dataRoot, referenceId);
-        // A profile can name an existing ID. An earlier entry without its record stays for inspection.
-        if (!reference && backend.hasUnclaimedEntry(referenceId))
-          return providerApiKeyError(
-            c,
-            'Provider API-key storage requires recovery.',
-            'provider_api_key_recovery_required',
-            409
-          );
         if (!reference) {
           await backend.store(
             { material: input.apiKey, metadata: { ownerScope: 'server' }, referenceId },
@@ -3256,8 +3248,6 @@ function projectUseRecord(record: import('./vault-native-codecs.js').VaultUseRec
     materialVersion: record.materialVersion,
     resolvingPath: record.resolvingPath,
     grantId: record.grantId,
-    planId: record.planId,
-    receiptId: record.receiptId,
     launchId: record.launchId,
     capabilityCallId: record.capabilityCallId,
     outcome: record.outcome,

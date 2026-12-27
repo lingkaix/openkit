@@ -80,7 +80,6 @@ function openStopWishRows(
 ): readonly {
   readonly use_id: string;
   readonly vault_reference_id: string;
-  readonly plan_id: string | null;
   readonly launch_id: string | null;
   readonly stop_requested_at: string;
 }[] {
@@ -88,13 +87,12 @@ function openStopWishRows(
   try {
     return wsDb
       .prepare(
-        `SELECT use_id, vault_reference_id, plan_id, launch_id, stop_requested_at
+        `SELECT use_id, vault_reference_id, launch_id, stop_requested_at
          FROM vault_use_records WHERE stop_requested_at IS NOT NULL AND holder_ended_at IS NULL`
       )
       .all() as {
       readonly use_id: string;
       readonly vault_reference_id: string;
-      readonly plan_id: string | null;
       readonly launch_id: string | null;
       readonly stop_requested_at: string;
     }[];
@@ -105,9 +103,9 @@ function openStopWishRows(
 
 describe('durable emergency withdrawal stop wishes', () => {
   // Acceptance #12 (binding-revoke crash recovery, plain and with a file replacement in between):
-  // Core stops after stop_requested_at is written in Workspace DB and before Core closes plan/receipt.
+  // Core stops after stop_requested_at is written in Workspace DB and before Core settles the stop wish.
   it.each(['plain', 'with-replacement'] as const)(
-    'stops the Worker and closes plan and all active receipts after crash between binding-revoke wish and plan close (%s)',
+    'stops the Worker and settles the open stop wishes after crash between binding-revoke wish and settlement (%s)',
     async (variant) => {
       const secretVal = `binding-crash-${variant}-${randomUUID()}`;
       const secret = await storeSecret(seed, secretVal, 'runtime-file');
@@ -531,8 +529,8 @@ describe('durable emergency withdrawal stop wishes', () => {
     await expect.poll(() => openStopWishRows(core.dataRoot, workspaceId).length, PATIENCE).toBe(0);
   }, 180_000);
 
-  // Binding plan recovery retry and partial-index query plan proof.
-  it('keeps stop_requested_at open when binding plan recovery fails once, retries on next pass, and uses the partial index', async () => {
+  // Binding recovery retry and partial-index query plan proof.
+  it('keeps stop_requested_at open when binding recovery fails once, retries on next pass, and uses the partial index', async () => {
     const secretVal = `binding-retry-${randomUUID()}`;
     const secret = await storeSecret(seed, secretVal, 'runtime-file');
     const { core, host } = await openWorkersWithSecret(seed, secret);
@@ -1132,9 +1130,8 @@ describe('durable emergency withdrawal stop wishes', () => {
   }, 180_000);
 
   // RDQ #7: in vault.binding-revoke, once Workspace DB commits stop_requested_at, a failure of the
-  // subsequent Core plan/receipt write must still stop the Worker and retry closing the plan and
-  // active receipts in the same Core process without restart or a second request.
-  it('stops the Worker and retries closing plan and receipts in the same Core when binding-revoke fails after marking the wish', async () => {
+  // subsequent Core write must still stop the Worker and retry settling the stop wishes in the same Core process without restart or a second request.
+  it('stops the Worker and retries settling the stop wishes in the same Core when binding-revoke fails after marking the wish', async () => {
     const secretVal = `binding-second-write-fail-${randomUUID()}`;
     const secret = await storeSecret(seed, secretVal, 'runtime-file');
     const { core, host } = await openWorkersWithSecret(seed, secret);

@@ -47,6 +47,7 @@ import type { WorkerHolderPlace } from '../vault/program-place.js';
 import { VaultChangeUnknownError } from '../vault/vault-backend.js';
 import { claimVaultValue, recordVaultUseDeliveredOffMain } from '../vault/vault-claim.js';
 import {
+  deliversValueToWorker,
   getGrantedReferenceOffMain,
   getVaultGrantOffMain,
   grantedItemOwner,
@@ -525,10 +526,10 @@ export async function openWorkerSecrets(
         : declaration.visibility === 'runtime-env'
           ? declaration.targetEnvVarName
           : (options?.helperHost ?? options?.helperProtocol ?? declaration.id);
-    const handsValueToWorker =
-      declaration.visibility === 'runtime-file' ||
-      declaration.visibility === 'runtime-env' ||
-      (declaration.visibility === 'runtime-token' && options?.helperProtocol !== 'ssh-agent');
+    const handsValueToWorker = deliversValueToWorker(
+      declaration.visibility,
+      options?.helperProtocol
+    );
     const claimed = await claimVaultValue({
       dataRoot,
       backend: vault.backend(),
