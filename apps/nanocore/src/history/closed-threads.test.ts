@@ -5,7 +5,11 @@ import { listArtifacts } from '../files/artifacts.js';
 import { knowledgeWorkOperations } from '../knowledge/knowledge-work-operations.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { type ClosedThreads, CORE_CALLER } from '../storage/storage-caller.js';
+import {
+  type ClosedThreads,
+  CORE_CALLER,
+  EMPTY_CLOSED_THREADS,
+} from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   createWorkspaceFixture,
@@ -30,7 +34,7 @@ beforeEach(async () => {
 afterEach(() => fixture.close());
 
 const core = () => workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
-const as = (isDeploymentAdministrator: boolean, closed?: ClosedThreads) =>
+const as = (isDeploymentAdministrator: boolean, closed: ClosedThreads = EMPTY_CLOSED_THREADS) =>
   workspaceHistory(fixture.dataRoot, fixture.workspaceId, {
     kind: 'user',
     userId: USER,

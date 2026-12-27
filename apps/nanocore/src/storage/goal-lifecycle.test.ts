@@ -7,11 +7,17 @@ import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { type GoalFact, goalState, readGoal } from './lifecycle-bindings-agents.js';
 import { runLifecycleTransition } from './lifecycle-commit-p03.js';
+import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const userId = 'usr_00000000-0000-7000-8000-000000000001';
-const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+const caller = {
+  kind: 'user' as const,
+  userId,
+  isDeploymentAdministrator: false,
+  closed: EMPTY_CLOSED_THREADS,
+};
 const actor = { kind: 'session' as const, userId };
 let fixture: StorageFixture;
 beforeEach(() => {

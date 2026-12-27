@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { recordServerAuditEvent, recordWorkspaceAuditEvent } from '../audit-events.js';
 import { createAuditOperations } from '../entry/audit-operations.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import {
   createWorkspaceFixture,
   type WorkspaceFixture,
@@ -22,7 +22,12 @@ let privateThread: string;
 let turnId: string;
 
 const contextOf = (userId: string) => {
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   return {
     kind: 'public',
     actor: { userId, kind: 'session' },

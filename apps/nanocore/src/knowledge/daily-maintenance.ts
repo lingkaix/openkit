@@ -6,11 +6,13 @@ import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import type { WorkspaceAuthorityUserFact } from '../auth/workspace-membership-context.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { KNOWLEDGE_MANAGER_AGENT_ID } from '../history/core-run-turns.js';
 import type { TurnMetadata } from '../history/history-records.js';
+import { closedThreadsOf, policyAuthorFacts } from '../history/thread-access.js';
 import {
   listThreads,
   listThreadTurnMetadata,
@@ -364,15 +366,32 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
         await audit(noted, 'denied', 'there is no authority');
         continue;
       }
+      const actor: Actor = { kind: 'local', userId };
+      const authors = policyAuthorFacts({ runtimeConfig: services.runtimeConfig }, workspaceId);
+      const closed = await withWorkerWorkspaceMembership(
+        services.admission,
+        {
+          ...authors,
+          mode: 'workspace',
+          workspaceId,
+          extraUserIds: [...new Set([userId, ...(authors.extraUserIds ?? [])])],
+        },
+        () =>
+          closedThreadsOf(
+            { dataRoot, runtimeConfig: services.runtimeConfig },
+            { kind: 'public', actor },
+            [workspaceId]
+          )
+      );
       due.push({
         ...noted,
         command: 'memory.maintain',
         instruction: USER_INSTRUCTION,
-        actor: { kind: 'local', userId },
+        actor,
         inputWorkspaceId: workspaceId,
         modelWorkspaceId: workspaceId,
         historyOwner: { kind: 'workspace', workspaceId },
-        caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+        caller: { kind: 'user', userId, isDeploymentAdministrator: false, closed },
         threadName: MEMORY_MAINTENANCE,
         auditWorkspaceId: workspaceId,
       });

@@ -17,7 +17,7 @@ import {
 import { DiscordSender } from '../test-support/discord-sender.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath } from './fs-layout.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
 
 afterAll(disposeCores);
@@ -33,6 +33,7 @@ it('A-IDN-13: Discord discloses a non-secret question only to its responsible us
       kind: 'user',
       userId,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     });
     const { id: threadId } = await openThread(history, {
       actor,

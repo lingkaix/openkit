@@ -11,7 +11,7 @@ import { createTurn, endTurn } from '../history/work-history-writes.js';
 import { workerTranscriptOperations } from '../runtime/worker-transcript-evidence.js';
 import { contentMount } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -39,6 +39,7 @@ beforeEach(async () => {
       kind: 'user',
       userId: OWNER,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     }),
     {
       actor,

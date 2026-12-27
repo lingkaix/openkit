@@ -13,7 +13,7 @@ import { workspaceHistory } from '../history/work-history.js';
 import { endTurn, recordTurn } from '../history/work-history-writes.js';
 import { contentMount } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -36,7 +36,12 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
 
   async function createArtifactVersion(bytes: string, title: string) {
     const { dataRoot, workspaceId } = fixture;
-    const caller = { kind: 'user' as const, userId: USER_ID, isDeploymentAdministrator: false };
+    const caller = {
+      kind: 'user' as const,
+      userId: USER_ID,
+      isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
+    };
     const history = workspaceHistory(dataRoot, workspaceId, caller);
     const contentDigest = digestOf(bytes);
     const requestId = randomUUID();
@@ -72,7 +77,12 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
     const { dataRoot, workspaceId } = fixture;
     const client = getCoreStorageClient(dataRoot);
     const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
-    const caller = { kind: 'user' as const, userId: USER_ID, isDeploymentAdministrator: false };
+    const caller = {
+      kind: 'user' as const,
+      userId: USER_ID,
+      isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
+    };
     const actor = { kind: 'session' as const, userId: USER_ID };
     const owner = { kind: 'workspace' as const, workspaceId };
     const contentRoot = contentMount(dataRoot, owner).root;

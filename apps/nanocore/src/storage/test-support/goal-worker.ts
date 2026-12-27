@@ -6,7 +6,7 @@ import { workspaceHistory } from '../../history/work-history.js';
 import { endTurn } from '../../history/work-history-writes.js';
 import { contentMount } from '../content-body.js';
 import { getCoreStorageClient } from '../core-write-entry.js';
-import { CORE_CALLER } from '../storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage-caller.js';
 import { workspaceTarget } from '../workspace-target.js';
 import type { StorageFixture } from './storage-fixture.js';
 
@@ -18,7 +18,12 @@ export async function admitGoalWorker(
 ) {
   const client = getCoreStorageClient(dataRoot);
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'session' as const, userId };
   const owner = { kind: 'workspace' as const, workspaceId };
   const resource = {

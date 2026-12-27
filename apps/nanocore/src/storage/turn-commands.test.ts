@@ -13,7 +13,7 @@ import type { TurnExecution } from '../runtime/turn-execution.js';
 import { projectTask } from '../turns/task-projection.js';
 import { createTurnAdmission } from '../turns/turn-admission.js';
 import { admitStartedTurn, recordTurnInterruption } from '../turns/turn-commands.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
@@ -30,6 +30,7 @@ const as = (userId: string) =>
     kind: 'user',
     userId,
     isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
   });
 const core = () => workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
 const from = (userId: string) => ({

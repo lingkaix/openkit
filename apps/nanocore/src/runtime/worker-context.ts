@@ -563,17 +563,14 @@ export async function readerOf(
           kind: 'user' as const,
           userId,
           isDeploymentAdministrator: has === 'administrator',
-          ...(closed || !isOwnOpen
-            ? {
-                closed: {
-                  restrictedThreadIds: closed?.restrictedThreadIds ?? [],
-                  workspaceIds: closed?.workspaceIds ?? [],
-                  threadIds: [
-                    ...new Set([...(closed?.threadIds ?? []), ...(isOwnOpen ? [] : [threadId])]),
-                  ],
-                },
-              }
-            : {}),
+          closed: {
+            restrictedThreadIds: closed.restrictedThreadIds,
+            workspaceIds: closed.workspaceIds,
+            ...(closed.restrictedBoundaries !== undefined
+              ? { restrictedBoundaries: closed.restrictedBoundaries }
+              : {}),
+            threadIds: [...new Set([...closed.threadIds, ...(isOwnOpen ? [] : [threadId])])],
+          },
         },
         isOwnOpen,
       };

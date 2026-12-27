@@ -926,9 +926,12 @@ async function admitScope(
                   definition.mutating
                 )));
       if (!isCurrentUserAuthorized()) throw denied();
+      const personalWorkspaceId = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.users[
+        actor.userId
+      ]?.personalWorkspaceId;
       return {
         scope: { kind: 'user' },
-        caller: personCaller(owner, actor),
+        caller: await threadReader(owner, entry, personalWorkspaceId ? [personalWorkspaceId] : []),
         isCurrentUserAuthorized,
       };
     }
@@ -941,7 +944,13 @@ async function admitScope(
         const { code, message, status } = administratorRequired();
         throw new OperationError(code, message, status, { cause: error });
       }
-      return { scope: { kind: 'server' }, caller: personCaller(owner, entry.actor) };
+      const personalWorkspaceId = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.users[
+        entry.actor.userId
+      ]?.personalWorkspaceId;
+      return {
+        scope: { kind: 'server' },
+        caller: await threadReader(owner, entry, personalWorkspaceId ? [personalWorkspaceId] : []),
+      };
     }
     case 'authorized-workspace-set': {
       if (entry.kind === 'worker') throw denied();
@@ -1376,11 +1385,15 @@ export async function admitRequest<T>(
               policyOperation
             );
         }
-        return await use(
-          workspaceId
-            ? await threadReader(owner, { kind: 'public', actor }, [workspaceId])
-            : personCaller(owner, actor)
-        );
+        const personalWorkspaceId = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.users[
+          actor.userId
+        ]?.personalWorkspaceId;
+        const closedWorkspaceIds = workspaceId
+          ? [workspaceId]
+          : personalWorkspaceId
+            ? [personalWorkspaceId]
+            : [];
+        return await use(await threadReader(owner, { kind: 'public', actor }, closedWorkspaceIds));
       } catch (error) {
         throw classifyUnusableCredentialDenial(owner, actor, error);
       }

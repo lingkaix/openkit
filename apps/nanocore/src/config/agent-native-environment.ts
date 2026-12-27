@@ -23,6 +23,7 @@ import {
 } from '../policy/operation-authorizer.js';
 import { resolveNativeEnvironment } from '../runtime/native-environment.js';
 import { commandInputHash } from '../storage/control-store-input.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import type { RuntimeConfigManager } from './runtime-config.js';
 import {
@@ -130,11 +131,7 @@ export function createAgentNativeEnvironmentService(input: {
     for (const row of rows) {
       if (!visibleWorkspaces.has(row.workspaceId)) continue;
       const audience = await getThreadAudience(
-        workspaceHistory(input.dataRoot, row.workspaceId, {
-          kind: 'user',
-          userId: actor.userId,
-          isDeploymentAdministrator: true,
-        }),
+        workspaceHistory(input.dataRoot, row.workspaceId, CORE_CALLER),
         row.threadId
       ).catch(() => null);
       if (

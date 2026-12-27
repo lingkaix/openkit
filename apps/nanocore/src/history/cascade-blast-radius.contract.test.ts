@@ -11,7 +11,7 @@ import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
 } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,
@@ -1313,6 +1313,7 @@ describe('storage-level cascade authority and transaction affected projection', 
       kind: 'user' as const,
       userId: owner.userId,
       isDeploymentAdministrator: true,
+      closed: EMPTY_CLOSED_THREADS,
     };
     const actor = { kind: 'session' as const, userId: owner.userId };
     const client = getCoreStorageClient(dataRoot);

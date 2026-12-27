@@ -32,6 +32,7 @@ import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-proc
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { installPackageFilesSync } from './file-worker-entry.js';
+import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 // A check of a whole notebook parses every page. It belongs to the file worker, which this mock does not reach.
@@ -72,7 +73,12 @@ function makeContext(userId: string) {
   return {
     kind: 'public' as const,
     actorRef: { kind: 'user' as const, id: userId },
-    caller: { kind: 'user' as const, userId, isDeploymentAdministrator: false },
+    caller: {
+      kind: 'user' as const,
+      userId,
+      isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
+    },
     scope: { kind: 'workspace' as const },
   };
 }
@@ -222,7 +228,12 @@ describe('knowledge package off-Main export and import', () => {
         exportKnowledgePackageOffMain({
           dataRoot: fixtureA.dataRoot,
           workspaceId: fixtureA.workspaceId,
-          caller: { kind: 'user', userId: peerId, isDeploymentAdministrator: false },
+          caller: {
+            kind: 'user',
+            userId: peerId,
+            isDeploymentAdministrator: false,
+            closed: EMPTY_CLOSED_THREADS,
+          },
           directory: join(peerStage.root, 'package'),
           fileAdmission: fileAdmissionA,
         })

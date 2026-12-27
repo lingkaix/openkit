@@ -64,7 +64,7 @@ import { ensureLayout, workspaceGenerationPath } from './fs-layout.js';
 import { agentScopeKey } from './lifecycle-bindings-agents.js';
 import { assertLifecycleEffects, declareLifecycleEffects } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 vi.mock('./file-worker-client.js', async (importOriginal) => {
@@ -81,6 +81,7 @@ const caller = {
   kind: 'user' as const,
   userId: 'usr_00000000-0000-7000-8000-000000000001',
   isDeploymentAdministrator: true,
+  closed: EMPTY_CLOSED_THREADS,
 };
 const actor = { kind: 'session' as const, userId: caller.userId };
 const history = () => workspaceHistory(dataRoot, workspaceId, CORE_CALLER);

@@ -17,7 +17,7 @@ import { createThread, createTurn, endTurn, recordTurn } from '../history/work-h
 import { contentMount } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import type { StorageReadTx } from './core-write-operation-table.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -77,7 +77,12 @@ describe('Finding 10: explicit removal of a missing card input', () => {
     const { dataRoot, workspaceId } = fixture;
     const client = getCoreStorageClient(dataRoot);
     const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
-    const caller = { kind: 'user' as const, userId: USER_ID, isDeploymentAdministrator: false };
+    const caller = {
+      kind: 'user' as const,
+      userId: USER_ID,
+      isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
+    };
     const actor = { kind: 'session' as const, userId: USER_ID };
     const owner = { kind: 'workspace' as const, workspaceId };
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
@@ -242,11 +247,17 @@ describe('Finding 10: explicit removal of a missing card input', () => {
   it('still checks every kept or new input and enforces caller read authority on removed inputs', async () => {
     const { dataRoot, workspaceId } = fixture;
     const owner = { kind: 'workspace' as const, workspaceId };
-    const caller = { kind: 'user' as const, userId: USER_ID, isDeploymentAdministrator: false };
+    const caller = {
+      kind: 'user' as const,
+      userId: USER_ID,
+      isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
+    };
     const otherCaller = {
       kind: 'user' as const,
       userId: OTHER_USER_ID,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     };
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
     const now = new Date().toISOString();

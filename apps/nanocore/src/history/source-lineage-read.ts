@@ -8,6 +8,7 @@ import {
 } from '../storage/core-write-operation-table.js';
 import {
   isOpenToEveryMember,
+  mayPassOn,
   mayReadThreadRecord,
   type StorageCaller,
 } from '../storage/storage-caller.js';
@@ -82,7 +83,8 @@ export function mayUseThreadForDestination(
 ): boolean {
   if (!mayReadThreadRecord(thread, caller)) return false;
   if (destination.isForEveryMember) {
-    const isOwnThread = caller.kind === 'user' && thread.privateOwnerUserId === caller.userId;
+    if (caller.kind !== 'user' || !caller.closed) return false;
+    const isOwnThread = thread.privateOwnerUserId === caller.userId;
     return (
       isOpenToEveryMember(thread, caller) ||
       (destination.isPersonalWorkspace === true && isOwnThread)
@@ -90,11 +92,14 @@ export function mayUseThreadForDestination(
   }
   const output = destination.output ?? null;
   if (!output) return true;
+  if (caller.kind !== 'user' || !caller.closed) return false;
+  if (!mayReadThreadRecord(output, caller)) return false;
   return (
     thread.id === output.id ||
-    isOpenToEveryMember(thread, caller) ||
-    // Only its owner reads a private Thread, and this caller may read the source.
+    mayPassOn(thread, output, caller) ||
+    // Only its owner reads a private Thread, and this caller is that owner who may read the source.
     (output.visibility === 'private' &&
+      output.privateOwnerUserId === caller.userId &&
       (thread.visibility !== 'private' || thread.privateOwnerUserId === output.privateOwnerUserId))
   );
 }

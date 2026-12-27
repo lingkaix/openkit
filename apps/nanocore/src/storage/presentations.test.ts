@@ -13,12 +13,18 @@ import { listThreadItems, workspaceHistory } from '../history/work-history.js';
 import { createTurn } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { projectOperationError } from '../operation-error.js';
+import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const userId = allocateEntityId('usr');
 const otherMember = allocateEntityId('usr');
 const agentId = 'writer';
-const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+const caller = {
+  kind: 'user' as const,
+  userId,
+  isDeploymentAdministrator: false,
+  closed: EMPTY_CLOSED_THREADS,
+};
 let fixture: StorageFixture;
 let operations: ReturnType<typeof createPresentationOperations>;
 let context: Extract<AdmittedOperationContext, { kind: 'worker' }>;
