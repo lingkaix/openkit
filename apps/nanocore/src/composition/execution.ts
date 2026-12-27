@@ -17,6 +17,7 @@ import {
   RuntimeConfigFileService,
 } from '../config/runtime-config-files.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { reportWorkerImageNotice } from '../diagnostics/setup.js';
 import type { CapturedCall } from '../history/approved-commands.js';
 import type { ReadTurnExecutionFacts } from '../history/turn-operations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
@@ -105,6 +106,7 @@ import {
   type PreparationCredentialRef,
   readWorkerEnvironmentAudienceAndWorkOffMain,
 } from '../worker-environments/worker-environment-storage-ops.js';
+import { createWorkerImageUpkeep } from '../worker-environments/worker-image-upkeep.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
 import type { HostsCoreModule } from './hosts.js';
@@ -697,8 +699,25 @@ export function createExecutionModule(
     return [{ ...expected, disposition }];
   };
 
+  const image = services.releaseWorkerImage;
+  const release =
+    image.status === 'pinned' && image.releaseTag
+      ? { reference: image.reference, releaseTag: image.releaseTag, platforms: image.platforms }
+      : null;
+  const imageUpkeep = createWorkerImageUpkeep({
+    dataRoot,
+    runtimeConfig,
+    shutdown,
+    release,
+    files: configFilesForUser,
+    exchange: hosts.objectExchange,
+    effects: workerEnvironmentRuntimeEffects,
+    notice: reportWorkerImageNotice,
+  });
+  let selection: Promise<void> | undefined;
   const workerEnvironmentActivation = createWorkerEnvironmentActivation({
     dataRoot,
+    release,
     admission,
     runtimeEffects: workerEnvironmentRuntimeEffects,
     configFilesForActor: (actor) => configFilesForUser(actor.userId, actor),
@@ -1132,6 +1151,7 @@ export function createExecutionModule(
         logRedactedErrorCause('nanohost_fence_outcome_not_recorded', error, {});
       });
       await runVolumePurgeSettlementSweep();
+      await imageUpkeep.recordActive();
       await turnRunner.recover();
       const targets = await activeWorkspaceTargets(dataRoot).catch(() => []);
       for (const target of targets) {
@@ -1160,6 +1180,9 @@ export function createExecutionModule(
       void runVolumePurgeSettlementSweep();
       deletedWorkspaceStorages.start();
       turnRunner.start();
+      selection = imageUpkeep.select().catch((error) => {
+        if (!shutdown.aborted) logRedactedErrorCause('worker_image_selection_failed', error, {});
+      });
       runScheduledScanTick();
       automationScanTimer = setInterval(runScheduledScanTick, 500);
       automationScanTimer.unref?.();
@@ -1187,6 +1210,7 @@ export function createExecutionModule(
         automationScanTimer = null;
       }
       await automationScanInFlight?.catch(() => {});
+      await selection;
       await turnRunner.stop();
     },
   };

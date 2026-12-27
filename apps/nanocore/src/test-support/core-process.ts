@@ -328,15 +328,36 @@ const layouts = new Map<string, Promise<string>>();
  *
  * Core finds its packages, assets and native Retrieval Kernel relative to its own location, so the compiled entry must stand where the shipped entry stands.
  *
- * @param identified Whether the build names its source commit, as a released build does. Backup, restore and deletion need that, and such a build also captures Workspaces by itself.
- * @param releaseTag Optional v-prefixed release tag written beside the source commit.
+ * Cache one layout per complete identity, including the platform pair used by Worker upkeep.
  */
 function compiledCore(
   identified: boolean,
-  releaseTag?: string,
-  workerImageRef?: string
+  {
+    releaseTag,
+    workerImageRef,
+    releaseIdentity,
+  }: Pick<CoreStart, 'releaseTag' | 'workerImageRef' | 'releaseIdentity'> = {}
 ): Promise<string> {
-  const key = identified ? `${releaseTag ?? 'source'}:${workerImageRef ?? ''}` : 'unidentified';
+  const identity =
+    releaseIdentity ??
+    (identified
+      ? {
+          releaseTag: releaseTag ?? null,
+          sourceCommit: '0'.repeat(40),
+          ...(workerImageRef === undefined
+            ? {}
+            : {
+                workerImage: {
+                  reference: workerImageRef,
+                  platforms: [
+                    { platform: 'linux/amd64', digest: `sha256:${'c'.repeat(64)}` },
+                    { platform: 'linux/arm64', digest: `sha256:${'d'.repeat(64)}` },
+                  ],
+                },
+              }),
+        }
+      : null);
+  const key = JSON.stringify(identity);
   const known = layouts.get(key);
   if (known) return known;
   const layout = (async () => {
@@ -355,15 +376,7 @@ function compiledCore(
     for (const name of ['node_modules', 'drizzle', 'data-templates'])
       await symlink(join(repository, 'apps', 'nanocore', name), join(app, name), 'dir');
     await symlink(join(repository, 'target'), join(root, 'target'), 'dir');
-    if (identified)
-      await writeFile(
-        join(app, 'dist', 'source-build-identity.json'),
-        JSON.stringify({
-          releaseTag: releaseTag ?? null,
-          sourceCommit: '0'.repeat(40),
-          ...(workerImageRef === undefined ? {} : { workerImage: { reference: workerImageRef } }),
-        })
-      );
+    if (identity) await writeFile(join(app, 'dist', 'source-build-identity.json'), key);
     return app;
   })();
   layouts.set(key, layout);
@@ -377,10 +390,9 @@ function compiledCore(
 async function compiledCoreWithDrizzle(
   identified: boolean,
   drizzleDir?: string,
-  releaseTag?: string,
-  workerImageRef?: string
+  release?: Pick<CoreStart, 'releaseTag' | 'workerImageRef' | 'releaseIdentity'>
 ): Promise<string> {
-  const baseApp = await compiledCore(identified, releaseTag, workerImageRef);
+  const baseApp = await compiledCore(identified, release);
   if (!drizzleDir) return baseApp;
   const root = await fixtureRoot();
   const app = join(root, 'apps', 'nanocore');
@@ -522,6 +534,12 @@ export interface CoreStart {
   readonly mode?: 'local' | 'server';
   /** Runs a build that names its source commit, which backup, restore and deletion need. */
   readonly identified?: boolean;
+  /** A paired App and Worker release in a private build layout for this process. */
+  readonly releaseIdentity?: {
+    releaseTag: string;
+    sourceCommit: string;
+    workerImage: { reference: string; platforms: { platform: string; digest: string }[] };
+  };
   /** Optional v-prefixed release tag written beside the source commit when `identified` is true. */
   readonly releaseTag?: string;
   /** Optional `workerImage.reference` written beside the source commit when `identified` is true. */
@@ -579,8 +597,7 @@ export async function startCore(options: CoreStart) {
   const app = await compiledCoreWithDrizzle(
     options.identified ?? false,
     options.drizzleDir,
-    options.releaseTag,
-    options.workerImageRef
+    options
   );
   const entry = join(app, 'dist', 'index.js');
   const report = reportOfProcess(entry);

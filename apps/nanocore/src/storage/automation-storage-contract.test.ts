@@ -15,6 +15,7 @@ import { listWorkspaceAuditEvents } from '../audit-events.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createExecutionModule } from '../composition/execution.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import type { ThreadAccessOwner } from '../history/thread-access.js';
 import { getThread, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import {
@@ -1331,6 +1332,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
         mode: 'server',
         bootId: 'boot_comp_test',
         releaseIdentity: { version: '0.2.0', commit: '0'.repeat(40), dirty: false },
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
         runtimeConfig,
         admission: { dataRoot, runtimeConfig },
         vault: {} as unknown as CoreServices['vault'],

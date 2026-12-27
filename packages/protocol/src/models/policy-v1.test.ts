@@ -103,6 +103,32 @@ describe('retained Policy version-one contracts', () => {
     ).toBe(false);
   });
 
+  it('admits Worker environment maintenance only in Server Policy with no grant options', () => {
+    const container = { owner: { kind: 'server' }, kind: 'agent', id: 'registered-worker' };
+    const grant = { kind: 'worker-environment-maintenance' };
+    const statement = {
+      kind: 'permission',
+      id: 'upkeep',
+      author: principal,
+      authority: { kind: 'human', userId },
+      authoredAt: binding.authoredAt,
+      state: 'active',
+      effect: 'allow',
+      scope: {
+        subjects: [principal],
+        actions: ['worker-environment.maintenance-apply'],
+        resources: [{ kind: 'container', container }],
+      },
+      lifetime: { anchor: container },
+      grant,
+    };
+    const document = { schemaVersion: 1, statements: [statement] };
+    expect(PolicyDocumentV1Schema.parse(document)).toEqual(document);
+    expect(WorkspaceResourcePolicyDocumentV1Schema.safeParse(document).success).toBe(false);
+    for (const extra of [{ source: 'other' }, { allowPrerelease: true }, { agentOperations: [] }])
+      expect(PolicyGrantV1Schema.safeParse({ ...grant, ...extra }).success).toBe(false);
+  });
+
   it('retains scope-owned finite Git constraints with sole statement expiry and Agent identity', () => {
     const container = { owner: { kind: 'server' }, kind: 'agent', id: 'registered-worker' };
     const statement = {

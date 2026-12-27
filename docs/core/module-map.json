@@ -58,6 +58,10 @@
         {
           "path": "apps/nanocore/src/diagnostics/release-identity.ts",
           "reason": "Startup and Gateway identify the running release."
+        },
+        {
+          "path": "apps/nanocore/src/diagnostics/setup.ts",
+          "reason": "Worker image selection reports a notice for the admitted Agent to setup diagnostics."
         }
       ]
     },

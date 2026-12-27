@@ -451,6 +451,7 @@ describe('The preparation of a Worker environment', () => {
     }
     const activation = createWorkerEnvironmentActivation({
       dataRoot: fixture.dataRoot,
+      release: null,
       admission,
       runtimeEffects: {
         inspectImage: vi.fn(async () => ({
@@ -774,6 +775,7 @@ describe('The preparation of a Worker environment', () => {
         dataRoot: fixture.dataRoot,
         mode: 'server',
         releaseIdentity: { releaseTag: null, sourceCommit: 'a'.repeat(40) },
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
         runtimeConfig: runtimeConfigMock,
         shutdown: shutdown.signal,
         invoke: vi.fn(async () => ({})),

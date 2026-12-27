@@ -16,12 +16,17 @@ import {
   type ArtifactVersionRecord,
   AuditAuthenticationSchema,
   type AuditEvent,
+  AuditEventIdSchema,
   AuthenticationSessionIdSchema,
+  allocateEntityId,
+  buildPolicyEvaluatedRules,
   compareCodeUnits,
   deriveEntityId,
   type Item,
   isSealedTurnTerminal,
+  PolicyEvaluatedRulesV1Schema,
   RequestIdSchema,
+  readRetainedV1,
   ThreadIdSchema,
   type Turn,
   TurnIdSchema,
@@ -50,6 +55,9 @@ import {
   type TurnRow,
 } from '../history/history-records.js';
 import { createTurn, endTurn, endTurnEffects, isEndedTurn } from '../history/history-turns.js';
+import { readNanoHostDesiredObject } from '../hosts/nanohost-desired-objects-native.js';
+import { recordProductPermissionDecisionInTx } from '../policy/policy-storage.js';
+import { recordWorkerImageSelectionInTx } from '../runtime/execution-turn-storage-ops.js';
 import { SchedulerCredentialRefSchema } from '../runtime/scheduler-records.js';
 import { contentMount } from '../storage/content-body.js';
 import { commandInputHash } from '../storage/control-store-input.js';
@@ -77,7 +85,7 @@ import {
   type StorageCaller,
 } from '../storage/storage-caller.js';
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
+import { coreTarget, nanohostTarget, workspaceTarget } from '../storage/workspace-target.js';
 
 type Artifact = ArtifactVersionRecord['artifact'];
 
@@ -1075,8 +1083,200 @@ function acceptPrepareAuthoredId(input: AcceptPrepareInput): string {
   return workerEnvAuthoredArtifactId(input.workspaceId, input.threadId, input.requestId);
 }
 
-/** Sealed History-owned Workspace storage operations for Worker environments. */
+const selectionSchema = z.strictObject({ agentId: z.string().min(1), digest: sha256DigestSchema });
+type Selection = z.infer<typeof selectionSchema>;
+const requestedPermission = z.strictObject({
+  responsibleUserId: UserIdSchema,
+  statementId: z.string().min(1),
+  statementDigest: sha256DigestSchema,
+  policyRevision: sha256DigestSchema,
+});
+const selectionAttemptSchema = selectionSchema
+  .extend({
+    auditEventId: AuditEventIdSchema,
+    previous: sha256DigestSchema,
+    outcome: z.enum(['succeeded', 'failed', 'denied']),
+    decision: z.discriminatedUnion('effect', [
+      requestedPermission.extend({ effect: z.literal('allow'), reason: z.string().min(1) }),
+      requestedPermission.extend({
+        effect: z.literal('deny'),
+        policyRevision: z.union([sha256DigestSchema, z.literal('unknown')]),
+        evaluatedRules: PolicyEvaluatedRulesV1Schema.optional(),
+        reason: z.enum(['no_permission', 'permission_expired', 'permission_author_inactive']),
+      }),
+    ]),
+  })
+  .refine(({ decision, outcome }) => (decision.effect === 'deny') === (outcome === 'denied'));
+type SelectionAttempt = z.infer<typeof selectionAttemptSchema>;
+
+function selectionKey({ agentId, digest }: Selection) {
+  return `execution.worker_image_selected:${agentId}:${digest}` as const;
+}
+
+function selected(tx: StorageReadTx, input: Selection): boolean {
+  const row = tx.get<{ schemaVersion: unknown }>(
+    'SELECT schema_version AS schemaVersion FROM server_settings WHERE key = ?',
+    selectionKey(input)
+  );
+  return row !== undefined && readRetainedV1(row, () => true);
+}
+
+/** The Core request supplies the repository. Host admission ties that request to this exact image. */
+function acquisitionReferences(
+  tx: StorageReadTx,
+  core: StorageReadTx | undefined,
+  digest: string
+): string[] {
+  if (!core) refuseWorkerEnv('recovery_required', 'worker-image-origin');
+  const rows = tx.all<{
+    schemaVersion: unknown;
+    requestId: string;
+    operation: string;
+    authoredArtifactId: string;
+    authoredArtifactVersion: number;
+    authoredContentDigest: string;
+    inputDigest: string;
+  }>(
+    `SELECT schema_version AS schemaVersion, request_id AS requestId, operation,
+             authored_artifact_id AS authoredArtifactId, authored_artifact_version AS authoredArtifactVersion,
+             authored_content_digest AS authoredContentDigest, input_digest AS inputDigest
+      FROM worker_image_settlements WHERE image_digest = ? AND outcome = 'success' AND native_environment_json IS NOT NULL`,
+    digest
+  );
+  const references = new Set<string>();
+  for (const row of rows) {
+    const { requestId, schemaVersion: _version, ...identity } = readRetainedV1(row, () => row);
+    if (identity.operation !== 'image.acquire') return [];
+    const targets = core.all<{ targetId: string }>(
+      'SELECT target_id AS targetId FROM host_desired_objects WHERE object_id = ? LIMIT 2',
+      requestId
+    );
+    if (targets.length !== 1) return [];
+    const request = readNanoHostDesiredObject(core, targets[0]!.targetId, requestId);
+    if (
+      request?.kind !== 'image' ||
+      request.spec.operation !== 'acquire' ||
+      typeof request.spec.imageReference !== 'string' ||
+      Object.entries(identity).some(([key, value]) => request.settlementMeta?.[key] !== value)
+    )
+      return [];
+    references.add(request.spec.imageReference);
+  }
+  return [...references];
+}
+
+const coreMaintenance = {
+  families: ['core'] as const,
+  bindSubject: () => 'core',
+  authorize: (): StorageAuthorityDecision<StorageCaller> => ({ allowed: true, grant: CORE_CALLER }),
+};
+const selectionInput = (payload: unknown) =>
+  parseInput(selectionSchema, payload, 'worker-image-selection');
+
+/** Sealed History operations for Worker environments and their selected images. */
 export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOperations('History', {
+  imageSources: {
+    kind: 'read',
+    op: 'history.worker-env.image-sources',
+    families: ['nanohost'],
+    readsCore: true,
+    bindSubject: () => 'nanohost',
+    authorize: coreMaintenance.authorize,
+    validateInput: (payload: unknown) =>
+      parseInput(sha256DigestSchema, payload, 'worker-image-origin'),
+    validateOutput: (value: unknown) => z.array(z.string()).parse(value),
+    handler: (ctx, digest: string) => acquisitionReferences(ctx.tx, ctx.coreTx, digest),
+  },
+  hasSelection: {
+    ...coreMaintenance,
+    kind: 'read',
+    op: 'history.worker-env.has-selection',
+    validateInput: selectionInput,
+    validateOutput: (value: unknown) => z.boolean().parse(value),
+    handler: (ctx, input: Selection) => selected(ctx.tx, input),
+  },
+  recordSelection: {
+    ...coreMaintenance,
+    kind: 'write',
+    op: 'history.worker-env.record-selection',
+    validateInput: selectionInput,
+    validateOutput: () => undefined,
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx, input: Selection) => {
+      recordWorkerImageSelectionInTx(ctx.tx, selectionKey(input), ctx.now);
+      if (!selected(ctx.readTx, input))
+        refuseWorkerEnv('recovery_required', 'worker-image-selection');
+    },
+  },
+  auditSelection: {
+    ...coreMaintenance,
+    kind: 'write',
+    op: 'history.worker-env.audit-selection',
+    validateInput: (payload: unknown) =>
+      parseInput(selectionAttemptSchema, payload, 'worker-image-attempt'),
+    validateOutput: () => undefined,
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx, input: SelectionAttempt) => {
+      const { agentId, previous, digest, decision, outcome, auditEventId } = input;
+      const { responsibleUserId, statementId, statementDigest, policyRevision } = decision;
+      const evaluatedRules =
+        decision.effect === 'allow'
+          ? buildPolicyEvaluatedRules([
+              { document: 'server', statementId, digest: statementDigest, role: 'decided' },
+            ])
+          : decision.evaluatedRules;
+      const requestedEvaluated = evaluatedRules?.entries.some(
+        (rule) =>
+          rule.document === 'server' &&
+          rule.statementId === statementId &&
+          rule.digest === statementDigest
+      );
+      const actor = {
+        kind: 'system' as const,
+        id: 'worker-environment-maintenance',
+        responsibleUserId,
+      };
+      const decisionId = allocateEntityId('pd');
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          auditEventId,
+          permissionDecisionId: decisionId,
+          actor,
+          agentId,
+          category: 'system',
+          action: 'worker_environment.maintenance.applied',
+          resource: `agent:${agentId}`,
+          outcome,
+          summary: `Worker image selection from ${previous} to ${digest}: ${outcome}.`,
+        })
+      );
+      recordProductPermissionDecisionInTx(ctx.tx, {
+        ownerScope: 'server',
+        workspaceId: null,
+        decision: {
+          decisionId,
+          auditEventId,
+          auditActor: actor,
+          subjectSummary: actor,
+          policyEngineVersion: 'nanocore-policy:v1',
+          policySnapshotId: policyRevision,
+          action: 'worker-environment.maintenance-apply',
+          result: decision.effect,
+          reasonCode: decision.reason,
+          resourceSummary: { agentId, previous, digest },
+          ...(evaluatedRules ? { evaluatedRules } : {}),
+          contextSummary: requestedEvaluated
+            ? {}
+            : { requestedStatementId: statementId, requestedStatementDigest: statementDigest },
+          enforcementPoint: 'worker-environment.maintenance-apply@decide',
+          now: ctx.now,
+        },
+      });
+    },
+  },
   checkPrepare: {
     kind: 'read',
     op: 'history.worker-env.check-prepare',
@@ -2861,6 +3061,28 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
 });
 
 const ops = workerEnvironmentHistoryStorageOperations.ops;
+
+/** Core history is independent of the Agent file. Recording the active digest again is harmless. */
+export function workerImageSelections(dataRoot: string) {
+  const target = coreTarget(dataRoot);
+  return {
+    sources: (digest: string) =>
+      getCoreStorageClient(dataRoot).read(nanohostTarget(dataRoot), ops.imageSources, digest),
+    has: (agentId: string, digest: string) =>
+      getCoreStorageClient(dataRoot).read(target, ops.hasSelection, { agentId, digest }),
+    async record(agentId: string, digest: string) {
+      await getCoreStorageClient(dataRoot).write(target, ops.recordSelection, { agentId, digest });
+    },
+    async audit(attempt: Omit<SelectionAttempt, 'auditEventId'>) {
+      const auditEventId = allocateEntityId('aud');
+      await getCoreStorageClient(dataRoot).write(target, ops.auditSelection, {
+        ...attempt,
+        auditEventId,
+      });
+      return auditEventId;
+    },
+  };
+}
 
 function workspacePaths(dataRoot: string, workspaceId: string) {
   return {

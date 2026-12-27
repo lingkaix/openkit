@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 /**
  * Image path of the App release identity file.
  *
@@ -19,10 +21,32 @@ export const DEV_WORKER_IMAGE_REF = 'openkit/worker-runtimes:dev';
 const RELEASE_WORKER_IMAGE_REFERENCE_PATTERN =
   /^ghcr\.io\/[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?\/openkit-worker-runtimes@sha256:[a-f0-9]{64}$/;
 
+const releasePlatforms = z
+  .array(
+    z.object({
+      platform: z.enum(['linux/amd64', 'linux/arm64']),
+      digest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    })
+  )
+  .length(2)
+  .refine(([a, b]) => a?.platform !== b?.platform);
+
+/** A tagged release with the complete platform pair required for automatic selection. */
+export interface PairedWorkerImage {
+  readonly reference: string;
+  readonly releaseTag: string;
+  readonly platforms: z.infer<typeof releasePlatforms>;
+}
+
 /** Classification of the release Worker image record carried by the App build. */
 export type ReleaseWorkerImageResolution =
   | { readonly status: 'source-build'; readonly reference: null; readonly releaseTag: null }
-  | { readonly status: 'pinned'; readonly reference: string; readonly releaseTag: string | null }
+  | {
+      readonly status: 'pinned';
+      readonly reference: string;
+      readonly releaseTag: string | null;
+      readonly platforms: PairedWorkerImage['platforms'];
+    }
   | {
       readonly status: 'missing-in-release';
       readonly reference: null;
@@ -39,7 +63,7 @@ export const SOURCE_BUILD_WORKER_IMAGE: ReleaseWorkerImageResolution = {
 
 /**
  * Purely classifies the parsed `release-identity.json` object into the running App's Worker image
- * state without touching the filesystem. Missing or malformed `workerImage.reference` entries on
+ * state without touching the filesystem. Missing or malformed Worker image records on
  * a release never throw so the server still starts and reports an actionable setup diagnostic.
  */
 export function classifyReleaseWorkerImage(parsed: unknown): ReleaseWorkerImageResolution {
@@ -71,13 +95,22 @@ export function classifyReleaseWorkerImage(parsed: unknown): ReleaseWorkerImageR
     };
   }
 
-  const workerImage = record.workerImage;
-  const reference =
-    typeof workerImage === 'object' && workerImage !== null && 'reference' in workerImage
-      ? (workerImage as { readonly reference?: unknown }).reference
-      : undefined;
+  const workerImage = record.workerImage as {
+    readonly reference?: unknown;
+    readonly platforms?: unknown;
+  } | null;
+  const reference = workerImage?.reference;
   if (typeof reference === 'string' && RELEASE_WORKER_IMAGE_REFERENCE_PATTERN.test(reference)) {
-    return { status: 'pinned', reference, releaseTag };
+    const platforms = releasePlatforms.safeParse(workerImage?.platforms);
+    if (!platforms.success)
+      return {
+        status: 'missing-in-release',
+        reference: null,
+        releaseTag,
+        reason:
+          'The workerImage.platforms list must contain one digest for linux/amd64 and one for linux/arm64. Set runtime.image.ref on this Agent or install a release with a complete Worker image record.',
+      };
+    return { status: 'pinned', reference, releaseTag, platforms: platforms.data };
   }
 
   return {

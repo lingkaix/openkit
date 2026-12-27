@@ -45,6 +45,10 @@ import { createRuntimeConfigManager, loadRuntimeConfig } from './runtime-config.
 import { RuntimeConfigFileService } from './runtime-config-files.js';
 
 const roots: string[] = [];
+const releasePlatforms = [
+  { platform: 'linux/amd64', digest: `sha256:${'c'.repeat(64)}` },
+  { platform: 'linux/arm64', digest: `sha256:${'d'.repeat(64)}` },
+];
 
 /** Copies the actual shipped templates into an isolated, credential-free Data Root. */
 function freshDataRoot(releaseWorkerImage?: ReleaseWorkerImageResolution): string {
@@ -234,7 +238,7 @@ describe('shipped tier templates', () => {
         sourceCommit: 'b'.repeat(40),
         workerImage: {
           reference: releaseRef,
-          platforms: [{ platform: 'linux/amd64', digest: `sha256:${'c'.repeat(64)}` }],
+          platforms: releasePlatforms,
         },
       })
     );
@@ -247,6 +251,7 @@ describe('shipped tier templates', () => {
     expect(bootIdentity1.workerImage).toEqual({
       status: 'pinned',
       reference: releaseRef,
+      platforms: releasePlatforms,
       releaseTag: 'v0.2.0-rc.8',
     });
 
@@ -268,7 +273,7 @@ describe('shipped tier templates', () => {
         sourceCommit: 'd'.repeat(40),
         workerImage: {
           reference: `ghcr.io/lingkaix/openkit-worker-runtimes@sha256:${'e'.repeat(64)}`,
-          platforms: [],
+          platforms: releasePlatforms,
         },
       })
     );
@@ -447,6 +452,7 @@ describe('shipped tier templates', () => {
         sourceCommit: 'a'.repeat(40),
         workerImage: {
           reference: repairedPinRef,
+          platforms: releasePlatforms,
         },
       })
     );
@@ -550,7 +556,7 @@ describe('shipped tier templates', () => {
       JSON.stringify({
         releaseTag: 'v0.2.0-rc.8',
         sourceCommit: 'a'.repeat(40),
-        workerImage: { reference: repairedPinRef },
+        workerImage: { reference: repairedPinRef, platforms: releasePlatforms },
       })
     );
     expect(

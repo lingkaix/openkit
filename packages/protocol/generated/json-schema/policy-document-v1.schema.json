@@ -1344,6 +1344,19 @@
                     "properties": {
                       "kind": {
                         "type": "string",
+                        "const": "worker-environment-maintenance"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
                         "const": "repair.model-call"
                       },
                       "scope": {

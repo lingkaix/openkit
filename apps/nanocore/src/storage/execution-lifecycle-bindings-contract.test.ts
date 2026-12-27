@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createExecutionModule } from '../composition/execution.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { cancelTurn, createThread, createTurn, endTurn } from '../history/work-history-writes.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
@@ -2377,6 +2378,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       const execModule = createExecutionModule(
         {
           dataRoot: fixture.dataRoot,
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
         } as unknown as CoreServices,
         { objectExchange: undefined, readCurrentReadiness: () => null } as never,
         {} as never

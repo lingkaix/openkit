@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { SetupDiagnosticsResponse } from '@openkit/app-api-schemas';
 import type { GatewayConfig } from '@openkit/config-schema';
 import type { AgentManifest } from '../agents/manifest.js';
@@ -17,6 +18,35 @@ type SetupDiagnosticsAgentStatus =
 type SetupDiagnosticsSecretMarker = SetupDiagnosticsResponse['providers'][number]['secret'];
 type SetupDiagnosticsServerConfig = SetupDiagnosticsResponse['server']['config'];
 type SetupDiagnosticsAgent = SetupDiagnosticsResponse['agents'][number];
+
+type SelectionNotice = { code: string; message: string };
+const imageNotices = new WeakMap<AgentManifest, SelectionNotice>();
+
+/** A notice belongs to this admitted manifest, not to future Agents with the same id. */
+export function reportWorkerImageNotice(agent: AgentManifest, notice: SelectionNotice) {
+  imageNotices.set(agent, notice);
+}
+
+/** Pull policy does not select an image. A build is identified by all of its inputs. */
+function selectedImage(agent: AgentManifest) {
+  const image = agent.runtime.image;
+  return image.kind === 'reference' ? image.ref : image;
+}
+
+/** Only consecutive installed snapshots of this Core can share a notice. */
+export function carryWorkerImageNotices(previous: AgentManifest[], next: AgentManifest[]): void {
+  if (previous === next) return;
+  const byId = new Map(next.map((agent) => [agent.id, agent]));
+  for (const agent of previous) {
+    const notice = imageNotices.get(agent);
+    const live = byId.get(agent.id);
+    if (!notice || live === agent) continue;
+    imageNotices.delete(agent);
+    if (live && isDeepStrictEqual(selectedImage(agent), selectedImage(live))) {
+      imageNotices.set(live, notice);
+    }
+  }
+}
 
 /**
  * Input for creating setup diagnostics.
@@ -132,6 +162,7 @@ function summarizeAgentSetup(
 ): SetupDiagnosticsAgent {
   const readiness = computeReadiness(manifest);
   const setupResult = resolveAgentSetup(manifest, dependencies);
+  const notice = imageNotices.get(manifest);
   // A declared disabled Agent stays disabled. Missing supply is not that state.
   const declaredDisabled = readiness.status === 'disabled';
   const setupStatus = declaredDisabled
@@ -160,7 +191,9 @@ function summarizeAgentSetup(
     },
     setup: {
       deploymentMode: null,
-      diagnostics: setupResult.diagnostics,
+      diagnostics: notice
+        ? [...setupResult.diagnostics, { ...notice, agentId: manifest.id, severity: 'info' }]
+        : setupResult.diagnostics,
       logicalModelId: setupResult.setup?.logicalModels.preferredLogicalModelId ?? null,
       status: setupStatus,
     },

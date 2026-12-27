@@ -144,13 +144,15 @@ In Web Administration, cached candidate facts do not grant current access to the
 
 Let running work end, and ask people to start no new work. Call `backup.create`, then `backup.verify` with the returned backup ID. Go on only when both succeed. Keep the previous image with that backup, outside of the Data Root mount. Then stop and retain the current App, and confirm that no process can write to its Data Root. The backup holds nothing that Core accepted after it, so keep the stopped Data Root unchanged until the target is accepted. Start the exact published target only then. Follow the mount, Web, readiness, retained-data, and NanoHost checks above before resuming work.
 
+Before you roll back the App to a release that does not recognize `worker-environment-maintenance`, remove every such statement from Server Policy. Check that the configuration you will restore also omits this grant. Older Core versions refuse the entire Policy document if it includes this grant.
+
 For rollback, stop the candidate and confirm that no writer remains. Use the [stopped-target restore procedure](#backup-and-restore) to restore the verified backup with the previous build. Verify its deployment identity, readiness, and a selected retained record before resuming work.
 
 ### Verify Workers After An App Update
 
 For deployments that use Workers, complete these steps once the new App is running and verified. This applies to helper and manual replacements for migration-free updates and to stopped-App forward migrations.
 
-- Before the first Worker Turn, acquire and activate the running App release's published `worker-runtimes` image. Read back the active resolved image digest and match it to the prepared platform manifest digest. NanoCore refuses an incompatible image before Worker effects with `worker_release_incompatible`. [Prepare And Reuse A Worker Environment](#prepare-and-reuse-a-worker-environment)
+- The component update runs the App and NanoHost steps. It activates a Worker image manually only if you supply `worker`. Check `diagnostics.setup` for the Agent and verify its selected platform manifest digest before the first Turn. An update of the App does not prove that an Agent changed images. If the Agent needs a different image, use [Prepare And Reuse A Worker Environment](#prepare-and-reuse-a-worker-environment).
 - If the CLI reply times out while `image.acquire` is running, wait for the original preparation to settle, then use result-only recovery of that preparation through `worker-environment.recover`. Recover the settled result without starting another acquisition.
 
 ## Replace The Installed Helper
@@ -407,6 +409,10 @@ Replace placeholders with the reviewed archive, exact lowercase digest or positi
 Before removing an image, inspect affected Agent configurations through public operations. The local command cannot determine which NanoCore configurations reference it. Removal can block later admissions, and local-only content may not be recoverable without its source archive. It does not delete backend containers, retained Worker volumes or running processes. Never remove the whole store or restart NanoHost to resolve capacity pressure.
 
 ## Prepare And Reuse A Worker Environment
+
+To let Core select the distribution Worker image paired with a newer App, ask a current administrator to propose and confirm one manual `allow` permission in Server Policy. Set the grant kind to `worker-environment-maintenance` and the action to `worker-environment.maintenance-apply`. Use the same administrator as author, authority and only subject. Select one exact Server Agent as the resource and lifetime anchor. Set `lifetime.notAfter` only if the permission must expire. Review the Agent ID and confirm that the change took effect.
+
+At startup, once NanoHost is ready, Core checks the permission and the administrator's authority. It selects only a previously unused image from the same distribution repository with unchanged defaults and storage layout. Running Turns keep their image. The next Turn uses the new image. Use manual preparation and activation for other images or changed settings. A manual choice of an older image holds only against images used before; to stay on it when a newer App release comes, withdraw the permission.
 
 Use the installed bundled administrator CLI to discover and describe Worker environment operations. If the installed server does not expose them, report the version prerequisite; do not substitute Docker commands against NanoHost's private runtime. These technical operations require the requesting user's current administrator authority and independent access to the Agent configuration and every affected Workspace and source audience. Ordinary Workspace membership and a user's willingness to continue do not grant administration authority.
 

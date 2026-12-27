@@ -10,7 +10,7 @@ import {
   type WorkerEnvironmentTarget,
   workerEnvironmentActivationConfirmation,
 } from '@openkit/app-api-schemas';
-import { AuthoredAgentConfigSchema } from '@openkit/config-schema';
+import { type AuthoredAgentConfig, AuthoredAgentConfigSchema } from '@openkit/config-schema';
 import { compareCodeUnits } from '@openkit/protocol';
 import { NativeEnvironmentRecordSchema } from '@openkit/worker-protocol';
 import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
@@ -19,7 +19,11 @@ import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
-import { admitWorkerImageEnvironmentOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
+import type { PairedWorkerImage } from '../diagnostics/release-identity.js';
+import {
+  admitWorkerImageEnvironmentOffMain,
+  readWorkerImageEnvironmentOffMain,
+} from '../hosts/nanohost-desired-objects-storage-ops.js';
 import { type OperationAdmissionOwner, workspaceAuthority } from '../operation-admission.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { isWorkspaceOperationAuthorized } from '../policy/operation-authorizer.js';
@@ -43,7 +47,9 @@ import {
   finishWorkerEnvironmentActivateOffMain,
   readWorkerEnvironmentAudienceAndWorkOffMain,
   startWorkerEnvironmentActivateOffMain,
+  workerImageSelections,
 } from './worker-environment-storage-ops.js';
+import { namedWorkerDigest, workerImageChoice } from './worker-image-choice.js';
 
 type ConfigFiles = Pick<AsyncRuntimeConfigFileService, 'readFile' | 'updateFile'>;
 type EstablishedConfiguration = NonNullable<ActivateWorkerEnvironmentResponse['configuration']>;
@@ -88,6 +94,7 @@ export interface CreateWorkerEnvironmentAffectedStorageDeriverInput {
 /** Dependencies for off-Main exact candidate activation. */
 export interface CreateWorkerEnvironmentActivationInput {
   readonly dataRoot: string;
+  readonly release: PairedWorkerImage | null;
   readonly admission: OperationAdmissionOwner;
   readonly runtimeEffects: Pick<WorkerEnvironmentRuntimeEffects, 'inspectImage'>;
   readonly configFilesForActor: (actor: Actor) => ConfigFiles;
@@ -192,6 +199,7 @@ export function createWorkerEnvironmentActivation(
       });
       if (
         !inspection.environmentDefaults ||
+        workerImageChoice(inspection.imageDigest, dependencies.release).kind === 'index' ||
         inspection.imageDigest !== currentCandidate.resolved.image.digest ||
         inspection.environmentDefaults.defaultsDigest !== confirmedDefaults.defaultsDigest
       ) {
@@ -213,6 +221,25 @@ export function createWorkerEnvironmentActivation(
         request.target,
         currentCandidate.resolved.image
       );
+
+      // Check both keys before accepting the activation. The new choice is recorded only after save.
+      const history = workerImageSelections(dataRoot);
+      try {
+        const previous = await activeWorkerDigest(
+          dataRoot,
+          configurationUpdate.previousImage,
+          dependencies.release,
+          inspection.layout.platform
+        );
+        if (previous) await history.record(request.target.agentId, previous);
+        await history.has(request.target.agentId, inspection.imageDigest);
+      } catch (cause) {
+        throw new WorkerEnvironmentOperationError(
+          'unavailable',
+          'Core could not verify the Worker image selection history. The Agent file was not changed.',
+          { cause }
+        );
+      }
 
       // Persist confirmed image defaults in nanohost.sqlite before config reload can resolve a package.
       await admitWorkerImageEnvironmentOffMain(
@@ -274,6 +301,7 @@ export function createWorkerEnvironmentActivation(
         } else {
           configuration = configurationUpdate.configuration;
         }
+        await history.record(request.target.agentId, inspection.imageDigest);
         reloadApplied = (await dependencies.reloadRuntimeConfig()).status === 'applied';
       } catch {
         reloadApplied = false;
@@ -634,11 +662,8 @@ async function prepareAgentConfigurationUpdate(
   configFiles: ConfigFiles,
   configuration: WorkerEnvironmentConfiguration,
   target: WorkerEnvironmentTarget,
-  image: ReadWorkerEnvironmentResolvedCandidate['resolved']['image']
-): Promise<
-  | { readonly content: string; readonly configuration: null }
-  | { readonly content: null; readonly configuration: EstablishedConfiguration }
-> {
+  image: Pick<ReadWorkerEnvironmentResolvedCandidate['resolved']['image'], 'digest'>
+) {
   let read: Awaited<ReturnType<ConfigFiles['readFile']>>;
   try {
     read = await configFiles.readFile(configuration.fileId);
@@ -660,6 +685,7 @@ async function prepareAgentConfigurationUpdate(
     );
   }
   const current = parseAgentConfiguration(read.content, target);
+  const previousImage = current.runtime.image;
   const pinnedImage = {
     kind: 'reference' as const,
     pullPolicy: 'never' as const,
@@ -667,6 +693,7 @@ async function prepareAgentConfigurationUpdate(
   };
   if (JSON.stringify(current.runtime.image) === JSON.stringify(pinnedImage)) {
     return {
+      previousImage,
       content: null,
       configuration: { fileId: read.file.id, revision: read.file.revision },
     };
@@ -693,7 +720,82 @@ async function prepareAgentConfigurationUpdate(
       'Agent configuration cannot accept the resolved image digest.'
     );
   }
-  return { content, configuration: null };
+  return { previousImage, content, configuration: null };
+}
+
+/** An index reference is not the platform image that the Host selected. */
+export async function activeWorkerDigest(
+  dataRoot: string,
+  image: AuthoredAgentConfig['runtime']['image'],
+  release: PairedWorkerImage | null,
+  host?: { os: string; architecture: string }
+) {
+  const ref = image.kind === 'reference' ? image.ref : null;
+  const pin = namedWorkerDigest(ref);
+  const choice = workerImageChoice(pin, release);
+  if (choice.kind === 'index' && host) {
+    const platform = `${host.os}/${host.architecture}`;
+    return release?.platforms.find((p) => p.platform === platform)?.digest ?? null;
+  }
+  if (choice.kind === 'platform') return choice.key;
+  const inputDigest = commandInputHash(materializeRuntimeImage(image));
+  const settled = async (imageDigest: string | null) => {
+    const { defaults } = await readWorkerImageEnvironmentOffMain(dataRoot, {
+      imageDigest,
+      inputDigest,
+      mode: 'defaults',
+    });
+    return defaults?.imageDigest ?? null;
+  };
+  // An index can settle to a different digest. Activation then pins that platform in
+  // the Agent file, so its declaration no longer has the original acquisition hash.
+  const digest = await settled(null);
+  if (digest) {
+    const resolved = workerImageChoice(digest, release);
+    if (resolved.kind === 'index' || (choice.kind === 'index' && resolved.kind !== 'platform'))
+      return null;
+    return digest;
+  }
+  if (!pin || choice.kind === 'index') return null;
+  return (await settled(pin)) === pin ? pin : null;
+}
+
+/** Compare the actual Agent file to the admitted manifest before preparing its revision-bound edit. */
+export async function planWorkerImageSelection(
+  files: AsyncRuntimeConfigFileService,
+  agent: AuthoredAgentConfig,
+  digest: string
+) {
+  const { files: entries } = await files.listFiles();
+  for (const file of entries) {
+    if (file.kind !== 'agent' || !file.revision) continue;
+    const read = await files.readFile(file.id);
+    const current = AuthoredAgentConfigSchema.safeParse(
+      parse(read.content, [], { allowTrailingComma: true })
+    );
+    if (!current.success || current.data.id !== agent.id) continue;
+    if (commandInputHash(current.data) !== commandInputHash(agent))
+      throw new Error('Loaded Worker configuration changed.');
+    const expectedRevision = file.revision;
+    const { content } = await prepareAgentConfigurationUpdate(
+      files,
+      { fileId: file.id, expectedRevision },
+      { kind: 'agent', agentId: agent.id },
+      { digest }
+    );
+    if (!content) throw new Error('Worker image selection changed.');
+    return async () => {
+      const written = await files.updateFile({
+        content,
+        expectedRevision,
+        id: file.id,
+        kind: 'agent',
+      });
+      if (written.file.id !== file.id || written.file.kind !== 'agent' || !written.file.revision)
+        throw new Error('Worker image selection outcome is unknown.');
+    };
+  }
+  throw new Error('Worker Agent configuration not found.');
 }
 
 function parseAgentConfiguration(content: string, target: WorkerEnvironmentTarget) {

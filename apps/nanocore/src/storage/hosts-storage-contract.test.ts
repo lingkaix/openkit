@@ -17,6 +17,7 @@ import { listServerAuditEvents } from '../audit-events.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createHostsModule } from '../composition/hosts.js';
 import { createModules } from '../composition/modules.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { createNanoHostCalls } from '../hosts/nanohost-calls.js';
 import {
   mutateNanoHostDesiredObjectsOffMain,
@@ -640,6 +641,7 @@ describe('Hosts shared off-Main storage contract', () => {
       dataRoot,
       admission: { dataRoot },
       mode: 'server',
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       runtimeConfig: {
         current: () => ({
           openKitConfig: {

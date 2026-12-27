@@ -33,7 +33,7 @@ for path in /usr/local/lib/codex /usr/local/lib/openkit/pi-runtime-host /usr/loc
 done
 
 # Resolve dependencies from the same package roots the production adapters use.
-node --input-type=module <<'JS'
+timeout --kill-after=10s 480s node --input-type=module <<'JS'
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
@@ -41,8 +41,8 @@ import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createSmokeSession } from '/usr/local/lib/openkit/smoke-session.mjs';
-import { LIFECYCLE_DEFAULTS, WORKER_ADAPTERS, WorkerHarness } from '/usr/local/lib/openkit/worker-shim/dist/index.js';
+import { connectSmokeBridge, createSmokeSession } from '/usr/local/lib/openkit/smoke-session.mjs';
+import { LIFECYCLE_DEFAULTS, openSandboxIntegration, SANDBOX_INTEGRATION_TARGET, WORKER_ADAPTERS, WorkerHarness } from '/usr/local/lib/openkit/worker-shim/dist/index.js';
 import { loadPiMcpInternals } from '/usr/local/lib/openkit/pi-runtime-host/dist/capability-mcp.js';
 import { PiRuntimeHost } from '/usr/local/lib/openkit/pi-runtime-host/dist/host.js';
 
@@ -85,28 +85,19 @@ for (const require of [shimRequire, hostRequire, piRequire]) {
 }
 console.log('Pinned runtime identities and patched Pi SDK/search closure OK');
 
-// Packaging dry run: admitted static adapters open, inspect and close without a provider Turn.
+// Each admitted adapter reads one synthetic batch over loopback, without a provider.
 // The installed DeepSeek pin must refuse admission before native work (#773).
-// The in-memory Integration boundary admits only synthetic session loopback credentials.
 for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()) {
   const suffix = String(index + 1).padStart(12, '0');
   const launchId = `launch_00000000-0000-7000-8000-${suffix}`;
   const root = `/openkit/sessions/${launchId}`;
   const threadId = `th_00000000-0000-7000-8000-${suffix}`;
   const runtimeRoot = `/openkit/threads/${threadId}/${runtime}`;
-  const captureRoot = `${runtimeRoot}/capture/${packageFixture.scope.turnId}`;
+  const turnId = `tu_00000000-0000-7000-8000-${suffix}`;
+  const captureRoot = `${runtimeRoot}/capture/${turnId}`;
   const workSlot = `/workspace/worktrees/${launchId}-${randomBytes(16).toString('hex')}`;
-  const loopbacks = new Map();
-  const integration = {
-    registerSessionLoopback(id, credentials) {
-      assert.equal(loopbacks.has(id), false);
-      loopbacks.set(id, credentials);
-    },
-    destroySessionLoopback(id) { loopbacks.delete(id); },
-    // Opaque component address only; this dry run binds no credential agent socket.
-    async openCredentialAgentSocket(id) { return `/tmp/openkit-component-agent-${id}.sock`; },
-    workerControlFetch() { throw new Error('Image smoke must not perform a Turn request.'); },
-  };
+  const integration = await openSandboxIntegration();
+  const bridge = connectSmokeBridge(SANDBOX_INTEGRATION_TARGET);
   const harness = new WorkerHarness({
     integration,
     rootDirectory: join(root, 'harness'),
@@ -119,6 +110,9 @@ for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()
     const aep = structuredClone(packageFixture);
     aep.scope.launchId = launchId;
     aep.scope.threadId = threadId;
+    aep.scope.turnId = turnId;
+    const session = createSmokeSession(harness, runtime, aep.scope, LIFECYCLE_DEFAULTS.nativeOpenMs);
+    aep.extensions.openkit.turnInput = session.turnInput;
     aep.control.transcript.root = captureRoot;
     aep.control.transcript.eventsPath = join(captureRoot, 'events.jsonl');
     aep.control.transcript.itemsPath = join(captureRoot, 'items.jsonl');
@@ -129,35 +123,40 @@ for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()
     aep.extensions.openkit.sessionWorkspace.layout.slots[0].path = workSlot;
     await writeFile(packagePath, JSON.stringify(aep), { mode: 0o600 });
     assert.deepEqual(JSON.parse(await readFile(packagePath, 'utf8')), aep);
-    // Smoke hands off immediately, so the existing native open allowance is still intact.
-    const session = createSmokeSession(harness, runtime, aep.scope, LIFECYCLE_DEFAULTS.nativeOpenMs);
+    await integration.ready;
     const opened = await session.open();
     if (opened.disposition === 'succeeded') activeSession = session;
     if (runtime === 'deepseek') {
       assert.equal(opened.disposition, 'refused', 'DeepSeek ambiguous pin must refuse');
       assert.equal(opened.body.reasonCode, 'unsupported');
-      assert.equal(loopbacks.size, 0);
+      await assert.rejects(integration.openCredentialAgentSocket(launchId));
       await assert.rejects(lstat(join(runtimeRoot, 'native')), { code: 'ENOENT' });
       console.log('DeepSeek ambiguous pin refused before native work OK');
       continue;
     }
-    assert.equal(opened.disposition, 'succeeded', `${runtime} shim dry run open: ${JSON.stringify(opened)}`);
+    assert.equal(opened.disposition, 'succeeded', `${runtime} shim dry run open`);
     const inspected = await session.inspect();
     assert.equal(inspected.disposition, 'succeeded', `${runtime} shim dry run inspect`);
     console.log(`${runtime} shim dry run open/inspect OK`);
     assert.equal((await lstat(join(runtimeRoot, 'native'))).isDirectory(), true, `${runtime} retained native directory`);
-    await mkdir(captureRoot, { recursive: true });
+    await session.runTurn(aep.snapshotId, bridge.records);
+    console.log(`${runtime} matching input.consumed OK`);
     const output = join(captureRoot, 'image-smoke.jsonl');
     await writeFile(output, '{"imageSmoke":true}\n');
     assert.equal(await readFile(output, 'utf8'), '{"imageSmoke":true}\n');
     await rm(output);
     console.log(`${runtime} retained capture read/write OK`);
   } finally {
-    if (activeSession) {
-      const closed = await activeSession.close();
-      assert.equal(closed.disposition, 'succeeded', `${runtime} shim dry run close: ${JSON.stringify(closed)}`);
-      assert.equal(loopbacks.size, 0);
-      console.log(`${runtime} shim dry run close OK`);
+    try {
+      if (activeSession) {
+        const closed = await activeSession.close();
+        assert.equal(closed.disposition, 'succeeded', `${runtime} shim dry run close`);
+        await assert.rejects(integration.openCredentialAgentSocket(launchId));
+        console.log(`${runtime} shim dry run close OK`);
+      }
+    } finally {
+      bridge.close();
+      await integration.close();
     }
     await rm(root, { recursive: true, force: true });
     await rm(runtimeRoot, { recursive: true, force: true });

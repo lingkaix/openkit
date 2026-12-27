@@ -452,6 +452,8 @@ export class OutsideHost {
   ) => HarnessAnswer | undefined | Promise<HarnessAnswer | undefined> = () => undefined;
   /** What the Host finds when it looks at the Worker image. */
   image: Json = { digest: IMAGE_DIGEST, ...INSPECTED };
+  /** Per-reference results for a Host with several images. Null holds just this pull open. */
+  readonly imagesByReference = new Map<string, Json | null>();
   /** Additional per-digest image inspect answers, when a case prepares an updated image. */
   readonly images = new Map<string, Json>();
   /** Digest returned by `image.acquire` (defaults to `IMAGE_DIGEST`). */
@@ -791,7 +793,13 @@ export class OutsideHost {
         ) {
           continue;
         }
-        if (kind === 'image' && object.want === 'run' && !this.answersImages) {
+        if (
+          kind === 'image' &&
+          object.want === 'run' &&
+          (!this.answersImages ||
+            (object.spec.operation === 'acquire' &&
+              this.imagesByReference.get(object.spec.imageReference) === null))
+        ) {
           this.openImages += 1;
           continue;
         }
@@ -935,7 +943,11 @@ export class OutsideHost {
           /^sha256:[0-9a-f]{64}$/.test(object.spec.imageReference)
             ? object.spec.imageReference
             : this.acquireDigest;
-        await done({ digest: acquiredDigest });
+        const image =
+          object.spec.operation === 'acquire'
+            ? this.imagesByReference.get(object.spec.imageReference)
+            : undefined;
+        await done({ digest: image?.digest ?? acquiredDigest });
       }
     } else if (object.kind === 'sandbox') {
       if (object.want === 'absent') await this.#remove(object.id, object.spec);

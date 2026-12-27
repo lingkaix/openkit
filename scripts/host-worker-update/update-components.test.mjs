@@ -420,6 +420,22 @@ test('shared parameter admission is effect-free and rejects unknown instructions
   assert.deepEqual(f.calls, []);
 });
 
+test('updates App and NanoHost without a Worker request or a Worker grant by default', async (t) => {
+  const f = await fixture(t);
+  delete f.p.worker;
+  f.p.grant.operations = ['app-update', 'nanohost'];
+  const out = await run(f);
+  assert.equal(out.outcome, 'passed');
+  assert.equal(out.components.app.outcome, 'passed');
+  assert.equal(out.components.nanohost.outcome, 'passed');
+  assert.ok(!f.calls.some((op) => op.startsWith('worker-environment.')));
+  assert.deepEqual(out.components.worker, {
+    outcome: 'not-run',
+    notice:
+      'Agents without a worker-environment-maintenance permission in Server Policy stay on their current Worker image until you select another image manually.',
+  });
+});
+
 test('runs actual App, restored NanoHost and Worker stages in their mandatory order', async (t) => {
   const f = await fixture(t);
   const out = await run(f);

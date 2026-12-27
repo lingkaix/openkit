@@ -47,6 +47,7 @@ import {
   parseLoadedResourceCatalogText,
   projectEffectiveWorkspaceMcpCatalog,
 } from '../catalog/resource-catalog.js';
+import { carryWorkerImageNotices } from '../diagnostics/setup.js';
 import {
   assertConfiguredModelsHaveKnownContext,
   resolveLogicalModelCatalog,
@@ -801,6 +802,7 @@ export function createRuntimeConfigManager(
     const previous = current;
     installTls?.();
     current = next;
+    carryWorkerImageNotices(previous.agentManifests, next.agentManifests);
     installed(previous, next);
     if (isPaused(previous) && !isPaused(next)) for (const resumed of resumeListeners) resumed();
   }

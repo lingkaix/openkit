@@ -10,6 +10,7 @@ import {
   SOURCE_BUILD_WORKER_IMAGE,
 } from './release-worker-image.js';
 
+export type { PairedWorkerImage } from './release-worker-image.js';
 export { DEV_WORKER_IMAGE_REF, type ReleaseWorkerImageResolution, SOURCE_BUILD_WORKER_IMAGE };
 
 /** Complete release identity fact read once at startup and handed down without later file reads. */

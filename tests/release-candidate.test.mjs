@@ -16,10 +16,10 @@ import {
 import { publicationInputsAt } from '../scripts/release-publication-check.mjs';
 
 /** A complete digest-only candidate, observed in the exact workflow run that produced it. */
-function fixture() {
+function fixture(sha = 'a'.repeat(40)) {
   const context = {
     repository: 'example/openkit',
-    sha: 'a'.repeat(40),
+    sha,
     tag: 'v0.1.0-rc.99',
     inputs: 'b'.repeat(64),
     proof: { runId: 41, attempt: 2, jobId: 900 },
@@ -137,8 +137,7 @@ console.log(JSON.stringify({reason:'build-finished', success:true}));
 /** The index record that the Worker stage of the same run attempt leaves for the App build. */
 function workerRecord({ sha = 'a'.repeat(40), ...change } = {}) {
   return {
-    ...fixture().record,
-    sha,
+    ...fixture(sha).record,
     id: 'worker-runtimes',
     image: 'ghcr.io/example/openkit-worker-runtimes',
     digest: `sha256:${'e'.repeat(64)}`,
@@ -180,6 +179,33 @@ test('an App build takes the Worker image only from the index record of its own 
     `OPENKIT_WORKER_IMAGE=${workerImage.reference}\nOPENKIT_WORKER_IMAGE_PLATFORMS=linux/amd64=sha256:${'1'.repeat(64)} linux/arm64=sha256:${'2'.repeat(64)}`
   );
 });
+
+for (const platform of ['linux/amd64', 'linux/arm64']) {
+  test(`an App build requires the exact Worker smoke pass for ${platform}`, () => {
+    const { context } = fixture();
+    const own = { ...context, runId: 41, attempt: 2 };
+    for (const change of [
+      'missing platform',
+      'duplicate',
+      'missing smoke',
+      'failure',
+      'sha',
+      'digest',
+    ]) {
+      const record = workerRecord();
+      const entry = record.platforms.find((p) => p.platform === platform);
+      if (change === 'missing platform')
+        record.platforms = record.platforms.filter((p) => p !== entry);
+      if (change === 'duplicate')
+        entry.platform = record.platforms.find((p) => p !== entry).platform;
+      if (change === 'missing smoke') delete entry.smoke;
+      if (change === 'failure') entry.smoke.conclusion = 'failure';
+      if (change === 'sha') entry.smoke.sha = 'b'.repeat(40);
+      if (change === 'digest') entry.smoke.digest = record.digest;
+      assert.throws(() => workerImageOf(record, own), /Candidate refused:/, change);
+    }
+  });
+}
 
 for (const [name, carried, expected] of [
   ['records an App that carries its Worker image', workerImage, 0],

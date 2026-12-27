@@ -10,6 +10,7 @@ import { createExecutionModule } from '../composition/execution.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { createHostsModule, type HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { readNanoHostDesiredObjectOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
 import {
   NanoHostEffectNotEnqueuedError,
@@ -1136,6 +1137,7 @@ describe('The deletion of a Worker storage', () => {
     const execution = createExecutionModule(
       {
         dataRoot: fixture.dataRoot,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
         mode: 'local',
         admission,
         runtimeConfig: {
@@ -1708,6 +1710,7 @@ describe('The deletion of a Worker storage', () => {
     const restartedExecution = createExecutionModule(
       {
         dataRoot: fixture.dataRoot,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
         mode: 'local',
         admission,
         runtimeConfig: {

@@ -18,8 +18,16 @@ This directory lets an administrator look after the persistent storage of Worker
 
 An activation is refused with `thread_busy` while other work runs in its Thread. Values of the default environment are taken over only with the activation; before that only their names are shown. An image that the Agent already uses can be activated again to confirm its defaults.
 
+## Automatic selection after an App update
+
+`worker-image-upkeep.ts` records the active platform digest at startup. When the Host is ready, `worker-image-maintenance.ts` checks the Worker image paired with this App. A manual `worker-environment-maintenance` permission in Server Policy names one Agent. Core checks the permission and its author's current authority again before it admits defaults and before it changes the Agent file.
+
+The current image must come from the same distribution repository. Core checks the Host settlement and the original `image.acquire` request in Core, not the image labels. The new platform image must have the same default settings and storage layout. Running Turns keep their image. The next Turn uses the selected image. For a custom image or changed settings, prepare the image and activate it by hand.
+
+To roll back a Worker, prepare and activate the previous image. Core records the current digest before changing the file and the selected digest after changing it. It does not select the same image again automatically for this Agent. `diagnostics.setup` explains skipped updates without changing readiness. To roll back the App to a version without this permission, first remove all `worker-environment-maintenance` statements from Server Policy. The older Core refuses the whole document if it contains this permission.
+
 ## Verification
 
 ```bash
-pnpm --filter @openkit/nanocore exec vitest run src/storage/worker-environment-e2e.test.ts src/storage/worker-environment-preparation.test.ts src/storage/worker-storage-deletion.test.ts
+pnpm --filter @openkit/nanocore exec vitest run src/worker-environments/worker-image- src/storage/worker-environment-e2e.test.ts src/storage/worker-environment-preparation.test.ts src/storage/worker-storage-deletion.test.ts
 ```

@@ -33,10 +33,12 @@ const parameters = z.strictObject({
       .refine((value) => value === value.toLowerCase()),
     previousEffectiveStateDigest: digest,
   }),
-  worker: z.strictObject({
-    prepare: WorkerEnvironmentPrepareInputSchema.omit({ declaration: true }),
-    activationRequestId: ActivateWorkerEnvironmentRequestSchema.shape.requestId,
-  }),
+  worker: z
+    .strictObject({
+      prepare: WorkerEnvironmentPrepareInputSchema.omit({ declaration: true }),
+      activationRequestId: ActivateWorkerEnvironmentRequestSchema.shape.requestId,
+    })
+    .optional(),
 });
 
 /** Only fixed local diagnostic text can escape a component or enter its result. */
@@ -55,7 +57,8 @@ export function admitComponentParameters(params) {
     const parsed = parameters.safeParse(input);
     requireFact(parsed.success, 'closed release and component inputs required');
     requireFact(
-      parsed.data.worker.prepare.requestId !== parsed.data.worker.activationRequestId,
+      !parsed.data.worker ||
+        parsed.data.worker.prepare.requestId !== parsed.data.worker.activationRequestId,
       'distinct Worker request IDs required'
     );
     return parsed.data;
@@ -66,7 +69,7 @@ export function admitComponentParameters(params) {
 }
 
 /**
- * Run the actual App, NanoHost and Worker stages once, in that fixed order.
+ * Update the App and NanoHost, then activate a Worker image only on explicit request.
  * Protected current authority and independently verified old/target archives admit the App-first pair before App effects.
  * Prior-component readers close over actual results from this invocation; caller assertions cannot replace them.
  * Each owner retains its own effects and evidence, while failure leaves all dependent stages unproved.
@@ -113,7 +116,7 @@ export async function updateComponents(target, params, evidenceDir, io) {
     };
     const admission = await admitNanoHostReleasePair(target, nanoHostParams, io);
     requireFact(
-      admission.grant.operations.includes('worker-environment'),
+      !p.worker || admission.grant.operations.includes('worker-environment'),
       'complete component authority required'
     );
     const appParams = { ...common, ...p.app };
@@ -242,32 +245,37 @@ export async function updateComponents(target, params, evidenceDir, io) {
       'NanoHost did not establish its own successful result'
     );
     result.components.nanohost = { outcome: 'passed', reference: nanohost.reference };
-    result.stage = 'worker';
-    result.components.worker.outcome = 'unknown';
-    const worker = await updateWorkerEnvironment(
-      target,
-      {
-        ...common,
-        ...p.worker,
-        previousPhysicalEpoch: nanohost.before.physicalEpoch,
-        nanoHostReplacementReference: nanohost.reference,
-      },
-      path.join(evidenceDir, 'worker'),
-      {
-        ...componentIO,
-        archiveAttribution: async () => io.archiveAttribution('target'),
-        replacementObservation: async () => structuredClone(nanohost),
-      }
-    );
-    requireFact(
-      worker.outcome === 'activated',
-      'Worker did not establish its own activation result'
-    );
-    result.components.worker = {
-      outcome: 'activated',
-      prepareRequestId: worker.prepared.requestId,
-      activationRequestId: worker.activation.requestId,
-    };
+    if (!p.worker) {
+      result.components.worker.notice =
+        'Agents without a worker-environment-maintenance permission in Server Policy stay on their current Worker image until you select another image manually.';
+    } else {
+      result.stage = 'worker';
+      result.components.worker.outcome = 'unknown';
+      const worker = await updateWorkerEnvironment(
+        target,
+        {
+          ...common,
+          ...p.worker,
+          previousPhysicalEpoch: nanohost.before.physicalEpoch,
+          nanoHostReplacementReference: nanohost.reference,
+        },
+        path.join(evidenceDir, 'worker'),
+        {
+          ...componentIO,
+          archiveAttribution: async () => io.archiveAttribution('target'),
+          replacementObservation: async () => structuredClone(nanohost),
+        }
+      );
+      requireFact(
+        worker.outcome === 'activated',
+        'Worker did not establish its own activation result'
+      );
+      result.components.worker = {
+        outcome: 'activated',
+        prepareRequestId: worker.prepared.requestId,
+        activationRequestId: worker.activation.requestId,
+      };
+    }
     result.stage = 'complete';
     result.outcome = 'passed';
     return result;
