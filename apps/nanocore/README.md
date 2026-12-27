@@ -14,6 +14,8 @@ NanoCore is the Core server of OpenKit. It keeps every durable record, decides w
 
 The Gateway checks the exact model name against the configuration before checking permission and live supply. Conversation targets and Worker setup give every reader the same explanation. Only administrators see route details in Models and providers. When a provider refuses a request, throttles it or does not answer, Workers and internal Agents give the same advice for the same failure.
 
+Core supplies [provider and Agent files](../../skills/openkit-ops/references/nanocore-data-root-config.en.md#scope-model) only while initializing a new Data Root.
+
 ## How The Process Is Built
 
 1. `src/index.ts` runs the start and the end of the process. [Bootstrap](src/bootstrap/README.md) has the order of the steps. Startup and reload use the same [configuration reader](src/config/README.md) for Gateway settings.

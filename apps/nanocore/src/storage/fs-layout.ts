@@ -1,12 +1,4 @@
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
+import { copyFileSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -268,7 +260,7 @@ export function ensureLayoutDirectories(
     logs: resolveDataRootPath(root, 'logs'),
   };
 
-  ensureDataRootLayoutMarker(root);
+  ensureDataRootLayoutMarker(root, options);
 
   for (const path of Object.values(paths).filter(
     (path) => path !== paths.root && path !== paths.server
@@ -276,13 +268,11 @@ export function ensureLayoutDirectories(
     ensureLayoutDirectory(path);
   }
 
-  ensureConfigTemplateSurface(root, options);
-
   return paths;
 }
 
 /**
- * Creates only the operator-authored config surface and committed templates.
+ * Restores missing root files. Only the first initialization supplies providers and Agents.
  *
  * @param root Data root directory to prepare for config loading.
  */
@@ -297,12 +287,13 @@ export function ensureConfigTemplateSurface(
   // Config setup can run before the marker writer and create its Data Root ancestors.
   ensureCanonicalDirectory(resolve(root), 0o777, 'retry-creation');
   for (const path of [configRoot, providersRoot, agentsRoot]) {
-    mkdirSync(path, { recursive: true });
+    ensureLayoutDirectory(path);
   }
 
   copyRootConfigTemplates(configRoot);
-  copyConfigTemplates(providersRoot, 'providers', true, options?.releaseWorkerImage);
-  copyConfigTemplates(agentsRoot, 'agents', false, options?.releaseWorkerImage);
+  if (existsSync(dataRootLayoutMarkerPath(root))) return;
+  copyConfigTemplates(providersRoot, 'providers');
+  copyConfigTemplates(agentsRoot, 'agents', options?.releaseWorkerImage);
 }
 
 /**
@@ -568,7 +559,10 @@ function dataRootLayoutMarkerPath(root: string): string {
  *
  * @param root Data root directory.
  */
-function ensureDataRootLayoutMarker(root: string): void {
+function ensureDataRootLayoutMarker(
+  root: string,
+  options?: { readonly releaseWorkerImage: ReleaseWorkerImageResolution }
+): void {
   const markerPath = dataRootLayoutMarkerPath(root);
 
   const markerExists = existsSync(markerPath);
@@ -585,7 +579,16 @@ function ensureDataRootLayoutMarker(root: string): void {
 
   ensureCanonicalDirectory(dirname(markerPath), 0o777, 'retry-creation');
   if (markerExists) readDataRootLayoutMarker(root);
-  else writeBootLayoutMarker(markerPath);
+  // Direct layout initialization also supplies every file before committing the marker.
+  ensureConfigTemplateSurface(root, options);
+  if (!markerExists) {
+    // A retry can see files whose directory entries were not acknowledged.
+    const config = resolveDataRootPath(root, 'config');
+    syncCanonicalDirectory(join(config, 'providers'));
+    syncCanonicalDirectory(join(config, 'agents'));
+    syncCanonicalDirectory(config);
+    writeBootLayoutMarker(markerPath);
+  }
 }
 
 /** Commits the fresh deployment marker with native create permissions. */
@@ -1001,30 +1004,34 @@ function copyRootConfigTemplates(configRoot: string): void {
  *
  * @param targetRoot Config directory under the data root.
  * @param templateKind Config template kind.
- * @param copyMissingTemplates Whether to copy missing templates into populated directories.
  */
 function copyConfigTemplates(
   targetRoot: string,
   templateKind: 'providers' | 'agents',
-  copyMissingTemplates: boolean,
   releaseWorkerImage?: ReleaseWorkerImageResolution
 ): void {
   const templateRoot = findConfigTemplateRoot(templateKind);
 
-  if (!templateRoot || (!copyMissingTemplates && readdirSync(targetRoot).length > 0)) {
-    return;
-  }
+  if (!templateRoot) throw new Error(`Missing configuration templates for ${templateKind}.`);
 
   const pinnedWorkerImageRef =
     templateKind === 'agents' && releaseWorkerImage?.status === 'pinned'
       ? releaseWorkerImage.reference
       : null;
 
-  for (const fileName of readdirSync(templateRoot).sort()) {
-    if (!fileName.endsWith(CONFIG_TEMPLATE_SUFFIXES[templateKind])) {
-      continue;
-    }
+  const files = readdirSync(templateRoot)
+    .filter((name) => name.endsWith(CONFIG_TEMPLATE_SUFFIXES[templateKind]))
+    .sort();
+  // Before the marker, a subset of shipped names can be an interrupted copy.
+  if (
+    templateKind === 'agents' &&
+    readdirSync(targetRoot).some(
+      (name) => name.endsWith(CONFIG_TEMPLATE_SUFFIXES.agents) && !files.includes(name)
+    )
+  )
+    return;
 
+  for (const fileName of files) {
     const sourcePath = join(templateRoot, fileName);
     const seededName =
       templateKind === 'providers' && EXAMPLE_PROVIDER_TEMPLATE_FILES.has(fileName)
@@ -1051,7 +1058,15 @@ function copyConfigTemplates(
               (_match, field) => `${field}${JSON.stringify(pinnedWorkerImageRef)}`
             )
           : template;
-    writeFileSync(targetPath, content, { encoding: 'utf8', flag: 'wx' });
+    // An interrupted copy may be retried. Never expose a partial file or replace an authored one.
+    writeCanonicalFileAtomic(
+      targetPath,
+      content,
+      Buffer.byteLength(content),
+      undefined,
+      {},
+      'create'
+    );
   }
 }
 

@@ -24,7 +24,7 @@ import {
 } from '../llm/logical-models.js';
 import { LOCAL_LLM_PROFILE_ID, LOCAL_SPEECH_PROFILE_ID } from '../local-ai/profiles.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { ensureLayout } from '../storage/fs-layout.js';
+import { ensureConfigTemplateSurface, ensureLayout } from '../storage/fs-layout.js';
 import { parseJsoncObject } from './jsonc.js';
 import { loadProviderProfiles } from './providers-loader.js';
 
@@ -250,7 +250,7 @@ describe('loadProviderProfiles', () => {
   it('preserves published Provider candidates when a missing template cannot allocate', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-provider-template-entropy-'));
     try {
-      ensureLayout(dataRoot);
+      ensureConfigTemplateSurface(dataRoot);
       const providersRoot = join(dataRoot, 'config', 'providers');
       const missing = join(providersRoot, 'openai-default.provider.jsonc');
       rmSync(missing);

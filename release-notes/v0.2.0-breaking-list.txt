@@ -199,3 +199,4 @@
 # A Workspace backup now includes encrypted secret values. Keep the master key separate from the backup.
 # `vault.reference-rebind` creates a new item with a new ID and no grants. The original item stays unbound.
 # `vault.secret-revoke` and `vault.secret-emergency-revoke` list earlier Workspace backups that may still hold the encrypted value.
+# An update does not add, replace or restore supplied provider and Agent files. New defaults arrive only with a fresh installation.

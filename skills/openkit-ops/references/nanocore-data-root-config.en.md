@@ -8,6 +8,8 @@ This manual describes the authored JSONC configuration loaded by NanoCore from `
 
 ## Scope Model
 
+Core supplies provider, example and Agent files only when it initializes a new Data Root. To start with only your own Agents, give at least one `.agent.jsonc` file a name outside the supplied set. If you use only supplied names, Core preserves your files and adds the missing Agents. Restarts and updates preserve deletions. Core creates missing files directly under `config/` (`server.jsonc`, `gateway.jsonc`, `internal-role-profiles.jsonc` and `model-catalog.jsonc`) at startup and leaves existing files in place.
+
 OpenKit configuration has three composition scopes.
 
 | Scope | Role | Canonical files |

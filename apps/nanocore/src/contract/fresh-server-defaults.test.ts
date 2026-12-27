@@ -1,9 +1,12 @@
 // openkit-test-platform: posix
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
+import { parse } from 'jsonc-parser';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   copyRoot,
@@ -302,6 +305,74 @@ const CONNECT_PROVIDER =
   'No model has a usable provider now. Connect a provider. To use one of your own, choose it in the route of a model.';
 
 describe('fresh server defaults (Standard 9)', () => {
+  it('keeps a deleted supplied provider absent across restart and accepts a new connection', async () => {
+    const { core, dataRoot, admin, operator } = await openFreshServer();
+    const id = 'providers/openrouter-default.provider.jsonc';
+    const path = join(dataRoot, 'config', id);
+    const connect = async (server: typeof core) => {
+      const apiKey = randomUUID();
+      neverInReplies(apiKey, 'OpenRouter test key');
+      ok(
+        await server.call(
+          'vault.provider-api-key-set',
+          { providerId: 'openrouter', apiKey },
+          operator
+        )
+      );
+    };
+    const models = async (server: typeof core) =>
+      ok(await server.call('diagnostics.app', {}, admin.session)).gateway.models;
+    await connect(core);
+    const connected = await models(core);
+    expect(connected).toHaveLength(4);
+    for (const model of connected)
+      expect(model.routes).toContainEqual(
+        expect.objectContaining({ providerProfileId: 'openrouter', available: true })
+      );
+    const { file, content } = ok(await core.call('runtime.file-read', { id }, operator));
+    ok(
+      await core.call(
+        'runtime.file-delete',
+        { id, kind: 'provider', expectedRevision: file.revision },
+        operator
+      )
+    );
+    expect(existsSync(path)).toBe(false);
+    await core.stop();
+
+    const restarted = await startCore({
+      dataRoot,
+      mode: 'server',
+      identified: true,
+      env: { NODE_OPTIONS: officialProviderRedirectImport(upstream.origin) },
+    });
+    expect(existsSync(path)).toBe(false);
+    const disconnected = await models(restarted);
+    expect(disconnected).toHaveLength(4);
+    for (const model of disconnected) expect(model.routes).toEqual([]);
+
+    const profile = parse(content);
+    profile.secretRef = `vault://${allocateEntityId('vault')}`;
+    ok(
+      await restarted.call(
+        'runtime.file-create',
+        { id, kind: 'provider', content: JSON.stringify(profile) },
+        operator
+      )
+    );
+    await connect(restarted);
+    expect(ok(await restarted.call('runtime.reload', { mode: 'safe' }, admin.session)).status).toBe(
+      'applied'
+    );
+    const reconnected = await models(restarted);
+    expect(reconnected).toHaveLength(4);
+    for (const model of reconnected)
+      expect(model.routes).toContainEqual(
+        expect.objectContaining({ providerProfileId: 'openrouter', available: true })
+      );
+    await restarted.stop();
+  }, 120_000);
+
   it('starts clean from an empty Data Root and runs Assistant and Administration after connecting one API-key provider with zero hand edits', async () => {
     const { core, dataRoot, admin, operator } = await openFreshServer();
     const secretKey = `fixture-fresh-xai-key-${randomBytes(8).toString('hex')}`;
