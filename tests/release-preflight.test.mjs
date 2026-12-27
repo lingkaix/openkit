@@ -1312,6 +1312,29 @@ test('forward-migration preflight admits nested, mixed, future and code-unit-ord
   assert.equal(fx.run(freshSha, { tag: freshTag }).version, '0.2.0-rc.9');
 });
 
+test('forward-migration preflight consumes one ledger prefix and keeps core and drizzle.core distinct', (t) => {
+  const core = { ledger: 'drizzle.core', from: 1, to: 2 };
+  const literal = { ledger: 'drizzle.drizzle.core', from: 1, to: 2 };
+  const both = makeTaggedDrizzleRepo(t, { scopes: ['core', 'drizzle.core'] });
+  both.appendStep('drizzle.core');
+  const wrong = both.stageCandidate(both.forward(core));
+  assert.throws(() => both.run(wrong), /declared from\/to counts differ/u);
+  assert.equal(both.run(both.stageCandidate(both.forward(literal))).version, '0.0.1-rc.2');
+
+  both.appendStep('core');
+  const missing = both.stageCandidate(both.forward(literal));
+  assert.throws(() => both.run(missing), /declared from\/to counts differ/u);
+  assert.equal(both.run(both.stageCandidate(both.forward(literal, core))).version, '0.0.1-rc.2');
+
+  const ordinary = makeTaggedDrizzleRepo(t, { scopes: ['core'] });
+  ordinary.appendStep('core');
+  const unknown = ordinary.stageCandidate(ordinary.forward(literal));
+  assert.throws(
+    () => ordinary.run(unknown),
+    /declared ledger drizzle\.drizzle\.core does not match/u
+  );
+});
+
 test('forward-migration preflight admits real current-candidate six-journal advances in tagged fixtures', (t) => {
   const fx = makeTaggedDrizzleRepo(t, {
     previousTag: 'v0.2.1-rc.1',
@@ -1478,6 +1501,8 @@ test('shared release callers preserve strict forward-migration syntax without re
     { ledger: 'drizzle.services/server-knowledge', from: 3, to: 4 },
     { ledger: 'drizzle.services/billing', from: 1, to: 2 },
     { ledger: 'drizzle.Services/meta/Café', from: 1, to: 2 },
+    { ledger: 'drizzle.core', from: 1, to: 2 },
+    { ledger: 'drizzle.drizzle.core', from: 1, to: 2 },
     { ledger: 'drizzle.workspace', from: 9, to: 10 },
   ];
   const tag = 'v0.0.16-p15.1';
@@ -1658,7 +1683,6 @@ test('shared release callers preserve strict forward-migration syntax without re
     'drizzle.extensions\\nanohost',
     'drizzle.core ',
     'drizzle.core/meta/_journal.json',
-    'drizzle.drizzle.core',
     `drizzle.${DRIZZLE_ROOT}/core`,
   ];
   for (const ledger of malformedLedgers) {

@@ -29,8 +29,7 @@ const drizzleLedgerPrefix = 'drizzle.';
 /** Standalone readers can check spelling, but only preflight has both release trees. */
 function validDrizzleLedger(ledger) {
   if (typeof ledger !== 'string' || !ledger.startsWith(drizzleLedgerPrefix)) return false;
-  const scope = ledger.slice(drizzleLedgerPrefix.length);
-  return !scope.startsWith(drizzleLedgerPrefix) && isValidJournalScope(scope);
+  return isValidJournalScope(ledger.slice(drizzleLedgerPrefix.length));
 }
 
 const hasExactKeys = (value, keys) =>

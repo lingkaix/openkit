@@ -5,7 +5,7 @@ date: "2026-12-27"
 level: L1
 decider: LINE-M (a35d4a76 under 0ae45bfd), unit release-preflight-all-journals-rc9 (owner LINE-Q)
 ruling: "LINE-M a35d4a76 under 0ae45bfd: release preflight admits forward-migration declarations for every advancing NanoCore Drizzle journal present at both tagged revisions"
-discussion: "RC9 Q1 preflight brief and intake ruling on existing NanoCore Drizzle journals; LINE-Q clarification 505161a6 on exact path membership"
+discussion: "RC9 Q1 preflight brief and intake ruling on existing NanoCore Drizzle journals; LINE-Q clarification 505161a6 on exact path membership and LINE-M 55168306 on literal folder names"
 supersedes: "four-name ledger restriction in legacy:docs/specs/20260829-release_management.md line 300 and the four-ledger limitation in docs/decisions/20261226-migration_journal_order_blocks_at_landing.md line 41"
 ---
 
@@ -19,7 +19,7 @@ supersedes: "four-name ledger restriction in legacy:docs/specs/20260829-release_
 
 - Expand the hardcoded list from four names to six. Rejected. A second static list drifts whenever another journal folder is added, violates the single-discovery rule, and cannot distinguish an arbitrary checkout from the actual predecessor and candidate tags.
 - Validate membership inside `validForwardMigration` by scanning `process.cwd()` or a local checkout filesystem. Rejected. Manifest, record, promotion, and predecessor readers operate without full Git tag history, and reading an unrelated checkout's filesystem would couple admission to ambient working-tree state rather than the actual predecessor and candidate tags.
-- Require lowercase names or reserve `meta` as a directory name. Rejected. Neither rule comes from journal discovery. Both would exclude valid folders present on both revisions. The suffix `meta/_journal.json` identifies a journal file, not a scope.
+- Require lowercase names or reserve `meta` as a directory name. Rejected. Neither rule comes from journal discovery. Both would exclude valid folders present on both revisions. The suffix `meta/_journal.json` identifies a journal file, not a scope. Likewise, only the first `drizzle.` identifies the ledger type. Rejecting or stripping another prefix would exclude the folder `drizzle.core` or confuse it with `core`.
 - Separate strict canonical scope syntax from Git-tree membership proof: keep pure `drizzle.<scope>` syntax validation in `scripts/lib/drizzle-journal.mjs` and `validForwardMigration` for all shared consumers, and prove exact membership, ordered histories, preserved prefixes, appended SQL, and exact advancing ledger sets against both tagged Git trees in `scripts/release-preflight.mjs`. Chosen.
 
 ## Criteria
