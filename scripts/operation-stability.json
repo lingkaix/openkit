@@ -1792,7 +1792,7 @@
     "workspace.resource-access-request": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:bd2ebb3894ba6d52bf6b343451f15a2c47125ae1b1dd686a32c54f4975e999f4"
+      "digest": "sha256:0955708f00abc963b42f4105c77ae73f5abb9683e60dedfd4c0dc08c02e39696"
     },
     "workspace.resources": {
       "stability": "settled",
