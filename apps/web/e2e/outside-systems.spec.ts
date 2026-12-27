@@ -1048,12 +1048,14 @@ test('replacing a Server secret by command keeps confirmed accounts and unrelate
   }>('vault.server-mcp-secret-create', { material: original });
   expect(initial.currentVersion).toBe(1);
   const { referenceId } = initial;
-  const unrelated = await ops['vault.secret-create']({
-    workspaceId,
-    secretKind: 'api-key',
-    material: separate,
-    requestId: randomUUID(),
-  });
+  const unrelated = await ops['vault.secret-create'](
+    {
+      workspaceId,
+      secretKind: 'api-key',
+      material: separate,
+    },
+    { requestId: randomUUID() }
+  );
   const workspaceInventory = () => ops['vault.reference-list']({ workspaceId });
   const before = await workspaceInventory();
   expect(before.items).toContainEqual(
@@ -1117,8 +1119,10 @@ test('replacing a Server secret by command keeps confirmed accounts and unrelate
   });
   expect(result).toMatchObject({
     ok: true,
-    data: { referenceId, currentVersion: 2, endedConnectorGrantIds: [end.grantId] },
+    data: { referenceId: '[redacted]', currentVersion: 2, endedConnectorGrantIds: [end.grantId] },
   });
+  const rotated = await ops['vault.server-mcp-reference-list']({});
+  expect(rotated.items).toMatchObject([{ referenceId, currentVersion: 2, status: 'active' }]);
   const after = await grants();
   expect(after.items.find((g) => g.grantId === end.grantId)?.status).toBe('revoked');
   for (const id of [keep.grantId, gateway.grantId]) {
@@ -1144,6 +1148,7 @@ test('replacing a Server secret by command keeps confirmed accounts and unrelate
     before,
     active,
     result,
+    rotated,
     after,
     conflict,
     current,
@@ -1402,7 +1407,12 @@ test.describe('Review and current state', () => {
           await expect(page.getByText(/Someone else replaced this secret\./)).toBeVisible();
         }
         await expect(page.getByText(/version 2.*active/i).first()).toBeVisible();
-        if (lost) await expect(page.locator('body')).toContainText(attempts[0]!);
+        if (lost) {
+          await expect(page.locator('body')).toContainText(attempts[0]!);
+          await expect(
+            page.getByText(/outcome unknown|outcome is (?:not known|unknown)/i)
+          ).toBeVisible();
+        }
         await expect(page.locator('body')).not.toContainText(
           /no permissions (?:were )?ended|nothing ended|permissions ended:\s*(?:none|0)/i
         );

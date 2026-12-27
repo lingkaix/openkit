@@ -247,11 +247,11 @@ function rotationSetup(inspectedRevision = 4) {
   operations['vault.server-mcp-grant-list'].mockResolvedValue({ items: grants });
   const rotate = operations['vault.server-mcp-secret-rotate'];
   const current = { ...reference, currentVersion: 8 };
-  function update() {
+  function update(ended = [workers, unbound]) {
     operations['vault.server-mcp-reference-list'].mockResolvedValue({ items: [current] });
     operations['vault.server-mcp-grant-list'].mockResolvedValue({
       items: grants.map((item) =>
-        item.grantId === GRANT_ID ? item : { ...item, status: 'revoked' }
+        ended.includes(item.grantId) ? { ...item, status: 'revoked' } : item
       ),
     });
   }
@@ -328,9 +328,9 @@ it('confirms only the reviewed account and identifies ended permissions from cur
 it.each(['stale', 'unknown endings', 'lost reply'])(
   'reports %s without replaying the replacement',
   async (outcome) => {
-    const { rotate, update, current, cache } = rotationSetup();
+    const { rotate, update, current, cache, workers, unbound } = rotationSetup();
     rotate.mockImplementationOnce(async () => {
-      update();
+      update([GRANT_ID, workers, unbound]);
       if (outcome === 'stale')
         throw new ApiCallError(409, CANARY, {
           code: 'vault_version_conflict',
@@ -351,6 +351,7 @@ it.each(['stale', 'unknown endings', 'lost reply'])(
       await userEvent.click(screen.getByRole('button', { name: /Refresh shared MCP secrets/i }));
       expect(await screen.findByText(/version 8.*active/i)).toBeVisible();
       expect(document.body.textContent).toContain(input.requestId);
+      expect(screen.getByText(/outcome unknown|outcome is (?:not known|unknown)/i)).toBeVisible();
     } else if (outcome === 'stale') {
       expect(await screen.findByText(/Someone else replaced this secret\./)).toBeVisible();
       expect(await screen.findByText(/version 8.*active/i)).toBeVisible();
@@ -368,11 +369,11 @@ it.each(['stale', 'unknown endings', 'lost reply'])(
 );
 
 it('does not attribute a permission to a connection when inspection disagrees with the list', async () => {
-  const { operations, rotate, update, current, cache } = rotationSetup(5);
+  const { operations, rotate, update, current, cache, workers, unbound } = rotationSetup(5);
   const inspect = operations['administration.connector-inspect'];
   rotate.mockImplementationOnce(async () => {
-    update();
-    return { ...current, endedConnectorGrantIds: [GRANT_ID] };
+    update([GRANT_ID, workers, unbound]);
+    return { ...current, endedConnectorGrantIds: [GRANT_ID, workers, unbound] };
   });
   await userEvent.click(await screen.findByRole('button', { name: 'Rotate' }));
   await waitFor(() => expect(inspect).toHaveBeenCalled());
