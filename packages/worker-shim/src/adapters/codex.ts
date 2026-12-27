@@ -105,7 +105,7 @@ async function controlDeadline<T>(
 }
 
 /** Deployment pin selected from the npm `latest` dist-tag and proved as App Server v2. */
-export const CODEX_ADAPTER_VERSION = '0.169.0';
+export const CODEX_ADAPTER_VERSION = '0.180.0';
 /** Fixed provider id. An AEP provider id is never copied into Codex. */
 export const CODEX_PROVIDER_ID = 'openkit-worker-inference';
 /** Native assistant text bound. Larger UTF-8 results fail the Turn. */
@@ -225,6 +225,8 @@ export function codexLaunchArguments(
     'check_for_update_on_startup=false',
     '-c',
     'features.web_search_request=false',
+    '-c',
+    'features.omit_skill_descriptions=false',
     '-c',
     'cli_auth_credentials_store="ephemeral"',
     '-c',

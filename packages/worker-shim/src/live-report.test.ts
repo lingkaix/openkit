@@ -6,9 +6,9 @@ describe('discoverWorkerLiveReport', () => {
   it('reports all runnable adapters with parsed versions and features', async () => {
     const prober: WorkerAdapterVersionProber = {
       async probeVersion(command) {
-        if (command === 'codex') return 'codex-cli 0.169.0';
-        if (command === 'opencode') return 'opencode v2.3.0';
-        if (command === 'pi') return '1.5.2';
+        if (command === 'codex') return 'codex-cli 0.180.0';
+        if (command === 'opencode') return 'opencode v2.4.3';
+        if (command === 'pi') return '1.11.0';
         return null;
       },
       async hasExecutable(command) {
@@ -20,9 +20,9 @@ describe('discoverWorkerLiveReport', () => {
     expect(report).toEqual({
       contract: WORKER_CONTRACT_V2,
       adapters: [
-        { kind: 'codex', nativeVersion: '0.169.0', features: [WORKER_LIVE_STEER_FEATURE] },
-        { kind: 'opencode', nativeVersion: '2.3.0', features: [] },
-        { kind: 'pi', nativeVersion: '1.5.2', features: [WORKER_LIVE_STEER_FEATURE] },
+        { kind: 'codex', nativeVersion: '0.180.0', features: [WORKER_LIVE_STEER_FEATURE] },
+        { kind: 'opencode', nativeVersion: '2.4.3', features: [] },
+        { kind: 'pi', nativeVersion: '1.11.0', features: [WORKER_LIVE_STEER_FEATURE] },
       ],
     });
   });
@@ -30,8 +30,8 @@ describe('discoverWorkerLiveReport', () => {
   it('omits absent adapters and requires openkit-pi-runtime-host for pi', async () => {
     const prober: WorkerAdapterVersionProber = {
       async probeVersion(command) {
-        if (command === 'codex') return 'codex-cli 0.169.0\n';
-        if (command === 'pi') return '1.5.2';
+        if (command === 'codex') return 'codex-cli 0.180.0\n';
+        if (command === 'pi') return '1.11.0';
         return null;
       },
       async hasExecutable() {
@@ -43,7 +43,7 @@ describe('discoverWorkerLiveReport', () => {
     expect(report).toEqual({
       contract: WORKER_CONTRACT_V2,
       adapters: [
-        { kind: 'codex', nativeVersion: '0.169.0', features: [WORKER_LIVE_STEER_FEATURE] },
+        { kind: 'codex', nativeVersion: '0.180.0', features: [WORKER_LIVE_STEER_FEATURE] },
       ],
     });
   });

@@ -36,7 +36,7 @@ import { openOperator, placeVaultKey } from '../test-support/stored-credentials.
 
 const PI_LIVE_REPORT = {
   contract: 'openkit-worker-v2',
-  adapters: [{ kind: 'pi', nativeVersion: '1.5.2', features: ['turn.steer'] }],
+  adapters: [{ kind: 'pi', nativeVersion: '1.11.0', features: ['turn.steer'] }],
 };
 
 interface ImitationUpstreamRequest {

@@ -15,12 +15,12 @@
     "format": "biome check --write ."
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "1.5.2",
-    "@earendil-works/pi-coding-agent": "1.5.2",
-    "@earendil-works/pi-tui": "1.5.2",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
     "@openkit/config-schema": "workspace:*",
     "@openkit/protocol": "workspace:*",
-    "typebox": "1.4.10",
+    "typebox": "1.4.12",
     "undici": "^8.14.1",
     "zod": "4.6.7"
   },

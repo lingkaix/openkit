@@ -361,6 +361,18 @@ async function expectClean(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 describe('isolated PDF text-layer representation', () => {
+  it('matches the Weavon version and both binary digests in the installer manifest', async () => {
+    const manifest = new URL('../../../../scripts/document-reader-tools.json', import.meta.url);
+    const { weavon } = JSON.parse(await readFile(manifest, 'utf8'));
+    expect(WEAVON_PINNED_RELEASE).toMatchObject({
+      version: weavon.version,
+      platforms: {
+        amd64: { binarySha256: weavon.platforms.amd64.binarySha256 },
+        arm64: { binarySha256: weavon.platforms.arm64.binarySha256 },
+      },
+    });
+  });
+
   it('binds real text extraction to exact pages, original bytes, processor and representation digests', async () => {
     const bytes = pdf(['Alpha exact one', 'Beta exact two']);
     const f = await fixture(bytes);

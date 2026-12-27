@@ -11,6 +11,6 @@ Core copies these files into `config/agents/` of a new Data Root. A later change
 
 All of them use the release Worker image digest when started from a release build (or `openkit/worker-runtimes:dev` in a source build), prefer the logical model `core` and allow all configured models. Each file declares the programs of the image and five network grants for development: read Git and the API of GitHub, read the npm registry, and read the index and the files of PyPI. Only the npm grant sets `allowEncodedSlash`, because the path of a scoped package needs it. A template holds no credential.
 
-A ready template does not prove that the image, the Host or a provider key exists. [The image guide](../../../../../containers/worker-runtimes/README.md) tells how to build the image.
+The enabled templates use the [native versions admitted by Core](../../../../../packages/worker-protocol/src/worker-contract.ts). A ready template does not prove that the image, the Host or a provider key exists. [The image guide](../../../../../containers/worker-runtimes/README.md) tells how to build the image.
 
 Run `pnpm --filter @openkit/nanocore exec vitest run src/docker src/config/shipped-templates.test.ts` after a change.

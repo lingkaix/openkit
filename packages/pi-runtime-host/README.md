@@ -25,7 +25,7 @@ Relative imports carry the `.ts` extension, so tests and the Shim can start the 
 
 ## Pinned Pi release
 
-The host needs the exact Pi release in `package.json` together with the patch that `pnpm-workspace.yaml` applies from `patches/`. The host also imports private files of that release. A plain npm installation of Pi is not equivalent. When you upgrade Pi, update the patch, the private imports and the host tests in the same change, and move the version in [`containers/worker-runtimes/versions.json`](../../containers/worker-runtimes/versions.json).
+The host and NanoCore pin the same version of Pi AI. The host needs the exact Pi release in `package.json` together with the patch that `pnpm-workspace.yaml` applies from `patches/`. The host also imports private files of that release. A plain npm installation of Pi is not equivalent. When you upgrade Pi, update the patch, the private imports and the host tests in the same change, and move the version in [`containers/worker-runtimes/versions.json`](../../containers/worker-runtimes/versions.json).
 
 ## Commands
 

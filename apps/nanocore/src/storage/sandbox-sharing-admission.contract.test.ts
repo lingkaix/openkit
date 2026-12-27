@@ -268,7 +268,7 @@ function makeAep(input: {
       profileId: null,
       displayName: `Agent ${input.agentId}`,
       runtimeKind: input.runtimeKind,
-      runtimeVersion: input.runtimeKind === 'codex' ? '0.169.0' : '1.5.2',
+      runtimeVersion: input.runtimeKind === 'codex' ? '0.180.0' : '1.11.0',
       instructions: [],
       capabilityRequests: [],
     },

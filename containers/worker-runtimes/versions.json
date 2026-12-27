@@ -2,30 +2,30 @@
   "schemaVersion": 1,
   "codex": {
     "package": "@openai/codex",
-    "version": "0.169.0"
+    "version": "0.180.0"
   },
   "pi": {
     "package": "@earendil-works/pi-coding-agent",
-    "version": "1.5.2",
+    "version": "1.11.0",
     "host": "@openkit/pi-runtime-host",
-    "patchSha256": "c506881d2122bf7030b2387784e66e75fc799dd3eb8031b283b81019822ba2bb",
+    "patchSha256": "d5b159dbf2b4b9c5d6e540219ecd7854f5ee6b59326ff6b92c20ba2511d84532",
     "patchedFiles": {
-      "dist/extensions/mcp/index.js": "10eedb715481e186abc7ace69e20569c7cc45b062e453fefa1860d0eb9f0bb8d",
-      "dist/extensions/mcp/index.d.ts": "b5ed9f2675e330515d2351ad6d68517046681c40e1a4ecb8f73b87f5d3156c51",
-      "dist/extensions/mcp/runtime.js": "c5b8803b8cc9ff6cf06ccb7437820ec374dce2b2df9b775855507d0035200ebb"
+      "dist/extensions/mcp/index.js": "685810ccf1c6823cc25821a2048ec864226d504196ecdac57509b50aed70ce45",
+      "dist/extensions/mcp/index.d.ts": "c6941a790bd5f4fa1d8b0199daad8db5c948e631ea20393dc7df701d1260b69c",
+      "dist/extensions/mcp/runtime.js": "38aab1bac040d49a7cbc25840e7d1458a8f055848c776ddfa12cb1c5b8275d8c"
     },
     "dependencies": {
-      "@earendil-works/pi-ai": "1.5.2",
-      "@earendil-works/pi-tui": "1.5.2",
-      "@earendil-works/pi-mcp": "1.5.2"
+      "@earendil-works/pi-ai": "1.11.0",
+      "@earendil-works/pi-tui": "1.11.0",
+      "@earendil-works/pi-mcp": "1.11.0"
     }
   },
   "opencode": {
     "package": "@opencode/cli",
-    "version": "2.3.0",
+    "version": "2.4.3",
     "client": {
       "package": "@opencode/client",
-      "version": "2.3.0"
+      "version": "2.4.3"
     }
   },
   "deepseek": {
@@ -33,7 +33,7 @@
     "version": "0.2.1-rc.5",
     "acpClient": {
       "package": "@agentclientprotocol/sdk",
-      "version": "2.7.0"
+      "version": "2.16.0"
     }
   }
 }
