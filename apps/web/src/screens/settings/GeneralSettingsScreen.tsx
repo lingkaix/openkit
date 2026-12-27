@@ -452,6 +452,9 @@ function WorkspaceDeletionOutcome({
   );
 }
 
+const BACKUP_OPERATOR_GUIDE_URL =
+  'https://github.com/lingkaix/openkit/blob/main/skills/openkit-ops/references/nanocore-operations.en.md#backup-and-restore';
+
 type ServerAdministratorAuthority = 'admin' | 'member' | 'unknown';
 
 /** Resolves current server-administrator authority for backup-removal guidance; fails closed when unverified. */
@@ -467,15 +470,27 @@ function useServerAdministratorAuthority(enabled: boolean): ServerAdministratorA
   return credentials.canManageServerCredentials ? 'admin' : 'member';
 }
 
-function preDeleteBackupAuthorityNotice(authority: ServerAdministratorAuthority): string {
-  switch (authority) {
-    case 'admin':
-      return 'Only a server administrator can remove Workspace backups. As a server administrator, you can permanently remove any remaining Workspace backups after deletion with workspace.backup-remove.';
-    case 'member':
-      return 'Only a server administrator can remove Workspace backups. Ask a server administrator to remove any remaining backups after deletion.';
-    case 'unknown':
-      return 'Only a server administrator can remove Workspace backups. If you do not have server administrator rights, ask a server administrator to remove any remaining backups after deletion.';
+function BackupRemovalAuthorityLine({
+  authority,
+}: {
+  readonly authority: ServerAdministratorAuthority;
+}) {
+  if (authority !== 'admin') {
+    return <p>Only a server administrator can remove them.</p>;
   }
+  return (
+    <p>
+      You can remove them afterwards.{' '}
+      <a
+        href={BACKUP_OPERATOR_GUIDE_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="font-bold text-accent underline underline-offset-2 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+      >
+        Operator guide
+      </a>
+    </p>
+  );
 }
 
 /** Discloses only what is known before confirmation about backups, saved secrets, and removal rights. */
@@ -486,73 +501,19 @@ function PreDeleteBackupsNotice({
 }) {
   return (
     <section
-      aria-labelledby="workspace-delete-backups-notice"
+      aria-label="Backups"
       className="flex flex-col gap-1.5 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted"
     >
-      <p id="workspace-delete-backups-notice" className="font-bold text-fg-strong">
-        Backups that remain after deletion
-      </p>
       <p>
-        Deleting this Workspace does not remove earlier Workspace backups or deployment backups.
-        Which earlier backups remain on this server is not known until deletion finishes, and
-        OpenKit lists their IDs in the deletion result.
+        Backups are not deleted. Earlier backups of this Workspace stay on this server and can still
+        contain its saved secrets in encrypted form. You will see the list after the deletion.
       </p>
-      <p>
-        Backups are separate from live Workspace data. Earlier Workspace backups and deployment
-        backups can still hold encrypted saved secrets (without the master key) until removed. The
-        final copy made at deletion holds no saved secrets.
-      </p>
-      <p>{preDeleteBackupAuthorityNotice(authority)}</p>
+      <BackupRemovalAuthorityLine authority={authority} />
     </section>
   );
 }
 
-function postDeleteBackupAuthorityNotice(
-  authority: ServerAdministratorAuthority,
-  workspaceId: string,
-  state: 'listed' | 'none' | 'unknown' | 'in-progress'
-): string {
-  if (state === 'in-progress') {
-    switch (authority) {
-      case 'admin':
-        return `Only a server administrator can remove Workspace backups. As a server administrator, check the remaining backup IDs once deletion finishes and remove any you do not want to keep for Workspace ${workspaceId} with workspace.backup-remove.`;
-      case 'member':
-        return `Only a server administrator can remove Workspace backups. Once deletion finishes, ask a server administrator to remove any remaining backups for Workspace ${workspaceId}.`;
-      case 'unknown':
-        return `Only a server administrator can remove Workspace backups. If you do not have server administrator rights, ask a server administrator to remove any remaining backups for Workspace ${workspaceId} once deletion finishes.`;
-    }
-  }
-  if (state === 'none') {
-    switch (authority) {
-      case 'admin':
-        return 'Only a server administrator can remove backups. As a server administrator, review any separate deployment backups if you need them removed.';
-      case 'member':
-        return 'Only a server administrator can remove backups. Ask a server administrator if any separate deployment backups also need to be removed.';
-      case 'unknown':
-        return 'Only a server administrator can remove backups. If you do not have server administrator rights, ask a server administrator if any separate deployment backups also need to be removed.';
-    }
-  }
-  if (state === 'unknown') {
-    switch (authority) {
-      case 'admin':
-        return `Only a server administrator can remove Workspace backups. As a server administrator, check the remaining backups for Workspace ${workspaceId} on the server and permanently remove any you do not want to keep with workspace.backup-remove using confirmation permanently-remove-workspace-backup:<backupId>.`;
-      case 'member':
-        return `Only a server administrator can remove Workspace backups. Ask a server administrator to check and remove any remaining backups for Workspace ${workspaceId}.`;
-      case 'unknown':
-        return `Only a server administrator can remove Workspace backups. If you do not have server administrator rights, ask a server administrator to check and remove any remaining backups for Workspace ${workspaceId}.`;
-    }
-  }
-  switch (authority) {
-    case 'admin':
-      return `Only a server administrator can remove Workspace backups. As a server administrator, you can permanently remove each remaining backup for Workspace ${workspaceId} with workspace.backup-remove using confirmation permanently-remove-workspace-backup:<backupId>.`;
-    case 'member':
-      return `Only a server administrator can remove Workspace backups. Ask a server administrator to remove the backups listed above for Workspace ${workspaceId}.`;
-    case 'unknown':
-      return `Only a server administrator can remove Workspace backups. If you do not have server administrator rights, ask a server administrator to remove the backups listed above for Workspace ${workspaceId}.`;
-  }
-}
-
-/** Shows the exact remaining backups reported by Core after deletion, secret retention, and removal rights. */
+/** Shows the exact remaining backups reported after deletion, secret retention, and removal rights. */
 function PostDeleteBackupsOutcome({
   deletion,
   authority,
@@ -560,80 +521,47 @@ function PostDeleteBackupsOutcome({
   readonly deletion: WorkspaceDeletionState;
   readonly authority: ServerAdministratorAuthority;
 }) {
+  const wholeServerNote = (
+    <p className="text-[11px] text-fg-muted">
+      Backups of the whole server are kept separately and can also contain this Workspace.
+    </p>
+  );
+
   if (deletion.status !== 'deleted') {
     return (
       <section
-        aria-labelledby="workspace-deletion-backups"
+        aria-label="Backups"
         className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted"
       >
-        <h3 id="workspace-deletion-backups" className="font-bold text-fg-strong">
-          Backups that remain
-        </h3>
-        <p>
-          The list of remaining Workspace backups is not available until deletion finishes. Earlier
-          Workspace backups and any deployment backups are not removed by Workspace deletion; they
-          are separate from live Workspace data and can still hold encrypted saved secrets (without
-          the master key) until removed.
-        </p>
-        <p>{postDeleteBackupAuthorityNotice(authority, deletion.workspaceId, 'in-progress')}</p>
+        <p>The deletion is not finished. The list of backups follows when it is.</p>
+        {wholeServerNote}
       </section>
     );
   }
 
   const remaining = deletion.remainingBackupIds;
-  const needsCleanupNote = deletion.phase !== 'cleaned';
+  const cleanupIncomplete = deletion.phase !== 'cleaned';
 
   if (remaining === undefined) {
     return (
       <section
-        aria-labelledby="workspace-deletion-backups"
+        aria-label="Backups"
         className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted"
       >
-        <h3 id="workspace-deletion-backups" className="font-bold text-fg-strong">
-          Backups that remain
-        </h3>
         <InlineAlert
           variant="notice"
-          message="Core could not list which backups of this Workspace remain on this server."
+          message="OpenKit could not check which backups are left. Some may still exist."
         />
-        <p>
-          Earlier backups of this Workspace and any deployment backups may still exist. Backups are
-          separate from live Workspace data and can still hold encrypted saved secrets (without the
-          master key) until removed.
-        </p>
         {deletion.recoveryBackupId ? (
           <p>
-            Core recorded final deletion copy{' '}
-            <span className="break-all font-mono text-fg-strong">{deletion.recoveryBackupId}</span>,
-            which holds no saved secrets; it may also remain on this server.
-            {needsCleanupNote
-              ? ' Core still needs this final copy until cleanup finishes; repeat the deletion or restart Core before removing it.'
-              : ''}
+            A last copy was made at the deletion:{' '}
+            <span className="break-all font-mono text-fg-strong">{deletion.recoveryBackupId}</span>.
+            It contains no saved secrets.
+            {cleanupIncomplete ? ' Do not remove it yet; the deletion is not finished.' : ''}
           </p>
         ) : null}
-        <p>{postDeleteBackupAuthorityNotice(authority, deletion.workspaceId, 'unknown')}</p>
-      </section>
-    );
-  }
-
-  if (remaining.length === 0) {
-    return (
-      <section
-        aria-labelledby="workspace-deletion-backups"
-        className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted"
-      >
-        <h3 id="workspace-deletion-backups" className="font-bold text-fg-strong">
-          Backups that remain
-        </h3>
-        <p className="text-fg-strong">
-          No Workspace backups of this Workspace remain on this server.
-        </p>
-        <p>
-          Any deployment backups taken separately are not removed by Workspace deletion. Backups are
-          separate from live Workspace data and can still hold encrypted saved secrets (without the
-          master key) until removed.
-        </p>
-        <p>{postDeleteBackupAuthorityNotice(authority, deletion.workspaceId, 'none')}</p>
+        <BackupRemovalAuthorityLine authority={authority} />
+        {wholeServerNote}
       </section>
     );
   }
@@ -648,21 +576,16 @@ function PostDeleteBackupsOutcome({
 
   return (
     <section
-      aria-labelledby="workspace-deletion-backups"
+      aria-label="Backups"
       className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted"
     >
-      <h3 id="workspace-deletion-backups" className="font-bold text-fg-strong">
-        Backups that remain
-      </h3>
       {earlierBackups.length > 0 ? (
         <>
           <p>
-            These earlier Workspace backups stay on this server after deletion. Backups are separate
-            from live Workspace data and can still hold encrypted saved secrets (without the master
-            key) until removed.
+            These backups are still on this server and can contain saved secrets in encrypted form:
           </p>
           <ul
-            aria-label="Earlier Workspace backups that remain"
+            aria-label="Earlier backups of this Workspace"
             className="flex flex-col gap-1 font-mono text-xs text-fg-strong"
           >
             {earlierBackups.map((backupId) => (
@@ -671,25 +594,25 @@ function PostDeleteBackupsOutcome({
               </li>
             ))}
           </ul>
+          <BackupRemovalAuthorityLine authority={authority} />
         </>
       ) : (
-        <p className="text-fg-strong">No earlier Workspace backups remain on this server.</p>
+        <p className="text-fg-strong">
+          No earlier backups of this Workspace are left on this server.
+        </p>
       )}
       {finalCopyRemaining ? (
         <p>
-          Final copy made at deletion:{' '}
-          <span className="break-all font-mono text-fg-strong">{finalCopyRemaining}</span>. This
-          final copy holds no saved secrets, and stays on this server until removed.
-          {needsCleanupNote
-            ? ' Core still needs this final copy until cleanup finishes; repeat the deletion or restart Core before removing it.'
-            : ''}
+          A last copy was made at the deletion:{' '}
+          <span className="break-all font-mono text-fg-strong">{finalCopyRemaining}</span>. It
+          contains no saved secrets.
+          {cleanupIncomplete ? ' Do not remove it yet; the deletion is not finished.' : ''}
         </p>
       ) : null}
-      <p>
-        Any deployment backups taken separately are not removed by Workspace deletion and can still
-        hold encrypted saved secrets (without the master key) until removed.
-      </p>
-      <p>{postDeleteBackupAuthorityNotice(authority, deletion.workspaceId, 'listed')}</p>
+      {earlierBackups.length === 0 && finalCopyRemaining ? (
+        <BackupRemovalAuthorityLine authority={authority} />
+      ) : null}
+      {wholeServerNote}
     </section>
   );
 }

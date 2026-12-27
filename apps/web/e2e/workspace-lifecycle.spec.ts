@@ -34,18 +34,13 @@ test('refuses direct deletion of an Active Workspace after exact confirmation an
     await page.getByRole('button', { name: 'Delete Workspace' }).click();
     const dialog = page.getByRole('dialog', { name: 'Delete Workspace' });
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByText('Backups that remain after deletion')).toBeVisible();
     await expect(
       dialog.getByText(
-        /Which earlier backups remain on this server is not known until deletion finishes/
+        'Backups are not deleted. Earlier backups of this Workspace stay on this server and can still contain its saved secrets in encrypted form. You will see the list after the deletion.'
       )
     ).toBeVisible();
-    await expect(
-      dialog.getByText(/can still hold encrypted saved secrets \(without the master key\)/)
-    ).toBeVisible();
-    await expect(
-      dialog.getByText(/As a server administrator, you can permanently remove any remaining/)
-    ).toBeVisible();
+    await expect(dialog.getByText(/You can remove them afterwards\./)).toBeVisible();
+    await expect(dialog.getByRole('link', { name: 'Operator guide' })).toBeVisible();
     const confirm = dialog.getByRole('button', { name: 'Permanently delete' });
     await expect(confirm).toBeDisabled();
     await dialog.getByLabel('Type the Workspace name').fill('Wrong name');
@@ -114,31 +109,27 @@ test('refuses direct deletion of an Active Workspace after exact confirmation an
     };
     expect(body.deletion.remainingBackupIds).toContain(EARLIER_BACKUP_ID);
 
-    const backupsSection = page.getByRole('region', { name: 'Backups that remain' });
+    const backupsSection = page.getByRole('region', { name: 'Backups' });
     await expect(backupsSection).toBeVisible();
     await expect(
-      backupsSection.getByRole('list', { name: 'Earlier Workspace backups that remain' })
+      backupsSection.getByText(
+        'These backups are still on this server and can contain saved secrets in encrypted form:'
+      )
+    ).toBeVisible();
+    await expect(
+      backupsSection.getByRole('list', { name: 'Earlier backups of this Workspace' })
     ).toContainText(EARLIER_BACKUP_ID);
     if (body.deletion.recoveryBackupId) {
-      await expect(backupsSection.getByText(/Final copy made at deletion:/)).toContainText(
-        body.deletion.recoveryBackupId
+      await expect(backupsSection.getByText(/A last copy was made at the deletion:/)).toContainText(
+        `${body.deletion.recoveryBackupId}. It contains no saved secrets.`
       );
-      await expect(
-        backupsSection.getByText(/This final copy holds no saved secrets/)
-      ).toBeVisible();
     }
+    await expect(backupsSection.getByText(/You can remove them afterwards\./)).toBeVisible();
+    await expect(backupsSection.getByRole('link', { name: 'Operator guide' })).toBeVisible();
     await expect(
       backupsSection.getByText(
-        /These earlier Workspace backups stay on this server after deletion\..*can still hold encrypted saved secrets \(without the master key\)/
+        'Backups of the whole server are kept separately and can also contain this Workspace.'
       )
-    ).toBeVisible();
-    await expect(
-      backupsSection.getByText(
-        /Any deployment backups taken separately are not removed by Workspace deletion.*can still hold encrypted saved secrets \(without the master key\)/
-      )
-    ).toBeVisible();
-    await expect(
-      backupsSection.getByText(/workspace\.backup-remove using confirmation/)
     ).toBeVisible();
   } finally {
     await stack?.stop();

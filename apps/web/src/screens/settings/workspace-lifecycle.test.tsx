@@ -425,7 +425,7 @@ describe('Workspace lifecycle settings', () => {
     expect(await screen.findByText('Workspace deleted')).toBeInTheDocument();
   });
 
-  it('discloses backup retention, encrypted secrets, and whom to ask before confirmation and in the result for a non-administrator owner', async () => {
+  it('discloses backup retention, encrypted secrets, and removal rights before confirmation and in the result for a non-administrator owner', async () => {
     const user = userEvent.setup();
     const deleteWorkspace = vi.fn().mockResolvedValue({
       deletion: {
@@ -450,53 +450,44 @@ describe('Workspace lifecycle settings', () => {
     const { container } = renderSettings(client, { admitted: [workspaceSummary()] });
 
     const { action, dialog } = await prepareDeleteConfirmation(user);
-    const preNotice = within(dialog).getByRole('region', {
-      name: 'Backups that remain after deletion',
-    });
+    const preNotice = within(dialog).getByRole('region', { name: 'Backups' });
     expect(
       within(preNotice).getByText(
-        /Which earlier backups remain on this server is not known until deletion finishes/
+        'Backups are not deleted. Earlier backups of this Workspace stay on this server and can still contain its saved secrets in encrypted form. You will see the list after the deletion.'
       )
     ).toBeInTheDocument();
     expect(
-      within(preNotice).getByText(
-        /can still hold encrypted saved secrets \(without the master key\)/
-      )
+      await within(preNotice).findByText('Only a server administrator can remove them.')
     ).toBeInTheDocument();
-    expect(
-      within(preNotice).getByText(/The final copy made at deletion holds no saved secrets\./)
-    ).toBeInTheDocument();
-    expect(
-      await within(preNotice).findByText(
-        'Only a server administrator can remove Workspace backups. Ask a server administrator to remove any remaining backups after deletion.'
-      )
-    ).toBeInTheDocument();
-    expect(preNotice.textContent).not.toContain('As a server administrator');
+    expect(within(preNotice).queryByRole('link')).toBeNull();
+    expect(preNotice.textContent).not.toMatch(/Core|master key|workspace\.backup-remove/);
     expect(await axe(container)).toHaveNoViolations();
 
     await user.click(action);
 
     const outcome = within(await screen.findByRole('region', { name: 'Workspace lifecycle' }));
-    const backups = within(outcome.getByRole('region', { name: 'Backups that remain' }));
+    const backups = within(outcome.getByRole('region', { name: 'Backups' }));
+    expect(
+      backups.getByText(
+        'These backups are still on this server and can contain saved secrets in encrypted form:'
+      )
+    ).toBeInTheDocument();
     const items = within(
-      backups.getByRole('list', { name: 'Earlier Workspace backups that remain' })
+      backups.getByRole('list', { name: 'Earlier backups of this Workspace' })
     ).getAllByRole('listitem');
     expect(items.map((item) => item.textContent)).toEqual([EARLIER_BACKUP_NEW, EARLIER_BACKUP_OLD]);
-    expect(backups.getByText(/Final copy made at deletion:/).textContent).toContain(
-      RECOVERY_BACKUP_ID
+    expect(backups.getByText('Only a server administrator can remove them.')).toBeInTheDocument();
+    expect(backups.getByText(/A last copy was made at the deletion:/).textContent).toBe(
+      `A last copy was made at the deletion: ${RECOVERY_BACKUP_ID}. It contains no saved secrets.`
     );
     expect(
       backups.getByText(
-        /This final copy holds no saved secrets, and stays on this server until removed\./
+        'Backups of the whole server are kept separately and can also contain this Workspace.'
       )
     ).toBeInTheDocument();
-    expect(
-      backups.getByText(
-        `Only a server administrator can remove Workspace backups. Ask a server administrator to remove the backups listed above for Workspace ${WORKSPACE_ID}.`
-      )
-    ).toBeInTheDocument();
-    expect(outcome.getByRole('region', { name: 'Backups that remain' }).textContent).not.toContain(
-      'workspace.backup-remove'
+    expect(backups.queryByRole('link')).toBeNull();
+    expect(outcome.getByRole('region', { name: 'Backups' }).textContent).not.toMatch(
+      /Core|master key|workspace\.backup-remove/
     );
     expect(await axe(container)).toHaveNoViolations();
   });
@@ -505,7 +496,7 @@ describe('Workspace lifecycle settings', () => {
     { label: 'server-session administrator', callerKind: 'session' as const },
     { label: 'local account', callerKind: 'local' as const },
   ])(
-    'gives server-administrator backup removal guidance before confirmation and after deletion ($label)',
+    'shows administrator backup-removal text and operator-guide link before confirmation and after deletion ($label)',
     async ({ callerKind }) => {
       const user = userEvent.setup();
       const listCredentials = vi.fn().mockResolvedValue({
@@ -533,27 +524,33 @@ describe('Workspace lifecycle settings', () => {
       renderSettings(client, { admitted: [workspaceSummary()] });
 
       const { action, dialog } = await prepareDeleteConfirmation(user);
+      const preNotice = within(dialog).getByRole('region', { name: 'Backups' });
       expect(
-        await within(dialog).findByText(
-          /As a server administrator, you can permanently remove any remaining Workspace backups after deletion with workspace\.backup-remove\./
-        )
+        await within(preNotice).findByText(/You can remove them afterwards\./)
       ).toBeInTheDocument();
+      expect(within(preNotice).getByRole('link', { name: 'Operator guide' })).toHaveAttribute(
+        'href',
+        'https://github.com/lingkaix/openkit/blob/main/skills/openkit-ops/references/nanocore-operations.en.md#backup-and-restore'
+      );
       if (callerKind === 'local') {
         expect(listCredentials).not.toHaveBeenCalled();
       }
 
       await user.click(action);
 
-      const backups = within(await screen.findByRole('region', { name: 'Backups that remain' }));
+      const backups = within(await screen.findByRole('region', { name: 'Backups' }));
       expect(backups.getByText(EARLIER_BACKUP_NEW)).toBeInTheDocument();
+      expect(backups.getByText(/You can remove them afterwards\./)).toBeInTheDocument();
+      expect(backups.getByRole('link', { name: 'Operator guide' })).toHaveAttribute(
+        'href',
+        'https://github.com/lingkaix/openkit/blob/main/skills/openkit-ops/references/nanocore-operations.en.md#backup-and-restore'
+      );
+      expect(backups.getByText(/A last copy was made at the deletion:/).textContent).toBe(
+        `A last copy was made at the deletion: ${RECOVERY_BACKUP_ID}. It contains no saved secrets. Do not remove it yet; the deletion is not finished.`
+      );
       expect(
         backups.getByText(
-          /Core still needs this final copy until cleanup finishes; repeat the deletion or restart Core before removing it\./
-        )
-      ).toBeInTheDocument();
-      expect(
-        backups.getByText(
-          `Only a server administrator can remove Workspace backups. As a server administrator, you can permanently remove each remaining backup for Workspace ${WORKSPACE_ID} with workspace.backup-remove using confirmation permanently-remove-workspace-backup:<backupId>.`
+          'Backups of the whole server are kept separately and can also contain this Workspace.'
         )
       ).toBeInTheDocument();
     }
@@ -611,43 +608,49 @@ describe('Workspace lifecycle settings', () => {
         .mockResolvedValue({ user: { id: OWNER_ID, name: 'Workspace Owner' } });
       const { container } = renderSettings(client, { admitted: [workspaceSummary()] });
       const { action, dialog } = await prepareDeleteConfirmation(user);
+      const preNotice = within(dialog).getByRole('region', { name: 'Backups' });
       expect(
-        within(dialog).getByText(
-          'Only a server administrator can remove Workspace backups. If you do not have server administrator rights, ask a server administrator to remove any remaining backups after deletion.'
-        )
+        within(preNotice).getByText('Only a server administrator can remove them.')
       ).toBeInTheDocument();
+      expect(within(preNotice).queryByRole('link')).toBeNull();
       await user.click(action);
 
-      const backups = within(await screen.findByRole('region', { name: 'Backups that remain' }));
-      expect(backups.getByText(/Only a server administrator can remove/)).toBeInTheDocument();
-      expect(container.textContent).not.toContain('As a server administrator');
+      const backups = within(await screen.findByRole('region', { name: 'Backups' }));
+      expect(backups.queryByRole('link')).toBeNull();
+      expect(
+        backups.getByText(
+          'Backups of the whole server are kept separately and can also contain this Workspace.'
+        )
+      ).toBeInTheDocument();
       if (deletion.status === 'deleting') {
         expect(
-          backups.getByText(
-            /The list of remaining Workspace backups is not available until deletion finishes\./
-          )
+          backups.getByText('The deletion is not finished. The list of backups follows when it is.')
         ).toBeInTheDocument();
       } else if (deletion.remainingBackupIds === undefined) {
         expect(
-          backups.getByText(
-            'Core could not list which backups of this Workspace remain on this server.'
-          )
+          backups.getByText('OpenKit could not check which backups are left. Some may still exist.')
         ).toBeInTheDocument();
-        expect(backups.getByText(/Core recorded final deletion copy/).textContent).toContain(
+        expect(backups.getByText(/A last copy was made at the deletion:/).textContent).toContain(
           RECOVERY_BACKUP_ID
         );
+        expect(
+          backups.getByText('Only a server administrator can remove them.')
+        ).toBeInTheDocument();
       } else if (deletion.remainingBackupIds.length === 0) {
         expect(
-          backups.getByText('No Workspace backups of this Workspace remain on this server.')
+          backups.getByText('No earlier backups of this Workspace are left on this server.')
         ).toBeInTheDocument();
         expect(container.textContent).not.toContain(RECOVERY_BACKUP_ID);
       } else {
         expect(
-          backups.getByText('No earlier Workspace backups remain on this server.')
+          backups.getByText('No earlier backups of this Workspace are left on this server.')
         ).toBeInTheDocument();
-        expect(backups.getByText(/Final copy made at deletion:/).textContent).toContain(
+        expect(backups.getByText(/A last copy was made at the deletion:/).textContent).toContain(
           RECOVERY_BACKUP_ID
         );
+        expect(
+          backups.getByText('Only a server administrator can remove them.')
+        ).toBeInTheDocument();
       }
       expect(await axe(container)).toHaveNoViolations();
     }
