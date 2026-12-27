@@ -1,6 +1,7 @@
 import type { Item, Turn, UserMessageItemSchema } from '@openkit/protocol';
 import { deriveEntityId, responsibleUserIdForActor, TurnIdSchema } from '@openkit/protocol';
 import type { z } from 'zod';
+import { continueGoalTask } from '../goals/goal-task-admission.js';
 import { requireTaskTakesWork, whyNoTaskWork } from '../goals/goal-task-state.js';
 import {
   type DeliveredOutcomes,
@@ -27,6 +28,7 @@ import {
   reopenArchiveStoppedChatAgentEffects,
   reopenArchiveStoppedChatAgentInThread,
 } from './agent-turns.js';
+import { workerInputId } from './core-run-turns.js';
 import { decidedGateEffect, type ShownOutcome } from './gate-outcomes.js';
 import type { HistoryReader, HistoryWriter } from './history-events.js';
 import { putItems } from './history-items.js';
@@ -95,10 +97,7 @@ export interface InterruptTurnInput extends ThreadCommandRequest {
   readonly abortDeadlineAt: string;
 }
 
-/** The Item that holds what a Worker was asked. Execution reads the input of a Turn from it. */
-export function workerInputId(turnId: string): string {
-  return deriveEntityId('it', ['worker-input', turnId]);
-}
+export { workerInputId };
 
 /** The commands with which a person starts a Worker in a Thread. */
 export type StartCommand = 'turn.start' | 'task.start';
@@ -193,7 +192,10 @@ export function admitWorkerTurn(
   // The other kinds of Thread belong to an Assistant that Core runs itself.
   if (thread.thread.entryPath !== 'conversation') refuse('invalid_request', 'thread-entry-path');
   // A Task Thread takes work only while its Goal gives out work, whoever writes to it.
-  if (owner.kind === 'workspace') requireTaskTakesWork(writer.tx, owner.workspaceId, threadId);
+  if (owner.kind === 'workspace') {
+    requireTaskTakesWork(writer.tx, owner.workspaceId, threadId);
+    continueGoalTask(writer, owner.workspaceId, threadId, turn.id, facts.agentId);
+  }
   const outcomes = readyForWorker(
     writer.tx,
     threadId,

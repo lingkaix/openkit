@@ -1,5 +1,7 @@
 # NanoCore
 
+[Goals](src/goals/README.md) links each Worker start to the exact results it used. A review names a delivery, not a Task Thread. Core derives the accepted cards and outstanding selected work when it offers a Goal for human acceptance and checks the same basis again at approval.
+
 NanoCore is the Core server of OpenKit. It keeps every durable record, decides who may do what, runs the conversations and the Goals, sends work to Workers on a NanoHost, and serves the only public API. The Web app, the administrator CLI and outside agents are its clients.
 
 [Architecture](../../docs/core/architecture.md) owns what Core is and promises. This guide tells you where the code is and how to run, test and change it.
@@ -145,3 +147,5 @@ The [Vault](src/vault/README.md) keeps the creator and the first ending of a sec
 2. Find the owner module in the [module map](../../docs/core/module-map.md), and the promise that you touch in [Core](../../docs/core/README.md).
 3. A new operation starts with its definition in a schema package; then its owner module offers it, and its storage operation goes to the file of that owner in `src/storage-operations/`.
 4. For a table or column change, append a [migration](drizzle/README.md) and check the [copy list of its owner](src/storage/README.md#copies-of-a-workspace).
+
+A Goal work wake takes waiting reports and mentions from the shared agent delivery queue. The first model reply confirms the batch for that Turn. A measurement alone starts no work Turn. A linked conversation answers a person separately and never takes that batch.

@@ -16,6 +16,10 @@ In Vault, My secrets manages personal items, Workspace shares, and withdrawal. A
 - Secret input stays in component state until it is sent. It never enters a query cache, a mutation cache, browser storage or a URL.
 - An unknown result of a command is shown as unknown. A retry repeats the same request identity; the app never repeats a command on its own to refresh a view.
 
+The Thread feed shows who a Goal entry addresses, using “To you” for the current viewer. This label makes no claim about delivery or reading.
+
+Goal Mode sends back the exact delivery selected from the producing Task Turn in `goal.read`. If the delivery changes while the person writes, the board keeps the draft and asks the person to check the new result.
+
 Chat displays the reason from `conversation.targets`. Models and providers displays `gateway.modelNotice` from `diagnostics.app` and the status Core reports for each route. The transcription editor opens an empty list when the file omits transcription. If a transcription setting lacks a route list, the editor reports invalid source and withholds Save.
 
 ## Source map

@@ -39,7 +39,7 @@ import {
   WorkSearchSourceArgsSchema,
   WorkViewSourceArgsSchema,
 } from './openkit-work-supply.js';
-import { readerOf } from './worker-context.js';
+import { readerOf, readGoalTaskContext } from './worker-context.js';
 import { contextPathRef, readKeptContext } from './worker-context-format.js';
 import {
   type CallingWorker,
@@ -89,8 +89,8 @@ interface SourceEntry {
       }
     | {
         readonly kind: 'turn-input';
-        /** The place of the file in the list of files of the message. */
-        readonly reference: { readonly objectId: string };
+        /** The original message Turn and ordinal, not the current Worker's Turn. */
+        readonly reference: { readonly scopeId: string; readonly objectId: string };
       };
   readonly originalDigest: string;
   readonly byteLength: number;
@@ -293,19 +293,35 @@ export function createWorkSourceTools(services: CoreServices) {
       };
     }
     if (entry.source.kind === 'turn-input') {
-      const { objectId } = entry.source.reference;
+      const { objectId, scopeId } = entry.source.reference;
       const ordinal = Number(objectId);
-      // The message belongs to its person, also in a Thread that is closed to the Agent.
-      const person = caller.kind === 'user' ? { ...caller, closed: undefined } : caller;
-      const turn = await getTurnMetadata({ ...scope, caller: person }, turnId).catch(
-        (cause: unknown) => {
-          throw unavailable('not readable for this work any more', { cause });
+      const turn = await (async () => {
+        if (scopeId === `input/turn/${workspaceId}/${threadId}/${turnId}`) {
+          // Only the Worker's own message keeps its ordinary person-only file access.
+          const person = caller.kind === 'user' ? { ...caller, closed: undefined } : caller;
+          return getTurnMetadata({ ...scope, caller: person }, turnId);
         }
-      );
+        const goal = await readGoalTaskContext(scope, threadId, turnId);
+        for (const pin of goal?.upstreamInputs ?? []) {
+          if (
+            pin.kind === 'item' &&
+            pin.readable &&
+            pin.exists &&
+            pin.digestMatches &&
+            pin.turn &&
+            scopeId === `input/turn/${workspaceId}/${pin.threadId}/${pin.turnId}` &&
+            entry.packagePath === `sources/card-input-files/${pin.itemId}/${objectId}.txt`
+          )
+            return pin.turn;
+        }
+        throw unavailable('The source is not a current input of this work.');
+      })().catch((cause: unknown) => {
+        throw unavailable('not readable for this work any more', { cause });
+      });
       const file = turn.fileInputs?.[ordinal];
       if (file?.contentDigest !== entry.originalDigest) throw unavailable('changed');
       return {
-        sourceKey: `input/turn/${workspaceId}/${threadId}/${turnId}/${objectId}`,
+        sourceKey: `${scopeId}/${objectId}`,
         revision: objectId,
         originalDigest: file.contentDigest,
         byteLength: file.sizeBytes,

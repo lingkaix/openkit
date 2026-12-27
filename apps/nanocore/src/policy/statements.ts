@@ -30,7 +30,7 @@ import {
 import type { z } from 'zod';
 import { getValidatedPolicyDocument, registerValidatedPolicyDocument } from './compiled-policy.js';
 import { statementAuthorApplies } from './default-policy.js';
-import { evaluatePolicyKernel, policyScopeContains } from './workspace-access.js';
+import { evaluatePolicyKernel, policyScopeContains, validGoalDomain } from './workspace-access.js';
 
 /** Release-authored bounds are part of the fixed reviewed template, never operator configuration. */
 export const SECURITY_CONTAINMENT_LIMITS = Object.freeze({
@@ -464,6 +464,14 @@ export function checkPolicyDocument(input: unknown): PolicyDocumentV1 | Error {
     }
     // The native containment producer validates activation authority. Reading its committed
     // restriction must not depend on a delegation or author that can later be withdrawn.
+    // The native Goal command supplies authority; inactive statements retain the same boundaries.
+    if (statement.kind === 'delegation') {
+      if (!validGoalDomain(statement))
+        return new Error(
+          'Goal delegation requires its human authority, agent scope and exact Goal anchor.'
+        );
+      continue;
+    }
     if (quarantine || statement.state === 'inactive') continue;
     if (statement.kind === 'agent-principal') {
       if (
@@ -507,24 +515,6 @@ export function checkPolicyDocument(input: unknown): PolicyDocumentV1 | Error {
         )
       )
         return new Error('Agent domain requires one exact native scope.');
-      continue;
-    }
-    // Goal activation is admitted separately against its jointly approved request.
-    // Structural admission alone supplies no Goal authority to a consumer.
-    if (statement.kind === 'delegation' && statement.purpose === 'goal-domain') {
-      const source = statement.source!;
-      const anchor = statement.lifetime.anchor;
-      if (
-        statement.author.kind !== 'human' ||
-        statement.authority.kind !== 'human' ||
-        statement.author.id !== statement.authority.userId ||
-        statement.delegate.kind !== 'agent' ||
-        anchor.owner.kind !== 'workspace' ||
-        anchor.owner.workspaceId !== source.workspaceId ||
-        anchor.kind !== 'goal' ||
-        anchor.id !== source.goalId
-      )
-        return new Error('Active Goal domain requires its human author and exact Goal anchor.');
       continue;
     }
     if (statement.kind === 'permission' && statement.grant.kind === 'worker-git-read-maintenance') {

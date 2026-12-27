@@ -23,7 +23,6 @@ import {
 import {
   allocateEntityId,
   compareCodeUnits,
-  deriveEntityId,
   type PolicyDocumentV1,
   type Turn,
 } from '@openkit/protocol';
@@ -39,9 +38,8 @@ import {
   updateServerMcpBindingOffMain,
 } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { workerInputId } from '../history/turn-command-operations.js';
 import { workspaceHistory } from '../history/work-history.js';
-import { createThread, createTurn, recordTurn } from '../history/work-history-writes.js';
+import { createThread, createTurn } from '../history/work-history-writes.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import { compileServerPolicy } from '../policy/admitted-document.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
@@ -81,6 +79,7 @@ import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { admitGoalWorker } from './test-support/goal-worker.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
 import { recordNanoHostDatabase } from './user-database.js';
 
@@ -457,6 +456,7 @@ async function setupSharingFixture() {
   const makeWorker = (opts: {
     readonly participantId?: string;
     readonly threadId: string;
+    readonly turnId?: string;
     readonly agentId: string;
     readonly runtimeKind: 'codex' | 'pi';
     readonly credentialRef?: { readonly kind: 'token' | 'session'; readonly id: string } | null;
@@ -473,7 +473,7 @@ async function setupSharingFixture() {
   }): OpenSharingWorkerContext => {
     participantSeq += 1;
     const participantId = opts.participantId ?? `sp_res_${participantSeq}`;
-    const turnId = allocateEntityId('tu');
+    const turnId = opts.turnId ?? allocateEntityId('tu');
     const attemptId = allocateEntityId('attempt');
     const launchId = allocateEntityId('launch');
     const who = opts.user ?? userId;
@@ -1005,8 +1005,16 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
     };
+    const linked = await admitGoalWorker(f.fixture, f.userId, 'agent-a');
+    expect(await linked.scope()).toMatchObject({
+      goalId: linked.goalId,
+      currentCardPath: [linked.cardId],
+      isGiven: true,
+      ended: null,
+    });
     const goalWorker = f.makeWorker({
-      threadId: f.threadA,
+      threadId: linked.task.threadId,
+      turnId: linked.task.turnId,
       agentId: 'agent-a',
       runtimeKind: 'codex',
     });
@@ -1016,197 +1024,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       runtimeKind: 'codex',
     });
 
-    // Seed a real Goal, goal_card_tasks link, Turn, handoff marker item, and structured delegation request
-    // so goalTaskOperations.ops.scope returns a genuine non-null GoalTaskScope for goalWorker.
-    const goalId = `goal_${randomUUID()}`;
-    const goalThreadId = allocateEntityId('th');
-    const cardId = `card_${randomUUID()}`;
-    const planVersionId = `plan_${randomUUID()}`;
-    await createThread(f.history, {
-      id: goalThreadId,
-      owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
-      name: 'Goal Thread',
-      preview: 'Goal Thread',
-      visibility: 'workspace',
-      entryPath: 'conversation',
-      createdAt: BASE_TIME,
-      updatedAt: BASE_TIME,
-      status: 'active',
-    } as never);
-    await createTurn(f.history, {
-      turn: {
-        id: goalWorker.turnId,
-        owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
-        threadId: f.threadA,
-        triggerActor: { kind: 'user', id: f.userId },
-        error: null,
-        agentId: 'agent-a',
-        agentProfileId: null,
-        configVersion: null,
-        startedAt: null,
-        completedAt: null,
-        durationMs: null,
-      },
-      preview: 'Goal Task Turn',
-      start: true,
-      captureCoverage: { scope: 'server', value: 'off' },
-    });
-    const goalPayload = {
-      goalId,
-      workspaceId: f.fixture.workspaceId,
-      threadId: goalThreadId,
-      responsibleUserId: f.userId,
-      intent: 'Ship one bounded card',
-      intentRevision: 1,
-      responsibleActorContext: { userId: f.userId, kind: 'session' },
-      intentHistory: [
-        { revision: 1, intent: 'Ship one bounded card', actorId: f.userId, at: BASE_TIME },
-      ],
-      proposedPlanVersionId: null,
-      activePlanVersionId: null,
-      disposition: null,
-      changeRevision: 1,
-      consideredRevision: 1,
-      createdAt: BASE_TIME,
-      updatedAt: BASE_TIME,
-    };
-    const taskLinkPayload = {
-      goalId,
-      cardId,
-      threadId: f.threadA,
-      planVersionId,
-      cardRevision: 1,
-      intentRevision: 1,
-    };
-    const delegationRequest = {
-      schemaVersion: 1,
-      objective: 'Run bounded goal task',
-      acceptanceCriteria: ['Complete card'],
-      contextRefs: [{ kind: 'workspace', id: f.fixture.workspaceId }],
-      resources: [],
-      expectedArtifacts: [],
-      constraints: { maxContextTokens: 8_000, maxWorkerIterations: 1 },
-      verification: [{ kind: 'manual', description: 'Check output' }],
-      reviewPolicy: {
-        required: false,
-        reviewers: ['human'],
-        instructions: 'Review bounded card output.',
-      },
-      escalationConditions: [],
-      reviewContext: null,
-    };
-    const handoffId = deriveEntityId('it', ['goal-task-handoff', goalWorker.turnId]);
-    const inputItemId = workerInputId(goalWorker.turnId);
-    const coordinatorTurnId = allocateEntityId('tu');
-    await createTurn(f.history, {
-      turn: {
-        id: coordinatorTurnId,
-        owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
-        threadId: goalThreadId,
-        triggerActor: { kind: 'user', id: f.userId },
-        error: null,
-        agentId: 'goal-coordinator',
-        agentProfileId: null,
-        configVersion: null,
-        startedAt: null,
-        completedAt: null,
-        durationMs: null,
-      },
-      preview: 'Goal Coordinator Turn',
-      start: true,
-      captureCoverage: { scope: 'server', value: 'off' },
-    });
-    await recordTurn(f.history, coordinatorTurnId, {
-      items: [
-        {
-          id: handoffId,
-          owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
-          threadId: goalThreadId,
-          turnId: coordinatorTurnId,
-          type: 'agent-handoff',
-          status: 'completed',
-          fromAgentId: 'goal-coordinator',
-          toAgentId: 'agent-a',
-          reason: 'Goal Task handoff',
-          createdAt: BASE_TIME,
-          completedAt: BASE_TIME,
-        },
-      ],
-    });
-    await recordTurn(f.history, goalWorker.turnId, {
-      items: [
-        {
-          id: inputItemId,
-          owner: { kind: 'workspace', workspaceId: f.fixture.workspaceId },
-          threadId: f.threadA,
-          turnId: goalWorker.turnId,
-          type: 'user-message',
-          actor: { kind: 'user', id: f.userId },
-          status: 'completed',
-          text: JSON.stringify(delegationRequest),
-          createdAt: BASE_TIME,
-          completedAt: BASE_TIME,
-        },
-      ],
-    });
-    f.fixture.workspace
-      .prepare(
-        `INSERT INTO goals (goal_id, thread_id, payload_json, schema_version) VALUES (?, ?, ?, 1)`
-      )
-      .run(goalId, goalThreadId, JSON.stringify(goalPayload));
-    f.fixture.workspace
-      .prepare(
-        `INSERT INTO goal_cards (card_id, goal_id, payload_json, schema_version)
-         VALUES (?, ?, ?, 1)`
-      )
-      .run(
-        cardId,
-        goalId,
-        JSON.stringify({
-          schemaVersion: 1,
-          goalId,
-          cardId,
-          description: 'Ship one bounded card',
-          priority: 1,
-          revision: 1,
-          cancelled: false,
-          cancellationReason: null,
-          stopping: null,
-          createdAt: BASE_TIME,
-          updatedAt: BASE_TIME,
-        })
-      );
-    f.fixture.workspace
-      .prepare(
-        `INSERT INTO goal_card_tasks (thread_id, goal_id, card_id, payload_json, schema_version)
-         VALUES (?, ?, ?, ?, 1)`
-      )
-      .run(f.threadA, goalId, cardId, JSON.stringify(taskLinkPayload));
-    f.fixture.workspace
-      .prepare(`UPDATE control_threads SET task_instances_json = ? WHERE id = ?`)
-      .run(
-        JSON.stringify({
-          [f.threadA]: {
-            taskId: f.threadA,
-            workspaceId: f.fixture.workspaceId,
-            dbGeneration: 1,
-            threadId: f.threadA,
-            agentScopeKey: `ws:${f.fixture.workspaceId}:1:task:${f.threadA}`,
-            originalKey: `task-create:${f.threadA}`,
-            state: 'Active',
-            revision: 1,
-            parent: { kind: 'goal', goalId, cardId },
-            target_terminal: null,
-            terminalReason: null,
-            cleanup_unresolved: false,
-            unresolvedIds: [],
-            terminalReceiptKey: null,
-          },
-        }),
-        f.threadA
-      );
-
-    // Goal Task resident + ordinary Task candidate of same person & Agent -> separate Sandbox!
+    // Both Workers have the same person and Agent, but only one belongs to the Goal.
     const decision = await evaluateSandboxSharingAdmission({
       owner,
       candidate: ordinaryWorker,

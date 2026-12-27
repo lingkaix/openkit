@@ -1894,27 +1894,38 @@
                   },
                   "goalId": {
                     "type": "string",
-                    "minLength": 1
+                    "minLength": 1,
+                    "maxLength": 160
                   },
-                  "planVersionId": {
-                    "type": "string",
-                    "minLength": 1
+                  "intentRevision": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
                   },
-                  "planDigest": {
+                  "commandRequestId": {
                     "type": "string",
-                    "pattern": "^sha256:[a-f0-9]{64}$"
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                   },
-                  "approvalRequestId": {
-                    "type": "string",
-                    "minLength": 1
+                  "rootCardId": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 160
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
                   "workspaceId",
                   "goalId",
-                  "planVersionId",
-                  "planDigest",
-                  "approvalRequestId"
+                  "intentRevision",
+                  "commandRequestId",
+                  "rootCardId"
                 ],
                 "additionalProperties": false
               }

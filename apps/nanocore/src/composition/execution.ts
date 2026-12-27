@@ -140,6 +140,8 @@ export interface ExecutionCoreModule extends CoreModule {
   bindWorkerImageOutcome(handler: WorkerImageOutcomeHandler): void;
   /** The existing scan wakes one other pass. Null removes it. */
   bindKnowledgeScan(scan: (() => void) | null): void;
+  /** The existing scan wakes the Goal timed-check pass (startAt, dueAt, review cadence). Null removes it. */
+  bindGoalScan(scan: (() => void) | null): void;
 }
 
 /** When Core looks at the time limits of the Volume deletions again after a look failed. */
@@ -906,12 +908,18 @@ export function createExecutionModule(
   let automationScanTimer: ReturnType<typeof setInterval> | null = null;
   let automationScanInFlight: Promise<void> | null = null;
   let knowledgeScan: (() => void) | null = null;
+  let goalScan: (() => void) | null = null;
   const runScheduledScanTick = (): void => {
     if (!shutdown.aborted) {
       try {
         knowledgeScan?.();
       } catch (error) {
         logRedactedErrorCause('knowledge_daily_maintenance_failed', error, {});
+      }
+      try {
+        goalScan?.();
+      } catch (error) {
+        logRedactedErrorCause('goal_timed_scan_failed', error, {});
       }
     }
     if (shutdown.aborted || automationScanInFlight) return;
@@ -1021,6 +1029,9 @@ export function createExecutionModule(
     },
     bindKnowledgeScan: (scan) => {
       knowledgeScan = scan;
+    },
+    bindGoalScan: (scan) => {
+      goalScan = scan;
     },
     stopWorkersOf: turnRunner.stopWorkersOf,
     replaceSecretFile: turnRunner.replaceSecretFile,

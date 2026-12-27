@@ -116,8 +116,13 @@ export interface ConversationPlace {
   readonly activeTurn: TurnMetadata | null;
   /** The last Turn of a Worker. Its Agent is the Worker of this Thread. */
   readonly workerTurn: TurnMetadata | null;
-  /** The open Goal that this Thread belongs to. */
-  readonly goal: { readonly goalId: string; readonly intentRevision: number } | null;
+  /** The open Goal that this Thread belongs to (either the Goal work Thread or a linked conversation Thread). */
+  readonly goal: {
+    readonly goalId: string;
+    readonly intentRevision: number;
+    readonly goalThreadId: string;
+    readonly isLinkedConversation: boolean;
+  } | null;
 }
 
 /** What identifies one message, wherever it is asked for. */
@@ -454,10 +459,28 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
     handler: ({ tx }: StorageReadContext, input: ReadPlaceInput): ConversationPlace => {
       const { owner, caller } = input;
       const { thread } = visibleThread(tx, input, input.threadId);
-      const goal =
+      const directGoal =
         owner.kind === 'workspace'
           ? visibleGoal(tx, { workspaceId: owner.workspaceId, threadId: thread.id }, caller)
           : null;
+      const linkedGoal =
+        !directGoal &&
+        owner.kind === 'workspace' &&
+        thread.threadSource === 'conversation' &&
+        thread.parentThreadId
+          ? (() => {
+              try {
+                return visibleGoal(
+                  tx,
+                  { workspaceId: owner.workspaceId, threadId: thread.parentThreadId },
+                  caller
+                );
+              } catch {
+                return null;
+              }
+            })()
+          : null;
+      const goal = directGoal ?? linkedGoal;
       return {
         thread,
         assistantAnswered: hasAssistantAnswer(tx, listThreadTurnRows(tx, owner, thread.id)),
@@ -465,7 +488,12 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
         workerTurn: lastWorkerTurn(tx, owner, thread.id),
         goal:
           goal && isOpenGoal(goal)
-            ? { goalId: goal.goal.goalId, intentRevision: goal.goal.intentRevision }
+            ? {
+                goalId: goal.goal.goalId,
+                intentRevision: goal.goal.intentRevision,
+                goalThreadId: goal.goal.threadId,
+                isLinkedConversation: directGoal === null,
+              }
             : null,
       };
     },

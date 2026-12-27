@@ -39,6 +39,7 @@ import {
   runLifecycleTransition,
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
+import { parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import { endingFields } from './gate-outcomes.js';
 import {
@@ -46,6 +47,7 @@ import {
   type GateItemStep,
   gateItemId,
   gateNeedsRunningTurn,
+  gateOutlivesFailedTurn,
   pendingGatesOfEndedTurns,
   SELECT_GATE_COLUMNS,
   selectGateRow,
@@ -267,6 +269,8 @@ export interface CreateGateInput {
 }
 
 export interface RespondGateInput {
+  /** Current Thread visibility of the person deciding, never part of the retained decision. */
+  readonly reader?: StorageCaller;
   readonly channelProof?: ChannelProof | undefined;
   readonly approvalRequestId: string;
   readonly workspaceId: string;
@@ -715,6 +719,7 @@ function assertSelectedGeneration(
 
 /** Whether a pending Gate can still be decided under the state of its raising Turn (`A-POL-106`). */
 function isTurnDecidableForGate(turnStatus: string, gate: StoredGateRow): boolean {
+  if (gateOutlivesFailedTurn(gate)) return true;
   return (
     DECIDABLE_TURN_STATES.has(turnStatus) &&
     !(turnStatus === 'Completed' && gateNeedsRunningTurn(gate))
@@ -1873,6 +1878,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           stage: 'validate',
         });
       }
+      if (obj.reader !== undefined) parseStorageCaller(obj.reader);
       return payload as RespondGateInput;
     },
     bindSubject: (input: RespondGateInput) => `workspace:${input.workspaceId}`,
@@ -2167,6 +2173,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         }
 
         applyGoalDecision(ctx.tx, updatedRow, {
+          reader: input.reader,
+          dataRoot: ctx.dataRoot,
           approved: input.decision === 'granted',
           now,
           requestId: input.requestId,

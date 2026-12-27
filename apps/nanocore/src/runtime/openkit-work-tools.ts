@@ -11,6 +11,8 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import type { CoreServices } from '../composition/core-module.js';
 import { MAX_ARTIFACT_MATERIAL_TEXT_BYTES } from '../files/file-records.js';
+import { goalOperations } from '../goals/goal-commands.js';
+import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { answerTooLong } from '../knowledge/knowledge-answer.js';
 import { OperationError } from '../operation-error.js';
@@ -26,6 +28,10 @@ import {
   OPENKIT_WORK_TOOLS,
   parseToolArguments as parse,
   WorkEventAdmitArgsSchema,
+  WorkGoalCardProposeArgsSchema,
+  WorkGoalEntryAddArgsSchema,
+  WorkGoalGraphArgsSchema,
+  WorkGoalReadArgsSchema,
   WorkKnowledgeAskArgsSchema,
   WorkKnowledgeTellArgsSchema,
   WorkRequestInputArgsSchema,
@@ -269,9 +275,159 @@ export function createOpenkitWorkTools(
     return { run };
   };
 
+  const requireWorkerGoalContext = async (worker: CallingWorker, signal: AbortSignal) => {
+    const { client, target, request } = await connectWorker(dataRoot, worker, signal);
+    const goalCtx = await client.read(
+      target,
+      goalTaskOperations.ops.context,
+      {
+        workspaceId: request.workspaceId,
+        threadId: request.threadId,
+        turnId: request.turnId,
+        caller: request.caller,
+      },
+      { signal }
+    );
+    if (!goalCtx) {
+      throw new OperationError(
+        'not_found',
+        'This Worker Turn does not belong to an active Goal Task.',
+        404
+      );
+    }
+    return { client, target, request, goalCtx };
+  };
+
+  const goalRead: Tool = (worker, value, { signal }) => {
+    parse(WorkGoalReadArgsSchema, value);
+    const run = async (): Promise<ToolResult> => {
+      const { client, target, request, goalCtx } = await requireWorkerGoalContext(worker, signal);
+      const view = await client.read(
+        target,
+        goalOperations.ops.read,
+        {
+          outputThreadId: request.threadId,
+          workspaceId: request.workspaceId,
+          threadId: goalCtx.goalThreadId,
+          goalId: goalCtx.goalId,
+          caller: request.caller,
+        },
+        { signal }
+      );
+      return { ...view };
+    };
+    return { run };
+  };
+
+  const goalGraph: Tool = (worker, value, { signal }) => {
+    const { cardId } = parse(WorkGoalGraphArgsSchema, value);
+    const run = async (): Promise<ToolResult> => {
+      const { client, target, request, goalCtx } = await requireWorkerGoalContext(worker, signal);
+      const graph = await client.read(
+        target,
+        goalOperations.ops.graph,
+        {
+          workspaceId: request.workspaceId,
+          threadId: goalCtx.goalThreadId,
+          goalId: goalCtx.goalId,
+          cardId: cardId ?? goalCtx.card.cardId,
+          caller: request.caller,
+        },
+        { signal }
+      );
+      return { ...graph };
+    };
+    return { run };
+  };
+
+  const goalEntryAdd: Tool = (worker, value, { signal, authorize }) => {
+    const { requestId, entry } = parse(WorkGoalEntryAddArgsSchema, value);
+    const run = async (): Promise<ToolResult> => {
+      const { client, target, request, goalCtx } = await requireWorkerGoalContext(worker, signal);
+      // Bind goalId, cardId, targetThreadId, and targetTurnId strictly from Core's Task link.
+      const boundEntry = {
+        ...entry,
+        goalId: goalCtx.goalId,
+        cardId: goalCtx.card.cardId,
+        cardRevision: goalCtx.card.revision,
+      };
+      const current = await authorize();
+      const { value: result } = await client.write(
+        target,
+        goalOperations.ops['goal.entry.add'],
+        {
+          workspaceId: request.workspaceId,
+          threadId: goalCtx.goalThreadId,
+          goalId: goalCtx.goalId,
+          requestId,
+          caller: current.caller,
+          actor: { userId: current.userId, kind: 'local' },
+          workerIntentRevision: goalCtx.intentRevision,
+          operation: 'goal.entry.add',
+          contentRoot: contentMount(dataRoot, {
+            kind: 'workspace',
+            workspaceId: request.workspaceId,
+          }).root,
+          entry: boundEntry,
+          workerTurnId: request.turnId,
+          targetThreadId: request.threadId,
+          targetTurnId: request.turnId,
+        },
+        { signal }
+      );
+      return { ...result };
+    };
+    return { run };
+  };
+
+  const goalCardPropose: Tool = (worker, value, { signal, authorize }) => {
+    const args = parse(WorkGoalCardProposeArgsSchema, value);
+    const run = async () => {
+      const { client, target, request, goalCtx } = await requireWorkerGoalContext(worker, signal);
+      const current = await authorize();
+      const { value: result } = await client.write(
+        target,
+        goalOperations.ops['goal.card.create'],
+        {
+          workspaceId: request.workspaceId,
+          threadId: goalCtx.goalThreadId,
+          goalId: goalCtx.goalId,
+          requestId: args.requestId,
+          caller: current.caller,
+          actor: { userId: current.userId, kind: 'local' },
+          workerIntentRevision: goalCtx.intentRevision,
+          operation: 'goal.card.create',
+          targetThreadId: request.threadId,
+          workerTurnId: request.turnId,
+          contentRoot: contentMount(dataRoot, {
+            kind: 'workspace',
+            workspaceId: request.workspaceId,
+          }).root,
+          description: args.description,
+          // Point 21: Worker-proposed cards are always recorded as 'proposed', never selected.
+          disposition: 'proposed',
+          ...(args.acceptanceCriteria ? { acceptanceCriteria: args.acceptanceCriteria } : {}),
+          ...(args.line !== undefined ? { line: args.line } : {}),
+          ...(args.labels ? { labels: args.labels } : {}),
+          ...(args.parentCardId !== undefined ? { parentCardId: args.parentCardId } : {}),
+          ...(args.dependsOn ? { dependsOn: args.dependsOn } : {}),
+        },
+        { signal }
+      );
+      return result;
+    };
+    return { run };
+  };
+
   const peers = createWorkPeerTools(services);
   const sources = createWorkSourceTools(services);
   const SOURCE_TOOLS = new Set(['work_source_read', 'work_source_search', 'work_source_view']);
+  const GOAL_TOOLS = new Set([
+    'work_goal_read',
+    'work_goal_graph',
+    'work_goal_entry_add',
+    'work_goal_card_propose',
+  ]);
 
   /** The Tools that work today. The others are not offered, so no agent plans with them. */
   const tools: ReadonlyMap<string, Tool> = new Map([
@@ -282,6 +438,10 @@ export function createOpenkitWorkTools(
     ['work_source_read', sources.read],
     ['work_source_search', sources.search],
     ['work_source_view', sources.view],
+    ['work_goal_read', goalRead],
+    ['work_goal_graph', goalGraph],
+    ['work_goal_entry_add', goalEntryAdd],
+    ['work_goal_card_propose', goalCardPropose],
     [operationToolName('knowledge.ask'), askKnowledge],
     [operationToolName('knowledge.tell'), tellKnowledge],
     [operationToolName('automation.event-admit'), admitEvent],
@@ -289,12 +449,35 @@ export function createOpenkitWorkTools(
 
   /**
    * The Tools that no administrator turned off. The Tools for sources are offered when the package of
-   * the Worker has a source, because without one they cannot do anything.
+   * the Worker has a source, and Goal Tools only when this Worker runs for a Goal Task.
    */
   async function offered(
     environment: AgentEnvironmentPackage,
     signal: AbortSignal
   ): Promise<ReadonlySet<string>> {
+    const isGoalTask = await (async () => {
+      try {
+        const client = getCoreStorageClient(dataRoot);
+        const target = await workspaceTarget(dataRoot, environment.scope.workspaceId, {
+          access: 'read',
+          signal,
+        });
+        const ctx = await client.read(
+          target,
+          goalTaskOperations.ops.context,
+          {
+            workspaceId: environment.scope.workspaceId,
+            threadId: environment.scope.threadId,
+            turnId: environment.scope.turnId,
+            caller: { kind: 'core' },
+          },
+          { signal }
+        );
+        return ctx !== null;
+      } catch {
+        return false;
+      }
+    })();
     const [available, hasSources] = await Promise.all([
       availableOperations(services, [...KNOWLEDGE_TOOLS.values(), 'automation.event-admit']),
       sources.hasSources(environment, signal),
@@ -303,6 +486,7 @@ export function createOpenkitWorkTools(
     return new Set(
       [...tools.keys()].filter((name) => {
         if (SOURCE_TOOLS.has(name)) return hasSources;
+        if (GOAL_TOOLS.has(name)) return isGoalTask;
         if (name === operationToolName('automation.event-admit'))
           return !paused && available.has('automation.event-admit');
         const operation = KNOWLEDGE_TOOLS.get(name);
@@ -337,7 +521,9 @@ export function createOpenkitWorkTools(
     },
     find: async (toolName, use) => {
       if (
-        (toolName === operationToolName('automation.event-admit') || SOURCE_TOOLS.has(toolName)) &&
+        (toolName === operationToolName('automation.event-admit') ||
+          SOURCE_TOOLS.has(toolName) ||
+          GOAL_TOOLS.has(toolName)) &&
         !(await offered(environment, use.signal)).has(toolName)
       )
         return null;

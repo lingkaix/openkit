@@ -87,69 +87,12 @@ describe('approval preview fields', () => {
     expect(fieldValue(region, 'key\u2028name')).toHaveTextContent('exact key');
     expect(fieldValue(region, 'noneText')).toHaveTextContent('None');
     expect(fieldValue(region, 'nullValue').querySelector('code')).toHaveTextContent('null');
-    expect(region).not.toHaveTextContent('Plan content');
   });
 
-  it('decodes Goal Plan bytes and names the scoped grant', () => {
-    const bytes = JSON.stringify({
-      intentBasis: { revision: 0, intent: 'Ship the market report' },
-      cards: [{ cardId: 'card_report', revision: 0, description: 'Write the report', priority: 1 }],
-      permittedAdjustments: 'Reorder steps only.',
-      completionEvidence: ['Report Artifact'],
-      boundaries: 'Do not publish externally.',
-    });
-    const region = preview(
-      JSON.stringify({
-        operation: 'goal.plan.approve',
-        goalId: 'goal_report',
-        planVersionId: 'gp_report',
-        digest: `sha256:${'a'.repeat(64)}`,
-        bytes,
-        goalDomain: {
-          digest: `sha256:${'b'.repeat(64)}`,
-          statement: {
-            scope: {
-              subjects: [{ kind: 'agent', id: 'goal-coordinator' }],
-              actions: ['artifact.write'],
-              resources: [
-                {
-                  kind: 'mcp-tool',
-                  workspaceId: 'ws_report',
-                  serverId: 'srv_market',
-                  toolName: 'save_report',
-                },
-              ],
-            },
-            lifetime: {
-              uses: 1,
-              anchor: {
-                kind: 'goal',
-                id: 'goal_report',
-                owner: { kind: 'workspace', workspaceId: 'ws_report' },
-              },
-            },
-          },
-        },
-      })
-    );
-    expect(region).toHaveTextContent(
-      'This approval includes a scoped grant. Review who may act, the actions, the resources, and when the grant ends.'
-    );
-    expect(fieldValue(region, 'Plan content (bytes)')).toBeTruthy();
-    expect(fieldValue(region, 'intent')).toHaveTextContent('Ship the market report');
-    expect(fieldValue(region, 'goalDomain')).toBeTruthy();
-    expect(fieldValue(region, 'subjects')).toHaveTextContent('1 item');
-    expect(fieldValue(region, 'actions')).toHaveTextContent('1 item');
-    expect(fieldValue(region, 'resources')).toHaveTextContent('1 item');
-    expect(fieldValue(region, 'lifetime')).toBeTruthy();
-    expect(fieldValue(region, 'uses')).toHaveTextContent('1');
-    expect(region).not.toHaveTextContent(bytes);
-  });
-
-  it('does not decode bytes outside a Goal Plan', () => {
+  it('preserves literal bytes in the operation detail', () => {
     const region = preview(JSON.stringify({ operation: 'goal.cancel', bytes: '{"amount":100}' }));
     expect(fieldValue(region, 'bytes')).toHaveTextContent('{"amount":100}');
-    expect(region).not.toHaveTextContent('Plan content');
+    expect(screen.queryByText('amount', { selector: 'dt' })).not.toBeInTheDocument();
   });
 
   it('fails closed when the complete detail cannot be shown', () => {

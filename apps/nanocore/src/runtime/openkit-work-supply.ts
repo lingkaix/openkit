@@ -13,6 +13,7 @@ import {
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   ArtifactMediaTypeSchema,
+  GoalEntryCommandSchema,
   MAX_ARTIFACT_FILE_BYTES,
   MaterialIdSchema,
   RequestIdSchema,
@@ -127,6 +128,31 @@ export const WorkReadPeerArgsSchema = z
   })
   .strip();
 
+/** Worker Goal board tool inputs: Goal and card identity are bound by Core from the Worker's Turn. */
+export const WorkGoalReadArgsSchema = z.object({}).strip();
+export const WorkGoalGraphArgsSchema = z
+  .object({
+    cardId: z.string().min(1).max(160).optional(),
+  })
+  .strip();
+export const WorkGoalEntryAddArgsSchema = z
+  .object({
+    requestId: RequestIdSchema,
+    entry: GoalEntryCommandSchema,
+  })
+  .strip();
+export const WorkGoalCardProposeArgsSchema = z
+  .object({
+    requestId: RequestIdSchema,
+    description: z.string().trim().min(1).max(16_000),
+    acceptanceCriteria: z.array(z.string().trim().min(1).max(16_000)).max(50).optional(),
+    line: z.string().trim().min(1).max(120).nullable().optional(),
+    labels: z.array(z.string().trim().min(1).max(120)).max(20).optional(),
+    parentCardId: z.string().min(1).max(160).nullable().optional(),
+    dependsOn: z.array(z.string().min(1).max(160)).max(50).optional(),
+  })
+  .strip();
+
 /** Shared model-input schemas for built-in operation Tools offered on openkit-work. */
 export const WorkEventAdmitArgsSchema = AdmitExternalTriggerRequestSchema.omit({
   workspaceId: true,
@@ -198,6 +224,30 @@ export const OPENKIT_WORK_TOOL_DEFINITIONS = [
     name: 'work.artifact.submit',
     description: `Submit one finished file from an eligible output root. Before writing, choose one of the exact eligible roots appended to this Tool description and write the file inside it. Finish writing first. Success returns the durable Artifact id; correction or a new file version uses a new requestId. Any file media type and exact binary bytes are admitted up to ${formatWholeNumber(MAX_ARTIFACT_FILE_BYTES)} bytes per file. Material proposals separately require their supported UTF-8 text format.`,
     inputSchema: modelToolInputSchema(WorkSubmitArtifactArgsSchema),
+  },
+  {
+    name: 'work.goal.read',
+    description:
+      'Read the current Goal board projection for the Goal this Task belongs to (cards, derived execution statuses, blockers, and requests readable to this Worker).',
+    inputSchema: modelToolInputSchema(WorkGoalReadArgsSchema),
+  },
+  {
+    name: 'work.goal.graph',
+    description:
+      'Query blockers, ancestors, descendants, and replacement chain for your card (or another card ID on the same Goal).',
+    inputSchema: modelToolInputSchema(WorkGoalGraphArgsSchema),
+  },
+  {
+    name: 'work.goal.entry.add',
+    description:
+      'Add a typed card entry (note, decision, review, measurement, or summary) to your own card Thread. Core binds goalId, cardId, threadId, and turnId from your Task and refuses self-acceptance.',
+    inputSchema: modelToolInputSchema(WorkGoalEntryAddArgsSchema),
+  },
+  {
+    name: 'work.goal.card.propose',
+    description:
+      'Propose a new card on this Goal for review. Core always records Worker-proposed cards with disposition proposed; proposed cards never start until accepted by someone responsible.',
+    inputSchema: modelToolInputSchema(WorkGoalCardProposeArgsSchema),
   },
 ] as const;
 

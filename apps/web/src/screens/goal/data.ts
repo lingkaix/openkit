@@ -48,7 +48,9 @@ export function useGoalView(workspaceId: string | null, threadId: string) {
     refetchIntervalInBackground: false,
   });
 }
-type Command = Exclude<keyof typeof GOAL_OPERATION_DEFINITIONS, 'goal.read'>;
+type Command =
+  | Exclude<keyof typeof GOAL_OPERATION_DEFINITIONS, 'goal.read' | 'goal.graph'>
+  | 'approval.respond';
 type GoalCommandInput = {
   [K in Command]: { operation: K; input: Omit<OperationInput<K>, 'requestId'> };
 }[Command];
@@ -58,18 +60,21 @@ export function useGoalCommand(workspaceId: string, threadId: string) {
   const cache = useQueryClient();
   const pending = useRef<{ signature: string; requestId: string } | null>(null);
   return useMutation({
-    mutationFn: async (command: GoalCommandInput): Promise<GoalView> => {
+    mutationFn: async (command: GoalCommandInput): Promise<GoalView | null> => {
       const signature = JSON.stringify(command);
       if (pending.current?.signature !== signature)
         pending.current = { signature, requestId: createRequestId() };
-      return await client.operations[command.operation]({
+      const result = await client.operations[command.operation]({
         ...command.input,
         requestId: pending.current.requestId,
       } as never);
+      return command.operation === 'approval.respond' ? null : (result as GoalView);
     },
     onSuccess: (view) => {
       pending.current = null;
-      cache.setQueryData(goalKeys.view(workspaceId, view.goal?.threadId ?? threadId), view);
+      if (view) {
+        cache.setQueryData(goalKeys.view(workspaceId, view.goal?.threadId ?? threadId), view);
+      }
       void cache.invalidateQueries({ queryKey: goalKeys.view(workspaceId, threadId) });
     },
   });

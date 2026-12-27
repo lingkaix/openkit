@@ -25,6 +25,14 @@ export const REQUIRED_SCOPED_KNOWLEDGE_FEATURES = [
   'openkit.knowledge-git-notebook.v1',
 ] as const;
 
+/** Optional required feature carried by Workspace notebook pages scoped to one Goal (fail-closed on older readers). */
+export const GOAL_SCOPED_KNOWLEDGE_FEATURE = 'openkit.knowledge-goal-scope.v1';
+
+const SUPPORTED_SCOPED_KNOWLEDGE_FEATURES = [
+  ...REQUIRED_SCOPED_KNOWLEDGE_FEATURES,
+  GOAL_SCOPED_KNOWLEDGE_FEATURE,
+] as const;
+
 /**
  * Single constant table for every OpenKit-only frontmatter extension key (OKF 0.3 section 4.1).
  *
@@ -34,6 +42,7 @@ export const REQUIRED_SCOPED_KNOWLEDGE_FEATURES = [
 export const OKF_PROFILE_KEYS = {
   schemaVersion: 'x-openkit-schema-version',
   scope: 'x-openkit-scope',
+  goalId: 'x-openkit-goal-id',
   requiredFeatures: 'x-openkit-required-features',
   sensitivity: 'x-openkit-sensitivity',
   reviewState: 'x-openkit-review-state',
@@ -638,6 +647,7 @@ export function validateOpenKitKnowledgeProfile(
     'profile',
     true
   );
+  validateGoalScope(document.frontmatter, errors);
 
   collectSecretLikeErrors(document.frontmatter, errors);
 
@@ -1239,7 +1249,7 @@ function validateRequiredFeatures(
     return;
   }
   if (
-    value.some((feature) => !REQUIRED_SCOPED_KNOWLEDGE_FEATURES.some((known) => known === feature))
+    value.some((feature) => !SUPPORTED_SCOPED_KNOWLEDGE_FEATURES.some((known) => known === feature))
   ) {
     errors.push({
       code: `${prefix}.unsupported_required_feature`,
@@ -1257,6 +1267,46 @@ function validateRequiredFeatures(
       message: 'Profile v2 requires scoped ownership and Git notebook semantics.',
     });
   }
+}
+
+/**
+ * Reads optional single-Goal page scope from an OKF document, failing closed on any partial or
+ * malformed declaration so Goal-scoped pages never leak into Workspace-wide queries or other Goals.
+ */
+export function readGoalScopeFromOkfDocument(
+  document: Pick<OkfDocument, 'frontmatter'>
+):
+  | { readonly kind: 'none' }
+  | { readonly kind: 'goal'; readonly goalId: string }
+  | { readonly kind: 'invalid' } {
+  const features = document.frontmatter[OKF_PROFILE_KEYS.requiredFeatures];
+  const hasFeature =
+    Array.isArray(features) && features.some((item) => item === GOAL_SCOPED_KNOWLEDGE_FEATURE);
+  const rawGoalId = document.frontmatter[OKF_PROFILE_KEYS.goalId];
+  const hasGoalId = rawGoalId !== undefined;
+  if (!hasFeature && !hasGoalId) return { kind: 'none' };
+  if (!hasFeature || !nonEmptyString(rawGoalId)) return { kind: 'invalid' };
+  const goalId = rawGoalId.trim();
+  if (goalId.length === 0 || goalId.length > 160) return { kind: 'invalid' };
+  const ownerScope = KnowledgeOwnerScopeSchema.safeParse(
+    document.frontmatter[OKF_PROFILE_KEYS.scope]
+  );
+  if (!ownerScope.success || ownerScope.data.kind !== 'workspace') return { kind: 'invalid' };
+  return { kind: 'goal', goalId };
+}
+
+/** Enforces fail-closed single-Goal scope pairing between `x-openkit-goal-id` and `x-openkit-required-features`. */
+function validateGoalScope(
+  frontmatter: Record<string, OkfFrontmatterValue>,
+  errors: KnowledgeValidationError[]
+): void {
+  const result = readGoalScopeFromOkfDocument({ frontmatter });
+  if (result.kind !== 'invalid') return;
+  errors.push({
+    code: 'profile.invalid_goal_scope',
+    field: OKF_PROFILE_KEYS.goalId,
+    message: `Goal-scoped Workspace pages require a valid ${OKF_PROFILE_KEYS.goalId}, a Workspace ${OKF_PROFILE_KEYS.scope}, and ${GOAL_SCOPED_KNOWLEDGE_FEATURE} in ${OKF_PROFILE_KEYS.requiredFeatures}.`,
+  });
 }
 
 function buildReport(

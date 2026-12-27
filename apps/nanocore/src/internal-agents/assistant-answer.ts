@@ -61,6 +61,8 @@ export interface AssistantQuestion {
   readonly limits?: InternalAgentLoopInput['limits'] | undefined;
   /** Throws when the person may no longer have this answer. It reads current facts each time. */
   readonly assertCurrent: () => Promise<void>;
+  /** Runs once on the first model reply to this question, before any requested Tool runs. */
+  readonly onInputConsumed?: () => Promise<void>;
   /** Tells what the Turns of these earlier Items were based on. */
   readonly readEvidence?:
     | ((items: readonly Item[]) => Promise<readonly TurnEvidence[]>)
@@ -296,6 +298,7 @@ export async function answerWithModel(
     });
     answering = true;
     const { handedIn, staleAnswer } = question;
+    let confirm = question.onInputConsumed;
     const ask = (messages: readonly AgentMessage[], limits: InternalAgentLoopInput['limits']) =>
       runInternalAgentLoop(
         {
@@ -309,7 +312,12 @@ export async function answerWithModel(
         },
         async (call) => {
           await window.assertCurrent();
-          return provider(call);
+          const reply = await provider(call);
+          if (confirm) {
+            await confirm();
+            confirm = undefined;
+          }
+          return reply;
         }
       );
     let exit = await ask(window.messages, window.limits);

@@ -321,7 +321,7 @@ const ENTRY_CLASS_RULES = [
   // The Goal owner distinguishes a Coordinator proposal or grant consumption from a human answer.
   entryClassRule(
     'decision',
-    ['goal.plan.approve', 'goal.completion.accept'],
+    ['goal.change.propose', 'goal.completion.accept'],
     ['human', 'coordinator']
   ),
   entryClassRule(
@@ -333,6 +333,9 @@ const ENTRY_CLASS_RULES = [
       'question.answer',
       'pending-request.withdraw',
       'goal.intent.revise',
+      'goal.pause',
+      'goal.resume',
+      'goal.settings.update',
       'evaluation.judgement-add',
       'evaluation.candidate-set-select',
       'artifact.review.select',
@@ -464,8 +467,9 @@ const UNRESTRICTED_MUTATING_OPERATION_IDS = [
   'generative-ui.publish',
   'goal.card.create',
   'goal.card.edit',
+  'goal.conversation.link',
   'goal.create',
-  'goal.plan.propose',
+  'goal.entry.add',
   'kernel.apps.create',
   'kernel.apps.instantiate',
   'kernel.apps.retire',

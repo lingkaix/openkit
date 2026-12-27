@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
@@ -14,12 +15,15 @@ import {
   snapshotDataRoot,
   startCore,
 } from '../test-support/core-process.js';
+import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
 import {
   lastToolResult,
   type ModelProvider,
   startModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
+  accepted,
+  completeTurn,
   endOfTask,
   eventually,
   type OutsideHost,
@@ -476,6 +480,185 @@ describe('the Knowledge Manager', () => {
       provider.answer = before;
     }
   }
+
+  it('A-WRK-18: a Goal Worker receives the original message and exact files kept by the receiving Task', async () => {
+    const replies: unknown[] = [];
+    const goal = await openGoal(seed, provider, ({ record, results }) => {
+      if (results.length) replies.push(results[0]);
+      if (record.tasks.length || results.length) return { text: 'Checked the dispatch.' };
+      return dispatchFor(record, 'Review the supplied notes.');
+    });
+    const core = goal.core();
+    const person = await writer(core, 'workspace');
+    const ordinary = goal.host.worker;
+    goal.host.worker = completeTurn;
+    const handoff = await person.send(
+      { input: message.input, targetRef: NEW_TASK, fileHandoffConfirmed: true },
+      files
+    );
+    expect(handoff.status).toBe(202);
+    const { receivingThreadId, turn } = handoff.body;
+    expect(receivingThreadId).not.toBe(person.threadId);
+    await workOf(core, goal.host, handoff.body);
+    goal.host.worker = ordinary;
+    const original = (await person.items()).find(
+      (item: { type: string }) => item.type === 'user-message'
+    );
+    expect(original).toMatchObject({ text: message.input });
+    for (const [ordinal, file] of files.entries()) {
+      const kept = await readFile(placeOf(core.dataRoot, receivingThreadId, turn.id, ordinal));
+      expect(kept.equals(file.bytes)).toBe(true);
+      await expect(
+        readFile(placeOf(core.dataRoot, person.threadId, original.turnId, ordinal))
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+    const pin = {
+      kind: 'item',
+      threadId: person.threadId,
+      turnId: original.turnId,
+      itemId: original.id,
+      digest: `sha256:${sha256CanonicalJson(original)}`,
+    };
+    const selected = await goal.selectCard('Read the answer sources', { upstreamInputs: [pin] });
+    expect(selected.cards[0].upstreamInputs).toEqual([pin]);
+    await expect.poll(() => replies.length, patient).toBe(1);
+    expect(replies[0]).not.toHaveProperty('code');
+    const worker = await goal.worker();
+    const root = `context/${workerSessionInputPaths(worker.lineage.launchId).contextRelativePath}/`;
+    const supplied = (path: string) => worker.place.files.get(`${root}${path}`);
+    expect(supplied(`sources/card-inputs/${original.id}.md`)?.toString('utf8')).toBe(message.input);
+    const manifest = JSON.parse(supplied('package.json')!.toString('utf8'));
+    for (const [ordinal, file] of files.entries()) {
+      const digest = contentDigest(file.bytes);
+      expect(manifest.sourceFiles).toContainEqual(
+        expect.objectContaining({
+          packagePath: `sources/card-input-files/${original.id}/${ordinal}.txt`,
+          originalDigest: digest,
+          mediaType: file.mediaType,
+        })
+      );
+      expect(supplied(`originals/${digest.slice('sha256:'.length)}`)?.equals(file.bytes)).toBe(
+        true
+      );
+    }
+    accepted(await worker.finish());
+  }, 180_000);
+
+  it('A-POL-53: two private message pins leave no identities, kinds or counts in shared Goal history', async () => {
+    const { core, person, turnId } = await answeredQuestion();
+    const { workspaceId, member } = seed.team;
+    const { call } = person;
+    const other = await writer(core);
+    ok(await other.send({ input: message.input }, [files[1]!]));
+    const [otherMessage] = await other.items();
+    const pin = async (threadId: string, id: string) => {
+      const item = (await person.items(threadId)).find(
+        (entry: { type: string; turnId: string }) =>
+          entry.type === 'user-message' && entry.turnId === id
+      );
+      expect(item).toMatchObject({ text: message.input });
+      return {
+        kind: 'item',
+        threadId,
+        turnId: id,
+        itemId: item.id,
+        digest: `sha256:${sha256CanonicalJson(item)}`,
+      };
+    };
+    const pins = [
+      await pin(person.threadId, turnId),
+      await pin(other.threadId, otherMessage.turnId),
+    ];
+    const { goal } = ok(await call('goal.create', { intent: 'Check the bird index' }));
+    const address = { threadId: goal.threadId, goalId: goal.goalId };
+    const {
+      cards: [card],
+    } = ok(
+      await call('goal.card.create', {
+        ...address,
+        description: 'Read notes',
+        disposition: 'backlog',
+        upstreamInputs: pins,
+      })
+    );
+    expect(card.upstreamInputs).toEqual(pins);
+    const edit = {
+      op: 'card.edit',
+      cardId: card.cardId,
+      expectedRevision: card.revision,
+      upstreamInputs: pins.slice(1),
+    };
+    const proposal = ok(
+      await call('goal.change.propose', {
+        ...address,
+        summary: 'Change the sources',
+        operations: [edit],
+        applyDirectly: false,
+      })
+    );
+    expect(proposal.requests).toMatchObject([
+      { state: 'pending', exactIntent: { operations: [edit] } },
+    ]);
+    const shared = async (name: string, input: object) =>
+      ok(await core.call(name, { workspaceId, ...input }, member.session));
+    const view = await shared('goal.read', address);
+    expect(view.cards).toMatchObject([{ cardId: card.cardId, upstreamInputs: [] }]);
+    expect(view.requests).toMatchObject([
+      { requestId: proposal.requests[0].requestId, exactIntent: {} },
+    ]);
+    expect(card.revision).toBe(0);
+    expect(view).not.toHaveProperty('inputsAtRevision');
+    const request = proposal.requests[0];
+    ok(
+      await call('approval.respond', {
+        threadId: goal.threadId,
+        turnId: request.turnId,
+        approvalRequestId: request.requestId,
+        decision: 'granted',
+      })
+    );
+    const current = ok(await call('goal.read', address));
+    expect(current.cards).toMatchObject([
+      { cardId: card.cardId, revision: 1, upstreamInputs: pins.slice(1) },
+    ]);
+    expect(current).not.toHaveProperty('inputsAtRevision');
+    expect(current.cards[0]).not.toHaveProperty('inputRevisions');
+    const restricted = [];
+    for (const [revision, upstreamInputs] of [pins, pins.slice(1)].entries()) {
+      const inputAt = { cardId: card.cardId, revision };
+      const query = { ...address, inputAt };
+      const own = ok(await call('goal.read', query));
+      expect(own.inputsAtRevision).toEqual({ ...inputAt, upstreamInputs });
+      expect(own.cards).toEqual(current.cards);
+      const hidden = await shared('goal.read', query);
+      expect(hidden.inputsAtRevision).toEqual({ ...inputAt, upstreamInputs: [] });
+      expect(hidden.cards[0]).not.toHaveProperty('inputRevisions');
+      restricted.push(hidden);
+    }
+    const missing = { ...address, inputAt: { cardId: card.cardId, revision: 2 } };
+    expect(await call('goal.read', missing)).toMatchObject({
+      status: 404,
+      body: { code: 'not_found' },
+    });
+    const { items } = await shared('thread.items', { threadId: goal.threadId });
+    const audits = items.flatMap(
+      (item: { goalBoardChange?: { operations: object[] } }) =>
+        item.goalBoardChange?.operations ?? []
+    );
+    expect(audits).toContainEqual(expect.objectContaining({ op: 'card.create' }));
+    expect(audits).toContainEqual(
+      expect.objectContaining({ op: 'card.edit', cardId: card.cardId, expectedRevision: 0 })
+    );
+    for (const audit of audits) expect(audit).not.toHaveProperty('upstreamInputs');
+    const exposed = JSON.stringify([view, ...restricted, items]);
+    for (const source of pins) {
+      for (const value of [source.itemId, source.threadId, source.turnId, source.digest])
+        expect(exposed).not.toContain(value);
+    }
+    for (const file of files) expect(exposed).not.toContain(file.name);
+    expect(exposed).not.toContain(message.input);
+    expect(exposed).not.toContain('"redacted":true');
+  }, 120_000);
 
   it('gets the files with the question, and Core keeps their bytes once', async () => {
     const { core, person, requestId, answered, turnId } = await answeredQuestion();

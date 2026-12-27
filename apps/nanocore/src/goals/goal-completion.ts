@@ -9,33 +9,38 @@ import {
 } from '../storage/core-write-operation-table.js';
 import type { GoalRow } from '../storage/lifecycle-bindings-agents.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import {
   COMPLETION_ACCEPTANCE,
   endGoalRequests,
   endGoalRequestsEffects,
   matchesGoal,
-  openPlanRequest,
-  readPlanVersion,
 } from './goal-decisions.js';
-import { goalEvidenceDigest } from './goal-evidence.js';
+import { goalContentRoot, goalEvidenceDigest } from './goal-evidence.js';
+import { completionSelection } from './goal-results.js';
 import { StoredGoalCompletionCandidateV1Schema } from './goal-retained-v1.js';
 
 /*
- * The Coordinator says that a Goal is complete, and only a person can agree. Its candidate names the
- * intent, the active Plan version, the evidence and what is still unresolved. The request holds the
- * exact candidate, so the person decides about nothing else.
+ * The Coordinator proposes that a convergent Goal is complete, and only a person can accept it.
+ * The candidate names the intent, intent revision, evidence digests, accepted card IDs, and what
+ * remains unresolved. Continuous Goals are paused or closed by a person, not completed here.
  */
 
 const named = StoredGoalCompletionCandidateV1Schema.shape.evidence.element;
 
-/** What the Coordinator hands in. Core takes the digest of the evidence that comes without one. */
+/** What the Coordinator hands in. Core captures the digest of evidence that arrives without one. */
 export const completionProposal = {
-  candidate: StoredGoalCompletionCandidateV1Schema.extend({
-    evidence: z.array(named.extend({ digest: named.shape.digest.optional() })).max(200),
-  }),
+  candidate: StoredGoalCompletionCandidateV1Schema.omit({
+    acceptedCards: true,
+  })
+    .strip()
+    .extend({
+      evidence: z.array(named.extend({ digest: named.shape.digest.optional() })).max(200),
+    }),
 };
 const proposal = z.object(completionProposal);
 type Proposal = z.output<typeof proposal> & {
+  readonly caller: StorageCaller;
   readonly requestId: string;
   readonly actor: { readonly userId: string };
   readonly coordinatorTurnId?: string | undefined;
@@ -47,24 +52,21 @@ const idsOf = (requestId: string) => ({
 });
 
 /**
- * A result without any evidence must say so: it names each piece that the Plan asks for as work that
- * is still open. Which record shows which piece is for the person to judge.
+ * A result without evidence must name every required completion criterion on the Goal as
+ * unresolved work so the person sees the gap explicitly.
  */
 function requireDisclosure(
-  tx: StorageReadTx,
-  goalId: string,
-  { planVersionId, evidence, unresolvedWork }: Proposal['candidate']
+  { goal }: GoalRow,
+  { evidence, unresolvedWork }: Proposal['candidate']
 ): void {
-  const plan = readPlanVersion(tx, goalId, planVersionId);
-  if (!plan) throw new StorageOperationRefusalError('recovery_required');
   if (
     evidence.length === 0 &&
-    plan.commitment.completionEvidence.some((piece) => !unresolvedWork.includes(piece))
+    goal.completionEvidence.some((piece) => !unresolvedWork.includes(piece))
   )
     throw new StorageOperationRefusalError('goal_evidence_missing');
 }
 
-/** Lifecycle subjects of a candidate, without the Goal. */
+/** Lifecycle subjects of a completion candidate, without the Goal. */
 export function proposeCompletionEffects(
   tx: StorageReadTx,
   row: GoalRow,
@@ -77,7 +79,7 @@ export function proposeCompletionEffects(
   ];
 }
 
-/** Raises the request for one candidate. A newer candidate ends the older open one. */
+/** Raises the acceptance request for one candidate. A newer candidate ends the older open one. */
 export function proposeCompletion(ctx: StorageWriteContext, row: GoalRow, input: Proposal): void {
   const { tx, now, generation } = ctx;
   if (!generation) throw new StorageOperationRefusalError('recovery_required');
@@ -85,15 +87,16 @@ export function proposeCompletion(ctx: StorageWriteContext, row: GoalRow, input:
   const { goalId, workspaceId, threadId, responsibleUserId } = goal;
   const { actor, coordinatorTurnId } = input;
   if (!coordinatorTurnId) throw new StorageOperationRefusalError('coordinator_required');
-  // The work goes on under the Plan that a person still decides about.
-  if (openPlanRequest(tx, row)) throw new StorageOperationRefusalError('goal_request_open');
   if (!matchesGoal(row, input.candidate))
     throw new StorageOperationRefusalError('revision_conflict');
-  requireDisclosure(tx, goalId, input.candidate);
+  requireDisclosure(row, input.candidate);
+  const selection = completionSelection(tx, goal, goalContentRoot(ctx.dataRoot, workspaceId));
   const candidate = StoredGoalCompletionCandidateV1Schema.parse({
     ...input.candidate,
+    acceptedCards: selection.acceptedCards,
+    unresolvedWork: [...selection.unresolvedWork, ...input.candidate.unresolvedWork],
     evidence: input.candidate.evidence.map((evidence) => {
-      const digest = goalEvidenceDigest(tx, goal, evidence);
+      const digest = goalEvidenceDigest(tx, goal, evidence, input.caller);
       if (!digest || (evidence.digest && evidence.digest !== digest))
         throw new StorageOperationRefusalError('goal_evidence_unavailable');
       return { ...evidence, digest };
@@ -124,7 +127,12 @@ export function proposeCompletion(ctx: StorageWriteContext, row: GoalRow, input:
       title: 'Accept Goal completion',
       description: 'Accept this exact result. The Goal then ends.',
     },
-    governedIntent: { operation: COMPLETION_ACCEPTANCE, goalId, candidate },
+    governedIntent: {
+      operation: COMPLETION_ACCEPTANCE,
+      goalId,
+      candidate,
+      selectionDigest: selection.selectionDigest,
+    },
     now,
   });
 }

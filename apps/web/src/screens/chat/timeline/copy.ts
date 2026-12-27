@@ -258,9 +258,8 @@ export const timelineCopy = {
   statusWaiting: 'Waiting for you',
   partOfGoal: 'Part of Goal',
   goalEditConsequence:
-    'This does not change running Tasks. The Coordinator reads it the next time it plans.',
-  approvePlanConsequence:
-    'Allows the Coordinator to start Tasks inside this plan without asking for each one.',
+    'This does not change running Tasks. The Coordinator reads it on its next wake.',
+  approveBoardChangeConsequence: 'Applies this proposed set of card changes to the board.',
   acceptGoalConsequence: 'Accepts this completion. The Goal then closes, and no new Tasks start.',
   cancelGoalConsequence: 'Stops new work and asks running Tasks to stop. History stays.',
   cancelCardConsequence: "Asks this card's Task to stop. The card closes. History stays.",
@@ -268,7 +267,7 @@ export const timelineCopy = {
   keepGoal: 'Keep this Goal',
   missingTask: 'This Task is missing.',
   emptyGoalTitle: "The Coordinator's notes will appear here.",
-  emptyGoalHint: 'Each run shows its plan and any handoff.',
+  emptyGoalHint: 'Each run shows its board updates and handoffs.',
   inspectGoal: 'Inspect goal',
   goalBoard: 'Goal board',
   awaitingDecision: 'Awaiting a decision',

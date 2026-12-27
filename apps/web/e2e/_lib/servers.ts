@@ -100,6 +100,8 @@ export interface IsolatedWebStack {
   host: OutsideHost | null;
   /** Owner session of a server-mode stack that prepared Workers. */
   owner: StandInOwner | null;
+  /** Stand-in model provider used by Core/Worker Turns, when the stack prepared one. */
+  provider: ModelProvider | null;
   /** Web HTTP base URL. */
   webUrl: string;
   /** Positive process id recorded when this fixture spawned the Web server launcher. */
@@ -477,6 +479,7 @@ export async function startIsolatedWebStack(
     demo,
     host: workers?.host ?? null,
     owner: workers?.owner ?? null,
+    provider: workers?.provider ?? null,
     webPid: web.pid,
     webUrl,
     restartCore,

@@ -8,6 +8,7 @@ import type { Turn } from '@openkit/protocol';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { AttentionSource } from '../entry/attention.js';
+import type { GoalCoordinator } from '../goals/goal-coordinator.js';
 import { readConversationPlace } from '../history/conversation-turns.js';
 import { workspaceHistory } from '../history/work-history.js';
 import {
@@ -51,7 +52,8 @@ export function createConversationOperations(
   execution: TurnExecution | undefined,
   admission: TurnAdmission,
   handoffs: AssistantHandoffs,
-  attention: AttentionSource
+  attention: AttentionSource,
+  answerGoalConversation?: GoalCoordinator['answerConversation']
 ): Pick<CoreModule, 'fileBodies'> & {
   readonly operations: Pick<
     Operations,
@@ -60,7 +62,7 @@ export function createConversationOperations(
 } {
   const { dataRoot, runtimeConfig } = services;
   const assistant = createAssistantReplies(services, gateway, turns, handoffs);
-  const roles = createRoleMessages(services, turns);
+  const roles = createRoleMessages(services, turns, answerGoalConversation);
   const workers = createWorkerMessages(admission, gateway.nameNewThread);
 
   const historyOf = (workspaceId: string, { caller, signal }: AdmittedOperationContext) => ({
@@ -131,6 +133,20 @@ export function createConversationOperations(
       };
     }
     if (isGoalCoordinator(request.targetRef)) {
+      const isLinkedGoalConversation =
+        place.goal?.isLinkedConversation === true ||
+        (place.thread.threadSource === 'conversation' && place.thread.parentThreadId !== null);
+      if (isLinkedGoalConversation) {
+        const checked = await roles.checkGoalConversation(message, place.goal, required);
+        return {
+          isRepeat: checked.isRepeat,
+          send: async (files) => {
+            const response = await checked.send(files);
+            if (response.outcome === 'accepted') context.observeSuccessStatus?.(202);
+            return response;
+          },
+        };
+      }
       context.observeSuccessStatus?.(202);
       return roles.checkIntent(message, place.goal, required);
     }

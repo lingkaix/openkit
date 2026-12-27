@@ -21,7 +21,7 @@ import {
   selectionItemIds,
   selectionItems,
 } from './conversation-turn-operations.js';
-import { conversationMessageId } from './core-run-turns.js';
+import { conversationMessageId, handoffItemId } from './core-run-turns.js';
 import { putItems } from './history-items.js';
 import { authorizeHistoryCaller, historyDbKey } from './history-operations.js';
 import { readTurnRow, type ThreadRow, type TurnMetadata } from './history-records.js';
@@ -74,9 +74,6 @@ function placesOf({ userId, threadId, requestId, newTask }: GiveToWorkerInput) {
     originTurnId: newTask ? id('tu', 'origin') : null,
   };
 }
-
-const handoffItemId = (originTurnId: string) =>
-  deriveEntityId('it', ['conversation-handoff', originTurnId]);
 
 const completeItem = (id: string): LifecycleEffect => ({
   object: 'Item',

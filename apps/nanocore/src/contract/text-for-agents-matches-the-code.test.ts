@@ -263,7 +263,9 @@ it('rolling context summaries and built-in role prompts name only wire Tools off
     'goal.card.create',
     'goal.card.edit',
     'goal.card.cancel',
-    'goal.plan.propose',
+    'goal.change.propose',
+    'goal.graph',
+    'goal.entry.add',
     'goal.completion.accept',
     'knowledge.ask',
     'knowledge.tell',
@@ -278,9 +280,11 @@ it('rolling context summaries and built-in role prompts name only wire Tools off
       assembleBuiltInSystemPrompt('goal-orchestrator'),
     ])
   ).toEqual([
-    'goal_plan_propose',
+    'goal_change_propose',
+    'goal_graph',
     'agent_list',
     'goal_task_dispatch',
+    'goal_entry_add',
     'knowledge_ask',
     'knowledge_tell',
     'goal_completion_accept',

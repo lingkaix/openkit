@@ -1,12 +1,30 @@
+import { isDeepStrictEqual } from 'node:util';
+import { GoalBoardChangeAuditSchema, type Item, type Thread, type Turn } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import type { GoalEvidenceSchema } from '@openkit/protocol/retained';
+import type { GoalEvidenceSchema, GoalUpstreamInputSchema } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import { findCapabilityCallByIdInTx } from '../capability/gateway-storage.js';
-import { readItemDigest, readThreadRow } from '../history/history-records.js';
-import type { StorageReadTx } from '../storage/core-write-operation-table.js';
+import { artifactOriginThread } from '../history/artifact-version-records.js';
+import { conversationMessageId, handoffItemId, workerInputId } from '../history/core-run-turns.js';
+import { decodeStoredItem, readStoredItem } from '../history/history-events.js';
+import {
+  readItemDigest,
+  readItemEntry,
+  readThreadRow,
+  readTurnRow,
+} from '../history/history-records.js';
+import { mayUseThreadForDestination } from '../history/source-lineage-read.js';
+import { contentMount } from '../storage/content-body.js';
+import {
+  StorageOperationRefusalError,
+  type StorageReadTx,
+} from '../storage/core-write-operation-table.js';
 import type { GoalFact } from '../storage/lifecycle-bindings-agents.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
+import { type GoalCard, readTaskLink } from './goal-cards.js';
 
 type EvidenceName = Pick<z.output<typeof GoalEvidenceSchema>, 'kind' | 'id'>;
+export type GoalUpstreamInput = z.output<typeof GoalUpstreamInputSchema>;
 interface FoundEvidence {
   readonly digest: string;
   /** The Thread that it belongs to. Null means that it belongs to the whole Workspace. */
@@ -21,18 +39,25 @@ interface FoundEvidence {
 export function goalEvidenceDigest(
   tx: StorageReadTx,
   { workspaceId, threadId }: GoalFact,
-  evidence: EvidenceName
+  evidence: EvidenceName,
+  caller: StorageCaller
 ): string | null {
   const found = find(tx, evidence);
   if (!found) return null;
   const owner = { kind: 'workspace' as const, workspaceId };
-  if (found.threadId !== null && found.threadId !== threadId) {
-    const thread = readThreadRow(tx, owner, found.threadId)?.thread;
-    if (!thread) return null;
-    const goal = readThreadRow(tx, owner, threadId)?.thread;
+  const output = readThreadRow(tx, owner, threadId)?.thread;
+  if (!output) return null;
+  const destination = { output, isForEveryMember: false };
+  if (
+    found.threadId !== null &&
+    !canReadOrTransferThread(tx, workspaceId, found.threadId, caller, destination)
+  )
+    return null;
+  if (evidence.kind === 'artifact') {
+    const origin = artifactOriginThread(tx, evidence.id);
     if (
-      thread.visibility === 'private' &&
-      (goal?.visibility !== 'private' || goal.privateOwnerUserId !== thread.privateOwnerUserId)
+      typeof origin === 'string' &&
+      !canReadOrTransferThread(tx, workspaceId, origin, caller, destination)
     )
       return null;
   }
@@ -65,6 +90,278 @@ function find(tx: StorageReadTx, { kind, id }: EvidenceName): FoundEvidence | nu
       // Sources are files of the Knowledge owner. No transaction can prove what one says.
       return null;
   }
+}
+
+/** Reads the latest accepted version number and owning Thread ID of one Artifact, if present. */
+export function artifactHeadInfo(
+  tx: StorageReadTx,
+  artifactId: string
+): { readonly latestVersion: number; readonly threadId: string | null } | null {
+  return (
+    tx.get<{ readonly latestVersion: number; readonly threadId: string | null }>(
+      `SELECT accepted_version_id AS latestVersion, thread_id AS threadId FROM artifact_version_heads
+       WHERE artifact_id = ? ORDER BY accepted_version_id DESC LIMIT 1`,
+      artifactId
+    ) ?? null
+  );
+}
+
+/** Reads one exact accepted Artifact version row, including its content digest and owning Thread. */
+export function artifactVersionInfo(
+  tx: StorageReadTx,
+  artifactId: string,
+  version: number
+): {
+  readonly version: number;
+  readonly contentDigest: string;
+  readonly threadId: string | null;
+} | null {
+  return (
+    tx.get<{
+      readonly version: number;
+      readonly contentDigest: string;
+      readonly threadId: string | null;
+    }>(
+      `SELECT accepted_version_id AS version, content_digest AS contentDigest, thread_id AS threadId
+       FROM artifact_version_heads
+       WHERE artifact_id = ? AND accepted_version_id = ?`,
+      artifactId,
+      version
+    ) ?? null
+  );
+}
+
+function itemPlainTextForInput(item: Item): string {
+  if ('text' in item && typeof item.text === 'string') return item.text;
+  if (item.type === 'status') {
+    if (item.goalEntry && 'body' in item.goalEntry && typeof item.goalEntry.body === 'string') {
+      return item.goalEntry.body;
+    }
+    return item.summary ? `${item.title}\n\n${item.summary}` : item.title;
+  }
+  return JSON.stringify(item);
+}
+
+export function goalContentRoot(dataRoot: string | undefined, workspaceId: string) {
+  return dataRoot ? contentMount(dataRoot, { kind: 'workspace', workspaceId }).root : null;
+}
+
+/** Resolve immutable History bytes only after verifying the source Thread's audience. */
+export function readGoalItemFile(
+  tx: StorageReadTx,
+  workspaceId: string,
+  itemId: string,
+  contentRoot: string | null = null
+): Item | null {
+  if (!contentRoot) return null;
+  const row = readStoredItem(tx, itemId);
+  if (!row) return null;
+  try {
+    return decodeStoredItem({ tx, owner: { kind: 'workspace', workspaceId }, contentRoot }, row);
+  } catch {
+    // A broken descriptor, missing file or wrong digest is not evidence for this delivery.
+    return null;
+  }
+}
+
+export interface UpstreamInputVerificationOptions {
+  readonly contentRoot?: string | null | undefined;
+  readonly cardsById?: ReadonlyMap<string, GoalCard>;
+  readonly destination?: { readonly output: Thread; readonly isForEveryMember: boolean };
+}
+
+export interface VerifiedUpstreamInput {
+  readonly readable: boolean;
+  readonly exists: boolean;
+  readonly digestMatches: boolean;
+  /** Plain text for an Item input, or null for an Artifact or unreadable/missing Item. */
+  readonly text: string | null;
+  /** The physical keeper. The pin itself still addresses the original Item and Turn. */
+  readonly turn: Pick<Turn, 'id' | 'threadId' | 'fileInputs'> | null;
+}
+
+function canReadOrTransferThread(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  caller: StorageCaller,
+  destination?: { readonly output: Thread; readonly isForEveryMember: boolean }
+): boolean {
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const thread = readThreadRow(tx, owner, threadId)?.thread;
+  return !!thread && mayUseThreadForDestination(thread, caller, destination ?? {});
+}
+
+/**
+ * Verifies one Point 25 pinned upstream input (exact Artifact version or conversation/card Item)
+ * for existence, digest integrity, caller readability, and optional destination audience transfer.
+ * Nonexistent Threads fail closed (never treated as public). Only a `user-message` Item carries
+ * its Turn's `fileInputs` (and verifies `fileInputsTurn` keeper Thread audience when present).
+ */
+export function verifyUpstreamInputInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  pin: GoalUpstreamInput,
+  caller: StorageCaller,
+  options?: UpstreamInputVerificationOptions
+): VerifiedUpstreamInput {
+  const owner = { kind: 'workspace' as const, workspaceId };
+  if (pin.kind === 'artifact') {
+    const versionRow = artifactVersionInfo(tx, pin.artifactId, pin.artifactVersion);
+    const originThreadId = artifactOriginThread(tx, pin.artifactId);
+    if (!versionRow) {
+      return { readable: false, exists: false, digestMatches: false, text: null, turn: null };
+    }
+    if (
+      versionRow.threadId !== null &&
+      !canReadOrTransferThread(tx, workspaceId, versionRow.threadId, caller, options?.destination)
+    ) {
+      return { readable: false, exists: true, digestMatches: false, text: null, turn: null };
+    }
+    if (
+      typeof originThreadId === 'string' &&
+      !canReadOrTransferThread(tx, workspaceId, originThreadId, caller, options?.destination)
+    ) {
+      return { readable: false, exists: true, digestMatches: false, text: null, turn: null };
+    }
+    if (pin.sourceCardId !== null && options?.cardsById) {
+      const sourceCard = options.cardsById.get(pin.sourceCardId);
+      const delivery =
+        pin.sourceDeliveryItemId && readItemEntry(tx, owner, pin.sourceDeliveryItemId);
+      const link = delivery && readTaskLink(tx, delivery.threadId);
+      if (
+        !sourceCard ||
+        !delivery ||
+        !link ||
+        link.cardId !== sourceCard.cardId ||
+        link.goalId !== sourceCard.goalId ||
+        !link.attempts.some(
+          (attempt) => attempt.turnId === delivery.turnId && attempt.role === 'worker'
+        ) ||
+        !canReadOrTransferThread(tx, workspaceId, delivery.threadId, caller, options.destination)
+      ) {
+        return { readable: false, exists: true, digestMatches: false, text: null, turn: null };
+      }
+    }
+    return {
+      readable: true,
+      exists: true,
+      digestMatches: versionRow.contentDigest === pin.digest,
+      text: null,
+      turn: null,
+    };
+  }
+
+  if (!canReadOrTransferThread(tx, workspaceId, pin.threadId, caller, options?.destination)) {
+    return { readable: false, exists: false, digestMatches: false, text: null, turn: null };
+  }
+  const entry = readItemEntry(tx, owner, pin.itemId)?.entry;
+  const rawTurn = readTurnRow(tx, owner, pin.turnId);
+  const turnRow = rawTurn?.turn ?? null;
+  if (!entry || !turnRow || turnRow.threadId !== pin.threadId) {
+    return { readable: true, exists: false, digestMatches: false, text: null, turn: null };
+  }
+  const entryTurnId = 'value' in entry ? entry.value.turnId : entry.file.turnId;
+  if (entryTurnId !== pin.turnId) {
+    return { readable: true, exists: false, digestMatches: false, text: null, turn: null };
+  }
+  const value =
+    'value' in entry
+      ? entry.value
+      : readGoalItemFile(tx, workspaceId, pin.itemId, options?.contentRoot);
+  const itemDigest = readItemDigest(tx, pin.itemId)?.digest ?? null;
+  const digestMatches =
+    itemDigest === pin.digest ||
+    (value !== null && `sha256:${sha256CanonicalJson(value)}` === pin.digest);
+  if (!value || !digestMatches || !rawTurn) {
+    return { readable: true, exists: true, digestMatches: false, text: null, turn: null };
+  }
+  // Only the original message owns attachments. A later steer in that Turn does not.
+  const message =
+    value.type === 'user-message' &&
+    (pin.itemId === conversationMessageId(pin.turnId) ||
+      pin.itemId === workerInputId(pin.turnId) ||
+      (rawTurn.stored.fileInputsTurn !== undefined &&
+        tx.get<{ id: string }>(
+          `SELECT id FROM control_product_entries WHERE kind='item' AND turn_id=? AND is_current=1
+         AND json_extract(identity_json,'$.type')='user-message' ORDER BY item_order LIMIT 1`,
+          pin.turnId
+        )?.id === pin.itemId));
+  const closed = { readable: false, exists: true, digestMatches: false, text: null, turn: null };
+  let receiving = rawTurn;
+  if (message) {
+    // Task Mode records the original words in the conversation and the files in the receiving Task.
+    const handoff = readItemEntry(tx, owner, handoffItemId(pin.turnId));
+    if (handoff) {
+      const item = 'value' in handoff.entry ? handoff.entry.value : null;
+      if (handoff.turnId !== pin.turnId || item?.type !== 'status' || !item.causationId)
+        return closed;
+      const receiver = readTurnRow(tx, owner, item.causationId);
+      if (
+        !receiver ||
+        !canReadOrTransferThread(
+          tx,
+          workspaceId,
+          receiver.turn.threadId,
+          caller,
+          options?.destination
+        )
+      )
+        return closed;
+      receiving = receiver;
+    }
+  }
+  const named = message ? receiving.stored.fileInputsTurn : null;
+  const keeper = named ? readTurnRow(tx, owner, named.id) : receiving;
+  if (
+    !keeper ||
+    (named &&
+      (keeper.turn.threadId !== named.threadId ||
+        keeper.stored.fileInputsTurn ||
+        !canReadOrTransferThread(tx, workspaceId, named.threadId, caller, options?.destination) ||
+        !isDeepStrictEqual(keeper.turn.fileInputs, receiving.turn.fileInputs)))
+  )
+    return closed;
+  return {
+    readable: true,
+    exists: true,
+    digestMatches,
+    text: itemPlainTextForInput(value),
+    turn: {
+      id: keeper.turn.id,
+      threadId: keeper.turn.threadId,
+      fileInputs: message ? (keeper.turn.fileInputs ?? []) : [],
+    },
+  };
+}
+
+/** Refuses any missing, digest-mismatched, or unreadable pinned upstream input. */
+export function assertValidUpstreamInputsInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  inputs: readonly GoalUpstreamInput[],
+  caller: StorageCaller,
+  options?: UpstreamInputVerificationOptions
+): void {
+  for (const pin of inputs) {
+    const result = verifyUpstreamInputInTx(tx, workspaceId, pin, caller, options);
+    if (!result.readable || !result.exists || !result.digestMatches) {
+      throw new StorageOperationRefusalError('goal_evidence_unavailable', {
+        owner: 'History',
+        check: 'goal-upstream-input',
+        stage: 'execute',
+      });
+    }
+  }
+}
+
+/** A shared Item identifies the card revision. Its audience never gets the protected pin list. */
+export function sanitizeAuditOperationsForGoalThread(
+  operations: readonly Record<string, unknown>[]
+) {
+  return GoalBoardChangeAuditSchema.shape.operations.parse(
+    operations.map(({ upstreamInputs: _inputs, ...op }) => op)
+  );
 }
 
 /** A record of one row is the row itself: any change of it gives another digest. */

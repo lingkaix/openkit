@@ -18,7 +18,7 @@ import {
   runLifecycleTransition,
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
-import { changeCard, type GoalCard, readCard, readCards } from './goal-cards.js';
+import { changeCard, type GoalCard, isCardClosed, readCard, readCards } from './goal-cards.js';
 import { openTasks } from './goal-task-state.js';
 import { settleTask, settleTaskEffects, stopTask, stopTaskEffects } from './goal-tasks.js';
 
@@ -105,7 +105,7 @@ export function stopGoal(writer: HistoryWriter, row: GoalRow, input: GoalEnding)
 export const stopCardEffects = (reader: HistoryReader, { goal }: GoalRow, cardId: string) =>
   openTasks(reader.tx, goal, cardId).flatMap((task) => stopTaskEffects(reader, task));
 
-/** Cancels a card. It says that it is stopping as long as one of its Tasks has not ended. */
+/** Cuts a card. It says that it is stopping as long as one of its Tasks has not ended. */
 export function cancelCard(
   writer: HistoryWriter,
   { goal }: GoalRow,
@@ -118,7 +118,7 @@ export function cancelCard(
     card,
     writer.now,
     tasks.length === 0
-      ? { cancelled: true, cancellationReason: reason }
+      ? { disposition: 'cut', dispositionReason: reason }
       : { stopping: { reason, actorId, at: writer.now } }
   );
   for (const task of tasks) stopTask(writer, task, { actorId, reason });
@@ -132,8 +132,10 @@ function settlementOf(reader: HistoryReader, row: GoalRow) {
   }));
   const held = tasks.filter(({ effects }) => effects.length === 0).map(({ task }) => task);
   const cards = readCards(reader.tx, row.goal.goalId).filter(
-    ({ cardId, stopping, cancelled }) =>
-      stopping && !cancelled && !held.some(({ fact }) => fact.parent.cardId === cardId)
+    (card) =>
+      card.stopping &&
+      !isCardClosed(card) &&
+      !held.some(({ fact }) => fact.parent.cardId === card.cardId)
   );
   const ends =
     !!row.goal.stopping && held.length === 0 && coordinatorOf(reader, row).fact.state === 'Stopped';
@@ -179,8 +181,8 @@ export function settleGoal(writer: HistoryWriter, row: GoalRow): void {
   for (const { cardId, stopping } of cards)
     changeCard(tx, readCard(tx, goal.goalId, cardId), now, {
       stopping: null,
-      cancelled: true,
-      cancellationReason: stopping?.reason ?? null,
+      disposition: 'cut',
+      dispositionReason: stopping?.reason ?? 'Card stopped.',
     });
   if (endStoppedGoal(writer, goal) || cards.length === 0) return;
   // The Coordinator learns that the card has ended.

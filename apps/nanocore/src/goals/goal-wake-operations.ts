@@ -47,7 +47,9 @@ import {
 import type { GateFactPatch, StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-import { openGoalIds } from './goal-cards.js';
+import { isCardArchived, isCardClosed, openGoalIds, readCards } from './goal-cards.js';
+import { goalContentRoot } from './goal-evidence.js';
+import { goalResults } from './goal-results.js';
 
 /*
  * When the Coordinator of a Goal reads it again.
@@ -67,6 +69,9 @@ interface WakeRequest extends HistoryRequest {
   readonly goalId: string;
   readonly contentRoot: string;
   readonly captureCoverage: z.output<typeof StoredCaptureCoverageV1Schema>;
+  readonly cadenceTickAt?: string | null | undefined;
+  readonly missedTicks?: number | undefined;
+  readonly reasons?: readonly string[] | undefined;
 }
 
 const dueGoal = z.strictObject({
@@ -75,6 +80,71 @@ const dueGoal = z.strictObject({
   responsible: GoalActorContextSchema,
 });
 export type DueGoal = z.output<typeof dueGoal>;
+
+const scanResultItem = z.strictObject({
+  goalId: z.string().min(1),
+  threadId: ThreadIdSchema,
+  cadenceTickAt: z.string().nullable(),
+  missedTicks: z.number().int().nonnegative(),
+  reasons: z.array(z.string().min(1)),
+});
+export type GoalScanHit = z.output<typeof scanResultItem>;
+
+/** Evaluates time-based triggers for one Goal (review cadence, due startAt, overdue dueAt). */
+function evaluateTimedTriggers(
+  tx: StorageReadTx,
+  row: GoalRow,
+  nowIso: string,
+  contentRoot: string | null
+): {
+  readonly cadenceTickAt: string | null;
+  readonly missedTicks: number;
+  readonly reasons: readonly string[];
+} | null {
+  const { goal } = row;
+  if (!isOpenGoal(row) || goal.paused !== null) return null;
+  const nowMs = Date.parse(nowIso);
+  const lastUpdatedMs = Date.parse(goal.updatedAt);
+  const reasons: string[] = [];
+  let cadenceTickAt: string | null = null;
+  let missedTicks = 0;
+
+  const cadenceSec = goal.settings.reviewCadenceSeconds;
+  if (cadenceSec !== null) {
+    const cadenceMs = cadenceSec * 1_000;
+    const anchorMs = Date.parse(goal.lastCadenceTickAt ?? goal.createdAt);
+    if (Number.isFinite(anchorMs) && nowMs - anchorMs >= cadenceMs) {
+      const elapsedTicks = Math.floor((nowMs - anchorMs) / cadenceMs);
+      missedTicks = Math.max(0, elapsedTicks - 1);
+      cadenceTickAt = new Date(anchorMs + elapsedTicks * cadenceMs).toISOString();
+      reasons.push(
+        missedTicks > 0
+          ? `review_cadence_due (coalesced ${missedTicks} missed ticks)`
+          : 'review_cadence_due'
+      );
+    }
+  }
+
+  const cards = readCards(tx, goal.goalId);
+  const results = goalResults(tx, goal, cards, undefined, undefined, contentRoot);
+  for (const card of cards) {
+    if (isCardArchived(card) || isCardClosed(card) || results.acceptedResult(card.cardId)) continue;
+    if (card.disposition === 'selected' && card.startAt) {
+      const startMs = Date.parse(card.startAt);
+      if (Number.isFinite(startMs) && startMs <= nowMs && startMs > lastUpdatedMs) {
+        reasons.push(`card_start_due:${card.cardId}`);
+      }
+    }
+    if (card.dueAt) {
+      const dueMs = Date.parse(card.dueAt);
+      if (Number.isFinite(dueMs) && dueMs <= nowMs && dueMs > lastUpdatedMs) {
+        reasons.push(`card_overdue:${card.cardId}`);
+      }
+    }
+  }
+
+  return reasons.length > 0 ? { cadenceTickAt, missedTicks, reasons } : null;
+}
 
 /** The newest Turn of the Coordinator in a Thread, or the newest one that completed. */
 function lastCoordinatorTurn(
@@ -120,7 +190,7 @@ function endedWorkerTurn(tx: StorageReadTx, { goal }: GoalRow, since: string | n
 function nextTurnId(tx: StorageReadTx, row: GoalRow): string | null {
   const { goalId, workspaceId, threadId, changeRevision, consideredRevision } = row.goal;
   const owner = { kind: 'workspace' as const, workspaceId };
-  if (!isOpenGoal(row) || readActiveTurnRow(tx, owner, threadId)) return null;
+  if (!isOpenGoal(row) || row.goal.paused || readActiveTurnRow(tx, owner, threadId)) return null;
   if (readThreadRow(tx, owner, threadId)?.thread.status !== 'active') return null;
   // A Turn that only the end of the server stopped has not considered the Goal.
   const last = lastCoordinatorTurn(tx, row, false);
@@ -128,8 +198,25 @@ function nextTurnId(tx: StorageReadTx, row: GoalRow): string | null {
   const endedTurn = endedWorkerTurn(tx, row, last?.turn.startedAt);
   // The end of a Worker changes no field of the Goal, so the last Turn makes this one another.
   const ended = last && endedTurn ? [last.turn.id, endedTurn] : [];
-  if (changeRevision <= consideredRevision && stopped.length + ended.length === 0) return null;
-  return deriveEntityId('tu', ['goal-wake', goalId, String(changeRevision), ...stopped, ...ended]);
+  const request =
+    last &&
+    tx.get<{ requestId: string }>(
+      `SELECT request_id AS requestId FROM pending_requests
+      WHERE read_goal_id = ? AND requester_kind = 'worker' AND state = 'pending' AND created_at > ?
+      ORDER BY created_at DESC, request_id DESC LIMIT 1`,
+      goalId,
+      last.turn.startedAt ?? ''
+    );
+  if (changeRevision <= consideredRevision && !request && stopped.length + ended.length === 0)
+    return null;
+  return deriveEntityId('tu', [
+    'goal-wake',
+    goalId,
+    String(changeRevision),
+    ...stopped,
+    ...ended,
+    ...(request ? [request.requestId] : []),
+  ]);
 }
 
 /**
@@ -173,9 +260,110 @@ const payloadOf = z.looseObject({
   goalId: z.string().min(1),
   contentRoot: z.string().min(1),
   captureCoverage: StoredCaptureCoverageV1Schema,
+  cadenceTickAt: z.string().nullable().optional(),
+  missedTicks: z.number().int().nonnegative().optional(),
+  reasons: z.array(z.string().min(1).max(160)).max(32).optional(),
 });
 
 export const goalWakeOperations = defineOwnerStorageOperations('History', {
+  /**
+   * Timed scan called by Execution's existing scan loop: checks review cadence, `startAt`, and
+   * `dueAt` for open non-paused Goals. Advances `changeRevision` only when triggers actually fire;
+   * an empty scan writes nothing and triggers zero model calls.
+   */
+  scan: {
+    kind: 'write',
+    op: 'history.goal.scan',
+    families: ['workspace'],
+    lifecycleObjects: ['Goal'],
+    receipt: { mode: 'none' },
+    answer: {
+      requested: (_ctx, input: HistoryRequest) => historyDbKey(input.owner),
+      key: (result: { dbKey: string }) => result.dbKey,
+      project: (_tx, input: HistoryRequest, { written }: { written: GoalScanHit[] }) => ({
+        dbKey: historyDbKey(input.owner),
+        hits: written,
+      }),
+    },
+    bindSubject: (input: HistoryRequest & { readonly at?: string }) => historyDbKey(input.owner),
+    authorize,
+    validateInput: (payload: unknown): HistoryRequest & { readonly at: string } => {
+      const base = parseHistoryRequest(payload);
+      const rawAt =
+        payload && typeof payload === 'object' && 'at' in payload
+          ? (payload as { at?: unknown }).at
+          : undefined;
+      const at = typeof rawAt === 'string' && rawAt.length > 0 ? rawAt : new Date().toISOString();
+      return { ...base, at };
+    },
+    validateOutput: (value: unknown) =>
+      z.strictObject({ dbKey: z.string(), hits: z.array(scanResultItem) }).parse(value),
+    effects: (
+      { tx, dataRoot }: StorageReadContext,
+      { owner, at }: HistoryRequest & { readonly at: string }
+    ): LifecycleEffect[] => {
+      if (owner.kind !== 'workspace') return [];
+      const effects: LifecycleEffect[] = [];
+      for (const goalId of openGoalIds(tx, null)) {
+        const row = readGoal(tx, { workspaceId: owner.workspaceId, goalId });
+        if (!row) continue;
+        if (!evaluateTimedTriggers(tx, row, at, goalContentRoot(dataRoot, owner.workspaceId)))
+          continue;
+        effects.push({
+          object: 'Goal',
+          subjectKey: { workspaceId: owner.workspaceId, goalId },
+          expectedVersion: row.goal.changeRevision,
+          endsIn: [goalState(row)],
+        });
+      }
+      return effects;
+    },
+    handler: (
+      { tx, now, dataRoot }: StorageWriteContext,
+      { owner, at }: HistoryRequest & { readonly at: string }
+    ): GoalScanHit[] => {
+      if (owner.kind !== 'workspace') return [];
+      const hits: GoalScanHit[] = [];
+      for (const goalId of openGoalIds(tx, null)) {
+        const row = readGoal(tx, { workspaceId: owner.workspaceId, goalId });
+        if (!row) continue;
+        const trigger = evaluateTimedTriggers(
+          tx,
+          row,
+          at,
+          goalContentRoot(dataRoot, owner.workspaceId)
+        );
+        if (!trigger) continue;
+        const { goal } = row;
+        runObjectFactWrite(tx, {
+          kind: 'fact',
+          object: 'Goal',
+          ownerModule: 'History',
+          subjectKey: { workspaceId: owner.workspaceId, goalId },
+          expectedVersion: goal.changeRevision,
+          originalKey: `goal-scan:${goalId}:${goal.changeRevision}:${trigger.cadenceTickAt ?? now}`,
+          committedAt: now,
+          decide: () => ({
+            authorized: true,
+            patch: {
+              ...goal,
+              lastCadenceTickAt: trigger.cadenceTickAt ?? goal.lastCadenceTickAt,
+              changeRevision: goal.changeRevision + 1,
+              updatedAt: now,
+            },
+          }),
+        });
+        hits.push({
+          goalId,
+          threadId: goal.threadId,
+          cadenceTickAt: trigger.cadenceTickAt,
+          missedTicks: trigger.missedTicks,
+          reasons: [...trigger.reasons],
+        });
+      }
+      return hits;
+    },
+  },
   /** Goals that `wake` would change. */
   due: {
     kind: 'read',
@@ -311,6 +499,10 @@ export const goalWakeOperations = defineOwnerStorageOperations('History', {
         captureCoverage,
       });
       // This Item goes first: it is what tells that the Coordinator runs this Turn.
+      const wakeReasons =
+        input.reasons && input.reasons.length > 0
+          ? input.reasons
+          : [changeRevision > consideredRevision ? 'board_changed' : 'worker_ended_or_restarted'];
       const item: Item = {
         id: goalWakeItemId(turnId),
         owner,
@@ -322,6 +514,12 @@ export const goalWakeOperations = defineOwnerStorageOperations('History', {
         level: 'info',
         title: 'Goal Coordinator',
         summary: 'The Coordinator reads the current Goal and decides what comes next.',
+        goalWakeTick: {
+          goalId,
+          cadenceTickAt: input.cadenceTickAt ?? null,
+          missedTicks: input.missedTicks ?? 0,
+          reasons: [...wakeReasons],
+        },
         createdAt: now,
         completedAt: now,
       };

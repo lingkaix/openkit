@@ -1,5 +1,7 @@
 # Protocol
 
+A Goal Task projects each admitted Turn with its exact attempt and readable dependency deliveries. Review commands identify the delivered Item and digest. Core supplies the producing requirement, Artifact versions and entry author. A shared board change names the affected revisions without carrying their private input references. An explicit revision lookup returns only inputs readable now, never a list of hidden revisions. The review verdict supplies the accepting actor. Completion includes all selected cards, and an unreadable result is distinct from a missing result.
+
 `@openkit/protocol` holds the shared Core contract as TypeScript and Zod schemas: records, commands, events, errors, identifiers and retained formats. NanoCore, the clients and the Worker packages depend on it. It depends on no other OpenKit package.
 
 What the records mean is defined in [Protocol](../../docs/core/protocol.md) and [Core Concepts](../../docs/core/core-concepts.md). When the format of retained data may change is defined in [Contract Evolution](../../docs/core/contract-evolution.md).

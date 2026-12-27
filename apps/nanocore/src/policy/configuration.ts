@@ -546,8 +546,7 @@ export async function preparePolicyConfiguration(input: {
     }
   }
 
-  // Goal statements are projections of one joint Plan approval. Their owner
-  // publishes and withdraws them; an unrelated Server candidate must preserve them.
+  // Only the authenticated Goal command can issue or withdraw a delegation.
   const currentGoals = currentDocument.statements.filter(
     (statement) => statement.kind === 'delegation'
   );

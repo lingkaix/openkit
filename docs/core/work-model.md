@@ -29,7 +29,7 @@ Workspace -> Thread -> Turn -> Item[]
 
 Agent workflow organizes that backbone into reusable mechanisms.
 
-Goal Mode is OpenKit's default workflow setup over those mechanisms: the person keeps the intent, one approved Plan version authorizes the work, and the Coordinator admits ordinary Tasks. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule. That setup is optimized for low-configuration, reviewable worker-agent work, but it is not the only valid workflow shape. [Architecture](architecture.md#app-and-channel) owns the App and Channel boundary.
+Goal Mode is OpenKit's default workflow setup over those mechanisms: the person keeps the intent and grants human delegation on the Goal, work lives on a living board of durable cards, optional board change batches may request approval, and the Coordinator admits ordinary Tasks within that delegation. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule. That setup is optimized for low-configuration, reviewable worker-agent work, but it is not the only valid workflow shape. [Architecture](architecture.md#app-and-channel) owns the App and Channel boundary.
 
 ## Principles
 
@@ -45,7 +45,7 @@ Goal Mode is OpenKit's default workflow setup over those mechanisms: the person 
 - Keep the default backbone small. Use workspace, thread, turn, item, artifact, approval, and Sandbox participant records before promoting richer workflow objects.
 - Move work forward in bounded, reviewable steps. A worker step should produce observable items, artifacts, evidence, pending human attention, or a terminal state before the next step begins.
 - Deliver the accepted worker request itself. A Turn-owned worker input must preserve the exact Coordinator-composed request; routing summaries, dashboard projections, context summaries, and checkpoints cannot substitute for that request or prove its delivery.
-- Keep human decisions explicit. Plan approval, user input, sensitive action approval, review, retry, refinement, acceptance, and stop decisions must be visible and auditable.
+- Keep human decisions explicit. Delegation, board change approval, user input, sensitive action approval, review, retry, refinement, acceptance, pause, and stop decisions must be visible and auditable.
 - Treat entries as projections. Web UI, desktop apps, automations, and future integrations may operate the same workflow mechanisms, but they do not redefine them. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the remote MCP and administrator CLI rule.
 - Keep agent-private loops private until Core needs them. Tool retries, model self-reflection, private planner traces, and runtime-native task graphs should not become core records unless Core must schedule, retry, show, approve, audit, or attach artifacts to them.
 - Avoid a `Core Agent` concept by default. Workflow orchestration is a Core responsibility, not a separate canonical agent unless a future design proves that abstraction is necessary.
@@ -105,7 +105,7 @@ This document owns:
 - reusable workflow mechanisms for Core-led worker-agent work
 - workflow mode and recipe composition boundaries
 - default workflow setup semantics
-- planning and the human approval of one exact Plan version as workflow mechanisms, ordinary bounded Tasks, gate, decision, evidence, checkpoint, context compaction, handoff, retry, refinement, stop, and closeout semantics. This document does not own the Goal record or the person's approval record.
+- living-board planning and human delegation as workflow mechanisms, ordinary bounded Tasks, gate, decision, evidence, checkpoint, context compaction, handoff, retry, refinement, stop, and closeout semantics. This document does not own the Goal record or the person's approval record.
 - the relationship between workflow mechanisms, current Goal Mode, worker execution, artifacts, evidence, and review. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule
 - the rule that prevents premature `TaskRun`-style core concepts
 - the concept-level meanings of `Judgement Grounding`, `Judgement`, `Candidate Set`, and `Improvement Input` as the human ground truth for improvement
@@ -232,7 +232,7 @@ Product modes are user-facing projections over the same Core work backbone.
 | --- | --- |
 | Chat Mode | Immediate answers, clarification, and lightweight state lookup inside Core. It does not start worker execution unless an explicit visible handoff enters another mode. |
 | Task Mode | Bounded, near-term delegated work with worker execution when needed. It does not require plan negotiation by default and escalates when work becomes multi-step, ambiguous, high-risk, multi-agent, or long-running. |
-| Goal Mode | One continuous outcome. The person states the outcome and its work-intent cards, approves one exact Plan version, and accepts an evidence-backed completion. A Coordinator admits ordinary Tasks inside that version. The board is a projection. There is no invisible autonomous loop. |
+| Goal Mode | One continuous outcome. The person states the outcome, living board cards, and human delegation, approves board change batches under the Goal approval policy, and accepts an evidence-backed completion. A Coordinator admits ordinary Tasks under that live delegation. The board is a projection over durable cards and change history. There is no invisible autonomous loop. |
 | Plan Mode | A product label for planning-heavy interaction. It does not require every workflow to begin with a plan or create a separate runtime. |
 
 - Chat Mode MUST NOT hide the execution of a Worker. Entry into Task Mode or Goal Mode MUST be explicit in Thread history, and each transition between modes MUST stay visible there. (`A-WRK-8`; tier 1; enforced by: review)
@@ -245,7 +245,7 @@ Core should keep the routing decision explicit enough to explain why a request s
 
 An entry may operate Goal Mode. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states that rule. NanoCore remains the source of truth for Goal state.
 
-The Goal is one continuous outcome, its work-intent cards, and immutable Plan versions. Records outside that ownership stay usable.
+The Goal is one continuous outcome, its durable living-board cards, human delegations, and change history. Records outside that ownership stay usable.
 
 ## Workflow Modes And Recipes
 

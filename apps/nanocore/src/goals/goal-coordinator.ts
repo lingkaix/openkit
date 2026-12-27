@@ -1,4 +1,5 @@
 import type { JsonOperationId } from '@openkit/app-api-schemas';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -8,6 +9,7 @@ import { captureCoverageOf } from '../config/runtime-config.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { GOAL_COORDINATOR_AGENT_ID } from '../history/core-run-turns.js';
 import { deliverOutcomes } from '../history/gate-delivery.js';
+import { closedThreadsOf } from '../history/thread-access.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { answerWithModel, refused, selectRoleModel } from '../internal-agents/assistant-answer.js';
 import type { AssistantRun, AssistantTurns } from '../internal-agents/assistant-turn.js';
@@ -23,27 +25,30 @@ import {
 import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
+import { CORE_CALLER, mayReadLess, type StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
+import { agentDeliveryOperations } from '../turns/agent-delivery-operations.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
 import { goalOperations } from './goal-commands.js';
 import { goalActor } from './goal-owner.js';
 import { goalSettleOperations } from './goal-settle-operations.js';
 import { createGoalTaskTools, type GoalTurn } from './goal-task-tools.js';
-import { type DueGoal, goalWakeOperations } from './goal-wake-operations.js';
+import { type DueGoal, type GoalScanHit, goalWakeOperations } from './goal-wake-operations.js';
 
 /** The role under which people and administrators choose the model of the Coordinator. */
 const COORDINATOR_ROLE_ID = 'goal-orchestrator';
 const NAME = 'The Goal Coordinator';
 const LIMITS = { maxModelTurns: 8, maxToolCalls: 24, deadlineMs: 120_000 } as const;
 
-/** What the Coordinator may do to its Goal. A person decides about each Plan, so approval is no Tool. */
+/** What the Coordinator may do to its Goal. A person decides proposals, delegation, pause and completion. */
 const GOAL_OPERATIONS = [
   'goal.read',
+  'goal.graph',
   'goal.card.create',
   'goal.card.edit',
   'goal.card.cancel',
-  'goal.plan.propose',
+  'goal.change.propose',
+  'goal.entry.add',
   'goal.completion.accept',
 ] as const satisfies readonly JsonOperationId[];
 
@@ -78,7 +83,7 @@ export function createGoalCoordinator(
     withWorkerWorkspaceMembership(
       admission,
       workspaceAuthority(admission, actor, workspaceId),
-      () => {
+      async () => {
         const allowed =
           authorizeWorkspace(admission, actor, workspaceId, {
             mutating: true,
@@ -94,13 +99,33 @@ export function createGoalCoordinator(
           }) !== null;
         const { code, message, status } = WORKSPACE_ACCESS_DENIED;
         if (!allowed) throw new OperationError(code, message, status);
+        // Dispatch and handoff bypass operation admission. Carry the same current Thread restrictions.
+        const closed = await closedThreadsOf(admission, { kind: 'public', actor }, [workspaceId]);
         return {
-          kind: 'user',
+          kind: 'user' as const,
+          ...(closed ? { closed } : {}),
           userId: actor.userId,
           isDeploymentAdministrator: isCurrentDeploymentAdministrator(admission, actor),
         };
       }
     );
+
+  // Reusing a prompt after a restriction can publish an earlier private read to a wider Thread.
+  async function currentReader(actor: Actor, workspaceId: string, before: StorageCaller) {
+    const reader = await requireAuthority(actor, workspaceId);
+    if (
+      mayReadLess(reader, before) ||
+      (reader.kind === 'user' &&
+        before.kind === 'user' &&
+        reader.closed?.restrictedThreadIds.some(
+          (id) => !before.closed?.restrictedThreadIds.includes(id)
+        ))
+    ) {
+      const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+      throw new OperationError(code, message, status);
+    }
+    return reader;
+  }
 
   /** Throws unless this Turn is the running Coordinator of an open Goal. */
   async function requireRunning(
@@ -157,7 +182,27 @@ export function createGoalCoordinator(
           }),
       });
 
+    const reader = await requireAuthority(actor, workspaceId);
     const view = await asCoordinator('goal.read', {}, requestId('goal.read', 0), signal);
+    const client = getCoreStorageClient(dataRoot);
+    const recipient = { workspaceId, recipientThreadId: threadId, recipientTurnId: turnId };
+    const queued = await client.read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
+      agentDeliveryOperations.ops.listQueued,
+      { ...recipient, caller: reader },
+      { signal }
+    );
+    const deliveredMessages = queued
+      .map(({ occurrenceId, source, queuedContentText, untrustedContext }) => ({
+        occurrenceId,
+        source,
+        contentText: queuedContentText,
+        untrustedContext,
+      }))
+      .sort(
+        (a, b) => Number(b.source.actor.kind === 'user') - Number(a.source.actor.kind === 'user')
+      );
+    const text = JSON.stringify({ ...view, deliveredMessages });
     return answerWithModel(services, gateway, run, {
       name: NAME,
       actorRef: { kind: 'user', id: actor.userId },
@@ -168,7 +213,25 @@ export function createGoalCoordinator(
         workspaceId,
       }),
       systemPrompt: assembleBuiltInSystemPrompt('goal-orchestrator'),
-      text: JSON.stringify(view),
+      text,
+      ...(queued.length
+        ? {
+            onInputConsumed: async () => {
+              const caller = await requireAuthority(actor, workspaceId);
+              await client.write(
+                await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
+                agentDeliveryOperations.ops.markConsumed,
+                {
+                  ...recipient,
+                  caller,
+                  occurrenceIds: queued.map((entry) => entry.occurrenceId),
+                  consumedInputDigest: `sha256:${sha256Hex(text)}`,
+                },
+                { signal }
+              );
+            },
+          }
+        : {}),
       tools: [
         ...GOAL_OPERATIONS.map(goalTool),
         ...KNOWLEDGE_OPERATIONS.map(knowledgeTool),
@@ -183,8 +246,7 @@ export function createGoalCoordinator(
       ],
       limits: LIMITS,
       assertCurrent: async () => {
-        await requireAuthority(actor, workspaceId);
-        await requireRunning(goal, CORE_CALLER);
+        await requireRunning(goal, await currentReader(actor, workspaceId, reader));
       },
       refusalOf: (error) =>
         error instanceof OperationError && error.code === WORKSPACE_ACCESS_DENIED.code
@@ -199,7 +261,11 @@ export function createGoalCoordinator(
     });
   }
 
-  async function wakeGoal(workspaceId: string, { goalId, threadId, responsible }: DueGoal) {
+  async function wakeGoal(
+    workspaceId: string,
+    { goalId, threadId, responsible }: DueGoal,
+    tick?: Pick<GoalScanHit, 'cadenceTickAt' | 'missedTicks' | 'reasons'>
+  ) {
     const actor = goalActor({ responsibleActorContext: responsible });
     let person: StorageCaller;
     try {
@@ -219,6 +285,13 @@ export function createGoalCoordinator(
         goalId,
         contentRoot: contentMount(dataRoot, owner).root,
         captureCoverage: captureCoverageOf(runtimeConfig.current(), workspaceId),
+        ...(tick
+          ? {
+              cadenceTickAt: tick.cadenceTickAt,
+              missedTicks: tick.missedTicks,
+              reasons: tick.reasons,
+            }
+          : {}),
       }
     );
     if (!turnId) return;
@@ -282,7 +355,11 @@ export function createGoalCoordinator(
   }
 
   /** Starts the Coordinator of each due Goal of a Workspace, or of the Goal of one Thread. */
-  async function wake(workspaceId: string, threadId: string | null): Promise<void> {
+  async function wake(
+    workspaceId: string,
+    threadId: string | null,
+    ticksByGoal?: ReadonlyMap<string, GoalScanHit>
+  ): Promise<void> {
     if (shutdown.aborted) return;
     try {
       // The Goals stay due while the work of agents is paused.
@@ -296,11 +373,143 @@ export function createGoalCoordinator(
         goalWakeOperations.ops.due,
         { owner: { kind: 'workspace', workspaceId }, caller: CORE_CALLER, threadId }
       );
-      for (const goal of due) await wakeGoal(workspaceId, goal);
+      for (const goal of due) await wakeGoal(workspaceId, goal, ticksByGoal?.get(goal.goalId));
     } catch (error) {
       if (!shutdown.aborted)
         console.warn('The Coordinator of a Goal did not start. The next change starts it.', error);
     }
+  }
+
+  let scanInFlight: Promise<void> | null = null;
+  /** Periodic timed Goal scan invoked by Execution's scan loop; empty scan makes zero model calls. */
+  const scan = (): void => {
+    if (shutdown.aborted || scanInFlight) return;
+    scanInFlight = (async () => {
+      try {
+        assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
+      } catch {
+        return;
+      }
+      for (const { dbKey } of await activeWorkspaceTargets(dataRoot)) {
+        if (shutdown.aborted) break;
+        const workspaceId = dbKey.slice('workspace:'.length);
+        try {
+          const {
+            value: { hits },
+          } = await getCoreStorageClient(dataRoot).write(
+            await workspaceTarget(dataRoot, workspaceId, { access: 'write' }),
+            goalWakeOperations.ops.scan,
+            {
+              owner: { kind: 'workspace', workspaceId },
+              caller: CORE_CALLER,
+              at: new Date().toISOString(),
+            }
+          );
+          // Worker Tools write directly. Check pending work even when no timer fired.
+          await wake(workspaceId, null, new Map(hits.map((hit) => [hit.goalId, hit])));
+        } catch (error) {
+          if (!shutdown.aborted)
+            console.warn('Timed Goal scan failed for Workspace.', workspaceId, error);
+        }
+      }
+    })().finally(() => {
+      scanInFlight = null;
+    });
+  };
+
+  /**
+   * Runs a parallel human-facing Coordinator conversation Turn on a linked conversation Thread
+   * without waiting for or colliding with the work-loop single-run guard (`running`).
+   * Context contains strictly this conversation message, board projection, and active decisions;
+   * no Worker message stream enters the conversation Turn.
+   */
+  async function answerConversation(
+    input: {
+      readonly workspaceId: string;
+      readonly goalId: string;
+      readonly goalThreadId: string;
+      readonly conversationThreadId: string;
+      readonly turnId: string;
+      readonly userMessage: string;
+    },
+    actor: Actor,
+    run: AssistantRun
+  ) {
+    const { workspaceId, goalId, goalThreadId, conversationThreadId, turnId, userMessage } = input;
+    const { signal } = run;
+    const caller = await requireAuthority(actor, workspaceId);
+    const view = await getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
+      goalOperations.ops.read,
+      { workspaceId, threadId: goalThreadId, goalId, caller, outputThreadId: conversationThreadId },
+      { signal }
+    );
+    const promptPayload = JSON.stringify({
+      mode: 'human-conversation',
+      conversationThreadId,
+      personMessage: userMessage,
+      board: view.board,
+      goal: view.goal
+        ? {
+            goalId: view.goal.goalId,
+            intent: view.goal.intent,
+            intentRevision: view.goal.intentRevision,
+            goalMode: view.goal.goalMode,
+            paused: view.goal.paused,
+            settings: view.goal.settings,
+          }
+        : null,
+      cards: view.cards,
+      pendingRequests: view.requests.filter((req) => req.state === 'pending'),
+    });
+    return answerWithModel(services, gateway, run, {
+      name: NAME,
+      actorRef: { kind: 'user', id: actor.userId },
+      authentication: auditAuthenticationFromActor(actor),
+      selection: selectRoleModel(services, gateway, {
+        roleId: COORDINATOR_ROLE_ID,
+        userId: actor.userId,
+        workspaceId,
+      }),
+      systemPrompt: [
+        assembleBuiltInSystemPrompt('goal-orchestrator'),
+        'You are answering a person directly in a linked Goal conversation Thread beside the work loop. Answer from the current board projection and active decisions; do not wait for Worker traffic. To record a new direction or propose a board change, write a decision entry or board change batch with revision checks.',
+      ].join(' '),
+      text: promptPayload,
+      tools: KNOWLEDGE_OPERATIONS.map((id) =>
+        createOperationTool(id, {
+          bound: ['workspaceId', 'threadId', 'turnId', 'requestId'],
+          values: (_id, occurrence) => ({
+            workspaceId,
+            threadId: conversationThreadId,
+            turnId,
+            requestId: uuidv5(JSON.stringify(['goal-conv-tool', turnId, id, occurrence])),
+          }),
+          invoke: (_id, value, end) =>
+            invoke(id, value, {
+              kind: 'public',
+              actor,
+              delivery: 'model',
+              signal: end,
+              queryContext: { threadId: conversationThreadId, turnId },
+            }),
+        })
+      ),
+      limits: LIMITS,
+      assertCurrent: async () => {
+        await currentReader(actor, workspaceId, caller);
+      },
+      refusalOf: (error) =>
+        error instanceof OperationError && error.code === WORKSPACE_ACCESS_DENIED.code
+          ? refused(error.code, 'The person may no longer change this Workspace.')
+          : null,
+      usage: {
+        agentId: GOAL_COORDINATOR_AGENT_ID,
+        operation: 'goal_coordinator_conversation',
+        summary: 'Goal Coordinator parallel human conversation Turn.',
+        endpoint: 'responses',
+      },
+    });
   }
 
   const readers: AdmissionReaders = {
@@ -309,6 +518,8 @@ export function createGoalCoordinator(
   };
   return {
     readers,
+    scan,
+    answerConversation,
     /**
      * Tells that a Goal, or a Task of it, may have changed. Without a running Turn the Coordinator
      * reads the change in a new one.

@@ -25,10 +25,19 @@ export const CORE_AGENT_NAMES: ReadonlyMap<string, string> = new Map([
 /** Error of a Turn that Core ran and that ended only because the server stopped. */
 export const SERVER_STOPPED = 'server_stopped';
 
+/** The Item that holds what a Worker was asked. Execution reads the input of a Turn from it. */
+export function workerInputId(turnId: string): string {
+  return deriveEntityId('it', ['worker-input', turnId]);
+}
+
 /** The Item that holds the message of a conversation Turn. */
 export function conversationMessageId(turnId: string): string {
   return deriveEntityId('it', ['conversation-message', turnId]);
 }
+
+/** The Item that points from a conversation message to its receiving Task Turn. */
+export const handoffItemId = (originTurnId: string) =>
+  deriveEntityId('it', ['conversation-handoff', originTurnId]);
 
 /** The Item that tells why a Turn of the Goal Coordinator started. */
 export function goalWakeItemId(turnId: string): string {

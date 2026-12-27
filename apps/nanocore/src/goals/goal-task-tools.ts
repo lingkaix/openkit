@@ -1,5 +1,6 @@
 import type { JsonOperationId } from '@openkit/app-api-schemas';
 import type { PolicyDecision } from '@openkit/policy-kernel';
+import { GoalTaskRoleSchema, ItemIdSchema } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import { agentOptionalPlanRights, agentRequiredPlanRights } from '../agents/setup-resolver.js';
@@ -63,9 +64,11 @@ const REQUEST_BYTES = 48 * 1024;
 const DispatchInputSchema = z.strictObject({
   cardId: z.string().min(1).max(160),
   cardRevision: z.int().nonnegative(),
-  planVersionId: z.string().min(1).max(160),
   intentRevision: z.int().nonnegative(),
   agentId: z.string().min(1).max(160),
+  role: GoalTaskRoleSchema.optional(),
+  deliveryItemId: ItemIdSchema.nullable().optional(),
+  cadenceTickAt: z.string().nullable().optional(),
   threadId: z.string().min(1).max(160).optional(),
   // Core adds the other parts: how to report, and the fixed limits.
   request: StructuredWorkerDelegationRequestSchema.omit({
@@ -108,7 +111,6 @@ export function createGoalTaskTools(
         const { code, message, status } = WORKSPACE_ACCESS_DENIED;
         if (!kernel) throw new OperationError(code, message, status);
         const request = { input, agentId };
-        // A full queue is no reason yet: that depends on what else works for the Goal.
         const facts = admission.checkWorkerTurn('task.start', actor, workspaceId, request, false);
         return { kernel, facts };
       }
@@ -119,7 +121,14 @@ export function createGoalTaskTools(
     request: string,
     signal: AbortSignal
   ) {
-    const { agentId, planVersionId, threadId: taskThreadId = null, request: asked } = given;
+    const {
+      agentId,
+      role = 'worker',
+      deliveryItemId = null,
+      cadenceTickAt = null,
+      threadId: taskThreadId = null,
+      request: asked,
+    } = given;
     const { cardId, cardRevision, intentRevision } = given;
     const work = createStructuredWorkerDelegationRequest({
       ...asked,
@@ -137,19 +146,36 @@ export function createGoalTaskTools(
     const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
     const input = {
       ...{ workspaceId, caller, goalId, threadId, coordinatorTurnId: turnId, taskThreadId },
-      ...{ cardId, cardRevision, planVersionId, intentRevision, agentId, text },
+      ...{
+        cardId,
+        cardRevision,
+        intentRevision,
+        agentId,
+        role,
+        deliveryItemId,
+        cadenceTickAt,
+        text,
+      },
     };
-    const { domain, given: before } = await client.read(
-      target,
-      goalTaskOperations.ops.plan,
-      input,
-      {
-        signal,
-      }
-    );
+    const {
+      domain,
+      grantIntentRevision,
+      currentCardPath,
+      given: before,
+    } = await client.read(target, goalTaskOperations.ops.plan, input, {
+      signal,
+    });
     const { kernel: humanKernel, facts } = await checkPerson(agentId, text);
     const refusal = whyPlanRefuses({
-      ...{ domain, workspaceId, agentId, humanKernel },
+      ...{
+        domain,
+        workspaceId,
+        goalId,
+        intentRevision: grantIntentRevision,
+        currentCardPath,
+        agentId,
+        humanKernel,
+      },
       resources: work.resources.flatMap((given) =>
         given.kind === 'policy' ? [given.resource] : []
       ),
@@ -160,7 +186,6 @@ export function createGoalTaskTools(
       ),
     });
     if (refusal) throw new OperationError(refusal.code, refusal.message, refusal.status);
-    // A call whose answer was lost has given this Task already. It then only gets its Worker.
     let task = before;
     if (!task) {
       const { value, replayed } = await client.write(
@@ -187,7 +212,6 @@ export function createGoalTaskTools(
     const { modelId, status, isOnlyWork, ...started } = task;
     if (status === 'pending')
       await admission.begin({ workspaceId, ...started }, actor, {
-        // It names the Turn and not this call, so that a repeat continues the same hand-over.
         requestId: uuidv5(JSON.stringify(['goal-task-start', started.turnId])),
         modelId: modelId ?? undefined,
         mayWaitAlways: isOnlyWork,
@@ -209,7 +233,7 @@ export function createGoalTaskTools(
     {
       name: 'goal.task.dispatch',
       description:
-        'Give one bounded Task for a card to a Worker, under the active Plan. Name the revisions of the card and of the intent that you read. Leave out threadId for a new Task, or give the threadId of a Task of the same card to send its Worker the next message. The answer comes when the Task is accepted, not when it is finished; you start again when the Worker has stopped.',
+        'Give one bounded Task for a selected card to a Worker under the Goal delegation. Name the revisions of the card and intent that you read. Leave out threadId for a new Task, or give the threadId of an existing Task of the same card to continue it. Use role worker without a deliveryItemId, or role reviewer with the exact deliveryItemId to review.',
       input: DispatchInputSchema,
       async execute(value, { signal, toolOccurrence }) {
         signal.throwIfAborted();
@@ -246,8 +270,8 @@ export function createGoalTaskTools(
           ...listed,
           items: listed.items.map((agent) => ({
             ...agent,
-            requiredPlanRights: agentRequiredPlanRights(snapshot, workspaceId, agent.id),
-            optionalPlanRights: agentOptionalPlanRights(snapshot, workspaceId, agent.id),
+            requiredDelegationRights: agentRequiredPlanRights(snapshot, workspaceId, agent.id),
+            optionalDelegationRights: agentOptionalPlanRights(snapshot, workspaceId, agent.id),
           })),
         };
       },

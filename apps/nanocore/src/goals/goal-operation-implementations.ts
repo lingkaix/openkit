@@ -8,23 +8,25 @@ import {
   publicOperationActor,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { type Change, goalOperations } from './goal-commands.js';
 import type { GoalCoordinator } from './goal-coordinator.js';
-import { COMPLETION_ACCEPTANCE, PLAN_APPROVAL } from './goal-decisions.js';
+import { BOARD_CHANGE_APPROVAL, COMPLETION_ACCEPTANCE } from './goal-decisions.js';
 
 type OmitAuthority<T> = T extends Change
   ? Omit<T, 'caller' | 'actor' | 'coordinatorTurnId'>
   : never;
 
-/** Work that the Coordinator does itself. Everything else about a Goal is for a person to decide. */
+/** Work that the Coordinator does itself. Delegation, settings, pause/resume and approvals belong to people. */
 const COORDINATOR_WORK: readonly string[] = [
   'goal.card.create',
   'goal.card.edit',
   'goal.card.cancel',
-  'goal.plan.propose',
+  BOARD_CHANGE_APPROVAL,
+  'goal.entry.add',
   COMPLETION_ACCEPTANCE,
 ] satisfies Change['operation'][];
 
@@ -53,6 +55,8 @@ export function createGoalOperationImplementations(
       {
         ...input,
         ...(byCoordinator ? { coordinatorTurnId: context.turnId } : {}),
+        contentRoot: contentMount(dataRoot, { kind: 'workspace', workspaceId: input.workspaceId })
+          .root,
         caller: context.caller,
         actor: publicOperationActor(context),
       },
@@ -131,7 +135,13 @@ export function createGoalOperationImplementations(
       workspaceId,
       threadId,
       goalId,
-    }: { workspaceId: string; threadId: string; goalId?: string | undefined }
+      inputAt,
+    }: {
+      workspaceId: string;
+      threadId: string;
+      goalId?: string | undefined;
+      inputAt?: { cardId: string; revision: number } | undefined;
+    }
   ) {
     const target = await workspaceTarget(dataRoot, workspaceId, {
       access: 'read',
@@ -141,14 +151,21 @@ export function createGoalOperationImplementations(
     return getCoreStorageClient(dataRoot).read(
       target,
       goalOperations.ops.read,
-      { workspaceId, threadId, goalId, caller: context.caller },
+      {
+        workspaceId,
+        threadId,
+        goalId,
+        inputAt,
+        ...(context.kind === 'coordinator' ? { outputThreadId: threadId } : {}),
+        caller: context.caller,
+      },
       { signal: context.signal }
     );
   }
   /** The same decision as `approval.respond`, answered with the Goal that it changed. */
   async function decide(
     context: AdmittedOperationContext,
-    operation: typeof PLAN_APPROVAL | typeof COMPLETION_ACCEPTANCE,
+    operation: typeof BOARD_CHANGE_APPROVAL | typeof COMPLETION_ACCEPTANCE,
     input: {
       workspaceId: string;
       threadId: string;
@@ -188,15 +205,45 @@ export function createGoalOperationImplementations(
     'goal.create': (input, context) => command(context, { ...input, operation: 'goal.create' }),
     'goal.intent.revise': (input, context) =>
       command(context, { ...input, operation: 'goal.intent.revise' }),
+    'goal.settings.update': (input, context) =>
+      command(context, { ...input, operation: 'goal.settings.update' }),
+    'goal.pause': (input, context) => command(context, { ...input, operation: 'goal.pause' }),
+    'goal.resume': (input, context) => command(context, { ...input, operation: 'goal.resume' }),
     'goal.card.create': (input, context) =>
       command(context, { ...input, operation: 'goal.card.create' }),
     'goal.card.edit': (input, context) =>
       command(context, { ...input, operation: 'goal.card.edit' }),
     'goal.card.cancel': (input, context) =>
       runCascadingGoalCommand(context, 'goal.card.cancel', input),
-    'goal.plan.propose': (input, context) =>
-      command(context, { ...input, operation: 'goal.plan.propose' }),
-    'goal.plan.approve': (input, context) => decide(context, PLAN_APPROVAL, input),
+    'goal.change.propose': (input, context) => {
+      const { summary, operations, applyDirectly, pendingRequestId, decision, ...address } = input;
+      if (summary && operations && !pendingRequestId && !decision) {
+        return command(context, {
+          ...address,
+          summary,
+          operations,
+          ...(applyDirectly !== undefined ? { applyDirectly } : {}),
+          operation: BOARD_CHANGE_APPROVAL,
+        });
+      }
+      if (summary || operations || !pendingRequestId || !decision) {
+        throw new OperationError(
+          'invalid_request',
+          'Give either a board change batch (summary and operations), or a pendingRequestId and decision.',
+          400
+        );
+      }
+      return decide(context, BOARD_CHANGE_APPROVAL, { ...address, pendingRequestId, decision });
+    },
+    'goal.entry.add': (input, context) => {
+      return command(context, {
+        ...input,
+        entry: input.entry,
+        operation: 'goal.entry.add',
+      });
+    },
+    'goal.conversation.link': (input, context) =>
+      command(context, { ...input, operation: 'goal.conversation.link' }),
     'goal.completion.accept': (input, context) => {
       const { candidate, pendingRequestId, decision, ...address } = input;
       if (candidate && !pendingRequestId && !decision)
@@ -211,5 +258,30 @@ export function createGoalOperationImplementations(
     },
     'goal.cancel': (input, context) => runCascadingGoalCommand(context, 'goal.cancel', input),
     'goal.read': (input, context) => view(context, input),
-  } satisfies Partial<FamilyImplementations<typeof GOAL_OPERATION_DEFINITIONS>>;
+    'goal.graph': async (input, context) => {
+      const target = await workspaceTarget(dataRoot, input.workspaceId, {
+        access: 'read',
+        signal: context.signal,
+      });
+      await context.recheckAdmission?.();
+      const graph = await getCoreStorageClient(dataRoot).read(
+        target,
+        goalOperations.ops.graph,
+        {
+          workspaceId: input.workspaceId,
+          threadId: input.threadId,
+          goalId: input.goalId,
+          cardId: input.cardId,
+          caller: context.caller,
+        },
+        { signal: context.signal }
+      );
+      return {
+        blockers: [...graph.blockers],
+        ancestors: [...graph.ancestors],
+        descendants: [...graph.descendants],
+        replacedChain: [...graph.replacedChain],
+      };
+    },
+  } satisfies FamilyImplementations<typeof GOAL_OPERATION_DEFINITIONS>;
 }

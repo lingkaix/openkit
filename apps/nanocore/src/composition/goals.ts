@@ -1,7 +1,7 @@
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { goalOperations } from '../goals/goal-commands.js';
 import { createGoalCoordinator } from '../goals/goal-coordinator.js';
-import { COMPLETION_ACCEPTANCE, PLAN_APPROVAL } from '../goals/goal-decisions.js';
+import { BOARD_CHANGE_APPROVAL, COMPLETION_ACCEPTANCE } from '../goals/goal-decisions.js';
 import { createGoalOperationImplementations } from '../goals/goal-operation-implementations.js';
 import { onThreadSettled } from '../history/gate-delivery.js';
 import type { CommandIntentCheck } from '../history/pending-request-operations.js';
@@ -13,13 +13,16 @@ import type { TurnAdmission } from '../turns/turn-admission.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
 
-/** Goal intent, cards and immutable Plans belong to the History of their Workspace. */
+/** Goal intent, living board, delegations, and Task links belong to the History of their Workspace. */
 export function createGoalsModule(
   services: CoreServices,
   gateway: GatewayModule,
   turns: AssistantTurns,
-  admission: TurnAdmission
-): CoreModule {
+  admission: TurnAdmission,
+  bindGoalScan?: (scan: (() => void) | null) => void
+): CoreModule & {
+  readonly answerConversation: ReturnType<typeof createGoalCoordinator>['answerConversation'];
+} {
   const { dataRoot, runtimeConfig } = services;
   const coordinator = createGoalCoordinator(services, gateway, turns, admission);
   let stopListening = () => {};
@@ -33,9 +36,13 @@ export function createGoalsModule(
   };
   return {
     owner: 'Goals',
+    answerConversation: coordinator.answerConversation,
     operations: createGoalOperationImplementations(services, coordinator, gateway.nameNewThread),
     readers: coordinator.readers,
-    commandIntentChecks: { [PLAN_APPROVAL]: approvable, [COMPLETION_ACCEPTANCE]: approvable },
+    commandIntentChecks: {
+      [BOARD_CHANGE_APPROVAL]: approvable,
+      [COMPLETION_ACCEPTANCE]: approvable,
+    },
     start: async () => {
       const stopThreads = onThreadSettled(
         dataRoot,
@@ -48,7 +55,9 @@ export function createGoalsModule(
             .start()
             .catch((error) => logRedactedErrorCause('goals_not_resumed', error))
       );
+      bindGoalScan?.(coordinator.scan);
       stopListening = () => {
+        bindGoalScan?.(null);
         stopThreads();
         stopResumes();
       };

@@ -19,7 +19,8 @@ export interface GoalTaskRefusal {
 
 /** Why work that waits does not start after a change of its Goal, in words for the Coordinator. */
 export const CHANGED_SINCE = {
-  plan: 'The Plan under which this work was given is not the approved Plan any more. Read the Goal, and give the work again under the approved Plan.',
+  delegation:
+    'The delegation under which this work was given has changed or ended. Read the Goal, and give the work again under the current delegation.',
   intent:
     'The intent of the Goal has changed since this work was given. Read the Goal, and give the work again if it still serves the intent.',
 } as const;
@@ -34,13 +35,13 @@ export const workspaceContainerResource = (workspaceId: string) => ({
   },
 });
 
-function missingPlanRightsMessage(rights: readonly GoalPlanSetupRight[]): string {
+function missingDelegationRightsMessage(rights: readonly GoalPlanSetupRight[]): string {
   if (rights.length === 1) {
     const [right] = rights;
-    return `The chosen Agent needs the right ${right} on this Workspace, and the approved Plan does not grant it. Propose a new Plan that grants ${right} on this Workspace container, and wait for approval.`;
+    return `The chosen Agent needs the right ${right} on this Workspace, and the current Goal delegation does not grant it. A person must update the Goal delegation to grant ${right} on this Workspace container.`;
   }
   const list = rights.join(' and ');
-  return `The chosen Agent needs the rights ${list} on this Workspace, and the approved Plan does not grant them. Propose a new Plan that grants ${list} on this Workspace container, and wait for approval.`;
+  return `The chosen Agent needs the rights ${list} on this Workspace, and the current Goal delegation does not grant them. A person must update the Goal delegation to grant ${list} on this Workspace container.`;
 }
 
 function missingTaskWorkspaceResourceMessage(rights: readonly GoalPlanSetupRight[]): string {
@@ -53,8 +54,10 @@ function missingTaskWorkspaceResourceMessage(rights: readonly GoalPlanSetupRight
 }
 
 /**
- * Why the approved Plan of a Goal does not give this work now, or null when it does. The Coordinator
- * asks it when it gives the work, and Core asks it again before a Worker starts or continues.
+ * Why the current human delegation on a Goal does not allow this work now, or null when it does.
+ * Uses Policy's native prepared Goal evaluation directly (present person rights ∩ live active
+ * delegation bound to the verified Goal, granting intent revision, and live card ancestry ∩ what
+ * the Task declares). Never synthesizes `inGoalEnvelope: true`.
  */
 export function whyPlanRefuses({
   domain,
@@ -63,47 +66,37 @@ export function whyPlanRefuses({
   ...work
 }: Pick<GoalTaskScope, 'domain' | 'resources'> & {
   readonly workspaceId: string;
+  readonly goalId: string;
+  /** Independently verified granting intent revision from the Goal owner (null when none active). */
+  readonly intentRevision: number | null;
+  readonly currentCardPath?: readonly string[] | null;
   readonly agentId: string;
-  /** What the responsible person may do. The Plan never gives more. */
+  /** What the responsible person may do. The delegation never gives more. */
   readonly humanKernel: PolicyDecision;
   /** Workspace-container rights required by the Agent's own setup (`vault.use`, `network.egress`). */
   readonly requiredRights?: readonly GoalPlanSetupRight[];
 }): GoalTaskRefusal | null {
   const code = 'goal_task_not_allowed';
-  if (!domain)
-    return {
-      code,
-      status: 403,
-      message: 'The time of the approved Plan is over. A new Plan can give this work again.',
-    };
-  if (
-    work.humanKernel.effect !== 'allow' ||
-    domain.state !== 'active' ||
-    domain.source.workspaceId !== work.workspaceId ||
-    !domain.scope.subjects.some(
-      (subject) => subject.kind === 'agent' && subject.id === work.agentId
-    )
-  ) {
+  if (!domain || work.intentRevision === null)
     return {
       code,
       status: 403,
       message:
-        'The approved Plan does not give this Agent, or one of the policy resources that the request names.',
+        'This Goal has no active unexpired delegation. A person must grant or renew delegation before Workers can run.',
     };
-  }
   if (requiredRights.length > 0) {
     const workspaceDigest = policyDigest(workspaceContainerResource(work.workspaceId));
-    const planHasWorkspace = domain.scope.resources.some(
+    const delegationHasWorkspace = domain.scope.resources.some(
       (resource) => policyDigest(resource) === workspaceDigest
     );
-    const missingFromPlan = requiredRights.filter(
-      (right) => !planHasWorkspace || !domain.scope.actions.includes(right)
+    const missingFromDelegation = requiredRights.filter(
+      (right) => !delegationHasWorkspace || !domain.scope.actions.includes(right)
     );
-    if (missingFromPlan.length > 0) {
+    if (missingFromDelegation.length > 0) {
       return {
         code,
         status: 403,
-        message: missingPlanRightsMessage(missingFromPlan),
+        message: missingDelegationRightsMessage(missingFromDelegation),
       };
     }
     const taskHasWorkspace = resources.some(
@@ -117,10 +110,18 @@ export function whyPlanRefuses({
       };
     }
   }
-  const { planVersionId } = domain.source;
   const { effect } = evaluatePolicyKernel({
     operation: 'turn.run',
-    goal: { ...work, domain, resources, planVersionId },
+    goal: {
+      domain,
+      workspaceId: work.workspaceId,
+      goalId: work.goalId,
+      intentRevision: work.intentRevision,
+      ...(work.currentCardPath ? { currentCardPath: work.currentCardPath } : {}),
+      agentId: work.agentId,
+      resources,
+      humanKernel: work.humanKernel,
+    },
   });
   return effect === 'allow'
     ? null
@@ -128,7 +129,7 @@ export function whyPlanRefuses({
         code,
         status: 403,
         message:
-          'The approved Plan does not give this Agent, or one of the policy resources that the request names.',
+          'The current Goal delegation does not allow this Agent, action, or policy resource.',
       };
 }
 
@@ -136,8 +137,8 @@ export function whyPlanRefuses({
  * Shared Goal Task envelope gate for waiting launches, outcome continuations, and human follow-ups.
  *
  * Only waiting Coordinator-dispatched work that has not started yet (`isGiven: true`) is refused on
- * an intent revision or Plan version change. Continuations and running work are judged against what
- * the currently approved Plan grants, intersected with the Task's declared resources.
+ * an intent revision or delegation revision change. Running work and continuations are judged
+ * against what the current Goal delegation grants, intersected with the Task's declared resources.
  */
 export function whyGoalTaskEnvelopeRefuses(
   task: GoalTaskScope,
@@ -182,6 +183,9 @@ export function whyGoalTaskEnvelopeRefuses(
     domain: task.domain,
     resources: task.resources,
     workspaceId: work.workspaceId,
+    goalId: task.goalId,
+    intentRevision: task.grantIntentRevision,
+    currentCardPath: task.currentCardPath,
     agentId: work.agentId,
     humanKernel: work.humanKernel,
     ...(work.requiredRights ? { requiredRights: work.requiredRights } : {}),
@@ -192,17 +196,32 @@ export function whyGoalTaskEnvelopeRefuses(
  * Shared Goal Task envelope check for governed Worker effects (MCP Tools, post-approval calls,
  * Vault secrets, Codex Login, and Sandbox network supply).
  *
- * A stopped Task or cancelled Card clears the domain immediately so the existing Policy Kernel
- * returns a canonical denial. Intent revisions and wider Plans preserve running and granted work
- * while the current approved Plan still grants the Agent and resource.
+ * Passes live Goal-owner identity, verified granting intent revision, and verified card ancestry
+ * directly into Policy's `evaluateGoalTaskAccess`. A stopped Task, cancelled/archived Card, paused
+ * Goal, card moved out of subtree root, or withdrawn/expired delegation denies immediately.
  */
 export function evaluateGoalTaskEnvelopeEffect(
-  task: Pick<GoalTaskScope, 'domain' | 'resources' | 'responsibleUserId' | 'ended'>,
-  input: Omit<GoalTaskAccessInput, 'domain' | 'resources' | 'responsibleHumanId'>
+  task: Pick<
+    GoalTaskScope,
+    | 'goalId'
+    | 'grantIntentRevision'
+    | 'currentCardPath'
+    | 'domain'
+    | 'resources'
+    | 'responsibleUserId'
+    | 'ended'
+  >,
+  input: Omit<
+    GoalTaskAccessInput,
+    'domain' | 'goalId' | 'intentRevision' | 'currentCardPath' | 'resources' | 'responsibleHumanId'
+  >
 ): GoalTaskAccessResult {
   return evaluateGoalTaskAccess({
     ...input,
     domain: task.ended === null ? task.domain : null,
+    goalId: task.goalId,
+    ...(task.grantIntentRevision !== null ? { intentRevision: task.grantIntentRevision } : {}),
+    ...(task.currentCardPath ? { currentCardPath: task.currentCardPath } : {}),
     resources: task.resources,
     responsibleHumanId: task.responsibleUserId,
   });

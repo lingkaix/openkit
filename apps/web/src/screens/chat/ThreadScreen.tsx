@@ -388,6 +388,9 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const failedTurn = latestTurn?.status === 'failed' ? latestTurn : undefined;
   const failedTurnMessage =
     failedTurn?.error?.message ?? (failedTurn ? timelineCopy.runFailed : null);
+  const isGoalConversation = Boolean(
+    targets.data?.targets.some((target) => target.kind === 'goal-coordinator')
+  );
   const taskDefaultTarget =
     mode === 'task'
       ? (targets.data?.targets.find(
@@ -402,7 +405,9 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
         targets.data?.targets.find(
           (target) => target.kind === 'new-task-worker' && target.availability === 'available'
         ))
-      : undefined;
+      : targets.data?.targets.find(
+          (target) => target.kind === 'goal-coordinator' && target.availability === 'available'
+        );
 
   const composerDisabledReason = disconnected
     ? 'OpenKit needs a connection.'
@@ -880,7 +885,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     version: artifact.version,
                     label: artifact.title,
                   }))}
-                  variant={mode === 'chat' ? 'assistant' : undefined}
+                  variant={mode === 'chat' && !isGoalConversation ? 'assistant' : undefined}
                   workerEnvironments={workerEnvironments}
                   disabledReason={composerDisabledReason}
                   voice={composerVoice({

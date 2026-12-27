@@ -30,6 +30,7 @@ import {
   type OkfDocument,
   okfPageLifecycleState,
   parseKnowledgePageSourceReference,
+  readGoalScopeFromOkfDocument,
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
 } from './okf.js';
@@ -51,6 +52,35 @@ import {
  * A page that only cites something broken is not open either, but it keeps nothing from the reader.
  * Whoever looks after the notebook has to find it. `withheldPages` names the pages that they may not.
  */
+
+/** Mandatory pages use the same admission as other active Knowledge, not similarity ranking. */
+export async function activeGoalRules(
+  notebook: NotebookPages,
+  goalId: string
+): Promise<NotebookPage[]> {
+  const rules: NotebookPage[] = [];
+  const withheld = notebook.withheldPages(true);
+  for (const page of notebook.pages.values()) {
+    const { document } = page;
+    if (
+      !document ||
+      stringFrontmatterField(document, 'type') !== 'Rule' ||
+      okfPageLifecycleState(document) !== 'active'
+    )
+      continue;
+    const scope = readGoalScopeFromOkfDocument(document);
+    if (scope.kind === 'goal' && scope.goalId !== goalId) continue;
+    if (
+      scope.kind === 'invalid' ||
+      withheld.has(page.id) ||
+      (await notebook.exclusionOf(page, ['active']))
+    ) {
+      throw new NotebookPageRefused('A required Goal rule is unavailable.');
+    }
+    rules.push(page);
+  }
+  return rules;
+}
 
 /** The page that gives an overview of a notebook. */
 export const OVERVIEW_PAGE_ID = 'index';
@@ -151,12 +181,12 @@ export function isOpenByItself(
   owner: KnowledgeOwnerScope['kind']
 ): boolean {
   const page = readNotebookPage(id, content, owner);
-  return (
-    page.document !== null && !page.isSensitive && page.sourceReferences.every(isPublicAddress)
-  );
+  if (page.document === null) return false;
+  if (readGoalScopeFromOkfDocument(page.document).kind !== 'none') return false;
+  return !page.isSensitive && page.sourceReferences.every(isPublicAddress);
 }
 
-/** Collects the records of work that decide who may use these pages and Sources. */
+/** Collects the records of work and Goal scopes that decide who may use these pages and Sources. */
 function workBehind(
   pages: readonly Omit<NotebookPage, 'isOpen'>[],
   pointers: Iterable<SourcePointer>
@@ -165,20 +195,27 @@ function workBehind(
     threadIds: new Set<string>(),
     turnIds: new Set<string>(),
     itemIds: new Set<string>(),
+    goalIds: new Set<string>(),
   };
   for (const { source } of pointers) {
     if (source.originatingThreadId) found.threadIds.add(source.originatingThreadId);
     if (source.originatingTurnId) found.turnIds.add(source.originatingTurnId);
   }
-  for (const { sourceReferences } of pages)
+  for (const { document, sourceReferences } of pages) {
+    if (document) {
+      const goalScope = readGoalScopeFromOkfDocument(document);
+      if (goalScope.kind === 'goal') found.goalIds.add(goalScope.goalId);
+    }
     for (const reference of sourceReferences) {
       const work = workReference(reference);
       if (work) found[work.kind].add(work.id);
     }
+  }
   return {
     threadIds: [...found.threadIds],
     turnIds: [...found.turnIds],
     itemIds: [...found.itemIds],
+    ...(found.goalIds.size > 0 ? { goalIds: [...found.goalIds] } : {}),
   };
 }
 
@@ -189,7 +226,8 @@ function workBehind(
 async function closedByEarlierText(
   scope: WorkspaceHistoryScope,
   outputThreadId: string | null,
-  { knowledgeBaseId, notebook, ownerScope, pageScopeId, read, revision, ...stored }: StoredNotebook
+  { knowledgeBaseId, notebook, ownerScope, pageScopeId, read, revision, ...stored }: StoredNotebook,
+  allowedGoalId: string | null = null
 ): Promise<ReadonlySet<string>> {
   const digests = new Map(read.map(({ contentDigest, id }) => [id, contentDigest]));
   const paths = read
@@ -208,7 +246,7 @@ async function closedByEarlierText(
   const identity = { ownerScope, knowledgeBaseId, scopeSchemaText };
   const view = { scope, repoPath: notebook.path, identity };
   const origins = await originsAtRevision(view, revision, paths);
-  const open = await mayRead(scope, origins, outputThreadId);
+  const open = await mayRead(scope, origins, outputThreadId, allowedGoalId);
   return new Set(paths.filter((_, index) => !open[index]).map((path) => path.slice(0, -3)));
 }
 
@@ -282,9 +320,10 @@ export async function readStoredNotebook(
  */
 export async function readNotebookPages(
   scope: WorkspaceHistoryScope,
-  outputThreadId: string | null
+  outputThreadId: string | null,
+  allowedGoalId: string | null = null
 ): Promise<NotebookPages> {
-  return readCurrent(scope, outputThreadId, null);
+  return readCurrent(scope, outputThreadId, null, allowedGoalId);
 }
 
 async function readCurrent(
@@ -294,7 +333,8 @@ async function readCurrent(
     readonly head: NotebookHeadRecord;
     readonly suppressionKey: readonly string[];
     readonly stored: StoredNotebook;
-  } | null
+  } | null,
+  allowedGoalId: string | null = null
 ): Promise<NotebookPages> {
   const { dataRoot, caller, owner, signal } = scope;
   const { workspaceId } = owner;
@@ -335,20 +375,26 @@ async function readCurrent(
   const open = await readOpenSources(
     scope,
     outputThreadId,
-    workBehind(stored.read, stored.pointers.values())
+    workBehind(stored.read, stored.pointers.values()),
+    allowedGoalId
   );
   const threadIds = new Set(open.threadIds);
   const turnIds = new Set(open.turnIds);
   const isOpenSource = ({ source: { originatingThreadId, originatingTurnId } }: SourcePointer) =>
     (!originatingThreadId || threadIds.has(originatingThreadId)) &&
     (!originatingTurnId || turnIds.has(originatingTurnId));
-  const closed = await closedByEarlierText(scope, outputThreadId, stored);
+  const closed = await closedByEarlierText(scope, outputThreadId, stored, allowedGoalId);
   const refresh = (nextCaller?: StorageCaller) =>
-    readCurrent(nextCaller ? { ...scope, caller: nextCaller } : scope, outputThreadId, {
-      head,
-      suppressionKey,
-      stored,
-    });
+    readCurrent(
+      nextCaller ? { ...scope, caller: nextCaller } : scope,
+      outputThreadId,
+      {
+        head,
+        suppressionKey,
+        stored,
+      },
+      allowedGoalId
+    );
   return openNotebook(stored, open, isOpenSource, refresh, closed, suppressions, signal);
 }
 
@@ -402,6 +448,17 @@ export function openNotebook(
     threadIds: new Set(open.threadIds),
     turnIds: new Set(open.turnIds),
     itemIds: new Set(open.itemIds),
+    goalIds: new Set(open.goalIds ?? []),
+  };
+  // Upkeep can inspect a broken citation, but never a page outside the destination's audience.
+  const inAudience = (page: Pick<NotebookPage, 'id' | 'document'>): boolean => {
+    if (closed.has(page.id)) return false;
+    if (!page.document) return true;
+    const goalScope = readGoalScopeFromOkfDocument(page.document);
+    return (
+      goalScope.kind === 'none' ||
+      (goalScope.kind === 'goal' && openWork.goalIds.has(goalScope.goalId))
+    );
   };
   const sources = new Map([...pointers].filter(([, pointer]) => isOpenSource(pointer)));
   const digestOf = (from: ReadonlyMap<string, SourcePointer>) =>
@@ -419,6 +476,7 @@ export function openNotebook(
     const { document } = page;
     const answer =
       document !== null &&
+      inAudience(page) &&
       (document.reserved || extractOkfSourceReferences(document) !== null) &&
       page.sourceReferences.every((reference) => {
         const work = workReference(reference);
@@ -445,6 +503,7 @@ export function openNotebook(
   function citationsStayReadable(page: Omit<NotebookPage, 'isOpen'>): boolean {
     const { document } = page;
     if (document === null) return false;
+    if (!inAudience(page)) return false;
     if (document.reserved) return true;
     if (extractOkfSourceReferences(document) === null) return false;
     return page.sourceReferences.every((reference) => {
@@ -473,7 +532,7 @@ export function openNotebook(
     const citedBy = new Map<string, string[]>();
     const withheld = new Set(closed);
     for (const page of read) {
-      if (toModel && page.isSensitive) withheld.add(page.id);
+      if (!inAudience(page) || (toModel && page.isSensitive)) withheld.add(page.id);
       for (const reference of page.sourceReferences) {
         const work = workReference(reference);
         const { targetId } = resolveRegisteredKnowledgeSourceReference(reference, new Map());

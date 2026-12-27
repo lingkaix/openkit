@@ -16,8 +16,6 @@ import {
   type CoordinatorView,
   dispatchFor,
   openGoal,
-  planFirst,
-  proposal,
   toolResource,
 } from '../test-support/goal-work.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
@@ -416,51 +414,36 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
       },
     };
 
-    // (A) Goal Plan WITH vault.use and Workspace container: first start AND rotation succeed.
+    // (A) Delegation WITH vault.use and Workspace container: first start AND rotation succeed.
     const rootWithVault = await copyRoot(seed.team.dataRoot);
     await wireAgents(rootWithVault, workspaceId, secret.grantId, false);
     const seedWithVault: WorkerSeed = {
       ...seed,
       team: { ...seed.team, dataRoot: rootWithVault },
     };
-    const goalWithVault = await openGoal(seedWithVault, provider, (view: CoordinatorView) => {
-      if (view.record.goal.activePlanVersionId === null) {
-        if (view.record.cards.length === 0) {
-          if (view.results.length === 0)
-            return {
-              toolCalls: [
-                {
-                  name: 'goal_card_create',
-                  arguments: { description: 'Deliver secret inside Goal', priority: 1 },
-                },
-              ],
-            };
-          if (view.results.length === 1) {
-            const proposed = proposal(view.results[0]);
-            proposed.goalDomain.scope.actions = ['tool.use', 'vault.use'];
-            proposed.goalDomain.scope.resources = [
-              ...proposed.goalDomain.scope.resources,
+    const goalWithVault = await openGoal(
+      seedWithVault,
+      provider,
+      (view: CoordinatorView) => {
+        return view.record.tasks.length + view.results.length === 0
+          ? dispatchFor(view.record, 'Use the secret and submit.', {}, [
+              toolResource(workspaceId),
               workspaceContainer,
-            ];
-            return { toolCalls: [{ name: 'goal_plan_propose', arguments: proposed }] };
-          }
-          return { text: 'Proposed.' };
-        }
-        return { text: 'Waiting.' };
+            ])
+          : { text: 'Given.' };
+      },
+      seedWithVault.team.owner,
+      {
+        actions: ['turn.run', 'tool.use', 'vault.use'],
+        resources: [toolResource(workspaceId), workspaceContainer],
       }
-      return view.record.tasks.length + view.results.length === 0
-        ? dispatchFor(view.record, 'Use the secret and submit.', {}, [
-            toolResource(workspaceId),
-            workspaceContainer,
-          ])
-        : { text: 'Given.' };
-    });
+    );
 
-    await goalWithVault.decide('goal.plan.approve');
+    await goalWithVault.selectCard('Deliver secret inside Goal');
     const worker = await goalWithVault.worker();
     expect(worker.place.secretFiles.get(SECRET_FILE)).toBe(SECRET);
 
-    // Goal Task Tool limits remain bounded by the Plan.
+    // Goal Task Tool limits remain bounded by the delegation.
     expect(
       await useTool(worker, 'work_input_request', { requestId: 'ask', questions: [] })
     ).toMatchObject({ code: 'tool_unavailable' });
@@ -523,7 +506,7 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
     }
     await stopCores();
 
-    // (B) Goal Plan WITHOUT vault.use: Coordinator dispatch is refused before any Task starts.
+    // (B) Delegation WITHOUT vault.use: Coordinator dispatch is refused before any Task starts.
     const rootWithoutVault = await copyRoot(seed.team.dataRoot);
     await wireAgents(rootWithoutVault, workspaceId, secret.grantId, false);
     const seedWithoutVault: WorkerSeed = {
@@ -531,16 +514,30 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
       team: { ...seed.team, dataRoot: rootWithoutVault },
     };
     const dispatchRefusals: unknown[] = [];
-    const goalWithoutVault = await openGoal(seedWithoutVault, provider, (view: CoordinatorView) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
-      if (view.results.length > 0) {
-        dispatchRefusals.push(...view.results);
-        return { text: 'Refused at dispatch.' };
-      }
-      return dispatchFor(view.record, 'Try without vault.use.');
-    });
-    await goalWithoutVault.decide('goal.plan.approve');
+    const goalWithoutVault = await openGoal(
+      seedWithoutVault,
+      provider,
+      (view: CoordinatorView) => {
+        if (view.results.length > 0) {
+          dispatchRefusals.push(...view.results);
+          return { text: 'Refused at dispatch.' };
+        }
+        return dispatchFor(view.record, 'Use the secret and submit.', {}, [
+          toolResource(workspaceId),
+          workspaceContainer,
+        ]);
+      },
+      seedWithoutVault.team.owner,
+      { resources: [toolResource(workspaceId), workspaceContainer] }
+    );
+    // Finish the creation wake before the one selection that should cause a dispatch attempt.
+    await expect
+      .poll(
+        async () => (await goalWithoutVault.items(goalWithoutVault.address.threadId)).at(-1)?.text,
+        PATIENCE
+      )
+      .toBe('No card selected.');
+    await goalWithoutVault.selectCard('Deliver secret inside Goal');
     await expect
       .poll(
         async () => (await goalWithoutVault.items(goalWithoutVault.address.threadId)).at(-1)?.text,
@@ -551,7 +548,7 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
       {
         code: 'goal_task_not_allowed',
         message:
-          'The chosen Agent needs the right vault.use on this Workspace, and the approved Plan does not grant it. Propose a new Plan that grants vault.use on this Workspace container, and wait for approval.',
+          'The chosen Agent needs the right vault.use on this Workspace, and the current Goal delegation does not grant it. A person must update the Goal delegation to grant vault.use on this Workspace container.',
       },
     ]);
     expect((await goalWithoutVault.read()).tasks).toEqual([]);

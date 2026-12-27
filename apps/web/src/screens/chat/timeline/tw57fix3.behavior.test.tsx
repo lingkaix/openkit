@@ -4,6 +4,7 @@ import { act, cleanup, isInaccessible, render, screen, within } from '@testing-l
 import { Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DisconnectedBanner } from '../../../app/DisconnectedBanner';
+import { boardDefaults } from '../../../test/goal-fixtures';
 import { GoalScreen } from '../../goal/GoalScreen';
 import { ThreadStream } from '../ThreadStream';
 import {
@@ -189,11 +190,11 @@ describe('TW57FIX3 source retention and captured references', () => {
     const candidate = GoalCompletionCandidateSchema.parse({
       intentRevision: 0,
       intent: 'Finish the release safely',
-      planVersionId: 'captured-plan',
       evidence: [
         { kind: 'item', id: ITEM, digest: `sha256:${'ab'.repeat(32)}` },
         { kind: 'artifact', id: 'captured-release-artifact', digest: `sha256:${'cd'.repeat(32)}` },
       ],
+      acceptedCards: [],
       unresolvedWork: ['An external result still needs confirmation'],
       summary: 'The release is ready for a human decision',
     });
@@ -206,9 +207,8 @@ describe('TW57FIX3 source retention and captured references', () => {
         responsibleActorContext: { kind: 'local', userId: USER },
         intent: candidate.intent,
         intentRevision: 0,
+        ...boardDefaults,
         intentHistory: [],
-        activePlanVersionId: null,
-        proposedPlanVersionId: null,
         disposition: null,
         changeRevision: 0,
         consideredRevision: 0,
@@ -216,11 +216,11 @@ describe('TW57FIX3 source retention and captured references', () => {
         updatedAt: AT,
       },
       cards: [],
-      versions: [],
       tasks: [],
       requests: [
         {
           requestId: 'completion-with-captured-references',
+          turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
           operation: 'goal.completion.accept',
           state: 'pending',
           resolution: null,

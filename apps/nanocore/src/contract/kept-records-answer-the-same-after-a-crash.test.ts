@@ -214,7 +214,7 @@ const GROUPS: Readonly<Record<string, Write>> = {
     const intent = 'Launch the curlew';
     const { goal } = await call('goal.create', { workspaceId, intent }, owner.session);
     const scope = { workspaceId, threadId: goal.threadId, goalId: goal.goalId };
-    const card = { ...scope, description: 'Write the notes', priority: 1 };
+    const card = { ...scope, description: 'Write the notes', boardOrder: 1 };
     await call('goal.card.create', card, owner.session);
     keeper(kept)('goal.read', intent, scope);
     keeper(kept)('goal.read', card.description, scope);

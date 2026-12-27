@@ -149,9 +149,14 @@ export function listConversationTargets(
           targetRef: `${GOAL_COORDINATOR}:${encodeURIComponent(place.goal.goalId)}`,
           kind: 'goal-coordinator',
           label: 'Goal Coordinator',
-          description:
-            'Your message becomes the current intent of this Goal. The Coordinator then considers it.',
-          ...roleSupply(may('goal.intent.revise') ? null : WORKSPACE_ACCESS_DENIED.message),
+          description: place.goal.isLinkedConversation
+            ? 'Talk with the Goal Coordinator in parallel with ongoing Goal work.'
+            : 'Your message becomes the current intent of this Goal. The Coordinator then considers it.',
+          ...roleSupply(
+            may(place.goal.isLinkedConversation ? 'goal.read' : 'goal.intent.revise')
+              ? null
+              : WORKSPACE_ACCESS_DENIED.message
+          ),
           threadId,
           profileId: null,
           logicalModels: [],

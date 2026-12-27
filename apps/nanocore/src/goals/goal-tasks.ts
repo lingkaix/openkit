@@ -148,12 +148,21 @@ export function stopTaskEffects(reader: HistoryReader, task: TaskRow): Lifecycle
 
 /**
  * Stops a Task: it takes no message any more, nobody can approve its open requests, and what can end
- * at once ends. `settleTask` ends it when its Worker has stopped.
+ * at once ends. `settleTask` ends it (K5 Completed, K6 Failed, or K7 Cancelled) once its Worker has
+ * stopped and resources are released.
  */
 export function stopTask(
   writer: HistoryWriter,
   task: TaskRow,
-  { actorId, reason }: { readonly actorId: string; readonly reason: string }
+  {
+    actorId,
+    reason,
+    target = 'Cancelled',
+  }: {
+    readonly actorId: string;
+    readonly reason: string;
+    readonly target?: 'Completed' | 'Failed' | 'Cancelled';
+  }
 ): void {
   const { tx, now, requestId } = writer;
   const { fact } = task;
@@ -170,7 +179,7 @@ export function stopTask(
     requestId,
     decide: () => ({
       authorized: true,
-      patch: { target_terminal: 'Cancelled', terminalReason: reason },
+      patch: { target_terminal: target, terminalReason: reason },
     }),
   });
   for (const gate of requests)
@@ -203,13 +212,20 @@ function endOf(reader: HistoryReader, task: TaskRow) {
 export function settleTaskEffects(reader: HistoryReader, task: TaskRow): LifecycleEffect[] {
   const end = endOf(reader, task);
   if (!end) return [];
-  const { workspaceId, threadId, revision } = task.fact;
+  const { workspaceId, threadId, revision, target_terminal } = task.fact;
+  const nextState = end.failed
+    ? 'Failed'
+    : target_terminal === 'Completed'
+      ? 'Completed'
+      : target_terminal === 'Failed'
+        ? 'Failed'
+        : 'Cancelled';
   return [
     {
       object: 'Task',
       subjectKey: taskKey(workspaceId, threadId),
       expectedVersion: revision,
-      endsIn: [end.failed ? 'Failed' : 'Cancelled'],
+      endsIn: [nextState],
     },
     ...(end.closed.length > 0 ? closeoutEffects(reader, end.closed, end.turnId) : []),
   ];
@@ -218,17 +234,25 @@ export function settleTaskEffects(reader: HistoryReader, task: TaskRow): Lifecyc
 /**
  * Ends a stopped Task when nothing works for it any more, and tells whether it has ended. Its Thread
  * then shows the outcomes that no Worker takes any more. A Task whose Worker left an unknown outcome
- * ends as failed, whatever was asked.
+ * ends as failed, whatever was asked. Normal delivery ends via K5 (Completed), failure via K6,
+ * cancellation via K7. Ending a Task never automatically accepts the card.
  */
 export function settleTask(writer: HistoryWriter, task: TaskRow, actorId: string): boolean {
   const end = endOf(writer, task);
   if (!end) return isTaskEnded(task);
-  const { workspaceId, threadId, taskId, revision } = task.fact;
+  const { workspaceId, threadId, taskId, revision, target_terminal } = task.fact;
   const originalKey = `task-end:${taskId}`;
+  const edgeId = end.failed
+    ? 'K6'
+    : target_terminal === 'Completed'
+      ? 'K5'
+      : target_terminal === 'Failed'
+        ? 'K6'
+        : 'K7';
   runLifecycleTransition(writer.tx, {
     object: 'Task',
     ownerModule: 'History',
-    edgeId: end.failed ? 'K6' : 'K7',
+    edgeId,
     subjectKey: taskKey(workspaceId, threadId),
     expectedVersion: revision,
     originalKey,

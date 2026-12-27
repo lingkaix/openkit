@@ -28,6 +28,8 @@ export interface ItemViewProps {
   item: ThreadItem;
   /** Authenticated viewer from the authorized dashboard; absent while loading. */
   viewerUserId?: string | null;
+  /** Display names already disclosed by the Thread dashboard. */
+  participantNames?: ReadonlyMap<string, string>;
   /** Display-name projection for the recorded Item actor or assigned Turn Agent. */
   authorName?: string;
   /** Grant/deny an inline approval; omitted (or read-only) disables the actions. */
@@ -228,6 +230,7 @@ function ApprovalDecisionView({
 export function ItemView({
   item,
   viewerUserId,
+  participantNames,
   authorName,
   onApprovalDecision,
   canApprove = true,
@@ -548,6 +551,23 @@ export function ItemView({
 
     case 'status': {
       if (item.title === 'Task Mode handoff') return <AssistantTaskHandoffLink item={item} />;
+      const entry = item.goalEntry;
+      if (entry && entry.kind !== 'unknown' && entry.mentions?.length) {
+        const targets = entry.mentions.map((mention) => {
+          if (mention.kind === 'goal-holder') return 'Coordinator';
+          if (mention.kind === 'card-role')
+            return mention.role === 'holder' ? 'Card holder' : 'Reviewer';
+          if (mention.userId === viewerUserId) return 'you';
+          return participantNames?.get(`user:${mention.userId}`) ?? 'a member';
+        });
+        return (
+          <ItemCard
+            kind="informative"
+            title={`To ${targets.join(', ')}`}
+            meta={entry.body ?? item.summary ?? undefined}
+          />
+        );
+      }
       const title = visibleStatusTitle(item.title);
       const summary = visibleStatusSummary(item.summary);
       const revision = item.knowledgeMaintenanceResult?.notebookRevision;

@@ -45,9 +45,9 @@ const domain = PolicyDelegationV1Schema.parse({
   source: {
     workspaceId,
     goalId: 'goal',
-    planVersionId: 'plan',
-    planDigest: policyDigest('plan'),
-    approvalRequestId: 'approval',
+    intentRevision: 0,
+    rootCardId: null,
+    commandRequestId: '0193a8b0-0000-7000-8000-000000000002',
   },
   scope: {
     subjects: [{ kind: 'agent', id: 'task-worker' }],
@@ -56,8 +56,20 @@ const domain = PolicyDelegationV1Schema.parse({
   },
   lifetime: {
     anchor: { owner: { kind: 'workspace', workspaceId }, kind: 'goal', id: 'goal' },
-    uses: 1,
   },
+});
+// A-POL-94: a permission can be spent once. The Goal delegation itself has no use count.
+const finitePermission = PolicyPermissionV1Schema.parse({
+  id: 'one-tool-call',
+  kind: 'permission',
+  state: 'active',
+  effect: 'allow',
+  grant: { kind: 'ordinary' },
+  author: domain.author,
+  authority: domain.authority,
+  authoredAt: '2026-10-18T00:00:00Z',
+  scope: domain.scope,
+  lifetime: { ...domain.lifetime, uses: 1 },
 });
 const proposal: PolicyProposal = {
   operation: 'mcp.call-tool',
@@ -150,6 +162,8 @@ function humanKernel(effect: 'allow' | 'missing' | 'prohibited' = 'allow'): Poli
 function accessInput(changes: Partial<GoalTaskAccessInput> = {}): GoalTaskAccessInput {
   return {
     domain,
+    goalId: 'goal',
+    intentRevision: 0,
     subject: proposal.subject,
     responsibleHumanId: humanId,
     resources: [],
@@ -193,8 +207,11 @@ function fixture(bindings: PolicyDocumentV1['statements'] = []) {
     await shutdownAllCoreStorageClients();
     rmSync(root, { recursive: true, force: true });
   });
-  const document: PolicyDocumentV1 = { schemaVersion: 1, statements: [domain, ...bindings] };
-  const statement = { id: domain.id, digest: policyDigest(domain) };
+  const document: PolicyDocumentV1 = {
+    schemaVersion: 1,
+    statements: [domain, finitePermission, ...bindings],
+  };
+  const statement = { id: finitePermission.id, digest: policyDigest(finitePermission) };
   return {
     workspaceDb: { scope: 'workspace' as const, dataRoot: root, workspaceId },
     document,
@@ -322,6 +339,13 @@ describe('Goal Task classification at the final Policy interception seam', () =>
   it.each([
     ['missing domain', { domain: null }],
     ['inactive domain', { domain: { ...domain, state: 'inactive' as const } }],
+    [
+      'work that moved outside the delegated part',
+      {
+        domain: { ...domain, source: { ...domain.source, rootCardId: 'maps' } },
+        currentCardPath: ['coast', 'notes', 'edition'],
+      },
+    ],
     ['outside resource', { resource: { ...resource, toolName: 'write' } }],
     ['outside operation', { operation: 'workspace.read' }],
     ['missing process', { subject: { ...proposal.subject, process: null } }],

@@ -2,6 +2,7 @@ import { GoalCompletionCandidateSchema, GoalViewSchema } from '@openkit/protocol
 import { cleanup, render, screen, within } from '@testing-library/react';
 import { Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { boardDefaults } from '../../test/goal-fixtures';
 import {
   AT,
   client,
@@ -39,8 +40,8 @@ afterEach(() => {
 const candidate = GoalCompletionCandidateSchema.parse({
   intentRevision: 0,
   intent: 'Finish the release safely',
-  planVersionId: 'plan-one',
   evidence: [],
+  acceptedCards: [],
   unresolvedWork: ['One external effect is still unconfirmed'],
   summary: 'The release work is ready for a decision',
 });
@@ -55,9 +56,8 @@ function mount(complete: boolean) {
       responsibleActorContext: { kind: 'local', userId: USER },
       intent: 'Finish the release safely',
       intentRevision: 0,
+      ...boardDefaults,
       intentHistory: [],
-      activePlanVersionId: null,
-      proposedPlanVersionId: null,
       disposition: null,
       changeRevision: 0,
       consideredRevision: 0,
@@ -65,11 +65,11 @@ function mount(complete: boolean) {
       updatedAt: AT,
     },
     cards: [],
-    versions: [],
     tasks: [],
     requests: [
       {
         requestId: 'completion-one',
+        turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
         operation: 'goal.completion.accept',
         state: 'pending',
         resolution: null,
@@ -99,7 +99,7 @@ function mount(complete: boolean) {
 
 // Intervention / Exact effect gate and Goal / Completion: a summary cannot stand
 // for the captured candidate and its unresolved work. Decline does not need disclosure.
-describe('TW57FIX Goal captured-effect gate', () => {
+describe('A-WRK-9: the editor sees the exact result before accepting it', () => {
   it('keeps completion acceptance disabled when only a summary is available', async () => {
     mount(false);
     const grant = await screen.findByRole('button', { name: 'Accept completion' });

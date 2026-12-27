@@ -1,9 +1,15 @@
-import type { GoalRecord } from '@openkit/protocol/retained';
-import { type GoalView, GoalViewSchema } from '@openkit/protocol/retained';
+import {
+  GoalBoardChangeProposalSchema,
+  type GoalRecord,
+  type GoalUpstreamInput,
+  type GoalView,
+  GoalViewSchema,
+} from '@openkit/protocol/retained';
 import type { Actor } from '../auth/identity.js';
 import { rowToGateRecord } from '../history/gate.js';
 import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
-import { listTurnRows, readThreadRow } from '../history/history-records.js';
+import { listTurnRows, readItemDigest, readThreadRow } from '../history/history-records.js';
+import { mayUseThreadForDestination } from '../history/source-lineage-read.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
@@ -11,9 +17,11 @@ import {
 import { type GoalRow, readGoal } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
-import { checkedPart, readCards, readTaskLinks, type StoredGoalPart } from './goal-cards.js';
-import { PLAN_APPROVAL } from './goal-decisions.js';
-import { StoredGoalPlanVersionV1Schema } from './goal-retained-v1.js';
+import { checkGoalBoard } from './goal-board-check.js';
+import { readCards, readGoalConversationThreadIds, readTaskLinks } from './goal-cards.js';
+import { verifyUpstreamInputInTx } from './goal-evidence.js';
+import { goalResults } from './goal-results.js';
+import { returnAllowance } from './goal-retained-v1.js';
 
 export interface GoalAddress {
   workspaceId: string;
@@ -34,25 +42,75 @@ export function visibleGoal(tx: StorageReadTx, address: GoalAddress, caller: Sto
   return row;
 }
 
-/** The Goal view joins the original records. It does not infer Task state from a citation or Turn. */
+/** The Goal view projects stored records and derived board status under caller audience checks. */
 export function projectGoal(
   tx: StorageReadTx,
   row: GoalRow | null,
-  caller: StorageCaller
+  caller: StorageCaller,
+  contentRoot: string | null = null,
+  inputAt?: { cardId: string; revision: number },
+  outputThreadId?: string
 ): GoalView {
-  if (!row) return { goal: null, cards: [], versions: [], tasks: [], requests: [] };
+  if (!row && inputAt) throw new StorageOperationRefusalError('not_found');
+  if (!row) return { goal: null, cards: [], tasks: [], requests: [] };
   const { goal } = row;
   const { workspaceId, threadId, goalId } = goal;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const cards = readCards(tx, goalId);
-  const versions = tx
-    .all<StoredGoalPart>(
-      'SELECT schema_version AS schemaVersion,payload_json AS payload,plan_version_id AS id FROM goal_plan_versions WHERE goal_id=?',
-      goalId
-    )
-    .map((r) => checkedPart(r, goalId, StoredGoalPlanVersionV1Schema.parse, (v) => v.planVersionId))
-    .sort((a, b) => a.sequence - b.sequence);
-  const tasks = readTaskLinks(tx, goalId).flatMap((link) => {
+  const output = outputThreadId ? readThreadRow(tx, owner, outputThreadId)?.thread : undefined;
+  if (outputThreadId && (!output || !mayReadThreadRecord(output, caller)))
+    throw new StorageOperationRefusalError('not_found');
+  const destination = output ? { output, isForEveryMember: false } : undefined;
+  const rawCards = readCards(tx, goalId);
+  const rawCardsById = new Map(rawCards.map((c) => [c.cardId, c]));
+  const canReadThread = (tid: string): boolean => {
+    const t = readThreadRow(tx, owner, tid)?.thread;
+    return !!t && mayUseThreadForDestination(t, caller, destination ?? {});
+  };
+  if (!canReadThread(threadId)) throw new StorageOperationRefusalError('not_found');
+  const links = readTaskLinks(tx, goalId);
+  const visible = links.filter((link) => canReadThread(link.threadId));
+  const results = goalResults(tx, goal, rawCards, links, visible, contentRoot);
+  const mayReadInput = (input: GoalUpstreamInput) => {
+    const verified = verifyUpstreamInputInTx(tx, workspaceId, input, caller, {
+      cardsById: rawCardsById,
+      ...(destination ? { destination } : {}),
+      contentRoot,
+    });
+    return verified.readable && verified.exists && verified.digestMatches;
+  };
+  const inputsAtRevision = (() => {
+    if (!inputAt) return undefined;
+    const card = rawCardsById.get(inputAt.cardId);
+    if (!card || inputAt.revision > card.revision)
+      throw new StorageOperationRefusalError('not_found');
+    // Select the closed interval first. An empty or hidden set never falls back to a different revision.
+    const snapshot = card.inputRevisions.find(
+      ({ throughRevision }) => inputAt.revision <= throughRevision
+    );
+    return { ...inputAt, upstreamInputs: (snapshot ?? card).upstreamInputs.filter(mayReadInput) };
+  })();
+  const cards = rawCards.map(({ inputRevisions: _history, ...card }) => {
+    // Withhold acceptedDelivery lineage if its producing Thread is not readable by this caller.
+    const result = results.acceptedResult(card.cardId);
+    const verdict = result && results.verdicts.get(result.itemId);
+    const acceptedDelivery =
+      result && verdict
+        ? {
+            itemId: result.itemId,
+            threadId: result.threadId,
+            turnId: result.attempt.turnId,
+            cardRevision: result.attempt.cardRevision,
+            requirementRevision: result.attempt.requirementRevision,
+            resultRefs: result.resultRefs,
+            acceptedBy: verdict.author,
+            acceptedAt: verdict.at,
+          }
+        : null;
+    // Point 25: an input never widens who may read it; withhold unreadable or missing inputs.
+    const upstreamInputs = card.upstreamInputs.filter(mayReadInput);
+    return { ...card, acceptedDelivery, upstreamInputs };
+  });
+  const tasks = visible.flatMap((link) => {
     const thread = readThreadRow(tx, owner, link.threadId)?.thread;
     if (!mayReadThreadRecord(thread ?? { id: link.threadId, owner }, caller)) return [];
     const turns = thread
@@ -61,19 +119,60 @@ export function projectGoal(
           turn.agentId ? [turn] : []
         )
       : [];
+    const latestAgentId = turns.at(-1)?.agentId ?? null;
     return [
       {
         ...link,
         missing: !thread,
+        agentId: latestAgentId,
         admittedAt: turns[0]?.startedAt ?? null,
-        turns: turns.map(({ id, status, completedAt }) => ({
-          turnId: id,
-          status,
-          completedAt: completedAt ?? null,
-        })),
+        turns: turns.map(({ id, status, completedAt }) => {
+          const attempt = results.attempts.get(id)?.attempt;
+          const delivery = results.delivery(id);
+          return {
+            turnId: id,
+            status,
+            completedAt: completedAt ?? null,
+            ...(attempt
+              ? {
+                  attempt: {
+                    ...attempt,
+                    dependencies: attempt.dependencies.filter((dep) => {
+                      const source = readItemDigest(tx, dep.deliveryItemId);
+                      return source && canReadThread(source.threadId);
+                    }),
+                  },
+                }
+              : {}),
+            ...(results.unreadable.has(id) ? { deliveryUnreadable: true as const } : {}),
+            ...(delivery
+              ? {
+                  delivery: {
+                    itemId: delivery.itemId,
+                    digest: delivery.digest,
+                    resultRefs: delivery.resultRefs,
+                  },
+                }
+              : {}),
+          };
+        }),
       },
     ];
   });
+  // An exact approval is not a filtered edit. Withhold the entire proposal, including its digest,
+  // if the reader cannot inspect every input it replaces and every input it would add.
+  const visibleIntent = (intent: Readonly<Record<string, unknown>> | null) => {
+    if (intent?.operation !== 'goal.change.propose') return intent ?? {};
+    const proposal = GoalBoardChangeProposalSchema.parse(intent);
+    for (const op of proposal.operations) {
+      if ((op.op !== 'card.create' && op.op !== 'card.edit') || op.upstreamInputs === undefined)
+        continue;
+      if (!op.upstreamInputs.every(mayReadInput)) return {};
+      if (op.op === 'card.edit' && !rawCardsById.get(op.cardId)?.upstreamInputs.every(mayReadInput))
+        return {};
+    }
+    return intent;
+  };
   const requests = tx
     .all<StoredGateRow>(
       `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests WHERE workspace_id=? AND thread_id=? AND json_extract(governed_intent_json,'$.goalId')=? ORDER BY created_at,request_id`,
@@ -84,7 +183,8 @@ export function projectGoal(
     .map(rowToGateRecord)
     .map((gate) => ({
       requestId: gate.requestId,
-      operation: gate.governedIntent?.operation,
+      turnId: gate.raisingTurnId,
+      operation: String(gate.governedIntent?.operation ?? ''),
       state: gate.state,
       resolution: gate.resolution,
       reason: gate.invalidatingEvent ?? gate.dispositionReason,
@@ -95,19 +195,25 @@ export function projectGoal(
         caller.kind === 'core' ||
         caller.isDeploymentAdministrator ||
         caller.userId === gate.responsibleUserId
-          ? gate.governedIntent
+          ? visibleIntent(gate.governedIntent)
           : {},
     }));
-  // A Turn that failed ends the requests that it raised, and then nothing is proposed any more.
-  const isProposed = requests.some(
-    ({ operation, state }) => operation === PLAN_APPROVAL && state === 'pending'
-  );
+  const board = checkGoalBoard(tx, row, Date.now(), caller, contentRoot, destination);
+  const conversationThreadIds = readGoalConversationThreadIds(tx, threadId).filter(canReadThread);
   return GoalViewSchema.parse({
-    goal: isProposed ? goal : { ...goal, proposedPlanVersionId: null },
+    goal: {
+      ...goal,
+      settings: {
+        ...goal.settings,
+        maxReturnsBeforeStop: returnAllowance(goal).maxReturnsBeforeStop,
+      },
+    },
     cards,
-    versions,
+    ...(inputsAtRevision ? { inputsAtRevision } : {}),
+    conversationThreadIds,
     tasks,
     requests,
+    board,
   });
 }
 

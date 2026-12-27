@@ -35,12 +35,14 @@ import { knowledgeWorkOperations } from '../knowledge/knowledge-work-operations.
 import { workerToolOperations } from '../runtime/worker-tool-operations.js';
 import { workerTranscriptOperations } from '../runtime/worker-transcript-evidence.js';
 import type { SealedStorageOperationBundle } from '../storage/core-write-operation-table.js';
+import { agentDeliveryOperations } from '../turns/agent-delivery-operations.js';
 import { turnSteerOperations } from '../turns/turn-steer-operations.js';
 import { workerEnvironmentHistoryStorageOperations } from '../worker-environments/worker-environment-storage-ops.js';
 
 /** Storage operation bundles that History registers in the storage worker. */
 export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   actionApprovalOperations,
+  agentDeliveryOperations,
   approvedCommandOperations,
   agentOperations,
   artifactReviewStorageOperations,

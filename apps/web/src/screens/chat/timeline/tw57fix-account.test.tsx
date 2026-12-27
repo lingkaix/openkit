@@ -2,6 +2,7 @@ import { GoalViewSchema } from '@openkit/protocol/retained';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';
+import { boardDefaults } from '../../../test/goal-fixtures';
 import { useAccountMutation } from '../../account/session';
 import { useGoalView } from '../../goal/data';
 import {
@@ -95,9 +96,8 @@ function response(source: Source, text: string) {
         responsibleActorContext: { kind: 'local', userId: USER },
         intent: text,
         intentRevision: 0,
+        ...boardDefaults,
         intentHistory: [],
-        activePlanVersionId: null,
-        proposedPlanVersionId: null,
         disposition: null,
         changeRevision: 0,
         consideredRevision: 0,
@@ -105,7 +105,6 @@ function response(source: Source, text: string) {
         updatedAt: '2026-11-08T12:00:00.000Z',
       },
       cards: [],
-      versions: [],
       tasks: [],
       requests: [],
     });
