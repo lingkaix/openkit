@@ -791,20 +791,23 @@ export function createActionCalls(
       throw withoutResult(asked);
     }
     const lineage = context.kind === 'worker' ? context.lineage : null;
+    const evidence = {
+      operation,
+      effect: first.resolved.description.effect,
+      key,
+      version: input.version,
+      bindingRevision: input.bindingRevision,
+      approvalId: approvalId ?? null,
+      representedPerson:
+        context.actorRef.kind === 'user' ? context.actorRef.id : context.actorRef.responsibleUserId,
+    };
+    // Only declaration field names belong in Audit. The values stay in authorized detail.
+    const targetKeys = 'pin' in first.resolved ? first.resolved.pin.action.targets : [];
+    const summary = canonicalJsonText({ ...evidence, targetKeys });
     const audited = {
       ...current,
       actionAudit: {
-        summary: canonicalJsonText({
-          operation,
-          key,
-          version: input.version,
-          bindingRevision: input.bindingRevision,
-          approvalId: approvalId ?? null,
-          representedPerson:
-            context.actorRef.kind === 'user'
-              ? context.actorRef.id
-              : context.actorRef.responsibleUserId,
-        }),
+        summary: Buffer.byteLength(summary) <= 2048 ? summary : canonicalJsonText(evidence),
         threadId: approved?.threadId ?? lineage?.threadId ?? null,
         turnId: approved?.raisingTurnId ?? lineage?.turnId ?? null,
         ...(identified && operation === 'action.read' ? { commandRequestId: input.requestId } : {}),

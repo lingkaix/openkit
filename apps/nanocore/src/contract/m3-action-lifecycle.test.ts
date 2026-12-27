@@ -10,9 +10,10 @@ import type {
 } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { findActionReceiptOffMain } from '../capability/gateway-storage.js';
 import { checkConnectorProposal, compileGeneralConnector } from '../catalog/connector-compiler.js';
+import { readSupplyPolicy } from '../catalog/connector-review.js';
 import {
   connectorCatalog,
   loadResourceCatalog,
@@ -25,7 +26,7 @@ import {
   selectConnectorOffMain,
   stageConnectorOffMain,
 } from '../catalog/supply-storage.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
 import { createActionCalls } from '../generative-kernel/action-calls.js';
 import {
   type ExternalActionRuntime,
@@ -46,6 +47,7 @@ import type { OperationAdmissionOwner } from '../operation-admission.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
+import { registerLoadedServerPolicy } from '../policy/admitted-document.js';
 import { OPENKIT_GENERATIVE_MCP_ID } from '../runtime/built-in-tool-servers.js';
 import { workerEntry } from '../runtime/worker-operation-entry.js';
 import { readWorkerConnectorSupply } from '../runtime/worker-supply.js';
@@ -417,6 +419,8 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
   it('enforces Worker audience on zero-secret tools, mid-pagination revocation, unknown write after reopening storage, recovery without resend on identical or changed input, disclosure recheck, 412 precondition, and 302 redirect refusal', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
+    const { compiledServerPolicy } = loadRuntimeConfig(dataRoot);
+    onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const decl = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const digest = compileGeneralConnector(decl).digest;
 
@@ -478,6 +482,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       grants: {},
     };
     const selectedPeopleOnly = await selectConnectorOffMain(dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender: adminSender,
       authorized: true,
@@ -578,6 +583,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       audiences: { people: true, workers: true },
     };
     await selectConnectorOffMain(dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender: adminSender,
       authorized: true,
@@ -826,6 +832,8 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
   it('cancels before send with zero external calls and invalidates pending consent on A -> B -> A version switch with zero stale sends', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
+    const { compiledServerPolicy } = loadRuntimeConfig(dataRoot);
+    onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const declA = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const declB = makeDeclaration({ authKind: 'none', versionHeader: '2026-02' });
     const digestA = compileGeneralConnector(declA).digest;
@@ -854,6 +862,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       },
     });
     const selA1 = await selectConnectorOffMain(dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender: adminSender,
       authorized: true,
@@ -974,6 +983,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       },
     });
     const selB = await selectConnectorOffMain(dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender: adminSender,
       authorized: true,
@@ -987,6 +997,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       },
     });
     await selectConnectorOffMain(dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender: adminSender,
       authorized: true,
@@ -1010,6 +1021,8 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
   it('produces real Worker connector pins through readWorkerConnectorSupply -> AEP -> workerEntry and denies unpinned or stale pins', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
+    const { compiledServerPolicy } = loadRuntimeConfig(dataRoot);
+    onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const decl = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const digest = compileGeneralConnector(decl).digest;
     const adminSender = { actor: { kind: 'user' as const, id: team.administrator.userId } };
@@ -1027,6 +1040,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       },
     });
     const selWorker = await selectConnectorOffMain(dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender: adminSender,
       authorized: true,
@@ -1060,6 +1074,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       },
     });
     const selPeople = await selectConnectorOffMain(dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender: adminSender,
       authorized: true,
@@ -1218,6 +1233,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
     // Negative 2: Catalog advances bindingRevision (1 -> 2) while Turn's frozen pin stays at 1 -> stale denied!
     await selectConnectorOffMain(dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender: adminSender,
       authorized: true,

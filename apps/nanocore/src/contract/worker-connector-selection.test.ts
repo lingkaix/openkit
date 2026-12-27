@@ -4,7 +4,10 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { GeneralConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { readSupplyPolicy } from '../catalog/connector-review.js';
 import { selectConnectorOffMain, stageConnectorOffMain } from '../catalog/supply-storage.js';
+import { loadRuntimeConfig } from '../config/runtime-config.js';
+import { registerLoadedServerPolicy } from '../policy/admitted-document.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { arrangePolicy } from '../test-support/conversation-policy.js';
@@ -54,6 +57,8 @@ beforeAll(async () => {
   seed.needHost();
   const { workspaceId, dataRoot, administrator, owner } = seed.team;
   const sender = { actor: { kind: 'user' as const, id: administrator.userId } };
+  const { compiledServerPolicy } = loadRuntimeConfig(dataRoot);
+  const unregisterPolicy = registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy);
   let revision = 0;
   try {
     for (const entryId of ['orders', 'neighbour']) {
@@ -70,6 +75,7 @@ beforeAll(async () => {
       });
       version = staged.value.versionDigest;
       const selected = await selectConnectorOffMain(dataRoot, {
+        reviewPolicy: readSupplyPolicy,
         caller: CORE_CALLER,
         sender,
         authorized: true,
@@ -94,6 +100,7 @@ beforeAll(async () => {
       revision = selected.value.revision;
     }
   } finally {
+    unregisterPolicy();
     await shutdownCoreStorageClient(dataRoot);
   }
   const anchor = {

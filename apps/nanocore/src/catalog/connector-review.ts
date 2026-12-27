@@ -29,6 +29,7 @@ import {
 } from './connector-compiler.js';
 import {
   evaluateSupplyRestrictionHold,
+  type ReviewSupplyPolicy,
   type SupplyPolicyRestrictionFact,
 } from './restriction-hold.js';
 import { readServerCatalogOffMain } from './supply-storage.js';
@@ -54,6 +55,11 @@ export function canReviewServerSupply(dataRoot: string, context: AdmittedOperati
     return false;
   requireAdministratorOperation({ dataRoot }, context.actor, 'api.call', undefined, 'mcp');
   return true;
+}
+
+/** Main owns admitted Policy. Only its bounded facts cross into the storage worker. */
+export function readSupplyPolicy(dataRoot: string): ReturnType<ReviewSupplyPolicy> {
+  return withAdmittedPolicySnapshot(dataRoot, () => currentPolicy(dataRoot));
 }
 
 function currentPolicy(dataRoot: string) {
@@ -157,7 +163,7 @@ export async function reviewConnectorProposal(
         proposed
       )
     : [];
-  const policy = await withAdmittedPolicySnapshot(dataRoot, () => currentPolicy(dataRoot));
+  const policy = await readSupplyPolicy(dataRoot);
   const { current, entry, versions, hold } = reviewSwitch(
     catalog,
     entryId,
@@ -235,7 +241,7 @@ export async function requireConnectorReview(
     confirmedTargetKinds: ['connector'],
   });
   if (catalog.revision !== input.expectedRevision) throw conflict();
-  const policy = await withAdmittedPolicySnapshot(dataRoot, () => currentPolicy(dataRoot));
+  const policy = await readSupplyPolicy(dataRoot);
   if (input.expectedPolicyWrites !== policy.writes) throw conflict();
   if ('declaration' in input) {
     if (!input.proposedEndpoint || !isGeneralConnectorDeclaration(input.declaration))

@@ -76,6 +76,7 @@ import {
 import {
   type ActionClassEntry,
   evaluateSupplyRestrictionHold,
+  mcpRestrictionHold,
   type SupplyPolicyRestrictionFact,
 } from './restriction-hold.js';
 
@@ -1958,8 +1959,32 @@ export function inspectMcpVersionSelect(input: {
   return current;
 }
 
+export function requireMcpRestrictions(
+  dataRoot: string,
+  owner: ResourceCatalogOwner,
+  entryId: string,
+  previous: McpBindingRecord | undefined,
+  next: McpBindingRecord | undefined,
+  restrictions: readonly SupplyPolicyRestrictionFact[]
+) {
+  if (!next?.enabled) return;
+  const visible = new Map<string, boolean>();
+  const applicable = restrictions.filter((rule) => {
+    if (owner.kind === 'workspace') return rule.workspaceId === owner.workspaceId;
+    if (!visible.has(rule.workspaceId))
+      visible.set(
+        rule.workspaceId,
+        !hiddenServerMcpIds(loadWorkspaceResourceCatalog(dataRoot, rule.workspaceId)).has(entryId)
+      );
+    return visible.get(rule.workspaceId);
+  });
+  if (mcpRestrictionHold(owner, entryId, previous, next, applicable).held)
+    throw new CatalogForbiddenError('MCP selection would lift an Action restriction.');
+}
+
 /** Selects one existing MCP configuration version as current. */
 export function selectMcpVersion(input: {
+  readonly policyRestrictions?: readonly SupplyPolicyRestrictionFact[];
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
@@ -1980,15 +2005,30 @@ export function selectMcpVersion(input: {
     previousVersion?.declaration.kind === 'http' &&
     nextVersion?.declaration.kind === 'http' &&
     previousVersion.declaration.endpoint !== nextVersion.declaration.endpoint;
-  const bindings = endpointChanged
-    ? current.mcp.bindings.map((binding) => {
-        if (binding.entryId !== input.entryId || binding.personActions === undefined) {
-          return binding;
-        }
-        const { personActions: _cleared, ...rest } = binding;
-        return { ...rest, revision: binding.revision + 1 };
-      })
-    : current.mcp.bindings;
+  // A return to the same digest must not revive approval for an earlier selection.
+  const bindings = current.mcp.bindings.map((binding) => {
+    if (
+      binding.entryId !== input.entryId ||
+      !binding.personActions ||
+      entry?.currentVersionDigest === input.digest
+    )
+      return binding;
+    const selected = { ...binding, revision: binding.revision + 1 };
+    if (endpointChanged) delete selected.personActions;
+    return selected;
+  });
+  if (input.policyRestrictions) {
+    const previous = current.mcp.bindings.find((binding) => binding.entryId === input.entryId);
+    const next = bindings.find((binding) => binding.entryId === input.entryId);
+    requireMcpRestrictions(
+      input.dataRoot,
+      input.owner,
+      input.entryId,
+      previous,
+      next,
+      input.policyRestrictions
+    );
+  }
   return publishResourceCatalog({
     catalog: {
       ...current,
@@ -2388,6 +2428,19 @@ export function composeWorkspaceMcpCatalog(input: {
   );
 }
 
+/** Local identity hides the shared binding even after removal. Disabling is a separate veto. */
+export function hiddenServerMcpIds(
+  local: ResourceCatalogDocument,
+  admitted?: WorkspaceMcpServerCatalog
+): ReadonlySet<string> {
+  return new Set([
+    ...local.mcp.entries.map((entry) => entry.id),
+    ...local.mcp.disabledServerIds,
+    ...(admitted?.servers.filter((entry) => entry.scope !== 'server').map((entry) => entry.id) ??
+      []),
+  ]);
+}
+
 /**
  * The tool servers that a Workspace can use: its own, and those of the Server that no entry of the
  * Workspace hides or turns off.
@@ -2399,12 +2452,7 @@ export function joinMcpServers(
   server: ResourceCatalogDocument,
   admitted?: WorkspaceMcpServerCatalog
 ): WorkspaceMcpServerCatalog {
-  const shadowed = new Set([
-    ...local.mcp.entries.map((entry) => entry.id),
-    ...local.mcp.disabledServerIds,
-    ...(admitted?.servers.filter((entry) => entry.scope !== 'server').map((entry) => entry.id) ??
-      []),
-  ]);
+  const shadowed = hiddenServerMcpIds(local, admitted);
   return {
     schemaVersion: 1,
     servers: [

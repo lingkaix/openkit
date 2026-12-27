@@ -17,6 +17,8 @@ One file, `catalog.json`, holds the catalog of one scope; the server and each Wo
 
 The admission summary includes the command input digest. At completion, the publication evidence holds that digest and the Audit summary describes the result.
 
+For connector selection, MCP version and binding changes, and shared MCP access, Main reads admitted Policy after admission. Supply checks the Policy write count and the catalog revision before publication. A local MCP entry keeps hiding the shared server after removal.
+
 After a change of an MCP entry Core loads it for the running server. The answer says separately whether the entry is saved and whether it is active.
 
 ## Skills

@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { evaluateSupplyRestrictionHold } from './restriction-hold.js';
+import { evaluateSupplyRestrictionHold, mcpRestrictionHold } from './restriction-hold.js';
 
 const source = {
   sourceKind: 'connector',
@@ -42,4 +42,59 @@ it('reports a new neighbour without holding it when the restricted member stays 
   expect(result.affectedRestrictions).toMatchObject([
     { actionId: 'submit', holdsSelection: false, detail: expect.stringContaining('lookup') },
   ]);
+});
+
+const binding = {
+  enabled: true,
+  entryId: 'notes',
+  allowedTools: ['lookup'],
+  credentialBindings: [],
+  packageDataKey: 'notes',
+  revision: 1,
+  pinnedSchemaSnapshotId: null,
+  schemaPolicy: 'tracking' as const,
+  timeoutMs: 1000,
+};
+const personRead = {
+  ...binding,
+  personActions: {
+    credentialBindings: [],
+    tools: [
+      {
+        name: 'lookup',
+        effect: 'read' as const,
+        definition: { name: 'lookup', inputSchema: { type: 'object' } },
+      },
+    ],
+  },
+};
+
+it('an existing Worker tool does not establish previous person supply under a different catalog', () => {
+  const rule = {
+    ...restriction,
+    resourceKind: 'action' as const,
+    sourceKind: 'mcp' as const,
+    sourceId: 'notes',
+    sourceScope: { kind: 'workspace' as const, workspaceId: 'w' },
+    memberName: 'lookup',
+  };
+  expect(mcpRestrictionHold({ kind: 'server' }, 'notes', binding, personRead, [rule]).held).toBe(
+    true
+  );
+});
+
+it('a disabled MCP binding cannot prove the last class after a gap', () => {
+  const rule = {
+    ...restriction,
+    resourceKind: 'workspace' as const,
+    workspaceOperation: 'action.execute' as const,
+  };
+  expect(
+    mcpRestrictionHold({ kind: 'server' }, 'notes', { ...binding, enabled: false }, personRead, [
+      rule,
+    ]).held
+  ).toBe(true);
+  expect(mcpRestrictionHold({ kind: 'server' }, 'notes', personRead, personRead, [rule]).held).toBe(
+    false
+  );
 });

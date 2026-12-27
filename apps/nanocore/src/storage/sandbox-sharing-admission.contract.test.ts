@@ -32,6 +32,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import { type ResolvedAgentSetup, resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
+import { readSupplyPolicy } from '../catalog/connector-review.js';
 import {
   createMcpOffMain,
   createServerMcpOffMain,
@@ -1437,6 +1438,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       },
     });
     await updateMcpBindingOffMain(f.fixture.dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: adminCaller,
       sender,
       command: {
@@ -1533,6 +1535,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       },
     });
     await updateServerMcpBindingOffMain(f.fixture.dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: adminCaller,
       sender,
       command: {

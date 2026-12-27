@@ -14,7 +14,11 @@ import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
-import { connectorGrants, requireConnectorReview } from '../catalog/connector-review.js';
+import {
+  connectorGrants,
+  readSupplyPolicy,
+  requireConnectorReview,
+} from '../catalog/connector-review.js';
 import {
   CatalogConflictError,
   CatalogForbiddenError,
@@ -505,6 +509,7 @@ export function createServerMcpOperationImplementations(
         }
         const authorized = await evaluateConnectorSelectionAuthorization(dataRoot, input, context);
         return selectConnectorOffMain(dataRoot, {
+          reviewPolicy: readSupplyPolicy,
           caller: context.caller,
           sender,
           command: input,
@@ -602,6 +607,7 @@ export function createServerMcpOperationImplementations(
         },
         (onAfterAdmit) =>
           selectServerMcpVersionOffMain(root(), {
+            reviewPolicy: readSupplyPolicy,
             caller: context.caller,
             sender: commandSender(context),
             command: input,
@@ -705,6 +711,7 @@ export function createServerMcpOperationImplementations(
             }
           }
           return updateServerMcpBindingOffMain(dataRoot, {
+            reviewPolicy: readSupplyPolicy,
             caller: context.caller,
             sender,
             command: input,
@@ -759,6 +766,7 @@ export function createServerMcpOperationImplementations(
         },
         (onAfterAdmit) =>
           setSharedMcpDisabledOffMain(root(), {
+            reviewPolicy: readSupplyPolicy,
             caller: context.caller,
             sender: commandSender(context),
             command: input,

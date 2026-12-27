@@ -49,7 +49,7 @@ import {
   readServerCatalogOffMain,
   readWorkspaceCatalogOffMain,
 } from '../catalog/connector-review.js';
-import { mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
+import { hiddenServerMcpIds, mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import type { ActionAuthorityTarget } from '../policy/policy-port.js';
@@ -341,12 +341,7 @@ export async function previewExternalAction(
   const local = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, CORE_CALLER, undefined, {
     confirmedTargetKinds: ['mcp', 'shared-mcp-disable'],
   });
-  if (
-    scope.kind === 'server' &&
-    (local.mcp.disabledServerIds.includes(serverId) ||
-      local.mcp.entries.some((e) => e.id === serverId && e.availability === 'available'))
-  )
-    return null;
+  if (scope.kind === 'server' && hiddenServerMcpIds(local).has(serverId)) return null;
   const catalog =
     scope.kind === 'workspace'
       ? local
@@ -679,12 +674,7 @@ export async function listExternalActionSummaries(
 
   // Remote MCP tools via `action.*` remain strictly person-only (Workers use their own MCP binding).
   if (isPerson) {
-    const shadowedOrDisabledServerIds = new Set<string>([
-      ...workspaceCatalog.mcp.disabledServerIds,
-      ...workspaceCatalog.mcp.entries
-        .filter((entry) => entry.availability === 'available')
-        .map((entry) => entry.id),
-    ]);
+    const shadowedOrDisabledServerIds = hiddenServerMcpIds(workspaceCatalog);
 
     const mcpActions: ResolvedMcpPersonAction[] = [
       ...(await collectMcpActionsFromCatalog(runtime, workspaceCatalog, workspaceScope, new Set())),
@@ -753,16 +743,8 @@ export async function findPinnedMcpAction(
     context,
     ['mcp']
   );
-  if (key.scope.kind === 'server') {
-    if (workspaceCatalog.mcp.disabledServerIds.includes(key.serverId)) return null;
-    if (
-      workspaceCatalog.mcp.entries.some(
-        (entry) => entry.id === key.serverId && entry.availability === 'available'
-      )
-    ) {
-      return null;
-    }
-  }
+  if (key.scope.kind === 'server' && hiddenServerMcpIds(workspaceCatalog).has(key.serverId))
+    return null;
   const catalog = key.scope.kind === 'workspace' ? workspaceCatalog : serverCatalog;
   const candidates = await collectMcpActionsFromCatalog(runtime, catalog, key.scope, new Set());
   const matched = candidates.find(
