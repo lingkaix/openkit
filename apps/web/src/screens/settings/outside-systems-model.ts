@@ -181,6 +181,7 @@ export interface ActivationRunState {
   readonly observedPolicyWrites: number | null;
   readonly stagedVersionDigest: string | null;
   readonly secretReferenceId: string | null;
+  readonly secretVersion: number | null;
   readonly peopleGrantId: string | null;
   readonly staleReason: string | null;
   readonly inspection: {
@@ -682,6 +683,7 @@ export function createInitialActivationState(
   preview: ProjectedConnectorPreview,
   options: {
     readonly existingSecretReferenceId?: string | null | undefined;
+    readonly existingSecretVersion?: number | null | undefined;
     readonly inspect?: ConnectorInspectOutput | null | undefined;
     readonly fallbackCatalogRevision?: number | null | undefined;
     readonly connectionCheckedByCore?: boolean | undefined;
@@ -690,7 +692,7 @@ export function createInitialActivationState(
   const needsSecret = preview.authentication.kind !== 'none';
   const inspect = options.inspect ?? null;
   const connectionCheckedByCore = options.connectionCheckedByCore === true;
-  const selectedRef = options.existingSecretReferenceId || null;
+  const selectedRef = needsSecret ? options.existingSecretReferenceId || null : null;
 
   // Never let a later unrelated inspection revision silently replace the checked catalog revision.
   const reviewedCatalogRevision =
@@ -800,6 +802,9 @@ export function createInitialActivationState(
     observedPolicyWrites: preview.policyWrites,
     stagedVersionDigest: alreadyStaged ? preview.declarationDigest : null,
     secretReferenceId: selectedRef ?? existingGrant?.referenceId ?? null,
+    secretVersion: selectedRef
+      ? (options.existingSecretVersion ?? null)
+      : (existingGrant?.secretVersion ?? null),
     peopleGrantId: existingGrant?.grantId ?? null,
     staleReason: inspectRevisionMismatch
       ? 'Another Server catalog change finished while you were reviewing. Run Check proposal again before continuing.'
@@ -811,6 +816,25 @@ export function createInitialActivationState(
       select: selectStep,
     },
   };
+}
+
+/** A proved refusal of this delivery does not settle any earlier delivery. */
+export function refusedSecretVersion(error: unknown): number | null {
+  if (
+    !(error instanceof ApiCallError) ||
+    error.status !== 409 ||
+    error.code !== 'vault_version_conflict'
+  )
+    return null;
+  const details = asRecord(error.details);
+  const current = details?.currentVersion;
+  return typeof current === 'number' &&
+    Number.isSafeInteger(current) &&
+    current > 0 &&
+    Array.isArray(details?.endedConnectorGrantIds) &&
+    details.endedConnectorGrantIds.length === 0
+    ? current
+    : null;
 }
 
 /** Classifies a failed mutation so lost replies stay `unknown` and never look completed or safe to blindly repeat. */
@@ -1011,6 +1035,13 @@ export function activationBlocker(input: {
     if (!input.connectionValues[fieldName]?.trim()) {
       return `Enter a value for connection field "${fieldName}".`;
     }
+  }
+  if (
+    input.activation.steps.grant.status === 'pending' &&
+    input.activation.secretReferenceId &&
+    !input.activation.secretVersion
+  ) {
+    return 'Choose the current version of the Server Vault secret before giving permission.';
   }
   if (
     input.preview.authentication.kind !== 'none' &&

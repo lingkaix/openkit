@@ -41,6 +41,7 @@ import {
   parseProposalText,
   projectConnectorPreview,
   reconcileActivationFromLiveState,
+  refusedSecretVersion,
   type ServerInspectStatus,
   STEP_ORDER,
   safeOperationMessage,
@@ -177,7 +178,6 @@ export function OutsideSystemsScreen() {
   const [accountId, setAccountId] = useState('');
   const [connectionId, setConnectionId] = useState('');
   const [connectionValues, setConnectionValues] = useState<Readonly<Record<string, string>>>({});
-  const [selectedSecretRefId, setSelectedSecretRefId] = useState('');
   // Secret text lives ONLY in the uncontrolled input ref, never in React state or query cache.
   const secretInputRef = useRef<HTMLInputElement | null>(null);
   const [hasSecretInput, setHasSecretInput] = useState(false);
@@ -196,6 +196,7 @@ export function OutsideSystemsScreen() {
 
   // Step-by-step activation state.
   const [activation, setActivation] = useState<ActivationRunState | null>(null);
+  const selectedSecretRefId = activation?.secretReferenceId ?? '';
   const [activationError, setActivationError] = useState<string | null>(null);
   const [verifyingState, setVerifyingState] = useState(false);
 
@@ -378,7 +379,6 @@ export function OutsideSystemsScreen() {
         setConnectionValues({});
         setSelectedWorkspaceIds([]);
         clearSecretField();
-        setSelectedSecretRefId('');
         setPreview(null);
         setActivation(null);
         setCheckedDeclaration(null);
@@ -445,7 +445,8 @@ export function OutsideSystemsScreen() {
 
   function handleSelectExistingSecret(referenceId: string) {
     if (unknownStepActive) return;
-    setSelectedSecretRefId(referenceId);
+    const selected = serverSecrets.data?.find((item) => item.referenceId === referenceId);
+    if (referenceId && !selected) return;
     if (referenceId) clearSecretField();
     setActivation((prev) => {
       if (!prev || prev.steps.select.status === 'saved') return prev;
@@ -454,6 +455,7 @@ export function OutsideSystemsScreen() {
       return {
         ...prev,
         secretReferenceId: referenceId || null,
+        secretVersion: selected?.currentVersion ?? null,
         inspection: null,
         peopleGrantId: null,
         steps: {
@@ -647,10 +649,7 @@ export function OutsideSystemsScreen() {
         catalogRevision: serverRevision,
         currentSelection: currentSelectionFromInspect(inspect),
       });
-      if (switchedTarget || projected.authentication.kind === 'none') {
-        clearSecretField();
-        setSelectedSecretRefId('');
-      }
+      if (switchedTarget || projected.authentication.kind === 'none') clearSecretField();
       if (switchedTarget) setConnectionValues({});
       resetReadVerification();
       setCheckedDeclaration(parsed.declaration);
@@ -675,6 +674,9 @@ export function OutsideSystemsScreen() {
       setActivation(
         createInitialActivationState(projected, {
           existingSecretReferenceId: switchedTarget ? null : selectedSecretRefId || null,
+          existingSecretVersion: serverSecrets.data?.find(
+            (item) => item.referenceId === selectedSecretRefId
+          )?.currentVersion,
           inspect,
           fallbackCatalogRevision: serverRevision,
           connectionCheckedByCore: Boolean(checkConnection),
@@ -915,52 +917,43 @@ export function OutsideSystemsScreen() {
       !replay &&
       current.steps.secret.status === 'pending'
     ) {
-      if (selectedSecretRefId) {
+      const rawSecret = secretInputRef.current?.value ?? '';
+      clearSecretField();
+      if (!rawSecret) {
+        updateStep('secret', {
+          status: 'pending',
+          detail: 'Enter the secret value again to store it in the Server Vault.',
+        });
+        setActivationError('Enter the secret value to store it in the Server Vault.');
+        return;
+      }
+      const secretRequestId = current.steps.secret.requestId ?? createRequestId();
+      updateStep('secret', {
+        status: 'running',
+        requestId: secretRequestId,
+        detail: 'Storing secret in the Server Vault…',
+      });
+      try {
+        const origin = new URL(preview.endpoint).origin;
+        const created = await client.operations['vault.server-mcp-secret-create']({
+          requestId: secretRequestId,
+          material: rawSecret,
+          destinations: [origin],
+        });
+        if (!writingRef.current) return;
         updateStep(
           'secret',
-          { status: 'saved', detail: 'Using selected Server Vault secret.' },
-          { secretReferenceId: selectedSecretRefId }
-        );
-      } else {
-        const rawSecret = secretInputRef.current?.value ?? '';
-        clearSecretField();
-        if (!rawSecret) {
-          updateStep('secret', {
-            status: 'pending',
-            detail: 'Enter the secret value again to store it in the Server Vault.',
-          });
-          setActivationError('Enter the secret value to store it in the Server Vault.');
-          return;
-        }
-        const secretRequestId = current.steps.secret.requestId ?? createRequestId();
-        updateStep('secret', {
-          status: 'running',
-          requestId: secretRequestId,
-          detail: 'Storing secret in the Server Vault…',
-        });
-        try {
-          const origin = new URL(preview.endpoint).origin;
-          const created = await client.operations['vault.server-mcp-secret-create']({
+          {
+            status: 'saved',
             requestId: secretRequestId,
-            material: rawSecret,
-            destinations: [origin],
-          });
-          if (!writingRef.current) return;
-          setSelectedSecretRefId(created.referenceId);
-          updateStep(
-            'secret',
-            {
-              status: 'saved',
-              requestId: secretRequestId,
-              detail: 'Secret stored in Server Vault.',
-            },
-            { secretReferenceId: created.referenceId }
-          );
-          void serverSecrets.refetch();
-        } catch (error) {
-          handleStepFailure('secret', error, 'Could not store the secret in the Server Vault.');
-          return;
-        }
+            detail: 'Secret stored in Server Vault.',
+          },
+          { secretReferenceId: created.referenceId, secretVersion: created.currentVersion }
+        );
+        void serverSecrets.refetch();
+      } catch (error) {
+        handleStepFailure('secret', error, 'Could not store the secret in the Server Vault.');
+        return;
       }
     }
 
@@ -969,8 +962,8 @@ export function OutsideSystemsScreen() {
       preview.authentication.kind === 'header' &&
       (replay ? unknownStep === 'grant' : current.steps.grant.status === 'pending')
     ) {
-      const referenceId = current.secretReferenceId || selectedSecretRefId;
-      if (!referenceId) {
+      const { secretReferenceId: referenceId, secretVersion: expectedVersion } = current;
+      if (!referenceId || !expectedVersion) {
         updateStep('grant', {
           status: 'failed',
           detail: 'Store or select a Server Vault secret before creating a grant.',
@@ -986,24 +979,26 @@ export function OutsideSystemsScreen() {
       });
       try {
         const versionDigest = current.stagedVersionDigest ?? preview.declarationDigest;
+        const connectorTarget = {
+          entryId: preview.entryId,
+          versionDigest,
+          expectedVersion,
+          slot: 'secret' as const,
+          audience: 'people' as const,
+          authentication: preview.authentication,
+          connection: {
+            kind: 'http-openapi' as const,
+            connectionId: connectionId.trim(),
+            endpoint: preview.endpoint,
+            accountId: accountId.trim(),
+            connectionValues: filteredConnValues,
+            workspaceIds: [...selectedWorkspaceIds],
+          },
+        };
         const createdGrant = await client.operations['vault.server-mcp-grant-create']({
           requestId: grantRequestId,
           referenceId,
-          connectorTarget: {
-            entryId: preview.entryId,
-            versionDigest,
-            slot: 'secret',
-            audience: 'people',
-            authentication: preview.authentication,
-            connection: {
-              kind: 'http-openapi',
-              connectionId: connectionId.trim(),
-              endpoint: preview.endpoint,
-              accountId: accountId.trim(),
-              connectionValues: filteredConnValues,
-              workspaceIds: [...selectedWorkspaceIds],
-            },
-          },
+          connectorTarget,
         });
         if (!writingRef.current) return;
         updateStep(
@@ -1017,6 +1012,13 @@ export function OutsideSystemsScreen() {
         );
         if (replay) return handleCheckCurrentState(current);
       } catch (error) {
+        const version = refusedSecretVersion(error);
+        if (!replay && version !== null) {
+          const message = `Someone else replaced this secret. The Server reported version ${version}. No permission was created by this request. Check the proposal again and review the secret.`;
+          updateStep('grant', { status: 'failed', detail: message }, { staleReason: message });
+          await serverSecrets.refetch();
+          return;
+        }
         handleStepFailure(
           'grant',
           error,
@@ -1913,7 +1915,8 @@ export function OutsideSystemsScreen() {
 
               {activation.secretReferenceId ? (
                 <p className="break-all text-xs text-fg-muted">
-                  Server Vault secret: {activation.secretReferenceId}
+                  Server Vault secret: {activation.secretReferenceId} · Reviewed version:{' '}
+                  {activation.secretVersion ?? 'Not known'}
                 </p>
               ) : null}
               {activation.inspection ? (
