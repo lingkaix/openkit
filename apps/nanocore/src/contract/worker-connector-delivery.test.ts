@@ -447,7 +447,11 @@ it('A-POL-104: a changed binding neither executes waiting consent nor unlocks a 
   const { ask, decide, select, target, invoke, finish, asks } = await launch();
   const write = await ask('submit', 'old-binding');
   await select('other');
-  ok(await decide(write, 'granted'));
+  const refused = await decide(write, 'granted');
+  expect(refused.status).toBe(409);
+  expect(refused.body.code).toBe('approval_preview_unavailable');
+  expect(await asks()).toEqual([write]);
+  expect(calls).toHaveLength(from);
   for (const bindingRevision of [1, 2]) {
     const input = { ...target('submit'), bindingRevision };
     expect((await invoke('action_describe', input, `describe-${bindingRevision}`)).isError).toBe(
