@@ -186,6 +186,7 @@ const GatewayResponsesRequestSchema = z
   .passthrough();
 const WORKER_INFERENCE_BODY_LIMIT_BYTES = 16 * 1024 * 1024;
 const WORKER_INFERENCE_HEARTBEAT_INTERVAL_MS = 1000;
+const SOURCE_CANCEL_TIMEOUT_MS = 3_000;
 const WORKER_INFERENCE_HEARTBEAT_SSE = ': openkit-worker-inference-heartbeat\n\n';
 
 /** Public LLM gateway lineage accepted from `metadata.openkit`. */
@@ -2380,21 +2381,37 @@ export function registerWorkerInferenceRoutes({
         }
         throw error;
       };
+      const pendingSources = new Set<Promise<void>>();
       const rawObservers: Array<{
-        pending: number;
         started: number;
         events: number;
         locallyRefused: boolean;
       }> = [];
       durableCall.beforeFinished = async (status) => {
+        // A rejected chunk ends the outward stream before the native source acknowledges cancellation.
+        // Stop this call first. Only real source settlement can prove coverage, never the timeout.
+        if (status === 'failed' && providerCheck === 'provider_profile' && pendingSources.size) {
+          rawController.abort();
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              Promise.all(pendingSources),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, SOURCE_CANCEL_TIMEOUT_MS);
+              }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+        }
         const complete =
+          pendingSources.size === 0 &&
           (status !== 'succeeded' || rawObservers.length > 0) &&
           rawObservers.every(
             (observer) =>
-              observer.pending === 0 &&
-              (observer.locallyRefused ||
-                (observer.started > 0 && observer.events > 0) ||
-                (status !== 'succeeded' && !activeExecution?.outputBegan && observer.events === 0))
+              observer.locallyRefused ||
+              (observer.started > 0 && observer.events > 0) ||
+              (status !== 'succeeded' && !activeExecution?.outputBegan && observer.events === 0)
           );
         let persisted = false;
         try {
@@ -2689,7 +2706,7 @@ export function registerWorkerInferenceRoutes({
               });
               let responseTurnState: string | undefined;
               const requestTurnState = c.req.header('x-codex-turn-state');
-              const rawObserver = { pending: 0, started: 0, events: 0, locallyRefused: false };
+              const rawObserver = { started: 0, events: 0, locallyRefused: false };
               rawObservers.push(rawObserver);
               const assertProviderAuthority = async () => {
                 try {
@@ -2763,13 +2780,11 @@ export function registerWorkerInferenceRoutes({
                   rawOutput: {
                     sourceStarted: () => {
                       rawObserver.started += 1;
-                      rawObserver.pending += 1;
-                      let settled = false;
+                      const source = Promise.withResolvers<void>();
+                      pendingSources.add(source.promise);
                       return () => {
-                        if (!settled) {
-                          settled = true;
-                          rawObserver.pending -= 1;
-                        }
+                        pendingSources.delete(source.promise);
+                        source.resolve();
                       };
                     },
                     sourceEvent: () => {
