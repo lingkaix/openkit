@@ -106,9 +106,9 @@ function writeSpeechGateway(dataRoot: string, chatModel: string): void {
         },
       ],
       transcription: {
-        id: 'voice',
-        providerProfileId: 'speech',
-        providerModel: 'handwritten/whisper-1',
+        routes: [
+          { id: 'voice', providerProfileId: 'speech', providerModel: 'handwritten/whisper-1' },
+        ],
       },
     })
   );
@@ -1734,9 +1734,9 @@ describe('runtime config loading and reload planning', () => {
         },
       ],
       transcription: {
-        id: 'voice',
-        providerProfileId: 'speech',
-        providerModel: 'handwritten/whisper-1',
+        routes: [
+          { id: 'voice', providerProfileId: 'speech', providerModel: 'handwritten/whisper-1' },
+        ],
       },
     });
     const validation = files.validate({

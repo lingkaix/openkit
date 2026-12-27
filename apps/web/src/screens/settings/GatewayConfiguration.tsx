@@ -935,11 +935,11 @@ function GatewayEditor({
   const [autoFailover, setAutoFailover] = useState(true);
   const [persisted, setPersisted] = useState<string | null>(null);
   const [invalid, setInvalid] = useState(false);
-  useEffect(() => {
-    if (base || !read.data) return;
+  function acceptBase({ data: file, isError }: typeof read) {
+    if (!file || isError) return;
     try {
-      const source = parseObject(read.data.content);
-      if (target.type === 'metadata') {
+      const source = parseObject(file.content);
+      if (target.type === 'metadata' && !base) {
         const providers = source.providers as
           | Record<string, { models?: Record<string, unknown> }>
           | undefined;
@@ -950,7 +950,7 @@ function GatewayEditor({
             2
           )
         );
-      } else if (target.type === 'routing') {
+      } else if (target.type === 'routing' && !base) {
         const model = (
           source.logicalModels as {
             id: string;
@@ -962,35 +962,29 @@ function GatewayEditor({
         setDraft(JSON.stringify(projectSafeValue(model.routes), null, 2));
         setStrategy(model.routing?.strategy ?? 'order');
         setPick(model.routing?.pick ?? '');
-      } else {
+      } else if (target.type === 'transcription') {
         const authored = source.transcription as
-          | {
-              routes?: unknown;
-              routing?: { autoFailover?: boolean };
-              id?: unknown;
-              providerProfileId?: unknown;
-              providerModel?: unknown;
-            }
+          | { routes?: unknown; routing?: { autoFailover?: boolean } }
+          | null
           | undefined;
-        const routes = Array.isArray(authored?.routes)
-          ? authored.routes
-          : authored && typeof authored.providerProfileId === 'string'
-            ? [
-                {
-                  id: authored.id,
-                  providerProfileId: authored.providerProfileId,
-                  providerModel: authored.providerModel,
-                },
-              ]
-            : [];
-        setDraft(JSON.stringify(projectSafeValue(routes), null, 2));
-        setAutoFailover(authored?.routing?.autoFailover ?? true);
+        const routes = authored === undefined ? [] : authored?.routes;
+        if (!Array.isArray(routes))
+          throw new Error('Expected transcription.routes to be an array.');
+        if (!base) {
+          setDraft(JSON.stringify(projectSafeValue(routes), null, 2));
+          setAutoFailover(authored?.routing?.autoFailover ?? true);
+        }
       }
-      setBase(read.data);
+      setInvalid(false);
+      setBase(file);
     } catch {
+      setBase(null);
       setInvalid(true);
     }
-  }, [read.data, base, target]);
+  }
+  useEffect(() => {
+    if (!base && !invalid) acceptBase(read);
+  });
   const reload = useMutation({
     mutationFn: async () => {
       const result = await client.operations['runtime.reload']({ mode: 'safe' });
@@ -1069,9 +1063,8 @@ function GatewayEditor({
       });
       setPersisted(result.file.revision);
       // Re-read after the write before advancing the next CAS base; the active catalog is a separate read.
-      const next = await read.refetch();
       // A denied observation owns its own read retry; the successful write must not be replayed.
-      if (next.data && !next.isError) setBase(next.data);
+      acceptBase(await read.refetch());
       onChanged();
     },
   });
@@ -1097,10 +1090,7 @@ function GatewayEditor({
         <>
           <InlineAlert
             message={failureMessage(read.error, 'Source read')}
-            onRetry={async () => {
-              const next = await read.refetch();
-              if (base && next.data && !next.isError) setBase(next.data);
-            }}
+            onRetry={async () => acceptBase(await read.refetch())}
           />
           {read.error instanceof ApiCallError &&
           read.error.status === 404 &&
@@ -1124,10 +1114,7 @@ function GatewayEditor({
       {invalid ? (
         <InlineAlert
           message="Authored source is invalid or the selected model route is missing. Inspect Configuration and retry."
-          onRetry={() => {
-            setInvalid(false);
-            void read.refetch();
-          }}
+          onRetry={async () => acceptBase(await read.refetch())}
         />
       ) : null}
       {base ? (
@@ -1230,10 +1217,7 @@ function GatewayEditor({
               size="sm"
               variant="secondary"
               isDisabled={read.isFetching || save.isPending}
-              onPress={async () => {
-                const next = await read.refetch();
-                if (next.data && !next.isError) setBase(next.data);
-              }}
+              onPress={async () => acceptBase(await read.refetch())}
             >
               Reload source revision
             </Button>

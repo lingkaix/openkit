@@ -90,6 +90,7 @@ fs.writeFileSync(
     {
       schemaVersion: 1,
       enabled: true,
+      requiredFeatures: ['gateway.routing.v1'],
       defaultLogicalModelId: 'app-redaction-model',
       logicalModels: [
         {

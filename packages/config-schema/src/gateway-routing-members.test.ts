@@ -51,7 +51,7 @@ it('retains an empty logical route as a valid default and title binding', () => 
   });
 });
 
-it('keeps speech failover and the single speech target form independent of layered chat routing', () => {
+it('requires a speech route list and keeps failover independent of layered chat routing', () => {
   const chat = document(
     model('root', [link], { strategy: 'smart' }),
     model('pool', [direct], { strategy: 'rotate' })
@@ -64,8 +64,14 @@ it('keeps speech failover and the single speech target form independent of layer
     transcription
   );
   expect(
-    GatewayConfigSchema.parse({ ...chat, transcription: direct }).transcription?.routes
+    GatewayConfigSchema.parse({ ...chat, transcription: { routes: [direct] } }).transcription
+      ?.routes
   ).toEqual([direct]);
+  const bare = GatewayConfigSchema.safeParse({ ...chat, transcription: direct });
+  expect(bare.success).toBe(false);
+  expect(bare.error?.issues).toContainEqual(
+    expect.objectContaining({ code: 'invalid_type', path: ['transcription', 'routes'] })
+  );
   expect(
     GatewayConfigSchema.safeParse({ ...chat, transcription: { routes: [link] } }).success
   ).toBe(false);

@@ -1,6 +1,6 @@
 import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -24,7 +24,7 @@ const diagnostics = {
   },
 } as never;
 
-const client = {
+const unusedClient = {
   operations: new Proxy({}, { get: () => () => Promise.reject(new Error('unused')) }),
 } as unknown as CoreClient;
 
@@ -33,7 +33,7 @@ function OpenModel({ id }: { id: string }) {
   return <Link to={href ?? '/settings/gateway'}>Open model</Link>;
 }
 
-function renderGateway(initial: string) {
+function renderGateway(initial: string, client = unusedClient) {
   render(
     <QueryClientProvider
       client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
@@ -106,4 +106,62 @@ describe('Gateway model anchor', () => {
     expect(document.activeElement).not.toBe(screen.getByRole('region', { name: 'Near model' }));
     expect(document.activeElement).not.toBe(screen.getByRole('region', { name: 'Far model' }));
   });
+});
+
+const voice = { id: 'voice', providerProfileId: 'speech', providerModel: 'whisper-1' };
+
+it.each([
+  { name: 'absent', transcription: undefined, count: 0 },
+  { name: 'one route', transcription: { routes: [voice] }, count: 1 },
+  { name: 'missing routes', transcription: voice, count: null },
+])('opens the transcription editor with $name', async ({ transcription, count }) => {
+  const client = {
+    operations: {
+      'runtime.file-read': async () => ({
+        content: JSON.stringify({
+          schemaVersion: 1,
+          requiredFeatures: ['gateway.routing.v1'],
+          transcription,
+        }),
+        file: { revision: 'one' },
+      }),
+    },
+  } as unknown as CoreClient;
+  renderGateway('/settings/gateway', client);
+  await userEvent.setup().click(screen.getByRole('button', { name: 'Edit transcription chain' }));
+  const save = { name: 'Save transcription chain' };
+  if (count === null) {
+    expect(await screen.findByText(/Authored source is invalid/)).toBeVisible();
+    expect(screen.queryByRole('button', save)).not.toBeInTheDocument();
+    return;
+  }
+  const routes = await screen.findByRole('list', { name: 'Route members' });
+  expect(within(routes).queryAllByRole('listitem')).toHaveLength(count);
+  expect(screen.getByRole('button', save)).toBeEnabled();
+});
+
+it('withholds Save when a reloaded source has transcription without routes', async () => {
+  const user = userEvent.setup();
+  let source = {
+    file: { revision: 'one' },
+    content: JSON.stringify({ schemaVersion: 1, requiredFeatures: ['gateway.routing.v1'] }),
+  };
+  const client = {
+    operations: { 'runtime.file-read': async () => source },
+  } as unknown as CoreClient;
+  renderGateway('/settings/gateway', client);
+  await user.click(screen.getByRole('button', { name: 'Edit transcription chain' }));
+  const save = { name: 'Save transcription chain' };
+  expect(await screen.findByRole('button', save)).toBeEnabled();
+  source = {
+    file: { revision: 'two' },
+    content: JSON.stringify({
+      schemaVersion: 1,
+      requiredFeatures: ['gateway.routing.v1'],
+      transcription: voice,
+    }),
+  };
+  await user.click(screen.getByRole('button', { name: 'Reload source revision' }));
+  expect(await screen.findByText(/Authored source is invalid/)).toBeVisible();
+  expect(screen.queryByRole('button', save)).not.toBeInTheDocument();
 });

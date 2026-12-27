@@ -16,7 +16,7 @@ Vault administration shows lock state and diagnostics. Portability shows the new
 - Secret input stays in component state until it is sent. It never enters a query cache, a mutation cache, browser storage or a URL.
 - An unknown result of a command is shown as unknown. A retry repeats the same request identity; the app never repeats a command on its own to refresh a view.
 
-Chat displays the reason from `conversation.targets`. Models and providers displays `gateway.modelNotice` from `diagnostics.app` and the status Core reports for each route.
+Chat displays the reason from `conversation.targets`. Models and providers displays `gateway.modelNotice` from `diagnostics.app` and the status Core reports for each route. The transcription editor opens an empty list when the file omits transcription. If a transcription setting lacks a route list, the editor reports invalid source and withholds Save.
 
 ## Source map
 

@@ -87,9 +87,14 @@ describe('scoped runtime config schemas', () => {
       requiredFeatures: ['gateway.routing.v1'],
       logicalModels: [],
       transcription: {
-        id: 'voice',
-        providerProfileId: 'speech',
-        providerModel: 'whisper-1',
+        routes: [
+          {
+            id: 'voice',
+            providerProfileId: 'speech',
+            providerModel: 'whisper-1',
+            extra: 'ignored',
+          },
+        ],
         extra: 'ignored',
       },
     });

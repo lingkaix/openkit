@@ -165,7 +165,7 @@ export const GatewayLogicalModelSchema = z
     }
   });
 
-/** Ordered speech route. A stored single member is read as a one-element chain. */
+/** An ordered list of concrete speech routes. */
 export const GatewayTranscriptionSchema = z
   .object({
     routing: GatewayTranscriptionRoutingSchema.optional(),
@@ -176,15 +176,6 @@ export const GatewayTranscriptionSchema = z
 
 /** Authored transcription chain. */
 export type GatewayTranscription = z.infer<typeof GatewayTranscriptionSchema>;
-
-/** Reads the historical single-member transcription value as a one-element chain. */
-function normalizeTranscription(value: unknown): unknown {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
-  if (!Object.hasOwn(value, 'routes') && Object.hasOwn(value, 'providerProfileId')) {
-    return { routes: [value] };
-  }
-  return value;
-}
 
 const GatewayRequiredFeaturesSchema = authoredConfigRequiredFeaturesSchema([
   GATEWAY_ROUTING_FEATURE,
@@ -210,7 +201,7 @@ export const GatewayConfigSchema = z
     /** Explicit static Provider intent; absence never authorizes a credential attachment. */
     providerAccessShapes: z.array(StaticProviderAccessShapeSchema).optional(),
     /** Ordered speech route. It is not a logical chat model. */
-    transcription: z.preprocess(normalizeTranscription, GatewayTranscriptionSchema.optional()),
+    transcription: GatewayTranscriptionSchema.optional(),
     requiredFeatures: GatewayRequiredFeaturesSchema,
     extensions: z.record(z.string().min(1), z.unknown()).optional(),
   })
