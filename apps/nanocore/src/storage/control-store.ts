@@ -913,7 +913,8 @@ export class ControlStore {
           mode: 'write',
           limitingCondition: 'deadline_exceeded',
           actualValue: 0,
-          configuredBound: localLockCapMs,
+          // An absolute deadline does not carry the caller's original timeout.
+          configuredBound: null,
           checkpointProgress: { available: false },
         },
       });
@@ -942,7 +943,7 @@ export class ControlStore {
           mode: 'write',
           limitingCondition: 'deadline_exceeded',
           actualValue: 0,
-          configuredBound: localLockCapMs,
+          configuredBound: null,
           checkpointProgress: writeCheckpointProgress(),
         },
       });
@@ -990,7 +991,7 @@ export class ControlStore {
             mode: 'write',
             limitingCondition: 'deadline_exceeded',
             actualValue: 0,
-            configuredBound: localLockCapMs,
+            configuredBound: null,
             checkpointProgress: writeCheckpointProgress(),
           },
         });
@@ -1112,7 +1113,7 @@ export class ControlStore {
           mode: 'read',
           limitingCondition: 'deadline_exceeded',
           actualValue: 0,
-          configuredBound: this.budget.maxReadMs,
+          configuredBound: null,
           checkpointProgress: { available: false },
         },
       });
@@ -1130,7 +1131,7 @@ export class ControlStore {
             mode: 'read',
             limitingCondition: 'deadline_exceeded',
             actualValue: 0,
-            configuredBound: this.budget.maxReadMs,
+            configuredBound: null,
             checkpointProgress: { available: false },
           },
         });

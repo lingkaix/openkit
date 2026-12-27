@@ -195,6 +195,22 @@ describe('NC6 content-free storage refusal diagnostics and M2/M3 restore join gu
       if (deadlineWire.kind === 'ControlStoreBusyError') {
         expect(deadlineWire.diagnostic?.limitingCondition).toBe('deadline_exceeded');
         expect(deadlineWire.diagnostic?.mode).toBe('write');
+        expect(deadlineWire.diagnostic?.configuredBound).toBeNull();
+      }
+      try {
+        store.read(() => 'unreachable', { deadline: deadlineFromTimeoutMs(0) });
+        throw new Error('An expired read must not start.');
+      } catch (error) {
+        expect(serializeStorageError(error, 'workspace.lifecycle.restore-preflight')).toMatchObject(
+          {
+            kind: 'ControlStoreBusyError',
+            diagnostic: {
+              mode: 'read',
+              limitingCondition: 'deadline_exceeded',
+              configuredBound: null,
+            },
+          }
+        );
       }
     } finally {
       store.closeClean();
