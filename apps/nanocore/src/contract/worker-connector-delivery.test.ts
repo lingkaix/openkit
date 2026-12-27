@@ -196,6 +196,25 @@ async function launch(mode: 'ordinary' | 'protected' | 'scheduled' = 'ordinary')
     const operator = await openOperator(core, administrator);
     const requestId = randomUUID();
     const secret = { material: randomUUID(), destinations: [endpoint], requestId };
+    let reviewed: { currentVersion: number } | undefined;
+    const grantFor = (audience: string, expectedVersion: number) => {
+      const requestId = randomUUID();
+      const grant = {
+        referenceId,
+        requestId,
+        connectorTarget: {
+          entryId,
+          versionDigest: version,
+          slot: 'secret',
+          expectedVersion,
+          authentication,
+          audience,
+          connection: connectionTarget,
+        },
+      };
+      return async () =>
+        ok(await core.call('vault.server-mcp-grant-create', grant, operator, requestId)).grantId;
+    };
     const store = async () =>
       ok(await core.call('vault.server-mcp-secret-create', secret, operator, requestId))
         .referenceId;
@@ -206,21 +225,12 @@ async function launch(mode: 'ordinary' | 'protected' | 'scheduled' = 'ordinary')
     const repeatGrants: (() => Promise<void>)[] = [];
     const { audiences, ...connectionTarget } = binding;
     for (const audience of Object.keys(audiences)) {
-      const requestId = randomUUID();
-      const grant = {
-        referenceId,
-        requestId,
-        connectorTarget: {
-          entryId,
-          versionDigest: version,
-          slot: 'secret',
-          authentication,
-          audience,
-          connection: connectionTarget,
-        },
-      };
-      const issue = async () =>
-        ok(await core.call('vault.server-mcp-grant-create', grant, operator, requestId)).grantId;
+      if (!reviewed) {
+        const { items } = ok(await core.call('vault.server-mcp-reference-list', {}, operator));
+        reviewed = items.find((item: { referenceId: string }) => item.referenceId === referenceId);
+        if (!reviewed) throw new Error('Missing connector reference.');
+      }
+      const issue = grantFor(audience, reviewed.currentVersion);
       const id = await issue();
       repeatGrants.push(async () => {
         expect((await issue()) === id).toBe(true);
@@ -232,14 +242,26 @@ async function launch(mode: 'ordinary' | 'protected' | 'scheduled' = 'ordinary')
       replayGrants: async () => {
         for (const repeat of repeatGrants) await repeat();
       },
-      rotate: async () =>
-        ok(
+      rotate: async () => {
+        if (!reviewed) throw new Error('Expected a reviewed connector reference.');
+        const rotated = ok(
           await core.call(
             'vault.server-mcp-secret-rotate',
-            { referenceId, material: randomUUID() },
+            { referenceId, expectedVersion: reviewed.currentVersion, material: randomUUID() },
             operator
           )
-        ),
+        );
+        expect(rotated.referenceId).toBe(referenceId);
+        expect(rotated.currentVersion).toBeGreaterThan(reviewed.currentVersion);
+        return async () => {
+          for (const audience of Object.keys(audiences)) {
+            const id = await grantFor(audience, rotated.currentVersion)();
+            expect(id).not.toBe(connection.grants[audience]!.secret);
+            connection.grants[audience] = { secret: id };
+          }
+          await select(binding.accountId);
+        };
+      },
       revoke: async () =>
         ok(
           await core.call(
@@ -332,7 +354,28 @@ async function launch(mode: 'ordinary' | 'protected' | 'scheduled' = 'ordinary')
     accepted(await turn.finish(end));
     await endOfTask(core, host, task, owner);
   };
-  return { ask, decide, finish, select, target, invoke, core, asks, credential };
+  const freshDescription = async () => {
+    const fresh = await startTask(core, workspaceId, owner);
+    const worker = await workerTurn(host, fresh);
+    try {
+      accepted(await worker.tools(server));
+      const reply = await worker.tool(
+        server,
+        'action_describe',
+        {
+          ...target('submit'),
+          bindingRevision: 2,
+        },
+        randomUUID()
+      );
+      accepted(reply);
+      return JSON.parse(reply.text).result;
+    } finally {
+      accepted(await worker.finish());
+      await endOfTask(core, host, fresh, owner);
+    }
+  };
+  return { ask, decide, finish, select, target, invoke, core, asks, credential, freshDescription };
 }
 
 it('A-PRT-58–61: Worker consent sends one read while running and one write after completion; refusal and retries send nothing', async () => {
@@ -501,22 +544,47 @@ it('A-POL-39/104: scheduled work uses its fixed starter for all four Action oper
 for (const change of ['rotate', 'revoke'] as const) {
   it(`A-POL-104, A-VLT-13: ${change} invalidates a waiting Worker write before transport`, async () => {
     const from = calls.length;
-    const { ask, decide, finish, credential, invoke, target, core } = await launch('protected');
+    const { ask, asks, decide, finish, credential, invoke, target, core, freshDescription } =
+      await launch('protected');
     if (!credential) throw new Error('Expected an issued connector grant.');
-    const describe = async () =>
-      (await invoke('action_describe', target('submit'), randomUUID())).structuredContent?.authority
-        ?.invalidatingFacts?.connectionId;
-    const before = await describe();
+    const describe = (bindingRevision: number) =>
+      invoke('action_describe', { ...target('submit'), bindingRevision }, randomUUID());
+    const before = (await describe(1)).structuredContent.authority.invalidatingFacts.connectionId;
     expect(typeof before).toBe('string');
     const waiting = await ask('submit', 'write');
-    await credential[change]();
-    const after = await describe();
+    const blocked = async (bindingRevision: number) => {
+      const reply = await describe(bindingRevision);
+      expect(reply.isError).toBe(true);
+      expect(reply.structuredContent?.authority?.invalidatingFacts?.connectionId).toBeUndefined();
+    };
+    const refuseGrant = async () => {
+      const refused = await decide(waiting, 'granted');
+      expect(refused.status).toBe(409);
+      expect(refused.body.code).toBe('approval_preview_unavailable');
+      expect(await asks()).toEqual([waiting]);
+      expect(calls).toHaveLength(from);
+    };
     if (change === 'rotate') {
+      const reselect = await credential.rotate();
+      await blocked(1);
+      await refuseGrant();
+      await reselect();
+      await blocked(1);
+      await blocked(2);
+      await refuseGrant();
+    } else {
+      await credential.revoke();
+      await blocked(1);
+      await refuseGrant();
+    }
+    await finish();
+    if (change === 'rotate') {
+      const fresh = await freshDescription();
+      expect(fresh.isError).not.toBe(true);
+      const after = fresh.structuredContent.authority.invalidatingFacts.connectionId;
       expect(typeof after).toBe('string');
       expect(after !== before).toBe(true);
-    } else expect(after).toBeUndefined();
-    ok(await decide(waiting, 'granted'));
-    await finish();
+    }
     expect(calls).toHaveLength(from);
     const { workspaceId, administrator } = seed.team;
     const usage = ok(await core.call('usage.read', { workspaceId }, administrator.session));
