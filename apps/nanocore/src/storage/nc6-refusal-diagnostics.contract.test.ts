@@ -4,12 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { mapWorkspaceRestoreAuthorityToEvidence } from '../auth/membership-copy.js';
 import { projectOperationError } from '../operation-error.js';
-import {
-  adaptM2WorkspaceRestoreAuthority,
-  type M2WorkspaceRestoreAuthorityProjection,
-} from '../workspace/workspace-restore-evidence.js';
-import type { WorkspaceInventorySnapshot } from '../workspace/workspace-restore-inventory.js';
 import {
   CONTROL_STORE_BUDGET,
   ControlStore,
@@ -243,105 +239,94 @@ describe('NC6 content-free storage refusal diagnostics and M2/M3 restore join gu
   it('M2 authority adapter blocks publication on both blocked and unknown M2 statuses and never bypasses M2 decisions', () => {
     const wsId = 'ws_019b1111-1111-7000-8000-000000000001';
     const ownerId = 'usr_019b1111-1111-7000-8000-000000000002';
-    const record = {
-      workspaceId: wsId,
-      ownerUserId: ownerId,
+    // A-IDN-22, A-POL-35. A current account alone cannot supply a missing membership.
+    const inviteeId = 'usr_019b1111-1111-7000-8000-000000000003';
+    const at = '2026-12-27T00:00:00.000Z';
+    const owner = {
+      workspace_id: wsId,
+      user_id: ownerId,
       status: 'active' as const,
-      lifecycleState: 'archived' as const,
-      activeDbGeneration: 1,
-      registryRevision: 3,
-      deleteAfter: false,
-      createdAt: '2026-12-27T00:00:00.000Z',
-      updatedAt: '2026-12-27T00:00:00.000Z',
+      invitation_id: null,
+      joined_at: at,
+      removed_at: null,
+      revision: 1,
+      created_at: at,
+      updated_at: at,
     };
-    const emptyInv: WorkspaceInventorySnapshot = {
-      readable: true,
-      unreadableReason: null,
-      unreadableFamilies: [],
-      conversations: [],
-      permittedThreadIds: [],
-      files: [],
-      externalLinks: [],
-      materials: [],
-      appData: [],
-      knowledge: {
-        knowledgeBaseId: null,
-        headCommit: null,
-        scopeSchemaVersion: null,
-        scopeSchemaDigest: null,
-        pages: [],
-        activeMasks: [],
-      },
-      settings: {
-        workspaceConfigDigest: null,
-        dataSourcesDigest: null,
-        policyStatementsDigest: null,
-        catalogRevision: null,
-        catalogDigest: null,
-        enabledSupplyTargets: [],
-      },
-      membership: {
-        members: [{ userId: ownerId, status: 'active', membershipId: null, revision: 1 }],
-        invitations: [],
-      },
-      schedules: [],
-      inFlightWork: { unfinishedTurnIds: [], unknownEffectTurnIds: [] },
-      vaultMetadata: { references: [], activeGrantIds: [] },
-      legalHoldRecordIds: [],
+    const invitation = {
+      invitation_id: 'inv_019b1111-1111-7000-8000-000000000004',
+      workspace_id: wsId,
+      invitee_user_id: inviteeId,
+      inviter_user_id: ownerId,
+      status: 'pending' as const,
+      code_digest: 'sha256:pending',
+      expires_at: '2026-12-28T00:00:00.000Z',
+      accepted_at: null,
+      declined_at: null,
+      revoked_at: null,
+      revision: 1,
+      created_at: at,
+      updated_at: at,
     };
-    const serverUsers = [{ userId: ownerId, status: 'active' }];
-
-    const unknownM2: M2WorkspaceRestoreAuthorityProjection = {
-      scope: 'workspace',
+    const policy = { schemaVersion: 1 as const, statements: [] };
+    const authorityInput = {
       workspaceId: wsId,
-      status: 'unknown',
-      blockingIssues: [
-        {
-          code: 'server_policy_unreadable',
-          workspaceId: wsId,
-          message: 'Server Policy could not be read.',
-        },
-      ],
-      ownerTransfer: { ownerUserId: ownerId, presentAtCapture: true, activeAtCapture: true },
-      resultingMembers: [{ userId: ownerId, effectiveAccess: true }],
-      accessDiff: null,
-      revokedPendingInvitationIds: [],
-      managedAudiences: [],
+      captured: { members: [owner], invitations: [invitation] },
+      capturedWorkspacePolicy: policy,
+      currentMembers: [owner],
+      currentServerUsers: new Map<string, 'active'>([
+        [ownerId, 'active'],
+        [inviteeId, 'active'],
+      ]),
+      currentRegistryOwnerUserId: ownerId,
+      currentServerPolicy: policy,
+      nowIso: at,
     };
-    const adaptedUnknown = adaptM2WorkspaceRestoreAuthority({
-      projection: unknownM2,
-      record,
-      serverUsers,
-      backup: emptyInv,
-      live: emptyInv,
-    });
-    expect(adaptedUnknown.valid).toBe(false);
-    expect(adaptedUnknown.blockingIssues).toHaveLength(1);
-    expect(adaptedUnknown.blockingIssues[0]?.details).toMatchObject({
-      m2Code: 'server_policy_unreadable',
-    });
+    const knowledgeMaskChange = {
+      capturedMaskPageIds: [],
+      liveMaskPageIds: [],
+      lostLaterMaskPageIds: [],
+      restoredMaskPageIds: [],
+    };
 
-    const allowedM2: M2WorkspaceRestoreAuthorityProjection = {
-      scope: 'workspace',
-      workspaceId: wsId,
-      status: 'allowed',
-      blockingIssues: [],
-      ownerTransfer: { ownerUserId: ownerId, presentAtCapture: true, activeAtCapture: true },
-      resultingMembers: [{ userId: ownerId, effectiveAccess: true }],
-      accessDiff: { gainedUserIds: [], lostUserIds: [], retainedUserIds: [ownerId] },
-      revokedPendingInvitationIds: ['inv_1'],
-      managedAudiences: [{ threadId: 'thr_1', managed: true, allowedHumanIds: [ownerId] }],
-    };
-    const adaptedAllowed = adaptM2WorkspaceRestoreAuthority({
-      projection: allowedM2,
-      record,
-      serverUsers,
-      backup: emptyInv,
-      live: emptyInv,
+    const unknown = mapWorkspaceRestoreAuthorityToEvidence({
+      authorityInput: { ...authorityInput, currentServerPolicy: { unreadable: true } },
+      knowledgeMaskChange,
     });
-    expect(adaptedAllowed.valid).toBe(true);
-    expect(adaptedAllowed.blockingIssues).toEqual([]);
-    expect(adaptedAllowed.pendingInvitationCount).toBe(1);
-    expect(adaptedAllowed.resultingActiveMemberIds).toEqual([ownerId]);
+    expect(unknown.authorityProjection.status).toBe('unknown');
+    expect(unknown.valid).toBe(false);
+    expect(unknown.blockingIssues).toMatchObject([
+      { code: 'access_reference_invalid', details: { authorityCode: 'server_policy_unreadable' } },
+    ]);
+
+    const blocked = mapWorkspaceRestoreAuthorityToEvidence({
+      authorityInput: { ...authorityInput, captured: { ...authorityInput.captured, members: [] } },
+      knowledgeMaskChange,
+    });
+    expect(blocked.authorityProjection.status).toBe('blocked');
+    expect(blocked.valid).toBe(false);
+    expect(blocked.blockingIssues).toMatchObject([
+      {
+        code: 'owner_not_active_in_captured_membership',
+        details: { authorityCode: 'owner_not_active_at_capture' },
+      },
+    ]);
+    expect(blocked.ownerActiveOnServer).toBe(true);
+    expect(blocked.ownerActiveInCapturedMembership).toBe(false);
+    expect(blocked.authorityProjection.resultingMembers).toEqual([]);
+    expect(blocked.resultingActiveMemberIds).toEqual([]);
+
+    const allowed = mapWorkspaceRestoreAuthorityToEvidence({ authorityInput, knowledgeMaskChange });
+    expect(allowed.authorityProjection.status).toBe('allowed');
+    expect(allowed.valid).toBe(true);
+    expect(allowed.blockingIssues).toEqual([]);
+    expect(allowed.ownerUserId).toBe(ownerId);
+    expect(allowed.ownerActiveInCapturedMembership).toBe(true);
+    expect(allowed.ownerActiveOnServer).toBe(true);
+    expect(allowed.pendingInvitationCount).toBe(1);
+    expect(allowed.authorityProjection.revokedPendingInvitationIds).toEqual([
+      invitation.invitation_id,
+    ]);
+    expect(allowed.resultingActiveMemberIds).toEqual([ownerId]);
   });
 });

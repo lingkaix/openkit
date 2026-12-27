@@ -27,6 +27,7 @@ import { createKnowledgeOperationImplementations } from '../knowledge/workspace-
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { compareVaultReferenceMetadataSnapshots } from '../vault/vault-port.js';
 import { removeWorkspaceBackup } from '../workspace/backup-removal.js';
 import { workspaceBackupDir } from '../workspace/workspace-backup-bundle.js';
 import {
@@ -1657,67 +1658,96 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     const linkChoiceHash = sha256CanonicalJson(linkCmp.canonicalChoice);
     expect(linkChoiceHash).not.toBe(baseChoiceHash);
 
-    // 2. Add a Vault reference + rotate + withdraw (non-secret metadata: endedAt + hasMaterial, no updatedAt).
-    await shutdownAllCoreStorageClients({ drain: true });
+    // A-VLT-30/34. Compare successive snapshots to distinguish rotation from withdrawal.
     const refId = allocateEntityId('vault');
-    const nowIso = new Date().toISOString();
-    const wsDb = new Database(fx.liveDbPath(1));
-    try {
-      wsDb
-        .prepare(
-          `INSERT INTO vault_references
-           (reference_id, display_name, secret_kind, status, current_version, created_at, updated_at)
-           VALUES (?, 'Secret Label', 'api_key', 'active', 1, ?, ?)`
-        )
-        .run(refId, nowIso, nowIso);
-    } finally {
-      wsDb.close();
-    }
-    const vaultV1Cmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
-      workspaceId,
-      backupId,
-    });
-    expect(vaultV1Cmp.live.inventory.vaultMetadata.references).toEqual([
-      {
-        referenceId: refId,
-        secretKind: 'api_key',
-        status: 'active',
-        currentVersion: 1,
-        endedAt: null,
-        hasMaterial: false,
-      },
-    ]);
-    const vaultV1Hash = sha256CanonicalJson(vaultV1Cmp.canonicalChoice);
-    expect(vaultV1Hash).not.toBe(linkChoiceHash);
+    const capturedAt = Date.parse(baseCmp.backup.capturedAt);
+    const createdAt = new Date(capturedAt + 1).toISOString();
+    const rotatedAt = new Date(capturedAt + 2).toISOString();
+    const endedAt = new Date(capturedAt + 3).toISOString();
+    const inspectAfterChange = async (sql: string, at: string) => {
+      await shutdownAllCoreStorageClients({ drain: true });
+      const db = new Database(fx.liveDbPath(1));
+      try {
+        expect(db.prepare(sql).run({ refId, at }).changes).toBe(1);
+      } finally {
+        db.close();
+      }
+      const comparison = await inspectWorkspaceRestoreComparison(dataRoot, {
+        caller: caller1,
+        workspaceId,
+        backupId,
+      });
+      expect(comparison.canonicalChoice).not.toBeNull();
+      // The selected backup predates the reference throughout all three changes.
+      expect(comparison.vaultChanges).toEqual({
+        addedAfterCaptureReferenceIds: [refId],
+        rotatedAfterCaptureReferenceIds: [],
+        withdrawnAfterCaptureReferenceIds: [],
+      });
+      return comparison;
+    };
 
-    // Withdraw the Vault reference -> endedAt + status change MUST change canonicalChoice!
-    await shutdownAllCoreStorageClients({ drain: true });
-    const wsDb2 = new Database(fx.liveDbPath(1));
-    try {
-      wsDb2
-        .prepare(
-          `UPDATE vault_references
-           SET status = 'revoked', current_version = 2, ended_at = ?, ended_by_json = '{"kind":"user","id":"usr_1"}', ended_reason = 'withdrawn'
-           WHERE reference_id = ?`
-        )
-        .run(nowIso, refId);
-    } finally {
-      wsDb2.close();
-    }
-    const vaultV2Cmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
-      workspaceId,
-      backupId,
-    });
-    expect(vaultV2Cmp.live.inventory.vaultMetadata.references[0]).toMatchObject({
+    const added = await inspectAfterChange(
+      `INSERT INTO vault_references
+         (reference_id, display_name, secret_kind, status, current_version, created_at, updated_at)
+       VALUES (@refId, 'Secret Label', 'api_key', 'active', 1, @at, @at)`,
+      createdAt
+    );
+    const v1 = {
       referenceId: refId,
-      status: 'revoked',
-      currentVersion: 2,
-      endedAt: nowIso,
-      hasMaterial: false,
+      secretKind: 'api_key',
+      status: 'active',
+      currentVersion: 1,
+      updatedAt: createdAt,
+      endedAt: null,
+    };
+    const addedRefs = added.live.inventory.vaultMetadata.references;
+    // Exact metadata excludes the display label and even the presence of material.
+    expect(addedRefs).toStrictEqual([v1]);
+
+    const rotated = await inspectAfterChange(
+      'UPDATE vault_references SET current_version = 2, updated_at = @at WHERE reference_id = @refId',
+      rotatedAt
+    );
+    const v2 = { ...v1, currentVersion: 2, updatedAt: rotatedAt };
+    const rotatedRefs = rotated.live.inventory.vaultMetadata.references;
+    expect(rotatedRefs).toStrictEqual([v2]);
+    expect(
+      compareVaultReferenceMetadataSnapshots({ backup: addedRefs, live: rotatedRefs })
+    ).toEqual({
+      readable: true,
+      backupReferences: [v1],
+      liveReferences: [v2],
+      addedAfterCaptureReferenceIds: [],
+      rotatedAfterCaptureReferenceIds: [refId],
+      withdrawnAfterCaptureReferenceIds: [],
     });
-    expect(sha256CanonicalJson(vaultV2Cmp.canonicalChoice)).not.toBe(vaultV1Hash);
+
+    const withdrawn = await inspectAfterChange(
+      `UPDATE vault_references
+       SET status = 'revoked', updated_at = @at, ended_at = @at,
+           ended_by_json = '{"kind":"user","id":"usr_1"}', ended_reason = 'withdrawn'
+       WHERE reference_id = @refId`,
+      endedAt
+    );
+    const revoked = { ...v2, status: 'revoked', updatedAt: endedAt, endedAt };
+    const withdrawnRefs = withdrawn.live.inventory.vaultMetadata.references;
+    expect(withdrawnRefs).toStrictEqual([revoked]);
+    expect(
+      compareVaultReferenceMetadataSnapshots({ backup: rotatedRefs, live: withdrawnRefs })
+    ).toEqual({
+      readable: true,
+      backupReferences: [v2],
+      liveReferences: [revoked],
+      addedAfterCaptureReferenceIds: [],
+      rotatedAfterCaptureReferenceIds: [],
+      withdrawnAfterCaptureReferenceIds: [refId],
+    });
+    expect(linkCmp.canonicalChoice).not.toBeNull();
+    const hashes = [linkCmp, added, rotated, withdrawn].map((cmp) =>
+      sha256CanonicalJson(cmp.canonicalChoice)
+    );
+    expect(new Set(hashes).size).toBe(4);
 
     // 3. Partial unreadability: corrupt config/data-sources.jsonc -> liveUnreadableFamilies includes 'data sources'.
     writeFileSync(dsPath, '{ corrupt data sources !!!', 'utf8');
@@ -1728,7 +1758,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     });
     expect(partialCmp.live.inventory.unreadableFamilies).toContain('data sources');
     expect(sha256CanonicalJson(partialCmp.canonicalChoice)).not.toBe(
-      sha256CanonicalJson(vaultV2Cmp.canonicalChoice)
+      sha256CanonicalJson(withdrawn.canonicalChoice)
     );
 
     // 4. Typed needsNewReview on legacy choice-less stopped W7 attempt.
