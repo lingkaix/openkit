@@ -2,6 +2,7 @@ import type { GOAL_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { CoreServices } from '../composition/core-module.js';
 import { formatCascadeConfirmationRefusal, previewCascadeImpact } from '../history/work-lineage.js';
 import type { NameNewThread } from '../llm/title-generation.js';
+import { admitRequest } from '../operation-admission.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
@@ -32,7 +33,7 @@ const COORDINATOR_WORK: readonly string[] = [
 
 /** Only the operation entry supplies who gives a command: a person, or a Turn of the Coordinator. */
 export function createGoalOperationImplementations(
-  { dataRoot, invoke }: Pick<CoreServices, 'dataRoot' | 'invoke'>,
+  { admission, dataRoot, invoke }: Pick<CoreServices, 'admission' | 'dataRoot' | 'invoke'>,
   coordinator: GoalCoordinator,
   nameNewThread: NameNewThread
 ) {
@@ -44,24 +45,47 @@ export function createGoalOperationImplementations(
       context.kind === 'coordinator' && COORDINATOR_WORK.includes(input.operation);
     if (context.kind !== 'public' && !byCoordinator)
       throw new OperationError('forbidden', 'A person must issue this Goal command.', 403);
-    const target = await workspaceTarget(dataRoot, input.workspaceId, {
-      access: 'write',
-      signal: context.signal,
-    });
+    const actor = publicOperationActor(context);
+    // A creation may publish a handoff on its origin. An entry can be written on a Task.
+    const destination =
+      input.operation === 'goal.create'
+        ? input.originThreadId
+        : input.operation === 'goal.entry.add' && input.targetThreadId !== input.threadId
+          ? input.targetThreadId
+          : undefined;
     await context.recheckAdmission?.();
-    const result = await getCoreStorageClient(dataRoot).write(
-      target,
-      goalOperations.ops[input.operation],
-      {
-        ...input,
-        ...(byCoordinator ? { coordinatorTurnId: context.turnId } : {}),
-        contentRoot: contentMount(dataRoot, { kind: 'workspace', workspaceId: input.workspaceId })
-          .root,
-        caller: context.caller,
-        actor: publicOperationActor(context),
-      },
-      { signal: context.signal }
-    );
+    const write = async (caller: typeof context.caller) => {
+      const target = await workspaceTarget(dataRoot, input.workspaceId, {
+        access: 'write',
+        signal: context.signal,
+      });
+      return getCoreStorageClient(dataRoot).write(
+        target,
+        goalOperations.ops[input.operation],
+        {
+          ...input,
+          ...(byCoordinator ? { coordinatorTurnId: context.turnId } : {}),
+          contentRoot: contentMount(dataRoot, { kind: 'workspace', workspaceId: input.workspaceId })
+            .root,
+          caller,
+          actor,
+        },
+        { signal: context.signal }
+      );
+    };
+    const result = destination
+      ? await admitRequest(
+          admission,
+          actor,
+          {
+            workspaceId: input.workspaceId,
+            threadId: destination,
+            policyOperation: 'workspace.write',
+            mutating: true,
+          },
+          write
+        )
+      : await write(context.caller);
     const { goal } = result.value;
     if (goal) void coordinator.changed(goal.workspaceId, goal.threadId);
     if (goal && !result.replayed && input.operation === 'goal.create')
