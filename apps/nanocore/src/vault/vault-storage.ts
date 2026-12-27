@@ -3416,10 +3416,10 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     handler: (ctx: StorageWriteContext, input: z.infer<typeof ShareCreate>) => {
       const { workspaceId, userId, referenceId, shareId } = input;
       const member = membershipId(ctx.ownerTx, workspaceId, userId);
+      if (!member) refuse('workspace_access_denied', 'share-membership', 'authorize');
       const now = new Date();
       const ref = sharedItem(ctx.readTx, userId, referenceId, now.getTime());
       if (
-        !member ||
         !ref ||
         workspaceStatus(ctx.coreTx!, workspaceId) !== 'active' ||
         !currentShareOwner(ctx.coreTx!, userId) ||

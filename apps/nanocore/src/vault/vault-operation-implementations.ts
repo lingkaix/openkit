@@ -1624,8 +1624,11 @@ export function createVaultOperationImplementations(dependencies: {
         error.message = `OpenKit does not know whether the share ended. ${SAME_REQUEST} to make sure it ends.`;
       }
       if (error instanceof OperationError) throw error;
-      if (error instanceof StorageOperationRefusalError)
+      if (error instanceof StorageOperationRefusalError) {
+        if (action === 'vault.share-create' && error.code === WORKSPACE_ACCESS_DENIED.code)
+          vaultWorkspaceAccessDenied();
         return vaultFailure('This Vault change is not allowed.', 'invalid_request', 400, error);
+      }
       return vaultFailure(
         'Check the personal Vault before trying again.',
         'vault_mutation_failed',
