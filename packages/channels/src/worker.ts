@@ -8,7 +8,7 @@ import { Incoming } from './incoming.js';
 import { Outgoing } from './outgoing.js';
 import { notice } from './outgoing-text.js';
 import { ProgramRuntime } from './program-runtime.js';
-import { type Connection, occurrence } from './records.js';
+import { type Connection, isProgramChannel, occurrence, type ProgramChannel } from './records.js';
 import { type Selection, Sessions } from './sessions.js';
 import { answer, ask, type Call, type Cancel, type Command } from './worker-link.js';
 
@@ -35,7 +35,11 @@ const proofItem = (binding: string) => `confirmation:${binding}`;
 function fixedText(connection: string, claim: NonNullable<Session['open']>, now: number) {
   if (claim.channel !== null) {
     const channel = files.configuration.channels.find(
-      (c) => c.id === claim.channel && c.connection === connection && c.binding === claim.binding
+      (c): c is ProgramChannel =>
+        isProgramChannel(c) &&
+        c.id === claim.channel &&
+        c.ends[0].connection === connection &&
+        c.binding === claim.binding
     );
     if (!channel || claim.for !== proofItem(channel.binding)) return null;
     return confirmations.outgoing(channel, now);
@@ -57,10 +61,10 @@ function fixedText(connection: string, claim: NonNullable<Session['open']>, now:
 function* candidates(connection: string, now: number) {
   incoming.expire(now);
   for (const channel of files.configuration.channels) {
-    if (channel.connection !== connection) continue;
+    if (!isProgramChannel(channel) || channel.ends[0].connection !== connection) continue;
     const target = { id: channel.id, binding: channel.binding };
     if (confirmations.outgoing(channel, now)) yield { item: proofItem(channel.binding), target };
-    if (channel.state === 'open' && channel.inside.kind === 'inbox')
+    if (channel.state === 'open' && channel.ends[1].kind === 'inbox')
       for (const source of inbox.items(channel))
         yield { item: occurrence(source), target: { ...target, source } };
   }
@@ -86,12 +90,13 @@ async function next(connection: string, session: string, signal: AbortSignal): P
     const item = 'source' in claim ? claim.source : null;
     const channel = item
       ? files.configuration.channels.find(
-          (c) =>
-            c.connection === connection &&
+          (c): c is ProgramChannel =>
+            isProgramChannel(c) &&
+            c.ends[0].connection === connection &&
             c.id === claim.channel &&
             c.binding === claim.binding &&
             c.state === 'open' &&
-            c.inside.kind === 'inbox'
+            c.ends[1].kind === 'inbox'
         )
       : undefined;
     if (item && !channel) return 'refused';
@@ -128,7 +133,7 @@ async function next(connection: string, session: string, signal: AbortSignal): P
     if (channel && item) {
       const active = files.configuration.channels.find((c) => c.id === channel.id);
       if (
-        !channel.outside ||
+        !channel.ends[0].outside ||
         !isDeepStrictEqual(active, channel) ||
         inbox.superseded(channel, item)
       )
@@ -136,7 +141,7 @@ async function next(connection: string, session: string, signal: AbortSignal): P
       if (signal.aborted) return 'cancelled';
       send = {
         number: current.highest,
-        place: channel.outside.place,
+        place: channel.ends[0].outside.place,
         ...notice('OpenKit needs your attention.', permission.link, current.start.agreed.textLimit),
       };
       return 'released';

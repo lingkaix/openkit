@@ -8,14 +8,15 @@ function setup(workspaces: string[] | null, reader: Omit<InboxReader, 'release'>
     id: 'personal',
     state: 'open',
     binding: 'first',
-    connection: 'program',
     owner: 'person',
     since: new Date().toISOString(),
-    inside: { kind: 'inbox', workspaces },
-    outside: { place: 'room', sender: 'recipient' },
+    ends: [
+      { kind: 'program', connection: 'program', outside: { place: 'room', sender: 'recipient' } },
+      { kind: 'inbox', workspaces },
+    ],
   };
   const configuration: Configuration = {
-    version: 1,
+    version: 2,
     set: 'test',
     channels: [channel],
     connections: [

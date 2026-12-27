@@ -3,11 +3,18 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { channelList, keyIdOf } from './channel-list.js';
 import type { Confirmations } from './confirmation.js';
 import type { ChannelFiles } from './files.js';
-import { type Channel, type Connection, sinceNow, waitAgain } from './records.js';
+import {
+  type ProgramChannel as Channel,
+  type Connection,
+  isProgramChannel,
+  type Channel as Pair,
+  sinceNow,
+  waitAgain,
+} from './records.js';
 import type { Sessions } from './sessions.js';
 
-type Inside = Channel['inside'];
-type Outside = NonNullable<Channel['outside']>;
+type Inside = Channel['ends'][1];
+type Outside = NonNullable<Channel['ends'][0]['outside']>;
 /** The caller proved the right to this record. A Channel is found only together with its owner. */
 type Owned = { id: string; owner: string };
 type Started = { channel: string; code: string | null };
@@ -41,7 +48,7 @@ export interface ManagementCalls {
     /** Each connection names its present program key, without the hash of the key. */
     output: {
       connections: (Omit<Connection, 'keyHash'> & { keyId: string | null })[];
-      channels: Channel[];
+      channels: Pair[];
     };
   };
   /** What the records and the programs say at this moment. Core decides what the caller sees of it. */
@@ -123,7 +130,9 @@ const refuse = (refused: Refusal['refused']): Refusal => ({ refused });
 const same = (a: unknown, b: unknown) => sha256CanonicalJson(a) === sha256CanonicalJson(b);
 const timestamp = (now: number) => new Date(now).toISOString();
 const channelOf = ({ files }: ManagementContext, { id, owner }: Owned) =>
-  files.configuration.channels.find((c) => c.id === id && c.owner === owner);
+  files.configuration.channels.find(
+    (c): c is Channel => isProgramChannel(c) && c.id === id && c.owner === owner
+  );
 const connectionOf = ({ files }: ManagementContext, id: string) =>
   files.configuration.connections.find((c) => c.id === id);
 const withoutKey = ({ keyHash: _, ...connection }: Connection): Connection => connection;
@@ -137,7 +146,7 @@ function newKey() {
 /** One place leads to at most one open agent, so it is always clear where a message goes. */
 function isTaken(
   { files }: ManagementContext,
-  { id, state, connection, inside, outside }: Channel
+  { id, state, ends: [{ connection, outside }, inside] }: Channel
 ) {
   return (
     state === 'open' &&
@@ -145,10 +154,11 @@ function isTaken(
     files.configuration.channels.some(
       (c) =>
         c.id !== id &&
+        isProgramChannel(c) &&
         c.state === 'open' &&
-        c.inside.kind === 'agent' &&
-        c.connection === connection &&
-        c.outside?.place === outside?.place
+        c.ends[1].kind === 'agent' &&
+        c.ends[0].connection === connection &&
+        c.ends[0].outside?.place === outside?.place
     )
   );
 }
@@ -173,13 +183,13 @@ function start(
   store: () => void
 ): Started | Refusal {
   const { confirmations, sessions, now } = context;
-  const connection = connectionOf(context, channel.connection);
+  const connection = connectionOf(context, channel.ends[0].connection);
   if (!connection) return refuse('not-found');
   const { ready, input } = sessions.availability(connection, now());
   if (!ready || input === null) return refuse('not-ready');
   if (input && place !== undefined) return refuse('names-place');
   if (!input && place === undefined) return refuse('needs-place');
-  if (!input && channel.inside.kind === 'agent') return refuse('send-only');
+  if (!input && channel.ends[1].kind === 'agent') return refuse('send-only');
   let code: string | null;
   try {
     code = confirmations.issue(channel, now(), place);
@@ -198,7 +208,7 @@ function start(
 }
 
 function prepared(context: ManagementContext, current: Channel, next: Channel) {
-  const connection = connectionOf(context, current.connection);
+  const connection = connectionOf(context, current.ends[0].connection);
   if (!connection) return refuse('not-found');
   if (isTaken(context, next)) return refuse('place-taken');
   return { current, next, connection: withoutKey(connection) };
@@ -233,9 +243,7 @@ const commands: Commands = {
       id: randomUUID(),
       binding: randomUUID(),
       owner,
-      connection,
-      outside: null,
-      inside,
+      ends: [{ kind: 'program', connection, outside: null }, inside],
       state: 'waiting',
       since: timestamp(now()),
     };
@@ -251,7 +259,7 @@ const commands: Commands = {
     const next = (outside: Outside): Channel => ({
       ...channel,
       binding: randomUUID(),
-      outside,
+      ends: [{ ...channel.ends[0], outside }, channel.ends[1]],
       state: 'open',
       since: sinceNow(channel, now()),
     });
@@ -275,18 +283,22 @@ const commands: Commands = {
           : channel;
       return prepared(context, channel, next);
     }
-    const connection = connectionOf(context, channel.connection);
+    const connection = connectionOf(context, channel.ends[0].connection);
     if (!connection) return refuse('not-found');
     if (change.inside.kind === 'agent' && sessions.availability(connection, now()).input === false)
       return refuse('send-only');
     // Nothing is confirmed yet while a Channel waits, so the same confirmation goes on.
     const begun = channel.state === 'waiting' ? {} : { binding: randomUUID(), since };
-    return prepared(context, channel, { ...channel, inside: change.inside, ...begun });
+    return prepared(context, channel, {
+      ...channel,
+      ends: [channel.ends[0], change.inside],
+      ...begun,
+    });
   },
   commit: (context, { current, next, account }) => {
     const { files } = context;
     const stored = files.configuration.channels.find((c) => c.id === current.id);
-    const connection = connectionOf(context, current.connection);
+    const connection = connectionOf(context, current.ends[0].connection);
     if (!stored || !same(stored, current) || connection?.account !== account)
       return refuse('changed');
     if (isTaken(context, next)) return refuse('place-taken');
@@ -296,7 +308,7 @@ const commands: Commands = {
   move: (context, { connection, place, ...owned }) => {
     const channel = channelOf(context, owned);
     if (!channel) return refuse('not-found');
-    const next = waitAgain({ ...channel, connection }, context.now());
+    const next = waitAgain(channel, context.now(), connection);
     return start(context, next, place, () => replaceChannel(context, next));
   },
   pause: (context, owned) => {
@@ -366,7 +378,7 @@ const commands: Commands = {
           c.id === id ? { ...c, account: null, held: null } : c
         ),
         channels: config.channels.map((c) => {
-          if (c.connection !== id) return c;
+          if (!isProgramChannel(c) || c.ends[0].connection !== id) return c;
           confirmations.cancel(c.id);
           return waitAgain(c, now());
         }),
@@ -409,7 +421,7 @@ const commands: Commands = {
         ...config,
         connections: connections.filter((c) => c.id !== id),
         channels: channels.filter((c) => {
-          if (c.connection !== id) return true;
+          if (!isProgramChannel(c) || c.ends[0].connection !== id) return true;
           confirmations.cancel(c.id);
           return false;
         }),

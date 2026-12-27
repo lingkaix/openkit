@@ -24,10 +24,8 @@ const inside = {
 const channel: Channel = {
   id: 'channel',
   owner: 'person',
-  connection: connection.id,
   binding: 'first',
-  outside,
-  inside,
+  ends: [{ kind: 'program', connection: connection.id, outside }, inside],
   state: 'open',
   since: '2026-12-25T04:00:00Z',
 };
@@ -57,14 +55,41 @@ const first = token('first');
 
 describe('Channel principal selection before admission', () => {
   it('keeps the registered principal_ref_json.channel.ends digest for both confirmed ends', () => {
-    // Literal V1 values computed independently from sorted compact JSON, not by the issuer.
+    // Independent literal values from sorted compact JSON, not the issuer.
     expect(channelBinding(channel, connection).ends).toBe(
-      'sha256:d2861c550cb1104d691473dd09633b413deaa0f6aa95540225f6e027fcc3650e'
+      'sha256:55f59037d030cf6c69a75ad7fa2300991a9f43c8dd7a2053f54392efdbeae537'
     );
-    const inbox: Channel = { ...channel, inside: { kind: 'inbox', workspaces: null } };
+    const inbox: Channel = {
+      ...channel,
+      ends: [channel.ends[0], { kind: 'inbox', workspaces: null }],
+    };
     expect(channelBinding(inbox, connection).ends).toBe(
-      'sha256:15ad5a8404ed307d40ef1f265bbb84e582c79ab0b55df7fc0d16c7bad6e4ae82'
+      'sha256:e7a37fd25456384a6cf5c3ae1424ba63ae41666ab2300206090d51eb5614afb5'
     );
+    const pair: Channel = {
+      ...channel,
+      ends: [
+        {
+          kind: 'desktop',
+          workspace: 'workspace',
+          user: 'person',
+          membership: 'stay-a',
+          grant: 'grant-a',
+        },
+        {
+          kind: 'desktop',
+          workspace: 'workspace',
+          user: 'peer',
+          membership: 'stay-b',
+          grant: 'grant-b',
+        },
+      ],
+      sendLimit: 3,
+    };
+    expect(channelBinding(pair).ends).toBe(
+      'sha256:b631926cd6b32b47df00436555a10100486bf488780380a45999ab9c9b1af36d'
+    );
+    expect(channelActor(pair, connection, at, [first], now)).toBeNull();
   });
 
   it('uses the confirmed ends, not the label or a coincidental owner and scope', () => {
@@ -98,10 +123,13 @@ describe('Channel principal selection before admission', () => {
       { ...channel, id: 'other' },
       { ...channel, owner: 'other' },
       { ...channel, binding: 'new' },
-      { ...channel, inside: { ...inside, target: 'other' } },
-      { ...channel, inside: { ...inside, thread: 'other' } },
-      { ...channel, inside: { ...inside, workspace: 'other' } },
-      { ...channel, outside: { ...outside, sender: 'other' } },
+      { ...channel, ends: [channel.ends[0], { ...inside, target: 'other' }] },
+      { ...channel, ends: [channel.ends[0], { ...inside, thread: 'other' }] },
+      { ...channel, ends: [channel.ends[0], { ...inside, workspace: 'other' }] },
+      {
+        ...channel,
+        ends: [{ ...channel.ends[0], outside: { ...outside, sender: 'other' } }, inside],
+      },
     ] as Channel[])
       expect(channelActor(route, connection, at, [first], now)).toBeNull();
     for (const other of [
@@ -120,7 +148,10 @@ describe('Channel principal selection before admission', () => {
       expect(channelActor(channel, connection, source, [first], now)).toBeNull();
   });
   it('cannot use an inbox to submit or read a Turn, or an agent to list attention', () => {
-    const inbox: Channel = { ...channel, inside: { kind: 'inbox', workspaces: null } };
+    const inbox: Channel = {
+      ...channel,
+      ends: [channel.ends[0], { kind: 'inbox', workspaces: null }],
+    };
     const credential = token('inbox', inbox);
     expect(channelActor(inbox, connection, at, [credential], now)).toBeNull();
     expect(

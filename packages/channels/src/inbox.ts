@@ -1,4 +1,9 @@
-import type { Channel, Configuration, InboxItem } from './records.js';
+import {
+  type ProgramChannel as Channel,
+  type Configuration,
+  type InboxItem,
+  isProgramChannel,
+} from './records.js';
 
 export type { InboxItem } from './records.js';
 export interface InboxReader {
@@ -63,16 +68,17 @@ export class Inbox {
     const bindings = new Set<string>();
     for (const channel of channels) {
       if (
-        !live.has(channel.connection) ||
+        !isProgramChannel(channel) ||
+        !live.has(channel.ends[0].connection) ||
         channel.state !== 'open' ||
-        channel.inside.kind !== 'inbox'
+        channel.ends[1].kind !== 'inbox'
       )
         continue;
       bindings.add(channel.binding);
       this.waiting.set(channel.binding, this.waiting.get(channel.binding) ?? new Map());
-      if (requests && !requests.has(channel.connection)) continue;
-      if (!channel.inside.workspaces) queue.push({ channel });
-      else for (const workspace of channel.inside.workspaces) queue.push({ channel, workspace });
+      if (requests && !requests.has(channel.ends[0].connection)) continue;
+      if (!channel.ends[1].workspaces) queue.push({ channel });
+      else for (const workspace of channel.ends[1].workspaces) queue.push({ channel, workspace });
     }
     for (const binding of this.waiting.keys())
       if (!bindings.has(binding)) {
@@ -91,7 +97,7 @@ export class Inbox {
         } else {
           const items = await this.reader.attention(channel, workspace, signal);
           current.set(workspace, items);
-          if (items.length) this.offer(channel.connection);
+          if (items.length) this.offer(channel.ends[0].connection);
         }
       } catch {
         // No answer is not an empty answer. Keep the last identities, never their authority.

@@ -2,7 +2,7 @@
 
 The Channel extension owns the external connections, confirmed ends, program sessions and delivery history of [Channels](../../docs/core/core-concepts.md#channel). Core owns access and work outcomes. No connection program receives a Core credential. The extension uses the [program protocol](../protocol/README.md) and the [storage package](../storage/README.md); it does not import NanoCore.
 
-The two files in the deployment's Channel directory form one set. The configuration describes the ends. The history identifies repeats and uncertain attempts without saving message text. Only the extension worker reads or writes these files. [Storage](../../docs/core/storage.md#server-storage-owners) owns backup and restore behavior.
+The two files in the deployment's Channel directory form one set. The configuration describes both ends in a stable order. Only a program end participates in program sessions, challenges and notice delivery. Missing or incompatible history stops the extension without replacing either file. Inspect both files and their associated authority before an upgrade, even if the last Channel has closed. The history identifies repeats and uncertain attempts without saving message text. Only the extension worker reads or writes these files. [Storage](../../docs/core/storage.md#server-storage-owners) owns backup and restore behavior.
 
 `createChannelHost` starts the extension worker when the Channel directory exists or a connection is added. Management and program requests use the same worker. A storage failure does not count as an empty configuration. Core checks the connection owner and switch on request and again after a fixed reply is claimed. A new account triggers reconciliation against the updated records.
 

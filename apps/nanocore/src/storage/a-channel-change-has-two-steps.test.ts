@@ -1,4 +1,9 @@
-import type { Channel, Connection, Manage, ManagementCalls } from '@openkit/channels';
+import type {
+  ProgramChannel as Channel,
+  Connection,
+  Manage,
+  ManagementCalls,
+} from '@openkit/channels';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createCredentialOperationImplementations } from '../auth/credential-operations.js';
 import * as identityStorage from '../auth/identity-storage.js';
@@ -37,9 +42,15 @@ function setup(shared: Partial<Connection> = {}) {
     ...shared,
   };
   let channel: Channel = {
-    ...{ id: 'channel', binding: 'first', owner: MEMBER, connection: connection.id },
-    outside: { place: SECRET_PLACE, sender: SECRET_PLACE },
-    inside: { kind: 'inbox', workspaces: [fixture.workspaceId] },
+    ...{ id: 'channel', binding: 'first', owner: MEMBER },
+    ends: [
+      {
+        kind: 'program',
+        connection: connection.id,
+        outside: { place: SECRET_PLACE, sender: SECRET_PLACE },
+      },
+      { kind: 'inbox', workspaces: [fixture.workspaceId] },
+    ],
     ...{ state: 'open', since: TIME },
   };
   const commit = vi.fn(async ({ next }: ManagementCalls['commit']['input']) => {
@@ -49,7 +60,12 @@ function setup(shared: Partial<Connection> = {}) {
   const answers: { [K in keyof ManagementCalls]?: (input: never) => unknown } = {
     configuration: () => ({ connections: [{ ...connection, keyId: KEY }], channels: [channel] }),
     list: () => {
-      const { id, connection: on, inside, outside, state, since } = channel;
+      const {
+        id,
+        ends: [{ connection: on, outside }, inside],
+        state,
+        since,
+      } = channel;
       const { settings: _, by: _by, held: problem, ...shown } = connection;
       return {
         channels: [{ id, connection: on, inside, outside, state, since, expiresAt: null }],
@@ -97,7 +113,7 @@ function setup(shared: Partial<Connection> = {}) {
     },
     admission
   );
-  const inside = channel.inside;
+  const inside = channel.ends[1];
   /** Lets something happen while the extension carries out one call, before its answer. */
   function during(moment: keyof ManagementCalls, act: () => unknown) {
     const answer = manage.getMockImplementation()!;

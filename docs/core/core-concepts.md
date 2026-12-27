@@ -163,11 +163,11 @@ Human-attention mechanics and concrete item-backed materialization belong to the
 
 ### Channel
 
-A `Channel` connects one outside place to one inside end for the User who opened it. The User can pause it, change either end or close it. Its owner cannot change. A Channel is not an actor or a transport.
+An open `Channel` binds two confirmed ends for the User who opened it. Either end can address an agent, a place on a program connection or a notice-only inbox. The User can pause the Channel, change either end or close it. Its owner cannot change. A Channel is not an actor or a transport.
 
-The outside end is a place and sender on one connection. A connection is the account through which a program exchanges messages. The Server, a Workspace or a User owns the connection. Several Channels can use it.
+A program end identifies a place and sender on one connection. A connection is the account through which a program exchanges messages. The Server, a Workspace or a User owns the connection. Several Channels can use it.
 
-The inside end is either the User's inbox across selected or all accessible Workspaces, or one agent in one Thread. An inbox sends notices only. An agent receives messages and can return its answers. [Communication](communication.md#common-channel-contract) owns what can pass between the ends.
+An inbox covers selected or all accessible Workspaces. An agent end identifies one agent in a Thread or a member's independently authenticated agent. An agent can receive messages and return answers. [Communication](communication.md#common-channel-contract) owns what can pass between the ends.
 
 An entry is a way to reach Core. Remote MCP and the administrator CLI are entries, not Channels.
 

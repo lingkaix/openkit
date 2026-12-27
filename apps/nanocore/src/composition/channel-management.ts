@@ -1,6 +1,12 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { OperationOutput } from '@openkit/app-api-schemas';
-import type { Channel, Connection, Manage, ManagementCalls } from '@openkit/channels';
+import {
+  type ProgramChannel as Channel,
+  type Connection,
+  isProgramChannel,
+  type Manage,
+  type ManagementCalls,
+} from '@openkit/channels';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { recordServerAuditEvent } from '../audit-events.js';
 import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
@@ -38,7 +44,7 @@ import {
 import { channelBinding } from './channel-principal.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
-type Inside = Channel['inside'];
+type Inside = Channel['ends'][1];
 type Records = ManagementCalls['configuration']['output'];
 type KnownConnection = Records['connections'][number];
 type Owner = Connection['owner'];
@@ -117,10 +123,10 @@ function tokenScope(inside: Inside) {
 /** The ends that a Token may stand for now. */
 function liveEnds({ channels, connections }: Records) {
   return channels.flatMap((channel) => {
-    const connection = connections.find(({ id }) => id === channel.connection);
-    return connection && channel.outside && channel.state !== 'waiting'
-      ? [channelBinding(channel, connection)]
-      : [];
+    if (channel.state === 'waiting') return [];
+    if (!isProgramChannel(channel)) return [channelBinding(channel)];
+    const connection = connections.find(({ id }) => id === channel.ends[0].connection);
+    return connection && channel.ends[0].outside ? [channelBinding(channel, connection)] : [];
   });
 }
 
@@ -326,7 +332,9 @@ export function createChannelManagementModule(
       accessTo,
 
       ownChannel(id: string): Channel {
-        const channel = records.channels.find((c) => c.id === id && c.owner === userId);
+        const channel = records.channels.find(
+          (c): c is Channel => isProgramChannel(c) && c.id === id && c.owner === userId
+        );
         if (!channel) throw refusal('not-found');
         return channel;
       },
@@ -400,8 +408,10 @@ export function createChannelManagementModule(
     const records = await ask('configuration', null);
     const authority = new Map(
       await Promise.all(
-        records.channels.flatMap((channel) => {
-          const connection = records.connections.find(({ id }) => id === channel.connection)!;
+        records.channels.filter(isProgramChannel).flatMap((channel) => {
+          const connection = records.connections.find(
+            ({ id }) => id === channel.ends[0].connection
+          )!;
           if (channel.owner !== userId || channel.state === 'waiting') return [];
           return [
             readChannelTokens(dataRoot, { owner: userId, channel: channel.id }).then(
@@ -478,13 +488,13 @@ export function createChannelManagementModule(
     const actor = publicOperationActor(context);
     await context.recheckAdmission?.();
     const isGranted = await withRights(context, async (rights) => {
-      rights.requireRoute(next.connection, next.inside);
+      rights.requireRoute(next.ends[0].connection, next.ends[1]);
       if (keepsToken || next.state === 'waiting') return false;
       const token = await grantChannelToken(dataRoot, {
         actor,
         operation,
         channel: channelBinding(next, connection),
-        ...tokenScope(next.inside),
+        ...tokenScope(next.ends[1]),
         serverPolicy: readAdmittedServerPolicy(admission),
       });
       if (!token) throw denied();
@@ -584,7 +594,9 @@ export function createChannelManagementModule(
   }
 
   const channelsOn = ({ channels }: Records, connection: string) =>
-    channels.flatMap((channel) => (channel.connection === connection ? [channel.id] : []));
+    channels.flatMap((channel) =>
+      isProgramChannel(channel) && channel.ends[0].connection === connection ? [channel.id] : []
+    );
 
   const operations: FamilyImplementations<
     typeof import('@openkit/app-api-schemas').CHANNEL_MANAGEMENT_OPERATIONS
@@ -609,7 +621,7 @@ export function createChannelManagementModule(
     'channel.confirm': ({ id, answer }, context) =>
       change(context, async ({ userId }) => {
         await withRights(context, (rights) => {
-          const { connection, inside } = rights.ownChannel(id);
+          const [{ connection }, inside] = rights.ownChannel(id).ends;
           return rights.requireRoute(connection, inside);
         });
         await commit(
@@ -631,7 +643,7 @@ export function createChannelManagementModule(
           case 'outside': {
             const { connection, place } = wanted;
             ({ code } = await withRights(context, async (rights) => {
-              rights.requireRoute(connection, rights.ownChannel(id).inside);
+              rights.requireRoute(connection, rights.ownChannel(id).ends[1]);
               return accepted(await ask('move', { ...owned, connection, place }));
             }));
             await settle(actor, [id]);
@@ -641,7 +653,7 @@ export function createChannelManagementModule(
             const next =
               wanted.kind === 'inside' ? { ...wanted, inside: distinct(wanted.inside) } : wanted;
             await withRights(context, (rights) => {
-              const { connection, inside } = rights.ownChannel(id);
+              const [{ connection }, inside] = rights.ownChannel(id).ends;
               return rights.requireRoute(connection, 'inside' in next ? next.inside : inside);
             });
             const prepared = accepted(await ask('prepare', { ...owned, change: next }));

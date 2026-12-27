@@ -37,7 +37,7 @@ function readHistory(bytes: Buffer, set: string) {
   const end = bytes.lastIndexOf(10) + 1;
   const lines = decoder.decode(bytes.subarray(0, end)).split('\n');
   const first: unknown = JSON.parse(lines[0] ?? '');
-  if (first && typeof first === 'object' && 'version' in first && first.version !== 1) return null;
+  if (first && typeof first === 'object' && 'version' in first && first.version !== 2) return null;
   const header = HistoryHeaderSchema.parse(first);
   if (header.set !== set) throw new Error('Channel history belongs to another configuration');
   const history = new History();
@@ -57,13 +57,13 @@ export class ChannelFiles {
 
   constructor(
     private readonly directory: string,
-    now: number
+    _now: number
   ) {
     this.configPath = join(directory, 'channels.json');
     this.historyPath = join(directory, 'messages.jsonl');
     const set = randomUUID();
-    this.header = { version: 1, set, workAfter: null };
-    this.config = { version: 1, set, connections: [], channels: [] };
+    this.header = { version: 2, set, workAfter: null };
+    this.config = { version: 2, set, connections: [], channels: [] };
     if (!lstatSync(directory, { throwIfNoEntry: false })) return;
     assertCanonicalDirectory(directory);
     const configExists = lstatSync(this.configPath, { throwIfNoEntry: false });
@@ -82,16 +82,8 @@ export class ChannelFiles {
     try {
       loaded = readHistory(bytes, this.config.set);
     } catch {
-      for (const channel of this.config.channels)
-        if (channel.state === 'open') channel.state = 'paused';
-      this.header = {
-        version: 1,
-        set: this.config.set,
-        workAfter: new Date(now + 5 * 60_000).toISOString(),
-      };
-      replace(this.configPath, JSON.stringify(this.config));
-      replace(this.historyPath, `${JSON.stringify(this.header)}\n`);
-      return;
+      // A manufactured empty history would erase uncertain deliveries and refill send limits.
+      throw new Error('Channel history unavailable');
     }
     // A newer reader may need every byte. Unsupported is not evidence of lost history.
     if (!loaded) throw new Error('Unsupported Channel history version');
