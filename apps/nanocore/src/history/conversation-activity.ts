@@ -8,6 +8,7 @@ import {
 } from '../storage/core-write-operation-table.js';
 import { readGoalOfThread } from '../storage/lifecycle-bindings-agents.js';
 import { mayReadThreadRecord } from '../storage/storage-caller.js';
+import { isConversationHandoffTurn } from './core-run-turns.js';
 import {
   authorizeHistoryCaller,
   type HistoryRequest,
@@ -30,8 +31,10 @@ export interface ConversationActivity {
   readonly working: boolean;
   /** The Goal of the Thread, when it is what the Thread was about last. */
   readonly goal: boolean;
-  /** Agent of the unfinished Turn, or else of the latest one. Null when no record names an Agent. */
+  /** Agent of the unfinished Turn, or else of the latest non-handoff Turn. Null when none names an Agent. */
   readonly agentId: string | null;
+  /** True when the Thread has no Agent Turn and its recorded Turn is a direct conversation handoff. */
+  readonly handoff: boolean;
   readonly lastActivityAt: string;
   /** Threads whose waiting decisions belong to this one: itself, and the Tasks of its Goal. */
   readonly decisionThreadIds: readonly string[];
@@ -101,13 +104,20 @@ function readActivity(
 ): ConversationActivity {
   // The History owner reads every Turn. SQLite json_extract would fail before that owner.
   const turns = listThreadTurnRows(tx, request.owner, thread.id);
-  const selected = [...turns].sort((left, right) => {
+  const sortedTurns = [...turns].sort((left, right) => {
     const unfinished = Number(UNFINISHED.has(right.state)) - Number(UNFINISHED.has(left.state));
     if (unfinished !== 0) return unfinished;
     const started = compareCodeUnits(right.turn.startedAt ?? '', left.turn.startedAt ?? '');
     if (started !== 0) return started;
     return right.threadReadOrder - left.threadReadOrder;
-  })[0];
+  });
+  const selected = sortedTurns[0];
+  const agentTurn =
+    sortedTurns.find(
+      (row) => row.turn.agentId !== null || !isConversationHandoffTurn(tx, row.turn.id)
+    ) ?? null;
+  const handoff =
+    agentTurn === null && selected !== undefined && isConversationHandoffTurn(tx, selected.turn.id);
   const itemTimes = tx.get<{
     readonly createdAt: string | null;
     readonly completedAt: string | null;
@@ -122,7 +132,8 @@ function readActivity(
   );
   const facts = {
     working: selected !== undefined && UNFINISHED.has(selected.state) ? 1 : 0,
-    agentId: selected?.turn.agentId ?? null,
+    agentId: agentTurn?.turn.agentId ?? null,
+    handoff,
     turnAt: selected?.turn.startedAt ?? selected?.turn.completedAt ?? null,
     times: JSON.stringify([
       turns
@@ -154,6 +165,7 @@ function readActivity(
     working: facts.working === 1 || open,
     goal: goal !== null && (open || !turnIsNewer),
     agentId: facts.agentId,
+    handoff: facts.handoff,
     lastActivityAt:
       times
         .filter((time) => time !== null)

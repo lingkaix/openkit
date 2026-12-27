@@ -156,6 +156,22 @@ describe('a new Task', () => {
       { type: 'user-message', text: 'Fix the build.\nIt fails on Linux.' },
       { type: 'status', title: 'Task Mode handoff', causationId: turn.id },
     ]);
+
+    // After the Task finishes, conversation.navigation classifies the parent handoff Thread as a
+    // conversation ('chat') and the child Worker Thread as a 'task', never 'unknown' ("Needs repair").
+    const nav = ok(await call('conversation.navigation')).items as {
+      thread: { id: string };
+      activity: string;
+      state: string;
+    }[];
+    expect(nav.find(({ thread }) => thread.id === receivingThreadId)).toMatchObject({
+      activity: 'task',
+      state: 'idle',
+    });
+    expect(nav.find(({ thread }) => thread.id === threadId)).toMatchObject({
+      activity: 'chat',
+      state: 'idle',
+    });
   });
 
   it('starts one Worker for one request, also when the request comes again', async () => {

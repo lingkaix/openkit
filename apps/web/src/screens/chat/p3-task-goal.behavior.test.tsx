@@ -1229,6 +1229,37 @@ describe('P3 New Task dialog', () => {
     expect(within(dialog).getByRole('button', { name: 'Start Task' })).toBeDisabled();
   });
 
+  it('explains why Model and Start Task are disabled when the server has no default Agent', async () => {
+    const user = userEvent.setup();
+    const reason =
+      'No default Worker is set. Name one as the Workspace default (workspace.defaultAgentId) or the server default (defaults.defaultAgentId in server.jsonc).';
+    renderAt(
+      '/needs-you',
+      makeClient({
+        targets: {
+          workspaceId: WORKSPACE_ID,
+          threadId: null,
+          defaultTargetRef: ASSISTANT_TARGET.targetRef,
+          targets: [
+            ASSISTANT_TARGET,
+            {
+              ...NEW_TASK_TARGET,
+              availability: 'unavailable' as const,
+              unavailableReason: reason,
+              logicalModels: [],
+              defaultLogicalModelId: null,
+            },
+          ],
+        },
+      })
+    );
+
+    const dialog = await openDesktopNewTask(user);
+    expect(await within(dialog).findByText(reason)).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: /Model/ })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Start Task' })).toBeDisabled();
+  });
+
   it('shows Core setup refusal reason when New Task submit is refused by model settings', async () => {
     const user = userEvent.setup();
     const reason =

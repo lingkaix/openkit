@@ -183,7 +183,10 @@ export function NewTaskDialog({
   const catalog = targets.data?.targets ?? [];
   const newTaskTarget = catalog.find((target) => target.kind === 'new-task-worker');
   const fallback = newTaskTarget?.availability === 'available' ? newTaskTarget : undefined;
-  const selected = catalog.find((target) => target.targetRef === targetRef) ?? fallback;
+  const chosen = catalog.find(
+    (target) => target.targetRef === targetRef && target.availability === 'available'
+  );
+  const selected = chosen ?? fallback;
   const model = selected?.logicalModels.find((item) => item.id === logicalModelId);
   const effortLevels = model?.capabilities.includes('reasoning')
     ? REASONING_EFFORT_LEVELS.filter((level) => model.reasoningEffortLevels?.includes(level))

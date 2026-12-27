@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { HumanAttentionRow } from '@openkit/app-api-schemas';
 import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { conversationHandoffItemId } from '../history/core-run-turns.js';
 import { createGate } from '../history/gate.js';
 import { pendingRequestAttention } from '../history/history-attention.js';
 import { openThread } from '../history/thread-commands.js';
@@ -181,6 +182,66 @@ it('names the kind of work from the current Turn, and only when an Agent is reco
     // It has not started yet, so it has no time that is later than the chat before it.
     await addTurn(threadId, 'builder', false);
     expect(await list()).toMatchObject([{ activity: 'task', state: 'working' }]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+it('classifies a direct Task handoff parent Thread as chat and preserves an earlier Worker activity after a handoff', async () => {
+  const { fixture, core, openThread, addTurn, end, list } = await arrange();
+  try {
+    const parentId = await openThread();
+    const handoffTurn = await addTurn(parentId, null);
+    await endTurn(core, handoffTurn, {
+      outcome: 'completed',
+      items: [
+        {
+          id: conversationHandoffItemId(handoffTurn),
+          type: 'status',
+          owner: core.owner,
+          threadId: parentId,
+          turnId: handoffTurn,
+          status: 'completed',
+          level: 'info',
+          title: 'Task Mode handoff',
+          summary: 'Work directed to a child Task.',
+          createdAt: TIME,
+          completedAt: TIME,
+        } as Item,
+      ],
+    });
+    expect(await list()).toMatchObject([
+      { thread: { id: parentId }, activity: 'chat', state: 'idle' },
+    ]);
+
+    // A Thread that already ran a Worker keeps activity 'task' after handing off a follow-up Task.
+    const workerThreadId = await openThread();
+    const workerTurn = await addTurn(workerThreadId, 'builder');
+    await end(workerThreadId, workerTurn);
+    const secondHandoff = await addTurn(workerThreadId, null);
+    await endTurn(core, secondHandoff, {
+      outcome: 'completed',
+      items: [
+        {
+          id: conversationHandoffItemId(secondHandoff),
+          type: 'status',
+          owner: core.owner,
+          threadId: workerThreadId,
+          turnId: secondHandoff,
+          status: 'completed',
+          level: 'info',
+          title: 'Task Mode handoff',
+          summary: 'Work directed to a child Task.',
+          createdAt: TIME,
+          completedAt: TIME,
+        } as Item,
+      ],
+    });
+    const rows = await list();
+    expect(rows.find(({ thread }) => thread.id === workerThreadId)).toMatchObject({
+      activity: 'task',
+      state: 'idle',
+    });
   } finally {
     await fixture.close();
   }
