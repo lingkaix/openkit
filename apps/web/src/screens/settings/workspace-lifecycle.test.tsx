@@ -5,7 +5,9 @@ import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
+import { accountAdmissionKey } from '../account/session';
 import { chatKeys } from '../chat/data';
 import { useWorkspaceStore } from '../workspace-store';
 import { settingsKeys } from './data';
@@ -16,6 +18,8 @@ const WORKSPACE_ID = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
 const OTHER_WORKSPACE_ID = 'ws_00000000-0000-7b10-9af8-12fd37a880e1';
 const OWNER_ID = 'usr_00000000-0000-7000-8000-000000000001';
 const RECOVERY_BACKUP_ID = 'wsbak_00000000-0000-7000-8000-000000000001';
+const EARLIER_BACKUP_NEW = 'wsbak_00000000-0000-7000-8000-000000000003';
+const EARLIER_BACKUP_OLD = 'wsbak_00000000-0000-7000-8000-000000000002';
 const REQUEST_ID = '00000000-0000-4000-8000-000000000001';
 const REQUEST_ID_2 = '00000000-0000-4000-8000-000000000002';
 
@@ -85,10 +89,16 @@ function makeClient(operations: Record<string, unknown> = {}): CoreClient {
   } as unknown as CoreClient;
 }
 
-function renderSettings(client: CoreClient) {
+function renderSettings(
+  client: CoreClient,
+  options?: { readonly admitted?: readonly ReturnType<typeof workspaceSummary>[] }
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
+  if (options?.admitted) {
+    queryClient.setQueryData(accountAdmissionKey, { items: options.admitted });
+  }
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={queryClient}>
       <CoreClientProvider client={client}>
@@ -96,8 +106,8 @@ function renderSettings(client: CoreClient) {
       </CoreClientProvider>
     </QueryClientProvider>
   );
-  render(<GeneralSettingsScreen />, { wrapper });
-  return { queryClient };
+  const view = render(<GeneralSettingsScreen />, { wrapper });
+  return { queryClient, container: view.container };
 }
 
 async function prepareDeleteConfirmation(user: ReturnType<typeof userEvent.setup>) {
@@ -414,4 +424,232 @@ describe('Workspace lifecycle settings', () => {
     await act(async () => settleDelete?.({ deletion: deletionState(REQUEST_ID) }));
     expect(await screen.findByText('Workspace deleted')).toBeInTheDocument();
   });
+
+  it('discloses backup retention, encrypted secrets, and whom to ask before confirmation and in the result for a non-administrator owner', async () => {
+    const user = userEvent.setup();
+    const deleteWorkspace = vi.fn().mockResolvedValue({
+      deletion: {
+        ...deletionState(REQUEST_ID),
+        remainingBackupIds: [RECOVERY_BACKUP_ID, EARLIER_BACKUP_NEW, EARLIER_BACKUP_OLD],
+      },
+    });
+    const client = makeClient({
+      'workspace.delete': deleteWorkspace,
+      'caller.read': vi.fn().mockResolvedValue({
+        userId: OWNER_ID,
+        credential: { kind: 'session' },
+      }),
+      'credential.list': vi.fn().mockResolvedValue({
+        items: [],
+        canManageServerCredentials: false,
+      }),
+    });
+    client.auth.email.getSession = vi
+      .fn()
+      .mockResolvedValue({ user: { id: OWNER_ID, name: 'Workspace Owner' } });
+    const { container } = renderSettings(client, { admitted: [workspaceSummary()] });
+
+    const { action, dialog } = await prepareDeleteConfirmation(user);
+    const preNotice = within(dialog).getByRole('region', {
+      name: 'Backups that remain after deletion',
+    });
+    expect(
+      within(preNotice).getByText(
+        /Which earlier backups remain on this server is not known until deletion finishes/
+      )
+    ).toBeInTheDocument();
+    expect(
+      within(preNotice).getByText(
+        /can still hold encrypted saved secrets \(without the master key\)/
+      )
+    ).toBeInTheDocument();
+    expect(
+      within(preNotice).getByText(/The final copy made at deletion holds no saved secrets\./)
+    ).toBeInTheDocument();
+    expect(
+      await within(preNotice).findByText(
+        'Only a server administrator can remove Workspace backups. Ask a server administrator to remove any remaining backups after deletion.'
+      )
+    ).toBeInTheDocument();
+    expect(preNotice.textContent).not.toContain('As a server administrator');
+    expect(await axe(container)).toHaveNoViolations();
+
+    await user.click(action);
+
+    const outcome = within(await screen.findByRole('region', { name: 'Workspace lifecycle' }));
+    const backups = within(outcome.getByRole('region', { name: 'Backups that remain' }));
+    const items = within(
+      backups.getByRole('list', { name: 'Earlier Workspace backups that remain' })
+    ).getAllByRole('listitem');
+    expect(items.map((item) => item.textContent)).toEqual([EARLIER_BACKUP_NEW, EARLIER_BACKUP_OLD]);
+    expect(backups.getByText(/Final copy made at deletion:/).textContent).toContain(
+      RECOVERY_BACKUP_ID
+    );
+    expect(
+      backups.getByText(
+        /This final copy holds no saved secrets, and stays on this server until removed\./
+      )
+    ).toBeInTheDocument();
+    expect(
+      backups.getByText(
+        `Only a server administrator can remove Workspace backups. Ask a server administrator to remove the backups listed above for Workspace ${WORKSPACE_ID}.`
+      )
+    ).toBeInTheDocument();
+    expect(outcome.getByRole('region', { name: 'Backups that remain' }).textContent).not.toContain(
+      'workspace.backup-remove'
+    );
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it.each([
+    { label: 'server-session administrator', callerKind: 'session' as const },
+    { label: 'local account', callerKind: 'local' as const },
+  ])(
+    'gives server-administrator backup removal guidance before confirmation and after deletion ($label)',
+    async ({ callerKind }) => {
+      const user = userEvent.setup();
+      const listCredentials = vi.fn().mockResolvedValue({
+        items: [],
+        canManageServerCredentials: true,
+      });
+      const deleteWorkspace = vi.fn().mockResolvedValue({
+        deletion: {
+          ...deletionState(REQUEST_ID),
+          phase: 'deleted' as const,
+          remainingBackupIds: [RECOVERY_BACKUP_ID, EARLIER_BACKUP_NEW],
+        },
+      });
+      const client = makeClient({
+        'workspace.delete': deleteWorkspace,
+        'caller.read': vi.fn().mockResolvedValue({
+          userId: OWNER_ID,
+          credential: { kind: callerKind },
+        }),
+        'credential.list': listCredentials,
+      });
+      client.auth.email.getSession = vi
+        .fn()
+        .mockResolvedValue({ user: { id: OWNER_ID, name: 'Server Admin' } });
+      renderSettings(client, { admitted: [workspaceSummary()] });
+
+      const { action, dialog } = await prepareDeleteConfirmation(user);
+      expect(
+        await within(dialog).findByText(
+          /As a server administrator, you can permanently remove any remaining Workspace backups after deletion with workspace\.backup-remove\./
+        )
+      ).toBeInTheDocument();
+      if (callerKind === 'local') {
+        expect(listCredentials).not.toHaveBeenCalled();
+      }
+
+      await user.click(action);
+
+      const backups = within(await screen.findByRole('region', { name: 'Backups that remain' }));
+      expect(backups.getByText(EARLIER_BACKUP_NEW)).toBeInTheDocument();
+      expect(
+        backups.getByText(
+          /Core still needs this final copy until cleanup finishes; repeat the deletion or restart Core before removing it\./
+        )
+      ).toBeInTheDocument();
+      expect(
+        backups.getByText(
+          `Only a server administrator can remove Workspace backups. As a server administrator, you can permanently remove each remaining backup for Workspace ${WORKSPACE_ID} with workspace.backup-remove using confirmation permanently-remove-workspace-backup:<backupId>.`
+        )
+      ).toBeInTheDocument();
+    }
+  );
+
+  it.each([
+    {
+      label: 'absent remainingBackupIds (listing failed)',
+      deletion: {
+        ...deletionState(REQUEST_ID),
+        remainingBackupIds: undefined,
+      },
+    },
+    {
+      label: 'empty remainingBackupIds (none remaining)',
+      deletion: {
+        ...deletionState(REQUEST_ID),
+        remainingBackupIds: [],
+      },
+    },
+    {
+      label: 'final deletion copy only',
+      deletion: {
+        ...deletionState(REQUEST_ID),
+        remainingBackupIds: [RECOVERY_BACKUP_ID],
+      },
+    },
+    {
+      label: 'deletion still in progress',
+      deletion: {
+        workspaceId: WORKSPACE_ID,
+        requestId: REQUEST_ID,
+        recoveryBackupId: null,
+        closureId: null,
+        retainedStaging: true,
+        status: 'deleting' as const,
+        phase: 'exported' as const,
+      },
+    },
+  ])(
+    'fails closed on unknown administrator authority and reports $label truthfully',
+    async ({ deletion }) => {
+      const user = userEvent.setup();
+      useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
+      const client = makeClient({
+        'workspace.delete': vi.fn().mockResolvedValue({ deletion }),
+        'caller.read': vi.fn().mockResolvedValue({
+          userId: OWNER_ID,
+          credential: { kind: 'session' },
+        }),
+        'credential.list': vi.fn().mockRejectedValue(new ApiCallError(503, 'Unavailable')),
+      });
+      client.auth.email.getSession = vi
+        .fn()
+        .mockResolvedValue({ user: { id: OWNER_ID, name: 'Workspace Owner' } });
+      const { container } = renderSettings(client, { admitted: [workspaceSummary()] });
+      const { action, dialog } = await prepareDeleteConfirmation(user);
+      expect(
+        within(dialog).getByText(
+          'Only a server administrator can remove Workspace backups. If you do not have server administrator rights, ask a server administrator to remove any remaining backups after deletion.'
+        )
+      ).toBeInTheDocument();
+      await user.click(action);
+
+      const backups = within(await screen.findByRole('region', { name: 'Backups that remain' }));
+      expect(backups.getByText(/Only a server administrator can remove/)).toBeInTheDocument();
+      expect(container.textContent).not.toContain('As a server administrator');
+      if (deletion.status === 'deleting') {
+        expect(
+          backups.getByText(
+            /The list of remaining Workspace backups is not available until deletion finishes\./
+          )
+        ).toBeInTheDocument();
+      } else if (deletion.remainingBackupIds === undefined) {
+        expect(
+          backups.getByText(
+            'Core could not list which backups of this Workspace remain on this server.'
+          )
+        ).toBeInTheDocument();
+        expect(backups.getByText(/Core recorded final deletion copy/).textContent).toContain(
+          RECOVERY_BACKUP_ID
+        );
+      } else if (deletion.remainingBackupIds.length === 0) {
+        expect(
+          backups.getByText('No Workspace backups of this Workspace remain on this server.')
+        ).toBeInTheDocument();
+        expect(container.textContent).not.toContain(RECOVERY_BACKUP_ID);
+      } else {
+        expect(
+          backups.getByText('No earlier Workspace backups remain on this server.')
+        ).toBeInTheDocument();
+        expect(backups.getByText(/Final copy made at deletion:/).textContent).toContain(
+          RECOVERY_BACKUP_ID
+        );
+      }
+      expect(await axe(container)).toHaveNoViolations();
+    }
+  );
 });
