@@ -139,6 +139,29 @@ it('allows delegated inspection and ordinary withdrawal while reserving emergenc
   expect(result.stoppedTurns).not.toHaveProperty('shownToPerson');
 });
 
+it('refuses a personal share outside the Workspace and records no consent', async () => {
+  // A-VLT-34, A-POL-26
+  const { workspaceId, outsider } = team;
+  const created = await core.call('vault.user-secret-create', newItem(), outsider.session);
+  expect(created.status).toBe(200);
+  const { referenceId } = created.body;
+  expect(referenceId).toBeTypeOf('string');
+  const item = { workspaceId, referenceId };
+  const reply = await core.call('vault.share-create', item, outsider.session);
+  const listed = await core.call('vault.share-list', {}, outsider.session);
+  expect(listed.status).toBe(200);
+  expect(
+    listed.body.items.some(
+      (share: { referenceId: string; workspaceId: string }) =>
+        share.referenceId === referenceId && share.workspaceId === workspaceId
+    )
+  ).toBe(false);
+  expect({ status: reply.status, code: reply.body?.code }).toEqual({
+    status: 403,
+    code: 'workspace_access_denied',
+  });
+});
+
 it('requires fresh consent for each Workspace grant without revealing the shared value', async () => {
   // A-VLT-34
   const { workspaceId, member, administrator, owner } = team;

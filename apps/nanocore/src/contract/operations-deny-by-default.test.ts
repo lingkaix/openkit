@@ -61,6 +61,11 @@ const WELL_FORMED: Readonly<Record<string, Readonly<Record<string, unknown>>>> =
       originalText: 'sample',
     },
   },
+  'vault.secret-create': { material: randomUUID() },
+  'vault.secret-edit': { displayName: 'Updated' },
+  'vault.secret-rotate': { material: randomUUID() },
+  'vault.server-mcp-secret-create': { material: randomUUID() },
+  'vault.server-mcp-secret-rotate': { material: randomUUID() },
   'vault.withdrawal-preview': { referenceId: `vault_${ZERO}` },
   'workspace.resource-access-request': {
     change: { resource: { family: 'thread', id: `th_${ZERO}` }, replacement: null },
